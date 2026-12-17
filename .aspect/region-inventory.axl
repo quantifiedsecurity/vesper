@@ -1,0 +1,78 @@
+"""Compare allocation diagnostics without treating line shifts as removals."""
+
+load("./lib/process.axl", "root_path")
+
+_ALLOCATION = "L0204"
+_CHECKED = "checked"
+
+def _inventory(report):
+    if report["errors"]:
+        fail("incomplete package analysis")
+    sites = {}
+    rules = {}
+    for path, file in report["files"].items():
+        if file["status"] != _CHECKED or file["skipped"]:
+            fail("incomplete body coverage in " + path)
+        for diagnostic in file["diagnostics"]:
+            code = diagnostic["code"]
+            rules[code] = rules.get(code, 0) + 1
+            if code != _ALLOCATION:
+                continue
+            key = (path, diagnostic["function"])
+            sites.setdefault(key, []).append({
+                "span": diagnostic["span"],
+                "severity": diagnostic["severity"],
+                "fixable": diagnostic["fixable"],
+            })
+    return sites, rules
+
+def _compare(ctx):
+    args = ctx.args.tool_args
+    if len(args) != 3:
+        fail("pass baseline.json candidate.json inventory.json")
+    root = ctx.std.env.current_dir()
+    fs = ctx.std.fs
+    before, after, output = [root_path(root, p) for p in args]
+    if output in [before, after]:
+        fail("the inventory must have its own output path")
+    baseline = json.decode(fs.read_to_string(before))
+    candidate = json.decode(fs.read_to_string(after))
+    old, old_rules = _inventory(baseline)
+    new, new_rules = _inventory(candidate)
+    if sorted(baseline["files"].keys()) != sorted(candidate["files"].keys()):
+        fail("source membership changed")
+    if sorted(baseline["isolated"]) != sorted(candidate["isolated"]):
+        fail("isolated program membership changed")
+    groups = []
+    changes = 0
+    keys = dict(old)
+    keys.update(new)
+    for path, function in sorted(keys.keys()):
+        key = (path, function)
+        prior = old.get(key, [])
+        current = new.get(key, [])
+        if len(prior) != len(current):
+            changes += 1
+        groups.append({
+            "path": path,
+            "function": function,
+            "before": prior,
+            "after": current,
+        })
+    summary = {
+        "checked_files": len(candidate["files"]),
+        "before": old_rules,
+        "after": new_rules,
+        "changed_allocation_counts": changes,
+    }
+    fs.write(output, json.encode({"summary": summary, "allocations": groups}) + "\n")
+    ctx.std.io.stdout.write(json.encode(summary) + "\n")
+    return 0
+
+region_inventory = task(
+    kind = "region-inventory",
+    group = ["ci"],
+    summary = "Compare full source coverage and inventory every L0204 site by function",
+    implementation = _compare,
+    args = {"tool_args": args.trailing_var_args(description = "Two full lint reports and an output path")},
+)

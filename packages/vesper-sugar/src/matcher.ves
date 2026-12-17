@@ -9,6 +9,7 @@
 // the backtracking stack is a row (`td_*`) whose frames live in one pool,
 // and the event log is rows (`rec_*`) whose index vectors live in another.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/front::lex::{
     lex_sugar_raw_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end, trivia_kind
 };
@@ -79,6 +80,7 @@ pub struct Toks {
 // Matcher state: the budget, the refusal, the compiled rule, the
 // backtracking stack and the event log.
 pub struct Mx {
+    scratch: WorkVectors,
     work: u64,
     failed: bool,
     msg: ChunkSeq[u8],
@@ -103,7 +105,8 @@ pub struct Mx {
 
 fn mx_new(work: u64) -> Mx {
     Mx {
-        work: work,
+        scratch: work_vectors(),
+        work,
         failed: false,
         msg: ChunkSeq::new[u8](),
         ops: ChunkSeq::new[u64](),
@@ -118,22 +121,22 @@ fn mx_new(work: u64) -> Mx {
 
 // Word `field` of event record `record`.
 fn rec_at(in matcher: Mx, record: u64, field: u64) -> u64 {
-    w64(in matcher.records, add(wrapping_mul(record, REC), field))
+    w64(in matcher.records, add(record *% REC, field))
 }
 
 fn inc(x: u64) -> u64 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 fn add(a: u64, b: u64) -> u64 {
-    wrapping_add(a, b)
+    a +% b
 }
 
 fn sub(a: u64, b: u64) -> u64 {
-    wrapping_sub(a, b)
+    a -% b
 }
 
-fn fail(inout matcher: Mx, in text: Slice[u8]) {
+fn fail(inout matcher.{failed, msg}: Mx, in text: Slice[u8]) {
     if !matcher.failed {
         matcher.failed = true;
         matcher.msg.clear();
@@ -142,7 +145,7 @@ fn fail(inout matcher: Mx, in text: Slice[u8]) {
 }
 
 // `spend`: false (and the refusal) once the budget cannot pay `n`.
-fn spend(inout matcher: Mx, n: u64) -> bool {
+fn spend(inout matcher.{failed, msg, work}: Mx, n: u64) -> bool {
     if n > matcher.work {
         fail(inout matcher, in "sugar pattern matching work limit exceeded".as_bytes());
         return false;
@@ -178,7 +181,7 @@ pub fn tree_end(in toks: Toks, i: u64) -> u64 {
 // `Tokens::text(i) == w`; past the end the text is empty.
 pub fn text_is(in text: ChunkSeq[u8], in toks: Toks, i: u64, in expected: Slice[u8]) -> bool {
     if i >= len(in toks) {
-        return expected.len() == 0;
+        return expected.is_empty();
     }
     let start = tok_s(in toks, i);
     let n = sub(tok_e(in toks, i), start);
@@ -247,7 +250,11 @@ fn closer(tok_kind: u8) -> bool {
 
 // `Tokens::new`: false (and the refusal) for a lexer refusal, a lexer
 // diagnostic or unbalanced delimiters.
-fn toks_new(in source: ChunkSeq[u8], inout matcher: Mx, inout toks: Toks) -> bool {
+fn toks_new(
+    in source: ChunkSeq[u8],
+    inout matcher.{failed, msg, scratch.bytes, scratch.words}: Mx,
+    inout toks: Toks
+) -> bool {
     let mut diags = diags_new();
     let raw = lex_sugar_raw_with_limits(
         in source.as_slice(),
@@ -262,14 +269,15 @@ fn toks_new(in source: ChunkSeq[u8], inout matcher: Mx, inout toks: Toks) -> boo
         } else {
             diags.text.len()
         };
-        let mut text = ChunkSeq::new[u8]();
+        let mut text = take_vector[u8](inout matcher.scratch.bytes);
         for j in w32(in diags.at, 0)..end {
             text.push(b8(in diags.text, j));
         }
         fail(inout matcher, in text.as_slice());
+        return_vector[u8](inout matcher.scratch.bytes, sink text);
         return false;
     }
-    if diags.code.len() != 0 {
+    if !diags.code.is_empty() {
         fail(inout matcher, in "invalid token in sugar rule or invocation".as_bytes());
         return false;
     }
@@ -282,13 +290,13 @@ fn toks_new(in source: ChunkSeq[u8], inout matcher: Mx, inout toks: Toks) -> boo
             toks.tokens.push(wrapping_u32(inc(toks.tokens.len() >> 2)));
         }
     }
-    let mut stack = ChunkSeq::new[u64]();
+    let mut stack = take_vector[u64](inout matcher.scratch.words);
     for i in 0..len(in toks) {
         let tok_kind = kind(in toks, i);
         if close(tok_kind) != k_eof() {
             stack.push(i);
         } else if closer(tok_kind) {
-            if stack.len() == 0 {
+            if stack.is_empty() {
                 fail(inout matcher, in "unmatched sugar delimiter".as_bytes());
                 return false;
             }
@@ -301,10 +309,11 @@ fn toks_new(in source: ChunkSeq[u8], inout matcher: Mx, inout toks: Toks) -> boo
             toks.tokens.try_set(add(start << 2, 3), wrapping_u32(inc(i)));
         }
     }
-    if stack.len() != 0 {
+    if !stack.is_empty() {
         fail(inout matcher, in "unclosed sugar delimiter".as_bytes());
         return false;
     }
+    return_vector[u64](inout matcher.scratch.words, sink stack);
     true
 }
 
@@ -494,11 +503,11 @@ fn pass_code(in text: ChunkSeq[u8], in toks: Toks, i: u64) -> u8 {
 }
 
 fn op_a(in matcher: Mx, pc: u64) -> u64 {
-    w64(in matcher.ops, inc(wrapping_mul(pc, 3)))
+    w64(in matcher.ops, inc(pc *% 3))
 }
 
 fn op_b(in matcher: Mx, pc: u64) -> u64 {
-    w64(in matcher.ops, add(wrapping_mul(pc, 3), 2))
+    w64(in matcher.ops, add(pc *% 3, 2))
 }
 
 fn cap_count(in matcher: Mx) -> u64 {
@@ -510,7 +519,7 @@ fn cap_at(in matcher: Mx, cap: u64, field: u64) -> u64 {
     w64(in matcher.caps, add(cap << 2, field))
 }
 
-fn push_op(inout matcher: Mx, op: u8, a: u64, b: u64) {
+fn push_op(inout matcher.{ops}: Mx, op: u8, a: u64, b: u64) {
     matcher.ops.push(widen_u64(op));
     matcher.ops.push(a);
     matcher.ops.push(b);
@@ -521,7 +530,7 @@ fn op_count(in matcher: Mx) -> u64 {
 }
 
 fn op_kind(in matcher: Mx, pc: u64) -> u8 {
-    match matcher.ops.try_get(wrapping_mul(pc, 3)) {
+    match matcher.ops.try_get(pc *% 3) {
         Option::Some(word) => wrapping_u8(word),
         Option::None => 255,
     }
@@ -531,8 +540,8 @@ fn op_kind(in matcher: Mx, pc: u64) -> u8 {
 fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -> bool {
     // Open repetition groups: the op of each `Repeat` and the token index
     // of its closing parenthesis.
-    let mut group_ops = ChunkSeq::new[u64]();
-    let mut group_ends = ChunkSeq::new[u64]();
+    let mut group_ops = take_vector[u64](inout matcher.scratch.words);
+    let mut group_ends = take_vector[u64](inout matcher.scratch.words);
     let mut tok: u64 = 0;
     let mut symbol_end: u64 = 0;
     let n = len(in pattern_toks);
@@ -540,7 +549,7 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
         if tok >= n {
             break;
         }
-        if group_ops.len() != 0 && tok == w64(in group_ends, sub(group_ends.len(), 1)) {
+        if !group_ops.is_empty() && tok == w64(in group_ends, sub(group_ends.len(), 1)) {
             let begin = w64(in group_ops, sub(group_ops.len(), 1));
             group_ops.truncate(sub(group_ops.len(), 1));
             group_ends.truncate(sub(group_ends.len(), 1));
@@ -562,8 +571,8 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
                 fail(inout matcher, in "invalid sugar repetition".as_bytes());
                 return false;
             };
-            matcher.ops.try_set(inc(wrapping_mul(begin, 3)), op_count(in matcher));
-            matcher.ops.try_set(add(wrapping_mul(begin, 3), 2), minimum);
+            matcher.ops.try_set(inc(begin *% 3), op_count(in matcher));
+            matcher.ops.try_set(add(begin *% 3, 2), minimum);
             push_op(inout matcher, OP_NEXT, begin, sep);
             tok = inc(tok);
             continue;
@@ -633,13 +642,14 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
                 in pattern_toks,
                 name
             ) {
-                let mut text = ChunkSeq::new[u8]();
+                let mut text = take_vector[u8](inout matcher.scratch.bytes);
                 text.extend(in "duplicate sugar capture `$".as_bytes());
                 for j in tok_s(in pattern_toks, name)..tok_e(in pattern_toks, name) {
                     text.push(b8(in pattern, j));
                 }
                 text.push(96);
                 fail(inout matcher, in text.as_slice());
+                return_vector[u8](inout matcher.scratch.bytes, sink text);
                 return false;
             }
         }
@@ -663,10 +673,12 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
             push_op(inout matcher, OP_HOLE, cap, if sequence { 1 } else { 0 });
         }
     }
-    if group_ops.len() != 0 {
+    return_vector[u64](inout matcher.scratch.words, sink group_ends);
+    if !group_ops.is_empty() {
         fail(inout matcher, in "unclosed sugar repetition".as_bytes());
         return false;
     }
+    return_vector[u64](inout matcher.scratch.words, sink group_ops);
     true
 }
 
@@ -726,7 +738,7 @@ fn valid_fragment(
     in invocation_toks: Toks,
     range_start: u64,
     range_end: u64,
-    inout matcher: Mx
+    inout matcher.{failed, msg, scratch.bytes, work}: Mx
 ) -> u64 {
     if !spend(inout matcher, sub(range_end, range_start)) {
         return 2;
@@ -853,18 +865,19 @@ fn valid_fragment(
         wrapped.push(b8(in invocation, j));
     }
     wrapped.extend(in suffix.as_slice());
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout matcher.scratch.bytes);
     let status = surface_fragment_status(in wrapped.as_slice(), inout text);
     if status == 2 {
         fail(inout matcher, in text.as_slice());
         return 2;
     }
+    return_vector[u8](inout matcher.scratch.bytes, sink text);
     if status == 0 { 1 } else { 0 }
 }
 
 // `State::record`: log one event under the first `frame_count` frames of `frames`.
 fn record(
-    inout matcher: Mx,
+    inout matcher.{failed, index_pool, msg, records, work}: Mx,
     in frames: ChunkSeq[u64],
     frame_count: u64,
     log: u64,
@@ -882,7 +895,7 @@ fn record(
     matcher.records.push(matcher.index_pool.len());
     matcher.records.push(frame_count);
     for frame in 0..frame_count {
-        matcher.index_pool.push(w64(in frames, inc(wrapping_mul(frame, 3))));
+        matcher.index_pool.push(w64(in frames, inc(frame *% 3)));
     }
     matcher.records.push(widen_u64(event_kind));
     matcher.records.push(a);
@@ -894,7 +907,7 @@ fn record(
 
 // Pushes a state with the first `frame_count` frames of `frames`.
 fn push_state(
-    inout matcher: Mx,
+    inout matcher.{frame_pool, stack}: Mx,
     pc: u64,
     pos: u64,
     log: u64,
@@ -912,7 +925,7 @@ fn push_state(
     matcher.stack.push(pending_end);
     matcher.stack.push(matcher.frame_pool.len());
     matcher.stack.push(frame_count);
-    for j in 0..wrapping_mul(frame_count, 3) {
+    for j in 0..(frame_count *% 3) {
         matcher.frame_pool.push(w64(in frames, j));
     }
 }
@@ -979,7 +992,7 @@ fn collect(
     inout r#out: ChunkSeq[u64]
 ) -> bool {
     // The log, newest first, as Rust walks it.
-    let mut chain = ChunkSeq::new[u64]();
+    let mut chain = take_vector[u64](inout matcher.scratch.words);
     let mut at = log;
     loop {
         if at == NONE {
@@ -1010,7 +1023,7 @@ fn collect(
     }
     // Captures in name order.
     let num_caps = cap_count(in matcher);
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = take_vector[u64](inout matcher.scratch.words);
     for cap_index in 0..num_caps {
         let mut slot = order.len();
         order.push(cap_index);
@@ -1053,7 +1066,7 @@ fn collect(
         );
         r#out.push(cap_at(in matcher, cap, 3));
         // Values oldest first.
-        let mut vals = ChunkSeq::new[u64]();
+        let mut vals = take_vector[u64](inout matcher.scratch.words);
         let mut val_link = chain.len();
         loop {
             if val_link == 0 {
@@ -1078,9 +1091,10 @@ fn collect(
                 r#out.push(w64(in matcher.index_pool, add(idx_first, j)));
             }
         }
+        return_vector[u64](inout matcher.scratch.words, sink vals);
         // Extents: the oldest record of each index vector wins (Rust walks
         // newest first and overwrites), sorted by index vector.
-        let mut ext = ChunkSeq::new[u64]();
+        let mut ext = take_vector[u64](inout matcher.scratch.words);
         let mut ext_link = chain.len();
         loop {
             if ext_link == 0 {
@@ -1151,7 +1165,10 @@ fn collect(
             }
             r#out.push(rec_at(in matcher, event, 5));
         }
+        return_vector[u64](inout matcher.scratch.words, sink ext);
     }
+    return_vector[u64](inout matcher.scratch.words, sink chain);
+    return_vector[u64](inout matcher.scratch.words, sink order);
     true
 }
 
@@ -1224,7 +1241,7 @@ pub fn match_rule_encoded(
     {
         limit = sub(limit, 1);
     }
-    let mut frames = ChunkSeq::new[u64]();
+    let mut frames = take_vector[u64](inout matcher.scratch.words);
     push_state(inout matcher, 0, 0, NONE, NONE, 0, 0, in frames, 0);
     loop {
         let top = matcher.stack.len() / TD;
@@ -1232,20 +1249,20 @@ pub fn match_rule_encoded(
             break;
         }
         let at = sub(top, 1);
-        let mut pc = w64(in matcher.stack, add(wrapping_mul(at, TD), 0));
-        let mut pos = w64(in matcher.stack, add(wrapping_mul(at, TD), 1));
-        let mut log = w64(in matcher.stack, add(wrapping_mul(at, TD), 2));
-        let pending_pc = w64(in matcher.stack, add(wrapping_mul(at, TD), 3));
-        let pending_start = w64(in matcher.stack, add(wrapping_mul(at, TD), 4));
-        let pending_end = w64(in matcher.stack, add(wrapping_mul(at, TD), 5));
-        let frame_first = w64(in matcher.stack, add(wrapping_mul(at, TD), 6));
-        let frame_len = w64(in matcher.stack, add(wrapping_mul(at, TD), 7));
+        let mut pc = w64(in matcher.stack, add(at *% TD, 0));
+        let mut pos = w64(in matcher.stack, add(at *% TD, 1));
+        let mut log = w64(in matcher.stack, add(at *% TD, 2));
+        let pending_pc = w64(in matcher.stack, add(at *% TD, 3));
+        let pending_start = w64(in matcher.stack, add(at *% TD, 4));
+        let pending_end = w64(in matcher.stack, add(at *% TD, 5));
+        let frame_first = w64(in matcher.stack, add(at *% TD, 6));
+        let frame_len = w64(in matcher.stack, add(at *% TD, 7));
         frames.clear();
-        for j in 0..wrapping_mul(frame_len, 3) {
+        for j in 0..(frame_len *% 3) {
             frames.push(w64(in matcher.frame_pool, add(frame_first, j)));
         }
         matcher.frame_pool.truncate(frame_first);
-        matcher.stack.truncate(wrapping_mul(at, TD));
+        matcher.stack.truncate(at *% TD);
         if pending_pc != NONE {
             let cap = op_a(in matcher, pending_pc);
             let sequence = op_b(in matcher, pending_pc) == 1;
@@ -1259,7 +1276,7 @@ pub fn match_rule_encoded(
                 inout matcher
             );
             if validity == 3 {
-                let mut text = ChunkSeq::new[u8]();
+                let mut text = take_vector[u8](inout matcher.scratch.bytes);
                 text.extend(in "unknown sugar hole sort `".as_bytes());
                 let sort = cap_at(in matcher, cap, 1);
                 for j in tok_s(in pattern_toks, sort)..tok_e(in pattern_toks, sort) {
@@ -1267,6 +1284,7 @@ pub fn match_rule_encoded(
                 }
                 text.push(96);
                 fail(inout matcher, in text.as_slice());
+                return_vector[u8](inout matcher.scratch.bytes, sink text);
                 return refused(in matcher);
             }
             if validity == 2 {
@@ -1460,8 +1478,8 @@ pub fn match_rule_encoded(
             } else {
                 // Next: `a` is the repetition's op, `b` its separator.
                 let top_frame = sub(frame_count, 1);
-                let index = w64(in frames, add(wrapping_mul(top_frame, 3), 1));
-                let frame_start = w64(in frames, add(wrapping_mul(top_frame, 3), 2));
+                let index = w64(in frames, add(top_frame *% 3, 1));
+                let frame_start = w64(in frames, add(top_frame *% 3, 2));
                 if pos == frame_start {
                     break;
                 }
@@ -1492,12 +1510,13 @@ pub fn match_rule_encoded(
                 if pos == limit {
                     break;
                 }
-                frames.try_set(add(wrapping_mul(top_frame, 3), 1), count);
-                frames.try_set(add(wrapping_mul(top_frame, 3), 2), pos);
+                frames.try_set(add(top_frame *% 3, 1), count);
+                frames.try_set(add(top_frame *% 3, 2), pos);
                 pc = inc(a);
             }
         }
     }
+    return_vector[u64](inout matcher.scratch.words, sink frames);
     no_match(in matcher)
 }
 
@@ -1522,7 +1541,7 @@ pub fn match_bootstrap_scalar_encoded(
     }
     let mut i: u64 = 0;
     let mut j: u64 = 0;
-    let mut names = ChunkSeq::new[u64]();
+    let mut names = take_vector[u64](inout matcher.scratch.words);
     let mut r#out = ChunkSeq::new[u64]();
     r#out.push(MATCH_FOUND);
     r#out.push(work);
@@ -1613,12 +1632,13 @@ pub fn match_bootstrap_scalar_encoded(
             wrapped.push(b8(in invocation, n));
         }
         wrapped.extend(in suffix);
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = take_vector[u8](inout matcher.scratch.bytes);
         let status = surface_fragment_status(in wrapped.as_slice(), inout message);
         if status == 2 {
             fail(inout matcher, in message.as_slice());
             return refused(in matcher);
         }
+        return_vector[u8](inout matcher.scratch.bytes, sink message);
         if status != 0 {
             return no_match(in matcher);
         }
@@ -1649,6 +1669,7 @@ pub fn match_bootstrap_scalar_encoded(
     }
     r#out.try_set(1, matcher.work);
     r#out.try_set(2, names.len());
+    return_vector[u64](inout matcher.scratch.words, sink names);
     r#out
 }
 

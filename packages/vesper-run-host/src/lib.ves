@@ -15,7 +15,7 @@
 //   and the buffers C may write are copied back;
 // - a `CStr` or `CWStr` result is copied from the address the function returned.
 //
-// `evaluate_with_host` drives the evaluator: it steps it until it finishes,
+// `HostState::evaluate` drives the evaluator: it steps it until it finishes,
 // fails, is declined, or reaches a library's operation.
 
 use @vesper/check-data::util::{add, inc, u64_at, u8_at};
@@ -78,6 +78,9 @@ pub struct HostState {
     paths: Strings,
     symbols: Strings,
     addresses: ChunkSeq[u64],
+    // Reuse the address table across foreign calls. The buffers themselves
+    // live for one call and are released before control returns to Vesper.
+    buffers: ChunkSeq[u64],
     search: Strings,
     checked_object_providers: bool,
 }
@@ -89,6 +92,7 @@ pub fn host_new() -> HostState {
         paths: strings_new(),
         symbols: strings_new(),
         addresses: ChunkSeq::new[u64](),
+        buffers: ChunkSeq::new[u64](),
         search: strings_new(),
         checked_object_providers: false,
     }
@@ -104,7 +108,7 @@ pub fn jit_host_new() -> HostState {
 }
 
 // A directory `--link-search` names, tried before the system's path.
-pub fn add_search_dir(inout host: HostState, in dir: Slice[u8]) {
+pub fn add_search_dir(inout host.{search}: HostState, in dir: Slice[u8]) {
     host.search.push(in dir);
 }
 
@@ -353,7 +357,7 @@ fn listed(in name: Slice[u8], in list: Str) -> bool {
     let mut start: u64 = 0;
     for i in 0..inc(bytes.len()) {
         if i == bytes.len() || u8_at_slice(in bytes, i) == SPACE {
-            if wrapping_sub(i, start) == name.len() && bytes[start..i].eq(in name) {
+            if (i -% start) == name.len() && bytes[start..i].eq(in name) {
                 return true;
             }
             start = inc(i);
@@ -369,7 +373,7 @@ fn u8_at_slice(in bytes: Slice[u8], i: u64) -> u8 {
 // `<dir>/lib<name>.so`, or without the directory.
 fn library_path(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if dir.len() != 0 {
+    if !dir.is_empty() {
         path.extend(in dir);
         path.push(SLASH);
     }
@@ -386,7 +390,7 @@ fn library_path(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
 // The handle `dlsym` looks symbols of the library of link name `name` up
 // in, or the loader's reason.
 fn open_library(
-    inout host: HostState,
+    inout host.{handles, names, paths, search}: HostState,
     in name: Slice[u8]
 ) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
     let linked = if RunHost::DARWIN != 0 {
@@ -445,12 +449,12 @@ fn open_library(
                 let _ = RunHost::read_bytes(address, inout reason.as_slice_mut());
             }
         }
-        if tried.len() != 0 {
+        if !tried.is_empty() {
             tried.extend(in "; ".as_bytes());
         }
         tried.extend(in candidates.data[from..to]);
         tried.extend(in ": ".as_bytes());
-        if reason.len() == 0 {
+        if reason.is_empty() {
             tried.extend(in "dlopen failed".as_bytes());
         } else {
             tried.extend(in reason.as_slice());
@@ -561,18 +565,19 @@ fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi
 
 // Copies `data` into fresh C memory: its address, or 0.
 fn to_c(in data: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
-    let size = if data.len() == 0 { 1 } else { data.len() };
+    let size = if data.is_empty() { 1 } else { data.len() };
     let address = RunHost::malloc(size);
-    if address != 0 && data.len() != 0 {
+    if address != 0 && !data.is_empty() {
         let _ = RunHost::write_bytes(address, in data);
     }
     address
 }
 
-fn free_buffers(in addresses: ChunkSeq[u64]) eff [Ffi[RunHost]] {
+fn free_buffers(inout addresses: ChunkSeq[u64]) eff [Ffi[RunHost]] {
     for i in 0..addresses.len() {
         RunHost::free(u64_at(in addresses, i));
     }
+    addresses.clear();
 }
 
 // POSIX hosts supported here use little-endian 64-bit pointers. The byte
@@ -607,7 +612,7 @@ fn prepare_lists(in call: ForeignCall, inout addresses: ChunkSeq[u64]) -> bool e
         if base == 0 || end <= start || end > call.buf_data.len() {
             return false;
         }
-        let pointers = string_pointers(base, in call.buf_data[start..wrapping_sub(end, 1)]);
+        let pointers = string_pointers(base, in call.buf_data[start..(end -% 1)]);
         let array = to_c(in pointers.as_slice());
         if array == 0 {
             return false;
@@ -634,7 +639,7 @@ fn copy_wide_string(address: u64, inout text: ChunkSeq[u8]) -> bool eff [Ffi[Run
             return true;
         }
         text.extend(in bytes.as_slice());
-        at = wrapping_add(at, UTF16_UNIT_BYTES);
+        at = at +% UTF16_UNIT_BYTES;
         if at == 0 {
             return false;
         }
@@ -682,45 +687,48 @@ fn host_call(
         }
     }
     // The buffers' C copies, and the words with their addresses.
-    let mut addresses: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..call.buf_starts.len() {
         let address = to_c(
             in call.buf_data[u64_at(in call.buf_starts, i)..u64_at(in call.buf_ends, i)]
         );
         if address == 0 {
-            free_buffers(in addresses);
+            free_buffers(inout host.buffers);
             why.extend(in "run: could not allocate a foreign argument buffer".as_bytes());
             return why;
         }
-        addresses.push(address);
+        host.buffers.push(address);
     }
-    if !prepare_lists(in call, inout addresses) {
-        free_buffers(in addresses);
+    if !prepare_lists(in call, inout host.buffers) {
+        free_buffers(inout host.buffers);
         why.extend(in "run: could not allocate a foreign argument buffer".as_bytes());
         return why;
     }
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // push_address reserved a zero word for each buffer. Fill these slots
+    // only for the duration of the call so the evaluator keeps no C pointers.
     for i in 0..call.words.len() {
         let buffer = u64_at(in call.word_bufs, i);
-        if buffer == NONE_BUFFER {
-            words.push(u64_at(in call.words, i));
-        } else {
-            words.push(u64_at(in addresses, buffer));
+        if buffer != NONE_BUFFER {
+            let _ = call.words.try_set(i, u64_at(in host.buffers, buffer));
         }
     }
     let mut first: u64 = 0;
     if indirect {
-        callee = word(in words.as_slice(), 0);
+        callee = word(in call.words.as_slice(), 0);
         first = 1;
     }
-    let count = wrapping_sub(words.len(), first);
+    let count = call.words.len() -% first;
     let result = call_words(
         count,
         handle,
         callee,
         in symbol.as_slice(),
-        in words[first..words.len()]
+        in call.words[first..call.words.len()]
     );
+    for i in 0..call.words.len() {
+        if u64_at(in call.word_bufs, i) != NONE_BUFFER {
+            let _ = call.words.try_set(i, 0);
+        }
+    }
     match result {
         Option::Some((raw, os_error)) => {
             call.raw = raw;
@@ -736,22 +744,19 @@ fn host_call(
     }
     // C's writes go back to the buffers. Copy borrowed strings before
     // freeing any buffers the result can point into.
-    if why.len() == 0 {
+    if why.is_empty() {
         for i in 0..call.buf_starts.len() {
-            let written = match call.buf_written.try_get(i) {
-                Option::Some(w) => w,
-                Option::None => false,
-            };
+            let written = call.buf_written.try_get(i).unwrap_or(false);
             if !written {
                 continue;
             }
             let start = u64_at(in call.buf_starts, i);
             let end = u64_at(in call.buf_ends, i);
             if end != start {
-                let size = wrapping_sub(end, start);
+                let size = end -% start;
                 let mut back: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 back.resize(size, 0);
-                let _ = RunHost::read_bytes(u64_at(in addresses, i), inout back.as_slice_mut());
+                let _ = RunHost::read_bytes(u64_at(in host.buffers, i), inout back.as_slice_mut());
                 for k in 0..size {
                     let ok = call.buf_data.try_set(add(start, k), u8_at(in back, k));
                 }
@@ -772,7 +777,7 @@ fn host_call(
             }
         }
     }
-    free_buffers(in addresses);
+    free_buffers(inout host.buffers);
     why
 }
 
@@ -785,58 +790,60 @@ const NONE_BUFFER: u64 = 18446744073709551615;
 // Runs the entry of `bytes` (`@vesper/run`'s input) over `libraries` (the
 // descriptors' words), answering every operation of a library through the
 // host: the status and the text of `evaluate`.
-pub fn evaluate_with_host(
-    in bytes: Slice[u8],
-    in libraries: Slice[u64],
-    inout host: HostState
-) -> RunOutput eff [Ffi[RunHost]] {
-    let mut machine = begin_foreign(in bytes, in libraries);
-    if host.checked_object_providers && !machine.declined && !machine.failed {
-        let why = bind_libraries(inout host, in machine);
-        if why.len() != 0 {
-            fail_foreign(inout machine, in why);
-        }
-    }
-    loop {
-        if machine.failed || machine.declined {
-            break;
-        }
-        let stop = run_foreign(inout machine);
-        if stop != STOP_CALL {
-            break;
-        }
-        let mut call = take_foreign_call(inout machine);
-        if machine.failed || machine.declined {
-            break;
-        }
-        if !call.refused {
-            let why = host_call(inout host, in machine, inout call);
-            if why.len() != 0 {
+impl HostState {
+    pub fn evaluate(
+        inout self,
+        in bytes: Slice[u8],
+        in libraries: Slice[u64]
+    ) -> RunOutput eff [Ffi[RunHost]] {
+        let mut machine = begin_foreign(in bytes, in libraries);
+        if self.checked_object_providers && !machine.declined && !machine.failed {
+            let why = bind_libraries(inout self, in machine);
+            if !why.is_empty() {
                 fail_foreign(inout machine, in why);
+            }
+        }
+        loop {
+            if machine.failed || machine.declined {
+                break;
+            }
+            let stop = run_foreign(inout machine);
+            if stop != STOP_CALL {
+                break;
+            }
+            let mut call = take_foreign_call(inout machine);
+            if machine.failed || machine.declined {
+                break;
+            }
+            if !call.refused {
+                let why = host_call(inout self, in machine, inout call);
+                if !why.is_empty() {
+                    fail_foreign(inout machine, in why);
+                    break;
+                }
+            }
+            answer_foreign_call(inout machine, in call);
+            if machine.failed || machine.declined {
                 break;
             }
         }
-        answer_foreign_call(inout machine, in call);
-        if machine.failed || machine.declined {
-            break;
+        let status = if machine.declined {
+            RUN_DECLINED
+        } else if machine.failed {
+            RUN_ERROR
+        } else {
+            RUN_OK
+        };
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if status == RUN_ERROR {
+            // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
+            // `Codegen: <text>`.
+            message.extend(in ERROR_PREFIX.as_bytes());
         }
+        let text = foreign_message(in machine);
+        message.extend(in text.as_slice());
+        RunOutput { status, message }
     }
-    let status = if machine.declined {
-        RUN_DECLINED
-    } else if machine.failed {
-        RUN_ERROR
-    } else {
-        RUN_OK
-    };
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if status == RUN_ERROR {
-        // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
-        // `Codegen: <text>`.
-        message.extend(in ERROR_PREFIX.as_bytes());
-    }
-    let text = foreign_message(in machine);
-    message.extend(in text.as_slice());
-    RunOutput { status: status, message: message }
 }
 
 const STDOUT_FD: i32 = 1;
@@ -844,28 +851,30 @@ const STDERR_FD: i32 = 2;
 // `fflush`'s null stream: every open output stream.
 const ALL_STREAMS: u64 = 0;
 
-// `evaluate_with_host` with the process's standard output pointing at its
-// standard error for the run, so what a test's libraries print cannot mix
-// with a report on stdout (#7964). The descriptor is put back afterwards.
-pub fn evaluate_with_host_stdout_aside(
-    in bytes: Slice[u8],
-    in libraries: Slice[u64],
-    inout host: HostState
-) -> RunOutput eff [Ffi[RunHost]] {
-    let saved = RunHost::dup(STDOUT_FD);
-    if saved < 0 {
-        return evaluate_with_host(in bytes, in libraries, inout host);
+impl HostState {
+    // `HostState::evaluate` with the process's standard output pointing at its
+    // standard error for the run, so what a test's libraries print cannot mix
+    // with a report on stdout (#7964). The descriptor is put back afterwards.
+    pub fn evaluate_stdout_aside(
+        inout self,
+        in bytes: Slice[u8],
+        in libraries: Slice[u64]
+    ) -> RunOutput eff [Ffi[RunHost]] {
+        let saved = RunHost::dup(STDOUT_FD);
+        if saved < 0 {
+            return self.evaluate(in bytes, in libraries);
+        }
+        // Whatever libc buffered so far belongs to the real stdout.
+        let _ = RunHost::fflush(ALL_STREAMS);
+        let _ = RunHost::dup2(STDERR_FD, STDOUT_FD);
+        let answer = self.evaluate(in bytes, in libraries);
+        // `puts` and `printf` buffer when stdout is a pipe: flush them into
+        // stderr before stdout is put back.
+        let _ = RunHost::fflush(ALL_STREAMS);
+        let _ = RunHost::dup2(saved, STDOUT_FD);
+        let _ = RunHost::close(saved);
+        answer
     }
-    // Whatever libc buffered so far belongs to the real stdout.
-    let _ = RunHost::fflush(ALL_STREAMS);
-    let _ = RunHost::dup2(STDERR_FD, STDOUT_FD);
-    let answer = evaluate_with_host(in bytes, in libraries, inout host);
-    // `puts` and `printf` buffer when stdout is a pipe: flush them into
-    // stderr before stdout is put back.
-    let _ = RunHost::fflush(ALL_STREAMS);
-    let _ = RunHost::dup2(saved, STDOUT_FD);
-    let _ = RunHost::close(saved);
-    answer
 }
 
 test {

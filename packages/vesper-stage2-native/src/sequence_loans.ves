@@ -119,7 +119,7 @@ fn endpoint(
     block: BlockRow,
     before: u64,
     dest: u64,
-    in exact: ChunkSeq[KnownLength]
+    in exact: Slice[KnownLength]
 ) -> Option[u64] {
     let mut value = dest;
     let mut limit = before;
@@ -128,7 +128,7 @@ fn endpoint(
         let mut at = limit;
         let mut found = false;
         while at > block.i0 {
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
             let inst = low.program.inst(at);
             if w(inst.dest) != value {
                 continue;
@@ -175,24 +175,24 @@ pub fn proven_range(
     in exact: ChunkSeq[KnownLength]
 ) -> Option[StaticRange] {
     let lo = match sequence_argument(in low, inst, 1) {
-        Option::Some(arg) => endpoint(in low, block, before, arg.value, in exact),
+        Option::Some(arg) => endpoint(in low, block, before, arg.value, in exact.as_slice()),
         Option::None => return Option::None,
     };
     let hi = match sequence_argument(in low, inst, 2) {
-        Option::Some(arg) => endpoint(in low, block, before, arg.value, in exact),
+        Option::Some(arg) => endpoint(in low, block, before, arg.value, in exact.as_slice()),
         Option::None => return Option::None,
     };
     if let Option::Some(start) = lo {
         if let Option::Some(end) = hi {
             if start <= end {
-                return Option::Some(StaticRange { start: start, end: end });
+                return Option::Some(StaticRange { start, end });
             }
         }
     }
     Option::None
 }
 
-fn includes(in values: ChunkSeq[u64], value: u64) -> bool {
+fn includes(in values: Slice[u64], value: u64) -> bool {
     for i in 0..values.len() {
         if values.try_get(i) == Option::Some(value) {
             return true;
@@ -201,11 +201,18 @@ fn includes(in values: ChunkSeq[u64], value: u64) -> bool {
     false
 }
 
-pub fn mutable_slice_loan(in low: L, f: FnR, row: FnRow, name: u32, ty: u32) -> bool {
+pub fn mutable_slice_loan(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    name: u32,
+    ty: u32,
+    inout values: ChunkSeq[u64]
+) -> bool {
     if f.effects != low.ctx.types.empty_row || f.ext_count != 0 {
         return false;
     }
-    let mut values = ChunkSeq::new[u64]();
+    values.clear();
     for b in 0..row.bc {
         let block = low.program.block(add(row.b0, b));
         for i in block.i0..add(block.i0, block.ic) {
@@ -234,7 +241,7 @@ pub fn mutable_slice_loan(in low: L, f: FnR, row: FnRow, name: u32, ty: u32) -> 
             for at in inst.a..add(inst.a, inst.n) {
                 let tag = low.program.tag(at);
                 let word = low.program.op(at);
-                if ((tag == Tag::Value && includes(in values, word))
+                if ((tag == Tag::Value && includes(in values.as_slice(), word))
                     || (tag == Tag::Name && word == w(name))
                     || (tag == Tag::OptName && word == inc(w(name))))
                     && !loan_operand(in low, inst, at, name, ty, in values)
@@ -244,7 +251,9 @@ pub fn mutable_slice_loan(in low: L, f: FnR, row: FnRow, name: u32, ty: u32) -> 
             }
         }
         for at in block.ta..add(block.ta, block.tn) {
-            if low.program.tag(at) == Tag::Value && includes(in values, low.program.op(at)) {
+            if low.program.tag(at) == Tag::Value
+                && includes(in values.as_slice(), low.program.op(at))
+            {
                 return false;
             }
         }
@@ -280,7 +289,7 @@ fn loan_operand(
                 && p.ty == ty
                 && p.pass != TyPass::Sink
                 && low.program.op(arg) == widen_u64(p.pass)
-                && includes(in values, low.program.op(add(arg, ARGUMENT_VALUE)))
+                && includes(in values.as_slice(), low.program.op(add(arg, ARGUMENT_VALUE)))
                 && argument_root(in low, arg) == name
                 && low.program.path(low.program.op(add(arg, ARGUMENT_PATH))).n == 0
             {
@@ -301,7 +310,7 @@ fn loan_operand(
         return false;
     }
     if let Option::Some(arg) = sequence_argument(in low, inst, 0) {
-        return includes(in values, arg.value)
+        return includes(in values.as_slice(), arg.value)
             && arg.root == inc(w(name))
             && low.program.path(arg.path).n == 0;
     }
@@ -381,7 +390,7 @@ pub fn disjoint_view_call(
                 Option::Some(range) => range,
                 Option::None => return false,
             };
-            CallLoan { owner: range.owner, range: Option::Some(range.range), writable: writable }
+            CallLoan { owner: range.owner, range: Option::Some(range.range), writable }
         } else {
             let mut formal = false;
             for j in 0..caller.param_count {
@@ -393,7 +402,7 @@ pub fn disjoint_view_call(
             if !formal || !formal_read(in low, row, value, root, p.pass) {
                 return false;
             }
-            CallLoan { owner: root, range: Option::None, writable: writable }
+            CallLoan { owner: root, range: Option::None, writable }
         };
         for j in 0..loans.len() {
             if let Option::Some(other) = loans.try_get(j) {

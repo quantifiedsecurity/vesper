@@ -9,7 +9,7 @@ use self::{
     UnpackedFields
 };
 use self::int::{inc, min64, sat_add, word, byte, remove_word};
-use self::varint::{vput, put_record};
+use self::varint::{vput, put_varint_record};
 use self::frame::{goaway_type, settings_write};
 use self::priority::{priority_default, priority_parse_value, schedule_into};
 use self::encoder::{enc_on_decoder_stream, enc_apply_peer_settings};
@@ -71,9 +71,9 @@ pub fn conn_core_new(cfg: H3ConfigAbi, server: bool) -> ConnCore {
         Option::None => false,
     };
     ConnCore {
-        cfg: cfg,
+        cfg,
         sent_settings: s,
-        server: server,
+        server,
         next_peer_bidi: 0,
         unparsed: ChunkSeq::new[u64](),
         sess: session_table_new(),
@@ -173,7 +173,7 @@ pub fn connection_error_code(e: ConnectionError) -> u64 {
     }
 }
 
-pub fn core_fail(inout c: ConnCore, e: ConnectionError) {
+pub fn core_fail(inout c.{cmd, error}: ConnCore, e: ConnectionError) {
     match c.error {
         Option::Some(_) => {}
         Option::None => {
@@ -183,7 +183,22 @@ pub fn core_fail(inout c: ConnCore, e: ConnectionError) {
     }
 }
 
-pub fn core_open_local_push(inout c: ConnCore, id: u64, has_dgram: bool) -> bool {
+pub fn core_open_local_push(
+    inout c.{
+        has_local,
+        local_control,
+        local_decoder,
+        local_encoder,
+        opening,
+        r#out,
+        pool,
+        scratch,
+        sent_settings,
+        cfg.settings
+    }: ConnCore,
+    id: u64,
+    has_dgram: bool
+) -> bool {
     if c.has_local {
         return true;
     }
@@ -219,7 +234,10 @@ pub fn core_open_local_push(inout c: ConnCore, id: u64, has_dgram: bool) -> bool
     true
 }
 
-pub fn core_queue_control(inout c: ConnCore, in bytes: Slice[u8]) -> bool {
+pub fn core_queue_control(
+    inout c.{r#out, pool, has_local, local_control}: ConnCore,
+    in bytes: Slice[u8]
+) -> bool {
     if !c.has_local {
         return false;
     }
@@ -227,14 +245,15 @@ pub fn core_queue_control(inout c: ConnCore, in bytes: Slice[u8]) -> bool {
     true
 }
 
-pub fn core_send_goaway(inout c: ConnCore, id: u64) {
+pub fn core_send_goaway(
+    inout c.{r#out, pool, scratch, has_local, local_control}: ConnCore,
+    id: u64
+) {
     if !c.has_local {
         return;
     }
-    let mut payload = ChunkSeq::new[u8]();
-    let _ok1 = vput(inout payload, id);
     c.scratch.clear();
-    let _ok2 = put_record(inout c.scratch, goaway_type(), in payload.as_slice());
+    let _ok = put_varint_record(inout c.scratch, goaway_type(), id);
     out_queue(inout c.r#out, inout c.pool, c.local_control, in c.scratch.as_slice());
 }
 
@@ -250,7 +269,7 @@ pub fn core_priority(in c: ConnCore, id: u64) -> Priority {
     }
 }
 
-fn set_priority(inout c: ConnCore, id: u64, p: Priority) {
+fn set_priority(inout c.{prio_id, prio_inc, prio_urg}: ConnCore, id: u64, p: Priority) {
     let f = bsearch_u64(in c.prio_id.as_slice(), id);
     let inc_u64 = if p.incremental { 1 } else { 0 };
     if f.found {
@@ -263,7 +282,10 @@ fn set_priority(inout c: ConnCore, id: u64, p: Priority) {
     }
 }
 
-pub fn core_forget_priority(inout c: ConnCore, id: u64) {
+pub fn core_forget_priority(
+    inout c.{hint_id, hint_inc, hint_urg, prio_id, prio_inc, prio_upd, prio_urg}: ConnCore,
+    id: u64
+) {
     let fp = bsearch_u64(in c.prio_id.as_slice(), id);
     if fp.found {
         remove_word(inout c.prio_id, fp.idx);
@@ -285,7 +307,7 @@ fn slice_eq_priority(in b: Slice[u8], lo: u64, nlen: u64) -> bool {
     }
     let target = "priority".as_bytes();
     for i in 0..8 {
-        if byte(in b, wrapping_add(lo, i)) != byte(in target, i) {
+        if byte(in b, lo +% i) != byte(in target, i) {
             return false;
         }
     }
@@ -295,7 +317,7 @@ fn slice_eq_priority(in b: Slice[u8], lo: u64, nlen: u64) -> bool {
 // Extracts `priority` field values from a decoded field section (`meta` holds
 // `[name_len, value_len, sensitive]`).
 pub fn core_header_priority(
-    inout c: ConnCore,
+    inout c.{prio_id, prio_inc, prio_urg, scratch, prio_upd}: ConnCore,
     id: u64,
     in bytes: Slice[u8],
     in meta: Slice[u64],
@@ -309,7 +331,7 @@ pub fn core_header_priority(
     c.scratch.clear();
     let mut at = byte_start;
     for k in 0..count {
-        let m = wrapping_mul(wrapping_add(meta_start, k), 3);
+        let m = (meta_start +% k) *% 3;
         let nl = word(in meta, m);
         let vl = word(in meta, inc(m));
         if slice_eq_priority(in bytes, at, nl) {
@@ -317,10 +339,10 @@ pub fn core_header_priority(
                 c.scratch.push(ASCII_COMMA);
                 c.scratch.push(ASCII_SPACE);
             }
-            let vlo = wrapping_add(at, nl);
-            c.scratch.extend(in bytes[vlo..wrapping_add(vlo, vl)]);
+            let vlo = at +% nl;
+            c.scratch.extend(in bytes[vlo..(vlo +% vl)]);
         }
-        at = wrapping_add(at, wrapping_add(nl, vl));
+        at = at +% (nl +% vl);
     }
     if c.scratch.len() > 0 {
         let p = priority_parse_value(in c.scratch.as_slice());
@@ -328,28 +350,31 @@ pub fn core_header_priority(
     }
 }
 
-fn harvest_unblocked(inout c: ConnCore, inout dec: DecoderCore) {
+fn harvest_unblocked(
+    inout c.{unb_boff, unb_bytes, unb_count, unb_kind, unb_meta, unb_moff, unb_stream}: ConnCore,
+    inout dec.{sec.bytes, sec.fields, sec.heads}: DecoderCore
+) {
     let n = dec.sec.heads.len() / 4;
     let mut at: u64 = 0;
     let mut field_at: u64 = 0;
     for i in 0..n {
-        let hbase = wrapping_mul(i, 4);
+        let hbase = i *% 4;
         let kind = word(in dec.sec.heads.as_slice(), hbase);
         let stream_id = word(in dec.sec.heads.as_slice(), inc(hbase));
-        let count = word(in dec.sec.heads.as_slice(), wrapping_add(hbase, 3));
+        let count = word(in dec.sec.heads.as_slice(), hbase +% 3);
         if kind == 0 {
             let boff = c.unb_bytes.len();
             let moff = c.unb_meta.len() / 3;
             let mut cur = at;
             for k in 0..count {
-                let m = wrapping_mul(wrapping_add(field_at, k), 3);
+                let m = (field_at +% k) *% 3;
                 let nl = word(in dec.sec.fields.as_slice(), m);
                 let vl = word(in dec.sec.fields.as_slice(), inc(m));
-                let sens = word(in dec.sec.fields.as_slice(), wrapping_add(m, 2));
+                let sens = word(in dec.sec.fields.as_slice(), m +% 2);
                 c.unb_meta.push(nl);
                 c.unb_meta.push(vl);
                 c.unb_meta.push(sens);
-                cur = wrapping_add(cur, wrapping_add(nl, vl));
+                cur = cur +% (nl +% vl);
             }
             c.unb_bytes.extend(in dec.sec.bytes[at..cur]);
             c.unb_kind.push(0);
@@ -358,7 +383,7 @@ fn harvest_unblocked(inout c: ConnCore, inout dec: DecoderCore) {
             c.unb_boff.push(boff);
             c.unb_moff.push(moff);
             at = cur;
-            field_at = wrapping_add(field_at, count);
+            field_at = field_at +% count;
         } else if kind == 1 {
             c.unb_kind.push(1);
             c.unb_stream.push(stream_id);
@@ -372,7 +397,11 @@ fn harvest_unblocked(inout c: ConnCore, inout dec: DecoderCore) {
     dec.sec.bytes.clear();
 }
 
-pub fn core_cancel_stream(inout c: ConnCore, inout dec: DecoderCore, stream_id: u64) {
+pub fn core_cancel_stream(
+    inout c.{unb_kind, unb_stream}: ConnCore,
+    inout dec: DecoderCore,
+    stream_id: u64
+) {
     dec_cancel_stream(inout dec, stream_id);
     dec.sec.heads.clear();
     dec.sec.fields.clear();
@@ -395,29 +424,57 @@ pub fn build_msg_meta(
     r#out.clear();
     let mut cur: u64 = 0;
     for k in 0..count {
-        let m = wrapping_mul(wrapping_add(meta_start, k), 3);
+        let m = (meta_start +% k) *% 3;
         let nl = word(in meta, m);
         let vl = word(in meta, inc(m));
         r#out.push(nl);
         r#out.push(vl);
         r#out.push(cur);
-        cur = wrapping_add(cur, wrapping_add(nl, vl));
+        cur = cur +% (nl +% vl);
     }
 }
 
 pub fn sec_total_bytes(in meta: Slice[u64], meta_start: u64, count: u64) -> u64 {
     let mut total: u64 = 0;
     for k in 0..count {
-        let m = wrapping_mul(wrapping_add(meta_start, k), 3);
+        let m = (meta_start +% k) *% 3;
         let nl = word(in meta, m);
         let vl = word(in meta, inc(m));
-        total = wrapping_add(total, wrapping_add(nl, vl));
+        total = total +% (nl +% vl);
     }
     total
 }
 
 fn run_uni_cmds(
-    inout c: ConnCore,
+    inout c.{
+        cmd,
+        goaway_received,
+        peer_settings,
+        pool,
+        prio_id,
+        prio_inc,
+        prio_upd,
+        prio_urg,
+        sev.kinds,
+        sev.words,
+        stats.priority_updates,
+        stats.unknown_frames,
+        stats.unknown_streams,
+        unb_boff,
+        unb_bytes,
+        unb_count,
+        unb_kind,
+        unb_meta,
+        unb_moff,
+        unb_stream,
+        cfg.max_concurrent_requests,
+        next_peer_bidi,
+        server,
+        sess,
+        uni.cmds,
+        uni.r#out,
+        unparsed
+    }: ConnCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -440,21 +497,21 @@ fn run_uni_cmds(
                 c.stats.unknown_frames = inc(c.stats.unknown_frames);
             }
             UniCmd::ToDecoder { at, len } => {
-                let hi = wrapping_add(at, len);
+                let hi = at +% len;
                 match dec_on_encoder_stream(inout dec, in h, in c.uni.r#out[at..hi]) {
                     Result::Ok(_) => harvest_unblocked(inout c, inout dec),
                     Result::Err(e) => return Result::Err(ConnectionError::Qpack(e)),
                 }
             }
             UniCmd::ToEncoder { at, len } => {
-                let hi = wrapping_add(at, len);
+                let hi = at +% len;
                 match enc_on_decoder_stream(inout enc, in c.uni.r#out[at..hi]) {
                     Result::Ok(_) => {}
                     Result::Err(e) => return Result::Err(ConnectionError::Qpack(e)),
                 }
             }
             UniCmd::WebTransportStream { stream_id, session, at, len } => {
-                let hi = wrapping_add(at, len);
+                let hi = at +% len;
                 let rest_q = q_push(inout c.pool, 0, in c.uni.r#out[at..hi]);
                 let gone = session_known_gone(
                     in c.sess,
@@ -492,7 +549,7 @@ fn run_uni_cmds(
             }
             UniCmd::PriorityUpdate(u) => {
                 c.stats.priority_updates = inc(c.stats.priority_updates);
-                let bound = wrapping_add(wrapping_mul(c.cfg.max_concurrent_requests, 2), 16);
+                let bound = (c.cfg.max_concurrent_requests *% 2) +% 16;
                 let f = bsearch_u64(in c.prio_id.as_slice(), u.element_id);
                 if f.found || c.prio_id.len() < bound {
                     set_priority(inout c, u.element_id, u.priority);
@@ -505,7 +562,34 @@ fn run_uni_cmds(
 }
 
 pub fn core_accept_uni(
-    inout c: ConnCore,
+    inout c.{
+        cfg.max_concurrent_requests,
+        cmd,
+        goaway_received,
+        next_peer_bidi,
+        peer_settings,
+        pool,
+        prio_id,
+        prio_inc,
+        prio_upd,
+        prio_urg,
+        server,
+        sess,
+        sev.kinds,
+        sev.words,
+        stats.priority_updates,
+        stats.unknown_frames,
+        stats.unknown_streams,
+        unb_boff,
+        unb_bytes,
+        unb_count,
+        unb_kind,
+        unb_meta,
+        unb_moff,
+        unb_stream,
+        uni,
+        unparsed
+    }: ConnCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -516,7 +600,7 @@ pub fn core_accept_uni(
     let _r = run_uni_cmds(inout c, inout enc, inout dec, in h);
 }
 
-pub fn core_uni_closed(inout c: ConnCore, id: u64) -> Result[Unit, ConnectionError] {
+pub fn core_uni_closed(inout c.{uni}: ConnCore, id: u64) -> Result[Unit, ConnectionError] {
     uni_clear(inout c.uni);
     match uni_closed(inout c.uni, id) {
         Result::Ok(_) => Result::Ok(()),
@@ -525,7 +609,34 @@ pub fn core_uni_closed(inout c: ConnCore, id: u64) -> Result[Unit, ConnectionErr
 }
 
 pub fn core_uni_bytes(
-    inout c: ConnCore,
+    inout c.{
+        cfg.max_concurrent_requests,
+        cmd,
+        goaway_received,
+        next_peer_bidi,
+        peer_settings,
+        pool,
+        prio_id,
+        prio_inc,
+        prio_upd,
+        prio_urg,
+        server,
+        sess,
+        sev.kinds,
+        sev.words,
+        stats.priority_updates,
+        stats.unknown_frames,
+        stats.unknown_streams,
+        unb_boff,
+        unb_bytes,
+        unb_count,
+        unb_kind,
+        unb_meta,
+        unb_moff,
+        unb_stream,
+        uni,
+        unparsed
+    }: ConnCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -565,7 +676,7 @@ fn is_critical(in c: ConnCore, id: u64) -> bool {
     c.has_local && (id == c.local_control || id == c.local_encoder || id == c.local_decoder)
 }
 
-fn hint_changed(inout c: ConnCore, id: u64, p: Priority) {
+fn hint_changed(inout c.{cmd, hint_id, hint_inc, hint_urg}: ConnCore, id: u64, p: Priority) {
     let f = bsearch_u64(in c.hint_id.as_slice(), id);
     let inc_u64 = if p.incremental { 1 } else { 0 };
     let u_u64 = widen_u64(p.urgency);
@@ -602,7 +713,11 @@ fn status_to_transport_error(status: u64, code: u64) -> TransportError {
     }
 }
 
-fn offer_stream_chunk(inout c: ConnCore, id: u64, limit: u64) -> Option[FlushStep] {
+fn offer_stream_chunk(
+    inout c.{fl_cur_id, fl_cur_limit, fl_cur_wrote, r#out.ids, r#out.q, pool}: ConnCore,
+    id: u64,
+    limit: u64
+) -> Option[FlushStep] {
     let f = bsearch_u64(in c.r#out.ids.as_slice(), id);
     if !f.found {
         return Option::None;
@@ -612,7 +727,7 @@ fn offer_stream_chunk(inout c: ConnCore, id: u64, limit: u64) -> Option[FlushSte
     if hr.len == 0 {
         return Option::None;
     }
-    let rem = wrapping_sub(limit, c.fl_cur_wrote);
+    let rem = limit -% c.fl_cur_wrote;
     if rem == 0 {
         return Option::None;
     }
@@ -671,7 +786,7 @@ fn finish_flush(inout c: ConnCore) -> FlushStep {
 
 fn group_has_queued(in c: ConnCore) -> bool {
     for k in 0..c.fl_grp_len {
-        let sid = word(in c.fl_sched.as_slice(), wrapping_add(c.fl_grp_start, k));
+        let sid = word(in c.fl_sched.as_slice(), c.fl_grp_start +% k);
         if out_queued(in c.r#out, in c.pool, sid) > 0 {
             return true;
         }
@@ -702,7 +817,7 @@ fn advance_flush(inout c: ConnCore) -> FlushStep {
                 }
                 c.fl_grp_len = word(in c.fl_sched.as_slice(), c.fl_sched_pos);
                 c.fl_grp_start = inc(c.fl_sched_pos);
-                c.fl_sched_pos = wrapping_add(c.fl_grp_start, c.fl_grp_len);
+                c.fl_sched_pos = c.fl_grp_start +% c.fl_grp_len;
                 c.fl_grp_idx = 0;
                 c.fl_grp_wrote = 0;
                 c.fl_round_wrote = 0;
@@ -737,7 +852,7 @@ fn advance_flush(inout c: ConnCore) -> FlushStep {
                 } else {
                     let id = word(
                         in c.fl_sched.as_slice(),
-                        wrapping_add(c.fl_grp_start, c.fl_grp_idx),
+                        c.fl_grp_start +% c.fl_grp_idx,
                     );
                     c.fl_grp_idx = inc(c.fl_grp_idx);
                     c.fl_cur_wrote = 0;
@@ -760,8 +875,8 @@ fn advance_flush(inout c: ConnCore) -> FlushStep {
 
 pub fn core_flush_begin(
     inout c: ConnCore,
-    inout enc: EncoderCore,
-    inout dec: DecoderCore,
+    inout enc.{r#out}: EncoderCore,
+    inout dec.{acknowledged, r#out, table.inserted}: DecoderCore,
 ) -> FlushStep {
     if c.has_local {
         if enc.r#out.len() > 0 {
@@ -775,8 +890,8 @@ pub fn core_flush_begin(
             }
         }
     }
-    c.rr = wrapping_add(c.rr, 1);
-    if c.r#out.ids.len() == 0 {
+    c.rr = c.rr +% 1;
+    if c.r#out.ids.is_empty() {
         return FlushStep::Done;
     }
 
@@ -794,7 +909,7 @@ pub fn core_flush_begin(
             c.fl_bidi.push(if p.incremental { 1 } else { 0 });
         }
     }
-    if c.fl_bidi.len() == 0 {
+    if c.fl_bidi.is_empty() {
         c.fl_sched.clear();
     } else if c.fl_bidi.len() == 3 {
         c.fl_sched.clear();
@@ -827,9 +942,9 @@ pub fn core_flush_step(inout c: ConnCore, status: u64, wrote: u64, err_code: u64
             let q = word(in c.r#out.q.as_slice(), f.idx);
             let nq = q_consume(inout c.pool, q, wrote);
             let _s = c.r#out.q.try_set(f.idx, nq);
-            c.fl_cur_wrote = wrapping_add(c.fl_cur_wrote, wrote);
-            c.fl_grp_wrote = wrapping_add(c.fl_grp_wrote, wrote);
-            c.fl_round_wrote = wrapping_add(c.fl_round_wrote, wrote);
+            c.fl_cur_wrote = c.fl_cur_wrote +% wrote;
+            c.fl_grp_wrote = c.fl_grp_wrote +% wrote;
+            c.fl_round_wrote = c.fl_round_wrote +% wrote;
             if nq != 0 && c.fl_cur_wrote < c.fl_cur_limit {
                 match offer_stream_chunk(inout c, id, c.fl_cur_limit) {
                     Option::Some(step) => return step,
@@ -859,43 +974,28 @@ pub fn push_status_ascii(inout bytes: ChunkSeq[u8], status: u16) {
     let d0 = s / 100;
     let d1 = (s / 10) % 10;
     let d2 = s % 10;
-    bytes.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), d0)));
-    bytes.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), d1)));
-    bytes.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), d2)));
+    bytes.push(wrapping_u8(widen_u64(ASCII_ZERO) +% d0));
+    bytes.push(wrapping_u8(widen_u64(ASCII_ZERO) +% d1));
+    bytes.push(wrapping_u8(widen_u64(ASCII_ZERO) +% d2));
 }
 
+const DECIMAL_RADIX: u64 = 10;
+
 pub fn push_u64_ascii(inout bytes: ChunkSeq[u8], n: u64) -> u64 {
-    if n == 0 {
-        bytes.push(ASCII_ZERO);
-        return 1;
-    }
-    let mut digits = ChunkSeq::with_capacity[u8](20);
-    let mut v = n;
-    loop {
-        if v == 0 {
-            break;
-        }
-        let d = v % 10;
-        digits.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), d)));
-        v = v / 10;
-    }
-    let len = digits.len();
-    let mut i = len;
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = wrapping_sub(i, 1);
-        bytes.push(byte(in digits.as_slice(), i));
-    }
-    len
+    let preceding = if n >= DECIMAL_RADIX {
+        push_u64_ascii(inout bytes, n / DECIMAL_RADIX)
+    } else {
+        0u64
+    };
+    bytes.push(ASCII_ZERO +% wrapping_u8(n % DECIMAL_RADIX));
+    preceding +% 1
 }
 
 // Mirrors `headers_frame_bound`: 29 + sum(21 + name.len() + value.len()).
 pub fn headers_frame_bound_meta(in meta: Slice[u64], count: u64) -> u64 {
     let mut n: u64 = 29;
     for i in 0..count {
-        let base = wrapping_mul(i, 3);
+        let base = i *% 3;
         let nl = word(in meta, base);
         let vl = word(in meta, inc(base));
         n = sat_add(n, sat_add(21, sat_add(nl, vl)));
@@ -916,14 +1016,14 @@ pub fn pack_trailers_to_pool(
     put_u64_le(inout scratch, count);
     let mut cur = byte_off;
     for k in 0..count {
-        let m = wrapping_mul(wrapping_add(meta_start, k), 3);
+        let m = (meta_start +% k) *% 3;
         let nl = word(in meta, m);
         let vl = word(in meta, inc(m));
-        let sens = word(in meta, wrapping_add(m, 2));
+        let sens = word(in meta, m +% 2);
         put_u64_le(inout scratch, nl);
         put_u64_le(inout scratch, vl);
         put_u64_le(inout scratch, sens);
-        cur = wrapping_add(cur, wrapping_add(nl, vl));
+        cur = cur +% (nl +% vl);
     }
     scratch.extend(in bytes[byte_off..cur]);
     q_push(inout pool, 0, in scratch.as_slice())
@@ -931,7 +1031,10 @@ pub fn pack_trailers_to_pool(
 
 // Unpacks trailers stored by `pack_trailers_to_pool` into `(hev.meta, hev.bytes)`
 // and returns the field count; leaves `trl_q` cleared.
-pub fn unpack_fields_to_hev(inout c: ConnCore, q: u64) -> UnpackedFields {
+pub fn unpack_fields_to_hev(
+    inout c.{hev.bytes, hev.meta, pool, scratch}: ConnCore,
+    q: u64
+) -> UnpackedFields {
     let moff = c.hev.meta.len() / 3;
     let boff = c.hev.bytes.len();
     if q == 0 {
@@ -943,17 +1046,17 @@ pub fn unpack_fields_to_hev(inout c: ConnCore, q: u64) -> UnpackedFields {
     let mut at: u64 = 8;
     for _k in 0..count {
         let nl = get_u64_le(in c.scratch.as_slice(), at);
-        let vl = get_u64_le(in c.scratch.as_slice(), wrapping_add(at, 8));
-        let sens = get_u64_le(in c.scratch.as_slice(), wrapping_add(at, 16));
+        let vl = get_u64_le(in c.scratch.as_slice(), at +% 8);
+        let sens = get_u64_le(in c.scratch.as_slice(), at +% 16);
         c.hev.meta.push(nl);
         c.hev.meta.push(vl);
         c.hev.meta.push(sens);
-        at = wrapping_add(at, 24);
+        at = at +% 24;
     }
     let slen = c.scratch.len();
     c.hev.bytes.extend(in c.scratch[at..slen]);
     UnpackedFields {
-        count: count,
+        count,
         meta_off: moff,
         byte_off: boff,
     }

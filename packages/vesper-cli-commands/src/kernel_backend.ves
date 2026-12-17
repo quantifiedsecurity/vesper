@@ -4,18 +4,18 @@ use @vesper-std/env::{current_exe_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, canonicalize_path, process_id, write_path};
 use @vesper-std/hash::blake3::{Digest, digest_hex, digest_bytes};
 use @vesper-std/process::{
-    ProcCommand, command_path, arg_bytes, capture_limit, capture, stdio, stdout_stream,
-    stderr_stream, spawn, wait_timeout, kill_tree, release, stdout, stderr, truncated
+    ProcCommand, command_path, arg_bytes, capture, stdio, stdout_stream, stderr_stream, spawn,
+    release, stdout, stderr, truncated
 };
 use @vesper/proof-audit::audit::{Au, stage_new, stage_drop};
 use super::{join, parent, push_decimal, same};
 
 const CHECKER_TIMEOUT_MILLIS: u64 = 300000;
 
-fn add_size(inout command: ProcCommand, size: u64) eff [Ffi[StdProcess]] {
+fn size_arg(size: u64) -> ChunkSeq[u8] {
     let mut arg = ChunkSeq::new[u8]();
     push_decimal(inout arg, size);
-    arg_bytes(inout command, in arg.as_slice());
+    arg
 }
 
 // A change to a staging path must never certify a different in-memory query.
@@ -26,24 +26,24 @@ fn accepted_bytes(
     in receipt: Slice[u8]
 ) -> bool eff [Ffi[StdProcess]] {
     let mut request = request;
-    let total = wrapping_add(manifest.len(), receipt.len());
+    let total = manifest.len() +% receipt.len();
     stdio(inout request, stdout_stream(), capture());
     stdio(inout request, stderr_stream(), capture());
-    capture_limit(inout request, total);
+    request.capture_limit(total);
     let mut child = match spawn(sink request) {
         Result::Ok(c) => c,
         Result::Err(_) => return false,
     };
-    let accepted = match wait_timeout(inout child, CHECKER_TIMEOUT_MILLIS) {
+    let accepted = match child.wait_timeout(CHECKER_TIMEOUT_MILLIS) {
         Result::Ok(Option::Some(status)) => status.exited && status.code == 0,
         _ => {
-            let _ = kill_tree(inout child);
+            let _ = child.kill_tree();
             false
         },
     };
     let output = stdout(in child);
     let errors: ChunkSeq[u8] = stderr(in child);
-    let clean = !truncated(in child) && errors.len() == 0;
+    let clean = !truncated(in child) && errors.is_empty();
     release(sink child);
     if !accepted || !clean || output.len() != total {
         return false;
@@ -80,7 +80,7 @@ pub fn certify(
     };
     let mut missing = false;
     let dir = parent(in exe.as_slice(), windows, inout missing);
-    if missing || dir.len() == 0 {
+    if missing || dir.is_empty() {
         return false;
     }
     let program = if windows {
@@ -115,8 +115,10 @@ pub fn certify(
         arg_bytes(inout command, in preopen.as_slice());
         arg_bytes(inout command, in checker.as_slice());
         arg_bytes(inout command, in "--echo-accepted".as_bytes());
-        add_size(inout command, manifest.len());
-        add_size(inout command, receipt.len());
+        let manifest_size = size_arg(manifest.len());
+        let receipt_size = size_arg(receipt.len());
+        arg_bytes(inout command, in manifest_size.as_slice());
+        arg_bytes(inout command, in receipt_size.as_slice());
         arg_bytes(inout command, in "obligations.json".as_bytes());
         arg_bytes(inout command, in "receipt.bin".as_bytes());
         for i in 0..pins.len() {

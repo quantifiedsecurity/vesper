@@ -11,12 +11,12 @@
 // Word `field` of entry `index` (fields: 0 deadline, 1 tick, 2 sequence,
 // 3 generation, 4 prev, 5 next, 6 list).
 fn ix(index: u64, field: u64) -> u64 {
-    wrapping_add(wrapping_mul(index, 8), field)
+    (index *% 8) +% field
 }
 
 // Word `end` of list `list` (0 head, 1 tail).
 fn lx(list: u64, end: u64) -> u64 {
-    wrapping_add(wrapping_mul(list, 2), end)
+    (list *% 2) +% end
 }
 
 struct WheelCore {
@@ -47,7 +47,7 @@ fn config_error(config: WheelConfig) -> Option[WheelConfigError] {
     if config.slot_bits < 1 || config.slot_bits > MAX_SLOT_BITS {
         return Option::Some(WheelConfigError::SlotBits(config.slot_bits));
     }
-    let span = wrapping_mul(widen_u64(config.levels), widen_u64(config.slot_bits));
+    let span = widen_u64(config.levels) *% widen_u64(config.slot_bits);
     if config.levels == 0 || span > MAX_SPAN_BITS {
         return Option::Some(WheelConfigError::Levels(config.levels));
     }
@@ -66,9 +66,9 @@ fn build_wheel(config: WheelConfig) -> WheelCore {
     let slots = shl(1, slot_bits);
     let cap = widen_u64(config.capacity);
     // cap <= max_capacity() (a u32), so cap * 8 cannot wrap.
-    let mut e: ChunkSeq[u64] = filled(wrapping_mul(cap, 8), 0);
+    let mut e: ChunkSeq[u64] = filled(cap *% 8, 0);
     for i in 0..cap {
-        let after = wrapping_add(i, 1);
+        let after = i +% 1;
         e.try_set(ix(i, 4), nil());
         if after < cap {
             e.try_set(ix(i, 5), after);
@@ -77,20 +77,20 @@ fn build_wheel(config: WheelConfig) -> WheelCore {
         }
         e.try_set(ix(i, 6), nil());
     }
-    let lists = wrapping_add(wrapping_mul(levels, slots), 2);
+    let lists = (levels *% slots) +% 2;
     let mut level_of_bit: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](64);
     for b in 0..64 {
         level_of_bit.push(min(div(b, slot_bits), levels));
     }
     WheelCore {
-        e: e,
-        l: filled(wrapping_mul(lists, 2), nil()),
+        e,
+        l: filled(lists *% 2, nil()),
         occupied: filled(levels, 0),
-        level_of_bit: level_of_bit,
+        level_of_bit,
         tick_ns: config.tick_ns,
-        slot_bits: slot_bits,
-        levels: levels,
-        slots: slots,
+        slot_bits,
+        levels,
+        slots,
         capacity: cap,
         free_head: 0,
         len: 0,
@@ -103,35 +103,35 @@ fn build_wheel(config: WheelConfig) -> WheelCore {
 
 impl WheelCore {
     fn overflow_list(in self) -> u64 {
-        wrapping_mul(self.levels, self.slots)
+        self.levels *% self.slots
     }
 
     fn ready_list(in self) -> u64 {
-        wrapping_add(wrapping_mul(self.levels, self.slots), 1)
+        (self.levels *% self.slots) +% 1
     }
 
     fn slot_mask(in self) -> u64 {
-        wrapping_sub(self.slots, 1)
+        self.slots -% 1
     }
 
     fn deadline_of(in self, index: u64) -> u64 {
-        at(in self.e, ix(index, 0))
+        at(in self.e.as_slice(), ix(index, 0))
     }
 
     fn next_of(in self, index: u64) -> u64 {
-        at(in self.e, ix(index, 5))
+        at(in self.e.as_slice(), ix(index, 5))
     }
 
     fn prev_of(in self, index: u64) -> u64 {
-        at(in self.e, ix(index, 4))
+        at(in self.e.as_slice(), ix(index, 4))
     }
 
     fn head_of(in self, list: u64) -> u64 {
-        at(in self.l, lx(list, 0))
+        at(in self.l.as_slice(), lx(list, 0))
     }
 
     fn tail_of(in self, list: u64) -> u64 {
-        at(in self.l, lx(list, 1))
+        at(in self.l.as_slice(), lx(list, 1))
     }
 
     // `(deadline, sequence)` of `a` is `<=` that of `b`.
@@ -141,7 +141,7 @@ impl WheelCore {
         if da != db {
             da < db
         } else {
-            at(in self.e, ix(a, 2)) <= at(in self.e, ix(b, 2))
+            at(in self.e.as_slice(), ix(a, 2)) <= at(in self.e.as_slice(), ix(b, 2))
         }
     }
 
@@ -154,7 +154,7 @@ impl WheelCore {
         if list < self.overflow_list() {
             let level = wrapping_shr_u64(list, wrapping_u32(self.slot_bits));
             let slot = list & self.slot_mask();
-            let bits = at(in self.occupied, level);
+            let bits = at(in self.occupied.as_slice(), level);
             self.occupied.try_set(level, bits & ~wrapping_shl_u64(1, wrapping_u32(slot)));
         }
     }
@@ -167,7 +167,9 @@ impl WheelCore {
         if index >= self.capacity {
             return Option::Some(HandleError::Foreign);
         }
-        if at(in self.e, ix(index, 6)) == nil() || at(in self.e, ix(index, 3)) != generation {
+        if at(in self.e.as_slice(), ix(index, 6)) == nil()
+            || at(in self.e.as_slice(), ix(index, 3)) != generation
+        {
             return Option::Some(HandleError::Stale);
         }
         Option::None
@@ -184,26 +186,26 @@ impl WheelCore {
         }
         let seq = self.next_seq;
         // A u64 sequence cannot be exhausted by inserts in practice.
-        self.next_seq = wrapping_add(seq, 1);
+        self.next_seq = seq +% 1;
         let tick = div(deadline_ns, self.tick_ns);
         self.free_head = self.next_of(index);
         self.e.try_set(ix(index, 0), deadline_ns);
         self.e.try_set(ix(index, 1), tick);
         self.e.try_set(ix(index, 2), seq);
-        let generation = at(in self.e, ix(index, 3));
-        self.len = wrapping_add(self.len, 1);
+        let generation = at(in self.e.as_slice(), ix(index, 3));
+        self.len = self.len +% 1;
         self.place_tick(index, tick);
         Result::Ok((index, generation))
     }
 
-    fn release(inout self, index: u64) {
-        let generation = at(in self.e, ix(index, 3));
-        self.e.try_set(ix(index, 3), wrapping_add(generation, 1));
+    fn release(inout self.{e, free_head, len}, index: u64) {
+        let generation = at(in self.e.as_slice(), ix(index, 3));
+        self.e.try_set(ix(index, 3), generation +% 1);
         self.e.try_set(ix(index, 6), nil());
         self.e.try_set(ix(index, 4), nil());
         self.e.try_set(ix(index, 5), self.free_head);
         self.free_head = index;
-        self.len = wrapping_sub(self.len, 1);
+        self.len = self.len -% 1;
     }
 
     // Move the clock to `now_ns`, opening every tick with work up to it.
@@ -232,13 +234,13 @@ impl WheelCore {
                         self.cursor = tick;
                         self.open_tick(tick);
                         // tick <= target <= MAX_TIME_NS: no overflow.
-                        self.cursor = wrapping_add(tick, 1);
+                        self.cursor = tick +% 1;
                     } else {
-                        self.cursor = wrapping_add(target, 1);
+                        self.cursor = target +% 1;
                     }
                 },
                 Option::None => {
-                    self.cursor = wrapping_add(target, 1);
+                    self.cursor = target +% 1;
                 },
             }
         }
@@ -286,7 +288,7 @@ impl WheelCore {
     fn drain(inout self) -> ChunkSeq[u64] {
         let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for index in 0..self.capacity {
-            if at(in self.e, ix(index, 6)) != nil() {
+            if at(in self.e.as_slice(), ix(index, 6)) != nil() {
                 let deadline = self.deadline_of(index);
                 self.unlink(index);
                 self.release(index);

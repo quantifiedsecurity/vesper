@@ -10,6 +10,7 @@
 // The cold outliner's `E_OUTLINE` and `E_SKIP` are not edits of one
 // function: clif_outline.ves replays them.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/clif::codes::{
     E_ALIAS, E_APPEND_DEST_ARG, E_ARGS, E_BLOCK, E_BRIF, E_CLONE, E_DETACH_RESULTS, E_END, E_FCONST,
     E_ICONST, E_INS, E_INS_BEFORE, E_JUMP, E_MEM_ADDR, E_MOVE_BEFORE, E_MOVE_INST, E_NEW_SLOT,
@@ -64,7 +65,7 @@ pub struct Reader {
     err: u64,
 }
 
-pub fn fail(inout rd: Reader, code: u64) {
+pub fn fail(inout rd.{err}: Reader, code: u64) {
     if rd.err == EDIT_APPLIED {
         rd.err = code;
     }
@@ -76,7 +77,7 @@ pub fn next(in words: Slice[u64], inout rd: Reader) -> u64 {
         return 0;
     }
     let x = words.try_get(rd.at).unwrap_or(0);
-    rd.at = wrapping_add(rd.at, 1);
+    rd.at = rd.at +% 1;
     x
 }
 
@@ -87,7 +88,7 @@ pub fn next32(in words: Slice[u64], inout rd: Reader) -> u32 {
 // `n` then `n` values.
 pub fn next_values(in words: Slice[u64], inout rd: Reader, inout r#out: ChunkSeq[u32]) {
     let n = next(in words, inout rd);
-    if n > wrapping_sub(words.len(), rd.at) {
+    if n > (words.len() -% rd.at) {
         fail(inout rd, EDIT_SHORT);
         return;
     }
@@ -106,7 +107,7 @@ fn next_block_args(in words: Slice[u64], inout rd: Reader, inout r#out: ChunkSeq
     }
 }
 
-fn expect(inout rd: Reader, got: u32, want: u32) {
+fn expect(inout rd.{err}: Reader, got: u32, want: u32) {
     if got != want {
         fail(inout rd, EDIT_MISMATCH);
     }
@@ -234,19 +235,33 @@ fn bitcast_op(mem: u64) -> u32 {
 // at the bottom of `block` or before `before`; NONE with `rd.err` set when
 // it cannot be built.
 fn build(inout f: Func, in words: Slice[u64], inout rd: Reader, block: u32, before: u32) -> u32 {
+    let mut args = take_vector[u32](inout f.work.ids);
+    let mut dests = take_vector[u32](inout f.work.ids);
+    let result = build_row(inout f, in words, inout rd, block, before, inout args, inout dests);
+    return_vector(inout f.work.ids, sink dests);
+    return_vector(inout f.work.ids, sink args);
+    result
+}
+
+fn build_row(
+    inout f: Func,
+    in words: Slice[u64],
+    inout rd: Reader,
+    block: u32,
+    before: u32,
+    inout args: ChunkSeq[u32],
+    inout dests: ChunkSeq[u32]
+) -> u32 {
     let code = next(in words, inout rd);
     let ty_word = next(in words, inout rd);
     let cond = next(in words, inout rd);
     let imm = next(in words, inout rd);
     let offset = sign_extend_32(next(in words, inout rd));
     let mem = next(in words, inout rd);
-    let mut args = ChunkSeq::new[u32]();
     next_values(in words, inout rd, inout args);
     // Each destination: block, argument count, arguments.
     let ndests = next(in words, inout rd);
-    let mut dests = ChunkSeq::new[u32]();
-    let mut dest_blocks = ChunkSeq::new[u32]();
-    if ndests > wrapping_sub(words.len(), rd.at) {
+    if ndests > (words.len() -% rd.at) {
         fail(inout rd, EDIT_SHORT);
     }
     if rd.err != EDIT_APPLIED {
@@ -254,13 +269,18 @@ fn build(inout f: Func, in words: Slice[u64], inout rd: Reader, block: u32, befo
     }
     for _ in 0..ndests {
         let b = next32(in words, inout rd);
-        let mut dargs = ChunkSeq::new[u32]();
-        next_values(in words, inout rd, inout dargs);
-        dest_blocks.push(b);
         dests.push(b);
-        dests.push(n32(dargs.len()));
-        for k in 0..dargs.len() {
-            dests.push(u32_at(in dargs, k));
+        let count = next(in words, inout rd);
+        if count > words.len() -% rd.at {
+            fail(inout rd, EDIT_SHORT);
+            return NONE;
+        }
+        dests.push(if code == OP_BR_TABLE { 0 } else { n32(count) });
+        for k in 0..count {
+            let value = next32(in words, inout rd);
+            if code != OP_BR_TABLE {
+                dests.push(value);
+            }
         }
     }
     if rd.err != EDIT_APPLIED {
@@ -441,7 +461,7 @@ fn build(inout f: Func, in words: Slice[u64], inout rd: Reader, block: u32, befo
         }
         // The lanes double in width and halve in number.
         let tx = f.value_type(a0);
-        let wide = vector(double(tx), wrapping_sub(lanes_log2(tx), 1));
+        let wide = vector(double(tx), lanes_log2(tx) -% 1);
         let op = if code == OP_SWIDEN_LOW {
             UN_SWIDEN_LOW
         } else {
@@ -504,11 +524,8 @@ fn build(inout f: Func, in words: Slice[u64], inout rd: Reader, block: u32, befo
         }
         let mut r = row(Cat::Jump, 0, 0);
         let b = u32_at(in dests, 0);
-        let mut ja = ChunkSeq::new[u32]();
-        for k in 0..w(u32_at(in dests, 1)) {
-            ja.push(u32_at(in dests, wrapping_add(2, k)));
-        }
-        r.d0 = f.push_dest(b, in ja.as_slice());
+        let packed = dests.as_slice();
+        r.d0 = f.push_dest(b, in packed[2..packed.len()]);
         r.dn = 1;
         let t = ChunkSeq::new[u32]();
         return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
@@ -519,12 +536,7 @@ fn build(inout f: Func, in words: Slice[u64], inout rd: Reader, block: u32, befo
             return NONE;
         }
         // The table has no block arguments: the default, then each entry.
-        let mut spec = ChunkSeq::new[u32]();
-        for k in 0..dest_blocks.len() {
-            spec.push(u32_at(in dest_blocks, k));
-            spec.push(0);
-        }
-        let table = f.new_table(in spec.as_slice());
+        let table = f.new_table(in dests.as_slice());
         let mut r = row(Cat::BrTable, 0, 0);
         r.ent = table;
         let t = ChunkSeq::new[u32]();
@@ -541,20 +553,20 @@ fn split_two(in dests: Slice[u32]) -> (u32, ChunkSeq[u32], u32, ChunkSeq[u32]) {
     let tn = w(dests.try_get(1).unwrap_or(0));
     let mut ta = ChunkSeq::new[u32]();
     for k in 0..tn {
-        ta.push(dests.try_get(wrapping_add(2, k)).unwrap_or(NONE));
+        ta.push(dests.try_get(2 +% k).unwrap_or(NONE));
     }
-    let at = wrapping_add(2, tn);
+    let at = 2 +% tn;
     let eb = dests.try_get(at).unwrap_or(NONE);
-    let en = w(dests.try_get(wrapping_add(at, 1)).unwrap_or(0));
+    let en = w(dests.try_get(at +% 1).unwrap_or(0));
     let mut ea = ChunkSeq::new[u32]();
     for k in 0..en {
-        ea.push(dests.try_get(wrapping_add(wrapping_add(at, 2), k)).unwrap_or(NONE));
+        ea.push(dests.try_get((at +% 2) +% k).unwrap_or(NONE));
     }
     (tb, ta, eb, ea)
 }
 
 // Destination `k` of `i`, with `rd.err` set when it has none.
-fn dest_of(in f: Func, inout rd: Reader, i: u32, k: u32) -> u32 {
+fn dest_of(in f: Func, inout rd.{err}: Reader, i: u32, k: u32) -> u32 {
     if k >= f.ndests(i) {
         fail(inout rd, EDIT_TARGET);
         return NONE;
@@ -567,14 +579,14 @@ fn zero_before(inout f: Func, ty: u32, before: u32) -> u32 {
     let none = ChunkSeq::new[u32]();
     let t = single(ty);
     if lanes_log2(ty) != 0 {
-        let mut bytes = ChunkSeq::new[u8]();
-        for _ in 0..ZERO_VECTOR_BYTES {
-            bytes.push(0);
-        }
+        let mut bytes = take_vector[u8](inout f.work.bytes);
+        bytes.resize(ZERO_VECTOR_BYTES, 0);
         let c = f.insert_constant(in bytes.as_slice());
         let mut r = row(Cat::Vconst, 0, ty);
         r.ent = c;
-        return made(inout f, r, in none.as_slice(), in t.as_slice(), NONE, before);
+        let result_value = made(inout f, r, in none.as_slice(), in t.as_slice(), NONE, before);
+        return_vector(inout f.work.bytes, sink bytes);
+        return result_value;
     }
     if ty == TY_F32 {
         let r = row(Cat::F32const, 0, TY_F32);
@@ -593,7 +605,7 @@ fn zero_before(inout f: Func, ty: u32, before: u32) -> u32 {
 fn count_values(in f: Func, i: u32) -> u64 {
     let mut n = w(f.inst(i).an);
     for k in 0..w(f.ndests(i)) {
-        n = wrapping_add(n, w(f.dest(f.dest_id(i, n32(k))).an));
+        n = n +% w(f.dest(f.dest_id(i, n32(k))).an);
     }
     n
 }
@@ -603,14 +615,14 @@ fn remap_values(inout f: Func, i: u32, in vals: Slice[u32]) {
     let mut at: u64 = 0;
     for k in 0..w(row.an) {
         f.set_arg(i, n32(k), vals.try_get(at).unwrap_or(NONE));
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     for d in 0..w(f.ndests(i)) {
         let id = f.dest_id(i, n32(d));
         let dest = f.dest(id);
         for k in 0..w(dest.an) {
             f.set_dest_arg(id, n32(k), vals.try_get(at).unwrap_or(NONE));
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
     }
 }
@@ -620,7 +632,7 @@ fn clone_op(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let b = next32(in words, inout rd);
     let i = next32(in words, inout rd);
     let want = next32(in words, inout rd);
-    let mut vals = ChunkSeq::new[u32]();
+    let mut vals = take_vector[u32](inout f.work.ids);
     next_values(in words, inout rd, inout vals);
     if rd.err != EDIT_APPLIED {
         return;
@@ -636,6 +648,7 @@ fn clone_op(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     }
     remap_values(inout f, n, in vals.as_slice());
     f.append_inst(n, b);
+    return_vector(inout f.work.ids, sink vals);
 }
 
 // `E_SET_UNARY`/`E_SET_BINARY`: the instruction's data becomes a unary or
@@ -740,7 +753,7 @@ fn replace_store(inout f: Func, in words: Slice[u64], inout rd: Reader) {
 fn replace_jump(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let i = next32(in words, inout rd);
     let b = next32(in words, inout rd);
-    let mut vals = ChunkSeq::new[u32]();
+    let mut vals = take_vector[u32](inout f.work.ids);
     next_values(in words, inout rd, inout vals);
     if rd.err != EDIT_APPLIED {
         return;
@@ -750,6 +763,7 @@ fn replace_jump(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     r.dn = 1;
     let none = ChunkSeq::new[u32]();
     replace_row(inout f, i, r, in none.as_slice(), in none.as_slice());
+    return_vector(inout f.work.ids, sink vals);
 }
 
 // `E_BRIF inst cond then then_args else else_args`.
@@ -757,10 +771,10 @@ fn replace_brif(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let i = next32(in words, inout rd);
     let cond = next32(in words, inout rd);
     let t = next32(in words, inout rd);
-    let mut ta = ChunkSeq::new[u32]();
+    let mut ta = take_vector[u32](inout f.work.ids);
     next_block_args(in words, inout rd, inout ta);
     let e = next32(in words, inout rd);
-    let mut ea = ChunkSeq::new[u32]();
+    let mut ea = take_vector[u32](inout f.work.ids);
     next_block_args(in words, inout rd, inout ea);
     if rd.err != EDIT_APPLIED {
         return;
@@ -772,6 +786,8 @@ fn replace_brif(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let args = single(cond);
     let none = ChunkSeq::new[u32]();
     replace_row(inout f, i, r, in args.as_slice(), in none.as_slice());
+    return_vector(inout f.work.ids, sink ea);
+    return_vector(inout f.work.ids, sink ta);
 }
 
 // `E_FCONST inst ty bits`.
@@ -914,7 +930,7 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
         replace_fconst(inout f, in words, inout rd);
     } else if op == E_ARGS {
         let i = next32(in words, inout rd);
-        let mut vals = ChunkSeq::new[u32]();
+        let mut vals = take_vector[u32](inout f.work.ids);
         next_values(in words, inout rd, inout vals);
         if rd.err == EDIT_APPLIED && f.inst(i).an != n32(vals.len()) {
             fail(inout rd, EDIT_SHAPE);
@@ -924,6 +940,7 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
                 f.set_arg(i, n32(k), u32_at(in vals, k));
             }
         }
+        return_vector(inout f.work.ids, sink vals);
     } else if op == E_REMOVE_PARAM {
         let p = next32(in words, inout rd);
         f.remove_param(p);
@@ -994,12 +1011,13 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
         let i = next32(in words, inout rd);
         let k = next32(in words, inout rd);
         let b = next32(in words, inout rd);
-        let mut vals = ChunkSeq::new[u32]();
+        let mut vals = take_vector[u32](inout f.work.ids);
         next_block_args(in words, inout rd, inout vals);
         let d = dest_of(in f, inout rd, i, k);
         if d != NONE && rd.err == EDIT_APPLIED {
             f.replace_dest(d, b, in vals.as_slice());
         }
+        return_vector(inout f.work.ids, sink vals);
     } else if op == E_BRIF {
         replace_brif(inout f, in words, inout rd);
     } else if op == E_DETACH_RESULTS {

@@ -78,12 +78,12 @@ pub fn track_submitted_load(
     heap_slot: u64,
     srv: u32
 ) -> PendingTileLoad {
-    PendingTileLoad { request: request, fence: fence, heap_slot: heap_slot, srv: Option::Some(srv) }
+    PendingTileLoad { request, fence, heap_slot, srv: Option::Some(srv) }
 }
 
 /// Tracks a GPU buffer whose consumers use native copy bindings.
 pub fn track_buffer_load(request: RequestId, fence: FencePoint, heap_slot: u64) -> PendingTileLoad {
-    PendingTileLoad { request: request, fence: fence, heap_slot: heap_slot, srv: Option::None }
+    PendingTileLoad { request, fence, heap_slot, srv: Option::None }
 }
 
 fn same_timeline(a: FencePoint, b: FencePoint) -> bool {
@@ -113,33 +113,26 @@ pub fn finish_load(
         || request.status_slot != observed.status_slot
         || request.generation != observed.generation
     {
-        return Result::Err(LoadDeferred { reason: ResidencyError::WrongRequest, pending: pending });
+        return Result::Err(LoadDeferred { reason: ResidencyError::WrongRequest, pending });
     }
     match fence_error(pending.fence, observation.fence) {
-        Option::Some(reason) =>
-            return Result::Err(LoadDeferred { reason: reason, pending: pending }),
+        Option::Some(reason) => return Result::Err(LoadDeferred { reason, pending }),
         Option::None => {},
     }
     let hresult = match observation.status {
         StorageStatus::Pending => {
-            return Result::Err(LoadDeferred {
-                reason: ResidencyError::Incomplete,
-                pending: pending
-            });
+            return Result::Err(LoadDeferred { reason: ResidencyError::Incomplete, pending });
         },
         StorageStatus::StorageComplete(result) => result,
     };
     let PendingTileLoad { request: _, fence, heap_slot, srv } = pending;
     if hresult < 0 {
-        return Result::Ok(LoadOutcome::TileLoadFailed(FailedLoad {
-            heap_slot: heap_slot,
-            hresult: hresult
-        }));
+        return Result::Ok(LoadOutcome::TileLoadFailed(FailedLoad { heap_slot, hresult }));
     }
     Result::Ok(LoadOutcome::Ready(ResidentAsset {
         runtime: fence.runtime,
-        heap_slot: heap_slot,
-        srv: srv,
+        heap_slot,
+        srv,
         consumers: ChunkSeq::new[FencePoint](),
     }))
 }
@@ -147,7 +140,7 @@ pub fn finish_load(
 /// Track the terminal signal before making the descriptor available for that
 /// submission. Repeated uses on a timeline retain its greatest fence value.
 pub fn descriptor_for_submission(
-    inout resident: ResidentAsset,
+    inout resident.{consumers, runtime, srv}: ResidentAsset,
     fence: FencePoint
 ) -> Result[u32, ResidencyError] {
     let descriptor = match resident.srv {
@@ -160,7 +153,7 @@ pub fn descriptor_for_submission(
 
 /// Publishes the view after the backend creates it for a completed load.
 pub fn bind_resident_descriptor(
-    inout resident: ResidentAsset,
+    inout resident.{srv}: ResidentAsset,
     slot: u32
 ) -> Result[Unit, ResidencyError] {
     match resident.srv {
@@ -175,7 +168,7 @@ pub fn bind_resident_descriptor(
 /// Records a GPU use that accesses the native resource through a binding
 /// other than a shader-visible descriptor, such as a readback copy.
 pub fn record_consumer(
-    inout resident: ResidentAsset,
+    inout resident.{consumers, runtime}: ResidentAsset,
     fence: FencePoint
 ) -> Result[Unit, ResidencyError] {
     if fence.runtime != resident.runtime
@@ -237,7 +230,7 @@ pub fn evict_after_fences(
                             Option::Some(ResidencyError::ResidencyDeviceRemoved) => {
                                 return Result::Err(EvictionDeferred {
                                     reason: ResidencyError::ResidencyDeviceRemoved,
-                                    resident: resident,
+                                    resident,
                                 });
                             },
                             Option::Some(_) => {},
@@ -248,7 +241,7 @@ pub fn evict_after_fences(
                 if !complete {
                     return Result::Err(EvictionDeferred {
                         reason: ResidencyError::Incomplete,
-                        resident: resident
+                        resident
                     });
                 }
             },

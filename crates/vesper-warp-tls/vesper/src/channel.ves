@@ -126,7 +126,7 @@ pub fn channel_listen(cipher: Cipher) -> QuicTls {
 }
 
 pub fn offer(
-    inout path: CryptoPath,
+    inout path.{handshake, initial, recovery.r#state.has_handshake_keys}: CryptoPath,
     space: PktType,
     in bytes: Slice[u8]
 ) eff [Fail[RecoveryError], Fail[ChannelError]] {
@@ -210,7 +210,9 @@ pub fn channel_admitted(
 
 // Permit 0-RTT for this ClientHello only. The caller must take the
 // matching ticket from its cache exclusively, before calling resume.
-pub fn channel_allow_early(inout c: Channel) eff [Fail[ChannelError]] {
+pub fn channel_allow_early(
+    inout c.{permit_early, path.server, progress, retry_offset}: Channel
+) eff [Fail[ChannelError]] {
     require(
         c.path.server && c.progress == Progress::AcceptClient && c.retry_offset == 0,
         ChannelError::ChannelPhase
@@ -218,11 +220,18 @@ pub fn channel_allow_early(inout c: Channel) eff [Fail[ChannelError]] {
     c.permit_early = true;
 }
 
-pub fn channel_bbr(inout c: Channel, max_lead_ns: u64, now_ns: u64) eff [Fail[RecoveryError]] {
+pub fn channel_bbr(
+    inout c.{path.recovery}: Channel,
+    max_lead_ns: u64,
+    now_ns: u64
+) eff [Fail[RecoveryError]] {
     recovery_bbr(inout c.path.recovery, max_lead_ns, now_ns);
 }
 
-pub fn channel_use_token(inout c: Channel, in token: Slice[u8]) eff [Fail[ChannelError]] {
+pub fn channel_use_token(
+    inout c.{token, opened, path.initial.next_pn, path.server}: Channel,
+    in token: Slice[u8]
+) eff [Fail[ChannelError]] {
     require(!c.path.server && c.path.initial.next_pn == 0 && !c.opened, ChannelError::ChannelPhase);
     require(token.len() > 0 && token.len() <= MAX_CACHED_TOKEN, ChannelError::ChannelSize);
     c.token = copy_id(in token);
@@ -292,7 +301,17 @@ fn channel_init(
     }
 }
 
-fn install(inout c: Channel, in tls: QuicTls) eff [Fail[SpaceError], Fail[ChannelError]] {
+fn install(
+    inout c.{
+        handshake.numbers,
+        installed,
+        path.handshake.cipher,
+        path.handshake.next_pn,
+        path.handshake.retired,
+        path.handshake.sealer
+    }: Channel,
+    in tls: QuicTls
+) eff [Fail[SpaceError], Fail[ChannelError]] {
     require(crypto_path_select(inout c.path, tls.cipher), ChannelError::ChannelPhase);
     c.handshake.numbers = receive_space_with_cipher(PktType::Handshake, 0, tls.cipher);
     c.installed = true;
@@ -330,7 +349,10 @@ pub copy enum KeyGroup {
 
 // Optional single-group policy. By default choose a usable first
 // share and request another only when none of those are supported.
-pub fn channel_group(inout c: Channel, group: KeyGroup) eff [Fail[ChannelError]] {
+pub fn channel_group(
+    inout c.{requested, opened, path.server}: Channel,
+    group: KeyGroup
+) eff [Fail[ChannelError]] {
     require(c.path.server && !c.opened, ChannelError::ChannelPhase);
     c.requested = match group {
         KeyGroup::X25519 => self::wire::X25519,
@@ -341,7 +363,17 @@ pub fn channel_group(inout c: Channel, group: KeyGroup) eff [Fail[ChannelError]]
 }
 
 pub fn request_share(
-    inout c: Channel,
+    inout c.{
+        path.handshake,
+        path.initial,
+        path.recovery.r#state.has_handshake_keys,
+        progress,
+        requested,
+        retry_cipher,
+        retry_offset,
+        retry_prefix,
+        initial.frames.crypto
+    }: Channel,
     cipher: Cipher,
     group: u64
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[RecoveryError], Fail[ChannelError]] {
@@ -360,7 +392,14 @@ pub fn request_share(
 }
 
 pub fn queue_server(
-    inout c: Channel,
+    inout c.{
+        handshake.numbers,
+        installed,
+        path.handshake,
+        path.initial,
+        path.recovery.r#state.has_handshake_keys,
+        progress
+    }: Channel,
     in tls: QuicTls,
     in initial: ChunkSeq[u8],
     in flight: ChunkSeq[u8]
@@ -440,7 +479,10 @@ pub fn channel_verify(
     channel_verify_with_store(inout c, inout tls, in trust, now_secs);
 }
 
-fn discard_initial(inout c: Channel, now_ns: u64) eff [Ffi[Crypto], Fail[RecoveryError]] {
+fn discard_initial(
+    inout c.{path, secrets}: Channel,
+    now_ns: u64
+) eff [Ffi[Crypto], Fail[RecoveryError]] {
     if !c.path.initial.retired {
         let _ = crypto_path_discard(inout c.path, PktType::Initial, now_ns);
         discard_traffic(inout c.secrets);
@@ -448,7 +490,17 @@ fn discard_initial(inout c: Channel, now_ns: u64) eff [Ffi[Crypto], Fail[Recover
 }
 
 // After scheduled attachment the endpoint owns the event queue.
-pub fn channel_event(inout c: Channel) -> Option[ConnectionEvent] {
+pub fn channel_event(
+    inout c.{
+        events.closed,
+        events.count,
+        events.entries,
+        events.head,
+        attached,
+        failure.phase,
+        progress
+    }: Channel
+) -> Option[ConnectionEvent] {
     if c.attached {
         return Option::None;
     }
@@ -458,7 +510,7 @@ pub fn channel_event(inout c: Channel) -> Option[ConnectionEvent] {
 }
 
 pub fn channel_confirm(
-    inout c: Channel,
+    inout c.{events, path, progress, secrets, attached}: Channel,
     in tls: QuicTls,
     now_ns: u64
 ) eff [Ffi[Crypto], Fail[RecoveryError], Fail[ChannelError]] {
@@ -481,7 +533,7 @@ pub fn channel_confirm(
     c.progress = Progress::ChannelDone;
 }
 
-pub fn channel_dispose(inout c: Channel) eff [Ffi[Crypto]] {
+pub fn channel_dispose(inout c.{held_kem, progress, secrets}: Channel) eff [Ffi[Crypto]] {
     discard_traffic(inout c.secrets);
     self::resumption::erase(inout c.held_kem);
     c.progress = Progress::ChannelDone;
@@ -490,7 +542,28 @@ pub fn channel_dispose(inout c: Channel) eff [Ffi[Crypto]] {
 // Authenticate a long-header packet before using its peer ID, ACKs or
 // amplification credit. The application retains a coalesced short packet.
 fn packet(
-    inout c: Channel,
+    inout c.{
+        attached,
+        credit,
+        events,
+        failure,
+        handshake.frames,
+        handshake.numbers,
+        initial.frames,
+        initial.numbers,
+        installed,
+        opened,
+        path,
+        peer,
+        progress,
+        secrets,
+        validated,
+        admitted,
+        original,
+        requested,
+        retry_offset,
+        source
+    }: Channel,
     inout tls: QuicTls,
     initial: bool,
     in destination: Slice[u8],
@@ -667,7 +740,10 @@ fn packet(
 
 // RFC 9001 §4.1.3 permits repeats in a superseded CRYPTO stream.
 // Fresh bytes, including beyond a gap, are a transport protocol error.
-fn late_crypto(inout c: Channel, now_ns: u64) eff [Fail[ChannelError]] {
+fn late_crypto(
+    inout c.{failure, opened, path.recovery.rtt, progress}: Channel,
+    now_ns: u64
+) eff [Fail[ChannelError]] {
     let _ = self::closing::channel_close(inout c, self::closing::PROTOCOL_VIOLATION, now_ns);
     Fail::raise(ChannelError::SupersededCrypto);
 }
@@ -741,7 +817,12 @@ copy struct Deferred {
     scid_end: u64
 }
 
-fn hold(inout c: Channel, in bytes: Slice[u8], scid_start: u64, scid_len: u64) {
+fn hold(
+    inout c.{deferred, pending, path.recovery.cc.max_datagram}: Channel,
+    in bytes: Slice[u8],
+    scid_start: u64,
+    scid_len: u64
+) {
     if c.deferred.len() >= MAX_DEFERRED || bytes.len() > c.path.recovery.cc.max_datagram {
         return;
     }
@@ -975,7 +1056,7 @@ fn queue_retry(inout path: CryptoPath, in bytes: Slice[u8]) -> bool {
 // Native Vesper applications can keep the returned linear key across
 // polls. If the operation is cancelled, consume it with retry::abandon.
 pub fn channel_begin_retry(
-    inout c: Channel,
+    inout c.{path, progress, retry_offset, initial.frames.crypto, sent_ns}: Channel,
     inout tls: QuicTls,
     now_ns: u64
 ) -> RetryKey eff [
@@ -1119,7 +1200,17 @@ fn transmit_level(
 }
 
 fn transmit(
-    inout c: Channel,
+    inout c.{
+        handshake.numbers,
+        initial.numbers,
+        path,
+        installed,
+        peer,
+        secrets.client,
+        secrets.server,
+        source,
+        token
+    }: Channel,
     in tls: QuicTls,
     now_ns: u64,
     inout dst: Slice[u8]
@@ -1213,7 +1304,7 @@ const APPLICATION_ERROR: u64 = 0x0c;
 // whether the peer received Finished. Send a Handshake transport close
 // followed by the 1-RTT close in the same datagram (RFC 9000 §10.2.3).
 pub fn channel_close_prefix(
-    inout c: Channel,
+    inout c.{path, secrets, attached, peer, progress, source}: Channel,
     in tls: QuicTls,
     application: bool,
     code: u64,
@@ -1256,7 +1347,26 @@ pub fn channel_close_prefix(
 }
 
 pub fn channel_send(
-    inout c: Channel,
+    inout c.{
+        credit,
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        handshake.numbers,
+        initial.numbers,
+        installed,
+        path,
+        peer,
+        secrets,
+        sent_ns,
+        source,
+        token,
+        progress,
+        validated
+    }: Channel,
     in tls: QuicTls,
     now_ns: u64,
     inout dst: Slice[u8]
@@ -1322,7 +1432,18 @@ pub fn channel_deadline(in c: Channel) -> u64 {
     next
 }
 
-pub fn channel_timeout(inout c: Channel, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
+pub fn channel_timeout(
+    inout c.{
+        failure.expires_ns,
+        failure.pending,
+        failure.phase,
+        path.handshake,
+        path.initial,
+        path.recovery,
+        progress
+    }: Channel,
+    now_ns: u64
+) -> TimeoutOut eff [Fail[RecoveryError]] {
     if c.progress == Progress::ChannelFailed {
         let _ = self::closing::expired(inout c.failure, now_ns);
         return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };

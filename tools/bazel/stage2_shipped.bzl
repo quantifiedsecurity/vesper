@@ -21,10 +21,9 @@ integration test uses the same shipping driver.
 load("//tools/bazel:stage2_port_builder.bzl", "STAGE2_ENV")
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-# The compiler-sized shipping runs in #2931 hit the local guard at up to
-# 14.4 GiB resident. Reserve 15 GiB for local scheduling, above the cloud
-# action budget so this action runs by itself there.
-STAGE2_SHIPPED_MEMORY_MB = 15360
+# The object phase exceeded 19 GiB of guest memory on the compiler (#8144).
+# Include room for the host and linker when scheduling other local actions.
+STAGE2_SHIPPED_MEMORY_MB = 24576
 STAGE2_SHIPPED_CPUS = 1
 
 def _stage2_shipped_resources(_os_name, _input_count):

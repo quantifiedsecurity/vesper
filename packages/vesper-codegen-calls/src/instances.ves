@@ -9,7 +9,7 @@
 // iterating it is BTreeMap order and its key text is Rust's `{:?}`.
 
 use @vesper/place-ir::codes::{Op};
-use @vesper/check-data::util::{add, inc, inc32, n32, u32_at, u8_at, w};
+use @vesper/check-data::util::{add, inc, inc32, n32, return_vector, take_vector, u32_at, u8_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
     EffNode, TyKind, TyPass, Types, Vars, debug_type, default_type, substitute, substitute_row,
@@ -239,11 +239,11 @@ impl IVars {
             if j <= pos {
                 break;
             }
-            let prev_key = u32_at(in self.keys, wrapping_sub(j, 1));
-            let prev_ty = u32_at(in self.tys, wrapping_sub(j, 1));
+            let prev_key = u32_at(in self.keys, j -% 1);
+            let prev_ty = u32_at(in self.tys, j -% 1);
             let ok1 = self.keys.try_set(j, prev_key);
             let ok2 = self.tys.try_set(j, prev_ty);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok3 = self.keys.try_set(pos, key);
         let ok4 = self.tys.try_set(pos, ty);
@@ -289,7 +289,7 @@ fn fn_arg_param(inout names: Names, key: u32) -> u32 {
     let start = names.start(key);
     let end = names.end(key);
     for i in add(start, 4)..end {
-        text.push(names.byte(key, wrapping_sub(i, start)));
+        text.push(names.byte(key, i -% start));
     }
     names.intern(in text.as_slice())
 }
@@ -318,7 +318,7 @@ pub fn instance_key(inout names: Names, in types: Types, name: u32, in vars: IVa
             let start = names.start(key);
             let end = names.end(key);
             for j in add(start, 4)..end {
-                r#out.push(names.byte(key, wrapping_sub(j, start)));
+                r#out.push(names.byte(key, j -% start));
             }
             r#out.push(61);
             push_name(in names, types.name(vars.ty(i)), inout r#out);
@@ -362,7 +362,7 @@ pub fn concrete(
     let func_index = calls.function(name);
     let info = calls.fn_info(func_index);
     let subst = vars.vars();
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut bound = take_vector[u32](inout types.work.ids);
     for i in 0..vars.len() {
         let key = vars.key(i);
         if is_fn_arg(in names, key) {
@@ -383,9 +383,10 @@ pub fn concrete(
             params.push(ParamInfo { name: param.name, pass: param.pass, ty: param_ty });
         }
     }
+    return_vector(inout types.work.ids, sink bound);
     let result = substitute(inout types, info.result, in subst);
     let row = substitute_row(inout types, info.row, in subst);
-    Conc { func_index: func_index, params: params, result: result, row: row }
+    Conc { func_index, params, result, row }
 }
 
 impl Conc {
@@ -401,8 +402,10 @@ impl Conc {
 
 // `contains_function`.
 pub fn contains_function(inout types: Types, in world: World, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    contains_fn_in(inout types, in world, ty, inout seen)
+    let mut seen = take_vector[u32](inout types.work.ids);
+    let yes = contains_fn_in(inout types, in world, ty, inout seen);
+    return_vector(inout types.work.ids, sink seen);
+    yes
 }
 
 fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
@@ -451,7 +454,7 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
         }
     }
     // `seen.remove(n)`: the name is the last pushed.
-    let last = wrapping_sub(seen.len(), 1);
+    let last = seen.len() -% 1;
     seen.truncate(last);
     result
 }
@@ -485,7 +488,7 @@ pub fn trace_host_direct(
         }
     }
     ! contains_function(inout types, in world, func.result)
-        && !any_param_contains_function(inout types, in world, in func.params)
+        && !any_param_contains_function(inout types, in world, in func.params.as_slice())
 }
 
 // `capability_only` of a row.
@@ -503,7 +506,7 @@ pub fn capability_only(in types: Types, in names: Names, syms: Syms, row: u32) -
 fn any_param_contains_function(
     inout types: Types,
     in world: World,
-    in params: ChunkSeq[ParamInfo]
+    in params: Slice[ParamInfo]
 ) -> bool {
     for i in 0..params.len() {
         let param = match params.try_get(i) {
@@ -545,7 +548,7 @@ pub fn fail_only(
     }
     any_fail
         && !contains_function(inout types, in world, func.result)
-        && !any_param_contains_function(inout types, in world, in func.params)
+        && !any_param_contains_function(inout types, in world, in func.params.as_slice())
 }
 
 // `inline_fail_row`: `Fail` beside capability effects that take arguments
@@ -582,7 +585,7 @@ pub fn inline_fail_row(
     any_fail
         && capability_with_args
         && !contains_function(inout types, in world, func.result)
-        && !any_param_contains_function(inout types, in world, in func.params)
+        && !any_param_contains_function(inout types, in world, in func.params.as_slice())
 }
 
 // `inline_function_param`: a function with an empty effect row that takes a
@@ -659,7 +662,7 @@ pub fn specialized(
     (!capability_only(in types, in names, syms, func.row)
         || row.tail != 0
         || contains_function(inout types, in world, func.result)
-        || any_param_contains_function(inout types, in world, in func.params))
+        || any_param_contains_function(inout types, in world, in func.params.as_slice()))
         && !fail_only(inout types, in names, in world, syms, in func)
 }
 
@@ -733,7 +736,7 @@ pub struct ProgramFacts {
     nested_ordered: bool,
 }
 
-fn ref_at(in refs: ChunkSeq[Ref], i: u64) -> Ref {
+fn ref_at(in refs: Slice[Ref], i: u64) -> Ref {
     match refs.try_get(i) {
         Option::Some(item) => item,
         Option::None => Ref { s0: 0, s1: 0, sym: 0 },
@@ -749,7 +752,7 @@ fn sort_refs(inout refs: ChunkSeq[Ref]) {
     let n = refs.len();
     let mut scratch: ChunkSeq[Ref] = ChunkSeq::with_capacity[Ref](n);
     for i in 0..n {
-        scratch.push(ref_at(in refs, i));
+        scratch.push(ref_at(in refs.as_slice(), i));
     }
     let mut width: u64 = 1;
     loop {
@@ -775,13 +778,13 @@ fn sort_refs(inout refs: ChunkSeq[Ref]) {
                 } else if j >= hi {
                     true
                 } else {
-                    !ref_less(ref_at(in refs, j), ref_at(in refs, i))
+                    !ref_less(ref_at(in refs.as_slice(), j), ref_at(in refs.as_slice(), i))
                 };
                 if take_left {
-                    let ok = scratch.try_set(out_pos, ref_at(in refs, i));
+                    let ok = scratch.try_set(out_pos, ref_at(in refs.as_slice(), i));
                     i = inc(i);
                 } else {
-                    let ok = scratch.try_set(out_pos, ref_at(in refs, j));
+                    let ok = scratch.try_set(out_pos, ref_at(in refs.as_slice(), j));
                     j = inc(j);
                 }
                 out_pos = inc(out_pos);
@@ -789,9 +792,9 @@ fn sort_refs(inout refs: ChunkSeq[Ref]) {
             lo = hi;
         }
         for x in 0..n {
-            let ok = refs.try_set(x, ref_at(in scratch, x));
+            let ok = refs.try_set(x, ref_at(in scratch.as_slice(), x));
         }
-        width = wrapping_mul(width, 2);
+        width = width *% 2;
     }
 }
 
@@ -801,21 +804,21 @@ fn min_u64(a: u64, b: u64) -> u64 {
 
 impl ProgramFacts {
     pub fn has_ref(in self, s0: u64, s1: u64, sym: u32) -> bool {
-        let key = Ref { s0: s0, s1: s1, sym: sym };
+        let key = Ref { s0, s1, sym };
         let mut lo: u64 = 0;
         let mut hi = self.refs.len();
         loop {
             if lo >= hi {
                 break;
             }
-            let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
-            if ref_less(ref_at(in self.refs, mid), key) {
+            let mid = lo +% ((hi -% lo) / 2);
+            if ref_less(ref_at(in self.refs.as_slice(), mid), key) {
                 lo = inc(mid);
             } else {
                 hi = mid;
             }
         }
-        let candidate = ref_at(in self.refs, lo);
+        let candidate = ref_at(in self.refs.as_slice(), lo);
         lo < self.refs.len() && candidate.s0 == s0 && candidate.s1 == s1 && candidate.sym == sym
     }
 }
@@ -827,7 +830,7 @@ fn parse_usize(in text: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     if i < end && u8_at(in text, i) == 43 {
         i = inc(i);
     }
-    if i >= end || wrapping_sub(end, i) > 19 {
+    if i >= end || (end -% i) > 19 {
         return 18446744073709551615;
     }
     let mut value: u64 = 0;
@@ -839,7 +842,7 @@ fn parse_usize(in text: ChunkSeq[u8], start: u64, end: u64) -> u64 {
         if digit < 48 || digit > 57 {
             return 18446744073709551615;
         }
-        value = wrapping_add(wrapping_mul(value, 10), widen_u64(wrapping_sub(digit, 48)));
+        value = (value *% 10) +% widen_u64(digit -% 48);
         i = inc(i);
     }
     value
@@ -859,11 +862,11 @@ fn mark_locals(in program: Program, header_start: u64, inout marks: ChunkSeq[u32
     // result, effects
     pos = add(pos, 2);
     let bound_count = program.op(pos);
-    pos = add(inc(pos), wrapping_mul(bound_count, 2));
+    pos = add(inc(pos), bound_count *% 2);
     let name_count = program.op(pos);
     pos = add(inc(pos), name_count);
     let value_count = program.op(pos);
-    pos = add(inc(pos), wrapping_mul(value_count, 2));
+    pos = add(inc(pos), value_count *% 2);
     let local_count = program.op(pos);
     pos = inc(pos);
     for i in 0..local_count {
@@ -888,11 +891,10 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
         name_next: ChunkSeq::new[u32](),
         nested_ordered: true,
     };
-    let mut marks: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..program.fn_count() {
         let func = program.function(fi);
         let stamp = inc32(n32(fi));
-        mark_locals(in program, func.ha, inout marks, stamp);
+        mark_locals(in program, func.ha, inout facts.name_head, stamp);
         let drop_start = n32(facts.drops.len());
         for bi in 0..func.bc {
             let block = program.block(add(func.b0, bi));
@@ -900,7 +902,9 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
                 let inst = program.inst(add(block.i0, ii));
                 if inst.op == Op::Read {
                     let root = n32(program.op(inst.a));
-                    if calls.function(root) != NONE32 && u32_at(in marks, w(root)) != stamp {
+                    if calls.function(root) != NONE32
+                        && u32_at(in facts.name_head, w(root)) != stamp
+                    {
                         facts.refs.push(Ref { s0: inst.s0, s1: inst.s1, sym: root });
                     }
                 } else if inst.op == Op::Call {
@@ -920,7 +924,7 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
             }
         }
         facts.drop_starts.push(drop_start);
-        facts.drop_counts.push(n32(wrapping_sub(facts.drops.len(), w(drop_start))));
+        facts.drop_counts.push(n32(facts.drops.len() -% w(drop_start)));
         facts.fn_names.push(func.name);
         // `nested` of `drop_callees`: `$<rest>` whose last two `_` parts
         // are a span.
@@ -937,7 +941,7 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
                 if i <= 1 {
                     break;
                 }
-                i = wrapping_sub(i, 1);
+                i = i -% 1;
                 if u8_at(in text, i) == 95 {
                     last = i;
                     break;
@@ -950,7 +954,7 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
                     if j <= 1 {
                         break;
                     }
-                    j = wrapping_sub(j, 1);
+                    j = j -% 1;
                     if u8_at(in text, j) == 95 {
                         prev = j;
                         break;
@@ -976,6 +980,7 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
     sort_refs(inout facts.nested_spans);
     // The graphs of one name chain in program order: the chain is built from
     // the last graph back.
+    facts.name_head.clear();
     let count = facts.fn_names.len();
     facts.name_next.resize(count, 0);
     let mut at = count;
@@ -983,7 +988,7 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
         if at == 0 {
             break;
         }
-        at = wrapping_sub(at, 1);
+        at = at -% 1;
         let name = u32_at(in facts.fn_names, at);
         let held = u32_at(in facts.name_head, w(name));
         let ok = facts.name_next.try_set(at, held);
@@ -1013,7 +1018,8 @@ pub fn drop_callees(
     in calls: Calls,
     in facts: ProgramFacts,
     name: u32,
-    inout r#out: ChunkSeq[u32]
+    inout r#out: ChunkSeq[u32],
+    inout graphs: ChunkSeq[u32]
 ) {
     let func_index = calls.function(name);
     if func_index == NONE32 {
@@ -1031,13 +1037,13 @@ pub fn drop_callees(
     }
     // The graphs `drops_of` accepts, in program order: those named `name` and
     // the nested ones inside the span, found by a lookup in the sorted rows.
-    let mut graphs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    graphs.clear();
     let mut chain = u32_at(in facts.name_head, w(name));
     loop {
         if chain == 0 {
             break;
         }
-        let graph = wrapping_sub(chain, 1);
+        let graph = chain -% 1;
         graphs.push(graph);
         chain = u32_at(in facts.name_next, w(graph));
     }
@@ -1047,8 +1053,8 @@ pub fn drop_callees(
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
-        if ref_at(in facts.nested_spans, mid).s0 < info.s0 {
+        let mid = lo +% ((hi -% lo) / 2);
+        if ref_at(in facts.nested_spans.as_slice(), mid).s0 < info.s0 {
             lo = inc(mid);
         } else {
             hi = mid;
@@ -1058,7 +1064,7 @@ pub fn drop_callees(
         if lo >= facts.nested_spans.len() {
             break;
         }
-        let row = ref_at(in facts.nested_spans, lo);
+        let row = ref_at(in facts.nested_spans.as_slice(), lo);
         if row.s0 > info.s1 {
             break;
         }
@@ -1105,12 +1111,12 @@ fn sort_graphs(inout graphs: ChunkSeq[u32]) {
             if j == 0 {
                 break;
             }
-            let y = u32_at(in graphs, wrapping_sub(j, 1));
+            let y = u32_at(in graphs, j -% 1);
             if y <= x {
                 break;
             }
             let ok = graphs.try_set(j, y);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok = graphs.try_set(j, x);
     }
@@ -1296,7 +1302,7 @@ fn visit_node(
         }
     }
     // The arguments: the children after the callee.
-    let arg_count = wrapping_sub(w(expr.children), 1);
+    let arg_count = w(expr.children) -% 1;
     let first_arg = add(callee_at, w(callee.size));
     // A boxed object (§7.3) needs its vtable's methods.
     if callee.kind == ExprKind::Name && callee.sym == syms.box_new && arg_count > 0 {
@@ -1379,9 +1385,7 @@ fn visit_node(
             let generic = calls.pair_key(add(w(dyn_pairs.pair_start), j));
             let trait_ty = calls.pair_ty(add(w(dyn_pairs.pair_start), j));
             let trait_subst = substitute(inout types, trait_ty, in inst_subst);
-            let mut object_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            object_args.push(trait_subst);
-            let object = types.named(syms.dyn_, in object_args);
+            let object = types.named1(syms.dyn_, trait_subst);
             let actual = instance.get(generic);
             if actual != NONE32 && !is_object(in types, syms, actual) {
                 let vtable_index = vtable(inout types, in calls, object, actual);
@@ -1424,9 +1428,9 @@ pub fn discover_traced(
     entry: u32,
     include_entry: bool
 ) -> Found {
-    let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut roots = take_vector[u32](inout types.work.ids);
     roots.push(entry);
-    discover_roots(
+    let found = discover_roots(
         inout types,
         inout names,
         in world,
@@ -1435,7 +1439,9 @@ pub fn discover_traced(
         syms,
         in roots,
         include_entry
-    )
+    );
+    return_vector(inout types.work.ids, sink roots);
+    found
 }
 
 // Whether `key` is one of `roots`.
@@ -1507,6 +1513,7 @@ fn row_size(in types: Types, row_id: u32, total: u64) -> u64 {
 // `polymorphic_recursion_error`: the chain of instances from the nearest
 // enclosing instance of `name`'s function to `name`.
 fn recursion_error(
+    inout chain: ChunkSeq[u32],
     inout err: ChunkSeq[u8],
     in names: Names,
     name: u32,
@@ -1514,7 +1521,7 @@ fn recursion_error(
     in parents: ChunkSeq[u32],
     in functions: ChunkSeq[u32]
 ) {
-    let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    chain.clear();
     chain.push(name);
     let mut at = parent;
     loop {
@@ -1528,7 +1535,7 @@ fn recursion_error(
         if function1 == 0 {
             break;
         }
-        let function = wrapping_sub(function1, 1);
+        let function = function1 -% 1;
         chain.push(function);
         if function == name {
             break;
@@ -1537,7 +1544,7 @@ fn recursion_error(
         if up == 0 {
             break;
         }
-        at = wrapping_sub(up, 1);
+        at = up -% 1;
     }
     err.extend(in RECURSION_HEAD.as_bytes());
     names.write(name, inout err);
@@ -1547,7 +1554,7 @@ fn recursion_error(
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         names.write(u32_at(in chain, i), inout err);
         if i != 0 {
             err.extend(in RECURSION_ARROW.as_bytes());
@@ -1618,23 +1625,22 @@ pub fn discover_roots(
         if root_index == 0 {
             break;
         }
-        root_index = wrapping_sub(root_index, 1);
+        root_index = root_index -% 1;
         todo.push(u32_at(in roots, root_index), in none);
     }
-    let stamp: u32 = 1;
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
     // Instance key -> the instance that first reached it, plus one (0 for
     // a root), and its function plus one, to report a polymorphic-recursion
     // cycle.
-    let mut parents: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut functions: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut drops: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut parents = take_vector[u32](inout types.work.ids);
+    let mut functions = take_vector[u32](inout types.work.ids);
+    let mut drops = take_vector[u32](inout types.work.ids);
+    let mut graphs = take_vector[u32](inout types.work.ids);
     loop {
         let top = todo.names.len();
         if top == 0 {
             break;
         }
-        let last = wrapping_sub(top, 1);
+        let last = top -% 1;
         let name = u32_at(in todo.names, last);
         let parent = u32_at(in todo.froms, last);
         let var_start = w(u32_at(in todo.var_starts, last));
@@ -1651,14 +1657,21 @@ pub fn discover_roots(
         todo.keys.truncate(var_start);
         todo.tys.truncate(var_start);
         let key = instance_key(inout names, in types, name, in vars);
-        if u32_at(in seen, w(key)) == stamp {
+        if u32_at(in functions, w(key)) != 0 {
             continue;
         }
         if instance_type_size(in types, in vars) > MAX_NATIVE_INSTANCE_TYPE_SIZE {
-            recursion_error(inout found.err, in names, name, parent, in parents, in functions);
-            return found;
+            recursion_error(
+                inout drops,
+                inout found.err,
+                in names,
+                name,
+                parent,
+                in parents,
+                in functions
+            );
+            break;
         }
-        set_by_symbol(inout seen, key, stamp);
         set_by_symbol(inout parents, key, inc32(parent));
         set_by_symbol(inout functions, key, inc32(name));
         todo.from = key;
@@ -1667,7 +1680,7 @@ pub fn discover_roots(
             found.err.extend(in "unknown function '".as_bytes());
             names.write(name, inout found.err);
             found.err.push(39);
-            return found;
+            break;
         }
         let func = concrete(inout types, inout names, in calls, name, in vars);
         let mut bound_any = false;
@@ -1681,8 +1694,8 @@ pub fn discover_roots(
                 || trace_host_direct(inout types, in world, in calls, syms, in func));
         if kept || !specialized(inout types, in names, in world, syms, in func) || bound_any {
             found.insts.push(Inst {
-                key: key,
-                name: name,
+                key,
+                name,
                 pair_start: n32(found.keys.len()),
                 pair_count: n32(vars.len())
             });
@@ -1693,7 +1706,7 @@ pub fn discover_roots(
         }
         // Handle drops (§16.3) are calls the source body never names.
         drops.clear();
-        drop_callees(in calls, in facts, name, inout drops);
+        drop_callees(in calls, in facts, name, inout drops, inout graphs);
         for i in 0..drops.len() {
             todo.push(u32_at(in drops, i), in none);
         }
@@ -1716,11 +1729,17 @@ pub fn discover_roots(
             }
         }
     }
-    sort_insts(in names, inout found.insts);
+    return_vector(inout types.work.ids, sink parents);
+    return_vector(inout types.work.ids, sink functions);
+    return_vector(inout types.work.ids, sink graphs);
+    return_vector(inout types.work.ids, sink drops);
+    if found.err.is_empty() {
+        sort_insts(in names, inout found.insts);
+    }
     found
 }
 
-fn inst_at(in insts: ChunkSeq[Inst], i: u64) -> Inst {
+fn inst_at(in insts: Slice[Inst], i: u64) -> Inst {
     match insts.try_get(i) {
         Option::Some(inst) => inst,
         Option::None => Inst { key: 0, name: 0, pair_start: 0, pair_count: 0 },
@@ -1732,7 +1751,7 @@ fn sort_insts(in names: Names, inout insts: ChunkSeq[Inst]) {
     let n = insts.len();
     let mut scratch: ChunkSeq[Inst] = ChunkSeq::with_capacity[Inst](n);
     for i in 0..n {
-        scratch.push(inst_at(in insts, i));
+        scratch.push(inst_at(in insts.as_slice(), i));
     }
     let mut width: u64 = 1;
     loop {
@@ -1758,13 +1777,18 @@ fn sort_insts(in names: Names, inout insts: ChunkSeq[Inst]) {
                 } else if j >= hi {
                     true
                 } else {
-                    cmp_names(in names, inst_at(in insts, j).key, inst_at(in insts, i).key) >= 0
+                    cmp_names(
+                        in names,
+                        inst_at(in insts.as_slice(), j).key,
+                        inst_at(in insts.as_slice(), i).key
+                    )
+                        >= 0
                 };
                 if take_left {
-                    let ok = scratch.try_set(out_pos, inst_at(in insts, i));
+                    let ok = scratch.try_set(out_pos, inst_at(in insts.as_slice(), i));
                     i = inc(i);
                 } else {
-                    let ok = scratch.try_set(out_pos, inst_at(in insts, j));
+                    let ok = scratch.try_set(out_pos, inst_at(in insts.as_slice(), j));
                     j = inc(j);
                 }
                 out_pos = inc(out_pos);
@@ -1772,8 +1796,8 @@ fn sort_insts(in names: Names, inout insts: ChunkSeq[Inst]) {
             lo = hi;
         }
         for x in 0..n {
-            let ok = insts.try_set(x, inst_at(in scratch, x));
+            let ok = insts.try_set(x, inst_at(in scratch.as_slice(), x));
         }
-        width = wrapping_mul(width, 2);
+        width = width *% 2;
     }
 }

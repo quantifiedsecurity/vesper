@@ -78,7 +78,12 @@ impl Graph {
 
     // `remove_single_edge(node, other, direction)`: the first entry (other,
     // direction) of node's list swap-removed.
-    fn remove_entry(inout self, node: u64, other: u64, direction: u8) {
+    fn remove_entry(
+        inout self.{direction, entry_count, neighbor, entry_start, order_index},
+        node: u64,
+        other: u64,
+        direction: u8
+    ) {
         if u64_at(in self.order_index, node) == NONE64 {
             return;
         }
@@ -88,12 +93,12 @@ impl Graph {
             if u64_at(in self.neighbor, add(start, j)) == other
                 && u8_at(in self.direction, add(start, j)) == direction
             {
-                let last = add(start, wrapping_sub(count, 1));
+                let last = add(start, count -% 1);
                 let last_neighbor = u64_at(in self.neighbor, last);
                 let last_direction = u8_at(in self.direction, last);
                 set64(inout self.neighbor, add(start, j), last_neighbor);
                 set8(inout self.direction, add(start, j), last_direction);
-                set64(inout self.entry_count, node, wrapping_sub(count, 1));
+                set64(inout self.entry_count, node, count -% 1);
                 return;
             }
         }
@@ -106,10 +111,10 @@ impl Graph {
             return;
         }
         let n = self.order.len();
-        let last = u64_at(in self.order, wrapping_sub(n, 1));
+        let last = u64_at(in self.order, n -% 1);
         set64(inout self.order, index, last);
         set64(inout self.order_index, last, index);
-        self.order.truncate(wrapping_sub(n, 1));
+        self.order.truncate(n -% 1);
         set64(inout self.order_index, node, NONE64);
         let entry_count = u64_at(in self.entry_count, node);
         for j in 0..entry_count {
@@ -221,16 +226,16 @@ fn dfs_from(
     root: u64,
     inout discovered: ChunkSeq[u8],
     inout finished: ChunkSeq[u8],
-    inout post: ChunkSeq[u64]
+    inout post: ChunkSeq[u64],
+    inout stack: ChunkSeq[u64]
 ) {
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
     stack.push(root);
     loop {
         let stack_len = stack.len();
         if stack_len == 0 {
             break;
         }
-        let node = u64_at(in stack, wrapping_sub(stack_len, 1));
+        let node = u64_at(in stack, stack_len -% 1);
         if u8_at(in discovered, node) == 0 {
             set8(inout discovered, node, 1);
             let entry_count = u64_at(in graph.entry_count, node);
@@ -243,7 +248,7 @@ fn dfs_from(
                 }
             }
         } else {
-            stack.truncate(wrapping_sub(stack_len, 1));
+            stack.truncate(stack_len -% 1);
             if u8_at(in finished, node) == 0 {
                 set8(inout finished, node, 1);
                 post.push(node);
@@ -282,37 +287,40 @@ pub fn layout(in program: Program, func: FnRow) -> Layout {
     let edges = targets(in program, func);
     let mut graph = build(in edges, n);
     // the postorder of the whole graph from the entry
-    let mut post: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Reuse the three result buffers for DFS. Both postorders are
+    // needed until cycle detection, and the stack is empty after each DFS.
+    let mut order = ChunkSeq::new[u64]();
+    let mut finish = ChunkSeq::new[u64]();
+    let mut stack = ChunkSeq::new[u64]();
     let mut reached = zeros8(n);
     let mut visited = zeros8(n);
-    dfs_from(in graph, 0, inout visited, inout reached, inout post);
+    dfs_from(in graph, 0, inout visited, inout reached, inout order, inout stack);
     // the live graph: the unreached blocks removed in ascending order
-    let mut unreached: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for block in 0..n {
         if u8_at(in reached, block) == 0 {
-            unreached.push(block);
             graph.remove_node(block);
         }
     }
     // `toposort`'s finish order over the live nodes in `IndexMap` order
-    let mut finish: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut discovered = zeros8(n);
     let mut finished = zeros8(n);
     for i in 0..graph.order.len() {
         let node = u64_at(in graph.order, i);
         if u8_at(in discovered, node) == 0 {
-            dfs_from(in graph, node, inout discovered, inout finished, inout finish);
+            dfs_from(in graph, node, inout discovered, inout finished, inout finish, inout stack);
         }
     }
     // strongly connected components (Kosaraju over the incoming entries),
     // in reverse finish order
     let mut component = zeros64(n);
-    let mut component_size: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Removal is complete, so the index table can hold component sizes.
+    let mut component_size = zeros64(0);
+    swap(inout component_size, inout graph.order_index);
+    component_size.clear();
     component_size.push(0);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let finish_len = finish.len();
     for step in 0..finish_len {
-        let node = u64_at(in finish, wrapping_sub(wrapping_sub(finish_len, 1), step));
+        let node = u64_at(in finish, (finish_len -% 1) -% step);
         if u64_at(in component, node) == 0 {
             let id = component_size.len();
             component_size.push(0);
@@ -323,8 +331,8 @@ pub fn layout(in program: Program, func: FnRow) -> Layout {
                 if stack_len == 0 {
                     break;
                 }
-                let top = u64_at(in stack, wrapping_sub(stack_len, 1));
-                stack.truncate(wrapping_sub(stack_len, 1));
+                let top = u64_at(in stack, stack_len -% 1);
+                stack.truncate(stack_len -% 1);
                 set64(inout component_size, id, inc(u64_at(in component_size, id)));
                 let entry_count = u64_at(in graph.entry_count, top);
                 for j in 0..entry_count {
@@ -340,7 +348,7 @@ pub fn layout(in program: Program, func: FnRow) -> Layout {
         }
     }
     let mut cyclic = zeros8(n);
-    let mut cyclic_list: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut has_cycle = false;
     for block in 0..n {
         let comp_id = u64_at(in component, block);
         if comp_id != 0 {
@@ -355,23 +363,28 @@ pub fn layout(in program: Program, func: FnRow) -> Layout {
             }
             if on_cycle {
                 set8(inout cyclic, block, 1);
-                cyclic_list.push(block);
+                has_cycle = true;
             }
         }
     }
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if cyclic_list.len() == 0 {
-        for step in 0..finish_len {
-            order.push(u64_at(in finish, wrapping_sub(wrapping_sub(finish_len, 1), step)));
-        }
-    } else {
-        let post_len = post.len();
-        for step in 0..post_len {
-            order.push(u64_at(in post, wrapping_sub(wrapping_sub(post_len, 1), step)));
-        }
+    if !has_cycle {
+        swap(inout order, inout finish);
     }
-    for i in 0..unreached.len() {
-        order.push(u64_at(in unreached, i));
+    for i in 0..(order.len() / 2) {
+        let j = (order.len() -% 1) -% i;
+        let first = u64_at(in order, i);
+        set64(inout order, i, u64_at(in order, j));
+        set64(inout order, j, first);
+    }
+    let mut cyclic_list = finish;
+    cyclic_list.clear();
+    for block in 0..n {
+        if u8_at(in reached, block) == 0 {
+            order.push(block);
+        }
+        if u8_at(in cyclic, block) != 0 {
+            cyclic_list.push(block);
+        }
     }
     // A block is sealed when it is lowered if no predecessor (itself, for a
     // self loop) is still to come.
@@ -384,7 +397,7 @@ pub fn layout(in program: Program, func: FnRow) -> Layout {
             set64(inout pending, target, inc(u64_at(in pending, target)));
         }
     }
-    let mut sealed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut sealed = stack;
     for pos in 0..order.len() {
         let block = u64_at(in order, pos);
         if block != 0 && u8_at(in cyclic, block) == 0 && u64_at(in pending, block) == 0 {
@@ -394,8 +407,8 @@ pub fn layout(in program: Program, func: FnRow) -> Layout {
         let count = u64_at(in edges.count, block);
         for j in 0..count {
             let target = u64_at(in edges.target, add(start, j));
-            set64(inout pending, target, wrapping_sub(u64_at(in pending, target), 1));
+            set64(inout pending, target, u64_at(in pending, target) -% 1);
         }
     }
-    Layout { order: order, cyclic: cyclic_list, sealed: sealed }
+    Layout { order, cyclic: cyclic_list, sealed }
 }

@@ -17,6 +17,7 @@
 // byte pools, regions and edits are fixed-width rows with their holes,
 // places and copies in their own row pools.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/ast::{Ast, ConfNode, ImplNode, ItemNode, expr_at, list_at, list_len, none, pat_at};
 use @vesper/ast::lower::{lower_source, lower_surface_parsed};
 use @vesper-std/arena::{idx_from_raw};
@@ -219,7 +220,7 @@ fn limit(start: u64, end: u64) -> Dg {
     dg_str(in "E0143", in "sugar expansion exceeded its depth, size, or work limit", start, end)
 }
 
-fn related(inout target: Dg, start: u64, end: u64, in msg: Str) {
+fn related(inout target.{label_text, labels}: Dg, start: u64, end: u64, in msg: Str) {
     target.labels.push(start);
     target.labels.push(end);
     target.labels.push(target.label_text.len());
@@ -280,28 +281,31 @@ fn build_cst(in surface: P) -> Cst {
         cst.token_ends.push(token_end(in surface.t, i));
     }
     let mut open = ChunkSeq::new[u64]();
+    open.resize(surface.ev.len(), 0);
+    let mut depth = 0u64;
     let mut offset: u64 = 0;
     for i in 0..surface.ev.len() {
         let event = w32(in surface.ev, i);
         if event == 4294967295 {
-            let last = sub(open.len(), 1);
+            let last = sub(depth, 1);
             let open_node = w64(in open, last);
-            open.truncate(last);
+            depth = last;
             let mut node = node_at(in cst, open_node);
             node.end = wrapping_u32(offset);
             node.hi = wrapping_u32(cst.leaves.len());
             node.after = wrapping_u32(cst.nodes.len());
             cst.nodes.try_set(open_node, node);
         } else if event >= 2147483648 {
-            let parent = if open.len() == 0 {
+            let parent = if depth == 0 {
                 4294967295
             } else {
-                wrapping_u32(w64(in open, sub(open.len(), 1)))
+                wrapping_u32(w64(in open, sub(depth, 1)))
             };
-            open.push(cst.nodes.len());
+            let _ = open.try_set(depth, cst.nodes.len());
+            depth = inc(depth);
             cst.nodes.push(Node {
                 kind: wrapping_u8(sub(event, 2147483648)),
-                parent: parent,
+                parent,
                 start: wrapping_u32(offset),
                 end: wrapping_u32(offset),
                 lo: wrapping_u32(cst.leaves.len()),
@@ -559,7 +563,7 @@ pub fn parse_bootstrap(in src: ChunkSeq[u8], include_tests: bool) -> Option[Cst]
         HARD_TOKENS,
         max_diagnostics()
     );
-    if lexed.rejected || diags.code.len() != 0 {
+    if lexed.rejected || !diags.code.is_empty() {
         return Option::None;
     }
     let parsed = parse_surface_tokens(
@@ -570,7 +574,7 @@ pub fn parse_bootstrap(in src: ChunkSeq[u8], include_tests: bool) -> Option[Cst]
         hard_depth(),
         include_tests
     );
-    if parsed.d.code.len() != 0 {
+    if !parsed.d.code.is_empty() {
         return Option::None;
     }
     Option::Some(build_cst(in parsed))
@@ -617,7 +621,7 @@ fn parsed_surface(sink surface: P) -> Parsed {
         cat_range(inout text, in surface.d.text, msg_start, msg_end);
     }
     let cst = build_cst(in surface);
-    Parsed { cst: cst, diags: rows, diag_text: text, refused: dg_ok(), surface: surface }
+    Parsed { cst, diags: rows, diag_text: text, refused: dg_ok(), surface }
 }
 
 // Spans into the original module, before rule expansion changes byte offsets.
@@ -658,7 +662,7 @@ pub fn may_declare_sugar(in source: ChunkSeq[u8]) -> bool {
         HARD_TOKENS,
         max_diagnostics()
     );
-    if tokens.rejected || tokens.limited || diags.code.len() != 0 {
+    if tokens.rejected || tokens.limited || !diags.code.is_empty() {
         return true;
     }
     let mut keyword = false;
@@ -786,7 +790,7 @@ pub fn inspect_module_sugars(
                             name_end: leaf_e(in cst, name),
                             declaration_start: n_start(in cst, declaration),
                             declaration_end: n_end(in cst, declaration),
-                            public: public
+                            public
                         });
                     }
                     break;
@@ -912,6 +916,7 @@ const RULE_SPACED_BRACE: u64 = 9;
 const RW: u64 = 10;
 
 struct Reg {
+    scratch: WorkVectors,
     pool: ChunkSeq[u8],
     defs: ChunkSeq[u64],
     rules: ChunkSeq[u64],
@@ -926,11 +931,11 @@ struct Reg {
 const HW: u64 = 5;
 
 fn df(in registry: Reg, def: u64, field: u64) -> u64 {
-    w64(in registry.defs, add(wrapping_mul(def, DW), field))
+    w64(in registry.defs, add(def *% DW, field))
 }
 
 fn rf(in registry: Reg, rule: u64, field: u64) -> u64 {
-    w64(in registry.rules, add(wrapping_mul(rule, RW), field))
+    w64(in registry.rules, add(rule *% RW, field))
 }
 
 fn ndefs(in registry: Reg) -> u64 {
@@ -941,7 +946,7 @@ fn pool_text(in registry: Reg, first: u64, len: u64) -> ChunkSeq[u8] {
     range_of(in registry.pool, first, add(first, len))
 }
 
-fn pool_push(inout registry: Reg, in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+fn pool_push(inout registry.{pool}: Reg, in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     let first = registry.pool.len();
     cat_range(inout registry.pool, in src, start, end);
     first
@@ -990,19 +995,19 @@ pub fn definition_header(
     }
     let sort_leaf = w64(in leaves, inc(at));
     at = add(at, 2);
-    let mut header = ChunkSeq::new[u64]();
+    let header_start = at;
     loop {
         if at >= leaves.len() || leaf_k(in cst, w64(in leaves, at)) == k_l_brace() {
             break;
         }
-        header.push(w64(in leaves, at));
+
         at = inc(at);
     }
     let op = child_of(in cst, decl, N_SUGAR_OPERATOR);
     let mut nonassoc = false;
     let mut emits_at = NONE;
-    for i in 0..header.len() {
-        let leaf = w64(in header, i);
+    for i in header_start..at {
+        let leaf = w64(in leaves, i);
         if leaf_is(in cst, in src, leaf, in "none") {
             nonassoc = true;
         }
@@ -1014,23 +1019,30 @@ pub fn definition_header(
         (NONE, 0)
     } else {
         (
-            leaf_s(in cst, w64(in header, inc(emits_at))),
-            leaf_e(in cst, w64(in header, sub(header.len(), 1)))
+            leaf_s(
+                in cst,
+                if inc(emits_at) < at {
+                    w64(in leaves, inc(emits_at))
+                } else {
+                    0
+                }
+            ),
+            leaf_e(in cst, w64(in leaves, sub(at, 1)))
         )
     };
     Result::Ok(DefinitionHeader {
-        name_leaf: name_leaf,
-        sort_leaf: sort_leaf,
-        op: op,
-        nonassoc: nonassoc,
-        effect_start: effect_start,
-        effect_end: effect_end,
+        name_leaf,
+        sort_leaf,
+        op,
+        nonassoc,
+        effect_start,
+        effect_end,
     })
 }
 
 // `read_definition(source, decl, import)`.
 fn read_definition(
-    inout registry: Reg,
+    inout registry.{defs, keys, pool, rules, scratch.bytes}: Reg,
     in src: ChunkSeq[u8],
     in cst: Cst,
     decl: u64,
@@ -1047,7 +1059,7 @@ fn read_definition(
     if header.effect_start != NONE {
         let start = header.effect_start;
         let end = header.effect_end;
-        let mut wrapped = ChunkSeq::new[u8]();
+        let mut wrapped = take_vector[u8](inout registry.scratch.bytes);
         cat(inout wrapped, in "fn __sugar_row() ");
         cat_range(inout wrapped, in src, start, end);
         cat(inout wrapped, in " {}");
@@ -1055,12 +1067,13 @@ fn read_definition(
             Option::Some(decoded) => decoded,
             Option::None => String::new(),
         };
+        return_vector[u8](inout registry.scratch.bytes, sink wrapped);
         let lowered = lower_source(in text.as_str());
-        if lowered.p.d.code.len() != 0 {
+        if !lowered.p.d.code.is_empty() {
             return diag(in "invalid sugar effect row", decl_start, decl_end);
         }
         let ast = lowered.ast;
-        if ast.m_items.len() != 0 {
+        if !ast.m_items.is_empty() {
             let item = item_of(in ast, 0);
             if item.kind == 2 {
                 let func = fn_of(in ast, item.node);
@@ -1098,7 +1111,7 @@ fn read_definition(
 // effect row for rejection at selection, without linking the host effect
 // AST reader (also allow a registry to index unused declarations).
 fn read_bootstrap_definition(
-    inout registry: Reg,
+    inout registry.{defs, keys, pool, rules, scratch.bytes}: Reg,
     in src: ChunkSeq[u8],
     in cst: Cst,
     decl: u64,
@@ -1127,7 +1140,7 @@ fn read_bootstrap_definition(
 }
 
 fn record_definition(
-    inout registry: Reg,
+    inout registry.{defs, keys, pool, rules, scratch.bytes}: Reg,
     in src: ChunkSeq[u8],
     in cst: Cst,
     decl: u64,
@@ -1144,7 +1157,7 @@ fn record_definition(
     let rule_first = registry.rules.len() / RW;
     let key_first = registry.keys.len() >> 1;
     let rules = children_of(in cst, decl, N_SUGAR_RULE);
-    let mut sort = ChunkSeq::new[u8]();
+    let mut sort = take_vector[u8](inout registry.scratch.bytes);
     cat_range(inout sort, in src, leaf_s(in cst, sort_leaf), leaf_e(in cst, sort_leaf));
     for rule_index in 0..rules.len() {
         let rule = w64(in rules, rule_index);
@@ -1245,6 +1258,7 @@ fn record_definition(
     );
     registry.defs.push(sort_first);
     registry.defs.push(sort.len());
+    return_vector[u8](inout registry.scratch.bytes, sink sort);
     if op != NONE {
         let op_first = pool_push(inout registry, in src, n_start(in cst, op), n_end(in cst, op));
         registry.defs.push(op_first);
@@ -1293,7 +1307,7 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
             df(in registry, id, 0),
             add(df(in registry, id, 0), df(in registry, id, 1))
         );
-    let mut keys = ChunkSeq::new[u64]();
+    let mut keys = take_vector[u64](inout registry.scratch.words);
     if alias {
         keys.push(visible_first);
         keys.push(visible_len);
@@ -1308,7 +1322,7 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
         let key_first = w64(in keys, key << 1);
         let key_len = w64(in keys, inc(key << 1));
         for head in 0..(registry.heads.len() / HW) {
-            let row = wrapping_mul(head, HW);
+            let row = head *% HW;
             let head_first = w64(in registry.heads, row);
             let head_len = w64(in registry.heads, inc(row));
             if w64(in registry.heads, add(row, 4)) == env
@@ -1321,12 +1335,18 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
                     add(key_first, key_len)
                 )
             {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout registry.scratch.bytes);
                 cat(inout message, in "duplicate sugar binding for `");
                 cat_range(inout message, in registry.pool, key_first, add(key_first, key_len));
                 message.push(96);
                 let rule = def_rule(in registry, id, 0);
-                return diag_seq(in message, rf(in registry, rule, 6), rf(in registry, rule, 7));
+                let diagnostic = diag_seq(
+                    in message,
+                    rf(in registry, rule, 6),
+                    rf(in registry, rule, 7)
+                );
+                return_vector[u8](inout registry.scratch.bytes, sink message);
+                return diagnostic;
             }
         }
         registry.heads.push(key_first);
@@ -1335,6 +1355,7 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
         registry.heads.push(if alias { 1 } else { 0 });
         registry.heads.push(env);
     }
+    return_vector[u64](inout registry.scratch.words, sink keys);
     dg_ok()
 }
 
@@ -1351,7 +1372,7 @@ fn find_head(
         0
     };
     for head in 0..(registry.heads.len() / HW) {
-        let row = wrapping_mul(head, HW);
+        let row = head *% HW;
         let head_first = w64(in registry.heads, row);
         let head_len = w64(in registry.heads, inc(row));
         if w64(in registry.heads, add(row, 4)) == env
@@ -1400,11 +1421,10 @@ fn lookup(
         alias = w64(in registry.heads, add(row, 3)) == 1;
         return w64(in registry.heads, add(row, 2));
     }
-    let mut message = ChunkSeq::new[u8]();
-    cat(inout message, in "unresolved sugar `");
-    cat_range(inout message, in src, key_start, key_end);
-    message.push(96);
-    err = dg_new(in "E0142", in message, call_start, call_end);
+    err = dg_str(in "E0142", in "unresolved sugar `", call_start, call_end);
+    cat_range(inout err.msg, in src, key_start, key_end);
+    err.msg.push(96);
+
     NONE
 }
 
@@ -1574,6 +1594,7 @@ const MAP_ORIGINAL_END: u64 = 3;
 const MAP_COPIED: u64 = 4;
 
 pub struct St {
+    scratch: WorkVectors,
     src: ChunkSeq[u8],
     mark: ChunkSeq[u8],
     maps: ChunkSeq[u64],
@@ -1605,7 +1626,7 @@ fn mp(in state: St, row: u64, field: u64) -> u64 {
 }
 
 fn map_word(in maps: ChunkSeq[u64], row: u64, field: u64) -> u64 {
-    w64(in maps, add(wrapping_mul(row, MAP_WORDS), field))
+    w64(in maps, add(row *% MAP_WORDS, field))
 }
 
 fn nregs(in state: St) -> u64 {
@@ -1613,7 +1634,7 @@ fn nregs(in state: St) -> u64 {
 }
 
 fn rg(in state: St, region: u64, field: u64) -> u64 {
-    w64(in state.regions, add(wrapping_mul(region, RG), field))
+    w64(in state.regions, add(region *% RG, field))
 }
 
 // Rule identity and original call range for reverse-roundtrip validation.
@@ -2008,6 +2029,7 @@ pub fn original_span_words(in maps: ChunkSeq[u64], start: u64, end: u64) -> (u64
 const EW: u64 = 21;
 
 struct Eds {
+    scratch: WorkVectors,
     rows: ChunkSeq[u64],
     text: ChunkSeq[u8],
     holes: ChunkSeq[u64],
@@ -2017,6 +2039,7 @@ struct Eds {
 
 fn eds_new() -> Eds {
     Eds {
+        scratch: work_vectors(),
         rows: ChunkSeq::new[u64](),
         text: ChunkSeq::new[u8](),
         holes: ChunkSeq::new[u64](),
@@ -2026,7 +2049,7 @@ fn eds_new() -> Eds {
 }
 
 fn ed(in edits: Eds, edit: u64, field: u64) -> u64 {
-    w64(in edits.rows, add(wrapping_mul(edit, EW), field))
+    w64(in edits.rows, add(edit *% EW, field))
 }
 
 fn neds(in edits: Eds) -> u64 {
@@ -2035,7 +2058,7 @@ fn neds(in edits: Eds) -> u64 {
 
 // A plain edit: no region, no copies.
 fn push_plain(
-    inout edits: Eds,
+    inout edits.{rows, text, copies}: Eds,
     old_start: u64,
     old_end: u64,
     in text: ChunkSeq[u8],
@@ -2180,12 +2203,12 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
         let hole_count = rg(in state, region, 3);
         let place_first = rg(in state, region, 4);
         let place_count = rg(in state, region, 5);
-        let units = wrapping_mul(add(add(1, hole_count), place_count), inc(ncopies));
+        let units = add(add(1, hole_count), place_count) *% inc(ncopies);
         let spent_region = charge(inout work, units, origin_start, origin_end);
         if spent_region.failed {
             return spent_region;
         }
-        let mut spans = ChunkSeq::new[u64]();
+        let mut spans = take_vector[u64](inout state.scratch.words);
         project_span(
             in edits,
             edit_index,
@@ -2195,7 +2218,7 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
         );
         let new_hole_first = holes.len() >> 1;
         for hole in hole_first..add(hole_first, hole_count) {
-            let mut projected = ChunkSeq::new[u64]();
+            let mut projected = take_vector[u64](inout state.scratch.words);
             project_span(
                 in edits,
                 edit_index,
@@ -2204,12 +2227,13 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
                 inout projected
             );
             holes.extend(in projected.as_slice());
+            return_vector[u64](inout state.scratch.words, sink projected);
         }
         let new_hole_count = sub(holes.len() >> 1, new_hole_first);
         let new_place_first = places.len() / 3;
         for place in place_first..add(place_first, place_count) {
-            let row = wrapping_mul(place, 3);
-            let mut projected = ChunkSeq::new[u64]();
+            let row = place *% 3;
+            let mut projected = take_vector[u64](inout state.scratch.words);
             project_span(
                 in edits,
                 edit_index,
@@ -2222,13 +2246,14 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
                 places.push(w64(in projected, inc(span << 1)));
                 places.push(w64(in state.places, add(row, 2)));
             }
+            return_vector[u64](inout state.scratch.words, sink projected);
         }
         let new_place_count = sub(places.len() / 3, new_place_first);
         // The first projection was charged above. Bound the additional
         // scans before iterating over any duplicated policy children.
         if spans.len() > 2 {
             let children = add(new_hole_count, new_place_count);
-            let extra = wrapping_mul(sub(spans.len() >> 1, 1), children);
+            let extra = sub(spans.len() >> 1, 1) *% children;
             let spent_copies = charge(inout work, extra, origin_start, origin_end);
             if spent_copies.failed {
                 return spent_copies;
@@ -2245,8 +2270,9 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
                 regs.push(rg(in state, region, col));
             }
         }
+        return_vector[u64](inout state.scratch.words, sink spans);
     }
-    let mut maps = ChunkSeq::new[u64]();
+    let mut maps = take_vector[u64](inout state.scratch.words);
     emit_maps(in state, 0, old_start, 0, inout maps);
     let copy_first = ed(in edits, edit_index, 16);
     for copy in 0..ncopies {
@@ -2263,7 +2289,7 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
     let mut complete = ChunkSeq::new[u64]();
     let mut fill: u64 = 0;
     for map_row in 0..(maps.len() / 5) {
-        let row = wrapping_mul(map_row, 5);
+        let row = map_row *% 5;
         let exp_start = w64(in maps, row);
         if fill < exp_start {
             complete.push(fill);
@@ -2285,6 +2311,7 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
         complete.push(0);
     }
     state.maps = complete;
+    return_vector[u64](inout state.scratch.words, sink maps);
     let mut text = ChunkSeq::new[u8]();
     cat_range(inout text, in state.src, 0, old_start);
     cat_range(inout text, in edits.text, text_first, add(text_first, text_len));
@@ -2307,7 +2334,7 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
         }
         for place in place_first..add(place_first, place_count) {
             for col in 0..3 {
-                places.push(w64(in edits.places, add(wrapping_mul(place, 3), col)));
+                places.push(w64(in edits.places, add(place *% 3, col)));
             }
         }
         regs.push(ed(in edits, edit_index, 11));
@@ -2376,7 +2403,7 @@ fn collect_used(in src: ChunkSeq[u8], inout used: ChunkSeq[u64]) {
                     ok = false;
                     break;
                 }
-                value = add(wrapping_mul(value, 10), digit);
+                value = add(value *% 10, digit);
             }
             if ok {
                 let mut seen = false;
@@ -2396,8 +2423,12 @@ fn collect_used(in src: ChunkSeq[u8], inout used: ChunkSeq[u64]) {
 }
 
 // `fresh_prefix(once(source).chain(imports' declarations))`.
-fn fresh_prefix(in src: ChunkSeq[u8], in imports: Imports) -> ChunkSeq[u8] {
-    let mut used = ChunkSeq::new[u64]();
+fn fresh_prefix(
+    in src: ChunkSeq[u8],
+    in imports: Imports,
+    inout words: ChunkSeq[ChunkSeq[u64]]
+) -> ChunkSeq[u8] {
+    let mut used = take_vector[u64](inout words);
     collect_used(in src, inout used);
     for i in 0..n_imports(in imports) {
         let decl = import_decl(in imports, i);
@@ -2416,6 +2447,7 @@ fn fresh_prefix(in src: ChunkSeq[u8], in imports: Imports) -> ChunkSeq[u8] {
         }
         id = inc(id);
     }
+    return_vector[u64](inout words, sink used);
     let mut r#out = ChunkSeq::new[u8]();
     cat(inout r#out, in "__vesper_sugar_");
     push_decimal(inout r#out, id);
@@ -2493,13 +2525,14 @@ pub struct PackageSugarBinding {
 }
 
 fn import_plan_add(
-    inout imports: Imports,
+    inout imports.{rows, text}: Imports,
     inout definitions_used: ChunkSeq[u64],
-    in definitions: ChunkSeq[PackageSugarDefinition],
+    in definitions: Slice[PackageSugarDefinition],
     definition_index: u64,
     in alias: ChunkSeq[u8]
 ) -> Option[u64] {
-    for i in 0..definitions_used.len() {
+    let row = imports.rows.len() >> 2;
+    for i in 0..row {
         let alias_start = w64(in imports.rows, i << 2);
         let alias_length = w64(in imports.rows, inc(i << 2));
         if w64(in definitions_used, i) == definition_index
@@ -2513,7 +2546,7 @@ fn import_plan_add(
             return Option::Some(i);
         }
     }
-    if definitions_used.len() >= MAX_STEPS {
+    if row >= MAX_STEPS {
         return Option::None;
     }
     match definitions.try_get(definition_index) {
@@ -2532,15 +2565,19 @@ fn import_plan_add(
             imports.rows.push(alias.len());
             imports.rows.push(declaration_start);
             imports.rows.push(definition.declaration.len());
-            let row = definitions_used.len();
-            definitions_used.push(definition_index);
+
+            let _ = definitions_used.try_set(row, definition_index);
             Option::Some(row)
         },
         Option::None => Option::None,
     }
 }
 
-fn visible_plan_name(inout imports: Imports, in alias: ChunkSeq[u8], target: u64) {
+fn visible_plan_name(
+    inout imports.{visible, rows, text}: Imports,
+    in alias: ChunkSeq[u8],
+    target: u64
+) {
     for i in 0..imports.visible.len() {
         let previous = w64(in imports.visible, i) << 2;
         let start = w64(in imports.rows, previous);
@@ -2562,6 +2599,7 @@ pub fn plan_bootstrap_definitions(
 ) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let mut aliases = ChunkSeq::new[u64]();
+    aliases.resize(bindings.len(), 0);
     for i in 0..bindings.len() {
         match bindings.try_get(i) {
             Option::Some(binding) => {
@@ -2583,7 +2621,7 @@ pub fn plan_bootstrap_definitions(
                 }
                 if !seen {
                     rows.push(binding.definition);
-                    aliases.push(i);
+                    let _ = aliases.try_set(sub(rows.len(), 1), i);
                 }
             },
             Option::None => {},
@@ -2609,6 +2647,7 @@ pub fn plan_bootstrap_sugars(
     }
     let mut imports = imports_none();
     let mut definitions_used = ChunkSeq::new[u64]();
+    definitions_used.resize(bindings.len(), 0);
     for i in 0..bindings.len() {
         match bindings.try_get(i) {
             Option::Some(binding) => {
@@ -2616,7 +2655,7 @@ pub fn plan_bootstrap_sugars(
                     match import_plan_add(
                         inout imports,
                         inout definitions_used,
-                        in definitions,
+                        in definitions.as_slice(),
                         binding.definition,
                         in binding.alias
                     ) {
@@ -2662,7 +2701,7 @@ fn import_decl(in imports: Imports, i: u64) -> ChunkSeq[u8] {
 // scopes.
 fn read_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg {
     let n = n_imports(in imports);
-    if imports.scope_of.len() != 0 && imports.scope_of.len() != n {
+    if !imports.scope_of.is_empty() && imports.scope_of.len() != n {
         return diag(in "incomplete sugar definition scopes", 0, 0);
     }
     for i in 0..n {
@@ -2682,7 +2721,7 @@ fn read_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg
 
 fn read_bootstrap_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg {
     let n = n_imports(in imports);
-    if imports.scope_of.len() != 0 {
+    if !imports.scope_of.is_empty() {
         return diag(in "bootstrap sugar does not use definition scopes", 0, 0);
     }
     for i in 0..n {
@@ -2708,7 +2747,7 @@ fn read_bootstrap_imports(inout registry: Reg, in imports: Imports, inout work: 
 }
 
 fn read_parsed_sugar(
-    inout registry: Reg,
+    inout registry.{defs, keys, pool, rules, scratch.bytes}: Reg,
     in decl: ChunkSeq[u8],
     sink parsed: Parsed,
     i: u64
@@ -2716,7 +2755,7 @@ fn read_parsed_sugar(
     if parsed.refused.failed {
         return parsed.refused;
     }
-    if parsed.diags.len() != 0 {
+    if !parsed.diags.is_empty() {
         let code = w64(in parsed.diags, 0);
         let first = w64(in parsed.diags, 3);
         let message = range_of(in parsed.diag_text, first, add(first, w64(in parsed.diags, 4)));
@@ -2745,7 +2784,12 @@ fn missing_sugar_declaration() -> Dg {
     diag(in "imported sugar binding is missing its declaration", 0, 0)
 }
 
-fn read_sugar_declaration(inout registry: Reg, in decl: ChunkSeq[u8], in cst: Cst, i: u64) -> Dg {
+fn read_sugar_declaration(
+    inout registry.{defs, keys, pool, rules, scratch.bytes}: Reg,
+    in decl: ChunkSeq[u8],
+    in cst: Cst,
+    i: u64
+) -> Dg {
     let found = first_sugar_declaration(in cst);
     if found == NONE {
         return missing_sugar_declaration();
@@ -2781,7 +2825,7 @@ fn bind_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg
         return bound;
     }
     // One environment per distinct scope, numbered by first use.
-    let mut made = ChunkSeq::new[u64]();
+    let mut made = take_vector[u64](inout registry.scratch.words);
     for i in 0..imports.scope_of.len() {
         let scope = w64(in imports.scope_of, i);
         let mut index = NONE;
@@ -2795,7 +2839,7 @@ fn bind_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg
             made.push(scope);
             let first = w64(in imports.scopes, scope << 1);
             for name_row in first..add(first, w64(in imports.scopes, inc(scope << 1))) {
-                let row = wrapping_mul(name_row, 3);
+                let row = name_row *% 3;
                 let name_first = w64(in imports.names, row);
                 let name_len = w64(in imports.names, inc(row));
                 let spent = charge(inout work, inc(name_len), 0, 0);
@@ -2822,13 +2866,14 @@ fn bind_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg
         }
         registry.imported_scope.push(index);
     }
+    return_vector[u64](inout registry.scratch.words, sink made);
     dg_ok()
 }
 
 // ---------------------------------------------------------------- expansion
 
 fn mapped_diag(in state: St, in parsed: Parsed, i: u64, with_related: bool) -> Dg {
-    let row = wrapping_mul(i, 5);
+    let row = i *% 5;
     let code = w64(in parsed.diags, row);
     let start = w64(in parsed.diags, inc(row));
     let end = w64(in parsed.diags, add(row, 2));
@@ -2908,7 +2953,7 @@ fn forge_regions(in state: St, in registry: Reg) -> ChunkSeq[ForgeRegion] {
         let mut places = ChunkSeq::new[ForgeRange]();
         let base = rg(in state, i, REGION_PLACE_START);
         for j in base..add(base, rg(in state, i, REGION_PLACE_COUNT)) {
-            let at = wrapping_mul(j, PLACE_STRIDE);
+            let at = j *% PLACE_STRIDE;
             places.push(ForgeRange {
                 start: w64(in state.places, at),
                 end: w64(in state.places, inc(at)),
@@ -2952,7 +2997,7 @@ pub fn expand_for_forge(
 }
 
 fn ex_err(sink outcome: Dg, sink state: St, sink registry: Reg) -> Ex {
-    Ex { diag: outcome, changed: false, state: state, registry: registry }
+    Ex { diag: outcome, changed: false, state, registry }
 }
 
 // `expand_sugar_with_scopes_for_execution(source, imports, scopes,
@@ -2985,6 +3030,7 @@ pub fn expand_metered(
         work = WORK;
     }
     let mut registry = Reg {
+        scratch: work_vectors(),
         pool: ChunkSeq::new[u8](),
         defs: ChunkSeq::new[u64](),
         rules: ChunkSeq::new[u64](),
@@ -2993,6 +3039,7 @@ pub fn expand_metered(
         imported_scope: ChunkSeq::new[u64]()
     };
     let mut state = St {
+        scratch: work_vectors(),
         src: ChunkSeq::new[u8](),
         mark: ChunkSeq::new[u8](),
         maps: ChunkSeq::new[u64](),
@@ -3007,7 +3054,7 @@ pub fn expand_metered(
     if import_result.failed {
         return ex_err(sink import_result, sink state, sink registry);
     }
-    state.mark = fresh_prefix(in source, in imports);
+    state.mark = fresh_prefix(in source, in imports, inout registry.scratch.words);
     cat_seq(inout state.src, in source);
     state.maps.push(0);
     state.maps.push(source.len());
@@ -3025,10 +3072,10 @@ pub fn expand_metered(
         if parsed.refused.failed {
             return ex_err(sink parsed.refused, sink state, sink registry);
         }
-        let mut decls = ChunkSeq::new[u64]();
+        let mut decls = take_vector[u64](inout state.scratch.words);
 
-        let mut calls = ChunkSeq::new[u64]();
-        let mut starts = ChunkSeq::new[u64]();
+        let mut calls = take_vector[u64](inout state.scratch.words);
+        let mut starts = take_vector[u64](inout state.scratch.words);
         let mut macro_syntax = false;
         for node_index in 0..parsed.cst.nodes.len() {
             let kind = node_at(in parsed.cst, node_index).kind;
@@ -3043,9 +3090,9 @@ pub fn expand_metered(
                 starts.push(sig_start(in parsed.cst, node_index));
             }
         }
-        let has_calls = calls.len() != 0;
-        if parsed.diags.len() != 0 {
-            if !changed && decls.len() == 0 && !has_calls {
+        let has_calls = !calls.is_empty();
+        if !parsed.diags.is_empty() {
+            if !changed && decls.is_empty() && !has_calls {
                 let mut r#out = ex_err(dg_ok(), sink state, sink registry);
                 r#out.changed = false;
                 return r#out;
@@ -3054,11 +3101,11 @@ pub fn expand_metered(
             return ex_err(sink failure, sink state, sink registry);
         }
         let cst = parsed.cst;
-        if !has_calls && decls.len() == 0 {
+        if !has_calls && decls.is_empty() {
             if changed {
                 if macro_syntax {
                     let strict = parse(in state.src, include_tests);
-                    if strict.diags.len() != 0 {
+                    if !strict.diags.is_empty() {
                         let failure = mapped_diag(in state, in strict, 0, false);
                         return ex_err(sink failure, sink state, sink registry);
                     }
@@ -3087,6 +3134,8 @@ pub fn expand_metered(
             return ex_err(sink failure, sink state, sink registry);
         }
         let mut edits = eds_new();
+        let mut space = take_vector[u8](inout state.scratch.bytes);
+        space.extend(in " ".as_bytes());
         for decl_index in 0..decls.len() {
             let decl = w64(in decls, decl_index);
             if changed {
@@ -3114,8 +3163,7 @@ pub fn expand_metered(
             if bound.failed {
                 return ex_err(sink bound, sink state, sink registry);
             }
-            let mut space = ChunkSeq::new[u8]();
-            space.push(32);
+
             push_plain(
                 inout edits,
                 n_start(in cst, decl),
@@ -3125,7 +3173,8 @@ pub fn expand_metered(
                 n_end(in cst, decl)
             );
         }
-        if macro_syntax && decls.len() != 0 {
+        return_vector[u8](inout state.scratch.bytes, sink space);
+        if macro_syntax && !decls.is_empty() {
             calls.clear();
             starts.clear();
             for node in 0..cst.nodes.len() {
@@ -3136,6 +3185,7 @@ pub fn expand_metered(
                 }
             }
         }
+        return_vector[u64](inout state.scratch.words, sink decls);
         let mut skip_to: u64 = 0;
         // Pending calls as forest nodes; nested reparses join the forest.
         let mut pending = calls;
@@ -3148,8 +3198,8 @@ pub fn expand_metered(
             let node = w64(in pending, head);
             head = inc(head);
             let step = expand_call(
-                inout state,
-                inout registry,
+                in state,
+                in registry,
                 inout forest,
                 node,
                 in starts,
@@ -3162,30 +3212,33 @@ pub fn expand_metered(
             if step.diag.failed {
                 return ex_err(sink step.diag, sink state, sink registry);
             }
-            if step.calls.len() != 0 {
+            if !step.calls.is_empty() {
                 // Splice the nested calls in front of the queue, in order.
                 let mut front = step.calls;
                 for q in head..pending.len() {
                     front.push(w64(in pending, q));
                 }
-                pending = front;
+                let previous = replace(inout pending, sink front);
+                return_vector[u64](inout state.scratch.words, sink previous);
                 head = 0;
             }
         }
         // `edits.sort_by_key(|e| e.old.start)` then apply from the last.
         let edit_count = neds(in edits);
-        let mut order = ChunkSeq::new[u64]();
+        return_vector[u64](inout state.scratch.words, sink starts);
+        let mut order = pending;
+        order.resize(edit_count, 0);
         for i in 0..edit_count {
             let edit_start = ed(in edits, i, 0);
-            let mut at = order.len();
+            let mut at = i;
             loop {
                 if at == 0 || ed(in edits, w64(in order, sub(at, 1)), 0) <= edit_start {
                     break;
                 }
                 at = sub(at, 1);
             }
-            order.push(0);
-            let mut slot = sub(order.len(), 1);
+
+            let mut slot = i;
             loop {
                 if slot <= at {
                     break;
@@ -3206,6 +3259,7 @@ pub fn expand_metered(
                 return ex_err(sink applied, sink state, sink registry);
             }
         }
+        return_vector[u64](inout state.scratch.words, sink order);
         changed = true;
     }
     ex_err(limit(0, 0), sink state, sink registry)
@@ -3242,12 +3296,12 @@ fn step_msg(
 
 // The body of the `while let Some(node) = pending.pop_front()` loop.
 fn expand_call(
-    inout state: St,
-    inout registry: Reg,
+    in state: St,
+    in registry: Reg,
     inout cst: Cst,
     node: u64,
     in starts: ChunkSeq[u64],
-    inout edits: Eds,
+    inout edits.{copies, holes, places, rows, scratch.bytes, scratch.words, text}: Eds,
     inout skip_to: u64,
     inout steps: u64,
     inout work: u64,
@@ -3407,7 +3461,7 @@ fn expand_call(
         work = w64(in matched, 1);
         if status == MATCH_REFUSED {
             let msg_len = w64(in matched, 2);
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout edits.scratch.bytes);
             for j in 0..msg_len {
                 message.push(wrapping_u8(w64(in matched, add(3, j))));
             }
@@ -3419,6 +3473,7 @@ fn expand_call(
                 rf(in registry, rule, 7),
                 in "while matching this sugar rule"
             );
+            return_vector[u8](inout edits.scratch.bytes, sink message);
         }
         if status == MATCH_FOUND {
             chosen = rule;
@@ -3497,14 +3552,14 @@ fn expand_call(
                 if inside.refused.failed {
                     return step_err(sink inside.refused);
                 }
-                let mut found = ChunkSeq::new[u64]();
+                let mut found = take_vector[u64](inout edits.scratch.words);
                 for nested_node in 0..inside.cst.nodes.len() {
                     let kind = node_at(in inside.cst, nested_node).kind;
                     if expandable_call(in state, in registry, in inside.cst, nested_node, kind) {
                         found.push(nested_node);
                     }
                 }
-                if found.len() != 0 {
+                if !found.is_empty() {
                     postpone = true;
                     // Later captures push in front of earlier ones.
                     let base = append_cst(inout cst, in inside.cst);
@@ -3517,6 +3572,7 @@ fn expand_call(
                     }
                     nested.calls = front;
                 }
+                return_vector[u64](inout edits.scratch.words, sink found);
             }
         }
     }
@@ -3561,7 +3617,7 @@ fn expand_call(
             }
         }
     }
-    let mut mark = ChunkSeq::new[u8]();
+    let mut mark = take_vector[u8](inout edits.scratch.bytes);
     cat_seq(inout mark, in state.mark);
     push_decimal(inout mark, steps);
     mark.push(95);
@@ -3622,6 +3678,7 @@ fn expand_call(
         in mark,
         MAX_BYTES
     );
+    return_vector[u8](inout edits.scratch.bytes, sink mark);
     if scope_result.failed {
         return step_msg(
             in scope_result.msg,
@@ -3632,13 +3689,14 @@ fn expand_call(
             in "in this scope template"
         );
     }
-    if scope_result.items.len() != 0 {
+    if !scope_result.items.is_empty() {
         let at = state.src.len();
-        let mut items_text = ChunkSeq::new[u8]();
+        let mut items_text = take_vector[u8](inout edits.scratch.bytes);
         items_text.push(10);
         cat_seq(inout items_text, in scope_result.items);
         items_text.push(10);
         push_plain(inout edits, at, at, in items_text, orig_start, orig_end);
+        return_vector[u8](inout edits.scratch.bytes, sink items_text);
     }
     let end = if rule_tail { tail_end } else { call_end };
     let expr = sort_is(in registry, def, in "expr")
@@ -3646,7 +3704,7 @@ fn expand_call(
         || sort_is(in registry, def, in "infix")
         || sort_is(in registry, def, in "tag");
     let prefix: u64 = if expr { 1 } else { 0 };
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout edits.scratch.bytes);
     if expr {
         text.push(40);
         cat_seq(inout text, in rendered.text);
@@ -3674,9 +3732,9 @@ fn expand_call(
     // The region and its edit.
     let copy_first = edits.copies.len() >> 2;
     let origin_count = rendered.origins.len() / 5;
-    let mut copy_rows = ChunkSeq::new[u64]();
+    let mut copy_rows = take_vector[u64](inout edits.scratch.words);
     for origin in 0..origin_count {
-        let row = wrapping_mul(origin, 5);
+        let row = origin *% 5;
         let base = if w64(in rendered.origins, add(row, 4)) != 0 {
             call_end
         } else {
@@ -3688,7 +3746,7 @@ fn expand_call(
         copy_rows.push(add(base, w64(in rendered.origins, add(row, 3))));
     }
     // `copies.sort_by_key(|(r, _)| r.start)`, stable.
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = take_vector[u64](inout edits.scratch.words);
     for origin in 0..origin_count {
         let copy_start = w64(in copy_rows, origin << 2);
         let mut at = order.len();
@@ -3715,6 +3773,8 @@ fn expand_call(
             edits.copies.push(w64(in copy_rows, add(origin << 2, j)));
         }
     }
+    return_vector[u64](inout edits.scratch.words, sink copy_rows);
+    return_vector[u64](inout edits.scratch.words, sink order);
     let hole_first = edits.holes.len() >> 1;
     for hole in 0..(rendered.holes.len() >> 1) {
         edits.holes.push(add(add(call_start, prefix), w64(in rendered.holes, hole << 1)));
@@ -3722,7 +3782,7 @@ fn expand_call(
     }
     let place_first = edits.places.len() / 3;
     for place in 0..(rendered.places.len() / 3) {
-        let row = wrapping_mul(place, 3);
+        let row = place *% 3;
         edits.places.push(add(add(call_start, prefix), w64(in rendered.places, row)));
         edits.places.push(add(add(call_start, prefix), w64(in rendered.places, inc(row))));
         edits.places.push(w64(in rendered.places, add(row, 2)));
@@ -3735,6 +3795,7 @@ fn expand_call(
     edits.rows.push(1);
     edits.rows.push(call_start);
     edits.rows.push(add(call_start, text.len()));
+    return_vector[u8](inout edits.scratch.bytes, sink text);
     edits.rows.push(hole_first);
     edits.rows.push(rendered.holes.len() >> 1);
     edits.rows.push(place_first);
@@ -3762,16 +3823,16 @@ fn append_cst(inout forest: Cst, in cst: Cst) -> u64 {
     for i in 0..cst.nodes.len() {
         let mut node = node_at(in cst, i);
         if node.parent != 4294967295 {
-            node.parent = wrapping_add(node.parent, wrapping_u32(node_base));
+            node.parent = node.parent +% wrapping_u32(node_base);
         }
-        node.lo = wrapping_add(node.lo, wrapping_u32(leaf_base));
-        node.hi = wrapping_add(node.hi, wrapping_u32(leaf_base));
-        node.after = wrapping_add(node.after, wrapping_u32(node_base));
+        node.lo = node.lo +% wrapping_u32(leaf_base);
+        node.hi = node.hi +% wrapping_u32(leaf_base);
+        node.after = node.after +% wrapping_u32(node_base);
         forest.nodes.push(node);
     }
     for i in 0..cst.leaves.len() {
         match cst.leaves.try_get(i) {
-            Option::Some(tok) => forest.leaves.push(wrapping_add(tok, wrapping_u32(tok_base))),
+            Option::Some(tok) => forest.leaves.push(tok +% wrapping_u32(tok_base)),
             Option::None => forest.leaves.push(0),
         }
     }
@@ -3810,7 +3871,7 @@ fn protect(inout state: St, sink surface: P, include_tests: bool, inout work: u6
         return dg_new(in "E0003", in message, 0, 0);
     }
     // The non-trivia tokens as (kind, start, end).
-    let mut tokens = ChunkSeq::new[u64]();
+    let mut tokens = take_vector[u64](inout state.scratch.words);
     for i in 0..lexed.kind.len() {
         let kind = b8(in lexed.kind, i);
         if !trivia_kind(kind) {
@@ -3875,8 +3936,9 @@ fn protect(inout state: St, sink surface: P, include_tests: bool, inout work: u6
             }
         }
     }
+    return_vector[u64](inout state.scratch.words, sink tokens);
     let mut edits = eds_new();
-    names_edits(inout names, in state, in ast, inout edits);
+    names_edits(in names, in state, in ast, inout edits);
     // `edits` is in start order: apply from the last.
     let mut edit = neds(in edits);
     loop {
@@ -3889,8 +3951,8 @@ fn protect(inout state: St, sink surface: P, include_tests: bool, inout work: u6
             ed(in edits, edit, 0),
             ed(in edits, edit, 1)
         );
-        edits.rows.try_set(add(wrapping_mul(edit, EW), 18), orig_start);
-        edits.rows.try_set(add(wrapping_mul(edit, EW), 19), orig_end);
+        edits.rows.try_set(add(edit *% EW, 18), orig_start);
+        edits.rows.try_set(add(edit *% EW, 19), orig_end);
         let applied = apply(inout state, in edits, edit, inout work);
         if applied.failed {
             return applied;
@@ -3919,7 +3981,7 @@ fn copied(in state: St, at: u64) -> bool {
 
 // `field(key, span)`.
 fn field(
-    inout names: Names,
+    inout names.{shorthand}: Names,
     in state: St,
     in tokens: ChunkSeq[u64],
     in ast: Ast,
@@ -3933,12 +3995,12 @@ fn field(
     let mut tok: u64 = 0;
     let n = tokens.len() / 3;
     loop {
-        if tok >= n || w64(in tokens, add(wrapping_mul(tok, 3), 2)) > start {
+        if tok >= n || w64(in tokens, add(tok *% 3, 2)) > start {
             break;
         }
         tok = inc(tok);
     }
-    if tok > 0 && w64(in tokens, wrapping_mul(sub(tok, 1), 3)) != widen_u64(k_colon()) {
+    if tok > 0 && w64(in tokens, sub(tok, 1) *% 3) != widen_u64(k_colon()) {
         let mut seen = false;
         for q in 0..names.shorthand.len() {
             if w64(in names.shorthand, q) == start {
@@ -4012,7 +4074,7 @@ fn pat(
 }
 
 fn params(
-    inout names: Names,
+    inout names.{bindings}: Names,
     in state: St,
     in tokens: ChunkSeq[u64],
     in ast: Ast,
@@ -4027,7 +4089,7 @@ fn params(
         let param_end = widen_u64(param.end);
         let mut tok: u64 = 0;
         loop {
-            if tok >= n || w64(in tokens, add(wrapping_mul(tok, 3), 2)) > param_start {
+            if tok >= n || w64(in tokens, add(tok *% 3, 2)) > param_start {
                 break;
             }
             tok = inc(tok);
@@ -4036,12 +4098,12 @@ fn params(
             if tok >= n {
                 break;
             }
-            let tok_start = w64(in tokens, inc(wrapping_mul(tok, 3)));
-            let tok_end = w64(in tokens, add(wrapping_mul(tok, 3), 2));
+            let tok_start = w64(in tokens, inc(tok *% 3));
+            let tok_end = w64(in tokens, add(tok *% 3, 2));
             if tok_start >= param_end {
                 break;
             }
-            let kind = wrapping_u8(w64(in tokens, wrapping_mul(tok, 3)));
+            let kind = wrapping_u8(w64(in tokens, tok *% 3));
             if parameter_name_token(kind)
                 && source_spells_name(in state.src, tok_start, tok_end, in ast, param.name)
             {
@@ -4440,7 +4502,12 @@ fn starts_with_mark(in state: St, in ast: Ast, sym: u64) -> bool {
 
 // `Names::edits(mark)` as plain edits in start order (one per start, the
 // last insert winning).
-fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) {
+fn names_edits(
+    in names: Names,
+    in state: St,
+    in ast: Ast,
+    inout r#out.{copies, rows, scratch.bytes, scratch.words, text}: Eds
+) {
     let binding_count = names.bindings.len() / 5;
     let ref_count = names.refs.len() >> 2;
     // Symbols are interned: one id per spelling. Flags by id replace the
@@ -4451,7 +4518,7 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
         top = max_u64(top, inc(w64(in names.refs, i << 2)));
     }
     for binding in 0..binding_count {
-        top = max_u64(top, inc(w64(in names.bindings, wrapping_mul(binding, 5))));
+        top = max_u64(top, inc(w64(in names.bindings, binding *% 5)));
     }
     let mut seen = zeros(top);
     let mut uncopied = zeros(top);
@@ -4495,7 +4562,7 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
     let mut conflicts = ChunkSeq::new[u64]();
     let mut listed = zeros(top);
     for binding in 0..binding_count {
-        let row = wrapping_mul(binding, 5);
+        let row = binding *% 5;
         let sym = w64(in names.bindings, row);
         if b8(in generated, sym) == 0 || b8(in listed, sym) == 1 {
             continue;
@@ -4517,18 +4584,18 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
     }
     sort_by_name(in ast, inout conflicts);
     // Edits keyed by start: rows (start, end, text first, len) over `pool`.
-    let mut rows = ChunkSeq::new[u64]();
+    let mut rows = take_vector[u64](inout r#out.scratch.words);
     let mut pool = ChunkSeq::new[u8]();
     for id in 0..conflicts.len() {
         let sym = w64(in conflicts, id);
-        let mut fresh = ChunkSeq::new[u8]();
+        let mut fresh = take_vector[u8](inout r#out.scratch.bytes);
         cat_seq(inout fresh, in state.mark);
         cat(inout fresh, in "caller_");
         push_decimal(inout fresh, id);
         // Copied binders of this name, sorted by scope start (stable).
-        let mut binders = ChunkSeq::new[u64]();
+        let mut binders = take_vector[u64](inout r#out.scratch.words);
         for binder in 0..binding_count {
-            let row = wrapping_mul(binder, 5);
+            let row = binder *% 5;
             if same_name(in ast, w64(in names.bindings, row), sym)
                 && copied(in state, w64(in names.bindings, inc(row)))
             {
@@ -4536,10 +4603,7 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
                 let mut at = binders.len();
                 loop {
                     if at == 0
-                        || w64(
-                            in names.bindings,
-                            add(wrapping_mul(w64(in binders, sub(at, 1)), 5), 3)
-                        )
+                        || w64(in names.bindings, add(w64(in binders, sub(at, 1)) *% 5, 3))
                             <= binder_scope
                     {
                         break;
@@ -4558,9 +4622,9 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
                 binders.try_set(at, binder);
             }
         }
-        let mut scopes = ChunkSeq::new[u64]();
+        let mut scopes = take_vector[u64](inout r#out.scratch.words);
         for q in 0..binders.len() {
-            let row = wrapping_mul(w64(in binders, q), 5);
+            let row = w64(in binders, q) *% 5;
             let binder_start = w64(in names.bindings, inc(row));
             let binder_end = w64(in names.bindings, add(row, 2));
             rename(
@@ -4616,6 +4680,9 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
                 );
             }
         }
+        return_vector[u64](inout r#out.scratch.words, sink scopes);
+        return_vector[u64](inout r#out.scratch.words, sink binders);
+        return_vector[u8](inout r#out.scratch.bytes, sink fresh);
     }
     for row in 0..(rows.len() >> 2) {
         let first = w64(in rows, add(row << 2, 2));
@@ -4623,6 +4690,7 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
         let text = range_of(in pool, first, add(first, len));
         push_plain(inout r#out, w64(in rows, row << 2), w64(in rows, inc(row << 2)), in text, 0, 0);
     }
+    return_vector[u64](inout r#out.scratch.words, sink rows);
 }
 
 fn rename(
@@ -4774,7 +4842,7 @@ fn bootstrap_capture(in caps: Caps, in template: ChunkSeq[u8], start: u64, end: 
 }
 
 fn bootstrap_append_mapping(
-    inout state: BootstrapState,
+    inout state.{maps, src}: BootstrapState,
     in from: Slice[u8],
     start: u64,
     end: u64,
@@ -4857,7 +4925,7 @@ fn bootstrap_word_ranges(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u64]] {
         HARD_TOKENS,
         max_diagnostics()
     );
-    if lexed.rejected || diagnostics.code.len() != 0 {
+    if lexed.rejected || !diagnostics.code.is_empty() {
         return Option::None;
     }
     let mut ranges = ChunkSeq::new[u64]();
@@ -5013,7 +5081,7 @@ fn bootstrap_single_block(in source: ChunkSeq[u8], in ranges: ChunkSeq[u64]) -> 
 }
 
 fn bootstrap_render(
-    inout state: BootstrapState,
+    inout state.{maps, src, mark}: BootstrapState,
     in source: ChunkSeq[u8],
     in template: ChunkSeq[u8],
     in matched: Caps,
@@ -5044,9 +5112,8 @@ fn bootstrap_render(
         return false;
     }
     let mut used = ChunkSeq::new[bool]();
-    for _ in 0..cap_count(in matched) {
-        used.push(false);
-    }
+    used.resize(cap_count(in matched), false);
+
     let mut token: u64 = 0;
     let mut cursor: u64 = 0;
     loop {
@@ -5188,6 +5255,7 @@ fn bootstrap_expand_raw(
     in imports: Imports
 ) -> Result[BootstrapState, Dg] {
     let mut registry = Reg {
+        scratch: work_vectors(),
         pool: ChunkSeq::new[u8](),
         defs: ChunkSeq::new[u64](),
         rules: ChunkSeq::new[u64](),
@@ -5197,7 +5265,7 @@ fn bootstrap_expand_raw(
     };
     let mut state = BootstrapState {
         src: ChunkSeq::new[u8](),
-        mark: fresh_prefix(in source, in imports),
+        mark: fresh_prefix(in source, in imports, inout registry.scratch.words),
         maps: ChunkSeq::new[u64]()
     };
     if source.len() > MAX_BYTES || n_imports(in imports) > MAX_STEPS {
@@ -5384,7 +5452,7 @@ fn in_hole(in state: St, region: u64, start: u64, end: u64) -> bool {
     }
     let place_first = rg(in state, region, 4);
     for place in place_first..add(place_first, rg(in state, region, 5)) {
-        let row = wrapping_mul(place, 3);
+        let row = place *% 3;
         if w64(in state.places, row) <= start && end <= w64(in state.places, inc(row)) {
             return true;
         }
@@ -5506,6 +5574,8 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
         }
         let mut prior: u8 = 0;
         let mut clauses = ChunkSeq::new[bool]();
+        clauses.resize(lexed.kind.len(), false);
+        let mut depth = 0u64;
         for i in 0..lexed.kind.len() {
             let kind = b8(in lexed.kind, i);
             if trivia_kind(kind) {
@@ -5516,11 +5586,12 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
             let after = prior;
             prior = kind;
             if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
-                clauses.push(after == k_with() && kind == k_l_brace());
+                let _ = clauses.try_set(depth, after == k_with() && kind == k_l_brace());
+                depth = inc(depth);
             } else if (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
-                && clauses.len() != 0
+                && depth != 0
             {
-                clauses.truncate(sub(clauses.len(), 1));
+                depth = sub(depth, 1);
             }
             if token_start < start
                 || token_stop > end
@@ -5529,8 +5600,8 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
                 || after == k_colon_colon()
                 || (kind == k_lower()
                     && (after == k_l_brace() || after == k_comma())
-                    && clauses.len() != 0
-                    && clauses.try_get(sub(clauses.len(), 1)).unwrap_or(false)
+                    && depth != 0
+                    && clauses.try_get(sub(depth, 1)).unwrap_or(false)
                     && operation_selector(in lexed, i))
                 || in_hole(in state, region, token_start, token_stop)
                 || range_starts_with(
@@ -5618,10 +5689,10 @@ pub fn expand_module(
     Result::Ok(ModuleSugarOutput {
         source: expanded.state.src,
         mappings: expanded.state.maps,
-        free: free,
-        policy_words: policy_words,
+        free,
+        policy_words,
         fresh_prefix: expanded.state.mark,
-        scope_regions: scope_regions
+        scope_regions
     })
 }
 
@@ -5876,7 +5947,7 @@ fn write_policy_children(
     dst.push(0);
     let mut kept: u64 = 0;
     for i in first..add(first, count) {
-        let row = wrapping_mul(i, width);
+        let row = i *% width;
         let lo = w64(in rows, row);
         let hi = w64(in rows, inc(row));
         if (start <= lo && hi <= end) || (lo < end && start < hi) {

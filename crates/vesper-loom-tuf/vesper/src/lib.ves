@@ -93,9 +93,11 @@ const BOUND_INVALID_JSON: u64 = 1;
 const BOUND_TRAVERSAL_LIMIT: u64 = 2;
 const BOUND_COLLECTION_LIMIT: u64 = 3;
 
-// Iterative JSON container frame kinds.
-const FRAME_OBJECT: u8 = 1;
-const FRAME_ARRAY: u8 = 2;
+// Keep the expected delimiter and the item count on a single stack.
+copy struct JsonFrame {
+    close: u8,
+    count: u64,
+}
 
 // Status codes for `tuf_check_graph_depth`.
 const GRAPH_OK: u64 = 0;
@@ -105,8 +107,6 @@ const GRAPH_LIMIT: u64 = 3;
 const GRAPH_INVALID: u64 = 4;
 
 // Node visit states for iterative DFS.
-const VISIT_UNSEEN: u8 = 0;
-const VISIT_ON_PATH: u8 = 1;
 
 // Ed25519 & SHA-256 fixed sizes.
 const KEYID_BYTES: u64 = 32;
@@ -148,14 +148,14 @@ fn str_byte(in s: Str, i: u64) -> u8 {
     }
 }
 
-fn at_u8(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn at_u8(in s: Slice[u8], i: u64) -> u8 {
     match s.try_get(i) {
         Some(b) => b,
         None => 0
     }
 }
 
-fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn at_u64(in s: Slice[u64], i: u64) -> u64 {
     match s.try_get(i) {
         Some(v) => v,
         None => 0
@@ -373,7 +373,7 @@ fn skip_ws(in data: ChunkSeq[u8], pos: u64) -> u64 {
         if i >= n {
             break;
         }
-        let b = at_u8(in data, i);
+        let b = at_u8(in data.as_slice(), i);
         if b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR {
             i = i +% 1;
         } else {
@@ -392,7 +392,7 @@ fn is_hex_byte(b: u8) -> bool {
 fn scan_json_string(in data: ChunkSeq[u8], start: u64) -> u64 {
     let n = data.len();
     let fail = n +% 1;
-    if start >= n || at_u8(in data, start) != BYTE_QUOTE {
+    if start >= n || at_u8(in data.as_slice(), start) != BYTE_QUOTE {
         return fail;
     }
     let mut i = start +% 1;
@@ -400,7 +400,7 @@ fn scan_json_string(in data: ChunkSeq[u8], start: u64) -> u64 {
         if i >= n {
             break;
         }
-        let b = at_u8(in data, i);
+        let b = at_u8(in data.as_slice(), i);
         if b == BYTE_QUOTE {
             return (i +% 1);
         }
@@ -412,7 +412,7 @@ fn scan_json_string(in data: ChunkSeq[u8], start: u64) -> u64 {
             if i >= n {
                 return fail;
             }
-            let esc = at_u8(in data, i);
+            let esc = at_u8(in data.as_slice(), i);
             if esc == BYTE_QUOTE
                 || esc == BYTE_BACKSLASH
                 || esc == BYTE_SLASH
@@ -427,10 +427,10 @@ fn scan_json_string(in data: ChunkSeq[u8], start: u64) -> u64 {
                 if (i +% 4) >= n {
                     return fail;
                 }
-                if !is_hex_byte(at_u8(in data, (i +% 1)))
-                    || !is_hex_byte(at_u8(in data, (i +% 2)))
-                    || !is_hex_byte(at_u8(in data, (i +% 3)))
-                    || !is_hex_byte(at_u8(in data, (i +% 4)))
+                if !is_hex_byte(at_u8(in data.as_slice(), (i +% 1)))
+                    || !is_hex_byte(at_u8(in data.as_slice(), (i +% 2)))
+                    || !is_hex_byte(at_u8(in data.as_slice(), (i +% 3)))
+                    || !is_hex_byte(at_u8(in data.as_slice(), (i +% 4)))
                 {
                     return fail;
                 }
@@ -449,19 +449,22 @@ fn scan_json_number(in data: ChunkSeq[u8], start: u64) -> u64 {
     let n = data.len();
     let fail = n +% 1;
     let mut i = start;
-    if i < n && at_u8(in data, i) == BYTE_DASH {
+    if i < n && at_u8(in data.as_slice(), i) == BYTE_DASH {
         i = i +% 1;
     }
     if i >= n {
         return fail;
     }
-    let first = at_u8(in data, i);
+    let first = at_u8(in data.as_slice(), i);
     if first == BYTE_ZERO {
         i = i +% 1;
     } else if first >= BYTE_ONE && first <= BYTE_NINE {
         i = i +% 1;
         loop {
-            if i >= n || at_u8(in data, i) < BYTE_ZERO || at_u8(in data, i) > BYTE_NINE {
+            if i >= n
+                || at_u8(in data.as_slice(), i) < BYTE_ZERO
+                || at_u8(in data.as_slice(), i) > BYTE_NINE
+            {
                 break;
             }
             i = i +% 1;
@@ -469,28 +472,46 @@ fn scan_json_number(in data: ChunkSeq[u8], start: u64) -> u64 {
     } else {
         return fail;
     }
-    if i < n && at_u8(in data, i) == BYTE_DOT {
+    if i < n && at_u8(in data.as_slice(), i) == BYTE_DOT {
         i = i +% 1;
-        if i >= n || at_u8(in data, i) < BYTE_ZERO || at_u8(in data, i) > BYTE_NINE {
+        if i >= n
+            || at_u8(in data.as_slice(), i) < BYTE_ZERO
+            || at_u8(in data.as_slice(), i) > BYTE_NINE
+        {
             return fail;
         }
         loop {
-            if i >= n || at_u8(in data, i) < BYTE_ZERO || at_u8(in data, i) > BYTE_NINE {
+            if i >= n
+                || at_u8(in data.as_slice(), i) < BYTE_ZERO
+                || at_u8(in data.as_slice(), i) > BYTE_NINE
+            {
                 break;
             }
             i = i +% 1;
         }
     }
-    if i < n && (at_u8(in data, i) == BYTE_LOWER_E || at_u8(in data, i) == BYTE_UPPER_E) {
+    if i < n
+        && (at_u8(in data.as_slice(), i) == BYTE_LOWER_E
+            || at_u8(in data.as_slice(), i) == BYTE_UPPER_E)
+    {
         i = i +% 1;
-        if i < n && (at_u8(in data, i) == BYTE_PLUS || at_u8(in data, i) == BYTE_DASH) {
+        if i < n
+            && (at_u8(in data.as_slice(), i) == BYTE_PLUS
+                || at_u8(in data.as_slice(), i) == BYTE_DASH)
+        {
             i = i +% 1;
         }
-        if i >= n || at_u8(in data, i) < BYTE_ZERO || at_u8(in data, i) > BYTE_NINE {
+        if i >= n
+            || at_u8(in data.as_slice(), i) < BYTE_ZERO
+            || at_u8(in data.as_slice(), i) > BYTE_NINE
+        {
             return fail;
         }
         loop {
-            if i >= n || at_u8(in data, i) < BYTE_ZERO || at_u8(in data, i) > BYTE_NINE {
+            if i >= n
+                || at_u8(in data.as_slice(), i) < BYTE_ZERO
+                || at_u8(in data.as_slice(), i) > BYTE_NINE
+            {
                 break;
             }
             i = i +% 1;
@@ -509,7 +530,7 @@ fn match_literal(in data: ChunkSeq[u8], start: u64, in lit: Str) -> bool {
         if i >= m {
             break;
         }
-        if at_u8(in data, (start +% i)) != str_byte(in lit, i) {
+        if at_u8(in data.as_slice(), (start +% i)) != str_byte(in lit, i) {
             return false;
         }
         i = i +% 1;
@@ -524,8 +545,7 @@ pub fn tuf_bound_json(
     max_collection: u64
 ) -> u64 {
     let n = data.len();
-    let mut kinds: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut frames = ChunkSeq::new[JsonFrame]();
     let mut pos = skip_ws(in data, 0);
     let mut nodes: u64 = 0;
     let mut expect_value = true;
@@ -536,29 +556,28 @@ pub fn tuf_bound_json(
             if pos >= n {
                 return BOUND_INVALID_JSON;
             }
-            let depth = kinds.len();
+            let depth = frames.len();
             nodes = nodes +% 1;
             if depth > max_depth || nodes > max_nodes {
                 return BOUND_TRAVERSAL_LIMIT;
             }
-            let b = at_u8(in data, pos);
+            let b = at_u8(in data.as_slice(), pos);
             if b == BYTE_LBRACE {
                 pos = skip_ws(in data, (pos +% 1));
-                if pos < n && at_u8(in data, pos) == BYTE_RBRACE {
+                if pos < n && at_u8(in data.as_slice(), pos) == BYTE_RBRACE {
                     pos = pos +% 1;
                     expect_value = false;
                 } else {
                     if max_collection == 0 {
                         return BOUND_COLLECTION_LIMIT;
                     }
-                    kinds.push(FRAME_OBJECT);
-                    counts.push(1);
+                    frames.push(JsonFrame { close: BYTE_RBRACE, count: 1 });
                     let key_end = scan_json_string(in data, pos);
                     if key_end > n {
                         return BOUND_INVALID_JSON;
                     }
                     pos = skip_ws(in data, key_end);
-                    if pos >= n || at_u8(in data, pos) != BYTE_COLON {
+                    if pos >= n || at_u8(in data.as_slice(), pos) != BYTE_COLON {
                         return BOUND_INVALID_JSON;
                     }
                     pos = pos +% 1;
@@ -566,15 +585,14 @@ pub fn tuf_bound_json(
                 }
             } else if b == BYTE_LBRACKET {
                 pos = skip_ws(in data, (pos +% 1));
-                if pos < n && at_u8(in data, pos) == BYTE_RBRACKET {
+                if pos < n && at_u8(in data.as_slice(), pos) == BYTE_RBRACKET {
                     pos = pos +% 1;
                     expect_value = false;
                 } else {
                     if max_collection == 0 {
                         return BOUND_COLLECTION_LIMIT;
                     }
-                    kinds.push(FRAME_ARRAY);
-                    counts.push(1);
+                    frames.push(JsonFrame { close: BYTE_RBRACKET, count: 1 });
                     expect_value = true;
                 }
             } else if b == BYTE_QUOTE {
@@ -614,7 +632,7 @@ pub fn tuf_bound_json(
             }
         } else {
             pos = skip_ws(in data, pos);
-            if kinds.try_get(0) == Option::None {
+            if frames.is_empty() {
                 if pos == n {
                     return BOUND_OK;
                 }
@@ -623,33 +641,34 @@ pub fn tuf_bound_json(
             if pos >= n {
                 return BOUND_INVALID_JSON;
             }
-            let top = kinds.len() -% 1;
-            let kind = at_u8(in kinds, top);
-            let b = at_u8(in data, pos);
+            let top = frames.len() -% 1;
+            let mut frame = match frames.try_get(top) {
+                Option::Some(f) => f,
+                Option::None => return BOUND_INVALID_JSON,
+            };
+            let b = at_u8(in data.as_slice(), pos);
             if b == BYTE_COMMA {
-                let next_count = at_u64(in counts, top) +% 1;
+                let next_count = frame.count +% 1;
                 if next_count > max_collection {
                     return BOUND_COLLECTION_LIMIT;
                 }
-                put_u64(inout counts, top, next_count);
+                frame.count = next_count;
+                let _ = frames.try_set(top, frame);
                 pos = skip_ws(in data, (pos +% 1));
-                if kind == FRAME_OBJECT {
+                if frame.close == BYTE_RBRACE {
                     let key_end = scan_json_string(in data, pos);
                     if key_end > n {
                         return BOUND_INVALID_JSON;
                     }
                     pos = skip_ws(in data, key_end);
-                    if pos >= n || at_u8(in data, pos) != BYTE_COLON {
+                    if pos >= n || at_u8(in data.as_slice(), pos) != BYTE_COLON {
                         return BOUND_INVALID_JSON;
                     }
                     pos = pos +% 1;
                 }
                 expect_value = true;
-            } else if (kind == FRAME_OBJECT && b == BYTE_RBRACE)
-                || (kind == FRAME_ARRAY && b == BYTE_RBRACKET)
-            {
-                let _ = kinds.pop();
-                let _ = counts.pop();
+            } else if frame.close == b {
+                let _ = frames.pop();
                 pos = pos +% 1;
                 expect_value = false;
             } else {
@@ -670,67 +689,96 @@ const SEARCH_EDGE: u64 = 3;
 const SEARCH_MATCH: u64 = 1;
 const SEARCH_TERMINATING: u64 = 2;
 
-pub fn tuf_find_target(in graph: ChunkSeq[u64]) -> u64 {
-    let capacity = graph.len() / SEARCH_HEADER;
-    let mut starts = ChunkSeq::with_capacity[u64](capacity);
-    let mut ends = ChunkSeq::with_capacity[u64](capacity);
+// Keep immutable row offsets and the traversal cursor together. Permission
+// checks change match flags between searches, but the row layout is fixed.
+copy struct SearchRow {
+    start: u64,
+    end: u64,
+    cursor: u64,
+    parent: u64,
+}
+
+fn index_search(in graph: ChunkSeq[u64]) -> Option[ChunkSeq[SearchRow]] {
+    let mut rows = ChunkSeq::new[SearchRow]();
     let mut pos: u64 = 0;
     while pos < graph.len() {
         if graph.len() -% pos < SEARCH_HEADER {
-            return 0;
+            return Option::None;
         }
-        starts.push(pos);
-        let count = at_u64(in graph, pos +% 1);
+        let start = pos;
+        let count = at_u64(in graph.as_slice(), pos +% 1);
         pos = pos +% SEARCH_HEADER;
         if count > (graph.len() -% pos) / SEARCH_EDGE {
-            return 0;
+            return Option::None;
         }
         pos = pos +% count *% SEARCH_EDGE;
-        ends.push(pos);
+        rows.push(SearchRow { start, end: pos, cursor: 0, parent: 0 });
     }
-    if starts.try_get(0) == Option::None {
+    Option::Some(rows)
+}
+
+fn search_index(in graph: ChunkSeq[u64], inout rows: ChunkSeq[SearchRow]) -> u64 {
+    let n = rows.len();
+    if n == 0 {
         return 0;
     }
-    let mut seen = ChunkSeq::with_capacity[u8](starts.len());
-    seen.resize(starts.len(), VISIT_UNSEEN);
-    let mut stack = ChunkSeq::with_capacity[u64](starts.len());
-    let mut cursors = ChunkSeq::with_capacity[u64](starts.len());
-    stack.push(0);
-    cursors.push(SEARCH_HEADER);
-    put_u8(inout seen, 0, VISIT_ON_PATH);
-    while stack.len() > 0 {
-        let top = stack.len() -% 1;
-        let role = at_u64(in stack, top);
-        let slot = at_u64(in graph, at_u64(in starts, role));
-        if slot != 0 {
-            return slot;
+    // Zero cursor denotes an unseen role. The root has no parent.
+    for i in 0..n {
+        match rows.try_get_mut(i) {
+            Option::Some(r) => {
+                r.cursor = 0;
+            }
+            Option::None => return 0,
         }
-        let edge = at_u64(in cursors, top);
-        if edge == at_u64(in ends, role) {
-            let _ = stack.pop();
-            let _ = cursors.pop();
-        } else {
-            put_u64(inout cursors, top, edge +% SEARCH_EDGE);
-            let child = at_u64(in graph, edge);
-            let matches = at_u64(in graph, edge +% SEARCH_MATCH);
-            let stop = at_u64(in graph, edge +% SEARCH_TERMINATING);
-            if child >= starts.len() || matches > 1 || stop > 1 {
-                return 0;
+    }
+    let mut role: u64 = 0;
+    let mut parent = n;
+    while role < n {
+        let mut row = match rows.try_get(role) {
+            Option::Some(r) => r,
+            Option::None => return 0,
+        };
+        if row.cursor == 0 {
+            row.cursor = row.start +% SEARCH_HEADER;
+            row.parent = parent;
+            let slot = at_u64(in graph.as_slice(), row.start);
+            if slot != 0 {
+                return slot;
             }
-            if matches == 1 && at_u8(in seen, child) == VISIT_UNSEEN {
-                // A matching terminating edge discards every ancestor's
-                // remaining alternatives, but its subtree still participates.
-                if stop == 1 {
-                    stack.truncate(0);
-                    cursors.truncate(0);
-                }
-                put_u8(inout seen, child, VISIT_ON_PATH);
-                stack.push(child);
-                cursors.push(at_u64(in starts, child) +% SEARCH_HEADER);
-            }
+        }
+        let edge = row.cursor;
+        if edge == row.end {
+            let _ = rows.try_set(role, row);
+            role = row.parent;
+            continue;
+        }
+        row.cursor = edge +% SEARCH_EDGE;
+        let _ = rows.try_set(role, row);
+        let child = at_u64(in graph.as_slice(), edge);
+        let matches = at_u64(in graph.as_slice(), edge +% SEARCH_MATCH);
+        let stop = at_u64(in graph.as_slice(), edge +% SEARCH_TERMINATING);
+        let next = match rows.try_get(child) {
+            Option::Some(r) => r,
+            Option::None => return 0,
+        };
+        if matches > 1 || stop > 1 {
+            return 0;
+        }
+        if matches == 1 && next.cursor == 0 {
+            // A terminating edge discards the remaining ancestor alternatives.
+            parent = if stop == 1 { n } else { role };
+            role = child;
         }
     }
     0
+}
+
+pub fn tuf_find_target(in graph: ChunkSeq[u64]) -> u64 {
+    let mut rows = match index_search(in graph) {
+        Option::Some(v) => v,
+        Option::None => return 0,
+    };
+    search_index(in graph, inout rows)
 }
 
 pub fn tuf_scope_matches(
@@ -771,90 +819,90 @@ fn scope_bytes(
 // `adj_words` layout:
 //   [node_count, deg_0, nbr_0_0, ..., deg_1, nbr_1_0, ...]
 
+copy struct DepthRow {
+    offset: u64,
+    degree: u64,
+    next: u64,
+    parent: u64,
+    active: bool,
+}
+
 pub fn tuf_check_graph_depth(in adj_words: ChunkSeq[u64], max_depth: u64, budget_in: u64) -> u64 {
     if adj_words.try_get(0) == Option::None {
         return GRAPH_OK;
     }
-    let node_count = at_u64(in adj_words, 0);
-    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut degrees: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let n = at_u64(in adj_words.as_slice(), 0);
+    // Validate incrementally. The node count is untrusted until the entire
+    // index is built, so it must not determine the size of a reservation.
+    let mut rows = ChunkSeq::new[DepthRow]();
     let mut at: u64 = 1;
-    let mut n_idx: u64 = 0;
-    loop {
-        if n_idx >= node_count {
-            break;
-        }
+    while rows.len() < n {
         if at >= adj_words.len() {
             return GRAPH_DEPTH_OR_CYCLE;
         }
-        let deg = at_u64(in adj_words, at);
+        let degree = at_u64(in adj_words.as_slice(), at);
         at = at +% 1;
-        offsets.push(at);
-        degrees.push(deg);
-        at = at +% deg;
-        n_idx = n_idx +% 1;
+        rows.push(DepthRow { offset: at, degree, next: 0, parent: n, active: false });
+        at = at +% degree;
     }
 
-    let mut visit: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut vi: u64 = 0;
-    loop {
-        if vi >= node_count {
-            break;
-        }
-        visit.push(VISIT_UNSEEN);
-        vi = vi +% 1;
-    }
+    graph_depth(in adj_words, inout rows, max_depth, budget_in)
+}
 
-    let mut stack_node: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut stack_edge: ChunkSeq[u64] = ChunkSeq::new[u64]();
+fn graph_depth(
+    in adj_words: ChunkSeq[u64],
+    inout rows: ChunkSeq[DepthRow],
+    max_depth: u64,
+    budget_in: u64
+) -> u64 {
+    let n = rows.len();
+    // The active path has at most one frame per node. Storing its parent
+    // and next edge in the index avoids separate stacks and a visited set.
     let mut budget = budget_in;
-
-    let mut root: u64 = 0;
-    loop {
-        if root >= node_count {
-            break;
-        }
+    for root in 0..n {
         if budget == 0 {
             return GRAPH_BUDGET;
         }
         budget = budget -% 1;
-        stack_node.push(root);
-        stack_edge.push(0);
-        put_u8(inout visit, root, VISIT_ON_PATH);
-
-        loop {
-            if stack_node.try_get(0) == Option::None {
-                break;
+        let mut current = root;
+        let mut parent = n;
+        let mut depth: u64 = 1;
+        while current < n {
+            let mut row = match rows.try_get(current) {
+                Option::Some(r) => r,
+                Option::None => return GRAPH_DEPTH_OR_CYCLE,
+            };
+            if !row.active {
+                row.active = true;
+                row.next = 0;
+                row.parent = parent;
             }
-            let top = stack_node.len() -% 1;
-            let cur = at_u64(in stack_node, top);
-            let e_idx = at_u64(in stack_edge, top);
-            let deg = at_u64(in degrees, cur);
-            if e_idx < deg {
-                put_u64(inout stack_edge, top, (e_idx +% 1));
-                let child = at_u64(in adj_words, (at_u64(in offsets, cur) +% e_idx));
-                if budget == 0 {
-                    return GRAPH_BUDGET;
-                }
-                budget = budget -% 1;
-                if stack_node.len() > max_depth {
+            if row.next == row.degree {
+                row.active = false;
+                let _ = rows.try_set(current, row);
+                current = row.parent;
+                depth = depth -% 1;
+                continue;
+            }
+            let child = at_u64(in adj_words.as_slice(), row.offset +% row.next);
+            row.next = row.next +% 1;
+            let _ = rows.try_set(current, row);
+            if budget == 0 {
+                return GRAPH_BUDGET;
+            }
+            budget = budget -% 1;
+            if depth > max_depth {
+                return GRAPH_DEPTH_OR_CYCLE;
+            }
+            if let Option::Some(next) = rows.try_get(child) {
+                if next.active {
                     return GRAPH_DEPTH_OR_CYCLE;
                 }
-                if child < node_count {
-                    if at_u8(in visit, child) == VISIT_ON_PATH {
-                        return GRAPH_DEPTH_OR_CYCLE;
-                    }
-                    put_u8(inout visit, child, VISIT_ON_PATH);
-                    stack_node.push(child);
-                    stack_edge.push(0);
-                }
-            } else {
-                put_u8(inout visit, cur, VISIT_UNSEEN);
-                let _ = stack_node.pop();
-                let _ = stack_edge.pop();
+                parent = current;
+                current = child;
+                depth = depth +% 1;
             }
         }
-        root = root +% 1;
     }
     GRAPH_OK
 }
@@ -877,10 +925,10 @@ pub fn tuf_sha256_hex(in data: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
         return v => v,
         raise(_e, _) => ChunkSeq::new[u8](),
     };
-    digest_text(in digest)
+    digest_text(in digest.as_slice())
 }
 
-fn digest_text(in digest: ChunkSeq[u8]) -> ChunkSeq[u8] {
+fn digest_text(in digest: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut i: u64 = 0;
     loop {
@@ -913,7 +961,7 @@ fn bytes_eq_at(in a: ChunkSeq[u8], a_off: u64, in b: ChunkSeq[u8], b_off: u64, l
         if i >= len {
             break;
         }
-        if at_u8(in a, (a_off +% i)) != at_u8(in b, (b_off +% i)) {
+        if at_u8(in a.as_slice(), (a_off +% i)) != at_u8(in b.as_slice(), (b_off +% i)) {
             return false;
         }
         i = i +% 1;
@@ -952,15 +1000,8 @@ pub fn tuf_verify_ed25519_quorum(
         return QUORUM_BAD_INPUT;
     }
 
-    let mut seen_role: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ri: u64 = 0;
-    loop {
-        if ri >= role_count {
-            break;
-        }
-        seen_role.push(0);
-        ri = ri +% 1;
-    }
+    let mut seen_role = ChunkSeq::with_capacity[u8](role_count);
+    seen_role.resize(role_count, 0);
 
     let mut valid_count: u64 = 0;
     let mut si: u64 = 0;
@@ -981,7 +1022,7 @@ pub fn tuf_verify_ed25519_quorum(
             }
             r = r +% 1;
         }
-        if matched_role < role_count && at_u8(in seen_role, matched_role) == 0 {
+        if matched_role < role_count && at_u8(in seen_role.as_slice(), matched_role) == 0 {
             let mut pk_idx = pub_count;
             let mut p: u64 = 0;
             loop {
@@ -1030,7 +1071,7 @@ fn entry_offset(in lens: ChunkSeq[u64], index: u64) -> u64 {
         if i >= index {
             break;
         }
-        off = off +% at_u64(in lens, i);
+        off = off +% at_u64(in lens.as_slice(), i);
         i = i +% 1;
     }
     off
@@ -1045,7 +1086,7 @@ fn sum_lens(in lens: ChunkSeq[u64], limit: u64) -> u64 {
         if i >= lens.len() {
             return total;
         }
-        let len = at_u64(in lens, i);
+        let len = at_u64(in lens.as_slice(), i);
         if len > (limit -% total) {
             return LENS_OVERFLOW;
         }
@@ -1176,11 +1217,11 @@ fn count_quorum(
             let ki = find_keyid(in key_ids, key_count, in sig_ids, si);
             if ki < key_count {
                 let k_start = entry_offset(in key_lens, ki);
-                let k_end = k_start +% at_u64(in key_lens, ki);
+                let k_end = k_start +% at_u64(in key_lens.as_slice(), ki);
                 let s_start = entry_offset(in sig_lens, si);
-                let s_end = s_start +% at_u64(in sig_lens, si);
+                let s_end = s_start +% at_u64(in sig_lens.as_slice(), si);
                 if verify_with_key(
-                    at_u64(in key_kinds, ki),
+                    at_u64(in key_kinds.as_slice(), ki),
                     in key_flat[k_start..k_end],
                     in payload.as_slice(),
                     in sig_flat[s_start..s_end]
@@ -1632,7 +1673,7 @@ pub fn tuf_checkpoint_strings(
 ) -> bool {
     let mut pos: u64 = 0;
     while pos < input.len() {
-        let b = at_u8(in input, pos);
+        let b = at_u8(in input.as_slice(), pos);
         decoded.push(b);
         scan.push(b);
         if b == BYTE_QUOTE {
@@ -1643,7 +1684,7 @@ pub fn tuf_checkpoint_strings(
                 return false;
             }
             for i in start..decoded.len() {
-                let c = at_u8(in decoded, i);
+                let c = at_u8(in decoded.as_slice(), i);
                 if c == BYTE_QUOTE || c == BYTE_BACKSLASH || c < BYTE_SPACE {
                     scan.push(BYTE_QUESTION);
                 } else {
@@ -1822,7 +1863,7 @@ fn canon_skip_ws(in src: ChunkSeq[u8], pos: u64) -> u64 {
         if i >= n {
             return i;
         }
-        let b = at_u8(in src, i);
+        let b = at_u8(in src.as_slice(), i);
         if b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_LF && b != BYTE_CR {
             return i;
         }
@@ -1870,7 +1911,7 @@ fn canon_decode_string(
             canon_set_err(inout err, CANON_INVALID);
             return i;
         }
-        let b = at_u8(in src, i);
+        let b = at_u8(in src.as_slice(), i);
         if b == BYTE_QUOTE {
             return (i +% 1);
         }
@@ -1890,7 +1931,7 @@ fn canon_decode_string(
                 if k >= len {
                     break;
                 }
-                raw.push(at_u8(in src, (i +% k)));
+                raw.push(at_u8(in src.as_slice(), (i +% k)));
                 k = k +% 1;
             }
             i = i +% len;
@@ -1901,7 +1942,7 @@ fn canon_decode_string(
             i = i +% 1;
             continue;
         }
-        let e = at_u8(in src, (i +% 1));
+        let e = at_u8(in src.as_slice(), (i +% 1));
         i = i +% 2;
         if e == BYTE_QUOTE || e == BYTE_BACKSLASH || e == BYTE_SLASH {
             raw.push(e);
@@ -1925,8 +1966,8 @@ fn canon_decode_string(
             if code >= SURROGATE_HIGH_MIN && code <= SURROGATE_LOW_MAX {
                 // A high surrogate must be followed by an escaped low one.
                 let paired = code <= SURROGATE_HIGH_MAX
-                    && at_u8(in src, i) == BYTE_BACKSLASH
-                    && at_u8(in src, (i +% 1)) == BYTE_LOWER_U;
+                    && at_u8(in src.as_slice(), i) == BYTE_BACKSLASH
+                    && at_u8(in src.as_slice(), (i +% 1)) == BYTE_LOWER_U;
                 let low = if paired {
                     canon_hex4(in src, (i +% 2))
                 } else {
@@ -1957,7 +1998,7 @@ fn canon_hex4(in src: ChunkSeq[u8], at: u64) -> u64 {
         if d >= CANON_UNICODE_ESCAPE_DIGITS {
             return code;
         }
-        let h = canon_hex_value(at_u8(in src, (at +% d)));
+        let h = canon_hex_value(at_u8(in src.as_slice(), (at +% d)));
         if h == HEX_BAD {
             return HEX_BAD;
         }
@@ -1981,7 +2022,7 @@ fn canon_flush_run(in raw: ChunkSeq[u8], from: u64, to: u64, inout buf_out: Chun
         if i >= to {
             break;
         }
-        if at_u8(in raw, i) >= ASCII_LIMIT {
+        if at_u8(in raw.as_slice(), i) >= ASCII_LIMIT {
             if first == to {
                 first = i;
             }
@@ -2015,7 +2056,7 @@ fn canon_emit_string(in raw: ChunkSeq[u8], inout buf_out: ChunkSeq[u8]) {
         if i >= n {
             break;
         }
-        let b = at_u8(in raw, i);
+        let b = at_u8(in raw.as_slice(), i);
         if b == BYTE_QUOTE || b == BYTE_BACKSLASH || b < BYTE_SPACE {
             canon_flush_run(in raw, run, i, inout buf_out);
             if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
@@ -2039,7 +2080,7 @@ fn canon_plain_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
         if i >= n {
             return 0;
         }
-        let b = at_u8(in src, i);
+        let b = at_u8(in src.as_slice(), i);
         if b == BYTE_QUOTE {
             return i;
         }
@@ -2048,6 +2089,13 @@ fn canon_plain_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
         }
         i = i +% 1;
     }
+}
+
+// The uncommon path for a string with escapes or non-ASCII bytes.
+fn decode_quoted(in src: ChunkSeq[u8], pos: u64, inout err: u64) -> (u64, ChunkSeq[u8]) {
+    let mut raw = ChunkSeq::new[u8]();
+    let end = canon_decode_string(in src, pos, inout raw, inout err);
+    (end, raw)
 }
 
 // `pos` is at the opening quote. Appends the quoted canonical string.
@@ -2062,8 +2110,7 @@ fn canon_string(
         buf_out.extend(in src[pos..(plain +% 1)]);
         return (plain +% 1);
     }
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let end = canon_decode_string(in src, pos, inout raw, inout err);
+    let (end, raw) = decode_quoted(in src, pos, inout err);
     if err == CANON_INVALID {
         return end;
     }
@@ -2084,11 +2131,11 @@ fn canon_number(
     inout err: u64
 ) -> u64 {
     let mut i = pos;
-    let negative = at_u8(in src, i) == BYTE_DASH;
+    let negative = at_u8(in src.as_slice(), i) == BYTE_DASH;
     if negative {
         i = i +% 1;
     }
-    let first = at_u8(in src, i);
+    let first = at_u8(in src.as_slice(), i);
     if !canon_is_digit(first) {
         canon_set_err(inout err, CANON_INVALID);
         return i;
@@ -2106,7 +2153,7 @@ fn canon_number(
         i = i +% 1;
     } else {
         loop {
-            let d = at_u8(in src, i);
+            let d = at_u8(in src.as_slice(), i);
             if !canon_is_digit(d) {
                 break;
             }
@@ -2129,15 +2176,15 @@ fn canon_number(
         }
     }
     let mut is_float = false;
-    if at_u8(in src, i) == BYTE_DOT {
+    if at_u8(in src.as_slice(), i) == BYTE_DOT {
         is_float = true;
         i = i +% 1;
-        if !canon_is_digit(at_u8(in src, i)) {
+        if !canon_is_digit(at_u8(in src.as_slice(), i)) {
             canon_set_err(inout err, CANON_INVALID);
             return i;
         }
         loop {
-            let d = at_u8(in src, i);
+            let d = at_u8(in src.as_slice(), i);
             if !canon_is_digit(d) {
                 break;
             }
@@ -2157,21 +2204,21 @@ fn canon_number(
     }
     let mut exp_mag: u64 = 0;
     let mut exp_negative = false;
-    let e = at_u8(in src, i);
+    let e = at_u8(in src.as_slice(), i);
     if e == BYTE_LOWER_E_CHAR || e == BYTE_UPPER_E_CHAR {
         is_float = true;
         i = i +% 1;
-        let s = at_u8(in src, i);
+        let s = at_u8(in src.as_slice(), i);
         if s == BYTE_PLUS_SIGN || s == BYTE_DASH {
             exp_negative = s == BYTE_DASH;
             i = i +% 1;
         }
-        if !canon_is_digit(at_u8(in src, i)) {
+        if !canon_is_digit(at_u8(in src.as_slice(), i)) {
             canon_set_err(inout err, CANON_INVALID);
             return i;
         }
         loop {
-            let d = at_u8(in src, i);
+            let d = at_u8(in src.as_slice(), i);
             if !canon_is_digit(d) {
                 break;
             }
@@ -2223,7 +2270,7 @@ fn canon_number(
             if k >= i {
                 break;
             }
-            buf_out.push(at_u8(in src, k));
+            buf_out.push(at_u8(in src.as_slice(), k));
             k = k +% 1;
         }
     }
@@ -2243,7 +2290,7 @@ fn canon_literal(
         if k >= len {
             break;
         }
-        if at_u8(in src, (pos +% k)) != str_byte(in word, k) {
+        if at_u8(in src.as_slice(), (pos +% k)) != str_byte(in word, k) {
             canon_set_err(inout err, CANON_INVALID);
             return pos;
         }
@@ -2263,8 +2310,8 @@ fn canon_cmp(in blob: ChunkSeq[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
         if k >= common {
             break;
         }
-        let x = at_u8(in blob, (a0 +% k));
-        let y = at_u8(in blob, (b0 +% k));
+        let x = at_u8(in blob.as_slice(), (a0 +% k));
+        let y = at_u8(in blob.as_slice(), (b0 +% k));
         if x < y {
             return CMP_LESS;
         }
@@ -2294,10 +2341,10 @@ fn canon_raw_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: 
     let yo = (y *% SPAN_WORDS) +% SPAN_RAW_KEY;
     canon_cmp(
         in blob,
-        at_u64(in spans, xo),
-        at_u64(in spans, (xo +% 1)),
-        at_u64(in spans, yo),
-        at_u64(in spans, (yo +% 1))
+        at_u64(in spans.as_slice(), xo),
+        at_u64(in spans.as_slice(), (xo +% 1)),
+        at_u64(in spans.as_slice(), yo),
+        at_u64(in spans.as_slice(), (yo +% 1))
     )
 }
 
@@ -2306,19 +2353,44 @@ fn canon_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: u64)
     let yo = y *% SPAN_WORDS;
     canon_cmp(
         in blob,
-        at_u64(in spans, xo),
-        at_u64(in spans, (xo +% 1)),
-        at_u64(in spans, yo),
-        at_u64(in spans, (yo +% 1))
+        at_u64(in spans.as_slice(), xo),
+        at_u64(in spans.as_slice(), (xo +% 1)),
+        at_u64(in spans.as_slice(), yo),
+        at_u64(in spans.as_slice(), (yo +% 1))
     )
 }
 
 // Appends the canonical form of the value at `pos` and returns the position
 // after it.
+struct ObjectBuffers {
+    storage: ChunkSeq[u8],
+    raw: ChunkSeq[u8],
+    spans: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+}
+
+fn take_buffers(inout idle: ChunkSeq[ObjectBuffers]) -> ObjectBuffers {
+    let mut frame = match idle.pop() {
+        Option::Some(f) => f,
+        Option::None => ObjectBuffers {
+            storage: ChunkSeq::new[u8](),
+            raw: ChunkSeq::new[u8](),
+            spans: ChunkSeq::new[u64](),
+            order: ChunkSeq::new[u64](),
+        },
+    };
+    frame.storage.clear();
+    frame.raw.clear();
+    frame.spans.clear();
+    frame.order.clear();
+    frame
+}
+
 fn canon_value(
     in src: ChunkSeq[u8],
     pos0: u64,
     depth: u64,
+    inout idle: ChunkSeq[ObjectBuffers],
     inout buf_out: ChunkSeq[u8],
     inout err: u64
 ) -> u64 {
@@ -2327,7 +2399,7 @@ fn canon_value(
         canon_set_err(inout err, CANON_INVALID);
         return pos;
     }
-    let b = at_u8(in src, pos);
+    let b = at_u8(in src.as_slice(), pos);
     if b == BYTE_QUOTE {
         return canon_string(in src, pos, inout buf_out, inout err);
     }
@@ -2350,17 +2422,17 @@ fn canon_value(
         }
         buf_out.push(BYTE_LBRACKET);
         let mut i = canon_skip_ws(in src, (pos +% 1));
-        if at_u8(in src, i) == BYTE_RBRACKET {
+        if at_u8(in src.as_slice(), i) == BYTE_RBRACKET {
             buf_out.push(BYTE_RBRACKET);
             return (i +% 1);
         }
         loop {
-            i = canon_value(in src, i, (depth +% 1), inout buf_out, inout err);
+            i = canon_value(in src, i, (depth +% 1), inout idle, inout buf_out, inout err);
             if err == CANON_INVALID {
                 return i;
             }
             i = canon_skip_ws(in src, i);
-            let c = at_u8(in src, i);
+            let c = at_u8(in src.as_slice(), i);
             i = i +% 1;
             if c == BYTE_COMMA {
                 buf_out.push(BYTE_COMMA);
@@ -2379,62 +2451,63 @@ fn canon_value(
             canon_set_err(inout err, CANON_INVALID);
             return pos;
         }
-        let mut blob: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut i = canon_skip_ws(in src, (pos +% 1));
-        if at_u8(in src, i) == BYTE_RBRACE {
+        if at_u8(in src.as_slice(), i) == BYTE_RBRACE {
             buf_out.push(BYTE_LBRACE);
             buf_out.push(BYTE_RBRACE);
             return (i +% 1);
         }
+        // Each open object needs its own sort state. Once closed, reuse
+        // these three allocations for the next sibling at the same depth.
+        let mut frame = take_buffers(inout idle);
         loop {
             i = canon_skip_ws(in src, i);
-            if at_u8(in src, i) != BYTE_QUOTE {
+            if at_u8(in src.as_slice(), i) != BYTE_QUOTE {
                 canon_set_err(inout err, CANON_INVALID);
                 return i;
             }
-            let k0 = blob.len();
+            let k0 = frame.storage.len();
             let mut r0 = k0;
             let mut r1 = k0;
             let plain = canon_plain_end(in src, i);
             if plain != 0 {
                 // A plain key is its own encoded and decoded form.
-                blob.extend(in src[i..(plain +% 1)]);
+                frame.storage.extend(in src[i..(plain +% 1)]);
                 r0 = k0 +% 1;
-                r1 = blob.len() -% 1;
+                r1 = frame.storage.len() -% 1;
                 i = plain +% 1;
             } else {
-                let mut raw_key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                i = canon_decode_string(in src, i, inout raw_key, inout err);
+                frame.raw.clear();
+                i = canon_decode_string(in src, i, inout frame.raw, inout err);
                 if err == CANON_INVALID {
                     return i;
                 }
-                canon_emit_string(in raw_key, inout blob);
-                r0 = blob.len();
-                blob.extend(in raw_key.as_slice());
-                r1 = blob.len();
+                canon_emit_string(in frame.raw, inout frame.storage);
+                r0 = frame.storage.len();
+                frame.storage.extend(in frame.raw.as_slice());
+                r1 = frame.storage.len();
             }
             let k1 = if plain != 0 { (r1 +% 1) } else { r0 };
             i = canon_skip_ws(in src, i);
-            if at_u8(in src, i) != BYTE_COLON {
+            if at_u8(in src.as_slice(), i) != BYTE_COLON {
                 canon_set_err(inout err, CANON_INVALID);
                 return i;
             }
             i = i +% 1;
-            let v0 = blob.len();
-            i = canon_value(in src, i, (depth +% 1), inout blob, inout err);
+            let v0 = frame.storage.len();
+            i = canon_value(in src, i, (depth +% 1), inout idle, inout frame.storage, inout err);
             if err == CANON_INVALID {
                 return i;
             }
-            let v1 = blob.len();
-            spans.push(k0);
-            spans.push(k1);
-            spans.push(r0);
-            spans.push(r1);
-            spans.push(v0);
-            spans.push(v1);
+            let v1 = frame.storage.len();
+            frame.spans.push(k0);
+            frame.spans.push(k1);
+            frame.spans.push(r0);
+            frame.spans.push(r1);
+            frame.spans.push(v0);
+            frame.spans.push(v1);
             i = canon_skip_ws(in src, i);
-            let c = at_u8(in src, i);
+            let c = at_u8(in src.as_slice(), i);
             i = i +% 1;
             if c == BYTE_COMMA {
                 continue;
@@ -2446,26 +2519,25 @@ fn canon_value(
             return i;
         }
         // Stable insertion sort of entry indices by encoded key.
-        let count = spans.len() / SPAN_WORDS;
-        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let count = frame.spans.len() / SPAN_WORDS;
         let mut x: u64 = 0;
         loop {
             if x >= count {
                 break;
             }
-            order.push(x);
+            frame.order.push(x);
             let mut j = x;
             loop {
                 if j == 0 {
                     break;
                 }
-                let prev = at_u64(in order, (j -% 1));
-                let cur = at_u64(in order, j);
-                if canon_key_cmp(in blob, in spans, prev, cur) != CMP_GREATER {
+                let prev = at_u64(in frame.order.as_slice(), (j -% 1));
+                let cur = at_u64(in frame.order.as_slice(), j);
+                if canon_key_cmp(in frame.storage, in frame.spans, prev, cur) != CMP_GREATER {
                     break;
                 }
-                put_u64(inout order, (j -% 1), cur);
-                put_u64(inout order, j, prev);
+                put_u64(inout frame.order, (j -% 1), cur);
+                put_u64(inout frame.order, j, prev);
                 j = j -% 1;
             }
             x = x +% 1;
@@ -2480,17 +2552,17 @@ fn canon_value(
             // Entries whose encoded keys are equal collapse to one: the one
             // with the greatest decoded key, the later one on a tie (as
             // serde_json's sorted map is walked by olpc-cjson's key map).
-            let mut best = at_u64(in order, r);
+            let mut best = at_u64(in frame.order.as_slice(), r);
             let mut s2 = r +% 1;
             loop {
                 if s2 >= count {
                     break;
                 }
-                let cand = at_u64(in order, s2);
-                if canon_key_cmp(in blob, in spans, best, cand) != CMP_EQUAL {
+                let cand = at_u64(in frame.order.as_slice(), s2);
+                if canon_key_cmp(in frame.storage, in frame.spans, best, cand) != CMP_EQUAL {
                     break;
                 }
-                if canon_raw_key_cmp(in blob, in spans, best, cand) != CMP_GREATER {
+                if canon_raw_key_cmp(in frame.storage, in frame.spans, best, cand) != CMP_GREATER {
                     best = cand;
                 }
                 s2 = s2 +% 1;
@@ -2501,26 +2573,27 @@ fn canon_value(
             }
             first = false;
             let o = best *% SPAN_WORDS;
-            let mut k = at_u64(in spans, o);
-            let k_end = at_u64(in spans, (o +% 1));
+            let mut k = at_u64(in frame.spans.as_slice(), o);
+            let k_end = at_u64(in frame.spans.as_slice(), (o +% 1));
             loop {
                 if k >= k_end {
                     break;
                 }
-                buf_out.push(at_u8(in blob, k));
+                buf_out.push(at_u8(in frame.storage.as_slice(), k));
                 k = k +% 1;
             }
             buf_out.push(BYTE_COLON);
-            let mut v = at_u64(in spans, (o +% SPAN_VALUE));
-            let v_end = at_u64(in spans, (o +% (SPAN_VALUE +% 1)));
+            let mut v = at_u64(in frame.spans.as_slice(), (o +% SPAN_VALUE));
+            let v_end = at_u64(in frame.spans.as_slice(), (o +% (SPAN_VALUE +% 1)));
             loop {
                 if v >= v_end {
                     break;
                 }
-                buf_out.push(at_u8(in blob, v));
+                buf_out.push(at_u8(in frame.storage.as_slice(), v));
                 v = v +% 1;
             }
         }
+        idle.push(sink frame);
         buf_out.push(BYTE_RBRACE);
         return i;
     }
@@ -2528,19 +2601,27 @@ fn canon_value(
     pos
 }
 
-pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> u64 {
+// Keep the canonical bytes in their original allocation. Metadata parsers
+// read the signed member directly, while the export appends on success.
+struct CanonicalDocument {
+    data: ChunkSeq[u8],
+    frames: ChunkSeq[ObjectBuffers],
+}
+
+fn canon_document(in input: ChunkSeq[u8]) -> Result[CanonicalDocument, u64] {
     let mut err: u64 = CANON_OK;
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let end = canon_value(in input, 0, 0, inout buf, inout err);
+    let mut idle = ChunkSeq::new[ObjectBuffers]();
+    let end = canon_value(in input, 0, 0, inout idle, inout buf, inout err);
     if err == CANON_INVALID {
-        return CANON_INVALID;
+        return Result::Err(CANON_INVALID);
     }
     let tail = canon_skip_ws(in input, end);
     if tail != input.len() {
-        return CANON_INVALID;
+        return Result::Err(CANON_INVALID);
     }
     if err != CANON_OK {
-        return err;
+        return Result::Err(err);
     }
     let n = buf.len();
     let mut k: u64 = 0;
@@ -2548,18 +2629,23 @@ pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> 
         if k >= n {
             break;
         }
-        if at_u8(in buf, k) == CANON_FLOAT_MARK {
-            return CANON_FLOAT;
+        if at_u8(in buf.as_slice(), k) == CANON_FLOAT_MARK {
+            return Result::Err(CANON_FLOAT);
         }
         k = k +% 1;
     }
-    k = 0;
-    loop {
-        if k >= n {
-            break;
-        }
-        r#out.push(at_u8(in buf, k));
-        k = k +% 1;
+    Result::Ok(CanonicalDocument { data: buf, frames: idle })
+}
+
+pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> u64 {
+    let canonical = match canon_document(in input) {
+        Result::Ok(document) => document.data,
+        Result::Err(reason) => return reason,
+    };
+    if r#out.is_empty() {
+        r#out = canonical;
+    } else {
+        r#out.extend(in canonical.as_slice());
     }
     CANON_OK
 }
@@ -2595,7 +2681,7 @@ const DER_MIN_LONG_2: u64 = 256;
 const DER_BYTE_BITS: u64 = 8;
 
 const B64_GROUP_CHARS: u64 = 4;
-const B64_GROUP_BYTES: u64 = 3;
+const OCTET_BITS: u64 = 8;
 const B64_BAD: u64 = 64;
 const B64_INDEX_62: u64 = 62;
 const B64_INDEX_63: u64 = 63;
@@ -2603,8 +2689,6 @@ const B64_LOWER_BASE: u64 = 26;
 const B64_DIGIT_BASE: u64 = 52;
 const B64_BITS: u64 = 6;
 const B64_MAX_PAD: u64 = 2;
-const B64_PAD2_LOW_BITS: u64 = 15;
-const B64_PAD1_LOW_BITS: u64 = 3;
 const BYTE_MASK: u64 = 255;
 const BYTE_SHIFT: u64 = 8;
 
@@ -2629,7 +2713,7 @@ fn kd_skip_string(in c: ChunkSeq[u8], pos: u64) -> u64 {
         if i >= n {
             return n;
         }
-        let b = at_u8(in c, i);
+        let b = at_u8(in c.as_slice(), i);
         if b == BYTE_BACKSLASH {
             i = i +% 2;
             continue;
@@ -2644,7 +2728,7 @@ fn kd_skip_string(in c: ChunkSeq[u8], pos: u64) -> u64 {
 // The end of the canonical value at `pos`.
 fn kd_skip_value(in c: ChunkSeq[u8], pos: u64) -> u64 {
     let n = c.len();
-    let first = at_u8(in c, pos);
+    let first = at_u8(in c.as_slice(), pos);
     if first == BYTE_QUOTE {
         return kd_skip_string(in c, pos);
     }
@@ -2655,7 +2739,7 @@ fn kd_skip_value(in c: ChunkSeq[u8], pos: u64) -> u64 {
             if i >= n {
                 return n;
             }
-            let b = at_u8(in c, i);
+            let b = at_u8(in c.as_slice(), i);
             if b == BYTE_QUOTE {
                 i = kd_skip_string(in c, i);
                 continue;
@@ -2678,7 +2762,7 @@ fn kd_skip_value(in c: ChunkSeq[u8], pos: u64) -> u64 {
         if i >= n {
             return n;
         }
-        let b = at_u8(in c, i);
+        let b = at_u8(in c.as_slice(), i);
         if b == BYTE_COMMA || b == BYTE_RBRACE || b == BYTE_RBRACKET {
             return i;
         }
@@ -2695,7 +2779,7 @@ fn kd_lit_eq(in c: ChunkSeq[u8], from: u64, to: u64, in lit: Str) -> bool {
         if i >= lit.len() {
             return true;
         }
-        if at_u8(in c, (from +% i)) != str_byte(in lit, i) {
+        if at_u8(in c.as_slice(), (from +% i)) != str_byte(in lit, i) {
             return false;
         }
         i = i +% 1;
@@ -2705,13 +2789,13 @@ fn kd_lit_eq(in c: ChunkSeq[u8], from: u64, to: u64, in lit: Str) -> bool {
 // The position of member `name`'s value in the canonical object at `obj`,
 // or `KD_NONE`.
 fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
-    if at_u8(in c, obj) != BYTE_LBRACE {
+    if at_u8(in c.as_slice(), obj) != BYTE_LBRACE {
         return KD_NONE;
     }
     let n = c.len();
     let mut i = obj +% 1;
     loop {
-        if i >= n || at_u8(in c, i) != BYTE_QUOTE {
+        if i >= n || at_u8(in c.as_slice(), i) != BYTE_QUOTE {
             return KD_NONE;
         }
         let key_end = kd_skip_string(in c, i);
@@ -2721,7 +2805,7 @@ fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
             return value;
         }
         i = kd_skip_value(in c, value);
-        if at_u8(in c, i) != BYTE_COMMA {
+        if at_u8(in c.as_slice(), i) != BYTE_COMMA {
             return KD_NONE;
         }
         i = i +% 1;
@@ -2730,7 +2814,7 @@ fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
 
 // Whether the canonical string at `pos` equals `lit` (escape-free).
 fn kd_string_is(in c: ChunkSeq[u8], pos: u64, in lit: Str) -> bool {
-    if pos == KD_NONE || at_u8(in c, pos) != BYTE_QUOTE {
+    if pos == KD_NONE || at_u8(in c.as_slice(), pos) != BYTE_QUOTE {
         return false;
     }
     let end = kd_skip_string(in c, pos);
@@ -2745,16 +2829,20 @@ fn kd_unescape(in c: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) {
         if i >= end {
             return;
         }
-        let b = at_u8(in c, i);
+        let b = at_u8(in c.as_slice(), i);
         if b == BYTE_BACKSLASH {
             i = i +% 1;
         }
-        text.push(at_u8(in c, i));
+        text.push(at_u8(in c.as_slice(), i));
         i = i +% 1;
     }
 }
 
 fn kd_hex_decode(in text: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> bool {
+    kd_hex_bytes(in text.as_slice(), inout public)
+}
+
+fn kd_hex_bytes(in text: Slice[u8], inout public: ChunkSeq[u8]) -> bool {
     let n = text.len();
     if (n & 1) != 0 {
         return false;
@@ -2786,7 +2874,7 @@ fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> u64 {
         if (n -% index) < (m -% found) {
             return KD_NONE;
         }
-        if at_u8(in s, index) == str_byte(in marker, found) {
+        if at_u8(in s.as_slice(), index) == str_byte(in marker, found) {
             found = found +% 1;
         } else {
             found = 0;
@@ -2801,7 +2889,7 @@ fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> u64 {
 fn kd_skip_ascii_ws(in s: ChunkSeq[u8], from: u64) -> u64 {
     let mut i = from;
     loop {
-        let b = at_u8(in s, i);
+        let b = at_u8(in s.as_slice(), i);
         if i >= s.len() || (b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_LF && b != BYTE_CR) {
             return i;
         }
@@ -2843,14 +2931,16 @@ fn kd_is_unicode_ws(cp: u64) -> bool {
 // Base64 (standard alphabet, canonical padding and trailing bits) of
 // `s[from..to]` with Unicode whitespace dropped, as `pem::decode_data`.
 fn kd_base64_decode(in s: ChunkSeq[u8], from: u64, to: u64, inout der: ChunkSeq[u8]) -> bool {
-    let mut vals: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut digits: u64 = 0;
+    let mut bits: u64 = 0;
+    let mut pending: u64 = 0;
     let mut pads: u64 = 0;
     let mut i = from;
     loop {
         if i >= to {
             break;
         }
-        let b = at_u8(in s, i);
+        let b = at_u8(in s.as_slice(), i);
         if b >= ASCII_LIMIT {
             let d = decode_at(in s.as_slice(), i);
             if code_point(d) >= INVALID_BASE {
@@ -2884,42 +2974,16 @@ fn kd_base64_decode(in s: ChunkSeq[u8], from: u64, to: u64, inout der: ChunkSeq[
         if v == B64_BAD {
             return false;
         }
-        vals.push(wrapping_u8(v));
-    }
-    if pads > B64_MAX_PAD || ((vals.len() +% pads) % B64_GROUP_CHARS) != 0 {
-        return false;
-    }
-    let n = vals.len();
-    let mut k: u64 = 0;
-    loop {
-        if k >= n {
-            return true;
+        digits = digits +% 1;
+        pending = wrapping_shl_u64(pending, wrapping_u32(B64_BITS)) | v;
+        bits = bits +% B64_BITS;
+        if bits >= OCTET_BITS {
+            bits = bits -% OCTET_BITS;
+            der.push(wrapping_u8(wrapping_shr_u64(pending, wrapping_u32(bits))));
         }
-        let left = n -% k;
-        let a = widen_u64(at_u8(in vals, k));
-        let b = widen_u64(at_u8(in vals, (k +% 1)));
-        if left == 2 {
-            if (b & B64_PAD2_LOW_BITS) != 0 {
-                return false;
-            }
-            der.push(wrapping_u8((a << 2) | (b >> 4)));
-            return true;
-        }
-        let c = widen_u64(at_u8(in vals, (k +% 2)));
-        if left == B64_GROUP_BYTES {
-            if (c & B64_PAD1_LOW_BITS) != 0 {
-                return false;
-            }
-            der.push(wrapping_u8((a << 2) | (b >> 4)));
-            der.push(wrapping_u8((b << 4) | (c >> 2)));
-            return true;
-        }
-        let d = widen_u64(at_u8(in vals, (k +% 3)));
-        der.push(wrapping_u8((a << 2) | (b >> 4)));
-        der.push(wrapping_u8((b << 4) | (c >> 2)));
-        der.push(wrapping_u8((c << 6) | d));
-        k = k +% B64_GROUP_CHARS;
     }
+    let unused = wrapping_shl_u64(1, wrapping_u32(bits)) -% 1;
+    pads <= B64_MAX_PAD && ((digits +% pads) % B64_GROUP_CHARS) == 0 && (pending & unused) == 0
 }
 
 // The first PEM block of `text` as `pem::parse` reads it: decoded contents
@@ -2976,10 +3040,10 @@ fn kd_tlv(
     inout vs: u64,
     inout ve: u64
 ) -> u64 {
-    if (pos +% 1) >= limit || at_u8(in der, pos) != tag {
+    if (pos +% 1) >= limit || at_u8(in der.as_slice(), pos) != tag {
         return KD_NONE;
     }
-    let l0 = at_u8(in der, (pos +% 1));
+    let l0 = at_u8(in der.as_slice(), (pos +% 1));
     let mut header: u64 = 2;
     let mut len: u64 = 0;
     if (l0 & DER_LONG_FORM_BIT) == 0 {
@@ -2988,7 +3052,7 @@ fn kd_tlv(
         if (pos +% 2) >= limit {
             return KD_NONE;
         }
-        len = widen_u64(at_u8(in der, (pos +% 2)));
+        len = widen_u64(at_u8(in der.as_slice(), (pos +% 2)));
         if len < DER_MIN_LONG_1 {
             return KD_NONE;
         }
@@ -2997,8 +3061,8 @@ fn kd_tlv(
         if (pos +% 3) >= limit {
             return KD_NONE;
         }
-        len = (widen_u64(at_u8(in der, (pos +% 2))) << DER_BYTE_BITS)
-            | widen_u64(at_u8(in der, (pos +% 3)));
+        len = (widen_u64(at_u8(in der.as_slice(), (pos +% 2))) << DER_BYTE_BITS)
+            | widen_u64(at_u8(in der.as_slice(), (pos +% 3)));
         if len < DER_MIN_LONG_2 {
             return KD_NONE;
         }
@@ -3104,7 +3168,7 @@ fn kd_spki(in der: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
     if kd_tlv(in der, after_id, body_e, DER_TAG_BIT_STRING, inout bit_s, inout bit_e) != body_e {
         return false;
     }
-    if bit_e <= bit_s || at_u8(in der, bit_s) != 0 {
+    if bit_e <= bit_s || at_u8(in der.as_slice(), bit_s) != 0 {
         return false;
     }
     let mut i = bit_s +% 1;
@@ -3112,7 +3176,7 @@ fn kd_spki(in der: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
         if i >= bit_e {
             return true;
         }
-        public.push(at_u8(in der, i));
+        public.push(at_u8(in der.as_slice(), i));
         i = i +% 1;
     }
 }
@@ -3121,8 +3185,23 @@ fn kd_starts_with_pem(in text: ChunkSeq[u8]) -> bool {
     kd_lit_eq(in text, 0, (0 +% 11), in "-----BEGIN ")
 }
 
-fn kd_pem_key(in text: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
-    let mut der: ChunkSeq[u8] = ChunkSeq::new[u8]();
+// Share the decoded text and DER buffers across a whole key set.
+struct KeyDecoder {
+    text: ChunkSeq[u8],
+    der: ChunkSeq[u8],
+}
+
+fn key_decoder() -> KeyDecoder {
+    KeyDecoder { text: ChunkSeq::new[u8](), der: ChunkSeq::new[u8]() }
+}
+
+fn kd_pem_key(
+    in text: ChunkSeq[u8],
+    alg: u64,
+    inout public: ChunkSeq[u8],
+    inout der: ChunkSeq[u8]
+) -> bool {
+    der.clear();
     if !kd_pem_der(in text, inout der) {
         return false;
     }
@@ -3131,7 +3210,7 @@ fn kd_pem_key(in text: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bo
 
 // The key kind of the canonical key object, its public key bytes in
 // `public`; `KEY_DECODE_INVALID` when `tough` would not parse it.
-fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
+fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8], inout decoder: KeyDecoder) -> u64 {
     let keytype = kd_member(in c, 0, in "keytype");
     let scheme = kd_member(in c, 0, in "scheme");
     let keyval = kd_member(in c, 0, in "keyval");
@@ -3139,13 +3218,15 @@ fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
         return KEY_DECODE_INVALID;
     }
     let public_at = kd_member(in c, keyval, in "public");
-    if public_at == KD_NONE || at_u8(in c, public_at) != BYTE_QUOTE {
+    if public_at == KD_NONE || at_u8(in c.as_slice(), public_at) != BYTE_QUOTE {
         return KEY_DECODE_INVALID;
     }
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    kd_unescape(in c, public_at, inout text);
+    decoder.text.clear();
+    kd_unescape(in c, public_at, inout decoder.text);
     if kd_string_is(in c, keytype, in "ed25519") {
-        if !kd_string_is(in c, scheme, in "ed25519") || !kd_hex_decode(in text, inout public) {
+        if !kd_string_is(in c, scheme, in "ed25519")
+            || !kd_hex_decode(in decoder.text, inout public)
+        {
             return KEY_DECODE_INVALID;
         }
         return KEY_KIND_ED25519;
@@ -3156,10 +3237,10 @@ fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
         if !kd_string_is(in c, scheme, in "ecdsa-sha2-nistp256") {
             return KEY_DECODE_INVALID;
         }
-        let ok = if kd_starts_with_pem(in text) {
-            kd_pem_key(in text, KD_ALG_EC, inout public)
+        let ok = if kd_starts_with_pem(in decoder.text) {
+            kd_pem_key(in decoder.text, KD_ALG_EC, inout public, inout decoder.der)
         } else {
-            kd_hex_decode(in text, inout public)
+            kd_hex_decode(in decoder.text, inout public)
         };
         if !ok {
             return KEY_DECODE_INVALID;
@@ -3168,7 +3249,7 @@ fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
     }
     if kd_string_is(in c, keytype, in "rsa") {
         if !kd_string_is(in c, scheme, in "rsassa-pss-sha256")
-            || !kd_pem_key(in text, KD_ALG_RSA, inout public)
+            || !kd_pem_key(in decoder.text, KD_ALG_RSA, inout public, inout decoder.der)
         {
             return KEY_DECODE_INVALID;
         }
@@ -3193,28 +3274,32 @@ fn raw_member_policy(
     inout count: u64
 ) -> u64 {
     count = 0;
-    if at_u8(in src, obj) != BYTE_LBRACE {
+    if at_u8(in src.as_slice(), obj) != BYTE_LBRACE {
         return KD_NONE;
     }
-    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut first = KD_NONE;
     let mut i = canon_skip_ws(in src, (obj +% 1));
-    if at_u8(in src, i) == BYTE_RBRACE {
+    if at_u8(in src.as_slice(), i) == BYTE_RBRACE {
         return KD_NONE;
     }
     loop {
-        key.truncate(0);
-        let mut err: u64 = CANON_OK;
-        let key_end = canon_decode_string(in src, i, inout key, inout err);
+        let plain = canon_plain_end(in src, i);
+        let (key_end, matches) = if plain != 0 {
+            (plain +% 1, kd_lit_eq(in src, i +% 1, plain, in name))
+        } else {
+            let mut err: u64 = CANON_OK;
+            let (end, key) = decode_quoted(in src, i, inout err);
+            (end, kd_lit_eq(in key, 0, key.len(), in name))
+        };
         let value = canon_skip_ws(in src, (canon_skip_ws(in src, key_end) +% 1));
-        if kd_lit_eq(in key, 0, key.len(), in name) {
+        if matches {
             count = count +% 1;
             if last || first == KD_NONE {
                 first = value;
             }
         }
         i = canon_skip_ws(in src, kd_skip_value(in src, value));
-        if at_u8(in src, i) != BYTE_COMMA {
+        if at_u8(in src.as_slice(), i) != BYTE_COMMA {
             return first;
         }
         i = canon_skip_ws(in src, (i +% 1));
@@ -3245,12 +3330,14 @@ fn kd_key_repeats_field(in src: ChunkSeq[u8], root: u64) -> bool {
 // not valid JSON input once a string holds a control character).
 fn kd_decode_canonical(
     in canon: ChunkSeq[u8],
+    inout decoder: KeyDecoder,
     inout public: ChunkSeq[u8],
     inout keyid: ChunkSeq[u8]
 ) -> u64 eff [Ffi[Crypto]] {
-    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let kind = kd_classify(in canon, inout decoded);
+    let before = public.len();
+    let kind = kd_classify(in canon, inout public, inout decoder);
     if kind == KEY_DECODE_INVALID {
+        public.truncate(before);
         return KEY_DECODE_INVALID;
     }
     let digest = handle Fail[CryptoError] in {
@@ -3260,9 +3347,9 @@ fn kd_decode_canonical(
         raise(_e, _) => ChunkSeq::new[u8](),
     };
     if digest.len() != KD_KEYID_BYTES {
+        public.truncate(before);
         return KEY_DECODE_INVALID;
     }
-    public.extend(in decoded.as_slice());
     keyid.extend(in digest.as_slice());
     kind
 }
@@ -3283,7 +3370,8 @@ pub fn tuf_decode_key(
     if kd_key_repeats_field(in key_json, canon_skip_ws(in key_json, 0)) {
         return KEY_DECODE_INVALID;
     }
-    kd_decode_canonical(in canon, inout public, inout keyid)
+    let mut decoder = key_decoder();
+    kd_decode_canonical(in canon, inout decoder, inout public, inout keyid)
 }
 
 // ---------------------------------------------------------------------------
@@ -3315,12 +3403,12 @@ const U64_DECIMAL_DIGITS_MAX: u64 = 20;
 const ROOT_ROLE_FIELDS: u64 = 3;
 
 fn rt_hex_id(in c: ChunkSeq[u8], pos: u64, inout id: ChunkSeq[u8]) -> bool {
-    if at_u8(in c, pos) != BYTE_QUOTE {
+    if at_u8(in c.as_slice(), pos) != BYTE_QUOTE {
         return false;
     }
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    kd_unescape(in c, pos, inout text);
-    kd_hex_decode(in text, inout id)
+    // Canonical strings escape only quotes and backslashes, neither hex.
+    let end = kd_skip_string(in c, pos) -% 1;
+    kd_hex_bytes(in c[pos +% 1..end], inout id)
 }
 
 // One member of the canonical object whose key quote is at `i`: key span
@@ -3338,7 +3426,7 @@ fn rt_entry(
     ke = kd_skip_string(in c, i) -% 1;
     vs = ke +% 2;
     ve = kd_skip_value(in c, vs);
-    if at_u8(in c, ve) == BYTE_COMMA {
+    if at_u8(in c.as_slice(), ve) == BYTE_COMMA {
         return (ve +% 1);
     }
     KD_NONE
@@ -3356,7 +3444,7 @@ fn rt_nonzero_u64(in c: ChunkSeq[u8], vs: u64, ve: u64, inout v: u64) -> bool {
         if i >= ve {
             break;
         }
-        let b = at_u8(in c, i);
+        let b = at_u8(in c.as_slice(), i);
         if b < BYTE_ZERO || b > BYTE_NINE {
             return false;
         }
@@ -3378,7 +3466,7 @@ fn rt_copy(in c: ChunkSeq[u8], from: u64, to: u64) -> ChunkSeq[u8] {
         if i >= to {
             return v;
         }
-        v.push(at_u8(in c, i));
+        v.push(at_u8(in c.as_slice(), i));
         i = i +% 1;
     }
 }
@@ -3409,7 +3497,7 @@ fn rt_raw_entry(in src: ChunkSeq[u8], i: u64, inout key: ChunkSeq[u8], inout vpo
     let key_end = canon_decode_string(in src, i, inout key, inout err);
     vpos = canon_skip_ws(in src, (canon_skip_ws(in src, key_end) +% 1));
     let after = canon_skip_ws(in src, kd_skip_value(in src, vpos));
-    if at_u8(in src, after) == BYTE_COMMA {
+    if at_u8(in src.as_slice(), after) == BYTE_COMMA {
         return canon_skip_ws(in src, (after +% 1));
     }
     KD_NONE
@@ -3417,11 +3505,11 @@ fn rt_raw_entry(in src: ChunkSeq[u8], i: u64, inout key: ChunkSeq[u8], inout vpo
 
 // The first key position of the raw object at `obj`, `KD_NONE` if empty.
 fn rt_raw_first(in src: ChunkSeq[u8], obj: u64) -> u64 {
-    if at_u8(in src, obj) != BYTE_LBRACE {
+    if at_u8(in src.as_slice(), obj) != BYTE_LBRACE {
         return KD_NONE;
     }
     let i = canon_skip_ws(in src, (obj +% 1));
-    if at_u8(in src, i) == BYTE_QUOTE {
+    if at_u8(in src.as_slice(), i) == BYTE_QUOTE {
         return i;
     }
     KD_NONE
@@ -3429,7 +3517,12 @@ fn rt_raw_first(in src: ChunkSeq[u8], obj: u64) -> u64 {
 
 // Whether the raw document repeats a field `serde` refuses: of `Signed`,
 // `Root`, `RoleKeys`, a key, or a key id of `keys` (compared as decoded hex).
-fn rt_raw_repeats(in src: ChunkSeq[u8]) -> bool {
+fn rt_raw_repeats(
+    in src: ChunkSeq[u8],
+    inout ids: ChunkSeq[u8],
+    inout id_ends: ChunkSeq[u64],
+    inout key: ChunkSeq[u8]
+) -> bool {
     let top = canon_skip_ws(in src, 0);
     let mut count: u64 = 0;
     let signed = kd_raw_member(in src, top, in "signed", inout count);
@@ -3464,14 +3557,12 @@ fn rt_raw_repeats(in src: ChunkSeq[u8]) -> bool {
     if count > 1 {
         return true;
     }
-    let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut i = rt_raw_first(in src, keys);
     loop {
         if i == KD_NONE {
             break;
         }
-        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        key.clear();
         let mut vpos: u64 = 0;
         i = rt_raw_entry(in src, i, inout key, inout vpos);
         if kd_key_repeats_field(in src, vpos) {
@@ -3488,7 +3579,7 @@ fn rt_raw_repeats(in src: ChunkSeq[u8]) -> bool {
             if p >= id_ends.len() {
                 break;
             }
-            let p_end = at_u64(in id_ends, p);
+            let p_end = at_u64(in id_ends.as_slice(), p);
             if (p_end -% p_start) == ids.len() -% start
                 && bytes_eq_at(in ids, p_start, in ids, start, (p_end -% p_start))
             {
@@ -3504,7 +3595,7 @@ fn rt_raw_repeats(in src: ChunkSeq[u8]) -> bool {
         if r == KD_NONE {
             return false;
         }
-        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        key.clear();
         let mut vpos: u64 = 0;
         r = rt_raw_entry(in src, r, inout key, inout vpos);
         let _k = kd_raw_member(in src, vpos, in "keyids", inout count);
@@ -3529,10 +3620,19 @@ pub fn tuf_parse_root(
     inout nums: ChunkSeq[u64],
     inout blob: ChunkSeq[u8]
 ) -> u64 eff [Ffi[Crypto]] {
-    parse_root_fields(in doc, RootFields::Full, inout nums, inout blob)
+    let root = match parse_root_fields(in doc, RootFields::Full) {
+        Option::Some(v) => v,
+        Option::None => return ROOT_INVALID,
+    };
+    let PackedMetadata { words, bytes } = root;
+    mt_commit(inout nums, inout blob, sink words, sink bytes);
+    ROOT_OK
 }
 
-const TOP_LEVEL_ROLE_COUNT: u64 = 4;
+struct PackedMetadata {
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
 
 copy enum RootFields {
     Full,
@@ -3547,39 +3647,46 @@ pub struct RootHeader {
 }
 
 pub fn tuf_root_header(in doc: ChunkSeq[u8]) -> RootHeader eff [Ffi[Crypto]] {
-    let mut nums = ChunkSeq::with_capacity[u64](ROOT_NUM_CONSISTENT +% 1);
-    let mut expires = ChunkSeq::new[u8]();
-    if parse_root_fields(in doc, RootFields::Header, inout nums, inout expires) != ROOT_OK {
-        return RootHeader { version: 0, consistent: false, expires };
-    }
+    let root = match parse_root_fields(in doc, RootFields::Header) {
+        Option::Some(v) => v,
+        Option::None =>
+            return RootHeader { version: 0, consistent: false, expires: ChunkSeq::new[u8]() },
+    };
+    let PackedMetadata { words, bytes } = root;
     RootHeader {
-        version: at_u64(in nums, ROOT_NUM_VERSION),
-        consistent: at_u64(in nums, ROOT_NUM_CONSISTENT) != 0,
-        expires
+        version: at_u64(in words.as_slice(), ROOT_NUM_VERSION),
+        consistent: at_u64(in words.as_slice(), ROOT_NUM_CONSISTENT) != 0,
+        expires: bytes
     }
 }
 
 fn parse_root_fields(
     in doc: ChunkSeq[u8],
-    fields: RootFields,
-    inout nums: ChunkSeq[u64],
-    inout blob: ChunkSeq[u8]
-) -> u64 eff [Ffi[Crypto]] {
-    if rt_raw_repeats(in doc) {
-        return ROOT_INVALID;
+    fields: RootFields
+) -> Option[PackedMetadata] eff [Ffi[Crypto]] {
+    let mut words = ChunkSeq::new[u64]();
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut decoder = key_decoder();
+    if rt_raw_repeats(in doc, inout bytes, inout words, inout decoder.text) {
+        return Option::None;
     }
-    let mut c = ChunkSeq::with_capacity[u8](doc.len());
-    if tuf_canonical_json(in doc, inout c) != CANON_OK {
-        return ROOT_INVALID;
-    }
+    let capacity = words.len();
+    words.clear();
+    bytes.clear();
+    let mut document = match canon_document(in doc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    let buffers = take_buffers(inout document.frames);
+    let c = document.data;
     let signed = kd_member(in c, 0, in "signed");
     let sigs = kd_member(in c, 0, in "signatures");
     if signed == KD_NONE
         || sigs == KD_NONE
-        || at_u8(in c, signed) != BYTE_LBRACE
-        || at_u8(in c, sigs) != BYTE_LBRACKET
+        || at_u8(in c.as_slice(), signed) != BYTE_LBRACE
+        || at_u8(in c.as_slice(), sigs) != BYTE_LBRACKET
     {
-        return ROOT_INVALID;
+        return Option::None;
     }
     let spec = kd_member(in c, signed, in "spec_version");
     let cs = kd_member(in c, signed, in "consistent_snapshot");
@@ -3594,40 +3701,45 @@ fn parse_root_fields(
         || keys == KD_NONE
         || roles == KD_NONE
     {
-        return ROOT_INVALID;
+        return Option::None;
     }
-    if at_u8(in c, spec) != BYTE_QUOTE
-        || at_u8(in c, exp) != BYTE_QUOTE
-        || at_u8(in c, keys) != BYTE_LBRACE
-        || at_u8(in c, roles) != BYTE_LBRACE
+    if at_u8(in c.as_slice(), spec) != BYTE_QUOTE
+        || at_u8(in c.as_slice(), exp) != BYTE_QUOTE
+        || at_u8(in c.as_slice(), keys) != BYTE_LBRACE
+        || at_u8(in c.as_slice(), roles) != BYTE_LBRACE
     {
-        return ROOT_INVALID;
+        return Option::None;
     }
     let mut consistent: u64 = 0;
     if kd_lit_eq(in c, cs, kd_skip_value(in c, cs), in "true") {
         consistent = 1;
     } else if !kd_lit_eq(in c, cs, kd_skip_value(in c, cs), in "false") {
-        return ROOT_INVALID;
+        return Option::None;
     }
     let mut version: u64 = 0;
     if !rt_nonzero_u64(in c, ver, kd_skip_value(in c, ver), inout version) {
-        return ROOT_INVALID;
+        return Option::None;
     }
-    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    kd_unescape(in c, exp, inout expires);
-
-    // Reserve one key per top-level role for the full reader. Threshold sets can grow.
-    let reserve = if fields == RootFields::Full {
-        TOP_LEVEL_ROLE_COUNT
+    // Keep the wire arenas private until every key and role validates.
+    // Raw key count bounds the canonical map, which can collapse entries.
+    words.push(version);
+    words.push(consistent);
+    if fields == RootFields::Full {
+        let end = kd_skip_value(in c, signed);
+        bytes.extend(in c[signed..end]);
+        words.push(0);
+        words.push(0);
+        words.push(bytes.len());
+        kd_unescape(in c, exp, inout bytes);
+        words.push(bytes.len() -% (end -% signed));
+        words.resize(ROOT_NUM_HEAD_WORDS +% capacity +% capacity, 0);
     } else {
-        0
-    };
-    let mut key_kinds = ChunkSeq::with_capacity[u64](reserve);
-    let mut key_lens = ChunkSeq::with_capacity[u64](reserve);
-    let mut key_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut key_public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        kd_unescape(in c, exp, inout bytes);
+    }
+    let mut key_public = buffers.storage;
+    let mut key_count: u64 = 0;
     let mut i = keys +% 1;
-    if at_u8(in c, i) == BYTE_QUOTE {
+    if at_u8(in c.as_slice(), i) == BYTE_QUOTE {
         loop {
             if i == KD_NONE {
                 break;
@@ -3637,32 +3749,54 @@ fn parse_root_fields(
             let mut vs: u64 = 0;
             let mut ve: u64 = 0;
             i = rt_entry(in c, i, inout ks, inout ke, inout vs, inout ve);
-            let mut declared = ChunkSeq::with_capacity[u8](KD_KEYID_BYTES);
-            if !rt_hex_id(in c, (ks -% 1), inout declared) {
-                return ROOT_INVALID;
+            let before = bytes.len();
+            if !rt_hex_id(in c, ks -% 1, inout bytes) {
+                return Option::None;
             }
-            let mut public: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let mut computed: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let kind = kd_decode_canonical(in rt_copy(in c, vs, ve), inout public, inout computed);
+            let computed = bytes.len();
+            let start = key_public.len();
+            let kind = kd_decode_canonical(
+                in rt_copy(in c, vs, ve),
+                inout decoder,
+                inout key_public,
+                inout bytes
+            );
             if kind == KEY_DECODE_INVALID
-                || declared.len() != computed.len()
-                || !bytes_eq_at(in declared, 0, in computed, 0, computed.len())
+                || computed -% before != KD_KEYID_BYTES
+                || !bytes_eq_at(in bytes, before, in bytes, computed, KD_KEYID_BYTES)
             {
-                return ROOT_INVALID;
+                return Option::None;
             }
             if fields == RootFields::Full {
-                key_kinds.push(kind);
-                key_lens.push(public.len());
-                key_ids.extend(in computed.as_slice());
-                key_public.extend(in public.as_slice());
+                if key_count >= capacity {
+                    return Option::None;
+                }
+                let slot = ROOT_NUM_HEAD_WORDS +% key_count;
+                put_u64(inout words, slot, kind);
+                put_u64(inout words, slot +% capacity, key_public.len() -% start);
+                bytes.truncate(computed);
+                key_count = key_count +% 1;
+            } else {
+                bytes.truncate(before);
+                key_public.clear();
             }
         }
     }
-
-    let mut role_nums = ChunkSeq::with_capacity[u64](reserve *% ROOT_ROLE_FIELDS);
-    let mut role_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if fields == RootFields::Full {
+        put_u64(inout words, ROOT_NUM_KEY_COUNT, key_count);
+        if key_count < capacity {
+            for k in 0..key_count {
+                let slot = ROOT_NUM_HEAD_WORDS +% k;
+                let len = at_u64(in words.as_slice(), slot +% capacity);
+                put_u64(inout words, slot +% key_count, len);
+            }
+            words.truncate(ROOT_NUM_HEAD_WORDS +% key_count +% key_count);
+        }
+        bytes.extend(in key_public.as_slice());
+    }
+    let role_start = words.len();
     let mut r = roles +% 1;
-    if at_u8(in c, r) == BYTE_QUOTE {
+    if at_u8(in c.as_slice(), r) == BYTE_QUOTE {
         loop {
             if r == KD_NONE {
                 break;
@@ -3673,68 +3807,52 @@ fn parse_root_fields(
             let mut ve: u64 = 0;
             r = rt_entry(in c, r, inout ks, inout ke, inout vs, inout ve);
             let code = rt_role_code(in c, ks, ke);
-            if code == 0 || at_u8(in c, vs) != BYTE_LBRACE {
-                return ROOT_INVALID;
+            if code == 0 || at_u8(in c.as_slice(), vs) != BYTE_LBRACE {
+                return Option::None;
             }
             let ids = kd_member(in c, vs, in "keyids");
             let th = kd_member(in c, vs, in "threshold");
             let mut threshold: u64 = 0;
             if ids == KD_NONE
                 || th == KD_NONE
-                || at_u8(in c, ids) != BYTE_LBRACKET
+                || at_u8(in c.as_slice(), ids) != BYTE_LBRACKET
                 || !rt_nonzero_u64(in c, th, kd_skip_value(in c, th), inout threshold)
             {
-                return ROOT_INVALID;
+                return Option::None;
             }
             let ids_end = kd_skip_value(in c, ids);
             let mut kept: u64 = 0;
             let mut p = ids +% 1;
             loop {
-                if p >= ids_end || at_u8(in c, p) == BYTE_RBRACKET {
+                if p >= ids_end || at_u8(in c.as_slice(), p) == BYTE_RBRACKET {
                     break;
                 }
-                let mut id = ChunkSeq::with_capacity[u8](KD_KEYID_BYTES);
-                if !rt_hex_id(in c, p, inout id) {
-                    return ROOT_INVALID;
+                let start = bytes.len();
+                if !rt_hex_id(in c, p, inout bytes) {
+                    return Option::None;
                 }
-                if fields == RootFields::Full && id.len() == KD_KEYID_BYTES {
-                    role_ids.extend(in id.as_slice());
+                if fields == RootFields::Full && bytes.len() -% start == KD_KEYID_BYTES {
                     kept = kept +% 1;
+                } else {
+                    bytes.truncate(start);
                 }
                 p = kd_skip_string(in c, p);
-                if at_u8(in c, p) == BYTE_COMMA {
+                if at_u8(in c.as_slice(), p) == BYTE_COMMA {
                     p = p +% 1;
                 }
             }
             if fields == RootFields::Full {
-                role_nums.push(code);
-                role_nums.push(threshold);
-                role_nums.push(kept);
+                words.push(code);
+                words.push(threshold);
+                words.push(kept);
             }
         }
     }
-
-    nums.push(version);
-    nums.push(consistent);
-    // Validate the entire document before publishing even a partial result.
-    if fields == RootFields::Header {
-        blob = expires;
-        return ROOT_OK;
+    if fields == RootFields::Full {
+        let roles = (words.len() -% role_start) / ROOT_ROLE_FIELDS;
+        put_u64(inout words, ROOT_NUM_ROLE_COUNT, roles);
     }
-    let payload = rt_copy(in c, signed, kd_skip_value(in c, signed));
-    nums.push(key_kinds.len());
-    nums.push(role_nums.len() / ROOT_ROLE_FIELDS);
-    nums.push(payload.len());
-    nums.push(expires.len());
-    nums.extend(in key_kinds.as_slice());
-    nums.extend(in key_lens.as_slice());
-    nums.extend(in role_nums.as_slice());
-    blob.extend(in payload.as_slice());
-    blob.extend(in expires.as_slice());
-    blob.extend(in key_ids.as_slice());
-    blob.extend(in key_public.as_slice());
-    blob.extend(in role_ids.as_slice());
-    ROOT_OK
+    Option::Some(PackedMetadata { words, bytes })
 }
 
 // ---------------------------------------------------------------------------
@@ -3750,15 +3868,15 @@ const SIGS_INVALID: u64 = 1;
 // Whether an entry of the raw `signatures` array at `pos` repeats a field,
 // or is not an object.
 fn sg_raw_bad(in src: ChunkSeq[u8], pos: u64) -> bool {
-    if at_u8(in src, pos) != BYTE_LBRACKET {
+    if at_u8(in src.as_slice(), pos) != BYTE_LBRACKET {
         return true;
     }
     let mut i = canon_skip_ws(in src, (pos +% 1));
-    if at_u8(in src, i) == BYTE_RBRACKET {
+    if at_u8(in src.as_slice(), i) == BYTE_RBRACKET {
         return false;
     }
     loop {
-        if at_u8(in src, i) != BYTE_LBRACE {
+        if at_u8(in src.as_slice(), i) != BYTE_LBRACE {
             return true;
         }
         let mut count: u64 = 0;
@@ -3771,7 +3889,7 @@ fn sg_raw_bad(in src: ChunkSeq[u8], pos: u64) -> bool {
             return true;
         }
         let after = canon_skip_ws(in src, kd_skip_value(in src, i));
-        if at_u8(in src, after) != BYTE_COMMA {
+        if at_u8(in src.as_slice(), after) != BYTE_COMMA {
             return false;
         }
         i = canon_skip_ws(in src, (after +% 1));
@@ -3786,51 +3904,61 @@ pub fn tuf_parse_signatures(
     inout nums: ChunkSeq[u64],
     inout blob: ChunkSeq[u8]
 ) -> u64 {
+    let table = match signature_table(in doc) {
+        Option::Some(t) => t,
+        Option::None => return SIGS_INVALID,
+    };
+    let PackedMetadata { words, bytes } = table;
+    mt_commit(inout nums, inout blob, sink words, sink bytes);
+    SIGS_OK
+}
+
+fn signature_table(in doc: ChunkSeq[u8]) -> Option[PackedMetadata] {
     let top = canon_skip_ws(in doc, 0);
     let mut count: u64 = 0;
     let raw = kd_raw_member(in doc, top, in "signatures", inout count);
     if raw == KD_NONE || count != 1 || sg_raw_bad(in doc, raw) {
-        return SIGS_INVALID;
+        return Option::None;
     }
     let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if tuf_canonical_json(in doc, inout c) != CANON_OK {
-        return SIGS_INVALID;
+        return Option::None;
     }
     let sigs = kd_member(in c, 0, in "signatures");
-    if sigs == KD_NONE || at_u8(in c, sigs) != BYTE_LBRACKET {
-        return SIGS_INVALID;
+    if sigs == KD_NONE || at_u8(in c.as_slice(), sigs) != BYTE_LBRACKET {
+        return Option::None;
     }
-    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut i = sigs +% 1;
-    if at_u8(in c, i) != BYTE_RBRACKET {
+    if at_u8(in c.as_slice(), i) != BYTE_RBRACKET {
         loop {
             let keyid = kd_member(in c, i, in "keyid");
             let sig = kd_member(in c, i, in "sig");
             if keyid == KD_NONE || sig == KD_NONE {
-                return SIGS_INVALID;
+                return Option::None;
             }
             let before = bytes.len();
             if !rt_hex_id(in c, keyid, inout bytes) {
-                return SIGS_INVALID;
+                return Option::None;
             }
             let id_len = bytes.len() -% before;
             if !rt_hex_id(in c, sig, inout bytes) {
-                return SIGS_INVALID;
+                return Option::None;
             }
-            lens.push(id_len);
-            lens.push(((bytes.len() -% before) -% id_len));
+            words.push(id_len);
+            words.push(((bytes.len() -% before) -% id_len));
             let end = kd_skip_value(in c, i);
-            if at_u8(in c, end) != BYTE_COMMA {
+            if at_u8(in c.as_slice(), end) != BYTE_COMMA {
                 break;
             }
             i = end +% 1;
         }
     }
-    nums.push(lens.len() / 2);
-    nums.extend(in lens.as_slice());
-    blob.extend(in bytes.as_slice());
-    SIGS_OK
+    let entries = (words.len() -% SIG_HEAD) / SIG_FIELDS;
+    put_u64(inout words, 0, entries);
+    Option::Some(PackedMetadata { words, bytes })
 }
 
 // ---------------------------------------------------------------------------
@@ -3850,7 +3978,7 @@ struct SigningKeys {
 
 fn signed_quorum(
     in doc: ChunkSeq[u8],
-    in blob: ChunkSeq[u8],
+    in blob: Slice[u8],
     payload_len: u64,
     expires_len: u64,
     in keys: SigningKeys,
@@ -3872,40 +4000,51 @@ fn signed_quorum(
     ) {
         payload.extend(in blob[0..payload_len]);
     }
-    let mut sizes = ChunkSeq::with_capacity[u64](SIG_HEAD);
-    let mut bytes = ChunkSeq::with_capacity[u8](doc.len());
-    if tuf_parse_signatures(in doc, inout sizes, inout bytes) != SIGS_OK {
-        return QUORUM_BAD_INPUT;
-    }
-    let count = at_u64(in sizes, 0);
+    let table = match signature_table(in doc) {
+        Option::Some(t) => t,
+        Option::None => return QUORUM_BAD_INPUT,
+    };
+    let PackedMetadata { words, bytes } = table;
+    let mut sizes = words;
+    let count = at_u64(in sizes.as_slice(), 0);
     let mut ids = ChunkSeq::with_capacity[u8](count *% KEYID_BYTES);
-    let mut lens = ChunkSeq::with_capacity[u64](count);
     let mut sigs = ChunkSeq::with_capacity[u8](bytes.len());
     let mut at: u64 = 0;
     for i in 0..count {
         let field = SIG_HEAD +% i *% SIG_FIELDS;
-        let width = at_u64(in sizes, field);
-        let len = at_u64(in sizes, field +% 1);
+        let width = at_u64(in sizes.as_slice(), field);
+        let len = at_u64(in sizes.as_slice(), field +% 1);
         let mid = at +% width;
         let stop = mid +% len;
         if width == KEYID_BYTES {
             ids.extend(in bytes[at..mid]);
-            lens.push(len);
             sigs.extend(in bytes[mid..stop]);
         } else {
             // Unknown ID widths cannot count, but duplicates still fail.
             let mut prev: u64 = 0;
             for j in 0..i {
                 let slot = SIG_HEAD +% j *% SIG_FIELDS;
-                let n = at_u64(in sizes, slot);
+                let n = at_u64(in sizes.as_slice(), slot);
                 if n == width && bytes_eq_at(in bytes, at, in bytes, prev, width) {
                     return QUORUM_BAD_INPUT;
                 }
-                prev = prev +% n +% at_u64(in sizes, slot +% 1);
+                prev = prev +% n +% at_u64(in sizes.as_slice(), slot +% 1);
             }
         }
         at = stop;
     }
+    // Keep all widths until duplicate checks finish, then compact the
+    // signature lengths into the no-longer-needed header and width table.
+    let mut kept: u64 = 0;
+    for i in 0..count {
+        let field = SIG_HEAD +% i *% SIG_FIELDS;
+        if at_u64(in sizes.as_slice(), field) == KEYID_BYTES {
+            let len = at_u64(in sizes.as_slice(), field +% 1);
+            put_u64(inout sizes, kept, len);
+            kept = kept +% 1;
+        }
+    }
+    sizes.truncate(kept);
     count_quorum(
         in payload,
         in authorized,
@@ -3916,9 +4055,35 @@ fn signed_quorum(
         in keys.lengths,
         in ids,
         in sigs.as_slice(),
-        in lens,
+        in sizes,
         inout valid
     )
+}
+
+// Verification-only callers do not build discarded error strings.
+struct Diagnostic {
+    enabled: bool,
+    bytes: ChunkSeq[u8],
+}
+
+fn silent() -> Diagnostic {
+    Diagnostic { enabled: false, bytes: ChunkSeq::new[u8]() }
+}
+
+fn diagnose_bytes(inout diagnostic.{bytes, enabled}: Diagnostic, in text: Slice[u8]) {
+    if diagnostic.enabled {
+        diagnostic.bytes.extend(in text);
+    }
+}
+
+fn diagnose(inout diagnostic: Diagnostic, in text: Str) {
+    diagnose_bytes(inout diagnostic, in text.as_bytes());
+}
+
+fn diagnose_number(inout diagnostic.{bytes, enabled}: Diagnostic, n: u64) {
+    if diagnostic.enabled {
+        push_u64_dec(inout diagnostic.bytes, n);
+    }
 }
 
 fn root_authorizes(
@@ -3930,7 +4095,7 @@ fn root_authorizes(
     payload_len: u64,
     expires_len: u64
 ) -> bool eff [Ffi[Crypto]] {
-    let mut ignored = ChunkSeq::new[u8]();
+    let mut ignored = silent();
     verify_root_role(
         in root,
         in pool,
@@ -3953,18 +4118,19 @@ fn verify_root_role(
     payload_len: u64,
     expires_len: u64,
     resumed: bool,
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool eff [Ffi[Crypto]] {
-    let count = at_u64(in root, ROOT_NUM_KEY_COUNT);
-    let start = at_u64(in root, ROOT_NUM_PAYLOAD_LEN) +% at_u64(in root, ROOT_NUM_EXPIRES_LEN);
+    let count = at_u64(in root.as_slice(), ROOT_NUM_KEY_COUNT);
+    let start = at_u64(in root.as_slice(), ROOT_NUM_PAYLOAD_LEN)
+        +% at_u64(in root.as_slice(), ROOT_NUM_EXPIRES_LEN);
     let public = start +% count *% KEYID_BYTES;
     let lens = ROOT_NUM_HEAD_WORDS +% count;
     let mut kinds = ChunkSeq::with_capacity[u64](count);
     let mut lengths = ChunkSeq::with_capacity[u64](count);
     let mut at = public;
     for i in 0..count {
-        let len = at_u64(in root, lens +% i);
-        kinds.push(at_u64(in root, ROOT_NUM_HEAD_WORDS +% i));
+        let len = at_u64(in root.as_slice(), lens +% i);
+        kinds.push(at_u64(in root.as_slice(), ROOT_NUM_HEAD_WORDS +% i));
         lengths.push(len);
         at = at +% len;
     }
@@ -3974,16 +4140,16 @@ fn verify_root_role(
         public: rt_copy(in pool, public, at),
         lengths
     };
-    for i in 0..at_u64(in root, ROOT_NUM_ROLE_COUNT) {
+    for i in 0..at_u64(in root.as_slice(), ROOT_NUM_ROLE_COUNT) {
         let slot = lens +% count +% i *% ROOT_ROLE_FIELDS;
-        let end = at +% at_u64(in root, slot +% ROOT_ROLE_IDS) *% KEYID_BYTES;
-        if at_u64(in root, slot) == role {
+        let end = at +% at_u64(in root.as_slice(), slot +% ROOT_ROLE_IDS) *% KEYID_BYTES;
+        if at_u64(in root.as_slice(), slot) == role {
             let ids = rt_copy(in pool, at, end);
-            let threshold = at_u64(in root, slot +% ROOT_THRESHOLD);
+            let threshold = at_u64(in root.as_slice(), slot +% ROOT_THRESHOLD);
             let mut valid: u64 = 0;
             let status = signed_quorum(
                 in doc,
-                in blob,
+                in blob.as_slice(),
                 payload_len,
                 expires_len,
                 in keys,
@@ -3993,30 +4159,30 @@ fn verify_root_role(
             );
             if status == QUORUM_INSUFFICIENT {
                 if role == ROLE_ROOT && resumed {
-                    push_str_bytes(inout diagnostic, in "role signature threshold not met");
+                    diagnose(inout diagnostic, in "role signature threshold not met");
                     return false;
                 }
                 if role == ROLE_ROOT {
-                    push_str_bytes(
+                    diagnose(
                         inout diagnostic,
                         in "bootstrap root verification: Signature threshold of "
                     );
                 } else if role == ROLE_TIMESTAMP {
-                    push_str_bytes(
+                    diagnose(
                         inout diagnostic,
                         in "TUF metadata verification: Failed to verify timestamp metadata: Signature threshold of "
                     );
                 } else {
                     return false;
                 }
-                push_u64_dec(inout diagnostic, threshold);
+                diagnose_number(inout diagnostic, threshold);
                 if role == ROLE_ROOT {
-                    push_str_bytes(inout diagnostic, in " not met for role root (");
+                    diagnose(inout diagnostic, in " not met for role root (");
                 } else {
-                    push_str_bytes(inout diagnostic, in " not met for role timestamp (");
+                    diagnose(inout diagnostic, in " not met for role timestamp (");
                 }
-                push_u64_dec(inout diagnostic, valid);
-                push_str_bytes(inout diagnostic, in " valid signatures)");
+                diagnose_number(inout diagnostic, valid);
+                diagnose(inout diagnostic, in " valid signatures)");
             }
             return status == QUORUM_OK;
         }
@@ -4028,58 +4194,57 @@ fn verify_root_role(
 // Authenticate the current root and require independent thresholds under
 // the old and new root roles. Expiry is checked on the last root in a chain.
 pub fn tuf_root_step(in current: ChunkSeq[u8], in next: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
-    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut diagnostic = silent();
     verify_step(in current, in next, inout diagnostic)
 }
 
 fn verify_step(
     in current: ChunkSeq[u8],
     in next: ChunkSeq[u8],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool eff [Ffi[Crypto]] {
-    let mut old = ChunkSeq::with_capacity[u64](ROOT_NUM_HEAD_WORDS);
-    let mut pool = ChunkSeq::with_capacity[u8](current.len());
-    let mut new = ChunkSeq::with_capacity[u64](ROOT_NUM_HEAD_WORDS);
-    let mut blob = ChunkSeq::with_capacity[u8](next.len());
-    if tuf_parse_root(in current, inout old, inout pool) != ROOT_OK
-        || tuf_parse_root(in next, inout new, inout blob) != ROOT_OK
-    {
+    let old = match parse_root_fields(in current, RootFields::Full) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let new = match parse_root_fields(in next, RootFields::Full) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let version = at_u64(in old.words.as_slice(), ROOT_NUM_VERSION) +% 1;
+    if version == 0 || at_u64(in new.words.as_slice(), ROOT_NUM_VERSION) != version {
         return false;
     }
-    let version = at_u64(in old, ROOT_NUM_VERSION) +% 1;
-    if version == 0 || at_u64(in new, ROOT_NUM_VERSION) != version {
-        return false;
-    }
-    let payload = at_u64(in new, ROOT_NUM_PAYLOAD_LEN);
-    let expiry = at_u64(in new, ROOT_NUM_EXPIRES_LEN);
+    let payload = at_u64(in new.words.as_slice(), ROOT_NUM_PAYLOAD_LEN);
+    let expiry = at_u64(in new.words.as_slice(), ROOT_NUM_EXPIRES_LEN);
     verify_root_role(
-        in old,
-        in pool,
+        in old.words,
+        in old.bytes,
         ROLE_ROOT,
         in current,
-        in pool,
-        at_u64(in old, ROOT_NUM_PAYLOAD_LEN),
-        at_u64(in old, ROOT_NUM_EXPIRES_LEN),
+        in old.bytes,
+        at_u64(in old.words.as_slice(), ROOT_NUM_PAYLOAD_LEN),
+        at_u64(in old.words.as_slice(), ROOT_NUM_EXPIRES_LEN),
         true,
         inout diagnostic
     )
         && verify_root_role(
-            in old,
-            in pool,
+            in old.words,
+            in old.bytes,
             ROLE_ROOT,
             in next,
-            in blob,
+            in new.bytes,
             payload,
             expiry,
             true,
             inout diagnostic
         )
         && verify_root_role(
-            in new,
-            in blob,
+            in new.words,
+            in new.bytes,
             ROLE_ROOT,
             in next,
-            in blob,
+            in new.bytes,
             payload,
             expiry,
             true,
@@ -4140,7 +4305,7 @@ fn digest_mismatch(
     in path: Slice[u8],
     in data: Slice[u8],
     in expected: Slice[u8],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool eff [Ffi[Crypto]] {
     let actual = pin_digest(in data);
     if actual.len() != PIN_SHA256_BYTES
@@ -4149,17 +4314,15 @@ fn digest_mismatch(
     {
         return false;
     }
-    let computed = digest_text(in actual);
-    let mut pin = ChunkSeq::new[u8]();
-    pin.extend(in expected);
-    let wanted = digest_text(in pin);
-    push_str_bytes(inout diagnostic, in context);
-    push_str_bytes(inout diagnostic, in "Hash mismatch for ");
-    diagnostic.extend(in path);
-    push_str_bytes(inout diagnostic, in ": calculated ");
-    diagnostic.extend(in computed.as_slice());
-    push_str_bytes(inout diagnostic, in ", expected ");
-    diagnostic.extend(in wanted.as_slice());
+    let computed = digest_text(in actual.as_slice());
+    let wanted = digest_text(in expected);
+    diagnose(inout diagnostic, in context);
+    diagnose(inout diagnostic, in "Hash mismatch for ");
+    diagnose_bytes(inout diagnostic, in path);
+    diagnose(inout diagnostic, in ": calculated ");
+    diagnose_bytes(inout diagnostic, in computed.as_slice());
+    diagnose(inout diagnostic, in ", expected ");
+    diagnose_bytes(inout diagnostic, in wanted.as_slice());
     true
 }
 
@@ -4169,33 +4332,42 @@ fn metadata_pin(
     in name: Slice[u8],
     in doc: ChunkSeq[u8],
     version: u64,
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool eff [Ffi[Crypto]] {
-    let mut at = at_u64(in nums, META_PAYLOAD_WORD) +% at_u64(in nums, META_EXPIRY_WORD);
-    let mut expected = ChunkSeq::new[u8]();
-    expected.extend(in name);
-    push_str_bytes(inout expected, in ROLE_SUFFIX);
-    for i in 0..at_u64(in nums, META_COUNT_WORD) {
+    let mut at = at_u64(in nums.as_slice(), META_PAYLOAD_WORD)
+        +% at_u64(in nums.as_slice(), META_EXPIRY_WORD);
+    let suffix = ROLE_SUFFIX.as_bytes();
+    for i in 0..at_u64(in nums.as_slice(), META_COUNT_WORD) {
         let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
-        let size = at_u64(in nums, slot);
-        let width = at_u64(in nums, slot +% PIN_HASH_LEN);
-        if size == expected.len() && bytes_eq_at(in blob, at, in expected, 0, size) {
-            let flags = at_u64(in nums, slot +% PIN_FLAGS);
-            if at_u64(in nums, slot +% PIN_VERSION) != version {
+        let size = at_u64(in nums.as_slice(), slot);
+        let width = at_u64(in nums.as_slice(), slot +% PIN_HASH_LEN);
+        let mid = at +% name.len();
+        let end = at +% size;
+        if size == name.len() +% suffix.len()
+            && slices_equal(in blob[at..mid], in name)
+            && slices_equal(in blob[mid..end], in suffix)
+        {
+            let flags = at_u64(in nums.as_slice(), slot +% PIN_FLAGS);
+            if at_u64(in nums.as_slice(), slot +% PIN_VERSION) != version {
                 if !slices_equal(in name, in SNAPSHOT_ROLE_NAME.as_bytes()) {
-                    push_str_bytes(
+                    diagnose(
                         inout diagnostic,
                         in "TUF metadata verification: targets metadata version mismatch: fetched "
                     );
-                    push_u64_dec(inout diagnostic, version);
-                    push_str_bytes(inout diagnostic, in ", expected ");
-                    push_u64_dec(inout diagnostic, at_u64(in nums, slot +% PIN_VERSION));
+                    diagnose_number(inout diagnostic, version);
+                    diagnose(inout diagnostic, in ", expected ");
+                    diagnose_number(
+                        inout diagnostic,
+                        at_u64(in nums.as_slice(), slot +% PIN_VERSION)
+                    );
                 }
                 return false;
             }
-            if (flags & META_HAS_LENGTH) != 0 && at_u64(in nums, slot +% PIN_LENGTH) != doc.len() {
-                push_str_bytes(inout diagnostic, in "metadata length differs from signed pin: ");
-                diagnostic.extend(in expected.as_slice());
+            if (flags & META_HAS_LENGTH) != 0
+                && at_u64(in nums.as_slice(), slot +% PIN_LENGTH) != doc.len()
+            {
+                diagnose(inout diagnostic, in "metadata length differs from signed pin: ");
+                diagnose_bytes(inout diagnostic, in blob[at..end]);
                 return false;
             }
             if (flags & META_HAS_HASHES) == 0 {
@@ -4205,7 +4377,7 @@ fn metadata_pin(
             if !matches_sha256(in doc.as_slice(), in blob, offset, width) {
                 let _ = digest_mismatch(
                     in "TUF metadata verification: ",
-                    in expected.as_slice(),
+                    in blob[at..end],
                     in doc.as_slice(),
                     in blob[offset..offset +% width],
                     inout diagnostic
@@ -4233,7 +4405,7 @@ pub fn tuf_authenticate_top_roles(
     let previous_limits = ChunkSeq::new[u64]();
     let mut ignored = ChunkSeq::new[u8]();
     let mut consistent = false;
-    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut diagnostic = silent();
     authenticate_roles(
         in trusted,
         in stamp,
@@ -4335,18 +4507,18 @@ pub fn tuf_local_graph() -> LocalGraph {
 
 fn version_alias(in stem: ChunkSeq[u8]) -> u64 {
     let mut i: u64 = 0;
-    if at_u8(in stem, i) == BYTE_PLUS {
+    if at_u8(in stem.as_slice(), i) == BYTE_PLUS {
         i = i +% 1;
     }
     let first = i;
-    while at_u8(in stem, i) == BYTE_ZERO {
+    while at_u8(in stem.as_slice(), i) == BYTE_ZERO {
         i = i +% 1;
     }
     let start = i;
-    while canon_is_digit(at_u8(in stem, i)) {
+    while canon_is_digit(at_u8(in stem.as_slice(), i)) {
         i = i +% 1;
     }
-    if i == first || at_u8(in stem, i) != BYTE_DOT {
+    if i == first || at_u8(in stem.as_slice(), i) != BYTE_DOT {
         return 0;
     }
     let mut version: u64 = 0;
@@ -4436,7 +4608,7 @@ fn finite_product(sig: u64, power: u64) -> bool {
 // fraction digits do not. Negative exponents may legitimately underflow.
 fn finite_json_number(in doc: ChunkSeq[u8], start: u64, end: u64) -> bool {
     let mut at = start;
-    if at_u8(in doc, at) == BYTE_DASH {
+    if at_u8(in doc.as_slice(), at) == BYTE_DASH {
         at = at +% 1;
     }
     let mut sig: u64 = 0;
@@ -4445,7 +4617,7 @@ fn finite_json_number(in doc: ChunkSeq[u8], start: u64, end: u64) -> bool {
     let mut fraction = false;
     let mut full = false;
     while at < end {
-        let b = at_u8(in doc, at);
+        let b = at_u8(in doc.as_slice(), at);
         at = at +% 1;
         if b == BYTE_DOT {
             fraction = true;
@@ -4453,13 +4625,14 @@ fn finite_json_number(in doc: ChunkSeq[u8], start: u64, end: u64) -> bool {
             continue;
         }
         if b == BYTE_LOWER_E || b == BYTE_UPPER_E {
-            let sign = at_u8(in doc, at);
+            let sign = at_u8(in doc.as_slice(), at);
             if sign == BYTE_PLUS || sign == BYTE_DASH {
                 at = at +% 1;
             }
             let mut exponent: u64 = 0;
             while at < end && exponent < FLOAT_EXP_CAP {
-                exponent = exponent *% DECIMAL_BASE +% widen_u64(at_u8(in doc, at) -% BYTE_ZERO);
+                exponent = exponent *% DECIMAL_BASE
+                    +% widen_u64(at_u8(in doc.as_slice(), at) -% BYTE_ZERO);
                 at = at +% 1;
             }
             if sign == BYTE_DASH {
@@ -4491,7 +4664,7 @@ fn local_scalars(in doc: ChunkSeq[u8], inout scratch: ChunkSeq[u8]) -> bool {
     let mut depth: u64 = 0;
     let mut at: u64 = 0;
     while at < doc.len() {
-        let b = at_u8(in doc, at);
+        let b = at_u8(in doc.as_slice(), at);
         if b == BYTE_QUOTE {
             scratch.truncate(0);
             let mut status = CANON_OK;
@@ -4526,7 +4699,8 @@ const GRAPH_MISSING_ROLE: u64 = 8;
 
 // The caller has already checked JSON syntax, node limits and map sizes.
 pub fn tuf_local_edges(
-    inout graph: LocalGraph,
+    inout graph
+        .{child_ends, children, destinations, parent_ends, parents, scratch, sources}: LocalGraph,
     in stem: ChunkSeq[u8],
     in doc: ChunkSeq[u8],
     limit: u64
@@ -4547,12 +4721,12 @@ pub fn tuf_local_edges(
     }
     let delegates = raw_member_policy(in doc, signed, in "delegations", true, inout count);
     let roles = raw_member_policy(in doc, delegates, in "roles", true, inout count);
-    if at_u8(in doc, roles) != BYTE_LBRACKET {
+    if at_u8(in doc.as_slice(), roles) != BYTE_LBRACKET {
         return GRAPH_OK;
     }
     let first = graph.child_ends.len();
     let mut pos = canon_skip_ws(in doc, roles +% 1);
-    while at_u8(in doc, pos) != BYTE_RBRACKET {
+    while at_u8(in doc.as_slice(), pos) != BYTE_RBRACKET {
         if graph.child_ends.len() >= limit {
             return GRAPH_LIMIT;
         }
@@ -4564,7 +4738,7 @@ pub fn tuf_local_edges(
         graph.children.extend(in graph.scratch.as_slice());
         graph.child_ends.push(graph.children.len());
         pos = canon_skip_ws(in doc, kd_skip_value(in doc, pos));
-        if at_u8(in doc, pos) == BYTE_COMMA {
+        if at_u8(in doc.as_slice(), pos) == BYTE_COMMA {
             pos = canon_skip_ws(in doc, pos +% 1);
         }
     }
@@ -4578,7 +4752,12 @@ pub fn tuf_local_edges(
     GRAPH_OK
 }
 
-pub fn tuf_local_depth(inout graph: LocalGraph, depth: u64, limit: u64) -> u64 {
+pub fn tuf_local_depth(
+    inout graph
+        .{child_ends, children, destinations, parent_ends, parents, sources, words}: LocalGraph,
+    depth: u64,
+    limit: u64
+) -> u64 {
     local_depth(inout graph, depth, limit)
 }
 
@@ -4595,14 +4774,14 @@ fn local_depth(
         let degree = graph.words.len();
         graph.words.push(0);
         for edge in 0..graph.sources.len() {
-            if at_u64(in graph.sources, edge) == parent {
-                let child = at_u64(in graph.destinations, edge);
+            if at_u64(in graph.sources.as_slice(), edge) == parent {
+                let child = at_u64(in graph.destinations.as_slice(), edge);
                 let start = if child == 0 {
                     0
                 } else {
-                    at_u64(in graph.child_ends, child -% 1)
+                    at_u64(in graph.child_ends.as_slice(), child -% 1)
                 };
-                let end = at_u64(in graph.child_ends, child);
+                let end = at_u64(in graph.child_ends.as_slice(), child);
                 let resolved = role_index(
                     in graph.parents.as_slice(),
                     in graph.parent_ends.as_slice(),
@@ -4686,21 +4865,22 @@ pub fn tuf_reservation_start(
     {
         return state;
     }
-    state.roots = at_u64(in header, CK_OUT_ROOT_COUNT);
-    let clock_len = at_u64(in header, CK_OUT_VER_AT_END) -% at_u64(in header, CK_OUT_VER_AT_START);
+    state.roots = at_u64(in header.as_slice(), CK_OUT_ROOT_COUNT);
+    let clock_len = at_u64(in header.as_slice(), CK_OUT_VER_AT_END)
+        -% at_u64(in header.as_slice(), CK_OUT_VER_AT_START);
     state.wire_bytes = wire.len()
         -% clock_len
         +% WIDEST_CLOCK.len()
-        +% floor_padding(at_u64(in header, CK_OUT_TS_VER))
-        +% floor_padding(at_u64(in header, CK_OUT_SNAP_VER));
-    for i in 0..at_u64(in header, CK_OUT_ROLE_COUNT) {
+        +% floor_padding(at_u64(in header.as_slice(), CK_OUT_TS_VER))
+        +% floor_padding(at_u64(in header.as_slice(), CK_OUT_SNAP_VER));
+    for i in 0..at_u64(in header.as_slice(), CK_OUT_ROLE_COUNT) {
         let pos = i *% ROLE_SPAN_WORDS;
-        let start = at_u64(in spans, pos);
-        let end = at_u64(in spans, pos +% 1);
+        let start = at_u64(in spans.as_slice(), pos);
+        let end = at_u64(in spans.as_slice(), pos +% 1);
         let name = checkpoint_role(in wire[start..end]);
         state.names.extend(in name.as_slice());
         state.ends.push(state.names.len());
-        state.wire_bytes = state.wire_bytes +% floor_padding(at_u64(in versions, i));
+        state.wire_bytes = state.wire_bytes +% floor_padding(at_u64(in versions.as_slice(), i));
     }
     state
 }
@@ -4711,7 +4891,7 @@ fn reserve_name(
 ) -> bool {
     let mut start: u64 = 0;
     for i in 0.. state.ends.len() {
-        let end = at_u64(in state.ends, i);
+        let end = at_u64(in state.ends.as_slice(), i);
         if slices_equal(in state.names[start..end], in name.as_slice()) {
             return true;
         }
@@ -4728,7 +4908,7 @@ fn reserve_name(
         +% name.len()
         +% U64_DECIMAL_DIGITS_MAX;
     for i in 0..name.len() {
-        let b = at_u8(in name, i);
+        let b = at_u8(in name.as_slice(), i);
         if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
             state.wire_bytes = state.wire_bytes +% 1;
         }
@@ -4749,10 +4929,10 @@ fn prospective_root(in file: ChunkSeq[u8], current: u64) -> bool {
     }
     // Match u64 filename parsing, including an optional plus and zero padding.
     let mut start: u64 = 0;
-    if at_u8(in file, start) == BYTE_PLUS {
+    if at_u8(in file.as_slice(), start) == BYTE_PLUS {
         start = start +% 1;
     }
-    while start < stop && at_u8(in file, start) == BYTE_ZERO {
+    while start < stop && at_u8(in file.as_slice(), start) == BYTE_ZERO {
         start = start +% 1;
     }
     let mut version: u64 = 0;
@@ -4760,7 +4940,7 @@ fn prospective_root(in file: ChunkSeq[u8], current: u64) -> bool {
 }
 
 pub fn tuf_reservation_add(
-    inout state: Reservation,
+    inout state.{ends, names, role_limit, roots, scratch, wire_bytes, current_root}: Reservation,
     in file: ChunkSeq[u8],
     in doc: ChunkSeq[u8]
 ) -> bool {
@@ -4772,7 +4952,8 @@ pub fn tuf_reservation_add(
             state.wire_bytes = state.wire_bytes +% 1;
         }
         for i in 0..doc.len() {
-            let digits = U64_DECIMAL_DIGITS_MAX -% floor_padding(widen_u64(at_u8(in doc, i)));
+            let digits = U64_DECIMAL_DIGITS_MAX
+                -% floor_padding(widen_u64(at_u8(in doc.as_slice(), i)));
             state.wire_bytes = state.wire_bytes +% 1 +% digits;
         }
     }
@@ -4792,11 +4973,11 @@ pub fn tuf_reservation_add(
         return true;
     }
     let meta = raw_member_policy(in doc, signed, in "meta", true, inout count);
-    if at_u8(in doc, meta) != BYTE_LBRACE {
+    if at_u8(in doc.as_slice(), meta) != BYTE_LBRACE {
         return true;
     }
     let mut at = canon_skip_ws(in doc, meta +% 1);
-    while at_u8(in doc, at) == BYTE_QUOTE {
+    while at_u8(in doc.as_slice(), at) == BYTE_QUOTE {
         state.scratch.truncate(0);
         let mut status = CANON_OK;
         let end = canon_decode_string(in doc, at, inout state.scratch, inout status);
@@ -4805,7 +4986,7 @@ pub fn tuf_reservation_add(
         }
         let value = canon_skip_ws(in doc, canon_skip_ws(in doc, end) +% 1);
         at = canon_skip_ws(in doc, kd_skip_value(in doc, value));
-        if at_u8(in doc, at) != BYTE_COMMA {
+        if at_u8(in doc.as_slice(), at) != BYTE_COMMA {
             break;
         }
         at = canon_skip_ws(in doc, at +% 1);
@@ -4833,7 +5014,7 @@ fn restore_checkpoint(
     inout header: ChunkSeq[u64],
     inout spans: ChunkSeq[u64],
     inout versions: ChunkSeq[u64],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool eff [Ffi[Crypto]] {
     if previous.try_get(0) == Option::None {
         trusted.extend(in bootstrap.as_slice());
@@ -4845,7 +5026,7 @@ fn restore_checkpoint(
     let root_limit = limits.try_get(BUDGET_ROOTS).unwrap_or(0);
     let role_limit = limits.try_get(BUDGET_ROLES).unwrap_or(0);
     if previous.len() > checkpoint_limit {
-        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     header.resize(CK_OUT_LEN, 0);
@@ -4864,17 +5045,17 @@ fn restore_checkpoint(
     )
         != CK_ERR_OK
     {
-        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT.as_bytes());
         return false;
     }
-    let repo_start = at_u64(in header, CK_OUT_REPO_START);
-    let repo_end = at_u64(in header, CK_OUT_REPO_END);
-    let boot_start = at_u64(in header, CK_OUT_BOOT_START);
-    let boot_end = at_u64(in header, CK_OUT_BOOT_END);
-    let time_start = at_u64(in header, CK_OUT_VER_AT_START);
-    let time_end = at_u64(in header, CK_OUT_VER_AT_END);
-    let sum_start = at_u64(in header, CK_OUT_CSUM_START);
-    let sum_end = at_u64(in header, CK_OUT_CSUM_END);
+    let repo_start = at_u64(in header.as_slice(), CK_OUT_REPO_START);
+    let repo_end = at_u64(in header.as_slice(), CK_OUT_REPO_END);
+    let boot_start = at_u64(in header.as_slice(), CK_OUT_BOOT_START);
+    let boot_end = at_u64(in header.as_slice(), CK_OUT_BOOT_END);
+    let time_start = at_u64(in header.as_slice(), CK_OUT_VER_AT_START);
+    let time_end = at_u64(in header.as_slice(), CK_OUT_VER_AT_END);
+    let sum_start = at_u64(in header.as_slice(), CK_OUT_CSUM_START);
+    let sum_end = at_u64(in header.as_slice(), CK_OUT_CSUM_END);
     let digest = tuf_sha256_hex(in bootstrap);
     let mut sample = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     sample.resize(INSTANT_WORDS, 0);
@@ -4884,27 +5065,29 @@ fn restore_checkpoint(
         || digest.try_get(0) == Option::None
         || !slices_equal(in previous[boot_start..boot_end], in digest.as_slice())
     {
-        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT.as_bytes());
         return false;
     }
-    let n = at_u64(in header, CK_OUT_ROLE_COUNT);
-    let root_count = at_u64(in header, CK_OUT_ROOT_COUNT);
+    let n = at_u64(in header.as_slice(), CK_OUT_ROLE_COUNT);
+    let root_count = at_u64(in header.as_slice(), CK_OUT_ROOT_COUNT);
     if root_count == 0
-        || at_u64(in lengths, 0) != bootstrap.len()
+        || at_u64(in lengths.as_slice(), 0) != bootstrap.len()
         || !bytes_eq_at(in roots, 0, in bootstrap, 0, bootstrap.len())
     {
-        diagnostic.extend(in BAD_ROOT_CHAIN.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_ROOT_CHAIN.as_bytes());
         return false;
     }
     let mut names = ChunkSeq::new[u8]();
-    let mut sizes = ChunkSeq::with_capacity[u64](n);
+    // Reuse the span arena for checksum sizes, preserving the original
+    // offsets for subsequent rollback checks.
+    let sizes_at = spans.len();
     let mut has_targets = false;
     for i in 0..n {
         let pos = i *% ROLE_SPAN_WORDS;
-        let start = at_u64(in spans, pos);
-        let end = at_u64(in spans, pos +% 1);
-        if at_u64(in versions, i) == 0 {
-            diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
+        let start = at_u64(in spans.as_slice(), pos);
+        let end = at_u64(in spans.as_slice(), pos +% 1);
+        if at_u64(in versions.as_slice(), i) == 0 {
+            diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT.as_bytes());
             return false;
         }
         if slices_equal(in previous[start..end], in "targets.json".as_bytes()) {
@@ -4912,11 +5095,11 @@ fn restore_checkpoint(
         }
         let name = checkpoint_role(in previous[start..end]);
         names.extend(in name.as_slice());
-        sizes.push(name.len());
+        spans.push(name.len());
     }
-    let schema = at_u64(in header, CK_OUT_SCHEMA_VER);
-    let ts = at_u64(in header, CK_OUT_TS_VER);
-    let snap = at_u64(in header, CK_OUT_SNAP_VER);
+    let schema = at_u64(in header.as_slice(), CK_OUT_SCHEMA_VER);
+    let ts = at_u64(in header.as_slice(), CK_OUT_TS_VER);
+    let snap = at_u64(in header.as_slice(), CK_OUT_SNAP_VER);
     if !tuf_check_checkpoint_invariants(
         previous.len(),
         checkpoint_limit,
@@ -4928,7 +5111,7 @@ fn restore_checkpoint(
         false,
         has_targets
     ) {
-        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     let checksum = tuf_state_checksum(
@@ -4941,23 +5124,24 @@ fn restore_checkpoint(
         in roots.as_slice(),
         in lengths[0..root_count],
         in names.as_slice(),
-        in sizes.as_slice(),
+        in spans[sizes_at..spans.len()],
         in versions[0..n]
     );
+    spans.truncate(sizes_at);
     if checksum.try_get(0) == Option::None
         || !slices_equal(in previous[sum_start..sum_end], in checksum.as_slice())
     {
-        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     trusted.extend(in bootstrap.as_slice());
     let mut at = bootstrap.len();
     for i in 1..root_count {
-        if at_u64(in lengths, i) > limits.try_get(BUDGET_FILE).unwrap_or(0) {
-            diagnostic.extend(in LARGE_CHECKPOINT_ROOT.as_bytes());
+        if at_u64(in lengths.as_slice(), i) > limits.try_get(BUDGET_FILE).unwrap_or(0) {
+            diagnose_bytes(inout diagnostic, in LARGE_CHECKPOINT_ROOT.as_bytes());
             return false;
         }
-        let end = at +% at_u64(in lengths, i);
+        let end = at +% at_u64(in lengths.as_slice(), i);
         let next = rt_copy(in roots, at, end);
         if !bounded_metadata(in next, in limits)
             || !verify_step(in trusted, in next, inout diagnostic)
@@ -4968,11 +5152,11 @@ fn restore_checkpoint(
         at = end;
     }
     if !parse_time(in previous[time_start..time_end], inout sample.as_slice_mut()) {
-        diagnostic.extend(in BAD_CHECKPOINT_TIME.as_bytes());
+        diagnose_bytes(inout diagnostic, in BAD_CHECKPOINT_TIME.as_bytes());
         return false;
     }
     if unexpired(in previous[time_start..time_end], in now) {
-        diagnostic.extend(in FUTURE_CHECKPOINT.as_bytes());
+        diagnose_bytes(inout diagnostic, in FUTURE_CHECKPOINT.as_bytes());
         return false;
     }
     roots.resize(at, 0);
@@ -4988,39 +5172,42 @@ fn respects_floors(
     in header: ChunkSeq[u64],
     in spans: ChunkSeq[u64],
     in versions: ChunkSeq[u64],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool {
-    let count = at_u64(in snap, META_COUNT_WORD);
+    let count = at_u64(in snap.as_slice(), META_COUNT_WORD);
     if count > MAX_ROLES_LIMIT {
         return false;
     }
     if previous.try_get(0) == Option::None {
         return true;
     }
-    if timestamp < at_u64(in header, CK_OUT_TS_VER)
-        || at_u64(in snap, META_VERSION_WORD) < at_u64(in header, CK_OUT_SNAP_VER)
+    if timestamp < at_u64(in header.as_slice(), CK_OUT_TS_VER)
+        || at_u64(in snap.as_slice(), META_VERSION_WORD)
+            < at_u64(in header.as_slice(), CK_OUT_SNAP_VER)
     {
         return false;
     }
-    for i in 0..at_u64(in header, CK_OUT_ROLE_COUNT) {
+    for i in 0..at_u64(in header.as_slice(), CK_OUT_ROLE_COUNT) {
         let pos = i *% ROLE_SPAN_WORDS;
-        let start = at_u64(in spans, pos);
-        let end = at_u64(in spans, pos +% 1);
+        let start = at_u64(in spans.as_slice(), pos);
+        let end = at_u64(in spans.as_slice(), pos +% 1);
         let name = checkpoint_role(in previous[start..end]);
-        let mut at = at_u64(in snap, META_PAYLOAD_WORD) +% at_u64(in snap, META_EXPIRY_WORD);
+        let mut at = at_u64(in snap.as_slice(), META_PAYLOAD_WORD)
+            +% at_u64(in snap.as_slice(), META_EXPIRY_WORD);
         let mut present = false;
         for j in 0..count {
             let slot = META_HEAD_WORDS +% j *% META_ENTRY_WORDS;
-            let stop = at +% at_u64(in snap, slot);
+            let stop = at +% at_u64(in snap.as_slice(), slot);
             if slices_equal(in name.as_slice(), in blob[at..stop]) {
-                present = at_u64(in snap, slot +% PIN_VERSION) >= at_u64(in versions, i);
+                present = at_u64(in snap.as_slice(), slot +% PIN_VERSION)
+                    >= at_u64(in versions.as_slice(), i);
                 break;
             }
-            at = stop +% at_u64(in snap, slot +% PIN_HASH_LEN);
+            at = stop +% at_u64(in snap.as_slice(), slot +% PIN_HASH_LEN);
         }
         if !present {
-            push_str_bytes(inout diagnostic, in "role rollback or removal: ");
-            diagnostic.extend(in name.as_slice());
+            diagnose(inout diagnostic, in "role rollback or removal: ");
+            diagnose_bytes(inout diagnostic, in name.as_slice());
             return false;
         }
     }
@@ -5036,7 +5223,7 @@ fn current_expiry(
     in raw: Slice[u8],
     in now: ChunkSeq[u64],
     in message: Str,
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool {
     if unexpired(in raw, in now) {
         return true;
@@ -5045,20 +5232,20 @@ fn current_expiry(
     let mut parsed = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     parsed.resize(INSTANT_WORDS, 0);
     if parse_time(in raw, inout parsed.as_slice_mut()) {
-        push_str_bytes(inout diagnostic, in message);
+        diagnose(inout diagnostic, in message);
     }
     false
 }
 
 fn role_current(
     in nums: ChunkSeq[u64],
-    in blob: ChunkSeq[u8],
+    in blob: Slice[u8],
     in now: ChunkSeq[u64],
     in message: Str,
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool {
-    let at = at_u64(in nums, META_PAYLOAD_WORD);
-    let end = at +% at_u64(in nums, META_EXPIRY_WORD);
+    let at = at_u64(in nums.as_slice(), META_PAYLOAD_WORD);
+    let end = at +% at_u64(in nums.as_slice(), META_EXPIRY_WORD);
     current_expiry(in blob[at..end], in now, in message, inout diagnostic)
 }
 
@@ -5106,18 +5293,20 @@ fn timestamp_progress(
     in ts: ChunkSeq[u64],
     in blob: Slice[u8],
     in header: Slice[u64],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool {
-    let at = at_u64(in ts, META_PAYLOAD_WORD) +% at_u64(in ts, META_EXPIRY_WORD);
-    let end = at +% at_u64(in ts, META_HEAD_WORDS);
+    let at = at_u64(in ts.as_slice(), META_PAYLOAD_WORD)
+        +% at_u64(in ts.as_slice(), META_EXPIRY_WORD);
+    let end = at +% at_u64(in ts.as_slice(), META_HEAD_WORDS);
     if !slices_equal(in blob[at..end], in "snapshot.json".as_bytes()) {
         return false;
     }
-    let current = at_u64(in ts, META_VERSION_WORD) >= header.try_get(CK_OUT_TS_VER).unwrap_or(0)
-        && at_u64(in ts, META_HEAD_WORDS +% PIN_VERSION)
+    let current = at_u64(in ts.as_slice(), META_VERSION_WORD)
+        >= header.try_get(CK_OUT_TS_VER).unwrap_or(0)
+        && at_u64(in ts.as_slice(), META_HEAD_WORDS +% PIN_VERSION)
             >= header.try_get(CK_OUT_SNAP_VER).unwrap_or(0);
     if !current {
-        push_str_bytes(inout diagnostic, in "timestamp or pinned snapshot rollback");
+        diagnose(inout diagnostic, in "timestamp or pinned snapshot rollback");
     }
     current
 }
@@ -5131,47 +5320,56 @@ fn snapshot_floors(
     inout sizes: ChunkSeq[u64],
     inout floors: ChunkSeq[u64]
 ) -> bool {
-    let count = at_u64(in snap, META_COUNT_WORD);
-    let mut starts = ChunkSeq::with_capacity[u64](count);
-    let mut order = ChunkSeq::with_capacity[u64](count);
-    let mut at = at_u64(in snap, META_PAYLOAD_WORD) +% at_u64(in snap, META_EXPIRY_WORD);
+    let count = at_u64(in snap.as_slice(), META_COUNT_WORD);
+    // Leave the restored checkpoint intact unless a usable snapshot can
+    // replace it. No sorting workspace is needed until then.
+    let first = at_u64(in snap.as_slice(), META_PAYLOAD_WORD)
+        +% at_u64(in snap.as_slice(), META_EXPIRY_WORD);
+    let mut at = first;
     let mut targets = false;
     for i in 0..count {
         let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
-        let end = at +% at_u64(in snap, slot);
+        let end = at +% at_u64(in snap.as_slice(), slot);
         if slices_equal(in blob[at..end], in "targets.json".as_bytes()) {
             targets = true;
+            break;
         }
-        starts.push(at);
-        order.push(i);
-        let mut pos = i;
-        loop {
-            if pos == 0 {
-                break;
-            }
-            let prior = at_u64(in order, pos -% 1);
-            let start = at_u64(in starts, prior);
-            let stop = start +% at_u64(in snap, META_HEAD_WORDS +% prior *% META_ENTRY_WORDS);
-            if canon_cmp(in blob, at, end, start, stop) != CMP_LESS {
-                break;
-            }
-            put_u64(inout order, pos, prior);
-            pos = pos -% 1;
-        }
-        put_u64(inout order, pos, i);
-        at = end +% at_u64(in snap, slot +% PIN_HASH_LEN);
+        at = end +% at_u64(in snap.as_slice(), slot +% PIN_HASH_LEN);
     }
     if !targets {
         return false;
     }
+    // Sort (byte offset, metadata slot) pairs directly in the two output
+    // columns, then replace each pair with its final (size, version).
+    sizes.resize(count, 0);
+    floors.resize(count, 0);
+    at = first;
     for i in 0..count {
-        let index = at_u64(in order, i);
-        let slot = META_HEAD_WORDS +% index *% META_ENTRY_WORDS;
-        let start = at_u64(in starts, index);
-        let size = at_u64(in snap, slot);
+        let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
+        let end = at +% at_u64(in snap.as_slice(), slot);
+        let mut pos = i;
+        while pos > 0 {
+            let prior = at_u64(in floors.as_slice(), pos -% 1);
+            let start = at_u64(in sizes.as_slice(), pos -% 1);
+            let stop = start +% at_u64(in snap.as_slice(), prior);
+            if canon_cmp(in blob, at, end, start, stop) != CMP_LESS {
+                break;
+            }
+            put_u64(inout sizes, pos, start);
+            put_u64(inout floors, pos, prior);
+            pos = pos -% 1;
+        }
+        put_u64(inout sizes, pos, at);
+        put_u64(inout floors, pos, slot);
+        at = end +% at_u64(in snap.as_slice(), slot +% PIN_HASH_LEN);
+    }
+    for i in 0..count {
+        let slot = at_u64(in floors.as_slice(), i);
+        let start = at_u64(in sizes.as_slice(), i);
+        let size = at_u64(in snap.as_slice(), slot);
         names.extend(in blob[start..start +% size]);
-        sizes.push(size);
-        floors.push(at_u64(in snap, slot +% PIN_VERSION));
+        put_u64(inout sizes, i, size);
+        put_u64(inout floors, i, at_u64(in snap.as_slice(), slot +% PIN_VERSION));
     }
     true
 }
@@ -5184,37 +5382,39 @@ fn encode_progress(
     in limits: Slice[u64],
     in roots: ChunkSeq[u8],
     in lengths: ChunkSeq[u64],
-    in header: ChunkSeq[u64],
-    in spans: ChunkSeq[u64],
-    in versions: ChunkSeq[u64],
+    in header: Slice[u64],
+    inout sizes: ChunkSeq[u64],
+    inout floors: ChunkSeq[u64],
     in ts: ChunkSeq[u64],
     stamp_ok: bool,
     in snap: ChunkSeq[u64],
     in sb: ChunkSeq[u8],
     snapshot_ok: bool,
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     let mut names = ChunkSeq::new[u8]();
-    let mut sizes = ChunkSeq::new[u64]();
-    let mut floors = ChunkSeq::new[u64]();
     if !snapshot_ok || !snapshot_floors(in snap, in sb, inout names, inout sizes, inout floors) {
-        for i in 0..header.try_get(CK_OUT_ROLE_COUNT).unwrap_or(0) {
+        // Rollback checks finished. Convert pairs of spans in place to
+        // decoded lengths, always writing behind the next unread pair.
+        let n = header.try_get(CK_OUT_ROLE_COUNT).unwrap_or(0);
+        for i in 0..n {
             let pos = i *% ROLE_SPAN_WORDS;
-            let start = at_u64(in spans, pos);
-            let end = at_u64(in spans, pos +% 1);
+            let start = at_u64(in sizes.as_slice(), pos);
+            let end = at_u64(in sizes.as_slice(), pos +% 1);
             let name = checkpoint_role(in previous[start..end]);
             names.extend(in name.as_slice());
-            sizes.push(name.len());
-            floors.push(at_u64(in versions, i));
+            put_u64(inout sizes, i, name.len());
         }
+        sizes.truncate(n);
+        floors.truncate(n);
     }
     let timestamp = if stamp_ok {
-        at_u64(in ts, META_VERSION_WORD)
+        at_u64(in ts.as_slice(), META_VERSION_WORD)
     } else {
         header.try_get(CK_OUT_TS_VER).unwrap_or(0)
     };
     let pinned = if stamp_ok {
-        at_u64(in ts, META_HEAD_WORDS +% PIN_VERSION)
+        at_u64(in ts.as_slice(), META_HEAD_WORDS +% PIN_VERSION)
     } else {
         header.try_get(CK_OUT_SNAP_VER).unwrap_or(0)
     };
@@ -5250,7 +5450,7 @@ fn encode_progress(
         in floors.as_slice()
     );
     if wire.len() > limits.try_get(BUDGET_CHECKPOINT).unwrap_or(0) {
-        push_str_bytes(inout diagnostic, in "result checkpoint exceeds limit");
+        diagnose(inout diagnostic, in "result checkpoint exceeds limit");
         return ChunkSeq::new[u8]();
     }
     wire
@@ -5294,13 +5494,13 @@ fn metadata_budget_status(in doc: ChunkSeq[u8], in limits: Slice[u64]) -> u64 {
 fn check_metadata_budget(
     in doc: ChunkSeq[u8],
     in limits: Slice[u64],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> bool {
     let code = metadata_budget_status(in doc, in limits);
     if code == BOUND_TRAVERSAL_LIMIT {
-        push_str_bytes(inout diagnostic, in "metadata JSON traversal exceeds limit");
+        diagnose(inout diagnostic, in "metadata JSON traversal exceeds limit");
     } else if code == BOUND_COLLECTION_LIMIT {
-        push_str_bytes(inout diagnostic, in "metadata collection exceeds limit");
+        diagnose(inout diagnostic, in "metadata collection exceeds limit");
     }
     code == BOUND_OK
 }
@@ -5314,13 +5514,16 @@ pub fn tuf_resume_root(
     in previous: Slice[u8],
     in limits: Slice[u64]
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
-    let mut diagnostic = ChunkSeq::new[u8]();
-    tuf_resume_diagnose(
+    let mut diagnostic = silent();
+    let mut progress = ChunkSeq::new[u8]();
+    resume_plan(
         in bootstrap,
         in clock,
         in repository,
         in previous,
         in limits,
+        false,
+        inout progress,
         inout diagnostic
     )
 }
@@ -5358,8 +5561,36 @@ pub fn tuf_resume_plan(
     inout progress: ChunkSeq[u8],
     inout diagnostic: ChunkSeq[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut log = Diagnostic {
+        enabled: true,
+        bytes: replace(inout diagnostic, ChunkSeq::new[u8]())
+    };
+    let result = resume_plan(
+        in bootstrap,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        emit_checkpoint,
+        inout progress,
+        inout log
+    );
+    diagnostic = log.bytes;
+    result
+}
+
+fn resume_plan(
+    in bootstrap: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    emit_checkpoint: bool,
+    inout progress: ChunkSeq[u8],
+    inout diagnostic: Diagnostic
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     progress.resize(0, 0);
-    diagnostic.resize(0, 0);
+    diagnostic.bytes.clear();
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
     let mut trusted = ChunkSeq::new[u8]();
@@ -5371,7 +5602,7 @@ pub fn tuf_resume_plan(
     let mut root = ChunkSeq::new[u64]();
     let mut pool = ChunkSeq::new[u8]();
     if !valid_repository(in repository) {
-        push_str_bytes(inout diagnostic, in "invalid repository identity");
+        diagnose(inout diagnostic, in "invalid repository identity");
         return ChunkSeq::new[u8]();
     }
     if !valid_lookup_limits(in limits, bootstrap.len())
@@ -5398,8 +5629,8 @@ pub fn tuf_resume_plan(
             ROLE_ROOT,
             in trusted,
             in pool,
-            at_u64(in root, ROOT_NUM_PAYLOAD_LEN),
-            at_u64(in root, ROOT_NUM_EXPIRES_LEN),
+            at_u64(in root.as_slice(), ROOT_NUM_PAYLOAD_LEN),
+            at_u64(in root.as_slice(), ROOT_NUM_EXPIRES_LEN),
             previous.len() > 0,
             inout diagnostic
         )
@@ -5417,9 +5648,9 @@ pub fn tuf_resume_plan(
             in limits,
             in roots,
             in lengths,
-            in header,
-            in spans,
-            in versions,
+            in header.as_slice(),
+            inout spans,
+            inout versions,
             in empty_meta,
             false,
             in empty_meta,
@@ -5477,8 +5708,8 @@ pub fn tuf_stage_progress(
     in update_ends: Slice[u64],
     inout progress: ChunkSeq[u8]
 ) -> bool eff [Ffi[Crypto]] {
-    let mut diagnostic = ChunkSeq::new[u8]();
-    tuf_stage_diagnose(
+    let mut diagnostic = silent();
+    stage_progress(
         in bootstrap,
         in stamp,
         in snapshot,
@@ -5508,7 +5739,41 @@ pub fn tuf_stage_diagnose(
     inout progress: ChunkSeq[u8],
     inout diagnostic: ChunkSeq[u8]
 ) -> bool eff [Ffi[Crypto]] {
-    diagnostic.resize(0, 0);
+    let mut log = Diagnostic {
+        enabled: true,
+        bytes: replace(inout diagnostic, ChunkSeq::new[u8]())
+    };
+    let result = stage_progress(
+        in bootstrap,
+        in stamp,
+        in snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        in updates,
+        in update_ends,
+        inout progress,
+        inout log
+    );
+    diagnostic = log.bytes;
+    result
+}
+
+fn stage_progress(
+    in bootstrap: ChunkSeq[u8],
+    in stamp: ChunkSeq[u8],
+    in snapshot: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    in updates: Slice[u8],
+    in update_ends: Slice[u64],
+    inout progress: ChunkSeq[u8],
+    inout diagnostic: Diagnostic
+) -> bool eff [Ffi[Crypto]] {
+    diagnostic.bytes.clear();
     progress.resize(0, 0);
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
@@ -5563,7 +5828,7 @@ fn authenticate_roles(
     in sample: Str,
     scope: VerificationScope,
     inout progress: ChunkSeq[u8],
-    inout diagnostic: ChunkSeq[u8],
+    inout diagnostic: Diagnostic,
     inout consistent: bool,
     inout snap: ChunkSeq[u64],
     inout sb: ChunkSeq[u8]
@@ -5610,8 +5875,8 @@ fn authenticate_roles(
     if tuf_parse_root(in trusted, inout root, inout pool) != ROOT_OK {
         return false;
     }
-    consistent = at_u64(in root, ROOT_NUM_CONSISTENT) != 0;
-    let at = at_u64(in root, ROOT_NUM_PAYLOAD_LEN);
+    consistent = at_u64(in root.as_slice(), ROOT_NUM_CONSISTENT) != 0;
+    let at = at_u64(in root.as_slice(), ROOT_NUM_PAYLOAD_LEN);
     if now.len() > 0
         && !root_authorizes(
             in root,
@@ -5620,41 +5885,41 @@ fn authenticate_roles(
             in trusted,
             in pool,
             at,
-            at_u64(in root, ROOT_NUM_EXPIRES_LEN)
+            at_u64(in root.as_slice(), ROOT_NUM_EXPIRES_LEN)
         )
     {
         return false;
     }
-    let end = at +% at_u64(in root, ROOT_NUM_EXPIRES_LEN);
+    let end = at +% at_u64(in root.as_slice(), ROOT_NUM_EXPIRES_LEN);
     let stamp_ok = complete
         && current_expiry(in pool[at..end], in now, in ROOT_EXPIRED, inout diagnostic)
         && (limits.try_get(0) == Option::None || bounded_metadata(in stamp, in limits))
         && tuf_parse_meta_role(in stamp, inout ts, inout tb) == META_OK
-        && at_u64(in ts, META_COUNT_WORD) == 1
+        && at_u64(in ts.as_slice(), META_COUNT_WORD) == 1
         && verify_root_role(
             in root,
             in pool,
             ROLE_TIMESTAMP,
             in stamp,
             in tb,
-            at_u64(in ts, META_PAYLOAD_WORD),
-            at_u64(in ts, META_EXPIRY_WORD),
+            at_u64(in ts.as_slice(), META_PAYLOAD_WORD),
+            at_u64(in ts.as_slice(), META_EXPIRY_WORD),
             false,
             inout diagnostic
         )
-        && role_current(in ts, in tb, in now, in STAMP_EXPIRED, inout diagnostic)
+        && role_current(in ts, in tb.as_slice(), in now, in STAMP_EXPIRED, inout diagnostic)
         && timestamp_progress(in ts, in tb.as_slice(), in header.as_slice(), inout diagnostic);
     let snapshot_ok = stamp_ok
         && (limits.try_get(0) == Option::None || bounded_metadata(in snapshot, in limits))
         && tuf_parse_meta_role(in snapshot, inout snap, inout sb) == META_OK
-        && at_u64(in snap, META_COUNT_WORD)
+        && at_u64(in snap.as_slice(), META_COUNT_WORD)
             <= limits.try_get(BUDGET_ROLES).unwrap_or(MAX_ROLES_LIMIT)
         && metadata_pin(
             in ts,
             in tb,
             in SNAPSHOT_ROLE_NAME.as_bytes(),
             in snapshot,
-            at_u64(in snap, META_VERSION_WORD),
+            at_u64(in snap.as_slice(), META_VERSION_WORD),
             inout diagnostic
         )
         && root_authorizes(
@@ -5663,13 +5928,13 @@ fn authenticate_roles(
             ROLE_SNAPSHOT,
             in snapshot,
             in sb,
-            at_u64(in snap, META_PAYLOAD_WORD),
-            at_u64(in snap, META_EXPIRY_WORD)
+            at_u64(in snap.as_slice(), META_PAYLOAD_WORD),
+            at_u64(in snap.as_slice(), META_EXPIRY_WORD)
         )
-        && role_current(in snap, in sb, in now, in SNAP_EXPIRED, inout diagnostic)
+        && role_current(in snap, in sb.as_slice(), in now, in SNAP_EXPIRED, inout diagnostic)
         && respects_floors(
             in previous,
-            at_u64(in ts, META_VERSION_WORD),
+            at_u64(in ts.as_slice(), META_VERSION_WORD),
             in snap,
             in sb.as_slice(),
             in header,
@@ -5686,9 +5951,9 @@ fn authenticate_roles(
             in limits,
             in roots,
             in lengths,
-            in header,
-            in spans,
-            in versions,
+            in header.as_slice(),
+            inout spans,
+            inout versions,
             in ts,
             stamp_ok,
             in snap,
@@ -5714,7 +5979,7 @@ fn authenticate_roles(
             in sb,
             in TOP_TARGETS.as_bytes(),
             in targets,
-            at_u64(in top, META_VERSION_WORD),
+            at_u64(in top.as_slice(), META_VERSION_WORD),
             inout diagnostic
         )
         && root_authorizes(
@@ -5723,8 +5988,8 @@ fn authenticate_roles(
             ROLE_TARGETS,
             in targets,
             in body,
-            at_u64(in top, META_PAYLOAD_WORD),
-            at_u64(in top, META_EXPIRY_WORD)
+            at_u64(in top.as_slice(), META_PAYLOAD_WORD),
+            at_u64(in top.as_slice(), META_EXPIRY_WORD)
         )
 }
 
@@ -5735,7 +6000,7 @@ fn mt_scalar_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
         if i >= n {
             return n;
         }
-        let b = at_u8(in src, i);
+        let b = at_u8(in src.as_slice(), i);
         if b == BYTE_COMMA
             || b == BYTE_RBRACE
             || b == BYTE_RBRACKET
@@ -5757,7 +6022,7 @@ fn mt_is_null(in src: ChunkSeq[u8], pos: u64) -> bool {
 // A raw JSON `u64` (digits only; zero allowed).
 fn mt_u64(in src: ChunkSeq[u8], pos: u64, inout v: u64) -> bool {
     let end = mt_scalar_end(in src, pos);
-    if end == (pos +% 1) && at_u8(in src, pos) == BYTE_ZERO {
+    if end == (pos +% 1) && at_u8(in src.as_slice(), pos) == BYTE_ZERO {
         v = 0;
         return true;
     }
@@ -5766,12 +6031,56 @@ fn mt_u64(in src: ChunkSeq[u8], pos: u64, inout v: u64) -> bool {
 
 // The decoded text of the raw string at `pos` appended to `text`.
 fn mt_string(in src: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) -> bool {
-    if at_u8(in src, pos) != BYTE_QUOTE {
+    if at_u8(in src.as_slice(), pos) != BYTE_QUOTE {
         return false;
     }
     let mut err: u64 = CANON_OK;
     canon_decode_string(in src, pos, inout text, inout err);
     err == CANON_OK
+}
+
+// Both metadata formats interleave names with digests. The first and
+// last words of each entry are their byte lengths.
+fn mt_name_used(
+    in words: Slice[u64],
+    in bytes: ChunkSeq[u8],
+    head_words: u64,
+    entry_words: u64,
+    entries_start: u64,
+    name_start: u64,
+    name_len: u64
+) -> bool {
+    let mut row = head_words;
+    let mut start = entries_start;
+    while row < words.len() {
+        let len = at_u64(in words, row);
+        if len == name_len && bytes_eq_at(in bytes, start, in bytes, name_start, len) {
+            return true;
+        }
+        row = row +% entry_words;
+        start = start +% len +% at_u64(in words, row -% 1);
+    }
+    false
+}
+
+// Empty outputs can take ownership of the packed result. A caller with a
+// prefix keeps it, and rejected documents never modify either output.
+fn mt_commit(
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8],
+    sink words: ChunkSeq[u64],
+    sink bytes: ChunkSeq[u8]
+) {
+    if nums.is_empty() {
+        nums = words;
+    } else {
+        nums.extend(in words.as_slice());
+    }
+    if blob.is_empty() {
+        blob = bytes;
+    } else {
+        blob.extend(in bytes.as_slice());
+    }
 }
 
 // Parses a timestamp or snapshot document. On `META_OK`: `nums` holds
@@ -5797,7 +6106,7 @@ pub fn tuf_parse_meta_role(
         return META_INVALID;
     }
     let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
-    if spec == KD_NONE || count != 1 || at_u8(in doc, spec) != BYTE_QUOTE {
+    if spec == KD_NONE || count != 1 || at_u8(in doc.as_slice(), spec) != BYTE_QUOTE {
         return META_INVALID;
     }
     let ver = kd_raw_member(in doc, signed, in "version", inout count);
@@ -5809,38 +6118,45 @@ pub fn tuf_parse_meta_role(
         return META_INVALID;
     }
     let exp = kd_raw_member(in doc, signed, in "expires", inout count);
-    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout expires) {
+    let mut document = match canon_document(in doc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return META_INVALID,
+    };
+    let buffers = take_buffers(inout document.frames);
+    let c = document.data;
+    let mut text = buffers.raw;
+    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout text) {
         return META_INVALID;
     }
     let meta = kd_raw_member(in doc, signed, in "meta", inout count);
-    if meta == KD_NONE || count != 1 || at_u8(in doc, meta) != BYTE_LBRACE {
-        return META_INVALID;
-    }
-    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+    if meta == KD_NONE || count != 1 || at_u8(in doc.as_slice(), meta) != BYTE_LBRACE {
         return META_INVALID;
     }
     let csigned = kd_member(in c, 0, in "signed");
     if csigned == KD_NONE {
         return META_INVALID;
     }
-    let payload = rt_copy(in c, csigned, kd_skip_value(in c, csigned));
-
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut entry_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut hashes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut hash_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let payload_end = kd_skip_value(in c, csigned);
+    let mut words = ChunkSeq::new[u64]();
+    words.push(version);
+    words.push(text.len());
+    words.push(payload_end -% csigned);
+    let count_at = words.len();
+    words.push(0);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in c[csigned..payload_end]);
+    bytes.extend(in text.as_slice());
+    let entries_start = bytes.len();
     let mut i = rt_raw_first(in doc, meta);
     loop {
         if i == KD_NONE {
             break;
         }
-        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let name_start = bytes.len();
         let mut file = 0;
-        i = rt_raw_entry(in doc, i, inout name, inout file);
-        if at_u8(in doc, file) != BYTE_LBRACE {
+        i = rt_raw_entry(in doc, i, inout bytes, inout file);
+        let name_len = bytes.len() -% name_start;
+        if at_u8(in doc.as_slice(), file) != BYTE_LBRACE {
             return META_INVALID;
         }
         let fver = kd_raw_member(in doc, file, in "version", inout count);
@@ -5870,77 +6186,45 @@ pub fn tuf_parse_meta_role(
         if count > 1 {
             return META_INVALID;
         }
-        let mut sha: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let hash_start = bytes.len();
         if fhash != KD_NONE && mt_is_null(in doc, fhash) {
             return META_INVALID;
         }
         if fhash != KD_NONE {
-            if at_u8(in doc, fhash) != BYTE_LBRACE {
+            if at_u8(in doc.as_slice(), fhash) != BYTE_LBRACE {
                 return META_INVALID;
             }
             let fsha = kd_raw_member(in doc, fhash, in "sha256", inout count);
-            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.clear();
             if fsha == KD_NONE
                 || count != 1
                 || !mt_string(in doc, fsha, inout text)
-                || !kd_hex_decode(in text, inout sha)
+                || !kd_hex_decode(in text, inout bytes)
             {
                 return META_INVALID;
             }
             flags = flags | META_HAS_HASHES;
         }
-        // A name given twice is refused (`tough` would keep the last entry).
-        let mut e: u64 = 0;
-        let mut start: u64 = 0;
-        let mut slot = KD_NONE;
-        loop {
-            if e >= name_ends.len() {
-                break;
-            }
-            let end = at_u64(in name_ends, e);
-            if (end -% start) == name.len()
-                && bytes_eq_at(in names, start, in name, 0, name.len())
-            {
-                slot = e;
-            }
-            start = end;
-            e = e +% 1;
-        }
-        if slot != KD_NONE {
+        if mt_name_used(
+            in words.as_slice(),
+            in bytes,
+            META_HEAD_WORDS,
+            META_ENTRY_WORDS,
+            entries_start,
+            name_start,
+            name_len
+        ) {
             return META_INVALID;
         }
-        names.extend(in name.as_slice());
-        name_ends.push(names.len());
-        hashes.extend(in sha.as_slice());
-        hash_ends.push(hashes.len());
-        entry_nums.push(name.len());
-        entry_nums.push(file_version);
-        entry_nums.push(flags);
-        entry_nums.push(length);
-        entry_nums.push(sha.len());
+        words.push(name_len);
+        words.push(file_version);
+        words.push(flags);
+        words.push(length);
+        words.push(bytes.len() -% hash_start);
     }
-    nums.push(version);
-    nums.push(expires.len());
-    nums.push(payload.len());
-    nums.push(entry_nums.len() / META_ENTRY_WORDS);
-    nums.extend(in entry_nums.as_slice());
-    blob.extend(in payload.as_slice());
-    blob.extend(in expires.as_slice());
-    let mut k: u64 = 0;
-    let mut n_start: u64 = 0;
-    let mut h_start: u64 = 0;
-    loop {
-        if k >= name_ends.len() {
-            break;
-        }
-        let n_end = at_u64(in name_ends, k);
-        let h_end = at_u64(in hash_ends, k);
-        blob.extend(in names[n_start..n_end]);
-        blob.extend(in hashes[h_start..h_end]);
-        n_start = n_end;
-        h_start = h_end;
-        k = k +% 1;
-    }
+    let entry_count = (words.len() -% META_HEAD_WORDS) / META_ENTRY_WORDS;
+    put_u64(inout words, count_at, entry_count);
+    mt_commit(inout nums, inout blob, sink words, sink bytes);
     META_OK
 }
 
@@ -5968,24 +6252,23 @@ fn tgt_append_str_array(
     inout str_lens: ChunkSeq[u64],
     inout out_count: u64
 ) -> bool {
-    if at_u8(in doc, arr) != BYTE_LBRACKET {
+    if at_u8(in doc.as_slice(), arr) != BYTE_LBRACKET {
         return false;
     }
     let mut p = canon_skip_ws(in doc, (arr +% 1));
-    if at_u8(in doc, p) == BYTE_RBRACKET {
+    if at_u8(in doc.as_slice(), p) == BYTE_RBRACKET {
         return true;
     }
     loop {
-        let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !mt_string(in doc, p, inout s) {
+        let start = strs.len();
+        if !mt_string(in doc, p, inout strs) {
             return false;
         }
-        strs.extend(in s.as_slice());
-        str_lens.push(s.len());
+        str_lens.push(strs.len() -% start);
         out_count = out_count +% 1;
         p = canon_skip_ws(in doc, kd_skip_value(in doc, p));
-        if at_u8(in doc, p) != BYTE_COMMA {
-            return at_u8(in doc, p) == BYTE_RBRACKET;
+        if at_u8(in doc.as_slice(), p) != BYTE_COMMA {
+            return at_u8(in doc.as_slice(), p) == BYTE_RBRACKET;
         }
         p = canon_skip_ws(in doc, (p +% 1));
     }
@@ -6007,7 +6290,7 @@ pub fn tuf_parse_targets(
         return TGT_INVALID;
     }
     let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
-    if spec == KD_NONE || count != 1 || at_u8(in doc, spec) != BYTE_QUOTE {
+    if spec == KD_NONE || count != 1 || at_u8(in doc.as_slice(), spec) != BYTE_QUOTE {
         return TGT_INVALID;
     }
     let ver = kd_raw_member(in doc, signed, in "version", inout count);
@@ -6019,12 +6302,11 @@ pub fn tuf_parse_targets(
         return TGT_INVALID;
     }
     let exp = kd_raw_member(in doc, signed, in "expires", inout count);
-    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout expires) {
+    if exp == KD_NONE || count != 1 {
         return TGT_INVALID;
     }
     let targets = kd_raw_member(in doc, signed, in "targets", inout count);
-    if targets == KD_NONE || count != 1 || at_u8(in doc, targets) != BYTE_LBRACE {
+    if targets == KD_NONE || count != 1 || at_u8(in doc.as_slice(), targets) != BYTE_LBRACE {
         return TGT_INVALID;
     }
     let deleg = kd_raw_member(in doc, signed, in "delegations", inout count);
@@ -6033,89 +6315,114 @@ pub fn tuf_parse_targets(
     }
     let mut has_deleg: u64 = 0;
     if deleg != KD_NONE {
-        if mt_is_null(in doc, deleg) || at_u8(in doc, deleg) != BYTE_LBRACE {
+        if mt_is_null(in doc, deleg) || at_u8(in doc.as_slice(), deleg) != BYTE_LBRACE {
             return TGT_INVALID;
         }
         has_deleg = 1;
     }
 
-    // Check repeated fields inside `delegations` before canonicalizing.
+    // Pack directly in wire order, committing both buffers only on success.
+    // Before packing, reuse them to compare decoded delegation key IDs.
+    let mut document = match canon_document(in doc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return TGT_INVALID,
+    };
+    let buffers = take_buffers(inout document.frames);
+    let c = document.data;
+    let ObjectBuffers { storage, raw, spans, order } = buffers;
+    let mut words = spans;
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut text = raw;
+
+    // Check repeated fields against the original, unnormalized document.
     let mut raw_keys = KD_NONE;
     let mut raw_roles = KD_NONE;
     if has_deleg == 1 {
         raw_keys = kd_raw_member(in doc, deleg, in "keys", inout count);
-        if raw_keys == KD_NONE || count != 1 || at_u8(in doc, raw_keys) != BYTE_LBRACE {
+        if raw_keys == KD_NONE || count != 1 || at_u8(in doc.as_slice(), raw_keys) != BYTE_LBRACE {
             return TGT_INVALID;
         }
         raw_roles = kd_raw_member(in doc, deleg, in "roles", inout count);
-        if raw_roles == KD_NONE || count != 1 || at_u8(in doc, raw_roles) != BYTE_LBRACKET {
+        if raw_roles == KD_NONE
+            || count != 1
+            || at_u8(in doc.as_slice(), raw_roles) != BYTE_LBRACKET
+        {
             return TGT_INVALID;
         }
-        let mut ids_seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut ki = rt_raw_first(in doc, raw_keys);
         loop {
             if ki == KD_NONE {
                 break;
             }
-            let mut kname: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.clear();
             let mut kvpos: u64 = 0;
-            ki = rt_raw_entry(in doc, ki, inout kname, inout kvpos);
+            ki = rt_raw_entry(in doc, ki, inout text, inout kvpos);
             if kd_key_repeats_field(in doc, kvpos) {
                 return TGT_INVALID;
             }
-            let start = ids_seen.len();
-            if !kd_hex_decode(in kname, inout ids_seen) {
+            let start = bytes.len();
+            if !kd_hex_decode(in text, inout bytes) {
                 return TGT_INVALID;
             }
             let mut p: u64 = 0;
             let mut p_start: u64 = 0;
             loop {
-                if p >= id_ends.len() {
+                if p >= words.len() {
                     break;
                 }
-                let p_end = at_u64(in id_ends, p);
-                if (p_end -% p_start) == ids_seen.len() -% start
-                    && bytes_eq_at(in ids_seen, p_start, in ids_seen, start, (p_end -% p_start))
+                let p_end = at_u64(in words.as_slice(), p);
+                if (p_end -% p_start) == (bytes.len() -% start)
+                    && bytes_eq_at(in bytes, p_start, in bytes, start, p_end -% p_start)
                 {
                     return TGT_INVALID;
                 }
                 p_start = p_end;
                 p = p +% 1;
             }
-            id_ends.push(ids_seen.len());
+            words.push(bytes.len());
         }
+        bytes.clear();
+        words.clear();
     }
 
-    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if tuf_canonical_json(in doc, inout c) != CANON_OK {
-        return TGT_INVALID;
-    }
     let csigned = kd_member(in c, 0, in "signed");
     if csigned == KD_NONE {
         return TGT_INVALID;
     }
-    let payload = rt_copy(in c, csigned, kd_skip_value(in c, csigned));
+    let payload_end = kd_skip_value(in c, csigned);
+    bytes.extend(in c[csigned..payload_end]);
+    let expires = bytes.len();
+    if !mt_string(in doc, exp, inout bytes) {
+        return TGT_INVALID;
+    }
+    words.push(version);
+    words.push(bytes.len() -% expires);
+    words.push(payload_end -% csigned);
+    let target_count_at = words.len();
+    words.push(0);
+    words.push(has_deleg);
+    let key_count_at = words.len();
+    words.push(0);
+    let role_count_at = words.len();
+    words.push(0);
 
-    // Parse `targets` entries from raw `doc` (preserving un-normalized target names).
-    let mut t_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut t_name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut t_hashes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut t_hash_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut t_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Preserve raw names. Each packed row already records both lengths
+    // needed to locate the next name, including variable-sized digests.
+    let entries_start = bytes.len();
     let mut ti = rt_raw_first(in doc, targets);
     loop {
         if ti == KD_NONE {
             break;
         }
-        let mut tname: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let name_start = bytes.len();
         let mut tobj: u64 = 0;
-        ti = rt_raw_entry(in doc, ti, inout tname, inout tobj);
-        if at_u8(in doc, tobj) != BYTE_LBRACE {
+        ti = rt_raw_entry(in doc, ti, inout bytes, inout tobj);
+        let name_len = bytes.len() -% name_start;
+        if at_u8(in doc.as_slice(), tobj) != BYTE_LBRACE {
             return TGT_INVALID;
         }
         let custom = kd_raw_member(in doc, tobj, in CUSTOM_MEMBER, inout count);
-        if count > 1 || (count == 1 && at_u8(in doc, custom) != BYTE_LBRACE) {
+        if count > 1 || (count == 1 && at_u8(in doc.as_slice(), custom) != BYTE_LBRACE) {
             return TGT_INVALID;
         }
         let tlen = kd_raw_member(in doc, tobj, in "length", inout count);
@@ -6124,65 +6431,48 @@ pub fn tuf_parse_targets(
             return TGT_INVALID;
         }
         let thash = kd_raw_member(in doc, tobj, in "hashes", inout count);
-        if thash == KD_NONE || count != 1 || at_u8(in doc, thash) != BYTE_LBRACE {
+        if thash == KD_NONE || count != 1 || at_u8(in doc.as_slice(), thash) != BYTE_LBRACE {
             return TGT_INVALID;
         }
         let tsha = kd_raw_member(in doc, thash, in "sha256", inout count);
-        let mut sha_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut sha: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let hash_start = bytes.len();
+        text.clear();
         if tsha == KD_NONE
             || count != 1
-            || !mt_string(in doc, tsha, inout sha_text)
-            || !kd_hex_decode(in sha_text, inout sha)
+            || !mt_string(in doc, tsha, inout text)
+            || !kd_hex_decode(in text, inout bytes)
         {
             return TGT_INVALID;
         }
-        // Refuse duplicate target names.
-        let mut e: u64 = 0;
-        let mut start: u64 = 0;
-        loop {
-            if e >= t_name_ends.len() {
-                break;
-            }
-            let end = at_u64(in t_name_ends, e);
-            if (end -% start) == tname.len()
-                && bytes_eq_at(in t_names, start, in tname, 0, tname.len())
-            {
-                return TGT_INVALID;
-            }
-            start = end;
-            e = e +% 1;
+        if mt_name_used(
+            in words.as_slice(),
+            in bytes,
+            TGT_HEAD_WORDS,
+            TGT_ENTRY_WORDS,
+            entries_start,
+            name_start,
+            name_len
+        ) {
+            return TGT_INVALID;
         }
-        t_names.extend(in tname.as_slice());
-        t_name_ends.push(t_names.len());
-        t_hashes.extend(in sha.as_slice());
-        t_hash_ends.push(t_hashes.len());
-        t_nums.push(tname.len());
-        t_nums.push(length);
-        t_nums.push(sha.len());
+        words.push(name_len);
+        words.push(length);
+        words.push(bytes.len() -% hash_start);
     }
-
-    // Parse `delegations` if present.
-    let mut key_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut key_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut key_public: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut role_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut role_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut role_name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut role_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut role_id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut role_paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut role_path_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut role_path_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let key_start = words.len();
+    put_u64(inout words, target_count_at, (key_start -% TGT_HEAD_WORDS) / TGT_ENTRY_WORDS);
 
     if has_deleg == 1 {
+        // All IDs precede the public key bytes in the result.
+        let mut key_public = storage;
+        let mut decoder = key_decoder();
         let cdeleg = kd_member(in c, csigned, in "delegations");
         let ckeys = kd_member(in c, cdeleg, in "keys");
-        if cdeleg == KD_NONE || ckeys == KD_NONE || at_u8(in c, ckeys) != BYTE_LBRACE {
+        if cdeleg == KD_NONE || ckeys == KD_NONE || at_u8(in c.as_slice(), ckeys) != BYTE_LBRACE {
             return TGT_INVALID;
         }
         let mut ki = ckeys +% 1;
-        if at_u8(in c, ki) == BYTE_QUOTE {
+        if at_u8(in c.as_slice(), ki) == BYTE_QUOTE {
             loop {
                 if ki == KD_NONE {
                     break;
@@ -6192,44 +6482,49 @@ pub fn tuf_parse_targets(
                 let mut vs: u64 = 0;
                 let mut ve: u64 = 0;
                 ki = rt_entry(in c, ki, inout ks, inout ke, inout vs, inout ve);
-                let mut declared: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                if !rt_hex_id(in c, (ks -% 1), inout declared) {
+                text.clear();
+                if !rt_hex_id(in c, ks -% 1, inout text) {
                     return TGT_INVALID;
                 }
-                let mut public: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                let mut computed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let id_start = bytes.len();
+                let public_start = key_public.len();
                 let kind = kd_decode_canonical(
                     in rt_copy(in c, vs, ve),
-                    inout public,
-                    inout computed
+                    inout decoder,
+                    inout key_public,
+                    inout bytes
                 );
                 if kind == KEY_DECODE_INVALID
-                    || declared.len() != computed.len()
-                    || !bytes_eq_at(in declared, 0, in computed, 0, computed.len())
+                    || text.len() != bytes.len() -% id_start
+                    || !bytes_eq_at(in text, 0, in bytes, id_start, text.len())
                 {
                     return TGT_INVALID;
                 }
-                key_nums.push(kind);
-                key_nums.push(public.len());
-                key_ids.extend(in computed.as_slice());
-                key_public.extend(in public.as_slice());
+                words.push(kind);
+                words.push(key_public.len() -% public_start);
             }
         }
 
-        let mut ri = canon_skip_ws(in doc, (raw_roles +% 1));
-        if at_u8(in doc, ri) != BYTE_RBRACKET {
+        bytes.extend(in key_public.as_slice());
+        let role_start = words.len();
+        put_u64(inout words, key_count_at, (role_start -% key_start) / TGT_KEY_WORDS);
+
+        let mut role_path_lens = order;
+        let mut ri = canon_skip_ws(in doc, raw_roles +% 1);
+        if at_u8(in doc.as_slice(), ri) != BYTE_RBRACKET {
             loop {
-                if at_u8(in doc, ri) != BYTE_LBRACE {
+                if at_u8(in doc.as_slice(), ri) != BYTE_LBRACE {
                     return TGT_INVALID;
                 }
                 let rname_pos = kd_raw_member(in doc, ri, in "name", inout count);
-                let mut rname: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let name_start = bytes.len();
                 if rname_pos == KD_NONE
                     || count != 1
-                    || !mt_string(in doc, rname_pos, inout rname)
+                    || !mt_string(in doc, rname_pos, inout bytes)
                 {
                     return TGT_INVALID;
                 }
+                let name_len = bytes.len() -% name_start;
                 let rthresh_pos = kd_raw_member(in doc, ri, in "threshold", inout count);
                 let mut rthresh: u64 = 0;
                 if rthresh_pos == KD_NONE
@@ -6257,33 +6552,34 @@ pub fn tuf_parse_targets(
                 let rkeyids_pos = kd_raw_member(in doc, ri, in "keyids", inout count);
                 if rkeyids_pos == KD_NONE
                     || count != 1
-                    || at_u8(in doc, rkeyids_pos) != BYTE_LBRACKET
+                    || at_u8(in doc.as_slice(), rkeyids_pos) != BYTE_LBRACKET
                 {
                     return TGT_INVALID;
                 }
                 let mut rkid_count: u64 = 0;
-                let mut rki = canon_skip_ws(in doc, (rkeyids_pos +% 1));
-                if at_u8(in doc, rki) != BYTE_RBRACKET {
+                let mut rki = canon_skip_ws(in doc, rkeyids_pos +% 1);
+                if at_u8(in doc.as_slice(), rki) != BYTE_RBRACKET {
                     loop {
-                        let mut kid_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                        let mut kid_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                        if !mt_string(in doc, rki, inout kid_text)
-                            || !kd_hex_decode(in kid_text, inout kid_bytes)
+                        let id_start = bytes.len();
+                        text.clear();
+                        if !mt_string(in doc, rki, inout text)
+                            || !kd_hex_decode(in text, inout bytes)
                         {
                             return TGT_INVALID;
                         }
-                        if kid_bytes.len() == KD_KEYID_BYTES {
-                            role_ids.extend(in kid_bytes.as_slice());
+                        if bytes.len() -% id_start == KD_KEYID_BYTES {
                             rkid_count = rkid_count +% 1;
+                        } else {
+                            bytes.truncate(id_start);
                         }
                         rki = canon_skip_ws(in doc, kd_skip_value(in doc, rki));
-                        if at_u8(in doc, rki) != BYTE_COMMA {
-                            if at_u8(in doc, rki) != BYTE_RBRACKET {
+                        if at_u8(in doc.as_slice(), rki) != BYTE_COMMA {
+                            if at_u8(in doc.as_slice(), rki) != BYTE_RBRACKET {
                                 return TGT_INVALID;
                             }
                             break;
                         }
-                        rki = canon_skip_ws(in doc, (rki +% 1));
+                        rki = canon_skip_ws(in doc, rki +% 1);
                     }
                 }
                 let rpaths_pos = kd_raw_member(in doc, ri, in "paths", inout count);
@@ -6311,7 +6607,7 @@ pub fn tuf_parse_targets(
                     if !tgt_append_str_array(
                         in doc,
                         rpaths_pos,
-                        inout role_paths,
+                        inout bytes,
                         inout role_path_lens,
                         inout path_count
                     ) {
@@ -6322,7 +6618,7 @@ pub fn tuf_parse_targets(
                     if !tgt_append_str_array(
                         in doc,
                         rpref_pos,
-                        inout role_paths,
+                        inout bytes,
                         inout role_path_lens,
                         inout path_count
                     ) {
@@ -6330,82 +6626,29 @@ pub fn tuf_parse_targets(
                     }
                 }
 
-                role_names.extend(in rname.as_slice());
-                role_name_ends.push(role_names.len());
-                role_id_ends.push(role_ids.len());
-                role_path_ends.push(role_paths.len());
-                role_nums.push(rname.len());
-                role_nums.push(rthresh);
-                role_nums.push(rterm);
-                role_nums.push(rkid_count);
-                role_nums.push(path_kind);
-                role_nums.push(path_count);
+                words.push(name_len);
+                words.push(rthresh);
+                words.push(rterm);
+                words.push(rkid_count);
+                words.push(path_kind);
+                words.push(path_count);
 
                 ri = canon_skip_ws(in doc, kd_skip_value(in doc, ri));
-                if at_u8(in doc, ri) != BYTE_COMMA {
-                    if at_u8(in doc, ri) != BYTE_RBRACKET {
+                if at_u8(in doc.as_slice(), ri) != BYTE_COMMA {
+                    if at_u8(in doc.as_slice(), ri) != BYTE_RBRACKET {
                         return TGT_INVALID;
                     }
                     break;
                 }
-                ri = canon_skip_ws(in doc, (ri +% 1));
+                ri = canon_skip_ws(in doc, ri +% 1);
             }
         }
+        let role_count = (words.len() -% role_start) / TGT_ROLE_WORDS;
+        put_u64(inout words, role_count_at, role_count);
+        words.extend(in role_path_lens.as_slice());
     }
 
-    nums.push(version);
-    nums.push(expires.len());
-    nums.push(payload.len());
-    nums.push(t_nums.len() / TGT_ENTRY_WORDS);
-    nums.push(has_deleg);
-    nums.push(key_nums.len() / TGT_KEY_WORDS);
-    nums.push(role_nums.len() / TGT_ROLE_WORDS);
-    nums.extend(in t_nums.as_slice());
-    nums.extend(in key_nums.as_slice());
-    nums.extend(in role_nums.as_slice());
-    nums.extend(in role_path_lens.as_slice());
-
-    blob.extend(in payload.as_slice());
-    blob.extend(in expires.as_slice());
-
-    let mut k: u64 = 0;
-    let mut n_start: u64 = 0;
-    let mut h_start: u64 = 0;
-    loop {
-        if k >= t_name_ends.len() {
-            break;
-        }
-        let n_end = at_u64(in t_name_ends, k);
-        let h_end = at_u64(in t_hash_ends, k);
-        blob.extend(in t_names[n_start..n_end]);
-        blob.extend(in t_hashes[h_start..h_end]);
-        n_start = n_end;
-        h_start = h_end;
-        k = k +% 1;
-    }
-
-    blob.extend(in key_ids.as_slice());
-    blob.extend(in key_public.as_slice());
-
-    let mut r: u64 = 0;
-    let mut rn_start: u64 = 0;
-    let mut ri_start: u64 = 0;
-    let mut rp_start: u64 = 0;
-    loop {
-        if r >= role_name_ends.len() {
-            break;
-        }
-        let rn_end = at_u64(in role_name_ends, r);
-        let ri_end = at_u64(in role_id_ends, r);
-        let rp_end = at_u64(in role_path_ends, r);
-        blob.extend(in role_names[rn_start..rn_end]);
-        blob.extend(in role_ids[ri_start..ri_end]);
-        blob.extend(in role_paths[rp_start..rp_end]);
-        rn_start = rn_end;
-        ri_start = ri_end;
-        rp_start = rp_end;
-        r = r +% 1;
-    }
+    mt_commit(inout nums, inout blob, sink words, sink bytes);
     TGT_OK
 }
 
@@ -6463,9 +6706,9 @@ fn child_quorum(
     tuf_parse_targets(in doc, inout nums, inout blob) == TGT_OK
         && signed_quorum(
             in doc,
-            in blob,
-            at_u64(in nums, SEARCH_PAYLOAD_LEN),
-            at_u64(in nums, SEARCH_EXPIRES_LEN),
+            in blob.as_slice(),
+            at_u64(in nums.as_slice(), SEARCH_PAYLOAD_LEN),
+            at_u64(in nums.as_slice(), SEARCH_EXPIRES_LEN),
             in keys,
             in ids,
             threshold,
@@ -6477,6 +6720,8 @@ fn child_quorum(
 // Metadata validation walks matching edges even beyond terminating roles.
 // Actual downloads still use the original, ordered graph with termination.
 struct PermissionIndex {
+    graph: ChunkSeq[u64],
+    search: ChunkSeq[SearchRow],
     names: ChunkSeq[u8],
     ends: ChunkSeq[u64],
     rows: ChunkSeq[u64],
@@ -6486,8 +6731,10 @@ struct PermissionIndex {
     kinds: ChunkSeq[u64]
 }
 
-fn permissions() -> PermissionIndex {
+fn permissions(roles: u64) -> PermissionIndex {
     PermissionIndex {
+        graph: ChunkSeq::with_capacity[u64](roles *% SEARCH_HEADER),
+        search: ChunkSeq::with_capacity[SearchRow](roles),
         names: ChunkSeq::new[u8](),
         ends: ChunkSeq::new[u64](),
         rows: ChunkSeq::new[u64](),
@@ -6498,61 +6745,65 @@ fn permissions() -> PermissionIndex {
     }
 }
 
-fn reachable_names(in index: PermissionIndex, in source: ChunkSeq[u64]) -> bool eff [Ffi[Crypto]] {
-    let mut graph = ChunkSeq::new[u64]();
-    graph.extend(in source.as_slice());
+fn reachable_names(
+    inout index
+        .{graph, search, edges, ends, kinds, names, pattern_ends, patterns, rows}: PermissionIndex
+) -> bool eff [Ffi[Crypto]] {
     let mut row: u64 = 0;
-    while row < graph.len() {
-        put_u64(inout graph, row, 0);
-        let count = at_u64(in graph, row +% 1);
+    while row < index.graph.len() {
+        put_u64(inout index.graph, row, 0);
+        let count = at_u64(in index.graph.as_slice(), row +% 1);
         row = row +% SEARCH_HEADER;
         for i in 0..count {
-            put_u64(inout graph, row +% SEARCH_TERMINATING, 0);
-            put_u64(inout graph, row +% SEARCH_MATCH, 0);
+            put_u64(inout index.graph, row +% SEARCH_TERMINATING, 0);
+            put_u64(inout index.graph, row +% SEARCH_MATCH, 0);
             row = row +% SEARCH_EDGE;
         }
     }
     let mut start: u64 = 0;
     for i in 0..index.ends.len() {
-        let owner = at_u64(in index.rows, i);
-        let end = at_u64(in index.ends, i);
+        let owner = at_u64(in index.rows.as_slice(), i);
+        let end = at_u64(in index.ends.as_slice(), i);
         if owner != 0 {
             let mut from: u64 = 0;
             for j in 0..index.edges.len() {
-                let slot = at_u64(in index.edges, j) +% SEARCH_MATCH;
-                if j == 0 || at_u64(in index.edges, j -% 1) != at_u64(in index.edges, j) {
-                    put_u64(inout graph, slot, 0);
+                let slot = at_u64(in index.edges.as_slice(), j) +% SEARCH_MATCH;
+                if j == 0
+                    || at_u64(in index.edges.as_slice(), j -% 1)
+                        != at_u64(in index.edges.as_slice(), j)
+                {
+                    put_u64(inout index.graph, slot, 0);
                 }
-                let to = at_u64(in index.pattern_ends, j);
-                if at_u64(in graph, slot) == 0
+                let to = at_u64(in index.pattern_ends.as_slice(), j);
+                if at_u64(in index.graph.as_slice(), slot) == 0
                     && scope_bytes(
                         in index.names[start..end],
                         in index.patterns[from..to],
-                        at_u64(in index.kinds, j) == TGT_PATH_PREFIXES
+                        at_u64(in index.kinds.as_slice(), j) == TGT_PATH_PREFIXES
                     )
                 {
-                    put_u64(inout graph, slot, 1);
+                    put_u64(inout index.graph, slot, 1);
                 }
                 from = to;
             }
-            put_u64(inout graph, owner, 1);
-            let found = tuf_find_target(in graph) != 0;
-            put_u64(inout graph, owner, 0);
+            put_u64(inout index.graph, owner, 1);
+            let found = search_index(in index.graph, inout index.search) != 0;
+            put_u64(inout index.graph, owner, 0);
             // A duplicate name is valid if any matching role supplies it.
             if !found {
                 let mut pos: u64 = 0;
                 for j in 0..index.ends.len() {
-                    let stop = at_u64(in index.ends, j);
+                    let stop = at_u64(in index.ends.as_slice(), j);
                     if slices_equal(in index.names[start..end], in index.names[pos..stop]) {
-                        put_u64(inout graph, at_u64(in index.rows, j), 1);
+                        put_u64(inout index.graph, at_u64(in index.rows.as_slice(), j), 1);
                     }
                     pos = stop;
                 }
-                if tuf_find_target(in graph) == 0 {
+                if search_index(in index.graph, inout index.search) == 0 {
                     return false;
                 }
                 for j in 0..index.rows.len() {
-                    put_u64(inout graph, at_u64(in index.rows, j), 0);
+                    put_u64(inout index.graph, at_u64(in index.rows.as_slice(), j), 0);
                 }
             }
         }
@@ -6570,37 +6821,38 @@ fn search_row(
     in offsets: Slice[u64],
     in nums: ChunkSeq[u64],
     in blob: ChunkSeq[u8],
-    inout graph: ChunkSeq[u64],
     inout index: PermissionIndex
 ) -> bool eff [Ffi[Crypto]] {
-    let targets = at_u64(in nums, SEARCH_TARGET_COUNT);
-    let keys = at_u64(in nums, SEARCH_KEY_COUNT);
-    let roles = at_u64(in nums, SEARCH_ROLE_COUNT);
-    let mut at = at_u64(in nums, SEARCH_EXPIRES_LEN) +% at_u64(in nums, SEARCH_PAYLOAD_LEN);
+    let row_start = index.graph.len();
+    let targets = at_u64(in nums.as_slice(), SEARCH_TARGET_COUNT);
+    let keys = at_u64(in nums.as_slice(), SEARCH_KEY_COUNT);
+    let roles = at_u64(in nums.as_slice(), SEARCH_ROLE_COUNT);
+    let mut at = at_u64(in nums.as_slice(), SEARCH_EXPIRES_LEN)
+        +% at_u64(in nums.as_slice(), SEARCH_PAYLOAD_LEN);
     let mut field = TGT_HEAD_WORDS;
     let mut found: u64 = 0;
     for i in 0..targets {
-        let end = at +% at_u64(in nums, field);
+        let end = at +% at_u64(in nums.as_slice(), field);
         index.names.extend(in blob[at..end]);
         index.ends.push(index.names.len());
-        index.rows.push(graph.len());
+        index.rows.push(index.graph.len());
         if slices_equal(in blob[at..end], in target.as_bytes()) {
             found = role +% 1;
         }
-        at = end +% at_u64(in nums, field +% SEARCH_HASH_LEN);
+        at = end +% at_u64(in nums.as_slice(), field +% SEARCH_HASH_LEN);
         field = field +% TGT_ENTRY_WORDS;
     }
-    graph.push(found);
-    graph.push(roles);
+    index.graph.push(found);
+    index.graph.push(roles);
     let id_start = at;
     at = at +% keys *% KEYID_BYTES;
     let public = at;
     let mut kinds = ChunkSeq::with_capacity[u64](keys);
     let mut lengths = ChunkSeq::with_capacity[u64](keys);
     for i in 0..keys {
-        kinds.push(at_u64(in nums, field));
-        lengths.push(at_u64(in nums, field +% SEARCH_KEY_LEN));
-        at = at +% at_u64(in nums, field +% SEARCH_KEY_LEN);
+        kinds.push(at_u64(in nums.as_slice(), field));
+        lengths.push(at_u64(in nums.as_slice(), field +% SEARCH_KEY_LEN));
+        at = at +% at_u64(in nums.as_slice(), field +% SEARCH_KEY_LEN);
         field = field +% TGT_KEY_WORDS;
     }
     let signing = SigningKeys {
@@ -6611,12 +6863,12 @@ fn search_row(
     };
     let mut path = field +% roles *% TGT_ROLE_WORDS;
     for i in 0..roles {
-        let end = at +% at_u64(in nums, field);
+        let end = at +% at_u64(in nums.as_slice(), field);
         let child = role_index(in names, in ends, in blob[at..end]);
         if child == ends.len() {
             return false;
         }
-        at = end +% KEYID_BYTES *% at_u64(in nums, field +% SEARCH_KEY_IDS);
+        at = end +% KEYID_BYTES *% at_u64(in nums.as_slice(), field +% SEARCH_KEY_IDS);
         let ids = rt_copy(in blob, end, at);
         if !child_quorum(
             child,
@@ -6624,17 +6876,17 @@ fn search_row(
             in offsets,
             in signing,
             in ids,
-            at_u64(in nums, field +% SEARCH_THRESHOLD)
+            at_u64(in nums.as_slice(), field +% SEARCH_THRESHOLD)
         ) {
             return false;
         }
-        let kind = at_u64(in nums, field +% SEARCH_PATH_KIND);
+        let kind = at_u64(in nums.as_slice(), field +% SEARCH_PATH_KIND);
         let mut matched = false;
-        for j in 0..at_u64(in nums, field +% SEARCH_PATH_COUNT) {
-            let stop = at +% at_u64(in nums, path);
+        for j in 0..at_u64(in nums.as_slice(), field +% SEARCH_PATH_COUNT) {
+            let stop = at +% at_u64(in nums.as_slice(), path);
             index.patterns.extend(in blob[at..stop]);
             index.pattern_ends.push(index.patterns.len());
-            index.edges.push(graph.len());
+            index.edges.push(index.graph.len());
             index.kinds.push(kind);
             if !matched
                 && tuf_scope_matches(in target, in blob[at..stop], kind == TGT_PATH_PREFIXES)
@@ -6644,11 +6896,12 @@ fn search_row(
             at = stop;
             path = path +% 1;
         }
-        graph.push(child);
-        graph.push(if matched { 1 } else { 0 });
-        graph.push(at_u64(in nums, field +% SEARCH_STOP));
+        index.graph.push(child);
+        index.graph.push(if matched { 1 } else { 0 });
+        index.graph.push(at_u64(in nums.as_slice(), field +% SEARCH_STOP));
         field = field +% TGT_ROLE_WORDS;
     }
+    index.search.push(SearchRow { start: row_start, end: index.graph.len(), cursor: 0, parent: 0 });
     at == blob.len() && path == nums.len()
 }
 
@@ -6664,7 +6917,7 @@ pub fn tuf_resolve_target(
     let snap = ChunkSeq::new[u64]();
     let sb = ChunkSeq::new[u8]();
     let now = ChunkSeq::new[u64]();
-    let mut ignored = ChunkSeq::new[u8]();
+    let mut ignored = silent();
     resolve_roles(
         in target,
         in names,
@@ -6698,7 +6951,7 @@ pub fn tuf_authenticated_target(
 ) -> u64 eff [Ffi[Crypto]] {
     let mut consistent = false;
     let mut ignored = ChunkSeq::new[u8]();
-    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut diagnostic = silent();
     authenticated_slot(
         in bootstrap,
         in stamp,
@@ -6721,6 +6974,15 @@ pub fn tuf_authenticated_target(
     )
 }
 
+// Build the traversal index as each document is parsed. The document and
+// decoded name buffers are reused for every role.
+struct Preflight {
+    doc: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+    rows: ChunkSeq[DepthRow],
+    edges: ChunkSeq[u64],
+}
+
 // Inspect every edge before checking keys or searching paths. A direct
 // match in the top role must not hide a cycle elsewhere in the repository.
 fn delegation_edges(
@@ -6728,6 +6990,7 @@ fn delegation_edges(
     in names: Slice[u8],
     in ends: Slice[u64],
     inout remaining: u64,
+    inout name: ChunkSeq[u8],
     inout graph: ChunkSeq[u64]
 ) -> u64 {
     let mut count: u64 = 0;
@@ -6736,26 +6999,24 @@ fn delegation_edges(
         return GRAPH_INVALID;
     }
     let delegates = kd_raw_member(in doc, signed, in "delegations", inout count);
-    let degree = graph.len();
-    graph.push(0);
     if delegates == KD_NONE || mt_is_null(in doc, delegates) {
         return GRAPH_OK;
     }
     let roles = kd_raw_member(in doc, delegates, in "roles", inout count);
-    if roles == KD_NONE || count != 1 || at_u8(in doc, roles) != BYTE_LBRACKET {
+    if roles == KD_NONE || count != 1 || at_u8(in doc.as_slice(), roles) != BYTE_LBRACKET {
         return GRAPH_INVALID;
     }
     let mut pos = canon_skip_ws(in doc, roles +% 1);
-    while at_u8(in doc, pos) != BYTE_RBRACKET {
+    while at_u8(in doc.as_slice(), pos) != BYTE_RBRACKET {
         if remaining == 0 {
             return GRAPH_LIMIT;
         }
-        if at_u8(in doc, pos) != BYTE_LBRACE {
+        if at_u8(in doc.as_slice(), pos) != BYTE_LBRACE {
             return GRAPH_INVALID;
         }
         remaining = remaining -% 1;
         let key = kd_raw_member(in doc, pos, in "name", inout count);
-        let mut name = ChunkSeq::new[u8]();
+        name.clear();
         if key == KD_NONE || count != 1 || !mt_string(in doc, key, inout name) {
             return GRAPH_INVALID;
         }
@@ -6765,14 +7026,12 @@ fn delegation_edges(
         }
         graph.push(child);
         pos = canon_skip_ws(in doc, kd_skip_value(in doc, pos));
-        if at_u8(in doc, pos) == BYTE_COMMA {
+        if at_u8(in doc.as_slice(), pos) == BYTE_COMMA {
             pos = canon_skip_ws(in doc, pos +% 1);
-        } else if at_u8(in doc, pos) != BYTE_RBRACKET {
+        } else if at_u8(in doc.as_slice(), pos) != BYTE_RBRACKET {
             return GRAPH_INVALID;
         }
     }
-    let edges = graph.len() -% degree -% 1;
-    put_u64(inout graph, degree, edges);
     GRAPH_OK
 }
 
@@ -6803,8 +7062,12 @@ pub fn tuf_preflight_roles(
     if start != names.len() {
         return GRAPH_INVALID;
     }
-    let mut graph = ChunkSeq::new[u64]();
-    graph.push(doc_ends.len());
+    let mut check = Preflight {
+        doc: ChunkSeq::new[u8](),
+        name: ChunkSeq::new[u8](),
+        rows: ChunkSeq::with_capacity[DepthRow](doc_ends.len()),
+        edges: ChunkSeq::new[u64](),
+    };
     // Multiple parents or scope rules may name the same document. Count
     // each delegation before resolving its child, as offline preflight does.
     let mut remaining = role_limit;
@@ -6814,22 +7077,37 @@ pub fn tuf_preflight_roles(
         if stop <= start || stop > docs.len() || stop -% start > file_limit {
             return GRAPH_INVALID;
         }
-        let mut doc = ChunkSeq::with_capacity[u8](stop -% start);
-        doc.extend(in docs[start..stop]);
-        if !bounded_metadata(in doc, in limits) {
+        check.doc.clear();
+        check.doc.extend(in docs[start..stop]);
+        if !bounded_metadata(in check.doc, in limits) {
             return GRAPH_INVALID;
         }
-        let status = delegation_edges(in doc, in names, in name_ends, inout remaining, inout graph);
+        let offset = check.edges.len();
+        let status = delegation_edges(
+            in check.doc,
+            in names,
+            in name_ends,
+            inout remaining,
+            inout check.name,
+            inout check.edges
+        );
         if status != GRAPH_OK {
             return status;
         }
+        check.rows.push(DepthRow {
+            offset,
+            degree: check.edges.len() -% offset,
+            next: 0,
+            parent: doc_ends.len(),
+            active: false,
+        });
         start = stop;
     }
     if start != docs.len() {
         return GRAPH_INVALID;
     }
     let depth = limits.try_get(BUDGET_DIRECTORY_DEPTH).unwrap_or(0);
-    tuf_check_graph_depth(in graph, depth, role_limit *% role_limit)
+    graph_depth(in check.edges, inout check.rows, depth, role_limit *% role_limit)
 }
 
 fn authenticated_slot(
@@ -6850,7 +7128,7 @@ fn authenticated_slot(
     inout consistent: bool,
     emit_progress: bool,
     inout progress: ChunkSeq[u8],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> u64 eff [Ffi[Crypto]] {
     let file_limit = limits.try_get(BUDGET_FILE).unwrap_or(0);
     if !valid_lookup_limits(in limits, bootstrap.len())
@@ -6977,7 +7255,7 @@ pub fn tuf_artifact_plan(
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     let mut consistent = false;
     progress.resize(0, 0);
-    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut diagnostic = silent();
     let slot = authenticated_slot(
         in bootstrap,
         in stamp,
@@ -7003,13 +7281,18 @@ pub fn tuf_artifact_plan(
         return path;
     }
     let doc = selected_document(slot, in docs, in doc_ends);
-    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
-    let mut length: u64 = 0;
-    if !selected_pin(in target, in doc, inout length, inout digest) || length > target_limit {
+    let pin = match selected_pin(in target, in doc) {
+        Option::Some(p) => p,
+        Option::None => return path,
+    };
+    if pin.length > target_limit {
         return path;
     }
     if consistent {
-        return consistent_target(in target, in digest.as_slice());
+        return consistent_target(
+            in target,
+            in pin.bytes[pin.offset..pin.offset +% PIN_SHA256_BYTES]
+        );
     }
     path.extend(in target.as_bytes());
     path
@@ -7077,7 +7360,7 @@ pub fn tuf_verified_entry(
     in data: Slice[u8],
     target_limit: u64
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
-    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
+    let mut digest = ChunkSeq::new[u8]();
     let mut ignored = ChunkSeq::new[u8]();
     verified_payload(
         in bootstrap,
@@ -7128,7 +7411,7 @@ pub fn tuf_verified_fields(
     in data: Slice[u8],
     target_limit: u64
 ) -> VerifiedFields eff [Ffi[Crypto]] {
-    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
+    let mut sha256 = ChunkSeq::new[u8]();
     let mut checkpoint = ChunkSeq::new[u8]();
     let custom = verified_payload(
         in bootstrap,
@@ -7149,14 +7432,12 @@ pub fn tuf_verified_fields(
         target_limit,
         true,
         inout checkpoint,
-        inout digest
+        inout sha256
     );
-    let sha256 = if custom.try_get(0) == Option::None {
+    if custom.try_get(0) == Option::None {
         checkpoint.resize(0, 0);
-        ChunkSeq::new[u8]()
-    } else {
-        digest_text(in digest)
-    };
+        sha256.clear();
+    }
     VerifiedFields { custom, sha256, checkpoint }
 }
 
@@ -7179,13 +7460,13 @@ fn verified_payload(
     target_limit: u64,
     fields_only: bool,
     inout progress: ChunkSeq[u8],
-    inout digest: ChunkSeq[u8]
+    inout sha256: ChunkSeq[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     if target_limit == 0 || data.len() > target_limit {
         return ChunkSeq::new[u8]();
     }
     let mut consistent = false;
-    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut diagnostic = silent();
     let slot = authenticated_slot(
         in bootstrap,
         in stamp,
@@ -7210,10 +7491,12 @@ fn verified_payload(
         return ChunkSeq::new[u8]();
     }
     let doc = selected_document(slot, in docs, in doc_ends);
-    let mut length: u64 = 0;
-    if !selected_pin(in target, in doc, inout length, inout digest)
-        || data.len() != length
-        || !matches_sha256(in data, in digest, 0, digest.len())
+    let pin = match selected_pin(in target, in doc) {
+        Option::Some(p) => p,
+        Option::None => return ChunkSeq::new[u8](),
+    };
+    if data.len() != pin.length
+        || !matches_sha256(in data, in pin.bytes, pin.offset, PIN_SHA256_BYTES)
     {
         return ChunkSeq::new[u8]();
     }
@@ -7225,6 +7508,7 @@ fn verified_payload(
         return ChunkSeq::new[u8]();
     }
     if fields_only {
+        sha256 = digest_text(in pin.bytes[pin.offset..pin.offset +% PIN_SHA256_BYTES]);
         let custom = kd_raw_member(in doc, value, in CUSTOM_MEMBER, inout count);
         if count == 0 {
             let mut empty = ChunkSeq::new[u8]();
@@ -7232,7 +7516,7 @@ fn verified_payload(
             empty.push(BYTE_RBRACE);
             return empty;
         }
-        if count != 1 || at_u8(in doc, custom) != BYTE_LBRACE {
+        if count != 1 || at_u8(in doc.as_slice(), custom) != BYTE_LBRACE {
             return ChunkSeq::new[u8]();
         }
         return rt_copy(in doc, custom, kd_skip_value(in doc, custom));
@@ -7264,7 +7548,7 @@ pub fn tuf_target_diagnostic(
     downloaded: bool,
     target_limit: u64
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
-    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut diagnostic = Diagnostic { enabled: true, bytes: ChunkSeq::new[u8]() };
     let mut ignored = ChunkSeq::new[u8]();
     let mut consistent = false;
     let slot = authenticated_slot(
@@ -7288,35 +7572,34 @@ pub fn tuf_target_diagnostic(
         inout diagnostic
     );
     if slot == 0 {
-        return diagnostic;
+        return diagnostic.bytes;
     }
     let doc = selected_document(slot, in docs, in doc_ends);
-    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
-    let mut length: u64 = 0;
-    if selected_pin(in target, in doc, inout length, inout digest) {
+    if let Option::Some(pin) = selected_pin(in target, in doc) {
+        let length = pin.length;
         if length > target_limit {
-            diagnostic.extend(in SIGNED_TARGET_LIMIT.as_bytes());
+            diagnose_bytes(inout diagnostic, in SIGNED_TARGET_LIMIT.as_bytes());
         } else if downloaded {
             if data.len() > length {
-                push_str_bytes(inout diagnostic, in "target verification: Maximum size ");
-                push_u64_dec(inout diagnostic, length);
-                push_str_bytes(inout diagnostic, in " (specified by targets.json) exceeded");
-            } else if matches_sha256(in data, in digest, 0, digest.len()) {
+                diagnose(inout diagnostic, in "target verification: Maximum size ");
+                diagnose_number(inout diagnostic, length);
+                diagnose(inout diagnostic, in " (specified by targets.json) exceeded");
+            } else if matches_sha256(in data, in pin.bytes, pin.offset, PIN_SHA256_BYTES) {
                 if data.len() < length {
-                    diagnostic.extend(in SIGNED_TARGET_LENGTH.as_bytes());
+                    diagnose_bytes(inout diagnostic, in SIGNED_TARGET_LENGTH.as_bytes());
                 }
             } else {
                 let _ = digest_mismatch(
                     in "target verification: ",
                     in target.as_bytes(),
                     in data,
-                    in digest.as_slice(),
+                    in pin.bytes[pin.offset..pin.offset +% PIN_SHA256_BYTES],
                     inout diagnostic
                 );
             }
         }
     }
-    diagnostic
+    diagnostic.bytes
 }
 
 fn selected_document(slot: u64, in docs: Slice[u8], in doc_ends: Slice[u64]) -> ChunkSeq[u8] {
@@ -7332,33 +7615,35 @@ fn selected_document(slot: u64, in docs: Slice[u8], in doc_ends: Slice[u64]) -> 
     doc
 }
 
-fn selected_pin(
-    in target: Str,
-    in doc: ChunkSeq[u8],
-    inout length: u64,
-    inout digest: ChunkSeq[u8]
-) -> bool eff [Ffi[Crypto]] {
+// Retain the parsed bytes so a caller can read the signed hash in place.
+struct TargetPin {
+    length: u64,
+    offset: u64,
+    bytes: ChunkSeq[u8],
+}
+
+fn selected_pin(in target: Str, in doc: ChunkSeq[u8]) -> Option[TargetPin] eff [Ffi[Crypto]] {
     let mut nums = ChunkSeq::with_capacity[u64](TGT_HEAD_WORDS);
     let mut blob = ChunkSeq::with_capacity[u8](doc.len());
     if tuf_parse_targets(in doc, inout nums, inout blob) != TGT_OK {
-        return false;
+        return Option::None;
     }
-    let mut at = at_u64(in nums, SEARCH_EXPIRES_LEN) +% at_u64(in nums, SEARCH_PAYLOAD_LEN);
-    for i in 0..at_u64(in nums, SEARCH_TARGET_COUNT) {
+    let mut at = at_u64(in nums.as_slice(), SEARCH_EXPIRES_LEN)
+        +% at_u64(in nums.as_slice(), SEARCH_PAYLOAD_LEN);
+    for i in 0..at_u64(in nums.as_slice(), SEARCH_TARGET_COUNT) {
         let field = TGT_HEAD_WORDS +% i *% TGT_ENTRY_WORDS;
-        let end = at +% at_u64(in nums, field);
-        let width = at_u64(in nums, field +% SEARCH_HASH_LEN);
+        let end = at +% at_u64(in nums.as_slice(), field);
+        let width = at_u64(in nums.as_slice(), field +% SEARCH_HASH_LEN);
         if slices_equal(in blob[at..end], in target.as_bytes()) {
             if width != PIN_SHA256_BYTES {
-                return false;
+                return Option::None;
             }
-            length = at_u64(in nums, field +% SEARCH_TARGET_LENGTH);
-            digest.extend(in blob[end..end +% width]);
-            return true;
+            let length = at_u64(in nums.as_slice(), field +% SEARCH_TARGET_LENGTH);
+            return Option::Some(TargetPin { length, offset: end, bytes: blob });
         }
         at = end +% width;
     }
-    false
+    Option::None
 }
 
 fn resolve_roles(
@@ -7370,7 +7655,7 @@ fn resolve_roles(
     in snap: ChunkSeq[u64],
     in sb: ChunkSeq[u8],
     in now: ChunkSeq[u64],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: Diagnostic
 ) -> u64 eff [Ffi[Crypto]] {
     let n = name_ends.len();
     if n == 0 || n > MAX_ROLES_LIMIT || doc_ends.len() != n || !tuf_valid_name(in target) {
@@ -7399,9 +7684,8 @@ fn resolve_roles(
     // corrupt download is diagnosed before a bad signature or expiry.
     let mut authorized = true;
     let mut current = true;
-    let mut expiry = ChunkSeq::new[u8]();
-    let mut index = permissions();
-    let mut graph = ChunkSeq::with_capacity[u64](n *% SEARCH_HEADER);
+    let mut expiry = Diagnostic { enabled: diagnostic.enabled, bytes: ChunkSeq::new[u8]() };
+    let mut index = permissions(n);
     for i in 0..n {
         let end = doc_ends.try_get(i).unwrap_or(0);
         if end <= start || end > docs.len() {
@@ -7422,14 +7706,14 @@ fn resolve_roles(
                 in sb,
                 in names[from..to],
                 in doc,
-                at_u64(in nums, META_VERSION_WORD),
+                at_u64(in nums.as_slice(), META_VERSION_WORD),
                 inout diagnostic
             ) {
                 return 0;
             }
         }
         current = current
-            && role_current(in nums, in blob, in now, in TARGETS_EXPIRED, inout expiry);
+            && role_current(in nums, in blob.as_slice(), in now, in TARGETS_EXPIRED, inout expiry);
         if authorized
             && !search_row(
                 in target,
@@ -7440,7 +7724,6 @@ fn resolve_roles(
                 in doc_ends,
                 in nums,
                 in blob,
-                inout graph,
                 inout index
             )
         {
@@ -7452,14 +7735,17 @@ fn resolve_roles(
         return 0;
     }
     if !current {
-        diagnostic.extend(in expiry.as_slice());
+        diagnose_bytes(inout diagnostic, in expiry.bytes.as_slice());
         return 0;
     }
-    if !reachable_names(in index, in graph) {
-        push_str_bytes(inout diagnostic, in "TUF metadata verification: Invalid file permissions");
+    // Compute the candidate before the permission walk repurposes match
+    // flags, but release it only after checking every reachable name.
+    let candidate = search_index(in index.graph, inout index.search);
+    if !reachable_names(inout index) {
+        diagnose(inout diagnostic, in "TUF metadata verification: Invalid file permissions");
         return 0;
     }
-    tuf_find_target(in graph)
+    candidate
 }
 
 const EXPIRY_OK: u64 = 0;

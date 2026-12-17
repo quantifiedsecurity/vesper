@@ -8,7 +8,7 @@ use @vesper/backend-checks::ops::{CALL_DIRECT, CALL_INDIRECT, OP_RETURN};
 use @vesper/backend-checks::report::{raw_finding};
 use @vesper/backend-checks::util::{NONE, contains, filled, g, put, putn, spells, st};
 use self::atomic_calls::{AtomicPolicy, Calls, UNRESOLVED, calls, check_effect};
-use self::atomic_locks::{State, callee, check_order, direct};
+use self::atomic_locks::{LockOrder, State, callee, check_order, direct};
 use self::machine::{CODE_COMPILED};
 
 const ESCAPES: Str = "silicon.irq.guard_or_lock_escapes";
@@ -17,13 +17,13 @@ const RETURN_CALL: Str = "return_call";
 const INDIRECT_RETURN_CALL: Str = "return_call_indirect";
 
 fn indirect(
-    inout ctx: Cx,
+    inout ctx.{names, raw_findings, report.text}: Cx,
     in c: Calls,
     in p: AtomicPolicy,
     in state: State,
     caller: u64,
     inst: u64,
-    inout order: ChunkSeq[u64]
+    inout order: LockOrder
 ) {
     if state.atomic() && g(in c.unresolved, caller) == 1 {
         let at = ctx.report.text.len();
@@ -48,7 +48,7 @@ fn instruction(
     inout state: State,
     caller: u64,
     row: u64,
-    inout order: ChunkSeq[u64]
+    inout order: LockOrder
 ) {
     let inst = iw(in ctx, row, I_ENT);
     let op = iw(in ctx, row, I_OPNAME);
@@ -75,16 +75,16 @@ fn instruction(
 
 // Preserve Cranelift's ascending block-id order even after layout edits.
 fn original(in ctx: Cx, func: u64, b: u64) -> u64 {
-    g(in ctx.original_blocks, wrapping_add(fw(in ctx, func, F_BLOCKS), b))
+    g(in ctx.original_blocks, fw(in ctx, func, F_BLOCKS) +% b)
 }
 
 fn successors(in ctx: Cx, func: u64, row: u64) -> ChunkSeq[u64] {
     let mut result = ChunkSeq::new[u64]();
     let mut at = iw(in ctx, row, I_DESTS);
-    for k in 0..iw(in ctx, row, wrapping_add(I_DESTS, 1)) {
+    for k in 0..iw(in ctx, row, I_DESTS +% 1) {
         let b = pw(in ctx, at);
-        let count = pw(in ctx, wrapping_add(at, 1));
-        at = wrapping_add(at, wrapping_add(DEST_HEADER_WORDS, wrapping_mul(count, DEST_ARG_WORDS)));
+        let count = pw(in ctx, at +% 1);
+        at = at +% (DEST_HEADER_WORDS +% (count *% DEST_ARG_WORDS));
         if !contains(in result, b) {
             let mut pos = result.len();
             result.push(b);
@@ -92,12 +92,12 @@ fn successors(in ctx: Cx, func: u64, row: u64) -> ChunkSeq[u64] {
                 if pos == 0 {
                     break;
                 }
-                let before = g(in result, wrapping_sub(pos, 1));
+                let before = g(in result, pos -% 1);
                 if original(in ctx, func, before) < original(in ctx, func, b) {
                     break;
                 }
                 st(inout result, pos, before);
-                pos = wrapping_sub(pos, 1);
+                pos = pos -% 1;
             }
             st(inout result, pos, b);
         }
@@ -128,7 +128,7 @@ fn entries(blocks: u64) -> Entries {
 }
 
 impl Entries {
-    fn save(inout self, b: u64, in state: State) {
+    fn save(inout self.{count, first, guards, pool, queue}, b: u64, in state: State) {
         st(inout self.guards, b, state.guards);
         st(inout self.first, b, self.pool.len());
         st(inout self.count, b, state.held.len());
@@ -138,10 +138,10 @@ impl Entries {
 
     fn load(in self, b: u64) -> State {
         let start = g(in self.first, b);
-        let end = wrapping_add(start, g(in self.count, b));
+        let end = start +% g(in self.count, b);
         let mut held = ChunkSeq::new[u64]();
         held.extend(in self.pool[start..end]);
-        State { guards: g(in self.guards, b), held: held }
+        State { guards: g(in self.guards, b), held }
     }
 
     fn agrees(in self, b: u64, in state: State) -> bool {
@@ -150,7 +150,7 @@ impl Entries {
         }
         let start = g(in self.first, b);
         for i in 0.. state.held.len() {
-            if g(in self.pool, wrapping_add(start, i)) != g(in state.held, i) {
+            if g(in self.pool, start +% i) != g(in state.held, i) {
                 return false;
             }
         }
@@ -158,7 +158,7 @@ impl Entries {
     }
 }
 
-fn function(inout ctx: Cx, in c: Calls, in p: AtomicPolicy, func: u64, inout order: ChunkSeq[u64]) {
+fn function(inout ctx: Cx, in c: Calls, in p: AtomicPolicy, func: u64, inout order: LockOrder) {
     let caller = fw(in ctx, func, F_NAME);
     let mut data = entries(fw(in ctx, func, F_NBLOCKS));
     let empty = State { guards: 0, held: ChunkSeq::new[u64]() };
@@ -169,14 +169,14 @@ fn function(inout ctx: Cx, in c: Calls, in p: AtomicPolicy, func: u64, inout ord
             break;
         }
         let block = g(in data.queue, head);
-        head = wrapping_add(head, 1);
+        head = head +% 1;
         let mut state = data.load(block);
         let first = block_row(in ctx, func, block, B_INSTS);
-        let end = wrapping_add(first, block_row(in ctx, func, block, B_NINSTS));
+        let end = first +% block_row(in ctx, func, block, B_NINSTS);
         for row in first..end {
             instruction(inout ctx, in c, in p, inout state, caller, row, inout order);
         }
-        let next = successors(in ctx, func, wrapping_sub(end, 1));
+        let next = successors(in ctx, func, end -% 1);
         for b in next.as_slice() {
             if g(in data.guards, b) == NONE {
                 data.save(b, in state);
@@ -208,10 +208,10 @@ pub fn check_atomic(inout ctx: Cx, in p: AtomicPolicy) -> bool {
     for root in p.isr_roots.as_slice() {
         check_effect(inout ctx, in c, in p, root, 0, root, true);
     }
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = LockOrder { pairs: ChunkSeq::new[u64](), roots: ChunkSeq::new[u32]() };
     for i in 0..ctx.fn_count {
         function(inout ctx, in c, in p, i, inout order);
     }
-    check_order(inout ctx, in p, in order);
+    check_order(inout ctx, in p, in order.pairs);
     true
 }

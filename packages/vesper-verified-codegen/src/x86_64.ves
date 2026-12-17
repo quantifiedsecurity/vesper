@@ -51,28 +51,28 @@ const MODRM_RAX_RCX: u8 = 0xc8;
 const ZERO_EXT_IMM_MAX: u64 = 0xffffffff;
 const SIGN_EXT_IMM_MIN: u64 = 0xffffffff80000000;
 
-fn bytes2(inout a: Asm, x: u8, y: u8) {
+fn bytes2(inout a.{code}: Asm, x: u8, y: u8) {
     byte(inout a, x);
     byte(inout a, y);
 }
 
-fn bytes3(inout a: Asm, x: u8, y: u8, z: u8) {
+fn bytes3(inout a.{code}: Asm, x: u8, y: u8, z: u8) {
     byte(inout a, x);
     byte(inout a, y);
     byte(inout a, z);
 }
 
-fn bytes4(inout a: Asm, x: u8, y: u8, z: u8, t: u8) {
+fn bytes4(inout a.{code}: Asm, x: u8, y: u8, z: u8, t: u8) {
     bytes2(inout a, x, y);
     bytes2(inout a, z, t);
 }
 
-fn mem(inout a: Asm, opcode: u8, r: u8, loc: u8, n: u64) {
-    let words = wrapping_mul(n, STACK_WORD_BYTES);
+fn mem(inout a.{code}: Asm, opcode: u8, r: u8, loc: u8, n: u64) {
+    let words = n *% STACK_WORD_BYTES;
     let incoming = loc == L_IN;
     let offset = wrapping_u32(
         if incoming {
-            wrapping_add(INCOMING_OFFSET, words)
+            INCOMING_OFFSET +% words
         } else {
             words
         }
@@ -80,7 +80,7 @@ fn mem(inout a: Asm, opcode: u8, r: u8, loc: u8, n: u64) {
     let short = offset <= DISP8_MAX;
     let mode = if short { MODRM_DISP8 } else { MODRM_DISP32 };
     let base = if incoming { MODRM_RBP } else { MODRM_SIB };
-    bytes3(inout a, REX_W, opcode, mode | wrapping_mul(r, MODRM_REG_STRIDE) | base);
+    bytes3(inout a, REX_W, opcode, mode | (r *% MODRM_REG_STRIDE) | base);
     if !incoming {
         byte(inout a, SIB_RSP);
     }
@@ -122,13 +122,13 @@ pub fn emit(inout a: Asm, in m: M) {
     } else if o == M_IMM {
         if m.n <= ZERO_EXT_IMM_MAX {
             // A write to a 32-bit register clears its upper 32 bits.
-            byte(inout a, wrapping_add(OPCODE_MOV_IMM, m.a));
+            byte(inout a, OPCODE_MOV_IMM +% m.a);
             put_u32(inout a, wrapping_u32(m.n));
         } else if m.n >= SIGN_EXT_IMM_MIN {
             bytes3(inout a, REX_W, OPCODE_MOV_SIGN_EXT_IMM, MODRM_DIRECT_RAX | m.a);
             put_u32(inout a, wrapping_u32(m.n));
         } else {
-            bytes2(inout a, REX_W, wrapping_add(OPCODE_MOV_IMM, m.a));
+            bytes2(inout a, REX_W, OPCODE_MOV_IMM +% m.a);
             put_u64(inout a, m.n);
         }
     } else if o == M_ADD_CHK {
@@ -286,7 +286,7 @@ pub fn emit(inout a: Asm, in m: M) {
         put_u32(inout a, wrapping_u32(HEAP_BASE));
         let opcode: u8 = if o == M_LDH { 139 } else { 137 };
         bytes4(inout a, 73, opcode, 132, 203);
-        put_u32(inout a, wrapping_u32(wrapping_mul(m.n, 8)));
+        put_u32(inout a, wrapping_u32(m.n *% 8));
     } else if o == M_LABEL {
         bind(inout a, m.n);
     } else if o == M_JMP {
@@ -298,7 +298,7 @@ pub fn emit(inout a: Asm, in m: M) {
     } else if o == M_CALL {
         rel(inout a, 232, m.n);
     } else if o == M_ENTER {
-        prologue(inout a, wrapping_u32(wrapping_mul(m.n, STACK_WORD_BYTES)));
+        prologue(inout a, wrapping_u32(m.n *% STACK_WORD_BYTES));
     } else if o == M_LEAVE {
         if a.windows {
             // add rsp, frame; pop rbp; ret
@@ -320,7 +320,7 @@ pub fn emit(inout a: Asm, in m: M) {
 }
 
 // movq xmm0, rax; movq xmm1, rcx
-fn movq_in(inout a: Asm) {
+fn movq_in(inout a.{code}: Asm) {
     bytes4(inout a, 102, 72, 15, 110);
     byte(inout a, 192);
     bytes4(inout a, 102, 72, 15, 110);
@@ -334,28 +334,21 @@ fn movq_in(inout a: Asm) {
 fn prologue(inout a: Asm, n: u32) {
     let start = here(in a);
     byte(inout a, 85);
-    let push_end = wrapping_u8(wrapping_sub(here(in a), start));
+    let push_end = wrapping_u8(here(in a) -% start);
     bytes3(inout a, 72, 137, 229);
     if a.windows {
         let pages = n / 4096;
-        for page in 1..wrapping_add(widen_u64(pages), 1) {
+        for page in 1..(widen_u64(pages) +% 1) {
             bytes3(inout a, 133, 164, 36);
-            put_u32(inout a, wrapping_sub(0, wrapping_u32(wrapping_mul(page, 4096))));
+            put_u32(inout a, 0 -% wrapping_u32(page *% 4096));
         }
     }
     bytes3(inout a, 72, 129, 236);
     put_u32(inout a, n);
     a.frame = n;
     if a.windows {
-        let alloc_end = wrapping_u8(wrapping_sub(here(in a), start));
-        a.prologues.push(Prologue {
-            start: start,
-            push_end: push_end,
-            alloc_end: alloc_end,
-            frame: n,
-            has_end: false,
-            end: 0
-        });
+        let alloc_end = wrapping_u8(here(in a) -% start);
+        a.prologues.push(Prologue { start, push_end, alloc_end, frame: n, has_end: false, end: 0 });
     }
 }
 
@@ -364,7 +357,7 @@ fn call_external(inout a: Asm, name: u8) {
     byte(inout a, 232);
     let at = here(in a);
     put_u32(inout a, 0);
-    a.externals.push(External { at: at, name: name });
+    a.externals.push(External { at, name });
 }
 
 // The Windows C `main`: reserve the result area, call the entry,
@@ -374,7 +367,7 @@ fn call_external(inout a: Asm, name: u8) {
 pub fn start_windows(inout a: Asm, protocol: u8, result_words: u32, entry: u64) -> u64 {
     let main = here(in a);
     let words: u32 = if result_words == 0 { 1 } else { result_words };
-    let area = wrapping_mul(wrapping_add(words, 1) & 4294967294, 8);
+    let area = ((words +% 1) & 4294967294) *% 8;
     prologue(inout a, area);
     rel(inout a, 232, entry);
     if protocol == P_WORDS && result_words > 0 {
@@ -388,7 +381,7 @@ pub fn start_windows(inout a: Asm, protocol: u8, result_words: u32, entry: u64) 
         bytes4(inout a, 72, 137, 193, 72);
         bytes4(inout a, 141, 84, 36, 48);
         bytes2(inout a, 65, 184);
-        put_u32(inout a, wrapping_mul(result_words, 8));
+        put_u32(inout a, result_words *% 8);
         // lea r9, [rsp + 40]; mov qword [rsp + 32], 0
         bytes4(inout a, 76, 141, 76, 36);
         byte(inout a, 40);
@@ -412,7 +405,7 @@ pub fn start_windows(inout a: Asm, protocol: u8, result_words: u32, entry: u64) 
     put_u32(inout a, frame);
     bytes2(inout a, 93, 195);
     let end = here(in a);
-    let last = wrapping_sub(a.prologues.len(), 1);
+    let last = a.prologues.len() -% 1;
     match a.prologues.try_get(last) {
         Option::Some(p) => {
             let ok = a.prologues.try_set(
@@ -423,7 +416,7 @@ pub fn start_windows(inout a: Asm, protocol: u8, result_words: u32, entry: u64) 
                     alloc_end: p.alloc_end,
                     frame: p.frame,
                     has_end: true,
-                    end: end
+                    end
                 }
             );
         },
@@ -433,7 +426,7 @@ pub fn start_windows(inout a: Asm, protocol: u8, result_words: u32, entry: u64) 
         bind(inout a, k);
         // sub rsp, 32; mov ecx, status; call ExitProcess; int3
         bytes4(inout a, 72, 131, 236, 32);
-        bytes4(inout a, 185, wrapping_u8(wrapping_add(k, 101)), 0, 0);
+        bytes4(inout a, 185, wrapping_u8(k +% 101), 0, 0);
         byte(inout a, 0);
         call_external(inout a, EXT_EXIT_PROCESS);
         byte(inout a, 204);
@@ -445,10 +438,10 @@ pub fn start_windows(inout a: Asm, protocol: u8, result_words: u32, entry: u64) 
 // write the result words to stdout, and exit; then the abort exits.
 pub fn start(inout a: Asm, protocol: u8, result_words: u32, entry: u64) {
     let words: u32 = if result_words == 0 { 1 } else { result_words };
-    let area = wrapping_add(words, 1) & 4294967294;
+    let area = (words +% 1) & 4294967294;
     // sub rsp, imm32; call entry
     bytes3(inout a, 72, 129, 236);
-    put_u32(inout a, wrapping_mul(area, 8));
+    put_u32(inout a, area *% 8);
     rel(inout a, 232, entry);
     if protocol == P_WORDS && result_words > 0 {
         // mov eax, 1 (write); mov edi, 1; mov rsi, rsp; mov edx, len; syscall
@@ -456,7 +449,7 @@ pub fn start(inout a: Asm, protocol: u8, result_words: u32, entry: u64) {
         bytes4(inout a, 0, 191, 1, 0);
         bytes4(inout a, 0, 0, 72, 137);
         bytes2(inout a, 230, 186);
-        put_u32(inout a, wrapping_mul(result_words, 8));
+        put_u32(inout a, result_words *% 8);
         bytes2(inout a, 15, 5);
     }
     if protocol == P_EXIT_STATUS && result_words > 0 {
@@ -472,7 +465,7 @@ pub fn start(inout a: Asm, protocol: u8, result_words: u32, entry: u64) {
     for k in 0..4 {
         bind(inout a, k);
         // mov edi, status; mov eax, 60; syscall
-        bytes2(inout a, 191, wrapping_u8(wrapping_add(k, 101)));
+        bytes2(inout a, 191, wrapping_u8(k +% 101));
         bytes3(inout a, 0, 0, 0);
         bytes4(inout a, 184, 60, 0, 0);
         bytes3(inout a, 0, 15, 5);

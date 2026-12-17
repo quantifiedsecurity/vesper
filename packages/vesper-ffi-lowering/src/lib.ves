@@ -23,7 +23,7 @@
 // - cpu.ves: the machine code of `@vesper-std/cpu`'s functions
 //   (src/ffi_lowering/cpu.rs), with its entry `ffi_cpu_code`.
 
-use self::cpu::{ARCH_NONE, code_for, cpu_function, has_prefix};
+use self::cpu::{ARCH_NONE, cpu_words, cpu_function, has_prefix};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -360,6 +360,10 @@ pub struct S {
     consts: ChunkSeq[ConstRow],
     type_nodes: ChunkSeq[Tn],
     type_args: ChunkSeq[u32],
+    pending_args: ChunkSeq[u32],
+    sorted_ids: ChunkSeq[u32],
+    work_words: ChunkSeq[u64],
+    cpu_bytes: ChunkSeq[u8],
     gen_structs: ChunkSeq[Gs],
     gen_fields: ChunkSeq[Gf],
     gen_enums: ChunkSeq[Ge],
@@ -388,22 +392,22 @@ fn n32(x: u64) -> u32 {
 }
 
 fn inc(x: u64) -> u64 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 fn add(a: u64, b: u64) -> u64 {
-    wrapping_add(a, b)
+    a +% b
 }
 
-fn u32_at(in seq: ChunkSeq[u32], i: u64) -> u32 {
+fn u32_at(in seq: Slice[u32], i: u64) -> u32 {
     seq.try_get(i).unwrap_or(NONE)
 }
 
-fn u64_at(in seq: ChunkSeq[u64], i: u64) -> u64 {
+fn u64_at(in seq: Slice[u64], i: u64) -> u64 {
     seq.try_get(i).unwrap_or(0)
 }
 
-fn u8_at(in seq: ChunkSeq[u8], i: u64) -> u8 {
+fn u8_at(in seq: Slice[u8], i: u64) -> u8 {
     seq.try_get(i).unwrap_or(0)
 }
 
@@ -436,6 +440,10 @@ pub fn s_new() -> S {
         consts: ChunkSeq::new[ConstRow](),
         type_nodes: ChunkSeq::new[Tn](),
         type_args: ChunkSeq::new[u32](),
+        pending_args: ChunkSeq::new[u32](),
+        sorted_ids: ChunkSeq::new[u32](),
+        work_words: ChunkSeq::new[u64](),
+        cpu_bytes: ChunkSeq::new[u8](),
         gen_structs: ChunkSeq::new[Gs](),
         gen_fields: ChunkSeq::new[Gf](),
         gen_enums: ChunkSeq::new[Ge](),
@@ -475,31 +483,47 @@ pub fn s_new() -> S {
 }
 
 impl S {
+    // Sorting borrows the symbol table, so detach the scratch IDs until
+    // the caller has finished walking them.
+    fn take_ids(inout self.{sorted_ids}) -> ChunkSeq[u32] {
+        let mut ids = ChunkSeq::new[u32]();
+        swap(inout ids, inout self.sorted_ids);
+        ids.clear();
+        ids
+    }
+
+    fn take_words(inout self.{work_words}) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        swap(inout words, inout self.work_words);
+        words.clear();
+        words
+    }
+
     // ----- names -----
 
     pub fn start(in self, sym: u32) -> u64 {
-        u64_at(in self.starts, w(sym))
+        u64_at(in self.starts.as_slice(), w(sym))
     }
 
     pub fn end(in self, sym: u32) -> u64 {
-        u64_at(in self.starts, inc(w(sym)))
+        u64_at(in self.starts.as_slice(), inc(w(sym)))
     }
 
     pub fn size(in self, sym: u32) -> u64 {
-        wrapping_sub(self.end(sym), self.start(sym))
+        self.end(sym) -% self.start(sym)
     }
 
     pub fn spells(in self, sym: u32, in bytes: Slice[u8]) -> bool {
         let lo = self.start(sym);
         let hi = self.end(sym);
-        if wrapping_sub(hi, lo) != bytes.len() {
+        if (hi -% lo) != bytes.len() {
             return false;
         }
         self.text[lo..hi].eq(in bytes)
     }
 
     pub fn intern(inout self, in bytes: Slice[u8]) -> u32 {
-        let n = wrapping_sub(self.starts.len(), 1);
+        let n = self.starts.len() -% 1;
         for i in 0..n {
             if self.spells(n32(i), in bytes) {
                 return n32(i);
@@ -512,10 +536,10 @@ impl S {
 
     // The symbol of the bytes `self.out[from..]`, which it then drops.
     pub fn intern_tail(inout self, from: u64) -> u32 {
-        let n = wrapping_sub(self.r#out.len(), from);
+        let n = self.r#out.len() -% from;
         let mut tail = ChunkSeq::with_capacity[u8](n);
         for i in from..self.r#out.len() {
-            tail.push(u8_at(in self.r#out, i));
+            tail.push(u8_at(in self.r#out.as_slice(), i));
         }
         self.r#out.truncate(from);
         self.intern(in tail[0..n])
@@ -531,7 +555,7 @@ impl S {
         self.text[left_start..self.end(left)].cmp(in self.text[right_start..self.end(right)])
     }
 
-    pub fn put(inout self, in text: Str) {
+    pub fn put(inout self.{r#out}, in text: Str) {
         self.r#out.extend(in text.as_bytes());
     }
 
@@ -539,7 +563,7 @@ impl S {
         let lo = self.start(sym);
         let hi = self.end(sym);
         for i in lo..hi {
-            self.r#out.push(u8_at(in self.text, i));
+            self.r#out.push(u8_at(in self.text.as_slice(), i));
         }
     }
 
@@ -549,7 +573,7 @@ impl S {
         let lo = self.start(sym);
         let hi = self.end(sym);
         for i in lo..hi {
-            let byte = u8_at(in self.text, i);
+            let byte = u8_at(in self.text.as_slice(), i);
             if byte < Ascii::Space
                 || byte > Ascii::Tilde
                 || byte == Ascii::Quote
@@ -570,14 +594,14 @@ impl S {
         if value >= 10 {
             self.put_u64(value / 10);
         }
-        self.r#out.push(wrapping_u8(wrapping_add(value % 10, widen_u64(Ascii::Digit0))));
+        self.r#out.push(wrapping_u8((value % 10) +% widen_u64(Ascii::Digit0)));
     }
 
-    pub fn nl(inout self) {
+    pub fn nl(inout self.{r#out}) {
         self.r#out.push(Ascii::LineFeed);
     }
 
-    pub fn indent(inout self, depth: u64) {
+    pub fn indent(inout self.{r#out}, depth: u64) {
         for i in 0..depth {
             self.r#out.push(Ascii::Space);
         }
@@ -748,54 +772,55 @@ impl S {
     }
 
     pub fn targ(in self, i: u64) -> u32 {
-        u32_at(in self.type_args, i)
+        u32_at(in self.type_args.as_slice(), i)
     }
 
     // ----- types -----
 
-    pub fn ty_named(inout self, name: u32, in args: ChunkSeq[u32]) -> u32 {
-        let arg_start = self.type_args.len();
-        for i in 0..args.len() {
-            self.type_args.push(u32_at(in args, i));
-        }
+    // Commit a contiguous run of argument IDs once all child types exist.
+    fn finish_type(inout self.{type_args, type_nodes}, kind: u8, name: u32, start: u64) -> u32 {
         let ty = n32(self.type_nodes.len());
-        self.type_nodes.push(Tn { kind: TK_NAMED, name: name, a: arg_start, n: args.len() });
+        self.type_nodes.push(Tn { kind, name, a: start, n: self.type_args.len() -% start });
         ty
     }
 
-    pub fn ty_name(inout self, name: u32) -> u32 {
-        let none = ChunkSeq::new[u32]();
-        self.ty_named(name, in none)
+    pub fn ty_named(inout self.{type_args, type_nodes}, name: u32, in args: ChunkSeq[u32]) -> u32 {
+        let start = self.type_args.len();
+        self.type_args.extend(in args.as_slice());
+        self.finish_type(TK_NAMED, name, start)
     }
 
-    pub fn ty_app1(inout self, name: u32, arg: u32) -> u32 {
-        let mut args = ChunkSeq::new[u32]();
-        args.push(arg);
-        self.ty_named(name, in args)
+    pub fn ty_name(inout self.{type_args, type_nodes}, name: u32) -> u32 {
+        let start = self.type_args.len();
+        self.finish_type(TK_NAMED, name, start)
     }
 
-    pub fn ty_app2(inout self, name: u32, first: u32, second: u32) -> u32 {
-        let mut args = ChunkSeq::new[u32]();
-        args.push(first);
-        args.push(second);
-        self.ty_named(name, in args)
+    pub fn ty_app1(inout self.{type_args, type_nodes}, name: u32, arg: u32) -> u32 {
+        let start = self.type_args.len();
+        self.type_args.push(arg);
+        self.finish_type(TK_NAMED, name, start)
     }
 
-    pub fn ty_tuple(inout self, in args: ChunkSeq[u32]) -> u32 {
-        let ty = self.ty_named(NONE, in args);
-        let mut node = self.tn(ty);
-        node.kind = TK_TUPLE;
-        self.type_nodes.try_set(w(ty), node);
-        ty
+    pub fn ty_app2(inout self.{type_args, type_nodes}, name: u32, first: u32, second: u32) -> u32 {
+        let start = self.type_args.len();
+        self.type_args.push(first);
+        self.type_args.push(second);
+        self.finish_type(TK_NAMED, name, start)
+    }
+
+    pub fn ty_tuple(inout self.{type_args, type_nodes}, in args: ChunkSeq[u32]) -> u32 {
+        let start = self.type_args.len();
+        self.type_args.extend(in args.as_slice());
+        self.finish_type(TK_TUPLE, NONE, start)
     }
 
     // `(t, t, ..)` of `n` elements.
-    pub fn ty_repeat(inout self, elem: u32, n: u64) -> u32 {
-        let mut args = ChunkSeq::with_capacity[u32](n);
+    pub fn ty_repeat(inout self.{type_args, type_nodes}, elem: u32, n: u64) -> u32 {
+        let start = self.type_args.len();
         for i in 0..n {
-            args.push(elem);
+            self.type_args.push(elem);
         }
-        self.ty_tuple(in args)
+        self.finish_type(TK_TUPLE, NONE, start)
     }
 
     pub fn ty_eq(in self, left: u32, right: u32) -> bool {
@@ -850,7 +875,7 @@ impl S {
         if node.kind == TK_FN {
             self.put(in "T fn mode=copy");
             self.nl();
-            let param_count = wrapping_sub(node.n, 1);
+            let param_count = node.n -% 1;
             for i in 0..param_count {
                 self.indent(inc(depth));
                 self.put(in "P pass=");
@@ -913,9 +938,9 @@ impl S {
 
 fn hex(digit: u8) -> u8 {
     if digit < 10 {
-        wrapping_add(digit, Ascii::Digit0)
+        digit +% Ascii::Digit0
     } else {
-        wrapping_add(digit, LOWER_HEX_DIGIT_OFFSET)
+        digit +% LOWER_HEX_DIGIT_OFFSET
     }
 }
 
@@ -928,14 +953,14 @@ pub struct Reader {
 
 impl Reader {
     // A little-endian input word.
-    pub fn word(inout self, in bytes: Slice[u8]) -> u64 {
+    pub fn word(inout self.{pos}, in bytes: Slice[u8]) -> u64 {
         let value = bytes.try_read_u64_le(self.pos).unwrap_or(0);
         self.pos = add(self.pos, 8);
         value
     }
 
     // An input string: its length word, then its bytes; returns (a, b).
-    pub fn text(inout self, in bytes: Slice[u8]) -> (u64, u64) {
+    pub fn text(inout self.{pos}, in bytes: Slice[u8]) -> (u64, u64) {
         let len = self.word(in bytes);
         let start = self.pos;
         self.pos = add(start, len);
@@ -943,7 +968,7 @@ impl Reader {
     }
 
     // A canonical field: a u32 length, then its bytes.
-    pub fn field(inout self, in bytes: Slice[u8]) -> (u64, u64) {
+    pub fn field(inout self.{pos}, in bytes: Slice[u8]) -> (u64, u64) {
         let len = match bytes.try_read_u32_le(self.pos) {
             Option::Some(x) => widen_u64(x),
             Option::None => 0,
@@ -954,7 +979,7 @@ impl Reader {
     }
 
     // A canonical count or other 8-byte field.
-    pub fn count(inout self, in bytes: Slice[u8]) -> u64 {
+    pub fn count(inout self.{pos}, in bytes: Slice[u8]) -> u64 {
         let (start, end) = self.field(in bytes);
         bytes.try_read_u64_le(start).unwrap_or(0)
     }
@@ -964,12 +989,12 @@ impl Reader {
     }
 }
 
-fn field_sym(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> u32 {
+fn field_sym(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -> u32 {
     let (start, end) = reader.field(in bytes);
     state.intern(in bytes[start..end])
 }
 
-fn text_sym(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> u32 {
+fn text_sym(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -> u32 {
     let (start, end) = reader.text(in bytes);
     state.intern(in bytes[start..end])
 }
@@ -982,7 +1007,7 @@ fn peek_is(in reader: Reader, in bytes: Slice[u8], in text: Str) -> bool {
     let mut probe = Reader { pos: reader.pos, stop: reader.stop };
     let (start, end) = probe.field(in bytes);
     let want = text.as_bytes();
-    if wrapping_sub(end, start) != want.len() {
+    if (end -% start) != want.len() {
         return false;
     }
     bytes[start..end].eq(in want)
@@ -990,7 +1015,7 @@ fn peek_is(in reader: Reader, in bytes: Slice[u8], in text: Str) -> bool {
 
 fn field_is(in bytes: Slice[u8], start: u64, end: u64, in text: Str) -> bool {
     let want = text.as_bytes();
-    if wrapping_sub(end, start) != want.len() {
+    if (end -% start) != want.len() {
         return false;
     }
     bytes[start..end].eq(in want)
@@ -1016,7 +1041,7 @@ fn scalar_code(sym: u32) -> u8 {
     }
 }
 
-fn read_value(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> Vt {
+fn read_value(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -> Vt {
     let (tag_start, tag_end) = reader.field(in bytes);
     let mut value_ty = vt_unit();
     if field_is(in bytes, tag_start, tag_end, in "unit") {
@@ -1071,7 +1096,12 @@ fn read_value(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> Vt {
 }
 
 // A pointee or slice element: `scalar NAME` or `wire-struct NAME`.
-fn read_pointee(inout reader: Reader, in bytes: Slice[u8], inout state: S, inout param: Par) {
+fn read_pointee(
+    inout reader.{pos}: Reader,
+    in bytes: Slice[u8],
+    inout state: S,
+    inout param.{elem_is_struct, elem_scalar, type_name}: Par
+) {
     let (kind_start, kind_end) = reader.field(in bytes);
     let name = field_sym(inout reader, in bytes, inout state);
     if field_is(in bytes, kind_start, kind_end, in "scalar") {
@@ -1082,10 +1112,10 @@ fn read_pointee(inout reader: Reader, in bytes: Slice[u8], inout state: S, inout
     }
 }
 
-fn read_param(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> Par {
+fn read_param(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -> Par {
     let name = field_sym(inout reader, in bytes, inout state);
     let mut param = Par {
-        name: name,
+        name,
         tag: P_CSTR,
         value_ty: vt_unit(),
         access: A_IN,
@@ -1184,18 +1214,18 @@ fn read_function(
         link = field_sym(inout reader, in bytes, inout state);
     }
     state.funs.push(Fun {
-        sym: sym,
-        param_start: param_start,
-        param_count: param_count,
-        result: result,
-        errno: errno,
-        has_variadic: has_variadic,
-        variadic_first: variadic_first,
-        lib: lib,
-        indirect: indirect,
-        link: link,
-        mapped: mapped,
-        mapping_length: mapping_length
+        sym,
+        param_start,
+        param_count,
+        result,
+        errno,
+        has_variadic,
+        variadic_first,
+        lib,
+        indirect,
+        link,
+        mapped,
+        mapping_length
     });
 }
 
@@ -1208,12 +1238,12 @@ fn sort_fun_rows(inout state: S, first: u64, n: u64) {
             if j == 0 {
                 break;
             }
-            let prev = state.fun(add(first, wrapping_sub(j, 1)));
+            let prev = state.fun(add(first, j -% 1));
             if state.name_cmp(prev.sym, key.sym) <= 0 {
                 break;
             }
             state.funs.try_set(add(first, j), prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         state.funs.try_set(add(first, j), key);
     }
@@ -1229,10 +1259,7 @@ fn parse_const_int(in bytes: Slice[u8], start: u64, end: u64) -> (bool, u64) {
             break;
         }
         let digit = bytes.try_get(i).unwrap_or(Ascii::Digit0);
-        magnitude = wrapping_add(
-            wrapping_mul(magnitude, 10),
-            widen_u64(wrapping_sub(digit, Ascii::Digit0))
-        );
+        magnitude = (magnitude *% 10) +% widen_u64(digit -% Ascii::Digit0);
         i = inc(i);
     }
     (neg, magnitude)
@@ -1276,12 +1303,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
             state.variant_names.push(variant_name);
             state.variant_values.push(reader.count(in bytes));
         }
-        state.enums.push(EnumRow {
-            name: enum_name,
-            scalar: scalar,
-            variant_start: variant_start,
-            variant_count: variant_count
-        });
+        state.enums.push(EnumRow { name: enum_name, scalar, variant_start, variant_count });
     }
     let fun_start = state.funs.len();
     let fun_decl_count = reader.count(in bytes);
@@ -1297,7 +1319,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
             read_function(inout reader, in bytes, inout state, lib, true);
         }
     }
-    let fun_count = wrapping_sub(state.funs.len(), fun_start);
+    let fun_count = state.funs.len() -% fun_start;
     sort_fun_rows(inout state, fun_start, fun_count);
     let wire_start = state.wire_structs.len();
     if peek_is(in reader, in bytes, in "wire-structs") {
@@ -1350,16 +1372,10 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
                 }
                 state.wire_fields.push(field);
             }
-            state.wire_structs.push(Ws {
-                name: wire_name,
-                size: size,
-                align: align,
-                field_start: field_start,
-                field_count: field_count
-            });
+            state.wire_structs.push(Ws { name: wire_name, size, align, field_start, field_count });
         }
     }
-    let wire_count = wrapping_sub(state.wire_structs.len(), wire_start);
+    let wire_count = state.wire_structs.len() -% wire_start;
     // Offsets: fields are packed in order (a wire struct has no implicit
     // padding); a nested struct's size is its own declaration's.
     for i in 0..wire_count {
@@ -1410,7 +1426,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
         // included, in name order: empty unless a mapping.
         if peek_is(in reader, in bytes, in "mappings") {
             let marker3 = reader.field(in bytes);
-            let mut names = ChunkSeq::new[u32]();
+            let mut names = state.take_ids();
             for i in 0..extern_count {
                 names.push(state.xt(add(extern_start, i)).name);
             }
@@ -1425,7 +1441,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
                 let (lo, hi) = reader.field(in bytes);
                 if lo != hi {
                     let element = state.intern(in bytes[lo..hi]);
-                    let name = u32_at(in names, i);
+                    let name = u32_at(in names.as_slice(), i);
                     for j in 0..extern_count {
                         let mut ext_type = state.xt(add(extern_start, j));
                         if ext_type.name == name {
@@ -1435,6 +1451,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
                     }
                 }
             }
+            state.sorted_ids = names;
         }
     }
     // Each callback declares a copyable handle type of its name.
@@ -1455,27 +1472,25 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
             let const_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
             let (value_start, value_end) = reader.field(in bytes);
             let (neg, value) = parse_const_int(in bytes, value_start, value_end);
-            state
-                .consts
-                .push(ConstRow { name: const_name, scalar: const_scalar, neg: neg, value: value });
+            state.consts.push(ConstRow { name: const_name, scalar: const_scalar, neg, value });
         }
     }
     state.libs.push(Lib {
-        name: name,
-        handler: handler,
-        archive: archive,
-        digest: digest,
-        triple: triple,
-        enum_start: enum_start,
-        enum_count: enum_count,
-        fun_start: fun_start,
-        fun_count: fun_count,
-        wire_start: wire_start,
-        wire_count: wire_count,
-        extern_start: extern_start,
-        extern_count: wrapping_sub(state.extern_types.len(), extern_start),
-        const_start: const_start,
-        const_count: wrapping_sub(state.consts.len(), const_start)
+        name,
+        handler,
+        archive,
+        digest,
+        triple,
+        enum_start,
+        enum_count,
+        fun_start,
+        fun_count,
+        wire_start,
+        wire_count,
+        extern_start,
+        extern_count: state.extern_types.len() -% extern_start,
+        const_start,
+        const_count: state.consts.len() -% const_start
     });
 }
 
@@ -1541,11 +1556,7 @@ fn field_integer(inout state: S, bits: u64, signed: bool) -> u32 {
         state.put(in " has no source carrier");
         return NONE;
     };
-    if signed {
-        sym8(wrapping_add(base, 1))
-    } else {
-        sym8(base)
-    }
+    if signed { sym8(base +% 1) } else { sym8(base) }
 }
 
 // `struct_adt` of wire struct row `row`: a new generated struct (not yet
@@ -1588,7 +1599,7 @@ fn struct_adt(inout state: S, lib: u64, row: u64, depth: u64) -> Gs {
             ty = state.ty_name(field.struct_name);
         }
         if field.kind != F_PAD {
-            fields.push(Gf { name: field.name, ty: ty });
+            fields.push(Gf { name: field.name, ty });
         }
     }
     adt.field_start = state.gen_fields.len();
@@ -1629,8 +1640,8 @@ fn enum_eq(in state: S, left: u64, right: u64) -> bool {
         return false;
     }
     for i in 0..left_enum.variant_count {
-        if u32_at(in state.variant_names, add(left_enum.variant_start, i))
-            != u32_at(in state.variant_names, add(right_enum.variant_start, i))
+        if u32_at(in state.variant_names.as_slice(), add(left_enum.variant_start, i))
+            != u32_at(in state.variant_names.as_slice(), add(right_enum.variant_start, i))
         {
             return false;
         }
@@ -1668,12 +1679,12 @@ fn duplicate(inout state: S, name: u32) -> Err {
 pub fn generate(inout state: S) -> Err {
     for li in 0.. state.libs.len() {
         let lib_row = state.lib(li);
-        let mut layouts = ChunkSeq::new[u64]();
+        let mut layouts = state.take_words();
         for i in 0..lib_row.wire_count {
             collect_structs(in state, li, add(lib_row.wire_start, i), inout layouts, 0);
         }
         for i in 0..layouts.len() {
-            let row = u64_at(in layouts, i);
+            let row = u64_at(in layouts.as_slice(), i);
             let adt = struct_adt(inout state, li, row, 0);
             let at = find_gs(in state, adt.name);
             if at == NONE64 {
@@ -1682,12 +1693,13 @@ pub fn generate(inout state: S) -> Err {
                 return duplicate(inout state, adt.name);
             }
         }
+        state.work_words = layouts;
         for i in 0..lib_row.enum_count {
             let row = add(lib_row.enum_start, i);
             let name = state.enum_row(row).name;
             let at = find_ge(in state, name);
             if at == NONE64 {
-                state.gen_enums.push(Ge { name: name, row: row });
+                state.gen_enums.push(Ge { name, row });
             } else if !enum_eq(in state, state.ge(at).row, row) {
                 return duplicate(inout state, name);
             }
@@ -1792,30 +1804,38 @@ fn callback_type(inout state: S, lib: u64, name: u32) -> u32 {
         return NONE;
     }
     let func = state.fun(fi);
-    let mut args = ChunkSeq::new[u32]();
+    // Callback arguments and results are leaves, so creating their type
+    // nodes never appends a nested argument list.
+    let start = state.type_args.len();
     let mut ok = true;
     for j in 1..func.param_count {
         let param = state.par(add(func.param_start, j));
         if param.tag == P_VALUE && param.value_ty.tag == VT_SCALAR {
-            args.push(state.ty_name(sym8(param.value_ty.scalar)));
+            let ty = state.ty_name(sym8(param.value_ty.scalar));
+            state.type_args.push(ty);
         } else if param.tag == P_VALUE && param.value_ty.tag == VT_FLOAT {
-            args.push(state.ty_name(param.value_ty.name));
+            let ty = state.ty_name(param.value_ty.name);
+            state.type_args.push(ty);
         } else {
             ok = false;
         }
     }
     let result_vt = func.result;
     if result_vt.tag == VT_UNIT {
-        let none = ChunkSeq::new[u32]();
-        args.push(state.ty_tuple(in none));
+        let empty = state.type_args.len();
+        let ty = state.finish_type(TK_TUPLE, NONE, empty);
+        state.type_args.push(ty);
     } else if result_vt.tag == VT_SCALAR {
-        args.push(state.ty_name(sym8(result_vt.scalar)));
+        let ty = state.ty_name(sym8(result_vt.scalar));
+        state.type_args.push(ty);
     } else if result_vt.tag == VT_FLOAT {
-        args.push(state.ty_name(result_vt.name));
+        let ty = state.ty_name(result_vt.name);
+        state.type_args.push(ty);
     } else {
         ok = false;
     }
     if !ok || func.errno {
+        state.type_args.truncate(start);
         state.put(in "C calls a Vesper function of callback type ");
         state.put_name(name);
         state.put(
@@ -1827,11 +1847,7 @@ fn callback_type(inout state: S, lib: u64, name: u32) -> u32 {
     for j in 1..func.param_count {
         state.fn_passes.push(PASS_IN);
     }
-    let fn_ty = state.ty_named(n32(passes), in args);
-    let mut node = state.tn(fn_ty);
-    node.kind = TK_FN;
-    state.type_nodes.try_set(w(fn_ty), node);
-    fn_ty
+    state.finish_type(TK_FN, n32(passes), start)
 }
 
 // `Generated::compute_shape` of function row `fi`.
@@ -1978,10 +1994,10 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
     // `wrap_result`.
     if func.errno {
         let u32_ty = state.ty_name(sym8(SC_U32));
-        let mut pair = ChunkSeq::new[u32]();
-        pair.push(result);
-        pair.push(u32_ty);
-        result = state.ty_tuple(in pair);
+        let start = state.type_args.len();
+        state.type_args.push(result);
+        state.type_args.push(u32_ty);
+        result = state.finish_type(TK_TUPLE, NONE, start);
     }
     if takes_cstr(in state, fi) {
         let invalid_ty = state.ty_name(S_INVALID);
@@ -1994,7 +2010,7 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             Option::None => {},
         }
     }
-    Sh { ok: true, err: NONE, param_start: param_start, param_count: params.len(), result: result }
+    Sh { ok: true, err: NONE, param_start, param_count: params.len(), result }
 }
 
 fn takes_cstr(in state: S, fi: u64) -> bool {
@@ -2025,18 +2041,18 @@ pub fn slice_count(in state: S, shape: Sh) -> u64 {
 fn sort_by_name(in state: S, inout xs: ChunkSeq[u32]) {
     let n = xs.len();
     for i in 1..n {
-        let key = u32_at(in xs, i);
+        let key = u32_at(in xs.as_slice(), i);
         let mut j = i;
         loop {
             if j == 0 {
                 break;
             }
-            let prev = u32_at(in xs, wrapping_sub(j, 1));
+            let prev = u32_at(in xs.as_slice(), j -% 1);
             if state.name_cmp(prev, key) <= 0 {
                 break;
             }
             xs.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         xs.try_set(j, key);
     }
@@ -2075,7 +2091,7 @@ pub fn sorted_handle_names(in state: S) -> ChunkSeq[u32] {
 
 // ----- `append` ---------------------------------------------------------------
 
-fn put_mode(inout state: S, linear: bool, affine: bool) {
+fn put_mode(inout state.{r#out}: S, linear: bool, affine: bool) {
     if linear {
         state.put(in "linear");
     } else if affine {
@@ -2085,7 +2101,7 @@ fn put_mode(inout state: S, linear: bool, affine: bool) {
     }
 }
 
-fn put_pass(inout state: S, pass: u8) {
+fn put_pass(inout state.{r#out}: S, pass: u8) {
     if pass == PASS_IN {
         state.put(in "in");
     } else if pass == PASS_INOUT {
@@ -2146,7 +2162,7 @@ pub copy struct Inst {
 pub fn append(inout state: S, pass2: bool, in insts: ChunkSeq[Inst], in lens: ChunkSeq[u64]) {
     let structs = sorted_struct_rows(in state);
     for i in 0..structs.len() {
-        let adt = state.gs(find_gs(in state, u32_at(in structs, i)));
+        let adt = state.gs(find_gs(in state, u32_at(in structs.as_slice(), i)));
         adt_head(inout state, adt.name, false, false, false);
         variant_line(inout state, adt.name, true);
         for j in 0..adt.field_count {
@@ -2156,19 +2172,19 @@ pub fn append(inout state: S, pass2: bool, in insts: ChunkSeq[Inst], in lens: Ch
     }
     let enums = sorted_enum_names(in state);
     for i in 0..enums.len() {
-        let row = state.enum_row(state.ge(find_ge(in state, u32_at(in enums, i))).row);
+        let row = state.enum_row(state.ge(find_ge(in state, u32_at(in enums.as_slice(), i))).row);
         adt_head(inout state, row.name, false, false, true);
         for j in 0..row.variant_count {
             variant_line(
                 inout state,
-                u32_at(in state.variant_names, add(row.variant_start, j)),
+                u32_at(in state.variant_names.as_slice(), add(row.variant_start, j)),
                 false
             );
         }
     }
     let handles = sorted_handle_names(in state);
     for i in 0..handles.len() {
-        let handle = state.gh(find_gh(in state, u32_at(in handles, i)));
+        let handle = state.gh(find_gh(in state, u32_at(in handles.as_slice(), i)));
         if handle.mapping != NONE {
             // A mapping is viewed in place through a sequence over the
             // foreign memory.
@@ -2229,13 +2245,13 @@ pub fn append(inout state: S, pass2: bool, in insts: ChunkSeq[Inst], in lens: Ch
         state.put_name(lib_row.name);
         state.put(in "\" linear=1 @0..0");
         state.nl();
-        let mut syms = ChunkSeq::new[u32]();
+        let mut syms = state.take_ids();
         for i in 0..lib_row.fun_count {
             syms.push(n32(add(lib_row.fun_start, i)));
         }
         sort_funs(in state, inout syms);
         for i in 0..syms.len() {
-            let fi = w(u32_at(in syms, i));
+            let fi = w(u32_at(in syms.as_slice(), i));
             let func = state.fun(fi);
             let sh = state.sh(fi);
             if !sh.ok {
@@ -2257,6 +2273,7 @@ pub fn append(inout state: S, pass2: bool, in insts: ChunkSeq[Inst], in lens: Ch
                 }
             }
         }
+        state.sorted_ids = syms;
     }
     let mut next_span: u64 = 1;
     for li in 0.. state.libs.len() {
@@ -2301,18 +2318,18 @@ pub fn append(inout state: S, pass2: bool, in insts: ChunkSeq[Inst], in lens: Ch
 pub fn sort_funs(in state: S, inout xs: ChunkSeq[u32]) {
     let n = xs.len();
     for i in 1..n {
-        let key = u32_at(in xs, i);
+        let key = u32_at(in xs.as_slice(), i);
         let mut j = i;
         loop {
             if j == 0 {
                 break;
             }
-            let prev = u32_at(in xs, wrapping_sub(j, 1));
+            let prev = u32_at(in xs.as_slice(), j -% 1);
             if state.name_cmp(state.fun(w(prev)).sym, state.fun(w(key)).sym) <= 0 {
                 break;
             }
             xs.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         xs.try_set(j, key);
     }
@@ -2335,7 +2352,7 @@ pub fn put_op_name(
         if i > 0 {
             state.put(in "_");
         }
-        let len = u64_at(in lens, add(len_start, i));
+        let len = u64_at(in lens.as_slice(), add(len_start, i));
         if len == NONE64 {
             state.put(in "s");
         } else {
@@ -2382,7 +2399,7 @@ fn op_decl(
             let param_ty = state.ty_name(S_OPEN);
             state.dump_ty(param_ty, 4);
         } else {
-            let len = u64_at(in lens, add(len_start, slice_index));
+            let len = u64_at(in lens.as_slice(), add(len_start, slice_index));
             slice_index = inc(slice_index);
             let mut param_ty = if len == NONE64 {
                 state.ty_app1(S_SLICE, shape_param.ty)
@@ -2406,7 +2423,7 @@ fn op_decl(
 
 // ----- shapes -----------------------------------------------------------------
 
-fn put_bit(inout state: S, bit: bool) {
+fn put_bit(inout state.{r#out}: S, bit: bool) {
     if bit {
         state.r#out.push(Ascii::Digit1);
     } else {
@@ -2484,7 +2501,7 @@ fn put_err(inout state: S, err: Err) {
 }
 
 fn err_at(kind: u8, msg: u32, has_span: bool, start: u64, end: u64) -> Err {
-    Err { kind: kind, msg: msg, has_span: has_span, start: start, end: end }
+    Err { kind, msg, has_span, start, end }
 }
 
 // ----- imports whose checks are not ported ------------------------------------
@@ -2508,18 +2525,15 @@ pub const UNPORTED_PINNED: u64 = 1;
 pub const UNPORTED_CALLBACK: u64 = 2;
 pub const UNPORTED_DROP: u64 = 3;
 
-// What an import needs that the port does not check yet, or `UNPORTED_NONE`: a
-// pinned buffer (`buffers::check` reads the expression types), a callback
-// parameter (the retained-function thread check, E0832) or a handle with a drop
-// import (`drops::check_rows`). A call through a C function pointer needs
-// nothing more here: only an isolated library refuses it (E0835), and a
-// `check` loads its libraries direct.
+// Native replay does not run the ordinary Bridge rewrite, so it cannot
+// prove that callback targets are plain functions (E0831) or thread-safe
+// when retained (E0832).
 pub fn unported_check(in state: S) -> u64 {
     if state.pinned {
         return UNPORTED_PINNED;
     }
-    for i in 0.. state.params.len() {
-        if state.par(i).tag == P_FUNCTION {
+    for p in state.params.as_slice() {
+        if p.tag == P_FUNCTION {
             return UNPORTED_CALLBACK;
         }
     }
@@ -2582,7 +2596,7 @@ fn generated_names(in state: S) -> ChunkSeq[u32] {
         let name = state.ge(i).name;
         let mut seen = false;
         for j in 0..names.len() {
-            if u32_at(in names, j) == name {
+            if u32_at(in names.as_slice(), j) == name {
                 seen = true;
             }
         }
@@ -2599,7 +2613,7 @@ fn generated_names(in state: S) -> ChunkSeq[u32] {
     if state.invalid {
         let mut seen = false;
         for j in 0..names.len() {
-            if u32_at(in names, j) == S_INVALID {
+            if u32_at(in names.as_slice(), j) == S_INVALID {
                 seen = true;
             }
         }
@@ -2615,7 +2629,7 @@ fn generated_names(in state: S) -> ChunkSeq[u32] {
 pub fn check_collisions(inout state: S, in items: ChunkSeq[Item]) -> Err {
     let generated = generated_names(in state);
     for i in 0..generated.len() {
-        let name = u32_at(in generated, i);
+        let name = u32_at(in generated.as_slice(), i);
         if is_reserved(in state, name) {
             let mark = state.r#out.len();
             state.put(in "'");
@@ -2638,7 +2652,7 @@ pub fn check_collisions(inout state: S, in items: ChunkSeq[Item]) -> Err {
         };
         let mut hit = is_library(in state, item.name);
         for j in 0..generated.len() {
-            if u32_at(in generated, j) == item.name {
+            if u32_at(in generated.as_slice(), j) == item.name {
                 hit = true;
             }
         }
@@ -2660,13 +2674,13 @@ pub fn check_collisions(inout state: S, in items: ChunkSeq[Item]) -> Err {
 
 // ----- `demangle` -------------------------------------------------------------
 
-fn find_at(in hay: ChunkSeq[u8], in needle: ChunkSeq[u8], from: u64) -> u64 {
+fn find_at(in hay: Slice[u8], in needle: Slice[u8], from: u64) -> u64 {
     let needle_len = needle.len();
     let hay_len = hay.len();
     if needle_len > hay_len {
         return NONE64;
     }
-    let last = wrapping_sub(hay_len, needle_len);
+    let last = hay_len -% needle_len;
     let mut i = from;
     loop {
         if i > last {
@@ -2695,20 +2709,20 @@ fn is_digit_byte(byte: u8) -> bool {
 pub fn demangle(inout state: S, msg: u32) -> u32 {
     let mut r#out = ChunkSeq::new[u8]();
     for i in state.start(msg).. state.end(msg) {
-        r#out.push(u8_at(in state.text, i));
+        r#out.push(u8_at(in state.text.as_slice(), i));
     }
     for li in 0.. state.libs.len() {
         let lib_name = state.lib(li).name;
         let mut eff_name = ChunkSeq::new[u8]();
         eff_name.extend(in "Ffi$".as_bytes());
         for i in state.start(lib_name).. state.end(lib_name) {
-            eff_name.push(u8_at(in state.text, i));
+            eff_name.push(u8_at(in state.text.as_slice(), i));
         }
         let mut path = ChunkSeq::new[u8]();
         path.extend(in eff_name[0..eff_name.len()]);
         path.extend(in "::".as_bytes());
         loop {
-            let at = find_at(in r#out, in path, 0);
+            let at = find_at(in r#out.as_slice(), in path.as_slice(), 0);
             if at == NONE64 {
                 break;
             }
@@ -2716,16 +2730,16 @@ pub fn demangle(inout state: S, msg: u32) -> u32 {
             let len = r#out.len();
             let mut symbol_end = sym_start;
             loop {
-                if symbol_end >= len || !is_word_byte(u8_at(in r#out, symbol_end)) {
+                if symbol_end >= len || !is_word_byte(u8_at(in r#out.as_slice(), symbol_end)) {
                     break;
                 }
                 symbol_end = inc(symbol_end);
             }
             let mut end = symbol_end;
-            if symbol_end < len && u8_at(in r#out, symbol_end) == Ascii::Dollar {
+            if symbol_end < len && u8_at(in r#out.as_slice(), symbol_end) == Ascii::Dollar {
                 end = inc(symbol_end);
                 loop {
-                    if end >= len || !is_digit_byte(u8_at(in r#out, end)) {
+                    if end >= len || !is_digit_byte(u8_at(in r#out.as_slice(), end)) {
                         break;
                     }
                     end = inc(end);
@@ -2733,17 +2747,17 @@ pub fn demangle(inout state: S, msg: u32) -> u32 {
             }
             let mut next = ChunkSeq::with_capacity[u8](len);
             for i in 0..at {
-                next.push(u8_at(in r#out, i));
+                next.push(u8_at(in r#out.as_slice(), i));
             }
             for i in state.start(lib_name).. state.end(lib_name) {
-                next.push(u8_at(in state.text, i));
+                next.push(u8_at(in state.text.as_slice(), i));
             }
             next.extend(in "::".as_bytes());
             for i in sym_start..symbol_end {
-                next.push(u8_at(in r#out, i));
+                next.push(u8_at(in r#out.as_slice(), i));
             }
             for i in end..len {
-                next.push(u8_at(in r#out, i));
+                next.push(u8_at(in r#out.as_slice(), i));
             }
             r#out = next;
         }
@@ -2751,22 +2765,22 @@ pub fn demangle(inout state: S, msg: u32) -> u32 {
         let mut next = ChunkSeq::with_capacity[u8](r#out.len());
         let mut i: u64 = 0;
         loop {
-            let at = find_at(in r#out, in eff_name, i);
+            let at = find_at(in r#out.as_slice(), in eff_name.as_slice(), i);
             if at == NONE64 {
                 break;
             }
             for k in i..at {
-                next.push(u8_at(in r#out, k));
+                next.push(u8_at(in r#out.as_slice(), k));
             }
             next.extend(in "Ffi[".as_bytes());
             for k in state.start(lib_name).. state.end(lib_name) {
-                next.push(u8_at(in state.text, k));
+                next.push(u8_at(in state.text.as_slice(), k));
             }
             next.push(Ascii::CloseBracket);
             i = add(at, eff_name.len());
         }
         for k in i..r#out.len() {
-            next.push(u8_at(in r#out, k));
+            next.push(u8_at(in r#out.as_slice(), k));
         }
         r#out = next;
     }
@@ -2883,11 +2897,11 @@ fn triple_arch(in state: S, triple: u32) -> u64 {
     let lo = state.start(triple);
     let hi = state.end(triple);
     for i in lo..hi {
-        if u8_at(in state.text, i) == Ascii::Hyphen {
-            return wrapping_sub(i, lo);
+        if u8_at(in state.text.as_slice(), i) == Ascii::Hyphen {
+            return i -% lo;
         }
     }
-    wrapping_sub(hi, lo)
+    (hi -% lo)
 }
 
 fn sym_contains(in state: S, sym: u32, in text: Str) -> bool {
@@ -2895,10 +2909,10 @@ fn sym_contains(in state: S, sym: u32, in text: Str) -> bool {
     let n = want.len();
     let lo = state.start(sym);
     let hi = state.end(sym);
-    if n > wrapping_sub(hi, lo) {
+    if n > (hi -% lo) {
         return false;
     }
-    for i in lo..inc(wrapping_sub(hi, n)) {
+    for i in lo..inc(hi -% n) {
         if state.text[i..add(i, n)].eq(in want) {
             return true;
         }
@@ -2987,7 +3001,7 @@ pub fn target_refusal(inout state: S, li: u64, target: u32) -> ChunkSeq[u8] {
     state.put(in REFUSAL_SEPARATOR);
     state.put_name(e.msg);
     for i in mark.. state.r#out.len() {
-        text.push(u8_at(in state.r#out, i));
+        text.push(u8_at(in state.r#out.as_slice(), i));
     }
     state.r#out.truncate(mark);
     text
@@ -2998,7 +3012,7 @@ const REFUSAL_TARGET: Str = "TargetMismatch";
 const REFUSAL_ISOLATION: Str = "IsolationUnavailable";
 const REFUSAL_SEPARATOR: Str = ": ";
 
-fn put_handler(inout state: S, handler: u64) {
+fn put_handler(inout state.{r#out}: S, handler: u64) {
     if handler == H_DIRECT {
         state.put(in "direct");
     } else {
@@ -3042,13 +3056,13 @@ pub fn op_plan(inout state: S, target: u32, eff_name: u32, op: u32) {
     let op_start = state.start(op);
     let mut cut = state.end(op);
     for i in op_start.. state.end(op) {
-        if u8_at(in state.text, i) == Ascii::Dollar && cut == state.end(op) {
+        if u8_at(in state.text.as_slice(), i) == Ascii::Dollar && cut == state.end(op) {
             cut = i;
         }
     }
     let mut sym_bytes = ChunkSeq::new[u8]();
     for i in op_start..cut {
-        sym_bytes.push(u8_at(in state.text, i));
+        sym_bytes.push(u8_at(in state.text.as_slice(), i));
     }
     let symbol = state.intern(in sym_bytes[0..sym_bytes.len()]);
     let lib_row = state.lib(lib);
@@ -3242,7 +3256,7 @@ fn put_cpu_code(inout words: ChunkSeq[u64], in code: Slice[u8], arch: u64) {
         let mut word: u64 = 0;
         for k in 0..WORD_BYTES {
             let byte = widen_u64(code.try_get(add(at, k)).unwrap_or(0));
-            word = word | wrapping_shl_u64(byte, wrapping_u32(wrapping_mul(k, BITS_8)));
+            word = word | wrapping_shl_u64(byte, wrapping_u32(k *% BITS_8));
         }
         words.push(word);
         at = add(at, WORD_BYTES);
@@ -3262,10 +3276,10 @@ fn mentions(in text: Slice[u8], in part: Slice[u8]) -> bool {
     if part.len() > text.len() {
         return false;
     }
-    for i in 0..wrapping_add(wrapping_sub(text.len(), part.len()), 1) {
+    for i in 0..((text.len() -% part.len()) +% 1) {
         let mut same = true;
         for j in 0..part.len() {
-            if text.try_get(wrapping_add(i, j)).unwrap_or(0) != part.try_get(j).unwrap_or(0) {
+            if text.try_get(i +% j).unwrap_or(0) != part.try_get(j).unwrap_or(0) {
                 same = false;
             }
         }
@@ -3324,13 +3338,17 @@ fn body_runtime_returns(in symbol: Slice[u8]) -> bool {
 // with (`runtime_import`): its parameters and result all 64-bit words.
 // False for a symbol the runtime does not import or a `@vesper-std/cpu`
 // one.
-fn body_runtime_words(in symbol: Slice[u8], in words: ChunkSeq[u64]) -> bool {
+fn body_runtime_words(
+    in symbol: Slice[u8],
+    in words: ChunkSeq[u64],
+    inout key: ChunkSeq[u64]
+) -> bool {
     let params = body_runtime_params(in symbol);
     if params == NONE64 {
         return false;
     }
     let returns = body_runtime_returns(in symbol);
-    let mut key: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    key.clear();
     if !body_signature(in words.as_slice(), inout key) {
         return false;
     }
@@ -3407,7 +3425,7 @@ fn identical_struct(in state: S, lib: u64, name: u32) -> u64 {
             if f.kind != F_INT
                 || f.bits != BITS_64
                 || f.endian == E_BIG
-                || f.offset != wrapping_mul(j, WORD_BYTES)
+                || f.offset != (j *% WORD_BYTES)
             {
                 return 0;
             }
@@ -3487,7 +3505,7 @@ fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
             || field.bits != BITS_32
             || field.signed
             || (field.endian != E_NATIVE && field.endian != E_LITTLE)
-            || field.offset != wrapping_mul(j, U32_BYTES)
+            || field.offset != (j *% U32_BYTES)
         {
             return 0;
         }
@@ -3515,7 +3533,7 @@ fn effect_lib(in state: S, eff_name: u32) -> u64 {
 fn fnv_bytes(hash: u64, in bytes: Slice[u8]) -> u64 {
     let mut h = hash;
     for i in 0..bytes.len() {
-        h = wrapping_mul(h ^ widen_u64(bytes.try_get(i).unwrap_or(0)), CALLBACK_KEY_PRIME);
+        h = (h ^ widen_u64(bytes.try_get(i).unwrap_or(0))) *% CALLBACK_KEY_PRIME;
     }
     h
 }
@@ -3578,7 +3596,7 @@ fn callback_words(
         return false;
     }
     let func = state.fun(fi);
-    tail.push(wrapping_sub(func.param_count, 1));
+    tail.push(func.param_count -% 1);
     for j in 1..func.param_count {
         let param = state.par(add(func.param_start, j));
         if param.tag != P_VALUE {
@@ -3629,13 +3647,13 @@ pub fn body_call(
     let op_start = state.start(op);
     let mut cut = state.end(op);
     for i in op_start.. state.end(op) {
-        if u8_at(in state.text, i) == Ascii::Dollar && cut == state.end(op) {
+        if u8_at(in state.text.as_slice(), i) == Ascii::Dollar && cut == state.end(op) {
             cut = i;
         }
     }
     let mut sym_bytes = ChunkSeq::new[u8]();
     for i in op_start..cut {
-        sym_bytes.push(u8_at(in state.text, i));
+        sym_bytes.push(u8_at(in state.text.as_slice(), i));
     }
     let symbol = state.intern(in sym_bytes[0..sym_bytes.len()]);
     let lib_row = state.lib(lib);
@@ -3652,7 +3670,7 @@ pub fn body_call(
     let link = if lib_row.handler == H_MPK {
         let mut seen = false;
         for k in 0.. state.gates.len() {
-            if u64_at(in state.gates, k) == fi {
+            if u64_at(in state.gates.as_slice(), k) == fi {
                 seen = true;
             }
         }
@@ -3680,7 +3698,7 @@ pub fn body_call(
     let mut plain = (lib_row.handler == H_DIRECT || !func.indirect)
         && !(apple && func.has_variadic && func.indirect)
         && (!func.mapped || (func.result.tag == VT_HANDLE && func.result.nullable));
-    let mut enums = ChunkSeq::new[u64]();
+    let mut enums = state.take_words();
     for k in 0..func.param_count {
         let form_at = words.len();
         let p = state.par(add(func.param_start, k));
@@ -3696,7 +3714,10 @@ pub fn body_call(
                 words.push(body_scalar(row.scalar));
                 enums.push(row.variant_count);
                 for i in 0..row.variant_count {
-                    enums.push(u64_at(in state.variant_values, add(row.variant_start, i)));
+                    enums.push(u64_at(
+                        in state.variant_values.as_slice(),
+                        add(row.variant_start, i)
+                    ));
                 }
             } else {
                 plain = false;
@@ -3865,7 +3886,7 @@ pub fn body_call(
             }
         );
         let alignment = (body_scalar(func.result.scalar) & BODY_BITS_MASK) / BITS_8;
-        words.push(wrapping_sub(alignment, 1));
+        words.push(alignment -% 1);
     } else if func.result.tag == VT_RANGE {
         words.push(BODY_RESULT_RANGE);
         words.push(body_scalar(func.result.scalar));
@@ -3880,7 +3901,7 @@ pub fn body_call(
             words.push(body_scalar(row.scalar));
             enums.push(row.variant_count);
             for i in 0..row.variant_count {
-                enums.push(u64_at(in state.variant_values, add(row.variant_start, i)));
+                enums.push(u64_at(in state.variant_values.as_slice(), add(row.variant_start, i)));
             }
         } else {
             plain = false;
@@ -3916,7 +3937,7 @@ pub fn body_call(
             // signature is called through the runtime's declaration
             // (`foreign_import`): the words, the shared parameter count and
             // whether it returns.
-            if plain && !body_runtime_words(in symbol, in words) {
+            if plain && !body_runtime_words(in symbol, in words, inout enums) {
                 let _ = words.try_set(0, BODY_CALL_SHARED);
                 words.push(shared);
                 words.push(
@@ -3931,11 +3952,11 @@ pub fn body_call(
             // A CPU function is a direct call of the local leaf, which the
             // emitter defines for its target (the Rust probe leaves it to the
             // walk, `plan_cpu` false).
-            let mut code: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let want = cpu_function(in symbol, inout code);
+            state.cpu_bytes.clear();
+            let want = cpu_function(in symbol, inout state.cpu_bytes);
             if plain && plan_cpu && want != ARCH_NONE {
                 let _ = words.try_set(0, BODY_CALL_CPU);
-                put_cpu_code(inout words, in code.as_slice(), want);
+                put_cpu_code(inout words, in state.cpu_bytes.as_slice(), want);
             } else {
                 plain = false;
             }
@@ -3947,6 +3968,7 @@ pub fn body_call(
         words.clear();
         words.push(BODY_CALL_OTHER);
     }
+    state.work_words = enums;
     link
 }
 
@@ -3973,7 +3995,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
         } else if form == BODY_PARAM_BOOL {
             key.push(BITS_8);
         } else if form == BODY_PARAM_FLOAT {
-            key.push(wrapping_add(SIGNATURE_FLOAT, word));
+            key.push(SIGNATURE_FLOAT +% word);
         } else if form == BODY_PARAM_SLICE
             || form == BODY_PARAM_PINNED
             || form == BODY_PARAM_MAPPING_SINK
@@ -4011,7 +4033,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
     } else if result == BODY_RESULT_CSTR {
         key.push(BITS_64);
     } else if result == BODY_RESULT_FLOAT {
-        key.push(wrapping_add(SIGNATURE_FLOAT, word));
+        key.push(SIGNATURE_FLOAT +% word);
     } else if result == BODY_RESULT_BOOL {
         key.push(BITS_8);
     } else if result != BODY_RESULT_UNIT {
@@ -4206,7 +4228,7 @@ fn gate_binding(inout state: S, lib: u64, f: Fun) -> bool {
 // Keep the digest adjacent to the requested library, even for two .vsys
 // descriptors that use the same archive.
 pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8]) -> bool {
-    if state.gates.len() == 0 {
+    if state.gates.is_empty() {
         return true;
     }
     let mark = state.r#out.len();
@@ -4214,7 +4236,7 @@ pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8]) -> bool {
         let row = state.lib(li);
         let mut first = true;
         for i in 0.. state.gates.len() {
-            let fi = u64_at(in state.gates, i);
+            let fi = u64_at(in state.gates.as_slice(), i);
             if fi < row.fun_start || fi >= add(row.fun_start, row.fun_count) {
                 continue;
             }
@@ -4226,7 +4248,7 @@ pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8]) -> bool {
                 state.put_name(row.archive);
                 state.put(in " ");
                 for k in state.start(row.digest).. state.end(row.digest) {
-                    let byte = u8_at(in state.text, k);
+                    let byte = u8_at(in state.text.as_slice(), k);
                     state.r#out.push(hex(byte >> HEX_SHIFT));
                     state.r#out.push(hex(byte & HEX_LOW));
                 }
@@ -4331,7 +4353,7 @@ pub fn dump_abi(inout state: S) {
         let mut emitted = false;
         for j in first..func.param_count {
             if darwin && func.has_variadic && j == func.variadic_first && integers < 8 {
-                let pad = wrapping_sub(8, integers);
+                let pad = 8 -% integers;
                 for k in 0..pad {
                     if emitted {
                         state.put(in ",");
@@ -4394,20 +4416,20 @@ fn read_type(inout reader: Reader, in bytes: Slice[u8], inout state: S, depth: u
         name = text_sym(inout reader, in bytes, inout state);
     }
     let arg_count = reader.word(in bytes);
-    let mut args = ChunkSeq::new[u32]();
+    let mark = state.pending_args.len();
     if depth < MAX_DESCRIPTOR_TYPE_DEPTH {
         for i in 0..arg_count {
-            args.push(read_type(inout reader, in bytes, inout state, inc(depth)));
+            let child = read_type(inout reader, in bytes, inout state, inc(depth));
+            state.pending_args.push(child);
         }
     }
-    if kind == 0 {
-        state.ty_named(name, in args)
-    } else {
-        state.ty_tuple(in args)
-    }
+    let start = state.type_args.len();
+    state.type_args.extend(in state.pending_args[mark.. state.pending_args.len()]);
+    state.pending_args.truncate(mark);
+    state.finish_type(if kind == 0 { TK_NAMED } else { TK_TUPLE }, name, start)
 }
 
-fn opt_sym(inout reader: Reader, in bytes: Slice[u8], inout state: S) -> u32 {
+fn opt_sym(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -> u32 {
     let (start, end) = reader.text(in bytes);
     if start == end {
         NONE
@@ -4426,7 +4448,7 @@ fn run(in bytes: Slice[u8], inout state: S) {
     }
     // instances
     let mut insts = ChunkSeq::new[Inst]();
-    let mut lens = ChunkSeq::new[u64]();
+    let mut lens = state.take_words();
     let inst_count = reader.word(in bytes);
     for i in 0..inst_count {
         let lib = text_sym(inout reader, in bytes, inout state);
@@ -4438,7 +4460,7 @@ fn run(in bytes: Slice[u8], inout state: S) {
             for k in 0..n {
                 lens.push(reader.word(in bytes));
             }
-            insts.push(Inst { lib: lib, sym: sym, a: len_start, n: n });
+            insts.push(Inst { lib, sym, a: len_start, n });
         }
     }
     let gen_error = generate(inout state);
@@ -4466,7 +4488,7 @@ fn run(in bytes: Slice[u8], inout state: S) {
             let name = text_sym(inout reader, in bytes, inout state);
             let start = reader.word(in bytes);
             let end = reader.word(in bytes);
-            items.push(Item { name: name, start: start, end: end });
+            items.push(Item { name, start, end });
         }
         if gen_error.msg == NONE {
             let e = check_collisions(inout state, in items);
@@ -4524,20 +4546,20 @@ fn run(in bytes: Slice[u8], inout state: S) {
         op_plan(inout state, target, eff_name, op);
         state.nl();
         // The form the native walk's body plans read.
-        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        lens.clear();
         let os_error = body_os_error(in PROBE_TARGET.as_bytes());
         let apple = body_apple(in PROBE_TARGET.as_bytes());
         // The probe leaves every CPU function to the walk, as the Rust probe does.
-        let symbol = body_call(inout state, eff_name, op, os_error, apple, false, inout words);
+        let symbol = body_call(inout state, eff_name, op, os_error, apple, false, inout lens);
         state.put(in "body ");
         if symbol == NONE {
             state.put(in "-");
         } else {
             state.put(in "ok ");
             state.put_q(symbol);
-            for k in 0..words.len() {
+            for k in 0..lens.len() {
                 state.put(in " ");
-                state.put_u64(words.try_get(k).unwrap_or(0));
+                state.put_u64(lens.try_get(k).unwrap_or(0));
             }
         }
         state.nl();
@@ -4595,15 +4617,15 @@ fn run(in bytes: Slice[u8], inout state: S) {
     for i in 0..opname_count {
         let sym = text_sym(inout reader, in bytes, inout state);
         let n = reader.word(in bytes);
-        let mut name_lens = ChunkSeq::new[u64]();
+        lens.clear();
         for k in 0..n {
-            name_lens.push(reader.word(in bytes));
+            lens.push(reader.word(in bytes));
         }
         state.put(in "opname ");
         state.put_q(sym);
         state.put(in " ");
         let mark = state.r#out.len();
-        put_op_name(inout state, sym, in name_lens, 0, n);
+        put_op_name(inout state, sym, in lens, 0, n);
         let op_name = state.intern_tail(mark);
         state.put_q(op_name);
         state.nl();
@@ -4628,14 +4650,14 @@ pub fn ffi_plan_count(in input: Str) -> u64 {
 
 fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let n = text.len();
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(n >> 3, 2));
+    let mut r#out = ChunkSeq::with_capacity[u64]((n >> 3) +% 2);
     r#out.push(n);
     let mut word: u64 = 0;
     let mut filled: u32 = 0;
     for i in 0..n {
-        let byte = widen_u64(u8_at(in text, i));
-        word = word | wrapping_shl_u64(byte, wrapping_mul(filled, 8));
-        filled = wrapping_add(filled, 1);
+        let byte = widen_u64(u8_at(in text.as_slice(), i));
+        word = word | wrapping_shl_u64(byte, filled *% 8);
+        filled = filled +% 1;
         if filled == 8 {
             r#out.push(word);
             word = 0;
@@ -4657,24 +4679,5 @@ pub fn ffi_cpu_code(in input: Str) -> ChunkSeq[u64] {
     let target = widen_u64(byte(in bytes, 0));
     let name_len = widen_u64(byte(in bytes, 1));
     let name_end = add(2, name_len);
-    let mut code: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let arch = code_for(
-        in bytes[name_end..bytes.len()],
-        target,
-        in bytes[2..name_end],
-        inout code,
-        inout error
-    );
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    r#out.push(arch);
-    r#out.push(code.len());
-    for i in 0..code.len() {
-        r#out.push(widen_u64(u8_at(in code, i)));
-    }
-    r#out.push(error.len());
-    for i in 0..error.len() {
-        r#out.push(widen_u64(u8_at(in error, i)));
-    }
-    r#out
+    cpu_words(in bytes[name_end..bytes.len()], target, in bytes[2..name_end])
 }

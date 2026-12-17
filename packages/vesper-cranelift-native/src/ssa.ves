@@ -6,6 +6,7 @@
 use self::func::{Cat, Func, InstData, NONE, n32, u32_at, w};
 use self::types::{TY_F32, TY_F64, TY_I128, TY_I64, VECTOR_BYTES, is_int_lane, is_vector, lane};
 use self::builder::{single};
+use @vesper/check-data::util::{return_vector, stage2_heap_mark, stage2_heap_reset, take_vector};
 
 const EMPTY_KEY: u64 = 18446744073709551615;
 const FIRST_TABLE: u64 = 64;
@@ -53,8 +54,8 @@ pub fn new_ssa() -> Ssa {
         defs.push(NONE);
     }
     Ssa {
-        keys: keys,
-        defs: defs,
+        keys,
+        defs,
         used: 0,
         preds: ChunkSeq::new[List](),
         pred_pool: ChunkSeq::new[u32](),
@@ -77,26 +78,26 @@ fn key(var: u32, block: u32) -> u64 {
 }
 
 fn slot_of(k: u64, size: u64) -> u64 {
-    wrapping_shr_u64(wrapping_mul(k, HASH_MULTIPLIER), HASH_SHIFT) & wrapping_sub(size, 1)
+    wrapping_shr_u64(k *% HASH_MULTIPLIER, HASH_SHIFT) & (size -% 1)
 }
 
 // Append `x` to list `l` of `pool`, moving the list to the end when it is
 // not there already.
 fn list_push(inout pool: ChunkSeq[u32], l: List, x: u32) -> List {
     let mut row = l;
-    let end = wrapping_add(w(row.l0), w(row.ln));
+    let end = w(row.l0) +% w(row.ln);
     if row.ln == 0 {
         row.l0 = n32(pool.len());
     } else if end != pool.len() {
         let l0 = pool.len();
         for k in 0..w(row.ln) {
-            let p = u32_at(in pool, wrapping_add(w(row.l0), k));
+            let p = u32_at(in pool, w(row.l0) +% k);
             pool.push(p);
         }
         row.l0 = n32(l0);
     }
     pool.push(x);
-    row.ln = wrapping_add(row.ln, 1);
+    row.ln = row.ln +% 1;
     row
 }
 
@@ -119,13 +120,13 @@ impl Ssa {
             if at == k {
                 return self.defs.try_get(s).unwrap_or(NONE);
             }
-            s = wrapping_add(s, 1) & wrapping_sub(size, 1);
+            s = (s +% 1) & (size -% 1);
         }
         NONE
     }
 
-    fn grow(inout self) {
-        let size = wrapping_mul(self.keys.len(), 2);
+    fn grow(inout self.{defs, keys}) {
+        let size = self.keys.len() *% 2;
         let mut keys = ChunkSeq::with_capacity[u64](size);
         let mut defs = ChunkSeq::with_capacity[u32](size);
         for k in 0..size {
@@ -140,7 +141,7 @@ impl Ssa {
                     if keys.try_get(t).unwrap_or(EMPTY_KEY) == EMPTY_KEY {
                         break;
                     }
-                    t = wrapping_add(t, 1) & wrapping_sub(size, 1);
+                    t = (t +% 1) & (size -% 1);
                 }
                 let ok = keys.try_set(t, k);
                 let ok2 = defs.try_set(t, self.defs.try_get(s).unwrap_or(NONE));
@@ -150,10 +151,8 @@ impl Ssa {
         self.defs = defs;
     }
 
-    pub fn def_var(inout self, var: u32, val: u32, block: u32) {
-        if wrapping_mul(wrapping_add(self.used, 1), PERCENT)
-            > wrapping_mul(self.keys.len(), MAX_LOAD_PERCENT)
-        {
+    pub fn def_var(inout self.{defs, keys, used}, var: u32, val: u32, block: u32) {
+        if ((self.used +% 1) *% PERCENT) > (self.keys.len() *% MAX_LOAD_PERCENT) {
             self.grow();
         }
         let k = key(var, block);
@@ -168,17 +167,17 @@ impl Ssa {
             if at == EMPTY_KEY {
                 let ok = self.keys.try_set(s, k);
                 let ok2 = self.defs.try_set(s, val);
-                self.used = wrapping_add(self.used, 1);
+                self.used = self.used +% 1;
                 return;
             }
-            s = wrapping_add(s, 1) & wrapping_sub(size, 1);
+            s = (s +% 1) & (size -% 1);
         }
     }
 
     // ----- blocks -------------------------------------------------------------
 
     // `declare_block`: the per-block rows reach `block`.
-    pub fn declare_block(inout self, block: u32) {
+    pub fn declare_block(inout self.{preds, sealed, single, stamp, undef}, block: u32) {
         loop {
             if self.preds.len() > w(block) {
                 break;
@@ -205,14 +204,18 @@ impl Ssa {
 
     pub fn pred(in self, block: u32, k: u32) -> u32 {
         let l = self.preds.try_get(w(block)).unwrap_or(no_list());
-        u32_at(in self.pred_pool, wrapping_add(w(l.l0), w(k)))
+        u32_at(in self.pred_pool, w(l.l0) +% w(k))
     }
 
     pub fn has_any_predecessors(in self, block: u32) -> bool {
         self.npreds(block) != 0
     }
 
-    pub fn declare_block_predecessor(inout self, block: u32, inst: u32) {
+    pub fn declare_block_predecessor(
+        inout self.{pred_pool, preds, sealed, single, stamp, undef},
+        block: u32,
+        inst: u32
+    ) {
         self.declare_block(block);
         let l = self.preds.try_get(w(block)).unwrap_or(no_list());
         let next = list_push(inout self.pred_pool, l, inst);
@@ -227,7 +230,11 @@ impl Ssa {
     }
 
     fn use_var_nonlocal(inout self, inout f: Func, var: u32, ty: u32, block0: u32) {
+        let scratch = stage2_heap_mark();
         let here = self.get_def(var, block0);
+        if scratch != 0 {
+            stage2_heap_reset(scratch);
+        }
         if here != NONE {
             self.results.push(here);
             return;
@@ -247,7 +254,7 @@ impl Ssa {
     }
 
     fn find_var(inout self, inout f: Func, var: u32, ty: u32, block0: u32) -> (u32, u32) {
-        self.generation = wrapping_add(self.generation, 1);
+        self.generation = self.generation +% 1;
         let mut block = block0;
         loop {
             let pred = self.single.try_get(w(block)).unwrap_or(NONE);
@@ -302,9 +309,9 @@ impl Ssa {
             let ok2 = self.single.try_set(w(block), pred);
         }
         for idx in 0..w(ssa_params) {
-            let var = u32_at(in self.undef_pool, wrapping_add(w(undef.l0), idx));
+            let var = u32_at(in self.undef_pool, w(undef.l0) +% idx);
             let np = f.nparams(block);
-            let val = f.param(block, wrapping_sub(np, wrapping_sub(ssa_params, n32(idx))));
+            let val = f.param(block, np -% (ssa_params -% n32(idx)));
             self.begin_predecessors_lookup(val, block);
             let ty = f.value_type(val);
             let v = self.run_state_machine(inout f, var, ty);
@@ -312,7 +319,7 @@ impl Ssa {
         let ok3 = self.undef.try_set(w(block), no_list());
     }
 
-    fn push_call(inout self, kind: u32, a: u32, b: u32) {
+    fn push_call(inout self.{call_a, call_b, call_kind}, kind: u32, a: u32, b: u32) {
         self.call_kind.push(kind);
         self.call_a.push(a);
         self.call_b.push(b);
@@ -322,27 +329,23 @@ impl Ssa {
         self.push_call(CALL_FINISH, sentinel, dest);
         let n = self.npreds(dest);
         for k in 0..w(n) {
-            let p = self.pred(dest, n32(wrapping_sub(wrapping_sub(w(n), 1), k)));
+            let p = self.pred(dest, n32((w(n) -% 1) -% k));
             self.push_call(CALL_USE_VAR, p, 0);
         }
     }
 
     fn finish_predecessors_lookup(inout self, inout f: Func, sentinel: u32, dest: u32) -> u32 {
         let n = w(self.npreds(dest));
-        let start = wrapping_sub(self.results.len(), n);
-        // The predecessors' values, then drop them from the stack.
-        let mut vals = ChunkSeq::with_capacity[u32](n);
-        for k in 0..n {
-            vals.push(u32_at(in self.results, wrapping_add(start, k)));
-        }
-        for k in 0..n {
-            let x = self.results.pop();
-        }
+        let start = (self.results.len()) -% n;
+        // Nothing below pushes a lookup result. Keep the predecessor values
+        // in place until their last use instead of allocating a copy for
+        // every SSA parameter of every block.
         let mut pred_val = NONE;
         let mut same = true;
         let mut any = false;
+        let scratch = stage2_heap_mark();
         for k in 0..n {
-            let v = f.resolve(u32_at(in vals, k));
+            let v = f.resolve(u32_at(in self.results, start +% k));
             if v != sentinel {
                 if !any {
                     any = true;
@@ -351,6 +354,9 @@ impl Ssa {
                     same = false;
                 }
             }
+        }
+        if scratch != 0 {
+            stage2_heap_reset(scratch);
         }
         if !any {
             if !f.is_inserted(dest) {
@@ -361,13 +367,14 @@ impl Ssa {
             same = true;
         }
         if same {
+            self.results.truncate(start);
             f.remove_param(sentinel);
             f.change_to_alias(sentinel, pred_val);
             return pred_val;
         }
         for k in 0..n {
             let branch = self.pred(dest, n32(k));
-            let v = u32_at(in vals, k);
+            let v = u32_at(in self.results, start +% k);
             let nd = f.ndests(branch);
             for d in 0..w(nd) {
                 let id = f.dest_id(branch, n32(d));
@@ -376,6 +383,7 @@ impl Ssa {
                 }
             }
         }
+        self.results.truncate(start);
         sentinel
     }
 
@@ -385,15 +393,26 @@ impl Ssa {
             if n == 0 {
                 break;
             }
-            let last = wrapping_sub(n, 1);
+            // The predecessor walk reads these words for every variable
+            // crossing an edge. Only scalars escape this read, so reclaim
+            // temporary option and instruction rows before mutating SSA.
+            let scratch = stage2_heap_mark();
+            let last = n -% 1;
             let kind = u32_at(in self.call_kind, last);
             let a = u32_at(in self.call_a, last);
             let b = u32_at(in self.call_b, last);
-            let x = self.call_kind.pop();
-            let y = self.call_a.pop();
-            let z = self.call_b.pop();
+            let block = if kind == CALL_USE_VAR {
+                f.inst_block(a)
+            } else {
+                NONE
+            };
+            if scratch != 0 {
+                stage2_heap_reset(scratch);
+            }
+            self.call_kind.truncate(last);
+            self.call_a.truncate(last);
+            self.call_b.truncate(last);
             if kind == CALL_USE_VAR {
-                let block = f.inst_block(a);
                 self.use_var_nonlocal(inout f, var, ty, block);
             } else {
                 let val = self.finish_predecessors_lookup(inout f, a, b);
@@ -401,18 +420,18 @@ impl Ssa {
             }
         }
         let n = self.results.len();
-        let v = u32_at(in self.results, wrapping_sub(n, 1));
-        let x = self.results.pop();
+        let v = u32_at(in self.results, n -% 1);
+        self.results.truncate(n -% 1);
         v
     }
 }
 
 fn row(cat: u32, op: u32, ty: u32, imm: u64) -> InstData {
     InstData {
-        cat: cat,
-        op: op,
-        ty: ty,
-        imm: imm,
+        cat,
+        op,
+        ty,
+        imm,
         offset: 0,
         flags: 0,
         ent: NONE,
@@ -454,11 +473,10 @@ pub fn emit_zero(inout f: Func, ty: u32, block: u32) -> u32 {
     }
     let l = lane(ty);
     if is_int_lane(l) {
-        let mut zeros = ChunkSeq::new[u8]();
-        for k in 0..VECTOR_BYTES {
-            zeros.push(0);
-        }
+        let mut zeros = take_vector[u8](inout f.work.bytes);
+        zeros.resize(VECTOR_BYTES, 0);
         let c = f.insert_constant(in zeros.as_slice());
+        return_vector(inout f.work.bytes, sink zeros);
         let mut v = row(Cat::Vconst, 0, ty, 0);
         v.ent = c;
         return place(inout f, block, before, v, ty);
@@ -482,9 +500,7 @@ const CONVERT_SPLAT: u32 = 13;
 
 fn place(inout f: Func, block: u32, before: u32, data: InstData, ty: u32) -> u32 {
     let i = f.make_inst(data);
-    let mut types = ChunkSeq::new[u32]();
-    types.push(ty);
-    f.make_results(i, in types.as_slice());
+    f.make_result(i, ty);
     if before == NONE {
         f.append_inst(i, block);
     } else {

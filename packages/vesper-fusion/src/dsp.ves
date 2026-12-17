@@ -39,21 +39,20 @@ const BIQUAD_NON_FINITE: u64 = 1;
 const BIQUAD_POLES: u64 = 2;
 
 fn word(in s: Slice[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn word64(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn param(in s: Slice[u32], i: u64) -> f32 {
     from_bits_f32(word(in s, i))
+}
+
+// The underflow guard distinguishes either signed zero from a subnormal.
+fn zero_bits(b: u32) -> bool {
+    (b & F32_ABS_MASK) == 0
 }
 
 fn finite_bits(b: u32) -> bool {
@@ -83,11 +82,11 @@ pub fn dsp_in_range(p: u32, in factors: Slice[u32]) -> bool {
     if normal_bits(p) {
         return true;
     }
-    if from_bits_f32(p) != 0.0 {
+    if !zero_bits(p) {
         return false;
     }
     for i in 0..factors.len() {
-        if from_bits_f32(word(in factors, i)) == 0.0 {
+        if zero_bits(word(in factors, i)) {
             return true;
         }
     }
@@ -134,14 +133,14 @@ pub fn dsp_run_chain(
     // The sections of every stage, and the parameter words the stages read.
     let mut needed: u64 = 0;
     for k in 0..stage_count {
-        let base: u64 = wrapping_mul(k, STAGE_WORDS);
+        let base: u64 = k *% STAGE_WORDS;
         let kind: u64 = word64(in stages, base);
-        let a: u64 = word64(in stages, wrapping_add(base, 1));
-        let b: u64 = word64(in stages, wrapping_add(base, 2));
+        let a: u64 = word64(in stages, base +% 1);
+        let b: u64 = word64(in stages, base +% 2);
         if kind == STAGE_GAINS {
-            needed = wrapping_add(needed, wrapping_add(a, b));
+            needed = needed +% (a +% b);
         } else if kind == STAGE_CASCADE {
-            needed = wrapping_add(needed, wrapping_mul(a, SECTION_WORDS));
+            needed = needed +% (a *% SECTION_WORDS);
         } else {
             return CHAIN_MALFORMED;
         }
@@ -158,34 +157,32 @@ pub fn dsp_run_chain(
     // the finiteness check after each stage covers every sample.
     let mut at: u64 = 0;
     for k in 0..stage_count {
-        let base: u64 = wrapping_mul(k, STAGE_WORDS);
+        let base: u64 = k *% STAGE_WORDS;
         let kind: u64 = word64(in stages, base);
-        let a: u64 = word64(in stages, wrapping_add(base, 1));
-        let b: u64 = word64(in stages, wrapping_add(base, 2));
+        let a: u64 = word64(in stages, base +% 1);
+        let b: u64 = word64(in stages, base +% 2);
         if kind == STAGE_GAINS {
             for i in 0..a {
-                let g: f32 = param(in params, wrapping_add(at, i));
+                let g: f32 = param(in params, at +% i);
                 for t in 0..n {
-                    out_left
-                        .try_fill(t, wrapping_add(t, 1), to_bits_f32(param(in out_left, t) * g));
+                    out_left.try_fill(t, t +% 1, to_bits_f32(param(in out_left, t) * g));
                 }
             }
-            at = wrapping_add(at, a);
+            at = at +% a;
             for i in 0..b {
-                let g: f32 = param(in params, wrapping_add(at, i));
+                let g: f32 = param(in params, at +% i);
                 for t in 0..n {
-                    out_right
-                        .try_fill(t, wrapping_add(t, 1), to_bits_f32(param(in out_right, t) * g));
+                    out_right.try_fill(t, t +% 1, to_bits_f32(param(in out_right, t) * g));
                 }
             }
-            at = wrapping_add(at, b);
+            at = at +% b;
         } else {
             for _i in 0..a {
                 let b0: f32 = param(in params, at);
-                let b1: f32 = param(in params, wrapping_add(at, 1));
-                let b2: f32 = param(in params, wrapping_add(at, 2));
-                let a1: f32 = param(in params, wrapping_add(at, 3));
-                let a2: f32 = param(in params, wrapping_add(at, 4));
+                let b1: f32 = param(in params, at +% 1);
+                let b2: f32 = param(in params, at +% 2);
+                let a1: f32 = param(in params, at +% 3);
+                let a2: f32 = param(in params, at +% 4);
                 let mut s1l: f32 = zero;
                 let mut s2l: f32 = zero;
                 let mut s1r: f32 = zero;
@@ -195,14 +192,14 @@ pub fn dsp_run_chain(
                     let yl: f32 = b0 * xl + s1l;
                     s1l = b1 * xl - a1 * yl + s2l;
                     s2l = b2 * xl - a2 * yl;
-                    out_left.try_fill(t, wrapping_add(t, 1), to_bits_f32(yl));
+                    out_left.try_fill(t, t +% 1, to_bits_f32(yl));
                     let xr: f32 = param(in out_right, t);
                     let yr: f32 = b0 * xr + s1r;
                     s1r = b1 * xr - a1 * yr + s2r;
                     s2r = b2 * xr - a2 * yr;
-                    out_right.try_fill(t, wrapping_add(t, 1), to_bits_f32(yr));
+                    out_right.try_fill(t, t +% 1, to_bits_f32(yr));
                 }
-                at = wrapping_add(at, SECTION_WORDS);
+                at = at +% SECTION_WORDS;
             }
         }
         for t in 0..n {
@@ -287,10 +284,10 @@ fn in_range2(p: f32, a_bits: u32, b_bits: u32) -> bool {
     if normal_bits(pb) {
         return true;
     }
-    if p != 0.0 {
+    if !zero_bits(to_bits_f32(p)) {
         return false;
     }
-    from_bits_f32(a_bits) == 0.0 || from_bits_f32(b_bits) == 0.0
+    zero_bits(a_bits) || zero_bits(b_bits)
 }
 
 struct PlanErr {
@@ -299,19 +296,19 @@ struct PlanErr {
 }
 
 fn node_tag(in nodes: Slice[u64], id: u64) -> u64 {
-    word64(in nodes, wrapping_mul(id, NODE_STRIDE))
+    word64(in nodes, id *% NODE_STRIDE)
 }
 
 fn node_w1(in nodes: Slice[u64], id: u64) -> u64 {
-    word64(in nodes, wrapping_add(wrapping_mul(id, NODE_STRIDE), 1))
+    word64(in nodes, (id *% NODE_STRIDE) +% 1)
 }
 
 fn node_w2(in nodes: Slice[u64], id: u64) -> u64 {
-    word64(in nodes, wrapping_add(wrapping_mul(id, NODE_STRIDE), 2))
+    word64(in nodes, (id *% NODE_STRIDE) +% 2)
 }
 
 fn node_w3(in nodes: Slice[u64], id: u64) -> u64 {
-    word64(in nodes, wrapping_add(wrapping_mul(id, NODE_STRIDE), 3))
+    word64(in nodes, (id *% NODE_STRIDE) +% 3)
 }
 
 fn expect_nonneg_int(in nodes: Slice[u64], id: u64, inout err: PlanErr) -> u64 {
@@ -396,7 +393,7 @@ fn push_gain_expr(
             in kids,
             in gains,
             in pans,
-            word64(in kids, wrapping_add(ks, 1)),
+            word64(in kids, ks +% 1),
             inout inner,
             inout err
         );
@@ -437,7 +434,7 @@ fn push_gain_expr(
             in kids,
             in gains,
             in pans,
-            word64(in kids, wrapping_add(ks, 1)),
+            word64(in kids, ks +% 1),
             inout rhs,
             inout err
         );
@@ -485,9 +482,9 @@ fn push_coef_expr(
             }
             return;
         }
-        let base: u64 = wrapping_mul(i, SECTION_WORDS);
+        let base: u64 = i *% SECTION_WORDS;
         for j in 0..SECTION_WORDS {
-            out_sec.push(word(in sections, wrapping_add(base, j)));
+            out_sec.push(word(in sections, base +% j));
         }
         return;
     }
@@ -500,7 +497,7 @@ fn push_coef_expr(
             in gains,
             in pans,
             in sections,
-            word64(in kids, wrapping_add(ks, 1)),
+            word64(in kids, ks +% 1),
             inout out_sec,
             inout pre,
             inout err
@@ -525,15 +522,15 @@ fn push_coef_expr(
             let gb: u32 = g.try_get(0).unwrap_or(0);
             let gv: f32 = from_bits_f32(gb);
             let b0: u32 = out_sec.try_get(sec_start).unwrap_or(0);
-            let b1: u32 = out_sec.try_get(wrapping_add(sec_start, 1)).unwrap_or(0);
-            let b2: u32 = out_sec.try_get(wrapping_add(sec_start, 2)).unwrap_or(0);
+            let b1: u32 = out_sec.try_get(sec_start +% 1).unwrap_or(0);
+            let b2: u32 = out_sec.try_get(sec_start +% 2).unwrap_or(0);
             let s0: f32 = from_bits_f32(b0) * gv;
             let s1: f32 = from_bits_f32(b1) * gv;
             let s2: f32 = from_bits_f32(b2) * gv;
             if in_range2(s0, b0, gb) && in_range2(s1, b1, gb) && in_range2(s2, b2, gb) {
                 out_sec.try_set(sec_start, to_bits_f32(s0));
-                out_sec.try_set(wrapping_add(sec_start, 1), to_bits_f32(s1));
-                out_sec.try_set(wrapping_add(sec_start, 2), to_bits_f32(s2));
+                out_sec.try_set(sec_start +% 1, to_bits_f32(s1));
+                out_sec.try_set(sec_start +% 2, to_bits_f32(s2));
                 return;
             }
         }
@@ -580,7 +577,7 @@ fn push_sections_expr(
                 inout pre,
                 inout err
             );
-            q = word64(in kids, wrapping_add(ks, 1));
+            q = word64(in kids, ks +% 1);
         } else {
             err = PlanErr { code: PLAN_ERR_EXTRACTION, node: q };
             return;
@@ -625,7 +622,7 @@ pub fn dsp_plan(
         if visited.try_get(id).unwrap_or(0) != 0 {
             continue;
         }
-        visited.try_fill(id, wrapping_add(id, 1), 1);
+        visited.try_fill(id, id +% 1, 1);
 
         let mut stage_recs: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut stage_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -655,7 +652,7 @@ pub fn dsp_plan(
             if head == HEAD_MIX && kl >= 2 {
                 leaf_kind = PASS_MIX;
                 leaf_a = word64(in kids, ks);
-                leaf_b = word64(in kids, wrapping_add(ks, 1));
+                leaf_b = word64(in kids, ks +% 1);
                 break;
             }
             if head == HEAD_STEREO && kl >= 3 {
@@ -675,7 +672,7 @@ pub fn dsp_plan(
                     in kids,
                     in gains,
                     in pans,
-                    word64(in kids, wrapping_add(ks, 1)),
+                    word64(in kids, ks +% 1),
                     inout gr,
                     inout err
                 );
@@ -693,8 +690,8 @@ pub fn dsp_plan(
                 stage_recs.push(p_start);
                 stage_recs.push(gl.len());
                 stage_recs.push(gr.len());
-                n_stages = wrapping_add(n_stages, 1);
-                cur = word64(in kids, wrapping_add(ks, 2));
+                n_stages = n_stages +% 1;
+                cur = word64(in kids, ks +% 2);
                 continue;
             }
             if head == HEAD_CASCADE && kl >= 2 {
@@ -723,8 +720,8 @@ pub fn dsp_plan(
                 stage_recs.push(p_start);
                 stage_recs.push(cs_count);
                 stage_recs.push(0);
-                n_stages = wrapping_add(n_stages, 1);
-                if pre.len() != 0 {
+                n_stages = n_stages +% 1;
+                if !pre.is_empty() {
                     let g_start: u64 = stage_params.len();
                     for i in 0..pre.len() {
                         stage_params.push(pre.try_get(i).unwrap_or(0));
@@ -736,9 +733,9 @@ pub fn dsp_plan(
                     stage_recs.push(g_start);
                     stage_recs.push(pre.len());
                     stage_recs.push(pre.len());
-                    n_stages = wrapping_add(n_stages, 1);
+                    n_stages = n_stages +% 1;
                 }
-                cur = word64(in kids, wrapping_add(ks, 1));
+                cur = word64(in kids, ks +% 1);
                 continue;
             }
             if (head == HEAD_GAIN || head == HEAD_PAN || head == HEAD_BIQUAD) && kl >= 2 {
@@ -773,23 +770,23 @@ pub fn dsp_plan(
                     if p >= section_count {
                         return plan_err(PLAN_ERR_EXTRACTION, cur);
                     }
-                    let base: u64 = wrapping_mul(p, SECTION_WORDS);
+                    let base: u64 = p *% SECTION_WORDS;
                     for j in 0..SECTION_WORDS {
-                        stage_params.push(word(in sections, wrapping_add(base, j)));
+                        stage_params.push(word(in sections, base +% j));
                     }
                     stage_recs.push(STAGE_CASCADE);
                     stage_recs.push(p_start);
                     stage_recs.push(1);
                     stage_recs.push(0);
                 }
-                n_stages = wrapping_add(n_stages, 1);
-                cur = word64(in kids, wrapping_add(ks, 1));
+                n_stages = n_stages +% 1;
+                cur = word64(in kids, ks +% 1);
                 continue;
             }
             return plan_err(PLAN_ERR_EXTRACTION, cur);
         }
 
-        pass_count = wrapping_add(pass_count, 1);
+        pass_count = pass_count +% 1;
         if n_stages == 0 {
             if leaf_kind == PASS_SOURCE {
                 passes.push(id);
@@ -811,30 +808,28 @@ pub fn dsp_plan(
             passes.push(n_stages);
             let mut idx: u64 = n_stages;
             while idx > 0 {
-                idx = wrapping_sub(idx, 1);
-                let rec: u64 = wrapping_mul(idx, STAGE_REC_WORDS);
+                idx = idx -% 1;
+                let rec: u64 = idx *% STAGE_REC_WORDS;
                 let kind: u64 = stage_recs.try_get(rec).unwrap_or(0);
-                let p_start: u64 = stage_recs.try_get(wrapping_add(rec, 1)).unwrap_or(0);
-                let a: u64 = stage_recs.try_get(wrapping_add(rec, 2)).unwrap_or(0);
-                let b: u64 = stage_recs.try_get(wrapping_add(rec, 3)).unwrap_or(0);
+                let p_start: u64 = stage_recs.try_get(rec +% 1).unwrap_or(0);
+                let a: u64 = stage_recs.try_get(rec +% 2).unwrap_or(0);
+                let b: u64 = stage_recs.try_get(rec +% 3).unwrap_or(0);
                 passes.push(kind);
                 passes.push(a);
                 passes.push(b);
                 let p_count: u64 = if kind == STAGE_GAINS {
-                    wrapping_add(a, b)
+                    a +% b
                 } else {
-                    wrapping_mul(a, SECTION_WORDS)
+                    a *% SECTION_WORDS
                 };
                 for j in 0..p_count {
-                    passes.push(widen_u64(
-                        stage_params.try_get(wrapping_add(p_start, j)).unwrap_or(0)
-                    ));
+                    passes.push(widen_u64(stage_params.try_get(p_start +% j).unwrap_or(0)));
                 }
             }
         }
     }
 
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(passes.len(), 2));
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](passes.len() +% 2);
     r#out.push(PLAN_OK);
     r#out.push(pass_count);
     r#out.extend(in passes.as_slice());

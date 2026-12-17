@@ -12,7 +12,7 @@ use super::graphics::{Frame, storage_image, supports_plane, frame_new, frame_fre
 use super::scene_data::{Data, decode, divide_up, halve, collect, LANES, WORD, PARAM_BYTES};
 use super::wayland::{Viewport, viewport_new, disconnect, roundtrip};
 use super::stream::stream_frames;
-use super::notify::watch_submitted;
+use super::notify::{MAX_SLOTS, watch_submitted};
 use super::plane::{Plane, empty_plane, export_retired, DMA_BUF, NO_EXPORT, OPAQUE_FD};
 use super::window::{
     begin_storage, copy_storage, release_plane, PIXEL_BYTES, TIMEOUT_NS, Window, window_new,
@@ -87,7 +87,6 @@ const INPUT: u64 = 2;
 const OUTPUT: u64 = 3;
 const FIRST_SHADER: u64 = 4;
 const DEFAULT_SLOTS: u64 = 2;
-const MAX_SLOTS: u64 = 8;
 const DIGIT_ZERO: u8 = 48;
 const POLL_NS: u64 = 0;
 
@@ -148,7 +147,7 @@ fn allocate(
 fn dispatch(
     in d: Dev,
     inout r.{kernels}: Resources,
-    inout cmd: Rec,
+    inout cmd.{cmd, last_value, pools, sets_left}: Rec,
     in shader: Slice[u8],
     pass: u64,
     in handles: Slice[u64],
@@ -191,8 +190,8 @@ fn dispatch(
 
 fn reduce(
     in d: Dev,
-    inout r: Resources,
-    inout cmd: Rec,
+    inout r.{buffers, kernels}: Resources,
+    inout cmd.{cmd, last_value, pools, sets_left}: Rec,
     in shader: Slice[u8],
     in data: Data,
     depth: u64
@@ -246,8 +245,16 @@ copy struct Targets {
 
 fn record(
     in d: Dev,
-    inout r: Resources,
-    inout cmd: Rec,
+    inout r.{
+        buffers,
+        image.allocation,
+        image.base,
+        image.color,
+        image.image,
+        image.memory,
+        kernels
+    }: Resources,
+    inout cmd.{cmd, last_value, pools, sets_left}: Rec,
     in data: Data,
     in shaders: Shaders,
     kind: u32
@@ -444,7 +451,7 @@ fn slot_free(in d: Dev, in slot: Slot) eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC], Fail[R
 // A failed capacity or availability check preserves the previous receipt.
 fn submit_slot(
     in d: Dev,
-    inout slot: Slot,
+    inout slot.{cmd, count, receipt, resident}: Slot,
     targets: Targets,
     in capacity: Data,
     in input: Slice[u8],
@@ -694,12 +701,12 @@ fn play(
             Option::None => return bytes,
         }
     }
-    let mut tickets = ChunkSeq::new[u64]();
+    let mut tickets: [u64; MAX_SLOTS] = [0; 8];
     let mut at: u64 = 0;
     while at < input.len() {
-        tickets.truncate(0);
-        while at < input.len() && tickets.len() < state.capacity {
-            let index = tickets.len();
+        let mut submitted: u64 = 0;
+        while at < input.len() && submitted < state.capacity {
+            let index = submitted;
             let (start, end) = bounds(in input, at, batch);
             let targets = bindings[index];
             let ticket = match slots.try_get_mut(index) {
@@ -716,20 +723,21 @@ fn play(
             if ticket == 0 {
                 return ChunkSeq::new[u8]();
             }
-            tickets.push(ticket);
+            tickets[index] = ticket;
+            submitted = submitted +% 1;
             state.previous = ticket;
             at = end;
         }
         // A readiness event has no authority to retire a slot. The usual
         // receipt checks and waits still run before any readback.
         if state.mode == SceneMode::SyncFd
-            && !watch_submitted(in d, in tickets.as_slice(), state.previous)
+            && !watch_submitted(in d, in tickets, submitted, state.previous)
         {
             return ChunkSeq::new[u8]();
         }
         // Retire in reverse order. Completion of the newest submission
         // alone does not authorize access to another slot.
-        let mut index = tickets.len();
+        let mut index = submitted;
         while index != 0 {
             index = index -% 1;
             let ticket = tickets[index];
@@ -748,7 +756,7 @@ fn play(
                 return ChunkSeq::new[u8]();
             }
         }
-        for i in 0..tickets.len() {
+        for i in 0..submitted {
             let ticket = tickets[i];
             let targets = bindings[i];
             let ok = match slots.try_get(i) {
@@ -781,7 +789,6 @@ fn render_scene(
     Ffi[Display],
     Ffi[Wayland],
     Ffi[LibC],
-    Fail[GpuErr],
     Fail[RuntimeError],
     Fail[ArithOverflow]
 ] {

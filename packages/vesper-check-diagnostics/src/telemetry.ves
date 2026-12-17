@@ -15,6 +15,7 @@
 // - E0758: an expression of a generated `Telemetrable` function whose type holds
 //   a secret type and that is not the base of a field projection.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{
     Ast, ConfNode, FnNode, GenericNode, ItemNode, TraitRefNode, TypeNode, list_at, list_len, none,
     type_at
@@ -234,8 +235,8 @@ fn secret_bearing(in ck: Ck, in secrets: ChunkSeq[u32], ty: u32, depth: u64) -> 
         return true;
     }
     for i in 0..widen_u64(node.n) {
-        let arg = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), i));
-        if secret_bearing(in ck, in secrets, arg, wrapping_add(depth, 1)) {
+        let arg = u32_at(in ck.ctx.types.items, widen_u64(node.a) +% i);
+        if secret_bearing(in ck, in secrets, arg, depth +% 1) {
             return true;
         }
     }
@@ -248,10 +249,10 @@ fn secret_bearing(in ck: Ck, in secrets: ChunkSeq[u32], ty: u32, depth: u64) -> 
             continue;
         }
         for v in 0..widen_u64(adt.vn) {
-            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            let variant = ck.ctx.world.variant(widen_u64(adt.va) +% v);
             for f in 0..widen_u64(variant.fc) {
-                let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f));
-                if secret_bearing(in ck, in secrets, field.ty, wrapping_add(depth, 1)) {
+                let field = ck.ctx.world.field(widen_u64(variant.fa) +% f);
+                if secret_bearing(in ck, in secrets, field.ty, depth +% 1) {
                     return true;
                 }
             }
@@ -266,28 +267,25 @@ fn secret_bearing(in ck: Ck, in secrets: ChunkSeq[u32], ty: u32, depth: u64) -> 
 // The type of a place used as a base is not recorded, so the rule answers for a
 // superset: any field read, other than a method callee, named like a field of a
 // declared secret ADT.
-pub fn reads_payload(in ck: Ck, in secrets: ChunkSeq[u32]) -> bool {
-    let mut payload = ChunkSeq::new[u32]();
+fn reads_payload(in ck: Ck, in secrets: ChunkSeq[u32], inout payload: ChunkSeq[u32]) -> bool {
     for i in 0..ck.ctx.world.adts.len() {
         let adt = ck.ctx.world.adt(wrapping_u32(i));
         if !is_secret(in ck, in secrets, adt.name) {
             continue;
         }
         for v in 0..widen_u64(adt.vn) {
-            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            let variant = ck.ctx.world.variant(widen_u64(adt.va) +% v);
             for f in 0..widen_u64(variant.fc) {
-                payload.push(ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f)).name);
+                payload.push(ck.ctx.world.field(widen_u64(variant.fa) +% f).name);
             }
         }
     }
-    if payload.len() == 0 {
+    if payload.is_empty() {
         return false;
     }
     // A method call's callee is a field of its receiver, not a payload read.
     let mut callee = ChunkSeq::new[bool]();
-    for i in 0..ck.exs.len() {
-        callee.push(false);
-    }
+    callee.resize(ck.exs.len(), false);
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_CALL {
@@ -365,7 +363,7 @@ copy struct Row {
     rel_end: u64
 }
 
-fn row_at(in rows: ChunkSeq[Row], i: u64) -> Row {
+fn row_at(in rows: Slice[Row], i: u64) -> Row {
     match rows.try_get(i) {
         Option::Some(r) => r,
         Option::None =>
@@ -393,13 +391,13 @@ fn help_text(code: u8) -> Str {
     }
 }
 
-fn put_ast_type(inout d: Diags, in a: Ast, t: u32) {
+fn put_ast_type(inout d.{text}: Diags, in a: Ast, t: u32) {
     let mut text = String::new();
     put_type(inout text, in a, t);
     d.text.extend(in text.as_bytes());
 }
 
-fn put_message(in ck: Ck, in a: Ast, inout d: Diags, r: Row) {
+fn put_message(in ck: Ck, in a: Ast, inout d.{text}: Diags, r: Row) {
     if r.code == C_OVERLAP {
         d.text.extend(in MSG_OVERLAP_HEAD.as_bytes());
         put_ast_type(inout d, in a, r.a);
@@ -452,8 +450,8 @@ fn close_row(inout d: Diags, code_start: u64, msg_start: u64, r: Row) {
 
 // Whether row `i` sorts before row `j`: (start, end, code), then insertion order.
 fn before(in rows: ChunkSeq[Row], i: u64, j: u64) -> bool {
-    let a = row_at(in rows, i);
-    let b = row_at(in rows, j);
+    let a = row_at(in rows.as_slice(), i);
+    let b = row_at(in rows.as_slice(), j);
     if a.start != b.start {
         return a.start < b.start;
     }
@@ -494,7 +492,7 @@ fn render(in ck: Ck, in a: Ast, in rows: ChunkSeq[Row]) -> Diags {
         if best == NONE64 {
             break;
         }
-        let r = row_at(in rows, best);
+        let r = row_at(in rows.as_slice(), best);
         let repeat = previous != NONE64
             && last.start == r.start
             && last.end == r.end
@@ -522,7 +520,8 @@ fn redaction_rows(
     in secrets: ChunkSeq[u32],
     e: u32,
     projected: bool,
-    inout rows: ChunkSeq[Row]
+    inout rows: ChunkSeq[Row],
+    inout kids: ChunkSeq[u32]
 ) {
     if e == NONE32 {
         return;
@@ -546,29 +545,46 @@ fn redaction_rows(
         }
     }
     if ex.kind == E_FIELD {
-        redaction_rows(in ck, in secrets, ex.x, true, inout rows);
+        redaction_rows(in ck, in secrets, ex.x, true, inout rows, inout kids);
         return;
     }
-    let mut kids = ChunkSeq::new[u32]();
+    let mark = kids.len();
     children(in ck, ex, inout kids);
-    for i in 0..kids.len() {
-        redaction_rows(in ck, in secrets, u32_at(in kids, i), false, inout rows);
+    let end = kids.len();
+    for i in mark..end {
+        let child = u32_at(in kids, i);
+        redaction_rows(in ck, in secrets, child, false, inout rows, inout kids);
     }
+    kids.truncate(mark);
 }
 
 // The rows of E0756 to E0758 for the module `a` (with the instances' generated
 // functions in `ck`), or none when the walk declines: a payload read the
 // post-checks might report first, an instance head of a kind `overlaps` is not
 // followed over, or a generated function it cannot find.
-pub fn telemetry_rows(in ck: Ck, in a: Ast) -> Option[Diags] {
+pub fn telemetry_rows(inout ck: Ck, in a: Ast) -> Option[Diags] {
+    let mut secrets = take_vector[u32](inout ck.work.ids);
+    let mut pending = take_vector[u32](inout ck.work.ids);
+    let result = check_telemetry(in ck, in a, inout secrets, inout pending);
+    return_vector[u32](inout ck.work.ids, sink pending);
+    return_vector[u32](inout ck.work.ids, sink secrets);
+    result
+}
+
+fn check_telemetry(
+    in ck: Ck,
+    in a: Ast,
+    inout secrets: ChunkSeq[u32],
+    inout pending: ChunkSeq[u32]
+) -> Option[Diags] {
     let confs = telemetrable_conformances(in a);
-    let mut secrets = ChunkSeq::new[u32]();
     for i in 0..SECRET_COUNT {
         secrets.push(ck.ctx.names.lookup(in secret_name(i).as_bytes()));
     }
-    if reads_payload(in ck, in secrets) {
+    if reads_payload(in ck, in secrets, inout pending) {
         return Option::None;
     }
+    pending.clear();
     let mut rows = ChunkSeq::new[Row]();
     let mut seen = ChunkSeq::new[ConfNode]();
     for i in 0..confs.len() {
@@ -654,7 +670,14 @@ pub fn telemetry_rows(in ck: Ck, in a: Ast) -> Option[Diags] {
             if sym == NONE32 {
                 return Option::None;
             }
-            redaction_rows(in ck, in secrets, body_of(in ck, sym), false, inout rows);
+            redaction_rows(
+                in ck,
+                in secrets,
+                body_of(in ck, sym),
+                false,
+                inout rows,
+                inout pending
+            );
         }
     }
     Option::Some(render(in ck, in a, in rows))

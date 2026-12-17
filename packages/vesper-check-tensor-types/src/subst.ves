@@ -4,6 +4,7 @@
 // `BTreeMap::insert` replaces it, and a failed probe is undone by
 // truncating (`mark`/`undo`) where Rust clones and discards.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{push_decimal, add, inc, u32_at, w};
 use self::state::{
     St,
@@ -94,24 +95,24 @@ pub fn find(in keys: ChunkSeq[u32], in values: ChunkSeq[u32], key: u32) -> u32 {
         if i == 0 {
             return NONE;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if u32_at(in keys, i) == key {
             return u32_at(in values, i);
         }
     }
 }
 
-pub fn set_dim(inout subst: Subst, var: u32, dim: u32) {
+pub fn set_dim(inout subst.{dim_keys, dim_values}: Subst, var: u32, dim: u32) {
     subst.dim_keys.push(var);
     subst.dim_values.push(dim);
 }
 
-pub fn set_dtype(inout subst: Subst, var: u32, dtype: u32) {
+pub fn set_dtype(inout subst.{dtype_keys, dtype_values}: Subst, var: u32, dtype: u32) {
     subst.dtype_keys.push(var);
     subst.dtype_values.push(dtype);
 }
 
-pub fn set_ty(inout subst: Subst, var: u32, ty: u32) {
+pub fn set_ty(inout subst.{ty_keys, ty_values}: Subst, var: u32, ty: u32) {
     subst.ty_keys.push(var);
     subst.ty_values.push(ty);
 }
@@ -184,11 +185,7 @@ pub fn sub_dim_or(inout state: St, in subst: Subst, dim: u32) -> u32 {
 
 pub fn sub_dtype(in subst: Subst, dtype: u32) -> u32 {
     if (dtype >= DT_BLOCK && (dtype & DT_VAR_BIT) == DT_VAR_BIT) {
-        let bound = find(
-            in subst.dtype_keys,
-            in subst.dtype_values,
-            ((wrapping_sub(dtype, DT_BLOCK) >> 1))
-        );
+        let bound = find(in subst.dtype_keys, in subst.dtype_values, (((dtype -% DT_BLOCK) >> 1)));
         if bound != NONE {
             return bound;
         }
@@ -200,7 +197,7 @@ pub fn sub_dtype(in subst: Subst, dtype: u32) -> u32 {
 pub fn sub_ty(inout state: St, in subst: Subst, ty: u32) -> u32 {
     let node = ty_node(in state, ty);
     if node.kind == T_TENSOR {
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..widen_u64(node.arity) {
             let dim = sub_dim(inout state, in subst, ty_item(in state, ty, i));
             if dim == NONE {
@@ -208,7 +205,9 @@ pub fn sub_ty(inout state: St, in subst: Subst, ty: u32) -> u32 {
             }
             items.push(dim);
         }
-        return mk_ty(inout state, T_TENSOR, sub_dtype(in subst, node.primary), 0, in items);
+        let checked = mk_ty(inout state, T_TENSOR, sub_dtype(in subst, node.primary), 0, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
+        return checked;
     }
     if node.kind == T_LEASE || node.kind == T_SEQ {
         let kv_heads = sub_dim(inout state, in subst, node.primary);
@@ -223,10 +222,10 @@ pub fn sub_ty(inout state: St, in subst: Subst, ty: u32) -> u32 {
         return mk_ty(inout state, node.kind, kv_heads, head_dim, in none);
     }
     if node.kind == T_ADT {
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..widen_u64(node.arity) {
-            let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
-            let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
+            let tag = ty_item(in state, ty, i *% PAIR);
+            let id = ty_item(in state, ty, inc(i *% PAIR));
             let mut arg = id;
             if tag == ARG_TY {
                 arg = sub_ty(inout state, in subst, id);
@@ -241,10 +240,12 @@ pub fn sub_ty(inout state: St, in subst: Subst, ty: u32) -> u32 {
             items.push(tag);
             items.push(arg);
         }
-        return mk_ty(inout state, T_ADT, node.primary, 0, in items);
+        let checked = mk_ty(inout state, T_ADT, node.primary, 0, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
+        return checked;
     }
     if node.kind == T_TUPLE || node.kind == T_FN {
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..widen_u64(node.arity) {
             let elem = sub_ty(inout state, in subst, ty_item(in state, ty, i));
             if elem == NONE {
@@ -259,7 +260,9 @@ pub fn sub_ty(inout state: St, in subst: Subst, ty: u32) -> u32 {
                 return NONE;
             }
         }
-        return mk_ty(inout state, node.kind, 0, result, in items);
+        let checked = mk_ty(inout state, node.kind, 0, result, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
+        return checked;
     }
     if node.kind == T_VAR {
         let bound = find(in subst.ty_keys, in subst.ty_values, node.primary);
@@ -295,17 +298,17 @@ pub fn unify_dtype(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u
         return 0;
     }
     if (lhs >= DT_BLOCK && (lhs & DT_VAR_BIT) == DT_VAR_BIT)
-        && (state.names.size(((wrapping_sub(lhs, DT_BLOCK) >> 1))) > 0
-            && state.names.byte(((wrapping_sub(lhs, DT_BLOCK) >> 1)), 0) == QUESTION)
+        && (state.names.size((((lhs -% DT_BLOCK) >> 1))) > 0
+            && state.names.byte((((lhs -% DT_BLOCK) >> 1)), 0) == QUESTION)
     {
-        set_dtype(inout subst, (wrapping_sub(lhs, DT_BLOCK) >> 1), rhs);
+        set_dtype(inout subst, ((lhs -% DT_BLOCK) >> 1), rhs);
         return 0;
     }
     if (rhs >= DT_BLOCK && (rhs & DT_VAR_BIT) == DT_VAR_BIT)
-        && (state.names.size(((wrapping_sub(rhs, DT_BLOCK) >> 1))) > 0
-            && state.names.byte(((wrapping_sub(rhs, DT_BLOCK) >> 1)), 0) == QUESTION)
+        && (state.names.size((((rhs -% DT_BLOCK) >> 1))) > 0
+            && state.names.byte((((rhs -% DT_BLOCK) >> 1)), 0) == QUESTION)
     {
-        set_dtype(inout subst, (wrapping_sub(rhs, DT_BLOCK) >> 1), lhs);
+        set_dtype(inout subst, ((rhs -% DT_BLOCK) >> 1), lhs);
         return 0;
     }
     let mut message = ChunkSeq::new[u8]();
@@ -318,7 +321,7 @@ pub fn unify_dtype(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u
 }
 
 // `Subst::solve`: bind the single flexible variable of `a` so `a == b`.
-fn solve(inout state: St, inout subst: Subst, a: u32, b: u32) -> bool {
+fn solve(inout state: St, inout subst.{dim_keys, dim_values}: Subst, a: u32, b: u32) -> bool {
     let mut flex_var = NONE;
     let mut count: u64 = 0;
     let mut exp: u32 = 0;
@@ -374,7 +377,7 @@ pub fn unify_dim(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u32
 }
 
 // Prefixes `err` with `prefix` (and a number when `with_n`) and ": ".
-fn prefix_err(inout state: St, in prefix: Str, with_n: bool, n: u64) {
+fn prefix_err(inout state.{err}: St, in prefix: Str, with_n: bool, n: u64) {
     let mut message = ChunkSeq::new[u8]();
     put(inout message, in prefix);
     if with_n {
@@ -468,10 +471,10 @@ pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) ->
         && exp_node.arity == act_node.arity
     {
         for i in 0..widen_u64(exp_node.arity) {
-            let exp_tag = ty_item(in state, exp, wrapping_mul(i, PAIR));
-            let act_tag = ty_item(in state, act, wrapping_mul(i, PAIR));
-            let exp_arg = ty_item(in state, exp, inc(wrapping_mul(i, PAIR)));
-            let act_arg = ty_item(in state, act, inc(wrapping_mul(i, PAIR)));
+            let exp_tag = ty_item(in state, exp, i *% PAIR);
+            let act_tag = ty_item(in state, act, i *% PAIR);
+            let exp_arg = ty_item(in state, exp, inc(i *% PAIR));
+            let act_arg = ty_item(in state, act, inc(i *% PAIR));
             let mut code: u32 = 0;
             if exp_tag == ARG_TY && act_tag == ARG_TY {
                 code = unify(inout state, inout subst, exp_arg, act_arg);
@@ -518,7 +521,7 @@ pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) ->
 // `Subst::settle`.
 pub fn settle(inout state: St, inout subst: Subst) -> u32 {
     for round in 0..SETTLE_ROUNDS {
-        if subst.pending_lhs.len() == 0 {
+        if subst.pending_lhs.is_empty() {
             return 0;
         }
         let mut pending_lhs = ChunkSeq::new[u32]();
@@ -543,7 +546,7 @@ pub fn settle(inout state: St, inout subst: Subst) -> u32 {
             break;
         }
     }
-    if subst.pending_lhs.len() == 0 {
+    if subst.pending_lhs.is_empty() {
         return 0;
     }
     let lhs = u32_at(in subst.pending_lhs, 0);

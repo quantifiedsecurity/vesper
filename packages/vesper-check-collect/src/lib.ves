@@ -29,7 +29,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::generators::{GeneratorShell, generator_shells};
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::region_calls::{passes_region_argument};
+use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE};
 use @vesper/preludes::{
@@ -45,7 +45,9 @@ use self::prelude::{
 use self::boxes::{box_dump, needs_atomics, needs_box};
 use self::floats::{float_source};
 use self::regions::{builtin_region, needs_region, signature_uses_region};
-use @vesper/check-data::names::{region_handle_name, region_storage_name, NODE_ID_NAME};
+use @vesper/check-data::names::{
+    region_handle_name, region_storage_name, NODE_ID_NAME, REGION_SEQ_NAME
+};
 use self::secret::{secret_source};
 use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
@@ -161,10 +163,7 @@ fn effect_node(in a: Ast, i: u32) -> EffectNode {
 // ---------------------------------------------------------------- names
 
 fn name_byte(in a: Ast, i: u64) -> u8 {
-    match a.names.text_byte(i) {
-        Option::Some(c) => c,
-        Option::None => 0,
-    }
+    a.names.text_byte(i).unwrap_or(0)
 }
 
 fn put_name(inout o: ChunkSeq[u8], in a: Ast, sym: u32) {
@@ -184,15 +183,12 @@ pub fn name_is(in a: Ast, sym: u32, in lit: Str) -> bool {
     }
     let (s, e) = a.names.span(symbol_from_id(sym));
     let t = lit.as_bytes();
-    if wrapping_sub(e, s) != t.len() {
+    if (e -% s) != t.len() {
         return false;
     }
     for i in 0..t.len() {
-        let c = match t.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        if name_byte(in a, wrapping_add(s, i)) != c {
+        let c = t.try_get(i).unwrap_or(0);
+        if name_byte(in a, s +% i) != c {
             return false;
         }
     }
@@ -260,8 +256,8 @@ fn table_new() -> Table {
 }
 
 // Inserts `e` under `key`; whether the key was already present.
-fn insert(inout t: Table, in key: String, e: Entry) -> bool {
-    let sym = t.keys.intern(in key.as_str());
+fn insert(inout t: Table, in key: Str, e: Entry) -> bool {
+    let sym = t.keys.intern(in key);
     let id = widen_u64(sym.id);
     loop {
         if t.entries.len() > id {
@@ -270,10 +266,7 @@ fn insert(inout t: Table, in key: String, e: Entry) -> bool {
         t.entries.push(Entry { src: SRC_BASE, node: none(), imp: none() });
         t.present.push(false);
     }
-    let was = match t.present.try_get(id) {
-        Option::Some(p) => p,
-        Option::None => false,
-    };
+    let was = t.present.try_get(id).unwrap_or(false);
     let ok = t.entries.try_set(id, e);
     let ok2 = t.present.try_set(id, true);
     was
@@ -302,7 +295,7 @@ pub fn name_text(in a: Ast, sym: u32) -> String {
 }
 
 fn diag(
-    inout c: Collect,
+    inout c.{diags}: Collect,
     in code: Str,
     in message: ChunkSeq[u8],
     start: u32,
@@ -376,27 +369,13 @@ fn collect_item(
             || name_is(in a, n.name, "Str")
         {
             let m = quoted(in a, n.name, " is a reserved builtin type");
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
         let key = name_text(in a, n.name);
-        let entry = Entry { src: src, node: it.node, imp: none() };
+        let entry = Entry { src, node: it.node, imp: none() };
         if insert(inout c.adts, in key, entry) {
             let m = prefixed("duplicate type ", in a, n.name);
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
     } else if it.kind == I_EFFECT {
         let n = effect_decl_node(in a, it.node);
@@ -405,8 +384,8 @@ fn collect_item(
                 inout c,
                 "E0797",
                 in quoted(in a, n.name, " is the built-in Strata region effect"),
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
+                n.start +% shift,
+                n.end +% shift,
                 "open a lexical region with `region r { ... }`"
             );
             return;
@@ -424,17 +403,10 @@ fn collect_item(
             return;
         }
         let key = name_text(in a, n.name);
-        let entry = Entry { src: src, node: it.node, imp: none() };
+        let entry = Entry { src, node: it.node, imp: none() };
         if insert(inout c.effects, in key, entry) {
             let m = prefixed("duplicate effect ", in a, n.name);
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
     } else if it.kind == I_FN {
         let n = fn_node(in a, it.node);
@@ -443,27 +415,13 @@ fn collect_item(
             || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
         {
             let m = quoted(in a, n.name, " is a reserved arithmetic intrinsic");
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
 
-        let entry = Entry { src: src, node: it.node, imp: none() };
+        let entry = Entry { src, node: it.node, imp: none() };
         if insert(inout c.functions, in key, entry) {
             let m = prefixed("duplicate function ", in a, n.name);
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
     } else if it.kind == I_IMPL {
         let b = impl_node(in a, it.node);
@@ -480,7 +438,7 @@ fn collect_item(
             }
             key.push_str(in "::");
             let ok = a.names.resolve_into(symbol_from_id(n.name), inout key);
-            let entry = Entry { src: src, node: f, imp: it.node };
+            let entry = Entry { src, node: f, imp: it.node };
             if insert(inout c.functions, in key, entry) {
                 let mut m = ChunkSeq::new[u8]();
                 m.extend(in "duplicate method '".as_bytes());
@@ -488,14 +446,7 @@ fn collect_item(
                 m.extend(in "::".as_bytes());
                 put_name(inout m, in a, n.name);
                 m.push(APOSTROPHE);
-                diag(
-                    inout c,
-                    "E0100",
-                    in m,
-                    wrapping_add(n.start, shift),
-                    wrapping_add(n.end, shift),
-                    "-"
-                );
+                diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
             }
         }
     }
@@ -508,7 +459,7 @@ fn put_u64(inout o: ChunkSeq[u8], v: u64) {
     if v >= DECIMAL {
         put_u64(inout o, v / DECIMAL);
     }
-    o.push(wrapping_add(DIGIT_ZERO, wrapping_u8(v % DECIMAL)));
+    o.push(DIGIT_ZERO +% wrapping_u8(v % DECIMAL));
 }
 
 fn put_bool(inout o: ChunkSeq[u8], b: bool) {
@@ -601,9 +552,9 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
-            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            put_u64(inout o, widen_u64(list_at(in a, n.a, i *% PAIR)));
             o.push(SPACE);
-            put_type(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)));
+            put_type(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1));
         }
         o.extend(in ") -> ".as_bytes());
         put_type(inout o, in a, n.b);
@@ -654,7 +605,7 @@ pub fn norm_of(in a: Ast, f: u32, in key: String, active: bool) -> Norm {
     }
     let mut k = String::new();
     k.push_str(in key.as_str());
-    Norm { active: active, key: k, labels: labels }
+    Norm { active, key: k, labels }
 }
 
 // `regions::source_name`: a bare name, or a row of only a tail.
@@ -759,14 +710,9 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
-            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            put_u64(inout o, widen_u64(list_at(in a, n.a, i *% PAIR)));
             o.push(SPACE);
-            put_norm(
-                inout o,
-                in a,
-                list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)),
-                in nm
-            );
+            put_norm(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm);
         }
         o.extend(in ") -> ".as_bytes());
         put_norm(inout o, in a, n.b, in nm);
@@ -810,7 +756,7 @@ fn put_function(
     put_bool(inout o, n.fip);
     o.extend(in " body=".as_bytes());
     put_bool(inout o, n.body != none());
-    put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
+    put_span(inout o, n.start +% shift, n.end +% shift);
     o.push(NEWLINE);
     let mut self_ty = none();
     if imp != none() {
@@ -872,7 +818,7 @@ fn put_adt(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
     } else {
         o.push(MINUS);
     }
-    put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
+    put_span(inout o, n.start +% shift, n.end +% shift);
     o.push(NEWLINE);
     put_generics(inout o, in a, n.generics, 1);
     for i in 0..list_len(in a, n.variants) {
@@ -907,7 +853,7 @@ fn put_effect(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
     put_name(inout o, in a, n.name);
     o.extend(in " linear=".as_bytes());
     put_bool(inout o, n.linear);
-    put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
+    put_span(inout o, n.start +% shift, n.end +% shift);
     o.push(NEWLINE);
     put_generics(inout o, in a, n.generics, 1);
     for i in 0..list_len(in a, n.ops) {
@@ -928,10 +874,7 @@ pub fn entry_at(in t: Table, id: u32) -> Entry {
 fn put_key(inout o: ChunkSeq[u8], in t: Table, id: u32) {
     let (s, e) = t.keys.span(symbol_from_id(id));
     for i in s..e {
-        let c = match t.keys.text_byte(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
+        let c = t.keys.text_byte(i).unwrap_or(0);
         o.push(c);
     }
 }
@@ -1161,10 +1104,7 @@ fn dump(in c: Collect, in s: Srcs, inout o: ChunkSeq[u8]) {
 }
 
 pub fn word32(in s: ChunkSeq[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- entries
@@ -1187,7 +1127,7 @@ fn collect_all(inout c: Collect, in a: Ast, src: u8, shift: u32, skip: bool, in 
 // shifted, or 0 for an empty one (`integer_widths::module_end`).
 fn prelude_end(in a: Ast, shift: u32, in defined: Interner) -> u32 {
     let e = module_end(in a, true, in defined);
-    if e == 0 { 0 } else { wrapping_add(e, shift) }
+    if e == 0 { 0 } else { e +% shift }
 }
 
 fn max32(a: u32, b: u32) -> u32 {
@@ -1219,7 +1159,7 @@ pub fn checked_collected(in source: Str) -> Collected {
 // ownership-checked collection.
 pub fn checked_collects_clean(in source: Str) -> bool {
     let w = checked_collected(in source);
-    w.c.diags.len() == 0
+    w.c.diags.is_empty()
 }
 
 fn collected_with(in source: Str, checked: bool) -> Collected {
@@ -1230,21 +1170,19 @@ fn collected_with(in source: Str, checked: bool) -> Collected {
 // already lowered (a package graph's merged module, whose text the checker
 // never reads).
 pub fn checked_collected_of(in module: Ast) -> Collected {
-    let mut scratch = String::new();
-    collected_ast(ast_clone_in_heap(in module, inout scratch), true)
+    collected_ast(ast_clone_in_heap(in module), true)
 }
 
 // `collected` over the module `module` the caller lowered.
 pub fn collected_of(in module: Ast) -> Collected {
-    let mut scratch = String::new();
-    collected_ast(ast_clone_in_heap(in module, inout scratch), false)
+    collected_ast(ast_clone_in_heap(in module), false)
 }
 
 fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     let mut module = module;
     match literal_member_names(in module) {
         Option::Some(names) => {
-            if names.len() != 0 {
+            if !names.is_empty() {
                 let mut kept = ChunkSeq::new[u32]();
                 for i in 0..module.m_items.len() {
                     let id = word32(in module.m_items, i);
@@ -1278,26 +1216,26 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     } else {
         module_end(in module, false, in defined)
     };
-    let x_shift = wrapping_add(module_last, 1);
+    let x_shift = module_last +% 1;
     let xsrc = secret_source(in uses, in module);
     let secret = lower_source(in xsrc.as_str()).ast;
     let x_end = prelude_end(in secret, x_shift, in defined);
-    let w_shift = wrapping_add(max32(x_end, module_last), 1);
+    let w_shift = max32(x_end, module_last) +% 1;
     let wsrc = width_source(in uses, in module);
     let width = lower_source(in wsrc.as_str()).ast;
     let w_end0 = max32(x_end, prelude_end(in width, w_shift, in defined));
-    let f_shift = wrapping_add(max32(w_end0, module_last), 1);
+    let f_shift = max32(w_end0, module_last) +% 1;
     let fsrc = float_source(in uses, in module);
     let floats = lower_source(in fsrc.as_str()).ast;
     let w_end = max32(w_end0, prelude_end(in floats, f_shift, in defined));
-    let s_shift = wrapping_add(max32(w_end, module_last), 1);
+    let s_shift = max32(w_end, module_last) +% 1;
     let strings = if needs_strings(in uses) {
         lower_source(in strings_source()).ast
     } else {
         lower_source(in "").ast
     };
     let s_end = max32(w_end, prelude_end(in strings, s_shift, in defined));
-    let a_shift = wrapping_add(max32(s_end, module_last), 1);
+    let a_shift = max32(s_end, module_last) +% 1;
     let mut asrc = String::new();
     if needs_atomics(in module) {
         asrc.push_str(in atomics_source());
@@ -1307,7 +1245,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     }
     let atomics = lower_source(in asrc.as_str()).ast;
     let after = max32(s_end, prelude_end(in atomics, a_shift, in defined));
-    let o_shift = wrapping_add(max32(after, module_last), 1);
+    let o_shift = max32(after, module_last) +% 1;
     let option = if needs_option(in uses, in defined) {
         lower_source(in option_source()).ast
     } else {
@@ -1315,20 +1253,20 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     };
     let s = Srcs {
         base: lower_source(in base_source()).ast,
-        module: module,
-        strings: strings,
-        option: option,
-        width: width,
-        atomics: atomics,
-        floats: floats,
-        secret: secret,
-        region: region,
-        w_shift: w_shift,
-        x_shift: x_shift,
-        f_shift: f_shift,
-        a_shift: a_shift,
-        s_shift: s_shift,
-        o_shift: o_shift
+        module,
+        strings,
+        option,
+        width,
+        atomics,
+        floats,
+        secret,
+        region,
+        w_shift,
+        x_shift,
+        f_shift,
+        a_shift,
+        s_shift,
+        o_shift
     };
     let mut c = Collect {
         adts: table_new(),
@@ -1352,7 +1290,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     collect_all(inout c, in s.strings, SRC_STRINGS, s_shift, true, in defined);
     collect_all(inout c, in s.atomics, SRC_ATOMICS, a_shift, false, in none_defined);
     collect_all(inout c, in s.option, SRC_OPTION, o_shift, true, in defined);
-    Collected { c: c, s: s }
+    Collected { c, s }
 }
 
 // The harness entry: the dump of `World::collect` over `source`'s parse.
@@ -1382,7 +1320,7 @@ fn w_n(inout o: ChunkSeq[u8], v: u64) {
             o.push(b);
             return;
         }
-        o.push(wrapping_add(b, LEB_CONTINUATION));
+        o.push(b +% LEB_CONTINUATION);
     }
 }
 
@@ -1405,13 +1343,13 @@ fn w_name(inout o: ChunkSeq[u8], in a: Ast, sym: u32) {
         return;
     }
     let (s, e) = a.names.span(symbol_from_id(sym));
-    w_n(inout o, wrapping_sub(e, s));
+    w_n(inout o, e -% s);
     put_name(inout o, in a, sym);
 }
 
 fn w_key(inout o: ChunkSeq[u8], in t: Table, id: u32) {
     let (s, e) = t.keys.span(symbol_from_id(id));
-    w_n(inout o, wrapping_sub(e, s));
+    w_n(inout o, e -% s);
     put_key(inout o, in t, id);
 }
 
@@ -1519,8 +1457,8 @@ fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         let pairs = list_len(in a, n.a) / PAIR;
         w_n(inout o, pairs);
         for i in 0..pairs {
-            w_n(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
-            w_ty(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)), in nm);
+            w_n(inout o, widen_u64(list_at(in a, n.a, i *% PAIR)));
+            w_ty(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm);
         }
         w_ty(inout o, in a, n.b, in nm);
         w_effects(inout o, in a, n.c);
@@ -1580,7 +1518,7 @@ fn w_fn_in(inout o: ChunkSeq[u8], in a: Ast, e: Entry, in key: String, active: b
     let n = fn_node(in a, e.node);
     let mut count = list_len(in a, n.generics);
     if e.imp != none() {
-        count = wrapping_add(count, list_len(in a, impl_node(in a, e.imp).generics));
+        count = count +% list_len(in a, impl_node(in a, e.imp).generics);
     }
     w_n(inout o, count);
     if e.imp != none() {
@@ -1701,7 +1639,7 @@ fn seen_new() -> Seen {
     }
 }
 
-fn mode_at(in ms: ChunkSeq[u8], i: u64) -> u8 {
+fn mode_at(in ms: Slice[u8], i: u64) -> u8 {
     match ms.try_get(i) {
         Option::Some(m) => m,
         Option::None => MODE_NONE,
@@ -1789,12 +1727,12 @@ fn is_vector(in a: Ast, t: u32) -> bool {
         if d < DIGIT_ZERO || d > DIGIT_NINE {
             return false;
         }
-        lanes = wrapping_add(wrapping_mul(lanes, DECIMAL), widen_u64(wrapping_sub(d, DIGIT_ZERO)));
+        lanes = (lanes *% DECIMAL) +% widen_u64(d -% DIGIT_ZERO);
         if lanes > MAX_LANES {
             return false;
         }
     }
-    let bits = wrapping_mul(elem_bits(in a, list_at(in a, n.b, 0)), lanes);
+    let bits = elem_bits(in a, list_at(in a, n.b, 0)) *% lanes;
     bits == CHUNK_BITS || bits == AVX2_BITS || bits == AVX512_BITS
 }
 
@@ -1816,6 +1754,10 @@ fn name_mode(in name: Str, nargs: u64, in b: Bounds) -> u8 {
     }
     if region_storage_name(in name) && nargs < 2 {
         return MODE_LINEAR;
+    }
+    // The sequence descriptor is an affine owner, even for copy elements.
+    if name == REGION_SEQ_NAME {
+        return MODE_AFFINE;
     }
     if (name == "ChunkSeq" || name == "Slice" || name == "TiledSeq") && nargs == 0 {
         return MODE_AFFINE;
@@ -1919,11 +1861,13 @@ fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
     for i in 0..seen.ids.len() {
         if word32(in seen.ids, i) == id {
             let from = start_at(in seen, i);
-            let to = start_at(in seen, wrapping_add(i, 1));
-            if wrapping_sub(to, from) == args.len() {
+            let to = start_at(in seen, i +% 1);
+            if (to -% from) == args.len() {
                 let mut same = true;
                 for k in 0..args.len() {
-                    if mode_at(in seen.modes, wrapping_add(from, k)) != mode_at(in args, k) {
+                    if mode_at(in seen.modes.as_slice(), from +% k)
+                        != mode_at(in args.as_slice(), k)
+                    {
                         same = false;
                         break;
                     }
@@ -1937,13 +1881,13 @@ fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
     seen.ids.push(id);
     seen.starts.push(seen.modes.len());
     for k in 0..args.len() {
-        seen.modes.push(mode_at(in args, k));
+        seen.modes.push(mode_at(in args.as_slice(), k));
     }
     false
 }
 
 fn seen_leave(inout seen: Seen) {
-    let last = wrapping_sub(seen.ids.len(), 1);
+    let last = seen.ids.len() -% 1;
     let from = start_at(in seen, last);
     seen.ids.truncate(last);
     seen.starts.truncate(last);
@@ -2073,23 +2017,20 @@ pub fn instantiated_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8]) -
 fn head_is(in a: Ast, sym: u32, in lit: Str) -> bool {
     let (s, e) = a.names.span(symbol_from_id(sym));
     let t = lit.as_bytes();
-    let n = wrapping_sub(e, s);
+    let n = e -% s;
     if n < t.len() {
         return false;
     }
     for i in 0..t.len() {
-        let c = match t.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        if name_byte(in a, wrapping_add(s, i)) != c {
+        let c = t.try_get(i).unwrap_or(0);
+        if name_byte(in a, s +% i) != c {
             return false;
         }
     }
     n == t.len()
-        || (n > wrapping_add(t.len(), 1)
-            && name_byte(in a, wrapping_add(s, t.len())) == COLON
-            && name_byte(in a, wrapping_add(wrapping_add(s, t.len()), 1)) == COLON)
+        || (n > (t.len() +% 1)
+            && name_byte(in a, s +% t.len()) == COLON
+            && name_byte(in a, (s +% t.len()) +% 1) == COLON)
 }
 
 // A name that makes the checker elaborate the module before collecting
@@ -2212,17 +2153,11 @@ fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
     if hay.len() < t.len() {
         return false;
     }
-    for i in 0..wrapping_add(wrapping_sub(hay.len(), t.len()), 1) {
+    for i in 0..((hay.len() -% t.len()) +% 1) {
         let mut ok = true;
         for j in 0..t.len() {
-            let x = match hay.try_get(wrapping_add(i, j)) {
-                Option::Some(c) => c,
-                Option::None => 0,
-            };
-            let y = match t.try_get(j) {
-                Option::Some(c) => c,
-                Option::None => 1,
-            };
+            let x = hay.try_get(i +% j).unwrap_or(0);
+            let y = t.try_get(j).unwrap_or(1);
             if x != y {
                 ok = false;
                 break;
@@ -2382,7 +2317,7 @@ const GENERATOR_FRAME_PREFIX: Str = "_generator";
 // Whether the module holds a generator, deferred or lowered.
 pub fn has_generator(in a: Ast) -> bool {
     let shells: ChunkSeq[GeneratorShell] = generator_shells(in a);
-    if shells.len() != 0 {
+    if !shells.is_empty() {
         return true;
     }
     for i in 0..a.names.len() {
@@ -2475,9 +2410,9 @@ fn names_path_under(in a: Ast, sym: u32, head: u32) -> bool {
         }
     }
     t.len() == p.len()
-        || (t.len() > wrapping_add(p.len(), 1)
+        || (t.len() > (p.len() +% 1)
             && t.try_get(p.len()) == Option::Some(COLON)
-            && t.try_get(wrapping_add(p.len(), 1)) == Option::Some(COLON))
+            && t.try_get(p.len() +% 1) == Option::Some(COLON))
 }
 
 // Whether every trait declaration of `a` is a bare set of method signatures
@@ -2609,7 +2544,7 @@ fn trait_named(in a: Ast, name: u32) -> Option[TraitNode] {
         }
         let t = trait_node(in a, it.node);
         if t.name == name {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
             found = t;
         }
     }
@@ -2669,7 +2604,7 @@ fn plain_adt_named(in a: Ast, name: u32) -> bool {
             if list_len(in a, x.generics) != 0 {
                 return false;
             }
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     for k in 0..a.type_aliases.len() {
@@ -2760,16 +2695,16 @@ fn names_path_ending(in a: Ast, sym: u32, tail: u32) -> bool {
     let t = text.as_bytes();
     let p = last.as_bytes();
     let cut = MEMBER_SEPARATOR.len();
-    if t.len() <= wrapping_add(p.len(), cut) {
+    if t.len() <= (p.len() +% cut) {
         return false;
     }
-    let at = wrapping_sub(t.len(), p.len());
+    let at = t.len() -% p.len();
     for i in 0..p.len() {
-        if t.try_get(wrapping_add(at, i)) != p.try_get(i) {
+        if t.try_get(at +% i) != p.try_get(i) {
             return false;
         }
     }
-    text_at(in t, wrapping_sub(at, cut), in MEMBER_SEPARATOR)
+    text_at(in t, at -% cut, in MEMBER_SEPARATOR)
 }
 
 // Whether no expression or type of the module names a trait (`heads`), `Self`
@@ -2861,7 +2796,7 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
         let id = word32(in a.m_items, i);
         let it = item_node(in a, id);
         if it.kind == I_CONFORMANCE {
-            conformances = wrapping_add(conformances, 1);
+            conformances = conformances +% 1;
             if !generator_stream_conformance(in a, it.node) {
                 confs.push(id);
             }
@@ -2875,7 +2810,7 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
     }
     // Every trait reference is a conformance's: none in a bound, `where` or
     // `dyn`.
-    if confs.len() == 0 || a.trait_refs.len() != conformances {
+    if confs.is_empty() || a.trait_refs.len() != conformances {
         return Option::None;
     }
     for i in 0..confs.len() {
@@ -2914,8 +2849,7 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
     if !conformance_names_plain(in a, in heads, in conformed, in methods) {
         return Option::None;
     }
-    let mut scratch = String::new();
-    let mut b = ast_clone_in_heap(in a, inout scratch);
+    let mut b = ast_clone_in_heap(in a);
     for i in 0..confs.len() {
         let id = word32(in confs, i);
         let c = conf_node(in a, item_node(in a, id).node);
@@ -3118,9 +3052,9 @@ pub fn telemetrable_injected(in source: Str, in a: Ast) -> bool {
     if text.len() < tail.len() {
         return false;
     }
-    let from = wrapping_sub(text.len(), tail.len());
+    let from = text.len() -% tail.len();
     for i in 0..tail.len() {
-        if text.try_get(wrapping_add(from, i)) != tail.try_get(i) {
+        if text.try_get(from +% i) != tail.try_get(i) {
             return false;
         }
     }
@@ -3167,12 +3101,12 @@ const MODULE_SEPARATOR: Str = "__";
 const MEMBER_SEPARATOR: Str = "::";
 
 fn text_at(in text: Slice[u8], at: u64, in part: Str) -> bool {
-    let end = wrapping_add(at, part.len());
+    let end = at +% part.len();
     if end > text.len() {
         return false;
     }
     for i in 0..part.len() {
-        if text.try_get(wrapping_add(at, i)) != part.try_byte_at(i) {
+        if text.try_get(at +% i) != part.try_byte_at(i) {
             return false;
         }
     }
@@ -3186,15 +3120,11 @@ pub fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
         if !text_at(in text, at, in CONST_PREFIX)
             || (at != 0
                 && (at < MODULE_SEPARATOR.len()
-                    || !text_at(
-                        in text,
-                        wrapping_sub(at, MODULE_SEPARATOR.len()),
-                        in MODULE_SEPARATOR
-                    )))
+                    || !text_at(in text, at -% MODULE_SEPARATOR.len(), in MODULE_SEPARATOR)))
         {
             continue;
         }
-        let start = wrapping_add(at, CONST_PREFIX.len());
+        let start = at +% CONST_PREFIX.len();
         for end in start..text.len() {
             if text_at(in text, end, in MEMBER_SEPARATOR) {
                 group.extend(in text[0..at]);
@@ -3230,10 +3160,10 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
         if !member_group(in name.as_bytes(), inout group) {
             continue;
         }
-        if f.result == none() || group.len() == 0 {
+        if f.result == none() || group.is_empty() {
             return Option::None;
         }
-        if members.len() == 0 {
+        if members.is_empty() {
             members.resize(a.names.len(), false);
             literals.resize(a.names.len(), false);
         }
@@ -3248,7 +3178,7 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
             let _ = literals.try_set(widen_u64(f.name), true);
         }
     }
-    if members.len() == 0 {
+    if members.is_empty() {
         return Option::Some(members);
     }
     for i in 0..a.m_items.len() {
@@ -3292,7 +3222,7 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
         Option::Some(members) => members,
         Option::None => return found,
     };
-    if members.len() == 0 {
+    if members.is_empty() {
         return found;
     }
     let mut kinds = ChunkSeq::new[bool]();
@@ -3335,9 +3265,9 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
             name: f.name,
             start: widen_u64(f.start),
             end: widen_u64(f.end),
-            duplicate: duplicate,
-            clash: clash,
-            not_literal: not_literal
+            duplicate,
+            clash,
+            not_literal
         });
     }
     found
@@ -3379,9 +3309,9 @@ fn nominal_box(in w: Collected) -> u8 {
     box_mode(in w, in args, inout seen)
 }
 
-fn w_adt_index(inout o: ChunkSeq[u8], in w: Collected, in a: Ast, x: u32, in key: String) {
+fn w_adt_index(inout o: ChunkSeq[u8], in w: Collected, in a: Ast, x: u32, in key: Str) {
     w_n(inout o, list_len(in a, adt_node(in a, x).generics));
-    w_n(inout o, widen_u64(nominal_mode(in w, in a, x, in key.as_str())));
+    w_n(inout o, widen_u64(nominal_mode(in w, in a, x, in key)));
 }
 
 fn w_adt_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
@@ -3540,14 +3470,14 @@ fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         w_key(inout o, in w.c.functions, id);
-        w_b(inout o, false);
-        w_fn_entry(
-            inout o,
-            in w.s,
-            entry_at(in w.c.functions, id),
-            in key_text(in w.c.functions, id),
-            active
-        );
+        // Keep specialized bodies available to checked consumers, while
+        // exporting only the source declaration in interfaces and locks.
+        let entry = entry_at(in w.c.functions, id);
+        let generated = active
+            && entry.src == SRC_MODULE
+            && region_instance_shift(in w.s.module, fn_node(in w.s.module, entry.node)) != 0;
+        w_b(inout o, generated);
+        w_fn_entry(inout o, in w.s, entry, in key_text(in w.c.functions, id), active);
     }
 }
 
@@ -3762,15 +3692,9 @@ fn f_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm, inout ok: bool) {
                 o.push(COMMA);
             }
             o.push(OPEN_BRACKET);
-            f_pass(inout o, wrapping_u8(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            f_pass(inout o, wrapping_u8(list_at(in a, n.a, i *% PAIR)));
             o.push(COMMA);
-            f_ty(
-                inout o,
-                in a,
-                list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)),
-                in nm,
-                inout ok
-            );
+            f_ty(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm, inout ok);
             o.push(CLOSE_BRACKET);
         }
         f_text(inout o, "],\"result\":");

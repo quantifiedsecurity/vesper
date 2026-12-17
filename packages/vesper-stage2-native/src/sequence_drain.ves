@@ -15,7 +15,8 @@ use self::call_graph::{
 };
 use self::native::{ARGUMENT_PATH, BIND_NAME, BIND_PATTERN, READ_PASS};
 use self::patterns::{
-    CONSTRUCTOR_PATTERN_NAME, EnumPatternField, PATTERN_HEADER_WORDS, enum_pattern_fields, match_arm
+    CONSTRUCTOR_PATTERN_NAME, CONSTRUCTOR_PATTERN_COUNT, EnumPatternField, PATTERN_HEADER_WORDS,
+    enum_pattern_fields, pattern_payload
 };
 use self::sequence::{SequenceOp, sequence_argument, sequence_op};
 use self::sequence_element::{ElementLayout, element_layout};
@@ -87,7 +88,7 @@ fn branch_pattern(in low: L, ty: u32, start: u64, end: u64) -> Option[Option[u32
     if enum_pattern_fields(in low, ty, 0, start, end, inout fields).is_none() {
         return Option::None;
     }
-    if low.ctx.names.spells(variant.name, in NONE_CONSTRUCTOR.as_bytes()) && fields.len() == 0 {
+    if low.ctx.names.spells(variant.name, in NONE_CONSTRUCTOR.as_bytes()) && fields.is_empty() {
         return Option::Some(Option::None);
     }
     if !low.ctx.names.spells(variant.name, in SOME_CONSTRUCTOR.as_bytes()) || fields.len() != 1 {
@@ -118,14 +119,24 @@ fn bound_item(in low: L, inst: InstRow, pop: InstRow) -> Option[Option[u32]] {
 
 fn branch_at(in low: L, head: BlockRow, ty: u32, at: u64) -> Option[(OptionBranch, u64)] {
     let end = add(head.ta, head.tn);
-    let arm = match_arm(in low, at, end, false);
-    if arm.target == NO_VALUE {
+    // Only None and Some(binding) are legal drain arms.
+    let mut target = pattern_payload(in low, at, end);
+    if target == NO_VALUE || low.program.op(at) != Pat::Constructor {
         return Option::None;
     }
-    match branch_pattern(in low, ty, at, arm.target) {
-        Option::Some(item) => Option::Some(
-            (OptionBranch { item: item, block: low.program.op(arm.target) }, inc(arm.target))
-        ),
+    let count = low.program.op(add(at, CONSTRUCTOR_PATTERN_COUNT));
+    if count == 1 {
+        if target >= end || low.program.tag(target) != Tag::Name {
+            return Option::None;
+        }
+        target = pattern_payload(in low, inc(target), end);
+    }
+    if count > 1 || target >= end || low.program.tag(target) != Tag::Block {
+        return Option::None;
+    }
+    match branch_pattern(in low, ty, at, target) {
+        Option::Some(item) =>
+            Option::Some((OptionBranch { item, block: low.program.op(target) }, inc(target))),
         Option::None => Option::None,
     }
 }
@@ -385,10 +396,10 @@ pub fn sequence_drain(in low: L, f: FnR, row: FnRow) -> Option[SequenceDrain] {
         return Option::None;
     }
     let facts = DrainBranch {
-        pop: pop,
+        pop,
         owner: alias,
         sequence: owner.ty,
-        item: item,
+        item,
         item_ty: element.ty,
         accumulator: accumulator.name,
         accumulator_ty: accumulator.ty,
@@ -402,13 +413,7 @@ pub fn sequence_drain(in low: L, f: FnR, row: FnRow) -> Option[SequenceDrain] {
         Option::Some(dest) => dest,
         Option::None => return Option::None,
     };
-    Option::Some(SequenceDrain {
-        formal: owner.name,
-        owner: alias,
-        element: element,
-        recurse: recurse,
-        finish: finish
-    })
+    Option::Some(SequenceDrain { formal: owner.name, owner: alias, element, recurse, finish })
 }
 
 pub fn drain_function(in low: L, f: FnR) -> Option[SequenceDrain] {

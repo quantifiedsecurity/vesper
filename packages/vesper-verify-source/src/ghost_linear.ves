@@ -47,26 +47,21 @@ pub enum Module {
 }
 
 fn next(in t: Tokens, i: u64) -> u64 {
-    let mut j = wrapping_add(i, 1);
+    let mut j = i +% 1;
     while trivia_kind(t.kind.try_get(j).unwrap_or(k_eof())) {
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     j
 }
 
-fn has(in seq: ChunkSeq[u32], sym: u32) -> bool {
-    for x in seq {
-        if x == sym {
-            return true;
-        }
-    }
-    false
+fn has(in seq: Slice[bool], sym: u32) -> bool {
+    seq.try_get(widen_u64(sym)).unwrap_or(false)
 }
 
 fn uses_ownership(
     in t: Tokens,
-    in types: ChunkSeq[u32],
-    in proofs: ChunkSeq[u32],
+    in types: ChunkSeq[bool],
+    in proofs: ChunkSeq[bool],
     start: u64,
     end: u64
 ) -> bool {
@@ -74,7 +69,9 @@ fn uses_ownership(
     while pos < end {
         let k = t.kind.try_get(pos).unwrap_or(k_eof());
         let sym = token_sym(in t, pos);
-        if (k == k_upper() && has(in types, sym)) || (k == k_lower() && has(in proofs, sym)) {
+        if (k == k_upper() && has(in types.as_slice(), sym))
+            || (k == k_lower() && has(in proofs.as_slice(), sym))
+        {
             return true;
         }
         pos = next(in t, pos);
@@ -84,10 +81,10 @@ fn uses_ownership(
 
 fn ownership_helpers(
     in t: Tokens,
-    in types: ChunkSeq[u32],
-    in candidates: ChunkSeq[ProofCandidate]
+    in types: ChunkSeq[bool],
+    in candidates: Slice[ProofCandidate]
 ) -> ChunkSeq[bool] {
-    let symbols = wrapping_add(t.sym_start.len(), 1);
+    let symbols = t.sym_start.len() +% 1;
     let mut declared = ChunkSeq::new[bool]();
     declared.resize(symbols, false);
     for candidate in candidates {
@@ -99,6 +96,8 @@ fn ownership_helpers(
     let mut erased = ChunkSeq::new[bool]();
     erased.resize(symbols, false);
     let mut pending = ChunkSeq::new[u64]();
+    pending.resize(candidates.len(), 0);
+    let mut tail = 0u64;
     for candidate in candidates {
         let caller = widen_u64(token_sym(in t, candidate.name));
         let mut pos = next(in t, candidate.name);
@@ -106,14 +105,15 @@ fn ownership_helpers(
             let kind = t.kind.try_get(pos).unwrap_or(k_eof());
             let sym = token_sym(in t, pos);
             let key = widen_u64(sym);
-            if kind == k_upper() && has(in types, sym) && !erased.try_get(caller).unwrap_or(false) {
+            if kind == k_upper()
+                && has(in types.as_slice(), sym)
+                && !erased.try_get(caller).unwrap_or(false)
+            {
                 let stored = erased.try_set(caller, true);
-                pending.push(caller);
+                let _ = pending.try_set(tail, caller);
+                tail = tail +% 1;
             } else if kind == k_lower() && declared.try_get(key).unwrap_or(false) {
-                references.push(ProofReference {
-                    caller: caller,
-                    next: heads.try_get(key).unwrap_or(0)
-                });
+                references.push(ProofReference { caller, next: heads.try_get(key).unwrap_or(0) });
                 let stored = heads.try_set(key, references.len());
             }
             pos = next(in t, pos);
@@ -122,20 +122,21 @@ fn ownership_helpers(
     // Walk callers of every identified helper, regardless of declaration order.
     // A zero list head denotes no reference, so edge indices are one based.
     let mut index = 0u64;
-    while index < pending.len() {
+    while index < tail {
         let callee = pending.try_get(index).unwrap_or(0);
         let mut head = heads.try_get(callee).unwrap_or(0);
         while head != 0 {
             let reference = references
-                .try_get(wrapping_sub(head, 1))
+                .try_get(head -% 1)
                 .unwrap_or(ProofReference { caller: 0, next: 0 });
             if !erased.try_get(reference.caller).unwrap_or(false) {
                 let stored = erased.try_set(reference.caller, true);
-                pending.push(reference.caller);
+                let _ = pending.try_set(tail, reference.caller);
+                tail = tail +% 1;
             }
             head = reference.next;
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     erased
 }
@@ -150,10 +151,10 @@ fn close(in t: Tokens, open: u64) -> u64 {
     while pos < t.kind.len() {
         let k = t.kind.try_get(pos).unwrap_or(k_eof());
         if k == k_l_brace() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         }
         if k == k_r_brace() {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 return pos;
             }
@@ -163,55 +164,59 @@ fn close(in t: Tokens, open: u64) -> u64 {
     NO_TOKEN
 }
 
-fn clean(in words: ChunkSeq[u64]) -> bool {
+fn clean(in words: Slice[u64]) -> bool {
     words.len() == CLEAN_DIAGNOSTIC_WORDS
         && words.try_get(0) == Option::Some(OWNERSHIP_PRODUCED)
         && words.try_get(1) == Option::Some(0)
 }
 
 pub fn ordinary_checked(in source: Str) -> bool {
-    clean(in ir_check_from_source(in source))
+    clean(in ir_check_from_source(in source).as_slice())
 }
 
 fn acyclic_blocks(in l: L, f: FnRow) -> bool {
     let mut incoming = ChunkSeq::new[u64]();
     incoming.resize(f.bc, 0);
     for j in 0..f.bc {
-        let block = l.program.block(wrapping_add(f.b0, j));
-        for pos in block.ta..wrapping_add(block.ta, block.tn) {
+        let block = l.program.block(f.b0 +% j);
+        for pos in block.ta..(block.ta +% block.tn) {
             if l.program.tag(pos) == Tag::Block {
                 let target = l.program.op(pos);
                 let count = match incoming.try_get(target) {
                     Option::Some(n) => n,
                     Option::None => return false,
                 };
-                let stored = incoming.try_set(target, wrapping_add(count, 1));
+                let stored = incoming.try_set(target, count +% 1);
             }
         }
     }
     // Lowering can allocate a join before the arms that branch into it.
     // Count edges in the graph so those jumps do not look like loop backs.
     let mut ready = ChunkSeq::new[u64]();
+    ready.resize(f.bc, 0);
+    let mut tail = 0u64;
     for j in 0..f.bc {
         if incoming.try_get(j) == Option::Some(0) {
-            ready.push(j);
+            let _ = ready.try_set(tail, j);
+            tail = tail +% 1;
         }
     }
     let mut visited = 0u64;
-    while visited < ready.len() {
+    while visited < tail {
         let j = ready.try_get(visited).unwrap_or(0);
-        let block = l.program.block(wrapping_add(f.b0, j));
-        for pos in block.ta..wrapping_add(block.ta, block.tn) {
+        let block = l.program.block(f.b0 +% j);
+        for pos in block.ta..(block.ta +% block.tn) {
             if l.program.tag(pos) == Tag::Block {
                 let target = l.program.op(pos);
-                let count = wrapping_sub(incoming.try_get(target).unwrap_or(0), 1);
+                let count = incoming.try_get(target).unwrap_or(0) -% 1;
                 let stored = incoming.try_set(target, count);
                 if count == 0 {
-                    ready.push(target);
+                    let _ = ready.try_set(tail, target);
+                    tail = tail +% 1;
                 }
             }
         }
-        visited = wrapping_add(visited, 1);
+        visited = visited +% 1;
     }
     visited == f.bc
 }
@@ -222,15 +227,15 @@ fn terminating(in l: L) -> bool {
         return false;
     }
     let mut calls = ChunkSeq::new[bool]();
-    calls.resize(wrapping_mul(count, count), false);
+    calls.resize(count *% count, false);
     for i in 0..count {
         let f = l.program.function(i);
         if f.bc == 0 || !acyclic_blocks(in l, f) {
             return false;
         }
         for j in 0..f.bc {
-            let block = l.program.block(wrapping_add(f.b0, j));
-            let end = wrapping_add(block.i0, block.ic);
+            let block = l.program.block(f.b0 +% j);
+            let end = block.i0 +% block.ic;
             let returns_early = match local_return_instruction(in l, f, block) {
                 Option::Some(_) => true,
                 Option::None => false,
@@ -253,7 +258,7 @@ fn terminating(in l: L) -> bool {
                     let mut found = false;
                     for k in 0..count {
                         if widen_u64(l.program.function(k).name) == callee {
-                            let set = calls.try_set(wrapping_add(wrapping_mul(i, count), k), true);
+                            let set = calls.try_set((i *% count) +% k, true);
                             found = true;
                             break;
                         }
@@ -268,7 +273,7 @@ fn terminating(in l: L) -> bool {
                     && inst.op != Op::Const
                     && inst.op != Op::Tuple
                     && inst.op != Op::Project
-                    && !(returns_early && wrapping_add(index, 1) == end)
+                    && !(returns_early && (index +% 1) == end)
                 {
                     return false;
                 }
@@ -285,7 +290,7 @@ fn terminating(in l: L) -> bool {
             if !done.try_get(i).unwrap_or(false) {
                 let mut ready = true;
                 for j in 0..count {
-                    if calls.try_get(wrapping_add(wrapping_mul(i, count), j)).unwrap_or(true)
+                    if calls.try_get((i *% count) +% j).unwrap_or(true)
                         && !done.try_get(j).unwrap_or(false)
                     {
                         ready = false;
@@ -294,7 +299,7 @@ fn terminating(in l: L) -> bool {
                 }
                 if ready {
                     let set = done.try_set(i, true);
-                    remaining = wrapping_sub(remaining, 1);
+                    remaining = remaining -% 1;
                 }
             }
         }
@@ -314,11 +319,14 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
         max_tokens(),
         max_diagnostics()
     );
-    if t.rejected || t.limited || diagnostics.code.len() != 0 {
+    if t.rejected || t.limited || !diagnostics.code.is_empty() {
         return Module::InvalidGhostModule;
     }
-    let mut types = ChunkSeq::new[u32]();
-    let mut proofs = ChunkSeq::new[u32]();
+    let mut types = ChunkSeq::new[bool]();
+    types.resize(t.sym_start.len() +% 1, false);
+    let mut any_types = false;
+    let mut proofs = ChunkSeq::new[bool]();
+    let mut proof_count = 0u64;
     let mut spans = ChunkSeq::new[Span]();
     let mut pos = 0u64;
     // Braces of other items are skipped, so declarations cannot escape a nested scope.
@@ -358,10 +366,11 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
                 return Module::InvalidGhostModule;
             }
             let sym = token_sym(in t, n);
-            if has(in types, sym) {
+            if has(in types.as_slice(), sym) {
                 return Module::InvalidGhostModule;
             }
-            types.push(sym);
+            let _ = types.try_set(widen_u64(sym), true);
+            any_types = true;
             spans.push(Span { from: pos, to: end, body: linear });
             pos = next(in t, end);
         } else if t.kind.try_get(pos) == Option::Some(k_l_brace()) {
@@ -374,7 +383,7 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             pos = next(in t, pos);
         }
     }
-    if types.len() == 0 {
+    if !any_types {
         return Module::Ordinary;
     }
     let mut selected = all;
@@ -419,14 +428,16 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             pos = next(in t, pos);
         }
     }
-    let erased = ownership_helpers(in t, in types, in candidates);
+    proofs.resize(types.len(), false);
+    let erased = ownership_helpers(in t, in types, in candidates.as_slice());
     for candidate in candidates {
         let sym = token_sym(in t, candidate.name);
         if erased.try_get(widen_u64(sym)).unwrap_or(false) {
-            if has(in proofs, sym) || proofs.len() == MAX_FUNCTIONS {
+            if has(in proofs.as_slice(), sym) || proof_count == MAX_FUNCTIONS {
                 return Module::InvalidGhostModule;
             }
-            proofs.push(sym);
+            let _ = proofs.try_set(widen_u64(sym), true);
+            proof_count = proof_count +% 1;
             if token_spells(in t, candidate.name, in src, in requested) {
                 selected = true;
             }
@@ -437,12 +448,12 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
     // ghost function gives its tokens an ordinary local ownership scope.
     let mut exec = ChunkSeq::new[u8]();
     exec.extend(in src);
-    let mut ghost = ChunkSeq::new[u8]();
+    // Keep the ghost module after the executable prefix until both are checked.
     for s in spans {
         let start = w32(in t.start, s.from);
         let end = token_end(in t, s.to);
-        ghost.extend(in src[w32(in t.start, s.body)..end]);
-        ghost.extend(in "\n".as_bytes());
+        exec.extend(in src[w32(in t.start, s.body)..end]);
+        exec.extend(in "\n".as_bytes());
         erase_span(inout exec, start, end);
     }
     let mut previous = NO_TOKEN;
@@ -478,11 +489,11 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
                 if t.kind.try_get(next(in t, end)) == Option::Some(@vesper/front::kinds::k_semi()) {
                     last = next(in t, end);
                 }
-                ghost.extend(in "fn vesper_erased_ownership_block_".as_bytes());
-                @vesper/check-data::util::push_decimal(inout ghost, pos);
-                ghost.extend(in "() -> Unit ".as_bytes());
-                ghost.extend(in src[w32(in t.start, open)..token_end(in t, end)]);
-                ghost.extend(in "\n".as_bytes());
+                exec.extend(in "fn vesper_erased_ownership_block_".as_bytes());
+                @vesper/check-data::util::push_decimal(inout exec, pos);
+                exec.extend(in "() -> Unit ".as_bytes());
+                exec.extend(in src[w32(in t.start, open)..token_end(in t, end)]);
+                exec.extend(in "\n".as_bytes());
                 erase_span(inout exec, w32(in t.start, pos), token_end(in t, last));
                 spans.push(Span { from: pos, to: last, body: open });
                 previous = last;
@@ -507,17 +518,20 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
         if !skipped {
             let k = t.kind.try_get(pos).unwrap_or(k_eof());
             let sym = token_sym(in t, pos);
-            if (k == k_lower() && has(in proofs, sym)) || (k == k_upper() && has(in types, sym)) {
+            if (k == k_lower() && has(in proofs.as_slice(), sym))
+                || (k == k_upper() && has(in types.as_slice(), sym))
+            {
                 return Module::InvalidGhostModule;
             }
             pos = next(in t, pos);
         }
     }
-    let text = match String::from_utf8(in ghost.as_slice()) {
+    let body = exec.as_slice();
+    let text = match String::from_utf8(in body[src.len()..body.len()]) {
         Option::Some(s) => s,
         Option::None => return Module::InvalidGhostModule,
     };
-    if !clean(in ir_check_ghost_from_source(in text.as_str())) {
+    if !clean(in ir_check_ghost_from_source(in text.as_str()).as_slice()) {
         return Module::InvalidGhostModule;
     }
     let mut code = 0u64;
@@ -527,5 +541,6 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
         },
         Option::None => return Module::InvalidGhostModule,
     }
+    exec.truncate(src.len());
     Module::Erased(exec, selected)
 }

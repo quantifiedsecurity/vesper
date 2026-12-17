@@ -5,8 +5,8 @@
 // Rust wrapper reads after each call.
 
 use self::{Settings, FrameError, FrameOut, FrameReaderCore};
-use self::int::{inc, min64, max64, word, drain_front};
-use self::varint::{vdec, vput, put_record};
+use self::int::{inc, min64, max64, drain_front};
+use self::varint::{vdec, vput, vlen, put_header};
 use self::priority::{priority_update_request, priority_update_push, priority_update_parse};
 
 // SETTINGS identifiers (RFC 9114 §7.2.4.1, RFC 9204 §5, RFC 9220 §3,
@@ -122,10 +122,24 @@ fn sessions_at_least(s: Option[u64], v: u64) -> Option[u64] {
     }
 }
 
-fn contains(in s: Slice[u64], v: u64) -> bool {
-    for i in 0..s.len() {
-        if word(in s, i) == v {
+// The prefix is already validated. Walk pairs by their encoded widths,
+// including non-minimal varints, to check arbitrary extension identifiers.
+fn setting_repeated(in p: Slice[u8], end: u64, id: u64) -> bool {
+    let mut at: u64 = 0;
+    while at < end {
+        let key = match vdec(in p, at) {
+            Option::Some(n) => n,
+            Option::None => return true,
+        };
+        if key.value == id {
             return true;
+        }
+        at = at +% key.used;
+        match vdec(in p, at) {
+            Option::Some(n) => {
+                at = at +% n.used;
+            }
+            Option::None => return true,
         }
     }
     false
@@ -134,30 +148,29 @@ fn contains(in s: Slice[u64], v: u64) -> bool {
 // `Settings::parse`.
 pub fn settings_parse(in p: Slice[u8]) -> Result[Settings, FrameError] {
     let mut s = settings_default();
-    let mut seen = ChunkSeq::new[u64]();
     let mut at: u64 = 0;
     loop {
         if at >= p.len() {
             return Result::Ok(s);
         }
+        let start = at;
         let id = match vdec(in p, at) {
             Option::Some(n) => {
-                at = wrapping_add(at, n.used);
+                at = at +% n.used;
                 n.value
             }
             Option::None => return Result::Err(FrameError::H3Malformed),
         };
         let value = match vdec(in p, at) {
             Option::Some(n) => {
-                at = wrapping_add(at, n.used);
+                at = at +% n.used;
                 n.value
             }
             Option::None => return Result::Err(FrameError::H3Malformed),
         };
-        if is_http2_setting(id) || contains(in seen.as_slice(), id) {
+        if is_http2_setting(id) || setting_repeated(in p, start, id) {
             return Result::Err(FrameError::BadSetting(id));
         }
-        seen.push(id);
         if id == Setting::QpackMaxTableCapacity {
             s.qpack_max_table_capacity = value;
         } else if id == Setting::QpackBlockedStreams {
@@ -190,14 +203,16 @@ pub fn settings_parse(in p: Slice[u8]) -> Result[Settings, FrameError] {
     }
 }
 
-fn put_setting(inout r#out: ChunkSeq[u8], id: u64, value: Option[u64]) -> bool {
+fn put_setting(inout r#out: ChunkSeq[u8], write: bool, id: u64, value: Option[u64]) -> u64 {
     match value {
         Option::Some(v) => {
-            let a = vput(inout r#out, id);
-            let b = vput(inout r#out, v);
-            a && b
+            if write {
+                let _ = vput(inout r#out, id);
+                let _ = vput(inout r#out, v);
+            }
+            vlen(id) +% vlen(v)
         }
-        Option::None => true,
+        Option::None => 0,
     }
 }
 
@@ -209,28 +224,56 @@ fn on(b: bool) -> Option[u64] {
 // `Settings::encode`: the SETTINGS frame, with one reserved identifier as
 // grease (§7.2.4.1).
 pub fn settings_write(s: Settings, inout r#out: ChunkSeq[u8]) -> bool {
-    let mut p = ChunkSeq::new[u8]();
-    let mut ok = put_setting(
+    let size = settings_payload(s, inout r#out, false);
+    let ok = put_header(inout r#out, settings_type(), size);
+    let _ = settings_payload(s, inout r#out, true);
+    ok
+        && vlen(s.qpack_max_table_capacity) != 0
+        && vlen(s.qpack_blocked_streams) != 0
+        && vlen(s.max_field_section_size.unwrap_or(0)) != 0
+        && vlen(s.webtransport_max_sessions.unwrap_or(0)) != 0
+}
+
+fn settings_payload(s: Settings, inout p: ChunkSeq[u8], write: bool) -> u64 {
+    let mut size = put_setting(
         inout p,
+        write,
         Setting::QpackMaxTableCapacity,
         Option::Some(s.qpack_max_table_capacity)
     );
-    ok = put_setting(inout p, Setting::QpackBlockedStreams, Option::Some(s.qpack_blocked_streams))
-        && ok;
-    ok = put_setting(inout p, Setting::MaxFieldSectionSize, s.max_field_section_size) && ok;
-    ok = put_setting(inout p, Setting::EnableConnectProtocol, on(s.enable_connect_protocol)) && ok;
-    ok = put_setting(inout p, Setting::H3Datagram, on(s.h3_datagram)) && ok;
-    ok = put_setting(inout p, Setting::NoRfc7540Priorities, on(s.no_rfc7540_priorities)) && ok;
+    size = size
+        +% put_setting(
+            inout p,
+            write,
+            Setting::QpackBlockedStreams,
+            Option::Some(s.qpack_blocked_streams)
+        );
+    size = size
+        +% put_setting(inout p, write, Setting::MaxFieldSectionSize, s.max_field_section_size);
+    size = size
+        +% put_setting(
+            inout p,
+            write,
+            Setting::EnableConnectProtocol,
+            on(s.enable_connect_protocol)
+        );
+    size = size +% put_setting(inout p, write, Setting::H3Datagram, on(s.h3_datagram));
+    size = size
+        +% put_setting(inout p, write, Setting::NoRfc7540Priorities, on(s.no_rfc7540_priorities));
     let wt = match s.webtransport_max_sessions {
         Option::Some(_n) => on(true),
         Option::None => Option::None,
     };
-    ok = put_setting(inout p, Setting::EnableWebtransport, wt) && ok;
-    ok = put_setting(inout p, Setting::WebtransportMaxSessionsDraft07, s.webtransport_max_sessions)
-        && ok;
-    ok = put_setting(inout p, Setting::WtMaxSessions, s.webtransport_max_sessions) && ok;
-    ok = put_setting(inout p, Setting::Grease, Option::Some(0)) && ok;
-    put_record(inout r#out, settings_type(), in p.as_slice()) && ok
+    size = size +% put_setting(inout p, write, Setting::EnableWebtransport, wt);
+    size = size
+        +% put_setting(
+            inout p,
+            write,
+            Setting::WebtransportMaxSessionsDraft07,
+            s.webtransport_max_sessions
+        );
+    size = size +% put_setting(inout p, write, Setting::WtMaxSessions, s.webtransport_max_sessions);
+    size +% put_setting(inout p, write, Setting::Grease, Option::Some(0))
 }
 
 // ---------------------------------------------------------------------
@@ -245,13 +288,13 @@ pub fn reader_new(max_payload: u64, webtransport: bool) -> FrameReaderCore {
         remaining: 0,
         ty: 0,
         len: 0,
-        max_payload: max_payload,
-        webtransport: webtransport,
+        max_payload,
+        webtransport,
         r#out: ChunkSeq::new[u8]()
     }
 }
 
-pub fn reader_push(inout r: FrameReaderCore, in bytes: Slice[u8]) {
+pub fn reader_push(inout r.{buf, head}: FrameReaderCore, in bytes: Slice[u8]) {
     if r.head > 0 {
         drain_front(inout r.buf, r.head);
         r.head = 0;
@@ -260,7 +303,7 @@ pub fn reader_push(inout r: FrameReaderCore, in bytes: Slice[u8]) {
 }
 
 pub fn reader_buffered(in r: FrameReaderCore) -> u64 {
-    wrapping_sub(r.buf.len(), r.head)
+    r.buf.len() -% r.head
 }
 
 pub fn reader_at_boundary(in r: FrameReaderCore) -> bool {
@@ -268,7 +311,7 @@ pub fn reader_at_boundary(in r: FrameReaderCore) -> bool {
 }
 
 // `take_rest`: the unread bytes, moved to `out`.
-pub fn reader_take_rest(inout r: FrameReaderCore) {
+pub fn reader_take_rest(inout r.{buf, head, r#out}: FrameReaderCore) {
     r.r#out.clear();
     let n = r.buf.len();
     r.r#out.extend(in r.buf[r.head..n]);
@@ -338,20 +381,22 @@ pub fn parse_payload(
 }
 
 // `next_frame`: `FrameOut::None` until more bytes arrive.
-pub fn reader_next(inout r: FrameReaderCore) -> Result[FrameOut, FrameError] {
+pub fn reader_next(
+    inout r.{head, len, mode, r#out, remaining, ty, buf, max_payload, webtransport}: FrameReaderCore
+) -> Result[FrameOut, FrameError] {
     r.r#out.clear();
     loop {
-        let avail = wrapping_sub(r.buf.len(), r.head);
+        let avail = r.buf.len() -% r.head;
         if r.mode == Mode::Header {
             let t = match vdec(in r.buf.as_slice(), r.head) {
                 Option::Some(n) => n,
                 Option::None => return Result::Ok(FrameOut::None),
             };
-            let l = match vdec(in r.buf.as_slice(), wrapping_add(r.head, t.used)) {
+            let l = match vdec(in r.buf.as_slice(), r.head +% t.used) {
                 Option::Some(n) => n,
                 Option::None => return Result::Ok(FrameOut::None),
             };
-            r.head = wrapping_add(r.head, wrapping_add(t.used, l.used));
+            r.head = r.head +% (t.used +% l.used);
             let ty = t.value;
             let len = l.value;
             if is_http2_frame(ty) {
@@ -369,7 +414,7 @@ pub fn reader_next(inout r: FrameReaderCore) -> Result[FrameOut, FrameError] {
                 r.remaining = len;
             } else if buffered_type(ty) {
                 if len > r.max_payload {
-                    return Result::Err(FrameError::H3TooLarge { frame_type: ty, len: len });
+                    return Result::Err(FrameError::H3TooLarge { frame_type: ty, len });
                 }
                 r.mode = Mode::Payload;
                 r.ty = ty;
@@ -385,18 +430,18 @@ pub fn reader_next(inout r: FrameReaderCore) -> Result[FrameOut, FrameError] {
             }
             let n = min64(r.remaining, avail);
             let lo = r.head;
-            let hi = wrapping_add(lo, n);
+            let hi = lo +% n;
             r.r#out.extend(in r.buf[lo..hi]);
             r.head = hi;
-            r.remaining = wrapping_sub(r.remaining, n);
+            r.remaining = r.remaining -% n;
             if r.remaining == 0 {
                 r.mode = Mode::Header;
             }
             return Result::Ok(FrameOut::Data);
         } else if r.mode == Mode::Skip {
             let n = min64(r.remaining, avail);
-            r.head = wrapping_add(r.head, n);
-            r.remaining = wrapping_sub(r.remaining, n);
+            r.head = r.head +% n;
+            r.remaining = r.remaining -% n;
             if r.remaining > 0 {
                 return Result::Ok(FrameOut::None);
             }
@@ -407,7 +452,7 @@ pub fn reader_next(inout r: FrameReaderCore) -> Result[FrameOut, FrameError] {
                     return Result::Ok(FrameOut::None);
                 }
                 let lo = r.head;
-                let hi = wrapping_add(lo, r.len);
+                let hi = lo +% r.len;
                 r.head = hi;
                 r.mode = Mode::Header;
                 return parse_payload(r.ty, in r.buf[lo..hi], inout r.r#out);

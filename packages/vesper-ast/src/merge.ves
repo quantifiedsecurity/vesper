@@ -16,14 +16,14 @@
 // whatever arena layout the module ASTs had.
 
 use self::{
-    Ast, ast_new, none, ListRef, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode,
-    ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode,
-    EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode,
-    ConfNode, ItemNode, ModelUseNode, BoundNode, list_len, list_at, expr_at, pat_at, type_at,
-    lit_at, LIT_BYTE_STRING, PAT_RANGE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
-    TYPE_ROW, TYPE_INT_LITERAL, TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN, FUNCTION_PARAM_WORDS,
-    FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY,
-    EX_BINARY, EX_IF, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    Ast, ast_new, none, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode, ParamNode,
+    EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode,
+    ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode,
+    ModelUseNode, BoundNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, LIT_BYTE_STRING,
+    PAT_RANGE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL,
+    TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL,
+    EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF,
+    PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
 };
 use self::region_calls::{Rename, RegionCall, identity, renamed, captures, hide, rename_receiver};
 use @vesper-std/arena::{idx_from_raw};
@@ -92,13 +92,13 @@ pub fn merger_new() -> Merger {
 }
 
 // Starts copying a module of `a`.
-fn begin_module(inout m: Merger, in a: Ast) {
+fn begin_module(inout m.{names}: Merger, in a: Ast) {
     m.names.clear();
     m.names.resize(a.names.len(), none());
 }
 
 // The symbol of `sym` of `a` in the merged name table (`none()` stays).
-fn name(inout m: Merger, in a: Ast, sym: u32) -> u32 {
+fn name(inout m.{ast.names, names}: Merger, in a: Ast, sym: u32) -> u32 {
     if sym == none() {
         return none();
     }
@@ -112,26 +112,15 @@ fn name(inout m: Merger, in a: Ast, sym: u32) -> u32 {
     id
 }
 
-// A list of `ids` in the merged pool: list 0 for none.
-fn make_list(inout m: Merger, in ids: ChunkSeq[u32]) -> u32 {
-    let n = ids.len();
-    if n == 0 {
-        return 0;
-    }
-    let first = wrapping_u32(m.ast.pool.len());
-    m.ast.pool.extend(in ids.as_slice());
-    m.ast.lists.alloc(ListRef { first: first, len: wrapping_u32(n) }).raw()
-}
-
 // ---------------------------------------------------------------- literals
 
-fn copy_lit(inout m: Merger, in a: Ast, li: u32) -> u32 {
+fn copy_lit(inout m.{ast.lits, ast.names, names}: Merger, in a: Ast, li: u32) -> u32 {
     let v = lit_at(in a, li);
     let mut bits = v.bits;
     if v.kind == LIT_STRING || v.kind == LIT_BYTE_STRING {
         bits = widen_u64(name(inout m, in a, wrapping_u32(v.bits)));
     }
-    m.ast.lits.alloc(Lit { kind: v.kind, neg: v.neg, bits: bits, hi: v.hi }).raw()
+    m.ast.lits.alloc(Lit { kind: v.kind, neg: v.neg, bits, hi: v.hi }).raw()
 }
 
 // ---------------------------------------------------------------- types
@@ -146,11 +135,12 @@ fn effect_at(in a: Ast, e: u32) -> EffectNode {
 }
 
 fn copy_types(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
-        ids.push(copy_type(inout m, in a, list_at(in a, list, i)));
+        let id_word = copy_type(inout m, in a, list_at(in a, list, i));
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 fn copy_effect(inout m: Merger, in a: Ast, e: u32) -> u32 {
@@ -159,19 +149,20 @@ fn copy_effect(inout m: Merger, in a: Ast, e: u32) -> u32 {
     let label = renamed(in m.ast, m.scope, raw);
     let nm = name(inout m, in a, n.name);
     let args = copy_types(inout m, in a, n.args);
-    m.ast.effect_nodes.alloc(EffectNode { label: label, name: nm, args: args }).raw()
+    m.ast.effect_nodes.alloc(EffectNode { label, name: nm, args }).raw()
 }
 
 fn copy_effects(inout m: Merger, in a: Ast, e: u32) -> u32 {
     let n = effects_at(in a, e);
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, n.instances) {
-        ids.push(copy_effect(inout m, in a, list_at(in a, n.instances, i)));
+        let id_word = copy_effect(inout m, in a, list_at(in a, n.instances, i));
+        m.ast.list_word(id_word);
     }
-    let instances = make_list(inout m, in ids);
+    let instances = m.ast.finish_list(ids_mark);
     let raw = name(inout m, in a, n.tail);
     let tail = renamed(in m.ast, m.scope, raw);
-    m.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+    m.ast.effects.alloc(EffectsNode { instances, tail }).raw()
 }
 
 // A type is reserved before its children, so a node precedes them.
@@ -185,18 +176,15 @@ fn copy_type(inout m: Merger, in a: Ast, t: u32) -> u32 {
     } else if n.kind == TYPE_TUPLE {
         row.a = copy_types(inout m, in a, n.a);
     } else if n.kind == TYPE_FUNCTION {
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = m.ast.list_mark();
         let pairs = list_len(in a, n.a) / FUNCTION_PARAM_WORDS;
         for i in 0..pairs {
-            let first = wrapping_mul(i, FUNCTION_PARAM_WORDS);
-            words.push(list_at(in a, n.a, first));
-            words.push(copy_type(
-                inout m,
-                in a,
-                list_at(in a, n.a, wrapping_add(first, FUNCTION_PARAM_TYPE))
-            ));
+            let first = i *% FUNCTION_PARAM_WORDS;
+            m.ast.list_word(list_at(in a, n.a, first));
+            let word = copy_type(inout m, in a, list_at(in a, n.a, first +% FUNCTION_PARAM_TYPE));
+            m.ast.list_word(word);
         }
-        row.a = make_list(inout m, in words);
+        row.a = m.ast.finish_list(words_mark);
         row.b = copy_type(inout m, in a, n.b);
         row.c = copy_effects(inout m, in a, n.c);
         row.d = n.d;
@@ -217,11 +205,12 @@ fn copy_type(inout m: Merger, in a: Ast, t: u32) -> u32 {
 // ---------------------------------------------------------------- patterns
 
 fn copy_pats(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
-        ids.push(copy_pat(inout m, in a, list_at(in a, list, i)));
+        let id_word = copy_pat(inout m, in a, list_at(in a, list, i));
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 fn copy_pat(inout m: Merger, in a: Ast, p: u32) -> u32 {
@@ -229,8 +218,8 @@ fn copy_pat(inout m: Merger, in a: Ast, p: u32) -> u32 {
     let at = m.ast.pats.alloc(PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 }).raw();
     let mut row = PatNode {
         kind: n.kind,
-        start: wrapping_add(n.start, m.shift),
-        end: wrapping_add(n.end, m.shift),
+        start: n.start +% m.shift,
+        end: n.end +% m.shift,
         a: 0,
         b: 0,
         c: 0
@@ -250,14 +239,16 @@ fn copy_pat(inout m: Merger, in a: Ast, p: u32) -> u32 {
         row.b = copy_pat(inout m, in a, n.b);
     } else if n.kind == PAT_CONSTRUCTOR {
         row.a = name(inout m, in a, n.a);
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = m.ast.list_mark();
         let pairs = list_len(in a, n.b) / PAIR_WORDS;
         for i in 0..pairs {
-            let first = wrapping_mul(i, PAIR_WORDS);
-            words.push(name(inout m, in a, list_at(in a, n.b, first)));
-            words.push(copy_pat(inout m, in a, list_at(in a, n.b, wrapping_add(first, 1))));
+            let first = i *% PAIR_WORDS;
+            let word = name(inout m, in a, list_at(in a, n.b, first));
+            m.ast.list_word(word);
+            let word = copy_pat(inout m, in a, list_at(in a, n.b, first +% 1));
+            m.ast.list_word(word);
         }
-        row.b = make_list(inout m, in words);
+        row.b = m.ast.finish_list(words_mark);
         row.c = n.c;
     }
     m.ast.pats.set(idx_from_raw[PatNode](at), row);
@@ -300,12 +291,17 @@ fn clause_at(in a: Ast, c: u32) -> ClauseNode {
         .get_or(idx_from_raw[ClauseNode](c), ClauseNode { name: none(), pats: 0, body: none() })
 }
 
-fn copy_projection_path(inout m: Merger, in a: Ast, path: u32) -> u32 {
-    let mut names = ChunkSeq::new[u32]();
+fn copy_projection_path(
+    inout m.{ast.lists, ast.names, ast.pool, ast.list_spare, names}: Merger,
+    in a: Ast,
+    path: u32
+) -> u32 {
+    let names_mark = m.ast.list_mark();
     for i in 0..list_len(in a, path) {
-        names.push(name(inout m, in a, list_at(in a, path, i)));
+        let name_word = name(inout m, in a, list_at(in a, path, i));
+        m.ast.list_word(name_word);
     }
-    make_list(inout m, in names)
+    m.ast.finish_list(names_mark)
 }
 
 // A parameter: its projection paths (a list of lists of names), then its
@@ -316,38 +312,40 @@ fn copy_param(inout m: Merger, in a: Ast, p: u32) -> u32 {
     if captures(in m.ast, m.scope, nm) {
         m.captured = nm;
     }
-    let mut paths = ChunkSeq::new[u32]();
+    let paths_mark = m.ast.list_mark();
     for i in 0..list_len(in a, n.projections) {
         let path = list_at(in a, n.projections, i);
-        paths.push(copy_projection_path(inout m, in a, path));
+        let path_word = copy_projection_path(inout m, in a, path);
+        m.ast.list_word(path_word);
     }
-    let projections = make_list(inout m, in paths);
-    let mut passes = ChunkSeq::new[u32]();
+    let projections = m.ast.finish_list(paths_mark);
+    let passes_mark = m.ast.list_mark();
     for i in 0..list_len(in a, n.projection_passes) {
-        passes.push(list_at(in a, n.projection_passes, i));
+        m.ast.list_word(list_at(in a, n.projection_passes, i));
     }
-    let projection_passes = make_list(inout m, in passes);
+    let projection_passes = m.ast.finish_list(passes_mark);
     let ty = copy_type(inout m, in a, n.ty);
     m.ast
         .params
         .alloc(ParamNode {
             name: nm,
             pass: n.pass,
-            projections: projections,
-            projection_passes: projection_passes,
-            ty: ty,
-            start: wrapping_add(n.start, m.shift),
-            end: wrapping_add(n.end, m.shift)
+            projections,
+            projection_passes,
+            ty,
+            start: n.start +% m.shift,
+            end: n.end +% m.shift
         })
         .raw()
 }
 
 fn copy_params(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
-        ids.push(copy_param(inout m, in a, list_at(in a, list, i)));
+        let id_word = copy_param(inout m, in a, list_at(in a, list, i));
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 fn copy_clause(inout m: Merger, in a: Ast, c: u32) -> u32 {
@@ -355,7 +353,7 @@ fn copy_clause(inout m: Merger, in a: Ast, c: u32) -> u32 {
     let nm = name(inout m, in a, n.name);
     let pats = copy_pats(inout m, in a, n.pats);
     let body = copy_expr(inout m, in a, n.body);
-    m.ast.clauses.alloc(ClauseNode { name: nm, pats: pats, body: body }).raw()
+    m.ast.clauses.alloc(ClauseNode { name: nm, pats, body }).raw()
 }
 
 fn copy_stmt(inout m: Merger, in a: Ast, s: u32) -> u32 {
@@ -364,25 +362,23 @@ fn copy_stmt(inout m: Merger, in a: Ast, s: u32) -> u32 {
         let pat = copy_pat(inout m, in a, n.pat);
         let ty = copy_type(inout m, in a, n.ty);
         let value = copy_expr(inout m, in a, n.value);
-        m.ast
-            .stmts
-            .alloc(StmtNode { kind: n.kind, pat: pat, ty: ty, value: value, mutable: n.mutable })
-            .raw()
+        m.ast.stmts.alloc(StmtNode { kind: n.kind, pat, ty, value, mutable: n.mutable }).raw()
     } else {
         let value = copy_expr(inout m, in a, n.value);
         m.ast
             .stmts
-            .alloc(StmtNode { kind: n.kind, pat: none(), ty: none(), value: value, mutable: false })
+            .alloc(StmtNode { kind: n.kind, pat: none(), ty: none(), value, mutable: false })
             .raw()
     }
 }
 
 fn copy_exprs(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
-        ids.push(copy_expr(inout m, in a, list_at(in a, list, i)));
+        let id_word = copy_expr(inout m, in a, list_at(in a, list, i));
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 // An expression, or `none()` for an absent optional one. An expression is
@@ -398,8 +394,8 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         .raw();
     let mut row = ExprNode {
         kind: n.kind,
-        start: wrapping_add(n.start, m.shift),
-        end: wrapping_add(n.end, m.shift),
+        start: n.start +% m.shift,
+        end: n.end +% m.shift,
         a: 0,
         b: 0,
         c: 0,
@@ -414,21 +410,24 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         row.a = copy_exprs(inout m, in a, n.a);
     } else if n.kind == EX_STRUCT {
         row.a = name(inout m, in a, n.a);
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = m.ast.list_mark();
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
-            let first = wrapping_mul(i, PAIR_WORDS);
-            words.push(name(inout m, in a, list_at(in a, n.b, first)));
-            words.push(copy_expr(inout m, in a, list_at(in a, n.b, wrapping_add(first, 1))));
+            let first = i *% PAIR_WORDS;
+            let word = name(inout m, in a, list_at(in a, n.b, first));
+            m.ast.list_word(word);
+            let word = copy_expr(inout m, in a, list_at(in a, n.b, first +% 1));
+            m.ast.list_word(word);
         }
-        row.b = make_list(inout m, in words);
+        row.b = m.ast.finish_list(words_mark);
         // The `..base` of a struct update, or `none()`.
         row.c = copy_expr(inout m, in a, n.c);
     } else if n.kind == EX_BLOCK {
-        let mut ids = ChunkSeq::new[u32]();
+        let ids_mark = m.ast.list_mark();
         for i in 0..list_len(in a, n.a) {
-            ids.push(copy_stmt(inout m, in a, list_at(in a, n.a, i)));
+            let id_word = copy_stmt(inout m, in a, list_at(in a, n.a, i));
+            m.ast.list_word(id_word);
         }
-        row.a = make_list(inout m, in ids);
+        row.a = m.ast.finish_list(ids_mark);
         row.b = copy_expr(inout m, in a, n.b);
     } else if n.kind == EX_CALL {
         row.a = copy_expr(inout m, in a, n.a);
@@ -439,40 +438,31 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
                 m.calls.push(RegionCall { expr: at, scope: m.scope });
             }
         }
-        let mut ids = ChunkSeq::new[u32]();
+        let ids_mark = m.ast.list_mark();
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
             let expr = copy_expr(inout m, in a, arg.expr);
             let projections = if arg.projections == 0 {
                 0
             } else {
-                let mut branches = ChunkSeq::new[u32]();
+                let branches_mark = m.ast.list_mark();
                 for j in 0..(list_len(in a, arg.projections) / PROJECTION_BRANCH_WORDS) {
-                    let at = wrapping_mul(j, PROJECTION_BRANCH_WORDS);
+                    let at = j *% PROJECTION_BRANCH_WORDS;
                     let pass = list_at(in a, arg.projections, at);
-                    let path = list_at(
-                        in a,
-                        arg.projections,
-                        wrapping_add(at, PROJECTION_BRANCH_PATH)
-                    );
-                    branches.push(pass);
-                    branches.push(copy_projection_path(inout m, in a, path));
+                    let path = list_at(in a, arg.projections, at +% PROJECTION_BRANCH_PATH);
+                    m.ast.list_word(pass);
+                    let branch_word = copy_projection_path(inout m, in a, path);
+                    m.ast.list_word(branch_word);
                 }
-                make_list(inout m, in branches)
+                m.ast.finish_list(branches_mark)
             };
-            ids.push(
-                m.ast
-                    .args
-                    .alloc(ArgNode {
-                        pass: arg.pass,
-                        explicit: arg.explicit,
-                        expr: expr,
-                        projections: projections
-                    })
-                    .raw()
-            );
+            let id_word = m.ast
+                .args
+                .alloc(ArgNode { pass: arg.pass, explicit: arg.explicit, expr, projections })
+                .raw();
+            m.ast.list_word(id_word);
         }
-        row.c = make_list(inout m, in ids);
+        row.c = m.ast.finish_list(ids_mark);
     } else if n.kind == EX_FIELD {
         row.a = copy_expr(inout m, in a, n.a);
         row.b = name(inout m, in a, n.b);
@@ -499,13 +489,15 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         row.c = copy_expr(inout m, in a, n.c);
     } else if n.kind == EX_MATCH {
         row.a = copy_expr(inout m, in a, n.a);
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = m.ast.list_mark();
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
-            let first = wrapping_mul(i, PAIR_WORDS);
-            words.push(copy_pat(inout m, in a, list_at(in a, n.b, first)));
-            words.push(copy_expr(inout m, in a, list_at(in a, n.b, wrapping_add(first, 1))));
+            let first = i *% PAIR_WORDS;
+            let word = copy_pat(inout m, in a, list_at(in a, n.b, first));
+            m.ast.list_word(word);
+            let word = copy_expr(inout m, in a, list_at(in a, n.b, first +% 1));
+            m.ast.list_word(word);
         }
-        row.b = make_list(inout m, in words);
+        row.b = m.ast.finish_list(words_mark);
         // `match inout` marks the node in its third word.
         row.c = n.c;
     } else if n.kind == EX_CLOSURE {
@@ -538,11 +530,12 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
             m.scope = hide(inout m.ast, outer, label);
         }
         row.d = copy_expr(inout m, in a, n.d);
-        let mut ids = ChunkSeq::new[u32]();
+        let ids_mark = m.ast.list_mark();
         for i in 0..list_len(in a, n.e) {
-            ids.push(copy_clause(inout m, in a, list_at(in a, n.e, i)));
+            let id_word = copy_clause(inout m, in a, list_at(in a, n.e, i));
+            m.ast.list_word(id_word);
         }
-        row.e = make_list(inout m, in ids);
+        row.e = m.ast.finish_list(ids_mark);
         m.scope = outer;
     } else if n.kind == EX_LOOP {
         row.a = copy_expr(inout m, in a, n.a);
@@ -563,17 +556,25 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
 
 // ---------------------------------------------------------------- items
 
-fn copy_generics(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+fn copy_generics(
+    inout m.{ast.generics, ast.lists, ast.names, ast.pool, ast.list_spare, names}: Merger,
+    in a: Ast,
+    list: u32
+) -> u32 {
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
         let g = a.generics.get_or(
             idx_from_raw[GenericNode](list_at(in a, list, i)),
             GenericNode { name: none(), bound: 0, row: false }
         );
         let nm = name(inout m, in a, g.name);
-        ids.push(m.ast.generics.alloc(GenericNode { name: nm, bound: g.bound, row: g.row }).raw());
+        let id_word = m.ast
+            .generics
+            .alloc(GenericNode { name: nm, bound: g.bound, row: g.row })
+            .raw();
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 // A function is reserved before its parts, so its row precedes them.
@@ -617,24 +618,25 @@ fn copy_function(inout m: Merger, in a: Ast, f: u32) -> u32 {
         FnNode {
             name: nm,
             fip: n.fip,
-            generics: generics,
-            params: params,
-            result: result,
-            effects: effects,
-            body: body,
-            start: wrapping_add(n.start, m.shift),
-            end: wrapping_add(n.end, m.shift)
+            generics,
+            params,
+            result,
+            effects,
+            body,
+            start: n.start +% m.shift,
+            end: n.end +% m.shift
         }
     );
     at
 }
 
 fn copy_functions(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
-        ids.push(copy_function(inout m, in a, list_at(in a, list, i)));
+        let id_word = copy_function(inout m, in a, list_at(in a, list, i));
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 fn copy_trait_ref(inout m: Merger, in a: Ast, t: u32) -> u32 {
@@ -647,7 +649,7 @@ fn copy_trait_ref(inout m: Merger, in a: Ast, t: u32) -> u32 {
     let args = copy_types(inout m, in a, n.args);
     m.ast
         .trait_refs
-        .alloc(TraitRefNode { package: package, name: nm, args: args, start: n.start, end: n.end })
+        .alloc(TraitRefNode { package, name: nm, args, start: n.start, end: n.end })
         .raw()
 }
 
@@ -669,14 +671,14 @@ fn copy_adt(inout m: Merger, in a: Ast, i: u32) -> u32 {
     );
     let nm = name(inout m, in a, n.name);
     let generics = copy_generics(inout m, in a, n.generics);
-    let mut variants = ChunkSeq::new[u32]();
+    let variants_mark = m.ast.list_mark();
     for v in 0..list_len(in a, n.variants) {
         let variant = a.variants.get_or(
             idx_from_raw[VariantNode](list_at(in a, n.variants, v)),
             VariantNode { name: none(), fields: 0, named: false }
         );
         let vname = name(inout m, in a, variant.name);
-        let mut fields = ChunkSeq::new[u32]();
+        let fields_mark = m.ast.list_mark();
         for k in 0..list_len(in a, variant.fields) {
             let field = a.fields.get_or(
                 idx_from_raw[FieldNode](list_at(in a, variant.fields, k)),
@@ -684,33 +686,31 @@ fn copy_adt(inout m: Merger, in a: Ast, i: u32) -> u32 {
             );
             let fname = name(inout m, in a, field.name);
             let ty = copy_type(inout m, in a, field.ty);
-            fields.push(
-                m.ast
-                    .fields
-                    .alloc(FieldNode {
-                        name: fname,
-                        ty: ty,
-                        modality: field.modality,
-                        temperature: field.temperature
-                    })
-                    .raw()
-            );
+            let field_word = m.ast
+                .fields
+                .alloc(FieldNode {
+                    name: fname,
+                    ty,
+                    modality: field.modality,
+                    temperature: field.temperature
+                })
+                .raw();
+            m.ast.list_word(field_word);
         }
-        let field_list = make_list(inout m, in fields);
-        variants.push(
-            m.ast
-                .variants
-                .alloc(VariantNode { name: vname, fields: field_list, named: variant.named })
-                .raw()
-        );
+        let field_list = m.ast.finish_list(fields_mark);
+        let variant_word = m.ast
+            .variants
+            .alloc(VariantNode { name: vname, fields: field_list, named: variant.named })
+            .raw();
+        m.ast.list_word(variant_word);
     }
-    let variant_list = make_list(inout m, in variants);
+    let variant_list = m.ast.finish_list(variants_mark);
     m.ast
         .adts
         .alloc(AdtNode {
             name: nm,
             mode: n.mode,
-            generics: generics,
+            generics,
             variants: variant_list,
             is_enum: n.is_enum,
             tiled: n.tiled,
@@ -742,7 +742,7 @@ fn copy_conformance(inout m: Merger, in a: Ast, i: u32) -> u32 {
     let generics = copy_generics(inout m, in a, n.generics);
     let trait_ref = copy_trait_ref(inout m, in a, n.trait_ref);
     let self_ty = copy_type(inout m, in a, n.self_ty);
-    let mut wheres = ChunkSeq::new[u32]();
+    let wheres_mark = m.ast.list_mark();
     for k in 0..list_len(in a, n.wheres) {
         let w = a.wheres.get_or(
             idx_from_raw[WhereNode](list_at(in a, n.wheres, k)),
@@ -750,15 +750,14 @@ fn copy_conformance(inout m: Merger, in a: Ast, i: u32) -> u32 {
         );
         let ty = copy_type(inout m, in a, w.ty);
         let tr = copy_trait_ref(inout m, in a, w.trait_ref);
-        wheres.push(
-            m.ast
-                .wheres
-                .alloc(WhereNode { ty: ty, trait_ref: tr, start: w.start, end: w.end })
-                .raw()
-        );
+        let where_word = m.ast
+            .wheres
+            .alloc(WhereNode { ty, trait_ref: tr, start: w.start, end: w.end })
+            .raw();
+        m.ast.list_word(where_word);
     }
-    let where_list = make_list(inout m, in wheres);
-    let mut binds = ChunkSeq::new[u32]();
+    let where_list = m.ast.finish_list(wheres_mark);
+    let binds_mark = m.ast.list_mark();
     for k in 0..list_len(in a, n.assoc) {
         let b = a.assoc_binds.get_or(
             idx_from_raw[AssocBindNode](list_at(in a, n.assoc, k)),
@@ -766,26 +765,25 @@ fn copy_conformance(inout m: Merger, in a: Ast, i: u32) -> u32 {
         );
         let bname = name(inout m, in a, b.name);
         let ty = copy_type(inout m, in a, b.ty);
-        binds.push(
-            m.ast
-                .assoc_binds
-                .alloc(AssocBindNode { name: bname, ty: ty, start: b.start, end: b.end })
-                .raw()
-        );
+        let bind_word = m.ast
+            .assoc_binds
+            .alloc(AssocBindNode { name: bname, ty, start: b.start, end: b.end })
+            .raw();
+        m.ast.list_word(bind_word);
     }
-    let assoc = make_list(inout m, in binds);
+    let assoc = m.ast.finish_list(binds_mark);
     let methods = copy_functions(inout m, in a, n.methods);
     m.ast
         .confs
         .alloc(ConfNode {
-            model: model,
+            model,
             public: n.public,
-            generics: generics,
-            trait_ref: trait_ref,
-            self_ty: self_ty,
+            generics,
+            trait_ref,
+            self_ty,
             wheres: where_list,
-            assoc: assoc,
-            methods: methods,
+            assoc,
+            methods,
             start: n.start,
             end: n.end
         })
@@ -805,8 +803,8 @@ fn copy_effect_decl(inout m: Merger, in a: Ast, i: u32) -> u32 {
         .alloc(EffectDeclNode {
             name: nm,
             linear: n.linear,
-            generics: generics,
-            ops: ops,
+            generics,
+            ops,
             start: n.start,
             end: n.end
         })
@@ -819,7 +817,7 @@ fn copy_impl(inout m: Merger, in a: Ast, i: u32) -> u32 {
     let ty = copy_type(inout m, in a, n.ty);
     let generics = copy_generics(inout m, in a, n.generics);
     let methods = copy_functions(inout m, in a, n.methods);
-    m.ast.impls.alloc(ImplNode { ty: ty, generics: generics, methods: methods }).raw()
+    m.ast.impls.alloc(ImplNode { ty, generics, methods }).raw()
 }
 
 fn copy_trait(inout m: Merger, in a: Ast, i: u32) -> u32 {
@@ -837,30 +835,29 @@ fn copy_trait(inout m: Merger, in a: Ast, i: u32) -> u32 {
     );
     let nm = name(inout m, in a, n.name);
     let generics = copy_generics(inout m, in a, n.generics);
-    let mut assoc = ChunkSeq::new[u32]();
+    let assoc_mark = m.ast.list_mark();
     for k in 0..list_len(in a, n.assoc) {
         let d = a.assoc_decls.get_or(
             idx_from_raw[AssocDeclNode](list_at(in a, n.assoc, k)),
             AssocDeclNode { name: none(), bound: 0, start: 0, end: 0 }
         );
         let dname = name(inout m, in a, d.name);
-        assoc.push(
-            m.ast
-                .assoc_decls
-                .alloc(AssocDeclNode { name: dname, bound: d.bound, start: d.start, end: d.end })
-                .raw()
-        );
+        let assoc_word = m.ast
+            .assoc_decls
+            .alloc(AssocDeclNode { name: dname, bound: d.bound, start: d.start, end: d.end })
+            .raw();
+        m.ast.list_word(assoc_word);
     }
-    let assoc_list = make_list(inout m, in assoc);
+    let assoc_list = m.ast.finish_list(assoc_mark);
     let methods = copy_functions(inout m, in a, n.methods);
     m.ast
         .traits
         .alloc(TraitNode {
             name: nm,
             public: n.public,
-            generics: generics,
+            generics,
             assoc: assoc_list,
-            methods: methods,
+            methods,
             start: n.start,
             end: n.end
         })
@@ -885,7 +882,7 @@ fn copy_item(inout m: Merger, in a: Ast, i: u32) -> u32 {
     } else {
         n.node
     };
-    m.ast.items.alloc(ItemNode { kind: n.kind, node: node }).raw()
+    m.ast.items.alloc(ItemNode { kind: n.kind, node }).raw()
 }
 
 // ---------------------------------------------------------------- the merge
@@ -900,7 +897,10 @@ fn merge_items(inout m: Merger, in a: Ast) {
 }
 
 // The model uses of `a` after those merged so far.
-fn merge_model_uses(inout m: Merger, in a: Ast) {
+fn merge_model_uses(
+    inout m.{ast.m_model_uses, ast.model_uses, ast.names, names}: Merger,
+    in a: Ast
+) {
     begin_module(inout m, in a);
     for i in 0..a.m_model_uses.len() {
         let u = a.model_uses.get_or(
@@ -911,7 +911,7 @@ fn merge_model_uses(inout m: Merger, in a: Ast) {
         let id = m.ast
             .model_uses
             .alloc(ModelUseNode {
-                model: model,
+                model,
                 start: u.start,
                 end: u.end,
                 scope_start: u.scope_start,
@@ -935,13 +935,7 @@ fn merge_bounds(inout m: Merger, in a: Ast) {
         let owner = name(inout m, in a, b.owner);
         let id = m.ast
             .bounds
-            .alloc(BoundNode {
-                param: param,
-                trait_ref: trait_ref,
-                start: b.start,
-                end: b.end,
-                owner: owner
-            })
+            .alloc(BoundNode { param, trait_ref, start: b.start, end: b.end, owner })
             .raw();
         m.ast.m_bounds.push(id);
     }
@@ -988,12 +982,17 @@ pub fn append_items(inout a: Ast, in extra: Ast) {
     a = replace(inout m.ast, sink ast_new());
 }
 
-fn copy_name_list(inout m: Merger, in a: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+fn copy_name_list(
+    inout m.{ast.lists, ast.names, ast.pool, ast.list_spare, names}: Merger,
+    in a: Ast,
+    list: u32
+) -> u32 {
+    let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, list) {
-        ids.push(name(inout m, in a, list_at(in a, list, i)));
+        let id_word = name(inout m, in a, list_at(in a, list, i));
+        m.ast.list_word(id_word);
     }
-    make_list(inout m, in ids)
+    m.ast.finish_list(ids_mark)
 }
 
 // The type aliases of `a`, appended to the merged module in order: Rust's
@@ -1028,16 +1027,17 @@ pub fn reachable_module(in a: Ast) -> Ast {
             let mut row = u;
             row.package = name(inout m, in a, u.package);
             row.path = copy_name_list(inout m, in a, u.path);
-            let mut ids = ChunkSeq::new[u32]();
+            let ids_mark = m.ast.list_mark();
             for j in 0..list_len(in a, u.names) {
                 if let Option::Some(n) = a.use_names.at(widen_u64(list_at(in a, u.names, j))) {
                     let mut entry = n;
                     entry.name = name(inout m, in a, n.name);
                     entry.alias = name(inout m, in a, n.alias);
-                    ids.push(m.ast.use_names.alloc(entry).raw());
+                    let id_word = m.ast.use_names.alloc(entry).raw();
+                    m.ast.list_word(id_word);
                 }
             }
-            row.names = make_list(inout m, in ids);
+            row.names = m.ast.finish_list(ids_mark);
             m.ast.m_uses.push(m.ast.uses.alloc(row).raw());
         }
     }
@@ -1073,7 +1073,11 @@ pub fn reachable_module(in a: Ast) -> Ast {
 
 // Adds the names `public` (symbols of `names`) to the public item names of
 // the merged `merged`, in order.
-pub fn ast_merge_public(inout merged: Ast, in names: Interner, in public: ChunkSeq[u32]) {
+pub fn ast_merge_public(
+    inout merged.{m_public, names}: Ast,
+    in names: Interner,
+    in public: ChunkSeq[u32]
+) {
     for i in 0..public.len() {
         let sym = symbol_from_id(public.try_get(i).unwrap_or(none()));
         let (from, to) = names.span(sym);

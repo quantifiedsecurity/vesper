@@ -1,6 +1,7 @@
 // The Rust reader of `vesper migrate` (`Reader::parse` with `rust == true`,
 // `analyze_source` and `analyze_crate_dir` in crates/vesper-migrate/src/c/
 // readers.rs): it lifts the public declarations of a Rust crate.
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/migrate::{
     DeclarationNode, Declarations, migrate_check_nesting, migrate_declarations,
     migrate_package_name, migrate_rust_path_type_tag
@@ -99,7 +100,7 @@ fn rejected_for(inout st: St, reason: u8, field: Sp, in tail: Slice[u8]) -> Rej 
     put(inout o, in "`");
     o.extend(in tail);
     let at = intern(inout st, in o.as_slice());
-    Rej { found: true, reason: reason, detail: at }
+    Rej { found: true, reason, detail: at }
 }
 
 // `` field `x`: <text> ``.
@@ -231,7 +232,7 @@ fn rust_record(
         }
     }
     if reject {
-        rej_insert(inout st, key, Refusal { item: item, reason: reason, detail: detail });
+        rej_insert(inout st, key, Refusal { item, reason, detail });
         return;
     }
     let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
@@ -256,7 +257,7 @@ fn rust_record(
             put(inout o, in "`: ");
             put_sp(inout o, in st, label.detail);
             let at = intern(inout st, in o.as_slice());
-            rej_insert(inout st, key, Refusal { item: item, reason: label.reason, detail: at });
+            rej_insert(inout st, key, Refusal { item, reason: label.reason, detail: at });
             return;
         }
         let mut row = blank_field();
@@ -278,20 +279,20 @@ fn rust_record(
             put(inout o, in "`: ");
             put_sp(inout o, in st, wc.detail);
             let at = intern(inout st, in o.as_slice());
-            failure = Refusal { item: item, reason: wc.refusal_reason, detail: at };
+            failure = Refusal { item, reason: wc.refusal_reason, detail: at };
         }
         rows.push(row);
     }
     if !d.c_abi || d.shape == REPR_MODIFIER {
         failed = true;
         let at = intern_str(inout st, in "no #[repr(C)]: Rust struct layout is unspecified");
-        failure = Refusal { item: item, reason: R_WIRE_LAYOUT, detail: at };
+        failure = Refusal { item, reason: R_WIRE_LAYOUT, detail: at };
     }
     let f0 = st.sfields.len();
     st.sfields.extend(in rows.as_slice());
     st.structs.push(LStruct {
         name: key,
-        f0: f0,
+        f0,
         fc: rows.len(),
         wire_ok: !failed,
         refusal: if failed { failure } else { blank_refusal() },
@@ -299,7 +300,13 @@ fn rust_record(
 }
 
 // The wire type of a field whose type row is `kind`, `scalar`, `name`, `len`.
-fn fill_wire(inout row: LField, kind: u8, scalar: u8, name: Sp, len: u64) {
+fn fill_wire(
+    inout row.{bits, n, signed, sname, wk}: LField,
+    kind: u8,
+    scalar: u8,
+    name: Sp,
+    len: u64
+) {
     if scalar != S_NONE {
         row.wk = WK_INT;
         row.signed = scalar_signed(scalar);
@@ -364,7 +371,7 @@ fn disc_next(v: Disc) -> Disc {
         } else {
             mag = (mag -% 1);
         }
-        return Disc { negative: hi > 0 || mag > 0, hi: hi, mag: mag };
+        return Disc { negative: hi > 0 || mag > 0, hi, mag };
     }
     if v.mag == U64_LIMIT {
         return Disc { negative: false, hi: (v.hi +% 1), mag: 0 };
@@ -408,11 +415,7 @@ fn rust_enum(
     for k in 0..count {
         if node_at(in tree, (first +% k)).shape == UNSUPPORTED_SHAPE {
             let at = intern_str(inout st, in "data-carrying enums are not lifted");
-            rej_insert(
-                inout st,
-                key,
-                Refusal { item: item, reason: R_UNSUPPORTED_ITEM, detail: at }
-            );
+            rej_insert(inout st, key, Refusal { item, reason: R_UNSUPPORTED_ITEM, detail: at });
             return;
         }
     }
@@ -477,10 +480,10 @@ fn rust_enum(
     st.variants.extend(in rows.as_slice());
     st.enums.push(LEnum {
         name: key,
-        v0: v0,
+        v0,
         vc: rows.len(),
         carrier_ok: ok,
-        carrier: carrier,
+        carrier,
         refusal: why,
     });
 }
@@ -501,7 +504,7 @@ fn line_of(in st: St, pos: u64) -> u64 {
 }
 
 // Rows of `names` ordered by their text, as indices.
-fn order_of(in st: St, in names: ChunkSeq[Sp]) -> ChunkSeq[u64] {
+fn order_of(in st: St, in names: Slice[Sp]) -> ChunkSeq[u64] {
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..names.len() {
         let key = names.try_get(i).unwrap_or(sp(0, 0));
@@ -527,7 +530,7 @@ fn sort_tables(inout st: St) {
     for i in 0..st.fns.len() {
         names.push(fns_row(in st, i).name);
     }
-    let order = order_of(in st, in names);
+    let order = order_of(in st, in names.as_slice());
     let mut fns: ChunkSeq[LFn] = ChunkSeq::new[LFn]();
     for i in 0..order.len() {
         fns.push(fns_row(in st, order.try_get(i).unwrap_or(0)));
@@ -537,7 +540,7 @@ fn sort_tables(inout st: St) {
     for i in 0..st.structs.len() {
         snames.push(structs_row(in st, i).name);
     }
-    let sorder = order_of(in st, in snames);
+    let sorder = order_of(in st, in snames.as_slice());
     let mut structs: ChunkSeq[LStruct] = ChunkSeq::new[LStruct]();
     for i in 0..sorder.len() {
         structs.push(structs_row(in st, sorder.try_get(i).unwrap_or(0)));
@@ -547,7 +550,7 @@ fn sort_tables(inout st: St) {
     for i in 0..st.enums.len() {
         enames.push(enums_row(in st, i).name);
     }
-    let eorder = order_of(in st, in enames);
+    let eorder = order_of(in st, in enames.as_slice());
     let mut enums: ChunkSeq[LEnum] = ChunkSeq::new[LEnum]();
     for i in 0..eorder.len() {
         enums.push(enums_row(in st, eorder.try_get(i).unwrap_or(0)));
@@ -557,7 +560,7 @@ fn sort_tables(inout st: St) {
     for i in 0..st.refusals.len() {
         rows.push(refusals_row(in st, i));
     }
-    sort_refusals(inout st, inout rows);
+    sort_refusals(in st, inout rows);
     st.refusals = rows;
 }
 
@@ -706,20 +709,13 @@ fn rust_read(inout st: St, limits: Limits) eff [Fail[u8]] {
         } else if d.kind == RECORD || d.kind == ENUMERATION {
             unique(inout st, inout types, key, in DUPLICATE);
             if d.kind == RECORD {
-                records.push(PendRec { key: key, node: d, first: first, count: count });
+                records.push(PendRec { key, node: d, first, count });
             } else {
                 rust_enum(inout st, key, d, in tree, first, count);
             }
         } else if d.kind == FUNCTION {
             unique(inout st, inout symbols, symbol, in DUPLICATE);
-            fns.push(PendFn {
-                symbol: symbol,
-                node: d,
-                first: first,
-                count: count,
-                d0: d0,
-                dn: dn
-            });
+            fns.push(PendFn { symbol, node: d, first, count, d0, dn });
         } else if d.kind == GLOBAL {
             push_refusal(
                 inout st,
@@ -762,7 +758,7 @@ fn rust_read(inout st: St, limits: Limits) eff [Fail[u8]] {
                 rej_insert(
                     inout st,
                     rec.key,
-                    Refusal { item: item, reason: found.reason, detail: found.detail }
+                    Refusal { item, reason: found.reason, detail: found.detail }
                 );
             }
         }
@@ -817,14 +813,18 @@ fn rust_read(inout st: St, limits: Limits) eff [Fail[u8]] {
 // ---------------------------------------------------------------------------
 // Entry points.
 
-fn nesting_error(inout st: St, packed: u64, limit: u64) eff [Fail[u8]] {
+fn nesting_error(
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    packed: u64,
+    limit: u64
+) eff [Fail[u8]] {
     if packed == 0 {
         return;
     }
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout o, in "nesting depth exceeds ");
-    put_u64(inout o, limit);
-    return fail(inout st, E_LIMIT, packed & LOW_LINE_MASK, in o.as_slice());
+    let message_start = st.arena.len();
+    put(inout st.arena, in "nesting depth exceeds ");
+    put_u64(inout st.arena, limit);
+    return self::model::fail_since(inout st, E_LIMIT, packed & LOW_LINE_MASK, message_start);
 }
 
 // `analyze_source`: the single Rust module held in `st.arena[0..text_len]`,
@@ -881,7 +881,10 @@ fn push_bytes(inout pbuf: ChunkSeq[u8], in bytes: Slice[u8]) -> Sp {
     sp(at, pbuf.len())
 }
 
-fn io_error(inout st: St, e: IoError) eff [Fail[u8], Ffi[StdFs]] {
+fn io_error(
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    e: IoError
+) eff [Fail[u8], Ffi[StdFs]] {
     let m = error_text(e);
     return fail(inout st, E_IO, 0, in m.as_slice());
 }
@@ -909,13 +912,13 @@ fn canonical(in path: Slice[u8], inout r#out: ChunkSeq[u8]) -> Option[IoError] e
     }
 }
 
-fn budget_error(inout st: St) eff [Fail[u8]] {
+fn budget_error(inout st.{arena, err_kind, err_line, err_message}: St) eff [Fail[u8]] {
     return fail_str(inout st, E_LIMIT, 0, in CRATE_BUDGET_MESSAGE);
 }
 
 // `bounded`: the text of the regular file `path`, at most `limit` bytes.
 fn bounded(
-    inout st: St,
+    inout st.{arena, bytes_work, err_kind, err_line, err_message}: St,
     in path: Slice[u8],
     limit: u64,
     inout data: ChunkSeq[u8]
@@ -938,10 +941,11 @@ fn bounded(
     if data.len() > limit {
         return budget_error(inout st);
     }
-    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut why: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     if utf8_error(in data.as_slice(), inout why) {
         return fail_str(inout st, E_IO, 0, in "stream did not contain valid UTF-8");
     }
+    return_vector[u8](inout st.bytes_work, sink why);
 }
 
 // Whether `path` is `root` or lies below it (`Path::starts_with`).
@@ -1011,8 +1015,8 @@ pub fn analyze_rust_dir(
     let root = push_bytes(inout pbuf, in root_bytes.as_slice());
     // The queue holds (module file, directory of its child modules).
     let lib_path = join_into(inout pbuf, root, in LIB_FILE.as_bytes());
-    let mut queue_files: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
-    let mut queue_bases: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut queue_files: ChunkSeq[Sp] = take_vector[Sp](inout st.spans_work);
+    let mut queue_bases: ChunkSeq[Sp] = take_vector[Sp](inout st.spans_work);
     queue_files.push(lib_path);
     queue_bases.push(root);
     let mut seen: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
@@ -1065,7 +1069,7 @@ pub fn analyze_rust_dir(
         }
         // Public modules inside private or conditional scopes are not visible;
         // an inline module adds a component to the lookup path.
-        let mut scope_some: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        let mut scope_some: ChunkSeq[bool] = take_vector[bool](inout st.flags_work);
         let mut scope_path: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
         scope_some.push(true);
         scope_path.push(base);
@@ -1121,9 +1125,12 @@ pub fn analyze_rust_dir(
             queue_files.push(if flat_is_file { flat } else { nested });
             queue_bases.push(child_dir);
         }
+        return_vector[bool](inout st.flags_work, sink scope_some);
         text.extend(in source.as_slice());
         text.push(BYTE_LF);
     }
+    return_vector[Sp](inout st.spans_work, sink queue_files);
+    return_vector[Sp](inout st.spans_work, sink queue_bases);
     // The text of every file is now the source of the analysis.
     st.text_len = text.len();
     st.arena = text;

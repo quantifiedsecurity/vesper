@@ -1,6 +1,7 @@
 // Check conjunctions of exact inequalities over mathematical Int.
 // A distinguished variable represents zero. All constraints depend only
 // on differences, so any model can be translated to put this variable at zero.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::scalar_view::{ScalarDomain, domain, bounds, take_view};
 use self::boolean_contract::{
     Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells,
@@ -68,7 +69,7 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
     let arity = p.params.len();
     p.integer_origin = arity;
     let mut rows = self::linear_integer::empty();
-    let mut guards = ChunkSeq::new[Edge]();
+    let mut guards = take_vector[Edge](inout p.edge_work);
     let mut products = ChunkSeq::new[Product]();
     loop {
         if !comparison_rows(
@@ -79,9 +80,9 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
             inout products,
             inout rows.affine
         )
-            || guards.len() != 0
-            || products.len() != 0
-            || wrapping_add(rows.differences.len(), rows.affine.len()) > MAX_CONSTRAINTS
+            || !guards.is_empty()
+            || !products.is_empty()
+            || (rows.differences.len() +% rows.affine.len()) > MAX_CONSTRAINTS
         {
             return false;
         }
@@ -89,17 +90,18 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
             break;
         }
     }
+    return_vector[Edge](inout p.edge_work, sink guards);
     if !take(inout p, k_r_brace()) {
         return false;
     }
-    let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+    let symbol = p.declared.try_get(p.declared.len() -% 1).unwrap_or(0);
     p.ghost_names.push(symbol);
-    p.int_predicates.push(IntPredicate { symbol: symbol, arity: arity, rows: rows });
+    p.int_predicates.push(IntPredicate { symbol, arity, rows });
     true
 }
 
 pub fn latest_predicate(in p: Parser) -> Option[Conjunction] {
-    match p.int_predicates.try_get(wrapping_sub(p.int_predicates.len(), 1)) {
+    match p.int_predicates.try_get(p.int_predicates.len() -% 1) {
         Option::Some(predicate) =>
             Option::Some(self::linear_integer::copy_conjunction(in predicate.rows)),
         Option::None => Option::None,
@@ -115,8 +117,8 @@ pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
         {
             return false;
         }
-        p.integer_option_count = wrapping_add(p.integer_option_count, 1);
-        p.integer_options.resize(wrapping_sub(p.params.len(), 1), 0);
+        p.integer_option_count = p.integer_option_count +% 1;
+        p.integer_options.resize(p.params.len() -% 1, 0);
         p.integer_options.push(p.integer_option_count);
         p.sequence_params.push(false);
         p.word_elements.push(false);
@@ -179,15 +181,15 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
             }
             colon = k == k_colon();
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     false
 }
 
 fn next_token(in p: Parser, at: u64) -> u64 {
-    let mut i = wrapping_add(at, 1);
+    let mut i = at +% 1;
     while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     i
 }
@@ -234,7 +236,7 @@ pub fn option_present(in p: Parser, column: u64) -> bool {
     if index == 0 {
         return false;
     }
-    let bit = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(index, 1)));
+    let bit = wrapping_shl_u64(1, wrapping_u32(index -% 1));
     (p.integer_option_case & bit) != 0
 }
 
@@ -268,7 +270,7 @@ fn option_term(inout p: Parser, in src: Slice[u8]) -> Option[IntegerOption] {
 
 pub fn constant_claim(origin: u64, valid: bool, inout rows: ChunkSeq[Edge]) {
     let bound = from_i64(if valid { 0 } else { -1 });
-    rows.push(Edge { lhs: origin, rhs: origin, bound: bound });
+    rows.push(Edge { lhs: origin, rhs: origin, bound });
 }
 
 fn option_comparison(
@@ -329,7 +331,7 @@ fn option_comparison(
                 if !accumulate_affine(inout difference, in rhs, in from_i64(-1)) {
                     return false;
                 }
-                let scaled = difference_scale(in difference.coeff, origin);
+                let scaled = difference_scale(in difference.coeff.as_slice(), origin);
                 emit_row(in difference, in scaled, false, false, inout rows, inout linear)
                     && emit_row(in difference, in scaled, true, false, inout rows, inout linear)
             },
@@ -392,7 +394,7 @@ fn endpoint(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
     }
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
-    if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+    if (end -% start) > MAX_LITERAL_DIGITS {
         return Option::None;
     }
     let value = match from_decimal(in src[start..end]) {
@@ -405,7 +407,7 @@ fn endpoint(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
     } else {
         value
     };
-    Option::Some(Endpoint { column: p.integer_origin, offset: offset })
+    Option::Some(Endpoint { column: p.integer_origin, offset })
 }
 
 fn length_call(inout p: Parser, in src: Slice[u8]) -> bool {
@@ -477,8 +479,8 @@ fn term(inout p: Parser, in src: Slice[u8], inout guards: ChunkSeq[Edge]) -> Opt
     Option::Some(Term::SpanLength(start, end))
 }
 
-fn coefficient(inout expr: Affine, column: u64, in factor: Int) -> bool {
-    for _ in expr.coeff.len()..wrapping_add(column, 1) {
+fn coefficient(inout expr.{coeff}: Affine, column: u64, in factor: Int) -> bool {
+    for _ in expr.coeff.len()..(column +% 1) {
         expr.coeff.push(zero());
     }
     let value = match expr.coeff.try_get(column) {
@@ -494,7 +496,7 @@ fn decimal(inout p: Parser, in src: Slice[u8]) -> Option[Int] {
     }
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
-    if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+    if (end -% start) > MAX_LITERAL_DIGITS {
         return Option::None;
     }
     let value = from_decimal(in src[start..end]);
@@ -511,7 +513,7 @@ fn scaled_factor(in factor: Int, in literal: Int) -> Option[Int] {
     }
 }
 
-fn accumulate(inout expr: Affine, in delta: Int, in factor: Int) -> bool {
+fn accumulate(inout expr.{value}: Affine, in delta: Int, in factor: Int) -> bool {
     let total = if compare(in factor, in from_i64(1)) == 0 {
         add_int(in expr.value, in delta)
     } else if compare(in factor, in from_i64(-1)) == 0 {
@@ -585,7 +587,7 @@ fn add(
                 inout products,
                 inout guards,
                 in from_i64(1),
-                wrapping_add(depth, 1)
+                depth +% 1
             )
                 || !take(inout p, k_r_paren())
             {
@@ -671,7 +673,7 @@ fn add(
                         inout products,
                         inout guards,
                         in weight,
-                        wrapping_add(depth, 1)
+                        depth +% 1
                     )
                         || !take(inout p, k_r_paren())
                     {
@@ -710,13 +712,13 @@ struct ScaledDifference {
 }
 
 fn has_difference_scale(in coeff: ChunkSeq[Int], origin: u64) -> bool {
-    match difference_scale(in coeff, origin) {
+    match difference_scale(in coeff.as_slice(), origin) {
         Option::Some(_) => true,
         Option::None => false,
     }
 }
 
-fn difference_scale(in coeff: ChunkSeq[Int], origin: u64) -> Option[ScaledDifference] {
+fn difference_scale(in coeff: Slice[Int], origin: u64) -> Option[ScaledDifference] {
     let mut d = ScaledDifference { plus: origin, minus: origin, scale: zero() };
     let z = zero();
     for i in 0..coeff.len() {
@@ -795,9 +797,9 @@ pub fn comparison_rows(
     if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(-1), 0) {
         return false;
     }
-    let scaled = difference_scale(in expr.coeff, p.integer_origin);
+    let scaled = difference_scale(in expr.coeff.as_slice(), p.integer_origin);
     if !has_difference_scale(in expr.coeff, p.integer_origin)
-        && (expr.coeff.len() > p.integer_origin || products.len() != 0)
+        && (expr.coeff.len() > p.integer_origin || !products.is_empty())
     {
         return false;
     }
@@ -837,7 +839,7 @@ fn emit_row(
             } else {
                 (d.plus, d.minus)
             };
-            rows.push(Edge { lhs: lhs, rhs: rhs, bound: rounded });
+            rows.push(Edge { lhs, rhs, bound: rounded });
         },
         Option::None => linear.push(linear_row(in expr, reverse, sink bound)),
     }
@@ -855,7 +857,7 @@ fn linear_row(in expr: Affine, negate: bool, sink bound: Int) -> Row {
             }
         );
     }
-    Row { coefficients: coefficients, bound: bound }
+    Row { coefficients, bound }
 }
 
 struct Clause {
@@ -870,8 +872,8 @@ struct Clause {
 
 fn unconditional(start: u64, end: u64, sink edge: Edge) -> Clause {
     Clause {
-        start: start,
-        end: end,
+        start,
+        end,
         condition_start: 0,
         condition_end: 0,
         linear_condition_start: 0,
@@ -884,9 +886,9 @@ fn starts_extensional(in p: Parser) -> bool {
     if kind(in p) != k_lower() {
         return false;
     }
-    let mut i = wrapping_add(p.pos, 1);
+    let mut i = p.pos +% 1;
     while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     p.tokens.kind.try_get(i) == Option::Some(@vesper/front::kinds::k_eq())
 }
@@ -959,7 +961,7 @@ fn extensional(
     };
     for edge in equality_edges(x, y) {
         goals.push(Clause {
-            start: start,
+            start,
             end: p.last_end,
             condition_start: position,
             condition_end: conditions.len(),
@@ -1039,7 +1041,7 @@ fn order_call(
     }
     let position = conditions.len();
     let i = Endpoint { column: p.params.len(), offset: zero() };
-    let j = Endpoint { column: wrapping_add(p.params.len(), 1), offset: zero() };
+    let j = Endpoint { column: p.params.len() +% 1, offset: zero() };
     if j.column >= p.integer_origin {
         return false;
     }
@@ -1055,7 +1057,7 @@ fn order_call(
         Option::None => return false,
     };
     goals.push(Clause {
-        start: start,
+        start,
         end: p.last_end,
         condition_start: position,
         condition_end: conditions.len(),
@@ -1108,7 +1110,7 @@ fn difference_obligation_with_receipts(
     inout receipts: Receipts
 ) -> u64 {
     if receipts.enabled
-        && products.len() == 0
+        && products.is_empty()
         && edge.lhs > p.integer_origin
         && edge.rhs > p.integer_origin
     {
@@ -1128,7 +1130,7 @@ fn difference_obligation_with_receipts(
             return VERIFIED;
         }
     }
-    if receipts.coverage_required && products.len() == 0 && p.observed_reads.len() == 0 {
+    if receipts.coverage_required && products.is_empty() && p.observed_reads.is_empty() {
         let rows = ChunkSeq::new[Row]();
         let goal = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
         return contradiction(
@@ -1204,7 +1206,7 @@ fn pointwise_obligation(
     // length. A counterexample in that family is therefore genuine.
     let count = required.len();
     for i in 0..p.observed_reads.len() {
-        let col = wrapping_add(wrapping_add(p.integer_origin, 1), i);
+        let col = (p.integer_origin +% 1) +% i;
         required.push(Edge { lhs: col, rhs: p.integer_origin, bound: zero() });
         required.push(Edge { lhs: p.integer_origin, rhs: col, bound: zero() });
     }
@@ -1254,7 +1256,7 @@ fn scoped_assertions(
         let mut products = ChunkSeq::new[Product]();
         let mut goals = ChunkSeq::new[Edge]();
         let mut affine_goals = ChunkSeq::new[Row]();
-        let mut guards = ChunkSeq::new[Edge]();
+        let mut guards = take_vector[Edge](inout p.edge_work);
         let mut ring_status = VERIFIED;
         loop {
             match self::ring_assertion::equality(inout p, in src, budget) {
@@ -1273,9 +1275,9 @@ fn scoped_assertions(
                         inout products,
                         inout affine_goals
                     )
-                        || guards.len() != 0
-                        || wrapping_add(goals.len(), affine_goals.len()) > MAX_CONSTRAINTS
-                        || (products.len() != 0 && affine_goals.len() != 0)
+                        || !guards.is_empty()
+                        || (goals.len() +% affine_goals.len()) > MAX_CONSTRAINTS
+                        || (!products.is_empty() && !affine_goals.is_empty())
                     {
                         return unlocated(INVALID);
                     }
@@ -1285,6 +1287,7 @@ fn scoped_assertions(
                 break;
             }
         }
+        return_vector[Edge](inout p.edge_work, sink guards);
         if !self::scoped_assertion::finish(
             inout p,
             in src,
@@ -1293,7 +1296,7 @@ fn scoped_assertions(
             return unlocated(INVALID);
         }
         if ring_status != VERIFIED {
-            return Report { status: ring_status, start: start, end: p.last_end };
+            return Report { status: ring_status, start, end: p.last_end };
         }
         let mut local = ChunkSeq::new[Edge]();
         bounds(in p.integer_domains, p.integer_origin, inout local);
@@ -1312,7 +1315,7 @@ fn scoped_assertions(
                 )
             };
             if status != VERIFIED {
-                return Report { status: status, start: start, end: p.last_end };
+                return Report { status, start, end: p.last_end };
             }
         }
         let no_assumptions = ChunkSeq::new[Row]();
@@ -1328,10 +1331,10 @@ fn scoped_assertions(
                 inout receipts
             );
             if status != VERIFIED {
-                return Report { status: status, start: start, end: p.last_end };
+                return Report { status, start, end: p.last_end };
             }
         }
-        checked = wrapping_add(checked, 1);
+        checked = checked +% 1;
     }
     unlocated(VERIFIED)
 }
@@ -1346,13 +1349,14 @@ struct Measure {
 fn argument_form(inout p: Parser, in src: Slice[u8]) -> Option[Affine] {
     let mut expr = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
     let mut products = ChunkSeq::new[Product]();
-    let mut guards = ChunkSeq::new[Edge]();
+    let mut guards = take_vector[Edge](inout p.edge_work);
     if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(1), 0)
-        || products.len() != 0
-        || guards.len() != 0
+        || !products.is_empty()
+        || !guards.is_empty()
     {
         return Option::None;
     }
+    return_vector[Edge](inout p.edge_work, sink guards);
     Option::Some(expr)
 }
 
@@ -1384,14 +1388,14 @@ fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[Chun
 fn substitute_affine(
     in args: ChunkSeq[Affine],
     origin: u64,
-    in coefficients: ChunkSeq[Int],
+    in coefficients: Slice[Int],
     sink constant: Int
 ) -> Option[Affine] {
     let mut result = Affine { coeff: ChunkSeq::new[Int](), value: constant };
     for i in 0..coefficients.len() {
         match coefficients.try_get(i) {
             Option::Some(factor) => {
-                if !substitute_argument(inout result, in args, origin, i, in factor) {
+                if !substitute_argument(inout result, in args.as_slice(), origin, i, in factor) {
                     return Option::None;
                 }
             },
@@ -1458,10 +1462,8 @@ fn expand_predicate(
             IntPredicate { symbol: v.symbol, arity: v.arity, rows: copy_conjunction(in v.rows) },
         Option::None => return false,
     };
-    if wrapping_add(
-        wrapping_add(rows.len(), linear.len()),
-        wrapping_add(predicate.rows.differences.len(), predicate.rows.affine.len())
-    )
+    if ((rows.len() +% linear.len())
+        +% (predicate.rows.differences.len() +% predicate.rows.affine.len()))
         > MAX_CONSTRAINTS
     {
         return false;
@@ -1471,8 +1473,20 @@ fn expand_predicate(
             coeff: ChunkSeq::new[Int](),
             value: subtract(in zero(), in edge.bound)
         };
-        if !substitute_argument(inout expr, in arguments, arity, edge.lhs, in from_i64(1))
-            || !substitute_argument(inout expr, in arguments, arity, edge.rhs, in from_i64(-1))
+        if !substitute_argument(
+            inout expr,
+            in arguments.as_slice(),
+            arity,
+            edge.lhs,
+            in from_i64(1)
+        )
+            || !substitute_argument(
+                inout expr,
+                in arguments.as_slice(),
+                arity,
+                edge.rhs,
+                in from_i64(-1)
+            )
             || !emit_substitution(in expr, p.integer_origin, inout rows, inout linear)
         {
             return false;
@@ -1486,7 +1500,13 @@ fn expand_predicate(
         for column in 0..row.coefficients.len() {
             match row.coefficients.try_get(column) {
                 Option::Some(factor) =>
-                    if !substitute_argument(inout expr, in arguments, arity, column, in factor)
+                    if !substitute_argument(
+                        inout expr,
+                        in arguments.as_slice(),
+                        arity,
+                        column,
+                        in factor
+                    )
                 {
                     return false;
                 },
@@ -1502,7 +1522,7 @@ fn expand_predicate(
 
 fn substitute_argument(
     inout expr: Affine,
-    in args: ChunkSeq[Affine],
+    in args: Slice[Affine],
     origin: u64,
     column: u64,
     in factor: Int
@@ -1522,7 +1542,7 @@ fn emit_substitution(
     inout rows: ChunkSeq[Edge],
     inout linear: ChunkSeq[Row]
 ) -> bool {
-    let scaled = difference_scale(in expr.coeff, origin);
+    let scaled = difference_scale(in expr.coeff.as_slice(), origin);
     emit_row(in expr, in scaled, false, false, inout rows, inout linear)
 }
 
@@ -1547,7 +1567,7 @@ fn affine_obligation(
     inout receipts: Receipts
 ) -> u64 {
     let mut claims = self::linear_integer::empty();
-    let scaled = difference_scale(in expression.coeff, p.integer_origin);
+    let scaled = difference_scale(in expression.coeff.as_slice(), p.integer_origin);
     if !emit_row(
         in expression,
         in scaled,
@@ -1560,7 +1580,7 @@ fn affine_obligation(
     }
     let claim = match claims.differences.pop() {
         Option::Some(edge) => {
-            if linear.len() == 0 {
+            if linear.is_empty() {
                 return difference_obligation_with_receipts(
                     in p,
                     in products,
@@ -1578,7 +1598,7 @@ fn affine_obligation(
             Option::None => return INVALID,
         },
     };
-    if products.len() != 0 || p.observed_reads.len() != 0 {
+    if !products.is_empty() || !p.observed_reads.is_empty() {
         return INVALID;
     }
     contradiction(
@@ -1617,7 +1637,7 @@ fn guarded_calls(
     // The call has no mutable arguments, so later statements keep those facts.
     let edge_mark = recursion.path.differences.len();
     let linear_mark = recursion.path.affine.len();
-    let mut guards = ChunkSeq::new[Edge]();
+    let mut guards = take_vector[Edge](inout p.edge_work);
     let mut products = ChunkSeq::new[Product]();
     loop {
         if !comparison_rows(
@@ -1628,10 +1648,9 @@ fn guarded_calls(
             inout products,
             inout recursion.path.affine
         )
-            || guards.len() != 0
-            || products.len() != 0
-            || wrapping_add(recursion.path.differences.len(), recursion.path.affine.len())
-                > MAX_CONSTRAINTS
+            || !guards.is_empty()
+            || !products.is_empty()
+            || (recursion.path.differences.len() +% recursion.path.affine.len()) > MAX_CONSTRAINTS
         {
             return invalid;
         }
@@ -1639,6 +1658,7 @@ fn guarded_calls(
             break;
         }
     }
+    return_vector[Edge](inout p.edge_work, sink guards);
     if !take(inout p, k_l_brace()) || kind(in p) == k_r_brace() {
         return invalid;
     }
@@ -1651,7 +1671,7 @@ fn guarded_calls(
                 in required,
                 in linear_required,
                 inout recursion,
-                wrapping_add(depth, 1),
+                depth +% 1,
                 budget,
                 inout receipts
             )
@@ -1660,8 +1680,8 @@ fn guarded_calls(
                 inout p,
                 in src,
                 in measure,
-                in required,
-                in linear_required,
+                in required.as_slice(),
+                in linear_required.as_slice(),
                 inout recursion,
                 budget,
                 inout receipts
@@ -1682,9 +1702,9 @@ fn recursive_call(
     inout p: Parser,
     in src: Slice[u8],
     in measure: Measure,
-    in required: ChunkSeq[Edge],
-    in linear_required: ChunkSeq[Row],
-    inout recursion: Recursion,
+    in required: Slice[Edge],
+    in linear_required: Slice[Row],
+    inout recursion.{calls, path.differences, path.r#affine, symbol}: Recursion,
     budget: u64,
     inout receipts: Receipts
 ) -> Report {
@@ -1695,7 +1715,7 @@ fn recursive_call(
     {
         return invalid;
     }
-    recursion.calls = wrapping_add(recursion.calls, 1);
+    recursion.calls = recursion.calls +% 1;
     let start = w32(in p.tokens.start, p.pos);
     advance(inout p);
     let arguments = match call_arguments(inout p, in src, p.params.len()) {
@@ -1712,7 +1732,7 @@ fn recursive_call(
     let mut next = match substitute_affine(
         in arguments,
         origin,
-        in measure.term.coeff,
+        in measure.term.coeff.as_slice(),
         copy_int(in measure.term.value)
     ) {
         Option::Some(v) => v,
@@ -1731,7 +1751,7 @@ fn recursive_call(
         inout receipts
     );
     if lower != VERIFIED {
-        return Report { status: measure_status(lower), start: start, end: end };
+        return Report { status: measure_status(lower), start, end };
     }
     if !accumulate_affine(inout next, in measure.term, in from_i64(-1)) {
         return invalid;
@@ -1749,15 +1769,21 @@ fn recursive_call(
         inout receipts
     );
     if decreasing != VERIFIED {
-        return Report { status: measure_status(decreasing), start: start, end: end };
+        return Report { status: measure_status(decreasing), start, end };
     }
     for e in required {
         let mut req = Affine {
             coeff: ChunkSeq::new[Int](),
             value: subtract(in zero(), in e.bound)
         };
-        if !substitute_argument(inout req, in arguments, origin, e.lhs, in from_i64(1))
-            || !substitute_argument(inout req, in arguments, origin, e.rhs, in from_i64(-1))
+        if !substitute_argument(inout req, in arguments.as_slice(), origin, e.lhs, in from_i64(1))
+            || !substitute_argument(
+                inout req,
+                in arguments.as_slice(),
+                origin,
+                e.rhs,
+                in from_i64(-1)
+            )
         {
             return invalid;
         }
@@ -1774,14 +1800,14 @@ fn recursive_call(
             inout receipts
         );
         if status != VERIFIED {
-            return Report { status: status, start: start, end: end };
+            return Report { status, start, end };
         }
     }
     for row in linear_required {
         let req = match substitute_affine(
             in arguments,
             origin,
-            in row.coefficients,
+            in row.coefficients.as_slice(),
             subtract(in zero(), in row.bound)
         ) {
             Option::Some(v) => v,
@@ -1800,7 +1826,7 @@ fn recursive_call(
             inout receipts
         );
         if status != VERIFIED {
-            return Report { status: status, start: start, end: end };
+            return Report { status, start, end };
         }
     }
     unlocated(VERIFIED)
@@ -1918,7 +1944,7 @@ fn check_body(
         let post = take_word(inout p, in src, in "ensures");
         if !post && !take_word(inout p, in src, in "requires") {
             if take_word(inout p, in src, in DECREASES) {
-                if goals.len() == 0 {
+                if goals.is_empty() {
                     return (name, invalid);
                 }
                 let measure = match argument_form(inout p, in src) {
@@ -1928,7 +1954,7 @@ fn check_body(
                 if measure.coeff.len() > p.integer_origin {
                     return (name, invalid);
                 }
-                decreases = Measure { present: true, term: measure, start: start, end: p.last_end };
+                decreases = Measure { present: true, term: measure, start, end: p.last_end };
             }
             break;
         }
@@ -1954,7 +1980,7 @@ fn check_body(
                 return (name, invalid);
             }
             if existential {
-                if p.params.len() != wrapping_add(base, 1) {
+                if p.params.len() != (base +% 1) {
                     return (name, invalid);
                 }
                 for sequence in p.sequence_params {
@@ -1965,7 +1991,7 @@ fn check_body(
             }
             if universal && take(inout p, k_l_paren()) {
                 loop {
-                    let mut defined = ChunkSeq::new[Edge]();
+                    let mut defined = take_vector[Edge](inout p.edge_work);
                     if !comparison_rows(
                         inout p,
                         in src,
@@ -1974,18 +2000,19 @@ fn check_body(
                         inout products,
                         inout linear_conditions
                     )
-                        || defined.len() != 0
-                        || wrapping_add(conditions.len(), linear_conditions.len()) > MAX_CONSTRAINTS
+                        || !defined.is_empty()
+                        || (conditions.len() +% linear_conditions.len()) > MAX_CONSTRAINTS
                     {
                         return (name, invalid);
                     }
+                    return_vector[Edge](inout p.edge_work, sink defined);
                     if !take(inout p, k_and()) {
                         break;
                     }
                 }
                 if !take(inout p, k_r_paren())
                     || kind(in p) != k_eq_eq()
-                    || p.tokens.kind.try_get(wrapping_add(p.pos, 1)) != Option::Some(k_gt())
+                    || p.tokens.kind.try_get(p.pos +% 1) != Option::Some(k_gt())
                 {
                     return (name, invalid);
                 }
@@ -2007,7 +2034,7 @@ fn check_body(
                         inout conditions,
                         inout goals
                     )
-                    || wrapping_add(required.len(), goals.len()) > MAX_CONSTRAINTS
+                    || (required.len() +% goals.len()) > MAX_CONSTRAINTS
                 {
                     return (name, invalid);
                 }
@@ -2048,10 +2075,8 @@ fn check_body(
                 inout products,
                 inout rows
             )
-                || wrapping_add(
-                    wrapping_add(wrapping_add(required.len(), linear_required.len()), goals.len()),
-                    wrapping_add(wrapping_add(edges.len(), rows.len()), guards.len())
-                )
+                || (((required.len() +% linear_required.len()) +% goals.len())
+                    +% ((edges.len() +% rows.len()) +% guards.len()))
                     > MAX_CONSTRAINTS
             {
                 return (name, invalid);
@@ -2062,7 +2087,7 @@ fn check_body(
                 }
             } else {
                 let count = required.len();
-                if guards.len() != 0 {
+                if !guards.is_empty() {
                     element_bounds(in p.observed_reads, p.integer_origin, inout required);
                     for guard in guards {
                         @vesper/coma::receipt_stream::uncovered(inout receipts);
@@ -2095,7 +2120,7 @@ fn check_body(
                 break;
             }
         }
-        if !post && p.observed_reads.len() != 0 {
+        if !post && !p.observed_reads.is_empty() {
             premise_reads = true;
         }
         if post {
@@ -2109,25 +2134,22 @@ fn check_body(
                 p.integer_domains.truncate(base);
             }
             if existential {
-                if rows.len() != 0 || products.len() != product_start {
+                if !rows.is_empty() || products.len() != product_start {
                     return (name, invalid);
                 }
-                let used = wrapping_add(
-                    wrapping_add(required.len(), linear_required.len()),
-                    goals.len()
-                );
+                let used = (required.len() +% linear_required.len()) +% goals.len();
                 if used >= MAX_CONSTRAINTS {
-                    return (name, Report { status: UNKNOWN, start: start, end: p.last_end });
+                    return (name, Report { status: UNKNOWN, start, end: p.last_end });
                 }
                 edges = match self::integer_binders::project_exists(
                     in edges,
                     base,
                     p.integer_origin,
-                    wrapping_sub(MAX_CONSTRAINTS, used)
+                    MAX_CONSTRAINTS -% used
                 ) {
                     Option::Some(v) => v,
                     Option::None =>
-                        return (name, Report { status: UNKNOWN, start: start, end: p.last_end }),
+                        return (name, Report { status: UNKNOWN, start, end: p.last_end }),
                 };
             }
             let condition_end = conditions.len();
@@ -2135,36 +2157,36 @@ fn check_body(
             let end = p.last_end;
             for edge in edges {
                 goals.push(Clause {
-                    start: start,
-                    end: end,
-                    condition_start: condition_start,
-                    condition_end: condition_end,
-                    linear_condition_start: linear_condition_start,
-                    linear_condition_end: linear_condition_end,
+                    start,
+                    end,
+                    condition_start,
+                    condition_end,
+                    linear_condition_start,
+                    linear_condition_end,
                     claim: Constraint::IntegerDifference(copy_edge(in edge))
                 });
             }
             for row in rows {
                 goals.push(Clause {
-                    start: start,
-                    end: end,
-                    condition_start: condition_start,
-                    condition_end: condition_end,
-                    linear_condition_start: linear_condition_start,
-                    linear_condition_end: linear_condition_end,
+                    start,
+                    end,
+                    condition_start,
+                    condition_end,
+                    linear_condition_start,
+                    linear_condition_end,
                     claim: Constraint::IntegerLinear(copy_row(in row))
                 });
             }
         }
         linear_active = linear_active
-            || linear_required.len() != 0
-            || rows.len() != 0
-            || linear_conditions.len() != 0;
+            || !linear_required.is_empty()
+            || !rows.is_empty()
+            || !linear_conditions.is_empty();
     }
     if linear_active {
         // Integer assignments to abstract products or sequence observations
         // do not by themselves witness feasible source inputs.
-        if products.len() != 0 {
+        if !products.is_empty() {
             return (name, invalid);
         }
         for sequence in p.sequence_params {
@@ -2180,7 +2202,7 @@ fn check_body(
         && (premise_reads
             || decreases.present
             || p.integer_option_count != 0
-            || products.len() != 0
+            || !products.is_empty()
             || kind(in p) != k_r_brace())
     {
         return (name, invalid);
@@ -2198,8 +2220,8 @@ fn check_body(
         return (name, outcome);
     }
     if take_word(inout p, in src, in IF) {
-        let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
-        if !decreases.present || products.len() != 0 || p.integer_option_count != 0 {
+        let symbol = p.declared.try_get(p.declared.len() -% 1).unwrap_or(0);
+        if !decreases.present || !products.is_empty() || p.integer_option_count != 0 {
             return (name, invalid);
         }
         for i in 0..p.params.len() {
@@ -2223,7 +2245,7 @@ fn check_body(
         for row in linear_required {
             path.affine.push(copy_row(in row));
         }
-        let mut recursion = Recursion { symbol: symbol, calls: 0, path: path };
+        let mut recursion = Recursion { symbol, calls: 0, path };
         loop {
             let result = guarded_calls(
                 inout p,
@@ -2244,16 +2266,16 @@ fn check_body(
             }
         }
     }
-    if (scoped == 0 && goals.len() == 0) || !take(inout p, k_r_brace()) {
+    if (scoped == 0 && goals.is_empty()) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
     let contract = src[signature_start..p.last_end];
     element_bounds(in p.observed_reads, p.integer_origin, inout required);
-    let mut scalar = products.len() == 0 && p.observed_reads.len() == 0;
+    let mut scalar = products.is_empty() && p.observed_reads.is_empty();
     for sequence in p.sequence_params {
         scalar = scalar && !sequence;
     }
-    if linear_required.len() != 0 || (receipts.coverage_required && scalar) {
+    if !linear_required.is_empty() || (receipts.coverage_required && scalar) {
         let status = contradiction(
             p.integer_origin,
             in required,
@@ -2302,7 +2324,7 @@ fn check_body(
             }
         }
         let status = match g.claim {
-            Constraint::IntegerDifference(edge) => if linear_required.len() == 0 {
+            Constraint::IntegerDifference(edge) => if linear_required.is_empty() {
                 match pointwise {
                     Option::Some(law) => pointwise_obligation(
                         in p,
@@ -2352,7 +2374,7 @@ fn check_body(
         required.truncate(original);
         linear_required.truncate(linear_original);
         if status != VERIFIED {
-            return (name, Report { status: status, start: g.start, end: g.end });
+            return (name, Report { status, start: g.start, end: g.end });
         }
         @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
     }

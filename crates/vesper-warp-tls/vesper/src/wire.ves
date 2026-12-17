@@ -1076,7 +1076,11 @@ pub fn parse_ticket(in msg: Slice[u8]) -> TicketWire eff [Fail[WireError]] {
 
 // This endpoint can select only the first identity. Validate the framing
 // and cardinality of all offered PSKs and binders before considering it.
-fn parse_psks(in msg: Slice[u8], data: Cursor, inout hello: ClientHello) eff [Fail[WireError]] {
+fn parse_psks(
+    in msg: Slice[u8],
+    data: Cursor,
+    inout hello.{age, binder, identity, truncated}: ClientHello
+) eff [Fail[WireError]] {
     let mut ext = data;
     let mut ids = vector(in msg, inout ext, U16_BYTES);
     let mut count: u64 = 0;
@@ -1578,8 +1582,30 @@ pub fn parse_server_extensions_for(
 // A pinned leaf is the trust input. Still validate every entry's framing
 // and reject unrequested CertificateEntry extensions throughout the chain.
 pub fn parse_certificate(in msg: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
-    let mut spans = ChunkSeq::new[u64]();
-    parse_chain(in msg, inout spans)
+    let mut entries = certificate_entries(in msg);
+    let first = certificate_entry(in msg, inout entries);
+    while entries.at < entries.end {
+        let _ = certificate_entry(in msg, inout entries);
+    }
+    bytes(in msg, first)
+}
+
+fn certificate_entries(in msg: Slice[u8]) -> Cursor eff [Fail[WireError]] {
+    let mut c = payload(in msg, CERTIFICATE);
+    legal(read(in msg, inout c, 1) == 0);
+    let entries = contents(in msg, c, U24_BYTES);
+    decoded(remaining(entries) > 0);
+    entries
+}
+
+fn certificate_entry(in msg: Slice[u8], inout entries: Cursor) -> Cursor eff [Fail[WireError]] {
+    let der = vector(in msg, inout entries, U24_BYTES);
+    decoded(remaining(der) > 0);
+    let extensions = vector(in msg, inout entries, U16_BYTES);
+    if remaining(extensions) != 0 {
+        Fail::raise(WireError::UnsupportedExtension);
+    }
+    der
 }
 
 // Preserve each DER range within the Certificate message so path validation
@@ -1598,19 +1624,11 @@ pub fn parse_chain(
 // Client authentication verifies the original certificate bytes through
 // these spans and does not need a second owned copy of the leaf.
 pub fn parse_chain_spans(in msg: Slice[u8], inout spans: ChunkSeq[u64]) eff [Fail[WireError]] {
-    let mut c = payload(in msg, CERTIFICATE);
-    legal(read(in msg, inout c, 1) == 0);
-    let mut entries = contents(in msg, c, U24_BYTES);
-    decoded(remaining(entries) > 0);
+    let mut entries = certificate_entries(in msg);
     while entries.at < entries.end {
-        let der = vector(in msg, inout entries, U24_BYTES);
-        decoded(remaining(der) > 0);
+        let der = certificate_entry(in msg, inout entries);
         spans.push(der.at);
         spans.push(der.end);
-        let extensions = vector(in msg, inout entries, U16_BYTES);
-        if remaining(extensions) != 0 {
-            Fail::raise(WireError::UnsupportedExtension);
-        }
     }
 }
 

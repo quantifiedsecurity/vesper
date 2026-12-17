@@ -85,7 +85,7 @@ fn find(in machine: M, code: u64, view: Sl, a: u64, b: u64, high: bool) -> u64 {
             let in_class = if x < CLASS_WORD_BITS {
                 (wrapping_shr_u64(a, wrapping_u32(x)) & 1) == 1
             } else if x < CLASS_HIGH_START {
-                (wrapping_shr_u64(b, wrapping_u32(wrapping_sub(x, CLASS_WORD_BITS))) & 1) == 1
+                (wrapping_shr_u64(b, wrapping_u32(x -% CLASS_WORD_BITS)) & 1) == 1
             } else {
                 high
             };
@@ -120,7 +120,7 @@ pub fn byte_op(inout machine: M, code: u64, inout oob: bool) -> Val {
             } else {
                 0
             };
-            sum = wrapping_add(sum, wrapping_shl_u64(high, wrapping_u32(BITS_PER_BYTE)) | low);
+            sum = sum +% (wrapping_shl_u64(high, wrapping_u32(BITS_PER_BYTE)) | low);
             i = add(i, PAIR);
         }
         return u64_val(sum);
@@ -176,14 +176,12 @@ pub fn byte_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if machine.failed {
             return unit();
         }
-        // Copy out first: the source may be a view of the same sequence.
-        let mut bytes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // A view stores a sequence id and offsets. Even for self-extension,
+        // grow preserves the source prefix and appends only write past it.
+        grow(inout machine, id, view.len);
         for i in 0..view.len {
-            bytes.push(lowered(byte_at(in machine, view, i)));
-        }
-        grow(inout machine, id, bytes.len());
-        for i in 0..bytes.len() {
-            push_item(inout machine, id, byte_val(val_at_u64(in bytes, i)));
+            let byte = lowered(byte_at(in machine, view, i));
+            push_item(inout machine, id, byte_val(byte));
         }
         return unit();
     }
@@ -203,14 +201,11 @@ pub fn byte_op(inout machine: M, code: u64, inout oob: bool) -> Val {
             oob = true;
             return unit();
         }
-        let view = Sl { seq: id, start: lo, len: wrapping_sub(hi, lo) };
-        let mut items: ChunkSeq[Val] = ChunkSeq::new[Val]();
+        let view = Sl { seq: id, start: lo, len: hi -% lo };
+        grow(inout machine, id, view.len);
         for i in 0..view.len {
-            items.push(item(in machine, view, i));
-        }
-        grow(inout machine, id, items.len());
-        for i in 0..items.len() {
-            push_item(inout machine, id, val_at(in items, i));
+            let value = item(in machine, view, i);
+            push_item(inout machine, id, value);
         }
         if total {
             return bool_val(true);
@@ -234,7 +229,7 @@ pub fn byte_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if machine.failed {
             return unit();
         }
-        ok = ok && at <= view.len && wrapping_sub(hi, lo) <= wrapping_sub(view.len, at);
+        ok = ok && at <= view.len && (hi -% lo) <= (view.len -% at);
     }
     if !ok {
         if total {
@@ -276,13 +271,6 @@ pub fn byte_op(inout machine: M, code: u64, inout oob: bool) -> Val {
     unit()
 }
 
-fn val_at_u64(in items: ChunkSeq[u64], i: u64) -> u64 {
-    match items.try_get(i) {
-        Option::Some(found) => found,
-        Option::None => 0,
-    }
-}
-
 // The width in bytes of an atomic operation: 0 for one element.
 fn atomic_width(code: u64) -> u64 {
     if code == SQ_ATOMIC_LOAD_U32 || code == SQ_ATOMIC_STORE_U32 {
@@ -310,7 +298,7 @@ fn atomic_op(inout machine: M, code: u64) -> Val {
     let inside = if width == 0 {
         at < view.len
     } else {
-        at % width == 0 && at <= view.len && width <= wrapping_sub(view.len, at)
+        at % width == 0 && at <= view.len && width <= (view.len -% at)
     };
     if !inside {
         if loading {
@@ -328,7 +316,7 @@ fn atomic_op(inout machine: M, code: u64) -> Val {
     if loading {
         let mut word: u64 = 0;
         for k in 0..width {
-            let byte = byte_at(in machine, view, add(at, wrapping_sub(wrapping_sub(width, 1), k)));
+            let byte = byte_at(in machine, view, add(at, (width -% 1) -% k));
             word = wrapping_shl_u64(word, wrapping_u32(BITS_PER_BYTE)) | byte;
         }
         let kind = if width == U32_BYTES { K_U32 } else { K_U64 };
@@ -336,7 +324,7 @@ fn atomic_op(inout machine: M, code: u64) -> Val {
     }
     let word = seq_index(inout machine, arg2);
     for k in 0..width {
-        let byte = wrapping_shr_u64(word, wrapping_u32(wrapping_mul(k, BITS_PER_BYTE))) & BYTE_MASK;
+        let byte = wrapping_shr_u64(word, wrapping_u32(k *% BITS_PER_BYTE)) & BYTE_MASK;
         set_item(inout machine, view, add(at, k), byte_val(byte));
     }
     bool_val(true)
@@ -414,7 +402,7 @@ fn field_value(in machine: M, sym: u32, in key: Str) -> u64 {
         if digit < ASCII_ZERO || digit > ASCII_NINE {
             break;
         }
-        value = add(wrapping_mul(value, DECIMAL_RADIX), widen_u64(wrapping_sub(digit, ASCII_ZERO)));
+        value = add(value *% DECIMAL_RADIX, widen_u64(digit -% ASCII_ZERO));
         at = inc(at);
     }
     value
@@ -437,11 +425,11 @@ pub fn guard_code(in machine: M, sym: u32) -> u64 {
     add(SQ_GUARD, form)
 }
 
-fn term_sum(inout machine: M, from: u64, count: u64) -> u128 {
+fn term_sum(inout machine.{failed, message, arg_vals}: M, from: u64, count: u64) -> u128 {
     let mut sum: u128 = 0;
     for i in 0..count {
         let term = seq_index(inout machine, val_at(in machine.arg_vals, add(from, i)));
-        sum = wrapping_add(sum, widen_u128(term));
+        sum = sum +% widen_u128(term);
     }
     sum
 }
@@ -490,11 +478,11 @@ pub fn guard_op(inout machine: M, guard: u64) -> Val {
     let last = if inclusive {
         hi
     } else if hi > 0 {
-        wrapping_sub(hi, 1)
+        hi -% 1
     } else {
         0
     };
-    let reach = wrapping_sub(widen_u128(width), 1);
+    let reach = widen_u128(width) -% 1;
     let fits_lo = guard_fits(lo, plus, minus, negated, scale, outer_plus, outer_minus, reach, len);
     let fits_hi = guard_fits(
         last,
@@ -526,14 +514,11 @@ fn guard_fits(
     let mut p = plus;
     let mut n = minus;
     if negated {
-        n = wrapping_add(n, i);
+        n = n +% i;
     } else {
-        p = wrapping_add(p, i);
+        p = p +% i;
     }
-    p = wrapping_add(wrapping_mul(p, scale), outer_plus);
-    n = wrapping_add(wrapping_mul(n, scale), outer_minus);
-    p <= U64_MAX_WIDE
-        && n <= U64_MAX_WIDE
-        && p >= n
-        && wrapping_add(wrapping_sub(p, n), reach) < len
+    p = (p *% scale) +% outer_plus;
+    n = (n *% scale) +% outer_minus;
+    p <= U64_MAX_WIDE && n <= U64_MAX_WIDE && p >= n && ((p -% n) +% reach) < len
 }

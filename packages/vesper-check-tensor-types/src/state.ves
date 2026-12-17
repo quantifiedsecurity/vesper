@@ -7,6 +7,7 @@
 // and `Ty == Ty` in Rust are id equality here; names are symbols of one
 // `Names` table, compared byte by byte where Rust orders `String`s.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::util::{add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use self::codes::{
@@ -54,6 +55,7 @@ pub copy struct TyN {
 }
 
 pub struct St {
+    vectors: WorkVectors,
     names: Names,
     // AST symbol -> name.
     ast_names: ChunkSeq[u32],
@@ -123,6 +125,7 @@ fn sym(inout names: Names, in text: Str) -> u32 {
 pub fn st_new() -> St {
     let mut names = names_new();
     let mut state = St {
+        vectors: work_vectors(),
         tensor_name: sym(inout names, "Tensor"),
         kv_pool_name: sym(inout names, "KvCachePool"),
         lease_name: sym(inout names, "KvPageLease"),
@@ -147,7 +150,7 @@ pub fn st_new() -> St {
         string_name: sym(inout names, "String"),
         u64_name: sym(inout names, "u64"),
         dyn_name: sym(inout names, "dyn"),
-        names: names,
+        names,
         ast_names: ChunkSeq::new[u32](),
         dim_nodes: ChunkSeq::new[DimN](),
         dim_factors: ChunkSeq::new[u32](),
@@ -189,7 +192,7 @@ pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
 
 // Clears the error text.
 
-pub fn fail(inout state: St, in message: Str) -> u32 {
+pub fn fail(inout state.{err}: St, in message: Str) -> u32 {
     state.err.clear();
     put(inout state.err, in message);
     NONE
@@ -246,7 +249,7 @@ pub fn is_digits(in state: St, name: u32) -> bool {
 }
 
 // Interns bytes `from..` of name `name`.
-pub fn name_suffix(inout state: St, name: u32, from: u64) -> u32 {
+pub fn name_suffix(inout state.{names}: St, name: u32, from: u64) -> u32 {
     let mut bytes = ChunkSeq::new[u8]();
     let n = state.names.size(name);
     let mut i = from;
@@ -261,7 +264,7 @@ pub fn name_suffix(inout state: St, name: u32, from: u64) -> u32 {
 }
 
 // Interns bytes `..to` of name `name`.
-pub fn name_prefix(inout state: St, name: u32, to: u64) -> u32 {
+pub fn name_prefix(inout state.{names}: St, name: u32, to: u64) -> u32 {
     let mut bytes = ChunkSeq::new[u8]();
     for i in 0..to {
         bytes.push(state.names.byte(name, i));
@@ -285,7 +288,7 @@ pub fn first_colons(in state: St, name: u32) -> u64 {
 }
 
 // `name.rsplit("::").next()`: the text after the last `::`.
-pub fn last_segment(inout state: St, name: u32) -> u32 {
+pub fn last_segment(inout state.{names}: St, name: u32) -> u32 {
     let n = state.names.size(name);
     let mut cut: u64 = 0;
     let mut found = false;
@@ -295,7 +298,7 @@ pub fn last_segment(inout state: St, name: u32) -> u32 {
             break;
         }
         if state.names.byte(name, i) == COLON && state.names.byte(name, inc(i)) == COLON {
-            cut = wrapping_add(i, PATH_SEPARATOR_LEN);
+            cut = i +% PATH_SEPARATOR_LEN;
             found = true;
         }
         i = inc(i);
@@ -309,7 +312,7 @@ pub fn last_segment(inout state: St, name: u32) -> u32 {
 
 // `name.strip_prefix(prefix)` for a `prefix` ending in `::`: the rest, or
 // NONE.
-pub fn strip_prefix(inout state: St, name: u32, in prefix: Str) -> u32 {
+pub fn strip_prefix(inout state.{names}: St, name: u32, in prefix: Str) -> u32 {
     if state.names.has_prefix(name, in prefix.as_bytes()) {
         name_suffix(inout state, name, prefix.len())
     } else {
@@ -328,15 +331,12 @@ pub fn dim_node(in state: St, dim: u32) -> DimN {
 
 pub fn dim_var_at(in state: St, dim: u32, i: u64) -> u32 {
     let node = dim_node(in state, dim);
-    u32_at(in state.dim_factors, wrapping_add(widen_u64(node.factors_start), wrapping_mul(i, PAIR)))
+    u32_at(in state.dim_factors, widen_u64(node.factors_start) +% (i *% PAIR))
 }
 
 pub fn dim_exp_at(in state: St, dim: u32, i: u64) -> u32 {
     let node = dim_node(in state, dim);
-    u32_at(
-        in state.dim_factors,
-        wrapping_add(widen_u64(node.factors_start), inc(wrapping_mul(i, PAIR)))
-    )
+    u32_at(in state.dim_factors, widen_u64(node.factors_start) +% inc(i *% PAIR))
 }
 
 fn dim_hash(coeff: u64, in items: ChunkSeq[u32]) -> u64 {
@@ -349,23 +349,21 @@ fn dim_hash(coeff: u64, in items: ChunkSeq[u32]) -> u64 {
 
 fn dim_same(in state: St, id: u32, coeff: u64, in items: ChunkSeq[u32]) -> bool {
     let node = dim_node(in state, id);
-    if node.coeff != coeff || wrapping_mul(widen_u64(node.factor_count), PAIR) != items.len() {
+    if node.coeff != coeff || (widen_u64(node.factor_count) *% PAIR) != items.len() {
         return false;
     }
     for i in 0..items.len() {
-        if u32_at(in state.dim_factors, wrapping_add(widen_u64(node.factors_start), i))
-            != u32_at(in items, i)
-        {
+        if u32_at(in state.dim_factors, widen_u64(node.factors_start) +% i) != u32_at(in items, i) {
             return false;
         }
     }
     true
 }
 
-fn grow_dims(inout state: St) {
-    let cap = wrapping_mul(wrapping_add(state.dim_mask, 1), GROWTH_FACTOR);
+fn grow_dims(inout state.{dim_mask, dim_slots, dim_hashes}: St) {
+    let cap = (state.dim_mask +% 1) *% GROWTH_FACTOR;
     let mut slots = zero_slots(cap);
-    let mask = wrapping_sub(cap, 1);
+    let mask = cap -% 1;
     for id in 0.. state.dim_hashes.len() {
         let mut at = u64_at(in state.dim_hashes, id) & mask;
         loop {
@@ -389,7 +387,7 @@ pub fn mk_dim(inout state: St, coeff: u64, in items: ChunkSeq[u32]) -> u32 {
         if slot == 0 {
             break;
         }
-        let id = wrapping_sub(slot, 1);
+        let id = slot -% 1;
         if u64_at(in state.dim_hashes, widen_u64(id)) == hash
             && dim_same(in state, id, coeff, in items)
         {
@@ -401,13 +399,13 @@ pub fn mk_dim(inout state: St, coeff: u64, in items: ChunkSeq[u32]) -> u32 {
     let items_start = wrapping_u32(state.dim_factors.len());
     state.dim_factors.extend(in items.as_slice());
     state.dim_nodes.push(DimN {
-        coeff: coeff,
+        coeff,
         factors_start: items_start,
         factor_count: wrapping_u32(items.len() >> 1)
     });
     state.dim_hashes.push(hash);
     let ok = state.dim_slots.try_set(at, inc32(id));
-    if wrapping_mul(state.dim_hashes.len(), SLOTS_PER_ENTRY) > state.dim_mask {
+    if (state.dim_hashes.len() *% SLOTS_PER_ENTRY) > state.dim_mask {
         grow_dims(inout state);
     }
     id
@@ -428,10 +426,12 @@ pub fn dim_const(inout state: St, value: u64) -> u32 {
 }
 
 pub fn dim_var(inout state: St, var: u32) -> u32 {
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     items.push(var);
     items.push(1);
-    mk_dim(inout state, 1, in items)
+    let items_result = mk_dim(inout state, 1, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
+    items_result
 }
 
 // `Dim::as_const`: the constant, or NONE64 (u64::MAX).
@@ -461,7 +461,7 @@ pub fn dim_mul(inout state: St, lhs: u32, rhs: u32) -> u32 {
         state.dim_error = DIM_OVERFLOW;
         return NONE;
     }
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     let mut i: u64 = 0;
     let mut j: u64 = 0;
     let lhs_len = widen_u64(lhs_node.factor_count);
@@ -483,19 +483,19 @@ pub fn dim_mul(inout state: St, lhs: u32, rhs: u32) -> u32 {
             items.push(dim_var_at(in state, lhs, i));
             let exp = dim_exp_at(in state, lhs, i);
             items.push(exp);
-            total = wrapping_add(total, widen_u64(exp));
+            total = total +% widen_u64(exp);
             i = inc(i);
         } else if take > 0 {
             items.push(dim_var_at(in state, rhs, j));
             let exp = dim_exp_at(in state, rhs, j);
             items.push(exp);
-            total = wrapping_add(total, widen_u64(exp));
+            total = total +% widen_u64(exp);
             j = inc(j);
         } else {
             items.push(dim_var_at(in state, lhs, i));
-            let exp = wrapping_add(dim_exp_at(in state, lhs, i), dim_exp_at(in state, rhs, j));
+            let exp = dim_exp_at(in state, lhs, i) +% dim_exp_at(in state, rhs, j);
             items.push(exp);
-            total = wrapping_add(total, widen_u64(exp));
+            total = total +% widen_u64(exp);
             i = inc(i);
             j = inc(j);
         }
@@ -504,14 +504,16 @@ pub fn dim_mul(inout state: St, lhs: u32, rhs: u32) -> u32 {
         state.dim_error = DIM_FACTORS;
         return NONE;
     }
-    mk_dim(inout state, coeff, in items)
+    let items_result = mk_dim(inout state, coeff, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
+    items_result
 }
 
 // The dimension `dim` without variable `var` (its factor removed), keeping the
 // coefficient.
 pub fn dim_without(inout state: St, dim: u32, var: u32) -> u32 {
     let node = dim_node(in state, dim);
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     for i in 0..widen_u64(node.factor_count) {
         let factor_var = dim_var_at(in state, dim, i);
         if factor_var != var {
@@ -519,7 +521,9 @@ pub fn dim_without(inout state: St, dim: u32, var: u32) -> u32 {
             items.push(dim_exp_at(in state, dim, i));
         }
     }
-    mk_dim(inout state, node.coeff, in items)
+    let items_result = mk_dim(inout state, node.coeff, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
+    items_result
 }
 
 pub fn dim_mentions(in state: St, dim: u32, var: u32) -> bool {
@@ -570,19 +574,18 @@ pub fn dim_quotient(inout state: St, divisor: u32, dividend: u32) -> u32 {
     if divisor_coeff > 0 {
         coeff = dividend_node.coeff / divisor_coeff;
     }
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     for i in 0..widen_u64(dividend_node.factor_count) {
         let var = dim_var_at(in state, dividend, i);
-        let exp = wrapping_sub(
-            dim_exp_at(in state, dividend, i),
-            dim_exp_of(in state, divisor, var)
-        );
+        let exp = dim_exp_at(in state, dividend, i) -% dim_exp_of(in state, divisor, var);
         if exp != 0 {
             items.push(var);
             items.push(exp);
         }
     }
-    mk_dim(inout state, coeff, in items)
+    let items_result = mk_dim(inout state, coeff, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
+    items_result
 }
 
 // The derived `Ord` of `Dim`: coefficient, then the (var, exp) pairs.
@@ -642,7 +645,7 @@ pub fn put_dim_error(inout r#out: ChunkSeq[u8], code: u8) {
 }
 
 // Sets `err` to the last `DimError` and returns NONE.
-pub fn dim_fail(inout state: St) -> u32 {
+pub fn dim_fail(inout state.{err, dim_error}: St) -> u32 {
     state.err.clear();
     put_dim_error(inout state.err, state.dim_error);
     NONE
@@ -691,7 +694,7 @@ pub fn put_dtype(in state: St, inout r#out: ChunkSeq[u8], dtype: u32) {
     } else if dtype == DT_BF16 {
         put(inout r#out, in "Bf16");
     } else {
-        state.names.write((wrapping_sub(dtype, DT_BLOCK) >> 1), inout r#out);
+        state.names.write(((dtype -% DT_BLOCK) >> 1), inout r#out);
     }
 }
 
@@ -708,7 +711,7 @@ pub fn ty_node(in state: St, ty: u32) -> TyN {
 // the tag of argument `i / 2` or its id).
 pub fn ty_item(in state: St, ty: u32, i: u64) -> u32 {
     let node = ty_node(in state, ty);
-    u32_at(in state.ty_item_pool, wrapping_add(widen_u64(node.items_start), i))
+    u32_at(in state.ty_item_pool, widen_u64(node.items_start) +% i)
 }
 
 // The items of a type as a list.
@@ -717,10 +720,10 @@ pub fn ty_items(in state: St, ty: u32) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::with_capacity[u32](widen_u64(node.arity));
     let mut item_count = widen_u64(node.arity);
     if node.kind == T_ADT {
-        item_count = wrapping_mul(item_count, PAIR);
+        item_count = item_count *% PAIR;
     }
     for i in 0..item_count {
-        r#out.push(u32_at(in state.ty_item_pool, wrapping_add(widen_u64(node.items_start), i)));
+        r#out.push(u32_at(in state.ty_item_pool, widen_u64(node.items_start) +% i));
     }
     r#out
 }
@@ -746,7 +749,7 @@ fn ty_same(
     let node = ty_node(in state, id);
     let mut item_count = widen_u64(node.arity);
     if node.kind == T_ADT {
-        item_count = wrapping_mul(item_count, PAIR);
+        item_count = item_count *% PAIR;
     }
     if node.kind != kind
         || node.primary != primary
@@ -756,19 +759,17 @@ fn ty_same(
         return false;
     }
     for i in 0..items.len() {
-        if u32_at(in state.ty_item_pool, wrapping_add(widen_u64(node.items_start), i))
-            != u32_at(in items, i)
-        {
+        if u32_at(in state.ty_item_pool, widen_u64(node.items_start) +% i) != u32_at(in items, i) {
             return false;
         }
     }
     true
 }
 
-fn grow_tys(inout state: St) {
-    let cap = wrapping_mul(wrapping_add(state.ty_mask, 1), GROWTH_FACTOR);
+fn grow_tys(inout state.{ty_mask, ty_slots, ty_hashes}: St) {
+    let cap = (state.ty_mask +% 1) *% GROWTH_FACTOR;
     let mut slots = zero_slots(cap);
-    let mask = wrapping_sub(cap, 1);
+    let mask = cap -% 1;
     for id in 0.. state.ty_hashes.len() {
         let mut at = u64_at(in state.ty_hashes, id) & mask;
         loop {
@@ -799,7 +800,7 @@ pub fn mk_ty(
         if slot == 0 {
             break;
         }
-        let id = wrapping_sub(slot, 1);
+        let id = slot -% 1;
         if u64_at(in state.ty_hashes, widen_u64(id)) == hash
             && ty_same(in state, id, kind, primary, secondary, in items)
         {
@@ -814,16 +815,10 @@ pub fn mk_ty(
     if kind == T_ADT {
         arity = arity >> 1;
     }
-    state.ty_nodes.push(TyN {
-        kind: kind,
-        primary: primary,
-        secondary: secondary,
-        items_start: items_start,
-        arity: wrapping_u32(arity)
-    });
+    state.ty_nodes.push(TyN { kind, primary, secondary, items_start, arity: wrapping_u32(arity) });
     state.ty_hashes.push(hash);
     let ok = state.ty_slots.try_set(at, inc32(id));
-    if wrapping_mul(state.ty_hashes.len(), SLOTS_PER_ENTRY) > state.ty_mask {
+    if (state.ty_hashes.len() *% SLOTS_PER_ENTRY) > state.ty_mask {
         grow_tys(inout state);
     }
     id
@@ -847,11 +842,11 @@ pub fn has_tensor(in state: St, ty: u32) -> bool {
     }
     if node.kind == T_ADT {
         for i in 0..widen_u64(node.arity) {
-            let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
+            let tag = ty_item(in state, ty, i *% PAIR);
             if tag != ARG_TY {
                 return true;
             }
-            if has_tensor(in state, ty_item(in state, ty, inc(wrapping_mul(i, PAIR)))) {
+            if has_tensor(in state, ty_item(in state, ty, inc(i *% PAIR))) {
                 return true;
             }
         }
@@ -903,8 +898,8 @@ pub fn put_ty(in state: St, inout r#out: ChunkSeq[u8], ty: u32) {
                 if i > 0 {
                     put(inout r#out, in ", ");
                 }
-                let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
-                let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
+                let tag = ty_item(in state, ty, i *% PAIR);
+                let id = ty_item(in state, ty, inc(i *% PAIR));
                 if tag == ARG_TY {
                     put_ty(in state, inout r#out, id);
                 } else if tag == ARG_DIM {
@@ -944,7 +939,13 @@ pub fn put_ty(in state: St, inout r#out: ChunkSeq[u8], ty: u32) {
 // ----- diagnostics ------------------------------------------------------------------
 
 // Pushes a diagnostic whose message is `message`.
-pub fn diag(inout state: St, code: u32, start: u64, end: u64, in message: ChunkSeq[u8]) {
+pub fn diag(
+    inout state.{diag_codes, diag_ends, diag_msg_ends, diag_msg_starts, diag_starts, diag_text}: St,
+    code: u32,
+    start: u64,
+    end: u64,
+    in message: ChunkSeq[u8]
+) {
     state.diag_codes.push(code);
     state.diag_starts.push(start);
     state.diag_ends.push(end);
@@ -953,7 +954,13 @@ pub fn diag(inout state: St, code: u32, start: u64, end: u64, in message: ChunkS
     state.diag_msg_ends.push(state.diag_text.len());
 }
 
-pub fn diag_s(inout state: St, code: u32, start: u64, end: u64, in message: Str) {
+pub fn diag_s(
+    inout state.{diag_codes, diag_ends, diag_msg_ends, diag_msg_starts, diag_starts, diag_text}: St,
+    code: u32,
+    start: u64,
+    end: u64,
+    in message: Str
+) {
     let mut bytes = ChunkSeq::new[u8]();
     put(inout bytes, in message);
     diag(inout state, code, start, end, in bytes);
@@ -971,13 +978,11 @@ pub fn diag_same(in state: St, i: u64, j: u64) -> bool {
     let end_i = u64_at(in state.diag_msg_ends, i);
     let start_j = u64_at(in state.diag_msg_starts, j);
     let end_j = u64_at(in state.diag_msg_ends, j);
-    if wrapping_sub(end_i, start_i) != wrapping_sub(end_j, start_j) {
+    if (end_i -% start_i) != (end_j -% start_j) {
         return false;
     }
-    for k in 0..wrapping_sub(end_i, start_i) {
-        if u8_at(in state.diag_text, wrapping_add(start_i, k))
-            != u8_at(in state.diag_text, wrapping_add(start_j, k))
-        {
+    for k in 0..(end_i -% start_i) {
+        if u8_at(in state.diag_text, start_i +% k) != u8_at(in state.diag_text, start_j +% k) {
             return false;
         }
     }
@@ -985,7 +990,10 @@ pub fn diag_same(in state: St, i: u64, j: u64) -> bool {
 }
 
 // Truncates the diagnostics to the first `n`.
-pub fn diag_truncate(inout state: St, n: u64) {
+pub fn diag_truncate(
+    inout state.{diag_codes, diag_ends, diag_msg_ends, diag_msg_starts, diag_starts, diag_text}: St,
+    n: u64
+) {
     state.diag_codes.truncate(n);
     state.diag_starts.truncate(n);
     state.diag_ends.truncate(n);
@@ -1007,13 +1015,13 @@ pub fn err_contains(in state: St, in needle: Str) -> bool {
     }
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, needle_len) > n {
+        if (i +% needle_len) > n {
             break;
         }
         let mut ok = true;
         for k in 0..needle_len {
             let byte = needle_bytes.try_get(k).unwrap_or(0);
-            if u8_at(in state.err, wrapping_add(i, k)) != byte {
+            if u8_at(in state.err, i +% k) != byte {
                 ok = false;
                 break;
             }

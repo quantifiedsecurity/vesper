@@ -51,7 +51,10 @@ pub fn tree_sized(cap: u64) -> Tree {
 // nc`, `np` properties of five words (property, tag, payload, text start,
 // text length), `ns` subscriptions of two words (event, handler) and `nc`
 // child keys.
-pub fn decode(inout t: Tree, in w: Slice[u64]) {
+pub fn decode(
+    inout t.{keys, kids, nodes, parent, props, root, sorted, subs}: Tree,
+    in w: Slice[u64]
+) {
     t.root = get_u64(in w, 0);
     let n = get_u64(in w, 1);
     let mut at: u64 = 2;
@@ -111,19 +114,17 @@ pub fn validate(inout t: Tree, lim: Lim, in text: Slice[u8]) -> Option[ViewFault
     if n > lim.nodes {
         return Option::Some(ViewFault::Budget(Budget::Nodes));
     }
-    let mut dup: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    sort_by_key(in t.keys, inout t.sorted, inout dup);
-    // dup[i]: an earlier node has the same key (the sort is stable).
-    dup.clear();
-    for i in 0..n {
-        dup.push(0);
-    }
+    // Reuse the traversal buffer until DFS starts. A set bit means an
+    // earlier node has the same key (the sort is stable).
+    sort_by_key(in t.keys, inout t.sorted, inout t.order);
+    t.order.clear();
+    t.order.resize(n, 0);
     for r in 0..n {
         if r > 0 {
             let i = seq_u64(in t.sorted, r);
             let j = seq_u64(in t.sorted, dec(r));
             if seq_u64(in t.keys, i) == seq_u64(in t.keys, j) {
-                dup.try_set(i, 1);
+                t.order.try_set(i, 1);
             }
         }
     }
@@ -140,7 +141,7 @@ pub fn validate(inout t: Tree, lim: Lim, in text: Slice[u8]) -> Option[ViewFault
         if teardown > lim.patches {
             return Option::Some(ViewFault::Budget(Budget::Teardown));
         }
-        if seq_u64(in dup, i) == 1 {
+        if seq_u64(in t.order, i) == 1 {
             return Option::Some(ViewFault::DuplicateKey(node.key));
         }
         if node.ccount > lim.children {
@@ -206,23 +207,25 @@ pub fn validate(inout t: Tree, lim: Lim, in text: Slice[u8]) -> Option[ViewFault
         return Option::Some(ViewFault::RootHasParent);
     }
     let mut seen_at: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](n);
-    for i in 0..n {
-        seen_at.push(false);
-    }
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut depths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    stack.push(root);
-    depths.push(1);
+    seen_at.resize(n, false);
+    t.order.clear();
+    // Every child has one parent and the root has none, so at most
+    // n distinct nodes can be pending.
+    let mut stack = ChunkSeq::with_capacity[u64](n);
+    let mut depths = ChunkSeq::with_capacity[u64](n);
+    stack.resize(n, 0);
+    depths.resize(n, 0);
+    stack.try_set(0, root);
+    depths.try_set(0, 1);
+    let mut top: u64 = 1;
     let mut seen: u64 = 0;
     loop {
-        let top = stack.len();
         if top == 0 {
             break;
         }
-        let i = seq_u64(in stack, dec(top));
-        let depth = seq_u64(in depths, dec(top));
-        stack.truncate(dec(top));
-        depths.truncate(dec(top));
+        top = dec(top);
+        let i = seq_u64(in stack, top);
+        let depth = seq_u64(in depths, top);
         if depth > lim.depth {
             return Option::Some(ViewFault::Budget(Budget::Depth));
         }
@@ -239,8 +242,9 @@ pub fn validate(inout t: Tree, lim: Lim, in text: Slice[u8]) -> Option[ViewFault
                 break;
             }
             j = dec(j);
-            stack.push(seq_u64(in t.kidx, add(node.cstart, j)));
-            depths.push(inc(depth));
+            stack.try_set(top, seq_u64(in t.kidx, add(node.cstart, j)));
+            depths.try_set(top, inc(depth));
+            top = inc(top);
         }
     }
     if seen != n {

@@ -3,6 +3,7 @@
 // and `emit_block`. Each lowering returns false (or ABSENT) where the Rust
 // lowering returns `None`, which declines the whole function.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/native-backend::scalar::{
     CALL_FLOAT_PAIR, CALL_FLOAT32_PAIR, VECTOR_CONVERSION_SIGNED, VECTOR_WIDEN, VECTOR_WIDEN_HIGH,
     X86_VECTOR_WIDEN_SSE41
@@ -367,7 +368,7 @@ fn is_rotate(row: InstData) -> bool {
 
 // `right_rotation_count`.
 fn right_rotation_count(left: bool, count: u64) -> u64 {
-    if left { wrapping_sub(0, count) } else { count }
+    if left { 0 -% count } else { count }
 }
 
 // `rotate_register_op`.
@@ -545,7 +546,7 @@ fn complemented(in f: Func, row: InstData, left: u32, right: u32) -> (u64, u32, 
 
 // `x86_call_arguments`: (records, floats), or (ABSENT, 0).
 fn x86_call_arguments(
-    inout m: Machine,
+    inout m.{arity, words, work.words}: Machine,
     in f: Func,
     inst: u32,
     first: u32,
@@ -557,12 +558,12 @@ fn x86_call_arguments(
     if gp == ABSENT || gp > gp_limit {
         return (ABSENT, 0);
     }
-    let mut xmm = ChunkSeq::new[u64]();
-    let mut registers = ChunkSeq::new[u64]();
-    let mut stack = ChunkSeq::new[u64]();
+    let mut xmm = take_vector[u64](inout m.work.words);
+    let mut registers = take_vector[u64](inout m.work.words);
+    let mut stack = take_vector[u64](inout m.work.words);
     let n = param_count(in f, sig);
     for k in 0..n {
-        let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
+        let arg = f.resolve(f.arg(inst, first +% n32(k)));
         let ty = f.value_type(arg);
         let param = param_of(in f, sig, n32(k));
         if ty != param.ty {
@@ -578,9 +579,7 @@ fn x86_call_arguments(
             } else {
                 stack.push(m.append(OP_FLOAT_TO_BITS, low, 0, float_width(ty)));
             }
-        } else if ty == TY_I128
-            && wrapping_add(registers.len(), WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS
-        {
+        } else if ty == TY_I128 && (registers.len() +% WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS {
             let high = values.hi(arg);
             if high == ABSENT {
                 return (ABSENT, 0);
@@ -620,7 +619,11 @@ fn x86_call_arguments(
     for k in 0..floats {
         m.append(OP_CALL_ARGUMENT, xmm.try_get(k).unwrap_or(0), 0, 0);
     }
-    (wrapping_add(gp, floats), floats)
+    let result_value = (gp +% floats, floats);
+    return_vector(inout m.work.words, sink stack);
+    return_vector(inout m.work.words, sink registers);
+    return_vector(inout m.work.words, sink xmm);
+    result_value
 }
 
 copy struct StackArgument {
@@ -631,7 +634,7 @@ copy struct StackArgument {
 
 // `aarch64_call_arguments`: (records, layout word), or (ABSENT, 0).
 fn aarch64_call_arguments(
-    inout m: Machine,
+    inout m.{arity, words, work.words}: Machine,
     in f: Func,
     inst: u32,
     first: u32,
@@ -639,20 +642,16 @@ fn aarch64_call_arguments(
     in values: Values,
     in layout: Layout
 ) -> (u64, u64) {
-    let mut gp = ChunkSeq::new[u64]();
-    for k in 0..AARCH64_GP_ARGUMENTS {
-        gp.push(NO_VALUE);
-    }
-    let mut fp = ChunkSeq::new[u64]();
-    for k in 0..AARCH64_FP_ARGUMENTS {
-        fp.push(NO_VALUE);
-    }
+    let mut gp = take_vector[u64](inout m.work.words);
+    gp.resize(AARCH64_GP_ARGUMENTS, NO_VALUE);
+    let mut fp = take_vector[u64](inout m.work.words);
+    fp.resize(AARCH64_FP_ARGUMENTS, NO_VALUE);
     // All argument records must stay adjacent to the call. Delay the stack
     // records until the last register or stack extension has been lowered.
     let mut stack = ChunkSeq::new[StackArgument]();
     let n = param_count(in f, sig);
     for k in 0..n {
-        let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
+        let arg = f.resolve(f.arg(inst, first +% n32(k)));
         let ty = f.value_type(arg);
         let param = param_of(in f, sig, n32(k));
         if ty != param.ty {
@@ -672,7 +671,7 @@ fn aarch64_call_arguments(
                 if high == ABSENT {
                     return (ABSENT, 0);
                 }
-                let ok2 = gp.try_set(wrapping_add(at, 1), high);
+                let ok2 = gp.try_set(at +% 1, high);
             }
         } else if kind == ARG_FLOAT {
             let ok = fp.try_set(at, low);
@@ -693,7 +692,7 @@ fn aarch64_call_arguments(
             }
             stack.push(StackArgument {
                 value: high,
-                offset: wrapping_add(at, WORD_BYTES),
+                offset: at +% WORD_BYTES,
                 bits: INTEGER_CELL_BITS
             });
         }
@@ -707,8 +706,10 @@ fn aarch64_call_arguments(
     for k in 0..layout.fp {
         m.append(OP_CALL_ARGUMENT, fp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
     }
+    return_vector(inout m.work.words, sink fp);
+    return_vector(inout m.work.words, sink gp);
     (
-        wrapping_add(wrapping_add(stack.len(), layout.gp), layout.fp),
+        (stack.len() +% layout.gp) +% layout.fp,
         wrapping_shl_u64(stack.len(), AARCH64_CALL_FLOAT_BITS) | layout.fp
     )
 }
@@ -720,7 +721,7 @@ const TARGET_INDIRECT: u64 = 2;
 
 // `call`: the arguments of `inst` start at `first` (1 for call_indirect).
 fn call(
-    inout m: Machine,
+    inout m.{arity, relocations, words, t.aarch64, work.words}: Machine,
     in f: Func,
     inst: u32,
     first: u32,
@@ -730,7 +731,7 @@ fn call(
     inout values: Values
 ) -> bool {
     let cc = call_conv_of(in f, sig);
-    let n_args = wrapping_sub(w(f.inst(inst).an), w(first));
+    let n_args = w(f.inst(inst).an) -% w(first);
     if cc != f.sig.cc || cc == CC_TAIL || param_count(in f, sig) != n_args {
         return false;
     }
@@ -781,9 +782,10 @@ fn call(
         if records == ABSENT {
             return false;
         }
-        let mut args = ChunkSeq::with_capacity[u64](records);
+        let mut args = take_vector[u64](inout m.work.words);
+        args.reserve(records);
         for k in 0..n_args {
-            let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
+            let arg = f.resolve(f.arg(inst, first +% n32(k)));
             let p = param_of(in f, sig, n32(k));
             if f.value_type(arg) != p.ty {
                 return false;
@@ -805,12 +807,13 @@ fn call(
         for k in 0..n_args {
             let p = param_of(in f, sig, n32(k));
             m.append(OP_CALL_ARGUMENT, args.try_get(position).unwrap_or(0), 0, float_width(p.ty));
-            position = wrapping_add(position, 1);
+            position = position +% 1;
             if p.ty == TY_I128 {
                 m.append(OP_CALL_ARGUMENT, args.try_get(position).unwrap_or(0), 0, 0);
-                position = wrapping_add(position, 1);
+                position = position +% 1;
             }
         }
+        return_vector(inout m.work.words, sink args);
     } else if m.t.aarch64 {
         let layout = aarch64_arguments(in f, sig, cc);
         if !layout.ok {
@@ -937,7 +940,7 @@ pub fn direct_call(
         } else {
             MEMMOVE_LIBCALL
         };
-        target = wrapping_add(LIBCALL_TARGET_BASE, code);
+        target = LIBCALL_TARGET_BASE +% code;
     } else {
         return false;
     }
@@ -990,7 +993,12 @@ pub fn direct_call(
 }
 
 // `symbol_address` of global value `gv`, or ABSENT.
-fn symbol_address(inout m: Machine, in f: Func, gv: u32, width: u64) -> u64 {
+fn symbol_address(
+    inout m.{arity, relocations, words, decls.data_count, decls.local, decls.present}: Machine,
+    in f: Func,
+    gv: u32,
+    width: u64
+) -> u64 {
     if w(gv) >= f.globals.len() {
         return ABSENT;
     }
@@ -1027,13 +1035,13 @@ fn symbol_address(inout m: Machine, in f: Func, gv: u32, width: u64) -> u64 {
 
 // `division_immediate`: (op, a, b, c) of the final record.
 fn division_immediate(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     op: u64,
     numerator: u64,
     divisor: u64,
     width: u64
 ) -> (u64, u64, u64, u64) {
-    let all_bits = wrapping_shr_u64(U64_MAX, n32(wrapping_sub(INTEGER_CELL_BITS, width)));
+    let all_bits = wrapping_shr_u64(U64_MAX, n32(INTEGER_CELL_BITS -% width));
     if op == OP_UNSIGNED_DIV && is_power_of_two(divisor) {
         return (OP_SHIFT_RIGHT_LOGICAL, numerator, trailing_zeros(divisor), width);
     }
@@ -1041,7 +1049,7 @@ fn division_immediate(
         return (OP_CONSTANT, 0, 0, 0);
     }
     if op == OP_UNSIGNED_REM && is_power_of_two(divisor) {
-        let mask = wrapping_sub(divisor, 1);
+        let mask = divisor -% 1;
         if mask <= I32_MAX {
             return (OP_AND_IMMEDIATE, numerator, mask, width);
         }
@@ -1055,21 +1063,16 @@ fn division_immediate(
         return (OP_CONSTANT, 0, 0, 0);
     }
     if op == OP_SIGNED_DIV || op == OP_SIGNED_REM {
-        let negative = (divisor & wrapping_shl_u64(1, n32(wrapping_sub(width, 1)))) != 0;
+        let negative = (divisor & wrapping_shl_u64(1, n32(width -% 1))) != 0;
         let magnitude = if negative {
-            wrapping_sub(0, divisor) & all_bits
+            (0 -% divisor) & all_bits
         } else {
             divisor
         };
         if magnitude > 1 && is_power_of_two(magnitude) {
             let count = trailing_zeros(magnitude);
-            let sign = m.append(
-                OP_SHIFT_RIGHT_ARITHMETIC,
-                numerator,
-                wrapping_sub(width, 1),
-                width
-            );
-            let bias = m.append(OP_SHIFT_RIGHT_LOGICAL, sign, wrapping_sub(width, count), width);
+            let sign = m.append(OP_SHIFT_RIGHT_ARITHMETIC, numerator, width -% 1, width);
+            let bias = m.append(OP_SHIFT_RIGHT_LOGICAL, sign, width -% count, width);
             let adjusted = m.append(OP_ADD, numerator, bias, width);
             if op == OP_SIGNED_DIV && !negative {
                 return (OP_SHIFT_RIGHT_ARITHMETIC, adjusted, count, width);
@@ -1086,7 +1089,14 @@ fn division_immediate(
     (op, numerator, divisor_id, width)
 }
 
-fn compare_wide(inout m: Machine, cond: u64, l0: u64, l1: u64, r0: u64, r1: u64) -> u64 {
+fn compare_wide(
+    inout m.{arity, words}: Machine,
+    cond: u64,
+    l0: u64,
+    l1: u64,
+    r0: u64,
+    r1: u64
+) -> u64 {
     if cond == CC_EQ || cond == CC_NE {
         let low = m.append(OP_XOR, l0, r0, INTEGER_CELL_BITS);
         let high = m.append(OP_XOR, l1, r1, INTEGER_CELL_BITS);
@@ -1118,14 +1128,19 @@ fn compare_wide(inout m: Machine, cond: u64, l0: u64, l1: u64, r0: u64, r1: u64)
     m.append(OP_SELECT, high_equal, low_order, high_order)
 }
 
-fn wide_rotate_immediate(inout m: Machine, low0: u64, high0: u64, amount: u64) -> (u64, u64) {
+fn wide_rotate_immediate(
+    inout m.{arity, words}: Machine,
+    low0: u64,
+    high0: u64,
+    amount: u64
+) -> (u64, u64) {
     let mut low = low0;
     let mut high = high0;
     if (amount & INTEGER_CELL_BITS) != 0 {
         low = high0;
         high = low0;
     }
-    let shift = amount & wrapping_sub(INTEGER_CELL_BITS, 1);
+    let shift = amount & (INTEGER_CELL_BITS -% 1);
     if shift == 0 {
         return (low, high);
     }
@@ -1135,7 +1150,7 @@ fn wide_rotate_immediate(inout m: Machine, low0: u64, high0: u64, amount: u64) -
 }
 
 fn wrapping_wide(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     subtract: bool,
     l0: u64,
     l1: u64,
@@ -1158,13 +1173,13 @@ fn wrapping_wide(
     (low, high)
 }
 
-fn bitselect(inout m: Machine, mask: u64, yes: u64, no: u64, width: u64) -> u64 {
+fn bitselect(inout m.{arity, words}: Machine, mask: u64, yes: u64, no: u64, width: u64) -> u64 {
     let difference = m.append(OP_XOR, yes, no, width);
     let selected = m.append(OP_AND, mask, difference, width);
     m.append(OP_XOR, no, selected, width)
 }
 
-pub fn truthy_value(inout m: Machine, in f: Func, v: u32, in values: Values) -> u64 {
+pub fn truthy_value(inout m.{arity, words}: Machine, in f: Func, v: u32, in values: Values) -> u64 {
     let value = f.resolve(v);
     let low = values.lo(value);
     if low == ABSENT {
@@ -1184,7 +1199,12 @@ pub fn truthy_value(inout m: Machine, in f: Func, v: u32, in values: Values) -> 
     low
 }
 
-fn guarded_select(inout m: Machine, in f: Func, inst: u32, inout values: Values) -> bool {
+fn guarded_select(
+    inout m.{arity, words, t.aarch64}: Machine,
+    in f: Func,
+    inst: u32,
+    inout values: Values
+) -> bool {
     if f.nresults(inst) != 1 {
         return false;
     }
@@ -1235,10 +1255,10 @@ fn guarded_select(inout m: Machine, in f: Func, inst: u32, inout values: Values)
 // The bits of +-2^k as an f32 (`single`) or f64.
 fn power_bits(k: u64, negative: bool, single: bool) -> u64 {
     if single {
-        let b = wrapping_shl_u64(wrapping_add(F32_EXPONENT_BIAS, k), n32(F32_FRACTION_BITS));
+        let b = wrapping_shl_u64(F32_EXPONENT_BIAS +% k, n32(F32_FRACTION_BITS));
         if negative { b | F32_SIGN } else { b }
     } else {
-        let b = wrapping_shl_u64(wrapping_add(F64_EXPONENT_BIAS, k), n32(F64_FRACTION_BITS));
+        let b = wrapping_shl_u64(F64_EXPONENT_BIAS +% k, n32(F64_FRACTION_BITS));
         if negative { b | F64_SIGN } else { b }
     }
 }
@@ -1254,11 +1274,11 @@ fn below_power_bits(k: u64, single: bool) -> u64 {
     } else {
         F64_FRACTION_BITS
     };
-    power_bits(k, true, single) | wrapping_shl_u64(1, n32(wrapping_sub(fraction, k)))
+    power_bits(k, true, single) | wrapping_shl_u64(1, n32(fraction -% k))
 }
 
 fn checked_float_to_integer(
-    inout m: Machine,
+    inout m.{arity, words, t.aarch64, t.hardware_faults}: Machine,
     input_id: u64,
     source: u32,
     output: u32,
@@ -1278,11 +1298,7 @@ fn checked_float_to_integer(
     } else {
         OP_FLOAT_COMPARE_64
     };
-    let k = if signed {
-        wrapping_sub(width, 1)
-    } else {
-        width
-    };
+    let k = if signed { width -% 1 } else { width };
     let upper = power_bits(k, false, single);
     let minimum = if signed {
         power_bits(k, true, single)
@@ -1319,7 +1335,7 @@ fn checked_float_to_integer(
     let mut source_value = input_id;
     let mut high = ABSENT;
     if !signed && width == INTEGER_CELL_BITS {
-        let high_bit = wrapping_sub(INTEGER_CELL_BITS, 1);
+        let high_bit = INTEGER_CELL_BITS -% 1;
         let split_bits = power_bits(high_bit, false, single);
         let split = m.append(OP_FLOAT_CONSTANT, split_bits, 0, source_width);
         let up = m.append(compare, input_id, split, FCC_GREATER_THAN_OR_EQUAL);
@@ -1344,7 +1360,7 @@ fn checked_float_to_integer(
 }
 
 fn wide_shift_register(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     low: u64,
     high: u64,
     amount: u64,
@@ -1369,7 +1385,7 @@ fn wide_shift_register(
         shift
     };
     let fill = if signed {
-        m.append(OP_SHIFT_RIGHT_ARITHMETIC, outer, wrapping_sub(width, 1), width)
+        m.append(OP_SHIFT_RIGHT_ARITHMETIC, outer, width -% 1, width)
     } else {
         m.append(OP_CONSTANT, 0, 0, 0)
     };
@@ -1380,7 +1396,12 @@ fn wide_shift_register(
     if left { (b, a) } else { (a, b) }
 }
 
-fn wide_rotate_register(inout m: Machine, low: u64, high: u64, amount: u64) -> (u64, u64) {
+fn wide_rotate_register(
+    inout m.{arity, words}: Machine,
+    low: u64,
+    high: u64,
+    amount: u64
+) -> (u64, u64) {
     let width = INTEGER_CELL_BITS;
     let other_shift = m.append(OP_NOT, amount, 0, width);
     let r0_right = m.append(OP_SHIFT_RIGHT_LOGICAL_REGISTER, low, amount, width);
@@ -1483,20 +1504,24 @@ pub fn wide_instruction(inout m: Machine, in f: Func, inst: u32, inout values: V
     true
 }
 
-fn wide_immediate(inout m: Machine, imm: u64, signed: bool) -> (u64, u64) {
+fn wide_immediate(inout m.{arity, words}: Machine, imm: u64, signed: bool) -> (u64, u64) {
     let lo = m.append(OP_CONSTANT, imm, 0, 0);
     let negative = signed && (imm & F64_SIGN) != 0;
     let hi = m.append(OP_CONSTANT, if negative { U64_MAX } else { 0 }, 0, 0);
     (lo, hi)
 }
 
-fn wide_memory_operands(inout m: Machine, base: u64, offset: u64) -> (u64, u64, u64) {
+fn wide_memory_operands(
+    inout m.{arity, words}: Machine,
+    base: u64,
+    offset: u64
+) -> (u64, u64, u64) {
     let lo = offset32(offset);
-    if lo <= I32_MAX && lo > wrapping_sub(I32_MAX, WORD_BYTES) {
+    if lo <= I32_MAX && lo > (I32_MAX -% WORD_BYTES) {
         let address = m.append(OP_ADD_IMMEDIATE, base, lo, INTEGER_CELL_BITS);
         return (address, 0, WORD_BYTES);
     }
-    (base, lo, offset32(wrapping_add(lo, WORD_BYTES)))
+    (base, lo, offset32(lo +% WORD_BYTES))
 }
 
 // The two cells of an i128 result, or (ABSENT, 0).
@@ -1514,7 +1539,7 @@ fn wide_value(
             return none;
         }
         let lo = m.append(OP_STACK_LOAD, slot, offset, INTEGER_CELL_BITS);
-        let hi = m.append(OP_STACK_LOAD, slot, wrapping_add(offset, WORD_BYTES), INTEGER_CELL_BITS);
+        let hi = m.append(OP_STACK_LOAD, slot, offset +% WORD_BYTES, INTEGER_CELL_BITS);
         return (lo, hi);
     }
     if row.cat == Cat::Load && row.op == LD_LOAD && supports_memory_format(row.flags) {
@@ -1612,25 +1637,20 @@ fn wide_value(
         let signed = is_imm(row, IMM_SSHR);
         if (row.imm & INTEGER_CELL_BITS) != 0 {
             let fill = if signed {
-                m.append(
-                    OP_SHIFT_RIGHT_ARITHMETIC,
-                    hi,
-                    wrapping_sub(INTEGER_CELL_BITS, 1),
-                    INTEGER_CELL_BITS
-                )
+                m.append(OP_SHIFT_RIGHT_ARITHMETIC, hi, INTEGER_CELL_BITS -% 1, INTEGER_CELL_BITS)
             } else {
                 m.append(OP_CONSTANT, 0, 0, 0)
             };
             lo = if left { fill } else { high };
             hi = if left { low } else { fill };
         }
-        let shift = row.imm & wrapping_sub(INTEGER_CELL_BITS, 1);
+        let shift = row.imm & (INTEGER_CELL_BITS -% 1);
         if shift == 0 {
             return (lo, hi);
         }
         if left {
             let a = m.append(OP_SHIFT_LEFT, lo, shift, INTEGER_CELL_BITS);
-            let b = m.append(OP_FUNNEL_RIGHT, lo, hi, wrapping_sub(INTEGER_CELL_BITS, shift));
+            let b = m.append(OP_FUNNEL_RIGHT, lo, hi, INTEGER_CELL_BITS -% shift);
             return (a, b);
         }
         let op = if signed {
@@ -1698,7 +1718,13 @@ fn wide_value(
     none
 }
 
-fn multiply_wide(inout m: Machine, a0: u64, a1: u64, b0: u64, b1: u64) -> (u64, u64) {
+fn multiply_wide(
+    inout m.{arity, words}: Machine,
+    a0: u64,
+    a1: u64,
+    b0: u64,
+    b1: u64
+) -> (u64, u64) {
     let lo = m.append(OP_MUL, a0, b0, INTEGER_CELL_BITS);
     let hi = m.append(OP_UNSIGNED_MUL_HIGH, a0, b0, INTEGER_CELL_BITS);
     let first = m.append(OP_MUL, a0, b1, INTEGER_CELL_BITS);
@@ -1708,7 +1734,7 @@ fn multiply_wide(inout m: Machine, a0: u64, a1: u64, b0: u64, b1: u64) -> (u64, 
 }
 
 fn wide_binary(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     in f: Func,
     inst: u32,
     row: InstData,
@@ -1793,7 +1819,7 @@ fn wide_unary(
         let high = m.append(
             OP_SHIFT_RIGHT_ARITHMETIC,
             low,
-            wrapping_sub(INTEGER_CELL_BITS, 1),
+            INTEGER_CELL_BITS -% 1,
             INTEGER_CELL_BITS
         );
         return (low, high);
@@ -1815,7 +1841,7 @@ fn wide_unary(
         return none;
     }
     if iabs {
-        let sign = m.append(OP_SHIFT_RIGHT_ARITHMETIC, high, wrapping_sub(width, 1), width);
+        let sign = m.append(OP_SHIFT_RIGHT_ARITHMETIC, high, width -% 1, width);
         let l = m.append(OP_XOR, low, sign, width);
         let h = m.append(OP_XOR, high, sign, width);
         return wrapping_wide(inout m, true, l, h, sign, sign);
@@ -1836,7 +1862,7 @@ fn wide_unary(
         return (x, y);
     }
     if cls {
-        let sign_bits = wrapping_sub(width, 1);
+        let sign_bits = width -% 1;
         let head = m.append(OP_LEADING_SIGN_BITS, high, 0, width);
         let sign = m.append(OP_SHIFT_RIGHT_ARITHMETIC, high, sign_bits, width);
         let unsigned_tail = m.append(OP_XOR, low, sign, width);
@@ -1890,7 +1916,12 @@ fn canonicalized(op: u64) -> bool {
 // (bias + fraction_bits - exponent). Clear all lower bits after adding
 // the rounding bias. The sub-unit and already integral ranges are selected
 // separately, so no float-to-integer conversion can overflow.
-fn baseline_round_bits(inout m: Machine, op: u32, bits: u64, ty: u32) -> u64 {
+fn baseline_round_bits(
+    inout m.{arity, words, t.canonicalize_nans}: Machine,
+    op: u32,
+    bits: u64,
+    ty: u32
+) -> u64 {
     let single = ty == TY_F32;
     let sign_bit = if single { F32_SIGN } else { F64_SIGN };
     let bias = if single {
@@ -1908,10 +1939,10 @@ fn baseline_round_bits(inout m: Machine, op: u32, bits: u64, ty: u32) -> u64 {
     let sign = m.append(OP_AND, bits, sign_mask, full);
     let magnitude = m.append(OP_XOR, bits, sign, full);
     let exponent = m.append(OP_SHIFT_RIGHT_LOGICAL, magnitude, fraction, full);
-    let integral = wrapping_add(bias, fraction);
+    let integral = bias +% fraction;
     let threshold = m.append(OP_CONSTANT, integral, 0, 0);
     let distance = m.append(OP_SUB, threshold, exponent, full);
-    let shift = m.append(OP_AND_IMMEDIATE, distance, wrapping_sub(full, 1), full);
+    let shift = m.append(OP_AND_IMMEDIATE, distance, full -% 1, full);
     let one = m.append(OP_CONSTANT, 1, 0, 0);
     let unit = m.append(OP_SHIFT_LEFT_REGISTER, one, shift, full);
     let keep = m.append(OP_NEG, unit, 0, full);
@@ -1927,7 +1958,7 @@ fn baseline_round_bits(inout m: Machine, op: u32, bits: u64, ty: u32) -> u64 {
         let odd = m.append(OP_AND_IMMEDIATE, head, 1, full);
         let adjustment = m.append(OP_ADD, below, odd, full);
         biased = m.append(OP_ADD, magnitude, adjustment, full);
-        let half_bits = wrapping_shl_u64(wrapping_sub(bias, 1), n32(fraction));
+        let half_bits = wrapping_shl_u64(bias -% 1, n32(fraction));
         let half_value = m.append(OP_CONSTANT, half_bits, 0, 0);
         let larger = m.append(OP_COMPARE, magnitude, half_value, CC_UGT);
         let one_value = m.append(OP_CONSTANT, power_bits(0, false, single), 0, 0);
@@ -1950,7 +1981,7 @@ fn baseline_round_bits(inout m: Machine, op: u32, bits: u64, ty: u32) -> u64 {
     let result = m.append(OP_OR, sign, absolute, full);
     // Leave infinities intact and quiet signaling NaNs. Preserve the
     // payload and sign unless the caller requested canonical NaNs.
-    let quiet_bit = wrapping_shl_u64(1, n32(wrapping_sub(fraction, 1)));
+    let quiet_bit = wrapping_shl_u64(1, n32(fraction -% 1));
     let canonical = if single {
         F32_CANONICAL_NAN
     } else {
@@ -2271,20 +2302,17 @@ fn float_instruction(
 
 // ----- vector instructions -----------------------------------------------
 
-fn vector_constant(inout m: Machine, in bytes: ChunkSeq[u8]) -> u64 {
+fn vector_constant(inout m.{arity, words}: Machine, in bytes: Slice[u8]) -> u64 {
     if bytes.len() != SIMD_BYTES {
         return ABSENT;
     }
     let mut low: u64 = 0;
     let mut high: u64 = 0;
     for k in 0..WORD_BYTES {
-        let shift = n32(wrapping_mul(k, BYTE_BITS));
+        let shift = n32(k *% BYTE_BITS);
         low = low | wrapping_shl_u64(widen_u64(bytes.try_get(k).unwrap_or(0)), shift);
         high = high
-            | wrapping_shl_u64(
-                widen_u64(bytes.try_get(wrapping_add(k, WORD_BYTES)).unwrap_or(0)),
-                shift
-            );
+            | wrapping_shl_u64(widen_u64(bytes.try_get(k +% WORD_BYTES).unwrap_or(0)), shift);
     }
     m.append(OP_VECTOR_CONSTANT, low, high, 0)
 }
@@ -2292,17 +2320,17 @@ fn vector_constant(inout m: Machine, in bytes: ChunkSeq[u8]) -> u64 {
 fn bytes_of(in f: Func, at: self::func::Bytes) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     for k in 0..w(at.bn) {
-        r#out.push(f.bytes.try_get(wrapping_add(w(at.b0), k)).unwrap_or(0));
+        r#out.push(f.bytes.try_get(w(at.b0) +% k).unwrap_or(0));
     }
     r#out
 }
 
-fn vector_not(inout m: Machine, value: u64) -> u64 {
+fn vector_not(inout m.{arity, words}: Machine, value: u64) -> u64 {
     let ones = m.append(OP_VECTOR_CONSTANT, U64_MAX, U64_MAX, 0);
     m.append(OP_VECTOR_XOR, value, ones, 0)
 }
 
-fn vector_bitselect(inout m: Machine, mask: u64, yes: u64, no: u64) -> u64 {
+fn vector_bitselect(inout m.{arity, words}: Machine, mask: u64, yes: u64, no: u64) -> u64 {
     let difference = m.append(OP_VECTOR_XOR, yes, no, 0);
     let selected = m.append(OP_VECTOR_AND, mask, difference, 0);
     m.append(OP_VECTOR_XOR, no, selected, 0)
@@ -2352,7 +2380,7 @@ fn vector_integer_min_max(
     vector_bitselect(inout m, mask, left, right)
 }
 
-fn vector_shuffle(inout m: Machine, in mask: ChunkSeq[u8], left: u64, right: u64) -> u64 {
+fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -> u64 {
     let lanes = SIMD_BYTES;
     if mask.len() != lanes {
         return ABSENT;
@@ -2364,16 +2392,16 @@ fn vector_shuffle(inout m: Machine, in mask: ChunkSeq[u8], left: u64, right: u64
     let mut all_low = true;
     for k in 0..lanes {
         let x = widen_u64(mask.try_get(k).unwrap_or(0));
-        if x >= wrapping_mul(lanes, 2) {
+        if x >= (lanes *% 2) {
             return ABSENT;
         }
         if x != k {
             identity_left = false;
         }
-        if x != wrapping_add(k, lanes) {
+        if x != (k +% lanes) {
             identity_right = false;
         }
-        if (x & wrapping_sub(lanes, 1)) != k {
+        if (x & (lanes -% 1)) != k {
             identity_mod = false;
         }
         if x < lanes {
@@ -2401,16 +2429,18 @@ fn vector_shuffle(inout m: Machine, in mask: ChunkSeq[u8], left: u64, right: u64
         0
     };
     if left == right {
-        let mut idx = ChunkSeq::new[u8]();
+        let mut idx = take_vector[u8](inout m.work.bytes);
         for k in 0..lanes {
-            idx.push(wrapping_u8(widen_u64(mask.try_get(k).unwrap_or(0)) & wrapping_sub(lanes, 1)));
+            idx.push(wrapping_u8(widen_u64(mask.try_get(k).unwrap_or(0)) & (lanes -% 1)));
         }
-        let indices = vector_constant(inout m, in idx);
-        return m.append(OP_VECTOR_SWIZZLE, left, indices, mode);
+        let indices = vector_constant(inout m, in idx.as_slice());
+        let result_value = m.append(OP_VECTOR_SWIZZLE, left, indices, mode);
+        return_vector(inout m.work.bytes, sink idx);
+        return result_value;
     }
     let mut first = ABSENT;
     if any_low {
-        let mut idx = ChunkSeq::new[u8]();
+        let mut idx = take_vector[u8](inout m.work.bytes);
         for k in 0..lanes {
             let x = widen_u64(mask.try_get(k).unwrap_or(0));
             idx.push(wrapping_u8(
@@ -2421,24 +2451,26 @@ fn vector_shuffle(inout m: Machine, in mask: ChunkSeq[u8], left: u64, right: u64
                 }
             ));
         }
-        let indices = vector_constant(inout m, in idx);
+        let indices = vector_constant(inout m, in idx.as_slice());
         first = m.append(OP_VECTOR_SWIZZLE, left, indices, mode);
+        return_vector(inout m.work.bytes, sink idx);
     }
     if all_low {
         return first;
     }
-    let mut idx = ChunkSeq::new[u8]();
+    let mut idx = take_vector[u8](inout m.work.bytes);
     for k in 0..lanes {
         let x = widen_u64(mask.try_get(k).unwrap_or(0));
         idx.push(wrapping_u8(
             if x86_shuffle && x < lanes {
                 X86_SWIZZLE_ZERO_INDEX
             } else {
-                wrapping_sub(x, lanes) & BYTE_MASK
+                (x -% lanes) & BYTE_MASK
             }
         ));
     }
-    let indices = vector_constant(inout m, in idx);
+    let indices = vector_constant(inout m, in idx.as_slice());
+    return_vector(inout m.work.bytes, sink idx);
     let second = m.append(OP_VECTOR_SWIZZLE, right, indices, mode);
     if first != ABSENT {
         return m.append(OP_VECTOR_OR, first, second, 0);
@@ -2465,7 +2497,7 @@ fn vector_instruction(
     if row.cat == Cat::Vconst {
         let at = f.constants.try_get(w(row.ent)).unwrap_or(self::func::Bytes { b0: 0, bn: 0 });
         let bytes = bytes_of(in f, at);
-        return vector_constant(inout m, in bytes);
+        return vector_constant(inout m, in bytes.as_slice());
     }
     let single = is_un(row, UN_SCALAR_TO_VECTOR);
     if (single || is_cv(row, CV_SPLAT)) && vty(in f, a0) == lane_ty {
@@ -2510,7 +2542,7 @@ fn vector_instruction(
         let mut count: u64 = 0;
         let mut mode = width;
         if known {
-            count = bits & wrapping_sub(width, 1);
+            count = bits & (width -% 1);
             mode = width | VECTOR_SHIFT_IMMEDIATE;
         } else {
             count = input(in f, in values, a1);
@@ -2534,7 +2566,7 @@ fn vector_instruction(
         return m.append(
             vector_shift_op(row),
             x,
-            row.imm & wrapping_sub(width, 1),
+            row.imm & (width -% 1),
             width | VECTOR_SHIFT_IMMEDIATE
         );
     }
@@ -2544,7 +2576,14 @@ fn vector_instruction(
     vector_rest(inout m, in f, inst, row, output, in values)
 }
 
-fn vector_result(inout m: Machine, output: u32, op: u64, a: u64, b: u64, c: u64) -> u64 {
+fn vector_result(
+    inout m.{arity, words, t.canonicalize_nans}: Machine,
+    output: u32,
+    op: u64,
+    a: u64,
+    b: u64,
+    c: u64
+) -> u64 {
     let result = m.append(op, a, b, c);
     if !m.t.canonicalize_nans {
         return result;
@@ -2787,7 +2826,7 @@ fn vector_rest(
         if x == ABSENT || y == ABSENT {
             return ABSENT;
         }
-        return vector_shuffle(inout m, in mask, x, y);
+        return vector_shuffle(inout m, in mask.as_slice(), x, y);
     }
     if is_unary(row) {
         return vector_unary(inout m, in f, inst, row, output, in values);
@@ -2879,7 +2918,7 @@ fn vector_unary(
         if !vector_type(at)
             || width == 0
             || lanes_log2(at) <= LANE_PAIR_LOG2
-            || output != vector(double(at), wrapping_sub(lanes_log2(at), 1))
+            || output != vector(double(at), lanes_log2(at) -% 1)
         {
             return ABSENT;
         }
@@ -2966,7 +3005,7 @@ fn vector_unary(
 }
 
 fn vector_scalar_instruction(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     in f: Func,
     inst: u32,
     value: u32,
@@ -3414,7 +3453,7 @@ fn integer_binary(
             } else {
                 OP_ZERO_EXTEND
             };
-            let amount = m.append(OP_AND_IMMEDIATE, y, wrapping_sub(width, 1), INTEGER_CELL_BITS);
+            let amount = m.append(OP_AND_IMMEDIATE, y, width -% 1, INTEGER_CELL_BITS);
             let extended = m.append(extend, x, width, INTEGER_CELL_BITS);
             let shifted = m.append(op, extended, amount, INTEGER_CELL_BITS);
             return (OP_TRUNCATE, shifted, INTEGER_CELL_BITS, width);
@@ -3622,7 +3661,7 @@ fn emit_instruction(inout m: Machine, in f: Func, inst: u32, inout values: Value
                 return false;
             }
             m.append(OP_STACK_STORE_QWORD, lo, slot, offset);
-            m.append(OP_STACK_STORE_QWORD, hi, slot, wrapping_add(offset, WORD_BYTES));
+            m.append(OP_STACK_STORE_QWORD, hi, slot, offset +% WORD_BYTES);
         } else if vector_type(source) {
             let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
             let x = input(in f, in values, arg);

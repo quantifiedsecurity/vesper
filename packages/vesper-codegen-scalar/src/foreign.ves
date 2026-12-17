@@ -290,8 +290,8 @@ pub fn foreign_facts_none() -> ForeignFacts {
 fn read_text(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -> u32 {
     let len = reader.word(in bytes);
     let start = reader.pos;
-    let name = names.intern(in bytes[start..wrapping_add(start, len)]);
-    reader.pos = wrapping_add(start, wrapping_mul(wrapping_add(len, 7) / WORD_BYTES, WORD_BYTES));
+    let name = names.intern(in bytes[start..(start +% len)]);
+    reader.pos = start +% (((len +% 7) / WORD_BYTES) *% WORD_BYTES);
     name
 }
 
@@ -355,7 +355,7 @@ impl ForeignFacts {
             return false;
         }
         let params = self.word(row, 1);
-        self.word(row, add(2, wrapping_mul(params, FORM_WORDS))) == RESULT_CWSTR
+        self.word(row, add(2, params *% FORM_WORDS)) == RESULT_CWSTR
     }
 }
 
@@ -408,10 +408,10 @@ impl Gen {
             if n < SHARED_WORDS {
                 return false;
             }
-            extra.push(self.foreign.word(row, wrapping_sub(n, SHARED_WORDS)));
-            extra.push(self.foreign.word(row, wrapping_sub(n, 1)));
+            extra.push(self.foreign.word(row, n -% SHARED_WORDS));
+            extra.push(self.foreign.word(row, n -% 1));
         }
-        let fixed = add(add(2, wrapping_mul(nargs, FORM_WORDS)), inc(FORM_WORDS));
+        let fixed = add(add(2, nargs *% FORM_WORDS), inc(FORM_WORDS));
         let rows_end = u64_at(in self.foreign.n, row);
         let mut tail_words: u64 = 0;
         if call == CALL_SHARED {
@@ -422,9 +422,9 @@ impl Gen {
             if rows_end < CPU_TAIL_WORDS {
                 return false;
             }
-            let arch = self.foreign.word(row, wrapping_sub(rows_end, 1));
-            let length = self.foreign.word(row, wrapping_sub(rows_end, CPU_TAIL_WORDS));
-            let code_words = (add(length, wrapping_sub(WORD_BYTES, 1))) / WORD_BYTES;
+            let arch = self.foreign.word(row, rows_end -% 1);
+            let length = self.foreign.word(row, rows_end -% CPU_TAIL_WORDS);
+            let code_words = (add(length, WORD_BYTES -% 1)) / WORD_BYTES;
             tail_words = add(CPU_TAIL_WORDS, code_words);
             if rows_end < tail_words {
                 return false;
@@ -432,10 +432,10 @@ impl Gen {
             extra.push(arch);
             extra.push(length);
             for k in 0..code_words {
-                extra.push(self.foreign.word(row, add(wrapping_sub(rows_end, tail_words), k)));
+                extra.push(self.foreign.word(row, add(rows_end -% tail_words, k)));
             }
         }
-        let enum_end = wrapping_sub(rows_end, tail_words);
+        let enum_end = rows_end -% tail_words;
         let mut enum_at = fixed;
         let mut refused = false;
         // The function arguments: a call has one callee word, so it hands C
@@ -443,9 +443,9 @@ impl Gen {
         let mut functions: u64 = 0;
         extra.push(nargs);
         for k in 0..nargs {
-            let marked_form = self.foreign.word(row, add(2, wrapping_mul(k, FORM_WORDS)));
+            let marked_form = self.foreign.word(row, add(2, k *% FORM_WORDS));
             let form = marked_form & PARAM_FORM_MASK;
-            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             let pass = self.program.op(at);
             let root = self.program.op(add(at, ARG_ROOT));
             // `ir_inline::operands`: the walk reads every argument's value
@@ -457,8 +457,7 @@ impl Gen {
                 return false;
             }
             ops.push(v);
-            let split_root = root != 0
-                && self.split_of(self.body_local(in h, wrapping_sub(root, 1))) != NONE64;
+            let split_root = root != 0 && self.split_of(self.body_local(in h, root -% 1)) != NONE64;
             // A slice parameter is lent in place as a view, or marshalled by
             // element from a tuple or an `Option` of one.
             let tuple_slice = form == PARAM_SLICE && !self.body_is_slice(n32(u64_at(in h.vty, v)));
@@ -466,7 +465,7 @@ impl Gen {
                 let count = self.foreign.word(row, enum_at);
                 if enum_at >= enum_end
                     || count == 0
-                    || count > wrapping_sub(enum_end, inc(enum_at))
+                    || count > (enum_end -% inc(enum_at))
                     || pass != PASS_IN
                     || split_root
                     || !self.body_foreign_enum(n32(u64_at(in h.vty, v)), count)
@@ -486,14 +485,16 @@ impl Gen {
                 {
                     return false;
                 }
-                let l = self.body_local(in h, wrapping_sub(root, 1));
-                let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let l = self.body_local(in h, root -% 1);
+                let mut fields = self.take_words();
                 self.split_path(path_id, inout fields);
-                let (ty, _) = self.split_field(in h, l, in fields);
-                let (first, n) = self.split_under(self.split_of(l), in fields);
+                let (ty, _) = self.split_field(in h, l, in fields.as_slice());
+                let (first, n) = self.split_under(self.split_of(l), in fields.as_slice());
+                let depth = fields.len();
+                self.recycle_words(sink fields);
                 if ty == NONE32
                     || n != 1
-                    || u64_at(in self.sp.pn, first) != fields.len()
+                    || u64_at(in self.sp.pn, first) != depth
                     || !self.body_integer_field(ty)
                 {
                     return false;
@@ -512,7 +513,7 @@ impl Gen {
                 extra.push(SOURCE_FUNCTION);
                 extra.push(call_index);
             } else if form == PARAM_HANDLE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
-                if !self.body_foreign_handle(in h, at, pass, root, inout ops, inout extra) {
+                if !self.body_foreign_handle(in h, at, pass, root, in ops, inout extra) {
                     return false;
                 }
             } else if form == PARAM_POINTER
@@ -520,7 +521,7 @@ impl Gen {
                 || form == PARAM_FUNCTION
                 || form == PARAM_STRUCT_POINTER
             {
-                let size = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
+                let size = self.foreign.word(row, add(add(2, k *% FORM_WORDS), 1));
                 let packed = form == PARAM_PACKED_U32;
                 if (pass != PASS_IN && pass != PASS_INOUT)
                     || (packed && (pass != PASS_INOUT || size == 0 || size % U32_BYTES != 0))
@@ -529,7 +530,7 @@ impl Gen {
                 {
                     return false;
                 }
-                let l = self.body_local(in h, wrapping_sub(root, 1));
+                let l = self.body_local(in h, root -% 1);
                 if l == NONE64 {
                     return false;
                 }
@@ -539,7 +540,7 @@ impl Gen {
                 let native_size = if form == PARAM_STRUCT_POINTER {
                     self.body_product_size(ty)
                 } else if packed {
-                    wrapping_mul(size / U32_BYTES, WORD_BYTES)
+                    (size / U32_BYTES) *% WORD_BYTES
                 } else {
                     size
                 };
@@ -565,7 +566,7 @@ impl Gen {
                 {
                     return false;
                 }
-                let l = self.body_local(in h, wrapping_sub(root, 1));
+                let l = self.body_local(in h, root -% 1);
                 if l == NONE64 {
                     return false;
                 }
@@ -589,7 +590,7 @@ impl Gen {
                 || form == PARAM_CWSTR
             {
                 // A C string or string list is copied from its slice view.
-                if !self.body_foreign_slice(in h, at, pass, root, inout ops, inout extra) {
+                if !self.body_foreign_slice(in h, at, pass, root, in ops, inout extra) {
                     return false;
                 }
                 refused = refused || form == PARAM_CSTR || form == PARAM_CWSTR;
@@ -617,7 +618,7 @@ impl Gen {
             } else if self.program.path(self.program.op(add(at, ARG_PATH))).n != 0 {
                 // `ir_place_expr` of a word field of a struct local, read at
                 // the call.
-                let l = self.body_local(in h, wrapping_sub(root, 1));
+                let l = self.body_local(in h, root -% 1);
                 if l == NONE64 {
                     return false;
                 }
@@ -634,7 +635,7 @@ impl Gen {
                 extra.push(self.body_kind(field_ty));
             } else {
                 // `ir_place_expr` of a whole local, read at the call.
-                let l = self.body_local(in h, wrapping_sub(root, 1));
+                let l = self.body_local(in h, root -% 1);
                 if l == NONE64 {
                     return false;
                 }
@@ -648,12 +649,12 @@ impl Gen {
             }
             extra.push(
                 if tuple_slice {
-                    wrapping_sub(marked_form, form) | PARAM_TUPLE_SLICE
+                    (marked_form -% form) | PARAM_TUPLE_SLICE
                 } else {
                     marked_form
                 }
             );
-            extra.push(self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1)));
+            extra.push(self.foreign.word(row, add(add(2, k *% FORM_WORDS), 1)));
             if form == PARAM_SLICE {
                 if enum_at >= enum_end {
                     return false;
@@ -756,7 +757,7 @@ impl Gen {
                     return false;
                 }
                 let count = self.foreign.word(row, enum_at);
-                if count > wrapping_sub(enum_end, enum_at) {
+                if count > (enum_end -% enum_at) {
                     return false;
                 }
                 extra.push(count);
@@ -780,7 +781,7 @@ impl Gen {
                 }
             }
         }
-        let at = add(2, wrapping_mul(nargs, FORM_WORDS));
+        let at = add(2, nargs *% FORM_WORDS);
         let result = self.foreign.word(row, at);
         // A call taking a C string returns `Result[T, ForeignInvalid]`:
         // `Err` when a string holds a NUL byte, else `Ok` of the result.
@@ -851,7 +852,7 @@ impl Gen {
                 if kind == NONE64 {
                     return false;
                 }
-                ok_size = wrapping_add(OK_NARROW, kind);
+                ok_size = OK_NARROW +% kind;
             }
             extra.push(result);
             extra.push(scalar);
@@ -904,7 +905,7 @@ impl Gen {
             extra.push(pair.size);
             extra.push(pair.first.offset);
             if pair.first_copy != 0 {
-                extra.push(wrapping_add(PAIR_AGGREGATE, pair.first_copy));
+                extra.push(PAIR_AGGREGATE +% pair.first_copy);
             } else {
                 extra.push(self.body_kind(pair.first.ty));
             }
@@ -933,7 +934,7 @@ impl Gen {
                 let count = self.foreign.word(row, enum_at);
                 if enum_at >= enum_end
                     || count == 0
-                    || count > wrapping_sub(enum_end, inc(enum_at))
+                    || count > (enum_end -% inc(enum_at))
                     || !self.body_foreign_enum(validation.first_ty, count)
                 {
                     return false;
@@ -946,7 +947,7 @@ impl Gen {
                 }
             } else if result == RESULT_RANGE {
                 // The interval's ends, after the parameters' tables.
-                if enum_at >= enum_end || RANGE_WORDS > wrapping_sub(enum_end, enum_at) {
+                if enum_at >= enum_end || RANGE_WORDS > (enum_end -% enum_at) {
                     return false;
                 }
                 for _ in 0..RANGE_WORDS {
@@ -966,7 +967,11 @@ impl Gen {
     }
 
     // A wire enum value occupies its ordinal tag alone.
-    fn body_foreign_enum(inout self, t: u32, count: u64) -> bool {
+    fn body_foreign_enum(
+        inout self.{ctx.names, ctx.types, layouts, ctx.world},
+        t: u32,
+        count: u64
+    ) -> bool {
         let mark = self.layouts.mark();
         let layout = layout_of(
             inout self.layouts,
@@ -1072,7 +1077,7 @@ impl Gen {
                 }
                 let nargs = self.program.op(inc(i.a));
                 for k in 0..nargs {
-                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                     if self.program.op(at) == PASS_INOUT
                         && self.program.op(add(at, ARG_VALUE)) == v
                     {
@@ -1093,7 +1098,7 @@ impl Gen {
         at: u64,
         pass: u64,
         root: u64,
-        inout ops: ChunkSeq[u64],
+        in ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64]
     ) -> bool {
         if pass == PASS_SINK {
@@ -1130,7 +1135,7 @@ impl Gen {
             extra.push(read);
             return true;
         }
-        let l = self.body_local(in h, wrapping_sub(root, 1));
+        let l = self.body_local(in h, root -% 1);
         if l == NONE64 {
             return false;
         }
@@ -1373,7 +1378,7 @@ impl Gen {
         let mut shift: u32 = 0;
         for k in 0..bytes.len() {
             word = word | wrapping_shl_u64(widen_u64(u8_at(in bytes, k)), shift);
-            shift = wrapping_add(shift, BYTE_BITS);
+            shift = shift +% BYTE_BITS;
             if shift == WORD_BITS {
                 extra.push(word);
                 word = 0;
@@ -1391,10 +1396,18 @@ impl Gen {
     // signature: the call then goes through that declaration's address. The
     // first signature a symbol is planned with is kept.
     fn foreign_declared_otherwise(inout self, row: u64) -> bool {
-        let mut key: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if !self.foreign_signature_key(row, inout key) {
-            return false;
-        }
+        let mut key = self.take_words();
+        let different = self.foreign_signature_key(row, inout key)
+            && self.compare_signature(row, in key);
+        self.recycle_words(sink key);
+        different
+    }
+
+    fn compare_signature(
+        inout self.{foreign.symbol, foreign_first},
+        row: u64,
+        in key: ChunkSeq[u64]
+    ) -> bool {
         let symbol = widen_u64(u32_at(in self.foreign.symbol, row));
         let mut at: u64 = 0;
         loop {
@@ -1440,7 +1453,7 @@ impl Gen {
             } else if form == PARAM_BOOL {
                 key.push(widen_u64(BYTE_BITS));
             } else if form == PARAM_FLOAT {
-                key.push(wrapping_add(SIGNATURE_FLOAT, word));
+                key.push(SIGNATURE_FLOAT +% word);
             } else if form == PARAM_SLICE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
                 key.push(widen_u64(WORD_BITS));
                 key.push(widen_u64(WORD_BITS));
@@ -1475,7 +1488,7 @@ impl Gen {
         {
             key.push(widen_u64(WORD_BITS));
         } else if result == RESULT_FLOAT {
-            key.push(wrapping_add(SIGNATURE_FLOAT, word));
+            key.push(SIGNATURE_FLOAT +% word);
         } else if result == RESULT_BOOL {
             key.push(widen_u64(BYTE_BITS));
         } else if result != RESULT_UNIT {
@@ -1617,7 +1630,7 @@ impl Gen {
     }
 
     // Whether type `t` is a `Slice[T]` (its view `{handle, start, len}`).
-    fn body_is_slice(inout self, t: u32) -> bool {
+    fn body_is_slice(inout self.{ctx.types, ctx.world.k.slice}, t: u32) -> bool {
         if t == NONE32 {
             return false;
         }
@@ -1635,7 +1648,7 @@ impl Gen {
         at: u64,
         pass: u64,
         root: u64,
-        inout ops: ChunkSeq[u64],
+        in ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64]
     ) -> bool {
         if pass == PASS_SINK || root == 0 {
@@ -1651,7 +1664,7 @@ impl Gen {
         {
             return false;
         }
-        let l = self.body_local(in h, wrapping_sub(root, 1));
+        let l = self.body_local(in h, root -% 1);
         if l == NONE64 || !self.body_is_slice(self.body_local_type(in h, l)) {
             return false;
         }

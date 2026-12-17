@@ -65,28 +65,23 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn push(inout self, state: u8, bytes: u64, copy_payload: bool) -> u64 {
+    fn push(inout self.{entries, top, used}, state: u8, bytes: u64, copy_payload: bool) -> u64 {
         let id = self.entries.len();
-        self.entries.push(Entry {
-            previous: self.top,
-            bytes: bytes,
-            state: state,
-            copy_payload: copy_payload
-        });
+        self.entries.push(Entry { previous: self.top, bytes, state, copy_payload });
         self.top = id;
         self.used = add(self.used, bytes);
         id
     }
 
-    fn forget(inout self, id: u64, entry: Entry) {
+    fn forget(inout self.{entries, top, used}, id: u64, entry: Entry) {
         let mut removed = entry;
         removed.state = State::Stale;
         let _ = self.entries.try_set(id, removed);
-        self.used = wrapping_sub(self.used, entry.bytes);
+        self.used = self.used -% entry.bytes;
         self.top = entry.previous;
     }
 
-    fn reclaim(inout self) -> bool {
+    fn reclaim(inout self.{entries, top, used}) -> bool {
         while self.top != NO_VALUE {
             let entry = match self.entries.try_get(self.top) {
                 Option::Some(entry) => entry,
@@ -101,14 +96,14 @@ impl Timeline {
         true
     }
 
-    fn release(inout self, id: u64, entry: Entry) -> bool {
+    fn release(inout self.{entries, top, used}, id: u64, entry: Entry) -> bool {
         let mut released = entry;
         released.state = State::Released;
         let _ = self.entries.try_set(id, released);
         self.reclaim()
     }
 
-    fn rewind(inout self, mark: u64) -> bool {
+    fn rewind(inout self.{entries, marks, top, used}, mark: u64) -> bool {
         while self.top != NO_VALUE {
             let id = self.top;
             let entry = match self.entries.try_get(id) {
@@ -119,7 +114,7 @@ impl Timeline {
                 return false;
             }
             if entry.state == State::Watermark {
-                self.marks = wrapping_sub(self.marks, 1);
+                self.marks = self.marks -% 1;
             }
             self.forget(id, entry);
             if id == mark {
@@ -133,9 +128,9 @@ impl Timeline {
     }
 }
 
-fn lookup(in aliases: ChunkSeq[Alias], source: u64) -> Origin {
+fn lookup(in aliases: Slice[Alias], source: u64) -> Origin {
     for i in 0..aliases.len() {
-        if let Option::Some(alias) = aliases.try_get(wrapping_sub(aliases.len(), inc(i))) {
+        if let Option::Some(alias) = aliases.try_get(aliases.len() -% inc(i)) {
             if alias.source == source {
                 return alias.origin;
             }
@@ -166,7 +161,7 @@ fn bind_origin(
             if low.program.tag(field) != Tag::Name {
                 return NO_VALUE;
             }
-            timeline.bindings.push(Alias { source: low.program.op(field), origin: origin });
+            timeline.bindings.push(Alias { source: low.program.op(field), origin });
             next
         },
         Pat::Tuple | Pat::Constructor => {
@@ -178,7 +173,7 @@ fn bind_origin(
                     field
                 }
             );
-            if count > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
+            if count > (end -% next) / PATTERN_HEADER_WORDS {
                 return NO_VALUE;
             }
             let tuple = match origin {
@@ -200,16 +195,9 @@ fn bind_origin(
                     Origin::UnknownOrigin
                 } else {
                     let value = low.program.op(add(inc(tuple), i));
-                    lookup(in timeline.values, value)
+                    lookup(in timeline.values.as_slice(), value)
                 };
-                child = bind_origin(
-                    in low,
-                    inout timeline,
-                    part,
-                    child,
-                    end,
-                    wrapping_sub(depth, 1)
-                );
+                child = bind_origin(in low, inout timeline, part, child, end, depth -% 1);
                 if child == NO_VALUE {
                     return NO_VALUE;
                 }
@@ -229,8 +217,8 @@ fn copy_payload(in low: L, ty: u32, depth: u64, inout nodes: u64) -> bool {
     if depth == 0 || nodes == 0 {
         return false;
     }
-    nodes = wrapping_sub(nodes, 1);
-    let next = wrapping_sub(depth, 1);
+    nodes = nodes -% 1;
+    let next = depth -% 1;
     let node = low.ctx.types.node(ty);
     if node.kind == TyKind::Fn {
         return node.mode == TyMode::Copy;
@@ -301,7 +289,7 @@ fn timeline_instruction(
     in low: L,
     inst: InstRow,
     inout timeline: Timeline,
-    inout plan: RegionPlan
+    inout plan.{boxes, bytes, changes, scope}: RegionPlan
 ) -> bool {
     let op = region_call(in low, inst, in plan.scope);
     if op == RegionOp::Unsupported || inst.fallible != 0 {
@@ -321,22 +309,22 @@ fn timeline_instruction(
             // operands are immutable, but a later read needs a fresh bind.
             timeline.bindings.clear();
         } else if inst.op == Op::Tuple {
-            if inst.n == 0 || low.program.op(inst.a) != wrapping_sub(inst.n, 1) {
+            if inst.n == 0 || low.program.op(inst.a) != (inst.n -% 1) {
                 return false;
             }
             timeline.values.push(Alias { source: w(inst.dest), origin: Origin::Tuple(inst.a) });
         } else if inst.op == Op::Bind {
             let at = add(inst.a, BIND_PATTERN);
             let end = add(inst.a, inst.n);
-            let value = lookup(in timeline.values, low.program.op(inst.a));
+            let value = lookup(in timeline.values.as_slice(), low.program.op(inst.a));
             return bind_origin(in low, inout timeline, value, at, end, PATTERN_DEPTH_LIMIT) == end;
         } else if inst.op == Op::Read
             && inst.n == PLAIN_READ_WORDS
             && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
             && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
         {
-            let origin = lookup(in timeline.bindings, low.program.op(inst.a));
-            timeline.values.push(Alias { source: w(inst.dest), origin: origin });
+            let origin = lookup(in timeline.bindings.as_slice(), low.program.op(inst.a));
+            timeline.values.push(Alias { source: w(inst.dest), origin });
         }
         return true;
     }
@@ -370,7 +358,7 @@ fn timeline_instruction(
         return true;
     }
     let operand = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
-    let id = match lookup(in timeline.values, operand) {
+    let id = match lookup(in timeline.values.as_slice(), operand) {
         Origin::Entry(id) => id,
         _ => return false,
     };
@@ -384,7 +372,7 @@ fn timeline_instruction(
             if entry.state != State::Watermark {
                 return false;
             }
-            timeline.marks = wrapping_sub(timeline.marks, 1);
+            timeline.marks = timeline.marks -% 1;
             timeline.release(id, entry)
         },
         RegionOp::Rewind => entry.state == State::Watermark && timeline.rewind(id),
@@ -396,7 +384,11 @@ fn timeline_instruction(
     applied
 }
 
-pub fn prove_region_timeline(in low: L, row: FnRow, inout plan: RegionPlan) -> bool {
+pub fn prove_region_timeline(
+    in low: L,
+    row: FnRow,
+    inout plan.{boxes, bytes, changes, scope}: RegionPlan
+) -> bool {
     let mut timeline = Timeline {
         top: NO_VALUE,
         used: 0,

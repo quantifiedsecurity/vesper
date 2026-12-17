@@ -1,4 +1,5 @@
 use @vesper/codegen-calls::abi::{LayoutFacts};
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/cranelift-native::api::{
     DataId, FuncId, SigId, Value, append_block_params_for_function_params, block_param, builder_new,
     call_conv_default, create_block, data_align, data_func_addr, data_new, data_define,
@@ -72,7 +73,7 @@ fn target(inout m: Module, post: bool, sig: SigId) -> Option[FuncId] {
 // All scalar suspensions have identical targets. The per-cut step in
 // the packet supplies the type-specific capture layout and LIFO code.
 fn descriptor(inout m: Module, resume_sig: SigId, post_sig: SigId) -> Option[DataId] {
-    if let Option::Some(id) = module_get_data(inout m, in PADS.as_bytes()) {
+    if let Option::Some(id) = module_get_data(in m, in PADS.as_bytes()) {
         return Option::Some(id);
     }
     let resume = match target(inout m, false, resume_sig) {
@@ -89,9 +90,10 @@ fn descriptor(inout m: Module, resume_sig: SigId, post_sig: SigId) -> Option[Dat
     };
     // Materialize file-backed bytes. A zero-init declaration puts the
     // pair in BSS, whose contents a static linker is free to discard.
-    let mut bytes = ChunkSeq::new[u8]();
+    let mut bytes = take_vector[u8](inout m.raw.work.bytes);
     bytes.resize(DESCRIPTOR, 0);
     data_define(inout data, in bytes.as_slice());
+    return_vector(inout m.raw.work.bytes, sink bytes);
     data_align(inout data, WORD);
     data_func_addr(inout data, in m, wrapping_u32(RESUME_IP), resume);
     data_func_addr(inout data, in m, wrapping_u32(REAP_IP), reap);
@@ -143,7 +145,7 @@ fn step(
             offset = (offset +% widen_u64(capture.size));
         }
     }
-    let callee = import_function(inout b, inout m, body);
+    let callee = m.import_function(inout b, body);
     ins_call(inout b, callee, in args.as_slice());
     args.clear();
     ins_return(inout b, in args.as_slice());
@@ -201,7 +203,7 @@ pub fn projection(
     };
     let mut worker = body;
     if post {
-        worker = match step(inout m, in symbol, body, in captures) {
+        worker = match step(inout m, in symbol, body, in captures.as_slice()) {
             Option::Some(id) => id,
             Option::None => return Option::None,
         };
@@ -225,7 +227,7 @@ pub fn projection(
             let v = block_param(inout b, entry, wrapping_u32(i));
             args.push(v.id);
         }
-        let callee = import_function(inout b, inout m, body);
+        let callee = m.import_function(inout b, body);
         ins_call(inout b, callee, in args.as_slice());
         let result = inst_result(inout b, 0);
         ins_return1(inout b, result);
@@ -248,7 +250,7 @@ pub fn projection(
                 }
             }
         }
-        let callee = import_function(inout b, inout m, worker);
+        let callee = m.import_function(inout b, worker);
         let pointer = ins_func_addr(inout b, ty_i64(), callee);
         let job = vals3(first, packet, pointer);
         indirect(in m, inout b, pair, REAP_IP, post_sig, in job.as_slice());

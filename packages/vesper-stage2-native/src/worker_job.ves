@@ -87,11 +87,17 @@ pub fn worker_field(in low: L, ty: u32, inst: InstRow, root: u32) -> u64 {
     NO_VALUE
 }
 
-fn has_value(in values: ChunkSeq[u64], id: u64) -> bool {
-    for i in 0..values.len() {
-        if values.try_get(i) == Option::Some(id) {
+// The scratch list stores (value, member) pairs. NO_VALUE matches either
+// resource for checks that forbid all resource uses.
+fn has_value(in values: Slice[u64], id: u64, member: u64) -> bool {
+    let mut i = 0;
+    while i < values.len() {
+        if values.try_get(i) == Option::Some(id)
+            && (member == NO_VALUE || values.try_get(inc(i)) == Option::Some(member))
+        {
             return true;
         }
+        i = inc(inc(i));
     }
     false
 }
@@ -106,17 +112,17 @@ fn resource_uses(
     in low: L,
     inst: InstRow,
     root: u32,
-    in sequences: ChunkSeq[u64],
-    in atomics: ChunkSeq[u64]
+    in values: ChunkSeq[u64],
+    plan: WorkerSequencePlan
 ) -> bool {
     let receiver = call_argument(inst.a, 0);
     let value = add(receiver, ARGUMENT_VALUE);
     let owner = add(receiver, ARGUMENT_ROOT);
     let op = atomic_operation(in low, inst);
     let sequence_use = sequence_op(in low, inst) == Option::Some(SequenceOp::TryGet)
-        && has_value(in sequences, low.program.op(value));
+        && has_value(in values.as_slice(), low.program.op(value), plan.sequence_field);
     let atomic_use = (op == AtomicBuiltin::Load || op == AtomicBuiltin::FetchAdd)
-        && has_value(in atomics, low.program.op(value));
+        && has_value(in values.as_slice(), low.program.op(value), plan.atomic_field);
     let receiver_ok = (sequence_use || atomic_use)
         && low.program.op(receiver) == TyPass::In
         && low.program.op(owner) == inc(w(root));
@@ -126,7 +132,7 @@ fn resource_uses(
         }
         if low.program.tag(at) == Tag::Value {
             let value_id = low.program.op(at);
-            if (has_value(in sequences, value_id) || has_value(in atomics, value_id))
+            if has_value(in values.as_slice(), value_id, NO_VALUE)
                 && !(receiver_ok && at == value)
             {
                 return false;
@@ -136,7 +142,13 @@ fn resource_uses(
     true
 }
 
-pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan) -> bool {
+pub fn worker_body_valid(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    plan: WorkerSequencePlan,
+    inout values: ChunkSeq[u64]
+) -> bool {
     let layout = match worker_layout(in low, plan.job_type) {
         Option::Some(layout) => layout,
         Option::None => return false,
@@ -145,8 +157,7 @@ pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan
         return false;
     }
     let root = low.ast.param(f.param_start).name;
-    let mut sequences = ChunkSeq::new[u64]();
-    let mut atomics = ChunkSeq::new[u64]();
+    values.clear();
     for block in row.b0..add(row.b0, row.bc) {
         let b = low.program.block(block);
         for i in b.i0..add(b.i0, b.ic) {
@@ -159,10 +170,9 @@ pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan
             if pass != TyPass::In && (member != layout.scalar || pass != TyPass::Sink) {
                 return false;
             }
-            if member == layout.sequence {
-                sequences.push(w(inst.dest));
-            } else if member == layout.atomic {
-                atomics.push(w(inst.dest));
+            if member == layout.sequence || member == layout.atomic {
+                values.push(w(inst.dest));
+                values.push(member);
             }
         }
     }
@@ -174,7 +184,7 @@ pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan
                 return false;
             }
             if worker_field(in low, plan.job_type, inst, root) == NO_VALUE
-                && !resource_uses(in low, inst, root, in sequences, in atomics)
+                && !resource_uses(in low, inst, root, in values, plan)
             {
                 return false;
             }
@@ -183,7 +193,7 @@ pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan
             let id = low.program.op(at);
             if references_owner(in low, at, root)
                 || (low.program.tag(at) == Tag::Value
-                    && (has_value(in sequences, id) || has_value(in atomics, id)))
+                    && has_value(in values.as_slice(), id, NO_VALUE))
             {
                 return false;
             }
@@ -194,7 +204,7 @@ pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan
 
 pub fn plan_job_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> bool {
     for i in 0..WORKER_FIELDS {
-        let at = add(add(inst.a, DATA_HEADER_WORDS), wrapping_mul(i, DATA_FIELD_WORDS));
+        let at = add(add(inst.a, DATA_HEADER_WORDS), i *% DATA_FIELD_WORDS);
         if !plan_value(in low, low.program.op(inc(at)), block, inout m) {
             return false;
         }
@@ -253,7 +263,7 @@ pub fn lower_job_data(
         if value == NO_VALUE {
             return false;
         }
-        m.store_addressed(pointer, value, ScalarKind::U64, wrapping_mul(i, HOME_BYTES));
+        m.store_addressed(pointer, value, ScalarKind::U64, i *% HOME_BYTES);
     }
     m.define(add(m.arguments, w(inst.dest)), block, pointer)
 }
@@ -284,7 +294,7 @@ pub fn lower_job_field(
     if pointer == NO_VALUE {
         return Option::Some(false);
     }
-    let value = m.record(LOAD, pointer, wrapping_mul(field, HOME_BYTES), QWORD_BITS);
+    let value = m.record(LOAD, pointer, field *% HOME_BYTES, QWORD_BITS);
     Option::Some(m.define(add(m.arguments, w(inst.dest)), block, value))
 }
 
@@ -324,7 +334,7 @@ pub fn worker_instruction(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> Option[bool] {
     let role = m.worker_role;
     if role != WorkerRole::Owner && role != WorkerRole::Callback {
@@ -358,7 +368,11 @@ pub fn worker_instruction(
     Option::None
 }
 
-pub fn worker_cleanup(block: u64, inout m: Function, inout graph: CallGraph) -> bool {
+pub fn worker_cleanup(
+    block: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) -> bool {
     if m.worker_role == WorkerRole::Owner {
         if let Option::Some(bound) = m.worker {
             return close_worker_sequence(block, bound.plan, inout m, inout graph);
@@ -386,6 +400,7 @@ pub copy struct WorkerContext {
 }
 
 pub fn worker_context(
+    inout values: ChunkSeq[u64],
     in low: L,
     f: FnR,
     row: FnRow,
@@ -397,7 +412,9 @@ pub fn worker_context(
     if let Option::Some(bound) = binding {
         if role == WorkerRole::Owner {
             constructor = Option::Some(bound.plan.constructor);
-        } else if role == WorkerRole::Callback && !worker_body_valid(in low, f, row, bound.plan) {
+        } else if role == WorkerRole::Callback
+            && !worker_body_valid(in low, f, row, bound.plan, inout values)
+        {
             return Option::None;
         }
         if (role == WorkerRole::Schedule || role == WorkerRole::Callback)
@@ -406,7 +423,7 @@ pub fn worker_context(
             return Option::None;
         }
     }
-    Option::Some(WorkerContext { binding: binding, role: role, constructor: constructor })
+    Option::Some(WorkerContext { binding, role, constructor })
 }
 
 pub fn storage_plan(
@@ -415,18 +432,22 @@ pub fn storage_plan(
     row: FnRow,
     binding: Option[WorkerBinding],
     exported: bool,
-    builder: bool
+    builder: bool,
+    inout values: ChunkSeq[u64]
 ) -> Option[(WorkerContext, SequenceFrame, AtomicFrame)] {
-    let worker = worker_context(in low, f, row, binding, exported)?;
-    let sequences = plan_sequence_frame(in low, f, row, builder, worker.constructor)?;
+    let worker = worker_context(inout values, in low, f, row, binding, exported)?;
+    let sequences = plan_sequence_frame(inout values, in low, f, row, builder, worker.constructor)?;
     let atomics = plan_atomic_frame(in low, f, row, worker.binding, worker.role)?;
     Option::Some((worker, sequences, atomics))
 }
 
-pub fn reserve_worker_storage(bytes: u64, inout m: Function) -> u64 {
+pub fn reserve_worker_storage(
+    bytes: u64,
+    inout m.{atomic_home, job_home, atomic_frame.bytes, worker_role}: Function
+) -> u64 {
     let mut next = bytes;
     if m.atomic_frame.bytes != 0 {
-        let mask = wrapping_sub(HOME_BYTES, 1);
+        let mask = HOME_BYTES -% 1;
         m.atomic_home = add(next, mask) & ~mask;
         next = add(m.atomic_home, m.atomic_frame.bytes);
     }
@@ -439,5 +460,5 @@ pub fn reserve_worker_storage(bytes: u64, inout m: Function) -> u64 {
 
 pub fn bind_worker(in low: L, f: FnR, row: FnRow) -> Option[WorkerBinding] {
     let plan = plan_worker_sequence(in low, f, row)?;
-    Option::Some(WorkerBinding { owner: f.name, plan: plan })
+    Option::Some(WorkerBinding { owner: f.name, plan })
 }

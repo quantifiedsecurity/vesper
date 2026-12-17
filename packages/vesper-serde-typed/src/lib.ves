@@ -235,7 +235,7 @@ fn min64(a: u64, b: u64) -> u64 {
 
 // ---------------------------------------------------------- errors
 
-fn syntax(inout j: J, in code: Str, at_index: u64) -> bool {
+fn syntax(inout j.{col_sub, failed, has_pos, msg, pos}: J, in code: Str, at_index: u64) -> bool {
     if !j.failed {
         j.failed = true;
         j.has_pos = true;
@@ -248,25 +248,25 @@ fn syntax(inout j: J, in code: Str, at_index: u64) -> bool {
 }
 
 // `error`: at the index after the last byte read.
-fn err(inout j: J, in code: Str) -> bool {
+fn err(inout j.{col_sub, failed, has_pos, msg, pos, i}: J, in code: Str) -> bool {
     let i = j.i;
     syntax(inout j, code, i)
 }
 
 // `peek_error`: at the index after the peeked byte.
-fn perr(inout j: J, in t: Slice[u8], in code: Str) -> bool {
-    let i = min64(t.len(), wrapping_add(j.i, 1));
+fn perr(inout j.{col_sub, failed, has_pos, msg, pos, i}: J, in t: Slice[u8], in code: Str) -> bool {
+    let i = min64(t.len(), j.i +% 1);
     syntax(inout j, code, i)
 }
 
 // A custom error: `j.msg` holds its text, it has no position yet.
-fn custom(inout j: J) -> bool {
+fn custom(inout j.{failed, has_pos}: J) -> bool {
     j.failed = true;
     j.has_pos = false;
     false
 }
 
-fn fix(inout j: J) {
+fn fix(inout j.{col_sub, failed, has_pos, i, pos}: J) {
     if j.failed && !j.has_pos {
         j.has_pos = true;
         j.pos = j.i;
@@ -277,22 +277,26 @@ fn fix(inout j: J) {
 // ---------------------------------------------------------- reading
 
 // `parse_whitespace`: the next byte, not consumed (EOF at the end).
-fn ws(inout j: J, in t: Slice[u8]) -> u64 {
+fn ws(inout j.{i}: J, in t: Slice[u8]) -> u64 {
     loop {
         let c = at(in t, j.i);
         if c == Ch::Space || c == Ch::Lf || c == Ch::Tab || c == Ch::Cr {
-            j.i = wrapping_add(j.i, 1);
+            j.i = j.i +% 1;
         } else {
             return c;
         }
     }
 }
 
-fn eat(inout j: J) {
-    j.i = wrapping_add(j.i, 1);
+fn eat(inout j.{i}: J) {
+    j.i = j.i +% 1;
 }
 
-fn ident(inout j: J, in t: Slice[u8], in rest: Str) -> bool {
+fn ident(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    in rest: Str
+) -> bool {
     let r = rest.as_bytes();
     for k in 0..r.len() {
         let c = at(in t, j.i);
@@ -313,19 +317,19 @@ fn ident(inout j: J, in t: Slice[u8], in rest: Str) -> bool {
 
 fn hex_value(c: u64) -> u64 {
     if is_digit(c) {
-        wrapping_sub(c, Ch::Zero)
+        c -% Ch::Zero
     } else if c >= Ch::LowerA && c <= Ch::LowerF {
-        wrapping_sub(c, Ch::LowerHexBase)
+        c -% Ch::LowerHexBase
     } else if c >= Ch::UpperA && c <= Ch::UpperF {
-        wrapping_sub(c, Ch::UpperHexBase)
+        c -% Ch::UpperHexBase
     } else {
         MISSING
     }
 }
 
 // `decode_hex_escape` of `SliceRead`: MISSING on an error.
-fn hex4(inout j: J, in t: Slice[u8]) -> u64 {
-    if wrapping_add(j.i, Utf16::HexDigits) > t.len() {
+fn hex4(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) -> u64 {
+    if (j.i +% Utf16::HexDigits) > t.len() {
         j.i = t.len();
         err(inout j, E_EOF_STRING);
         return MISSING;
@@ -333,13 +337,13 @@ fn hex4(inout j: J, in t: Slice[u8]) -> u64 {
     let mut n: u64 = 0;
     let mut bad = false;
     for k in 0..Utf16::HexDigits {
-        let h = hex_value(at(in t, wrapping_add(j.i, k)));
+        let h = hex_value(at(in t, j.i +% k));
         if h == MISSING {
             bad = true;
         }
-        n = wrapping_add(wrapping_mul(n, 16), h);
+        n = (n *% 16) +% h;
     }
-    j.i = wrapping_add(j.i, Utf16::HexDigits);
+    j.i = j.i +% Utf16::HexDigits;
     if bad {
         err(inout j, E_INVALID_ESCAPE);
         return MISSING;
@@ -351,17 +355,17 @@ fn push_code(inout r#out: ChunkSeq[u8], n: u64) {
     if n < Utf8::Ascii {
         r#out.push(wrapping_u8(n));
     } else if n < Utf16::TwoByte {
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Lead2, n >> 6)));
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Cont, n & Utf16::ContMask)));
+        r#out.push(wrapping_u8(Utf16::Lead2 +% (n >> 6)));
+        r#out.push(wrapping_u8(Utf16::Cont +% (n & Utf16::ContMask)));
     } else if n < Utf16::ThreeByte {
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Lead3, n >> 12)));
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Cont, (n >> 6) & Utf16::ContMask)));
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Cont, n & Utf16::ContMask)));
+        r#out.push(wrapping_u8(Utf16::Lead3 +% (n >> 12)));
+        r#out.push(wrapping_u8(Utf16::Cont +% ((n >> 6) & Utf16::ContMask)));
+        r#out.push(wrapping_u8(Utf16::Cont +% (n & Utf16::ContMask)));
     } else {
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Lead4, n >> 18)));
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Cont, (n >> 12) & Utf16::ContMask)));
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Cont, (n >> 6) & Utf16::ContMask)));
-        r#out.push(wrapping_u8(wrapping_add(Utf16::Cont, n & Utf16::ContMask)));
+        r#out.push(wrapping_u8(Utf16::Lead4 +% (n >> 18)));
+        r#out.push(wrapping_u8(Utf16::Cont +% ((n >> 12) & Utf16::ContMask)));
+        r#out.push(wrapping_u8(Utf16::Cont +% ((n >> 6) & Utf16::ContMask)));
+        r#out.push(wrapping_u8(Utf16::Cont +% (n & Utf16::ContMask)));
     }
 }
 
@@ -382,7 +386,7 @@ fn utf8_valid_up_to(in s: Slice[u8], a: u64, b: u64) -> u64 {
         }
         let c = at(in s, i);
         if c < Utf8::Ascii {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         let mut n: u64 = 0;
@@ -409,21 +413,24 @@ fn utf8_valid_up_to(in s: Slice[u8], a: u64, b: u64) -> u64 {
         } else {
             return i;
         }
-        if !cont(in s, wrapping_add(i, 1), b, lo, hi) {
+        if !cont(in s, i +% 1, b, lo, hi) {
             return i;
         }
         for k in 2..n {
-            if !cont(in s, wrapping_add(i, k), b, Utf8::ContFirst, Utf8::ContLast) {
+            if !cont(in s, i +% k, b, Utf8::ContFirst, Utf8::ContLast) {
                 return i;
             }
         }
-        i = wrapping_add(i, n);
+        i = i +% n;
     }
 }
 
 // `parse_str` (validating) after the opening quote: the decoded text is
 // j.st[a..b].
-fn parse_str(inout j: J, in t: Slice[u8]) -> (bool, u64, u64) {
+fn parse_str(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J,
+    in t: Slice[u8]
+) -> (bool, u64, u64) {
     let a = j.st.len();
     loop {
         // A run of plain bytes goes over at once.
@@ -433,7 +440,7 @@ fn parse_str(inout j: J, in t: Slice[u8]) -> (bool, u64, u64) {
             if p < Ch::Space || p == Ch::Quote || p == Ch::Backslash || p == EOF {
                 break;
             }
-            j.i = wrapping_add(j.i, 1);
+            j.i = j.i +% 1;
         }
         if j.i > run {
             j.st.extend(in t[run..j.i]);
@@ -489,14 +496,14 @@ fn parse_str(inout j: J, in t: Slice[u8]) -> (bool, u64, u64) {
         // from the first invalid one.
         let i = j.i;
         syntax(inout j, E_INVALID_UNICODE, i);
-        j.col_sub = wrapping_sub(b, valid);
+        j.col_sub = b -% valid;
         return (false, a, a);
     }
     (true, a, b)
 }
 
 // `parse_unicode_escape` after `\u`, validating.
-fn unicode_escape(inout j: J, in t: Slice[u8]) -> bool {
+fn unicode_escape(inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J, in t: Slice[u8]) -> bool {
     let n = hex4(inout j, in t);
     if n == MISSING {
         return false;
@@ -532,11 +539,8 @@ fn unicode_escape(inout j: J, in t: Slice[u8]) -> bool {
     if n2 < Utf16::LowFirst || n2 > Utf16::LowLast {
         return err(inout j, E_LONE_SURROGATE);
     }
-    let cp = wrapping_add(
-        wrapping_shl_u64(wrapping_sub(n, Utf16::HighFirst), SURROGATE_BITS)
-            | wrapping_sub(n2, Utf16::LowFirst),
-        Utf16::Supplementary
-    );
+    let cp = (wrapping_shl_u64(n -% Utf16::HighFirst, SURROGATE_BITS) | (n2 -% Utf16::LowFirst))
+        +% Utf16::Supplementary;
     push_code(inout j.st, cp);
     true
 }
@@ -594,7 +598,7 @@ fn pow10(e: u64) -> f64 {
 }
 
 fn infinite(f: f64) -> bool {
-    (to_bits_f64(f) >> F64::ExponentShift) & F64::ExponentMask == F64::ExponentMask
+    ((to_bits_f64(f) >> F64::ExponentShift) & F64::ExponentMask) == F64::ExponentMask
 }
 
 fn signed(positive: bool, f: f64) -> u64 {
@@ -603,12 +607,17 @@ fn signed(positive: bool, f: f64) -> u64 {
 }
 
 // `f64_from_parts` without `float_roundtrip`.
-fn from_parts(inout j: J, positive: bool, significand: u64, exponent0: i64) -> N {
+fn from_parts(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    positive: bool,
+    significand: u64,
+    exponent0: i64
+) -> N {
     let mut f = nearest_f64(significand);
     let mut e = exponent0;
     loop {
         let magnitude = if e < 0 {
-            wrapping_u64(wrapping_sub(0, e))
+            wrapping_u64(0 -% e)
         } else {
             wrapping_u64(e)
         };
@@ -632,12 +641,18 @@ fn from_parts(inout j: J, positive: bool, significand: u64, exponent0: i64) -> N
             return n_fail();
         }
         f = f / pow10(F64::MaxPow10);
-        e = wrapping_add(e, wrapping_i64(F64::MaxPow10));
+        e = e +% wrapping_i64(F64::MaxPow10);
     }
     n_float(signed(positive, f))
 }
 
-fn parse_exponent_overflow(inout j: J, in t: Slice[u8], positive: bool, zero: bool, up: bool) -> N {
+fn parse_exponent_overflow(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    positive: bool,
+    zero: bool,
+    up: bool
+) -> N {
     if !zero && up {
         err(inout j, E_OUT_OF_RANGE);
         return n_fail();
@@ -651,7 +666,13 @@ fn parse_exponent_overflow(inout j: J, in t: Slice[u8], positive: bool, zero: bo
     n_float(if positive { 0 } else { F64::SignBit })
 }
 
-fn parse_exponent(inout j: J, in t: Slice[u8], positive: bool, significand: u64, start: i64) -> N {
+fn parse_exponent(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    positive: bool,
+    significand: u64,
+    start: i64
+) -> N {
     eat(inout j);
     let mut up = true;
     let s = at(in t, j.i);
@@ -671,29 +692,29 @@ fn parse_exponent(inout j: J, in t: Slice[u8], positive: bool, significand: u64,
         err(inout j, E_INVALID_NUMBER);
         return n_fail();
     }
-    let mut exp = wrapping_i64(wrapping_sub(c, Ch::Zero));
+    let mut exp = wrapping_i64(c -% Ch::Zero);
     loop {
         let x = at(in t, j.i);
         if !is_digit(x) {
             break;
         }
         eat(inout j);
-        let d = wrapping_i64(wrapping_sub(x, Ch::Zero));
+        let d = wrapping_i64(x -% Ch::Zero);
         if overflows_i32(exp, d) {
             return parse_exponent_overflow(inout j, in t, positive, significand == 0, up);
         }
-        exp = wrapping_add(wrapping_mul(exp, 10), d);
+        exp = (exp *% 10) +% d;
     }
     let final_exp = if up {
-        saturate_i32(wrapping_add(start, exp))
+        saturate_i32(start +% exp)
     } else {
-        saturate_i32(wrapping_sub(start, exp))
+        saturate_i32(start -% exp)
     };
     from_parts(inout j, positive, significand, final_exp)
 }
 
 fn parse_decimal_overflow(
-    inout j: J,
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
     in t: Slice[u8],
     positive: bool,
     significand: u64,
@@ -712,7 +733,13 @@ fn parse_decimal_overflow(
     from_parts(inout j, positive, significand, exponent)
 }
 
-fn parse_decimal(inout j: J, in t: Slice[u8], positive: bool, significand0: u64, before: i64) -> N {
+fn parse_decimal(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    positive: bool,
+    significand0: u64,
+    before: i64
+) -> N {
     eat(inout j);
     let mut significand = significand0;
     let mut after: i64 = 0;
@@ -721,19 +748,13 @@ fn parse_decimal(inout j: J, in t: Slice[u8], positive: bool, significand0: u64,
         if !is_digit(c) {
             break;
         }
-        let d = wrapping_sub(c, Ch::Zero);
+        let d = c -% Ch::Zero;
         if overflows_u64(significand, d) {
-            return parse_decimal_overflow(
-                inout j,
-                in t,
-                positive,
-                significand,
-                wrapping_add(before, after)
-            );
+            return parse_decimal_overflow(inout j, in t, positive, significand, before +% after);
         }
         eat(inout j);
-        significand = wrapping_add(wrapping_mul(significand, DECIMAL_BASE), d);
-        after = wrapping_sub(after, 1);
+        significand = (significand *% DECIMAL_BASE) +% d;
+        after = after -% 1;
     }
     if after == 0 {
         if j.i < t.len() {
@@ -743,7 +764,7 @@ fn parse_decimal(inout j: J, in t: Slice[u8], positive: bool, significand0: u64,
         }
         return n_fail();
     }
-    let exponent = wrapping_add(before, after);
+    let exponent = before +% after;
     let c = at(in t, j.i);
     if c == Ch::LowerE || c == Ch::UpperE {
         return parse_exponent(inout j, in t, positive, significand, exponent);
@@ -751,24 +772,36 @@ fn parse_decimal(inout j: J, in t: Slice[u8], positive: bool, significand0: u64,
     from_parts(inout j, positive, significand, exponent)
 }
 
-fn parse_long_integer(inout j: J, in t: Slice[u8], positive: bool, significand: u64) -> N {
+fn parse_long_integer(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    positive: bool,
+    significand: u64
+) -> N {
     let mut exponent: i64 = 0;
     loop {
         let c = at(in t, j.i);
         if is_digit(c) {
             eat(inout j);
-            exponent = wrapping_add(exponent, 1);
-        } else if c == Ch::Dot {
-            return parse_decimal(inout j, in t, positive, significand, exponent);
-        } else if c == Ch::LowerE || c == Ch::UpperE {
-            return parse_exponent(inout j, in t, positive, significand, exponent);
-        } else {
-            return from_parts(inout j, positive, significand, exponent);
+            exponent = exponent +% 1;
+            continue;
         }
+        if c == Ch::Dot {
+            return parse_decimal(inout j, in t, positive, significand, exponent);
+        }
+        if c == Ch::LowerE || c == Ch::UpperE {
+            return parse_exponent(inout j, in t, positive, significand, exponent);
+        }
+        return from_parts(inout j, positive, significand, exponent);
     }
 }
 
-fn parse_number(inout j: J, in t: Slice[u8], positive: bool, significand: u64) -> N {
+fn parse_number(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    positive: bool,
+    significand: u64
+) -> N {
     let c = at(in t, j.i);
     if c == Ch::Dot {
         return parse_decimal(inout j, in t, positive, significand, 0);
@@ -779,7 +812,7 @@ fn parse_number(inout j: J, in t: Slice[u8], positive: bool, significand: u64) -
     if positive {
         return N { ok: true, kind: Num::U64, v: significand };
     }
-    let neg = wrapping_sub(0, significand);
+    let neg = 0 -% significand;
     // `-0`, and magnitudes an i64 cannot hold, become floats.
     if significand == 0 || (neg & I64_SIGN) == 0 {
         return n_float(signed(false, nearest_f64(significand)));
@@ -788,7 +821,11 @@ fn parse_number(inout j: J, in t: Slice[u8], positive: bool, significand: u64) -
 }
 
 // `parse_integer` after an optional `-` (already eaten).
-fn parse_integer(inout j: J, in t: Slice[u8], positive: bool) -> N {
+fn parse_integer(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    positive: bool
+) -> N {
     let c = at(in t, j.i);
     if c == EOF {
         err(inout j, E_EOF_VALUE);
@@ -806,41 +843,33 @@ fn parse_integer(inout j: J, in t: Slice[u8], positive: bool) -> N {
         err(inout j, E_INVALID_NUMBER);
         return n_fail();
     }
-    let mut significand = wrapping_sub(c, Ch::Zero);
+    let mut significand = c -% Ch::Zero;
     loop {
         let x = at(in t, j.i);
         if !is_digit(x) {
             return parse_number(inout j, in t, positive, significand);
         }
-        let d = wrapping_sub(x, Ch::Zero);
+        let d = x -% Ch::Zero;
         if overflows_u64(significand, d) {
             return parse_long_integer(inout j, in t, positive, significand);
         }
         eat(inout j);
-        significand = wrapping_add(wrapping_mul(significand, DECIMAL_BASE), d);
+        significand = (significand *% DECIMAL_BASE) +% d;
     }
 }
 
 // ---------------------------------------------------------- float text
 
 fn digits_of(d: u64, n: u64) -> ChunkSeq[u8] {
-    let mut rev: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut x = d;
-    for i in 0..n {
-        rev.push(wrapping_u8(wrapping_add(x % DECIMAL_BASE, Ch::Zero)));
-        x = x / DECIMAL_BASE;
-    }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity(n);
+    r#out.resize(n, 0);
+    let mut x = d;
     let mut i = n;
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = wrapping_sub(i, 1);
-        match rev.try_get(i) {
-            Option::Some(c) => r#out.push(c),
-            Option::None => {},
-        }
+    while i != 0 {
+        i = i -% 1;
+        let digit = wrapping_u8((x % DECIMAL_BASE) +% Ch::Zero);
+        let _ = r#out.try_set(i, digit);
+        x = x / DECIMAL_BASE;
     }
     r#out
 }
@@ -849,7 +878,7 @@ fn decimal_len(v: u64) -> u64 {
     if v < DECIMAL_BASE {
         1
     } else {
-        wrapping_add(decimal_len(v / DECIMAL_BASE), 1)
+        decimal_len(v / DECIMAL_BASE) +% 1
     }
 }
 
@@ -861,13 +890,13 @@ fn exact_odd(x: u64, m: u64, scale: i64) -> bool {
     if scale < 0 {
         small = m;
         big = x;
-        k = wrapping_sub(0, scale);
+        k = 0 -% scale;
     }
     for i in 0..wrapping_u64(k) {
         if small > big / 5 {
             return false;
         }
-        small = wrapping_mul(small, 5);
+        small = small *% 5;
     }
     small == big
 }
@@ -875,7 +904,7 @@ fn exact_odd(x: u64, m: u64, scale: i64) -> bool {
 // Rust's shortest digits round a halfway value up; zmij takes the even
 // candidate (see @vesper/lsp's encode.ves).
 fn even_tie(bits: u64, s: Shortest) -> Shortest {
-    if s.n == 0 || s.digits & 1 == 0 {
+    if s.n == 0 || (s.digits & 1) == 0 {
         return s;
     }
     let biased = (bits >> F64::ExponentShift) & F64::ExponentMask;
@@ -883,25 +912,25 @@ fn even_tie(bits: u64, s: Shortest) -> Shortest {
     let mut e: i64 = SUBNORMAL_EXPONENT;
     if biased != 0 {
         m = m | F64::HiddenBit;
-        e = wrapping_sub(wrapping_i64(biased), EXPONENT_BIAS);
+        e = wrapping_i64(biased) -% EXPONENT_BIAS;
     }
     loop {
-        if m & 1 == 1 {
+        if (m & 1) == 1 {
             break;
         }
         m = m >> 1;
-        e = wrapping_add(e, 1);
+        e = e +% 1;
     }
-    let scale = wrapping_sub(wrapping_sub(s.k, wrapping_i64(s.n)), 1);
+    let scale = (s.k -% wrapping_i64(s.n)) -% 1;
     if e != scale {
         return s;
     }
-    let ten = wrapping_mul(s.digits, DECIMAL_BASE);
+    let ten = s.digits *% DECIMAL_BASE;
     let mut r#out = s;
-    if exact_odd(wrapping_sub(ten, HALF_ULP_DIGIT), m, scale) {
-        r#out.digits = wrapping_sub(s.digits, 1);
-    } else if exact_odd(wrapping_add(ten, HALF_ULP_DIGIT), m, scale) {
-        r#out.digits = wrapping_add(s.digits, 1);
+    if exact_odd(ten -% HALF_ULP_DIGIT, m, scale) {
+        r#out.digits = s.digits -% 1;
+    } else if exact_odd(ten +% HALF_ULP_DIGIT, m, scale) {
+        r#out.digits = s.digits +% 1;
     } else {
         return s;
     }
@@ -913,7 +942,7 @@ fn even_tie(bits: u64, s: Shortest) -> Shortest {
             break;
         }
         r#out.digits = r#out.digits / DECIMAL_BASE;
-        r#out.n = wrapping_sub(r#out.n, 1);
+        r#out.n = r#out.n -% 1;
     }
     r#out
 }
@@ -921,7 +950,7 @@ fn even_tie(bits: u64, s: Shortest) -> Shortest {
 fn push_exponent(inout t: ChunkSeq[u8], e: i64) {
     if e < 0 {
         t.push(wrapping_u8(Ch::Minus));
-        put_dec(inout t, wrapping_u64(wrapping_sub(0, e)));
+        put_dec(inout t, wrapping_u64(0 -% e));
     } else {
         t.push(wrapping_u8(Ch::Plus));
         put_dec(inout t, wrapping_u64(e));
@@ -933,7 +962,7 @@ fn put_zmij(inout t: ChunkSeq[u8], bits: u64) {
     if bits >> F64::SignShift == 1 {
         t.push(wrapping_u8(Ch::Minus));
     }
-    if bits & F64::MagnitudeMask == 0 {
+    if (bits & F64::MagnitudeMask) == 0 {
         put(inout t, "0.0");
         return;
     }
@@ -941,7 +970,7 @@ fn put_zmij(inout t: ChunkSeq[u8], bits: u64) {
     let ds = digits_of(s.digits, s.n);
     let length = wrapping_i64(s.n);
     let kk = s.k;
-    let e = wrapping_sub(kk, length);
+    let e = kk -% length;
     if e >= 0 && kk <= ZMIJ_PLAIN_EXPONENT {
         t.extend(in ds[0..ds.len()]);
         for i in 0..wrapping_u64(e) {
@@ -955,20 +984,20 @@ fn put_zmij(inout t: ChunkSeq[u8], bits: u64) {
         t.extend(in ds[point..ds.len()]);
     } else if kk > ZMIJ_SMALL_EXPONENT && kk <= 0 {
         put(inout t, "0.");
-        for i in 0..wrapping_u64(wrapping_sub(0, kk)) {
+        for i in 0..wrapping_u64(0 -% kk) {
             t.push(wrapping_u8(Ch::Zero));
         }
         t.extend(in ds[0..ds.len()]);
     } else if length == 1 {
         t.extend(in ds[0..ds.len()]);
         t.push(wrapping_u8(Ch::LowerE));
-        push_exponent(inout t, wrapping_sub(kk, 1));
+        push_exponent(inout t, kk -% 1);
     } else {
         t.extend(in ds[0..1]);
         t.push(wrapping_u8(Ch::Dot));
         t.extend(in ds[1..ds.len()]);
         t.push(wrapping_u8(Ch::LowerE));
-        push_exponent(inout t, wrapping_sub(kk, 1));
+        push_exponent(inout t, kk -% 1);
     }
 }
 
@@ -980,7 +1009,7 @@ fn put_number(inout m: ChunkSeq[u8], n: N) {
         put(inout m, "`");
     } else if n.kind == Num::I64 {
         put(inout m, "integer `-");
-        put_dec(inout m, wrapping_sub(0, n.v));
+        put_dec(inout m, 0 -% n.v);
         put(inout m, "`");
     } else {
         put(inout m, "floating point `");
@@ -991,28 +1020,28 @@ fn put_number(inout m: ChunkSeq[u8], n: N) {
 
 pub fn name_ok(in s: Slice[u8], a: u64, b: u64) -> bool {
     let has_at = b > a && at(in s, a) == Ch::At;
-    let start = if has_at { wrapping_add(a, 1) } else { a };
+    let start = if has_at { a +% 1 } else { a };
     let mut slash = b;
     let mut slashes: u64 = 0;
     for i in start..b {
         if at(in s, i) == Ch::Slash {
-            slashes = wrapping_add(slashes, 1);
+            slashes = slashes +% 1;
             slash = i;
         }
     }
     if slashes != 1 {
         return false;
     }
-    if !component(in s, start, slash) || !component(in s, wrapping_add(slash, 1), b) {
+    if !component(in s, start, slash) || !component(in s, slash +% 1, b) {
         return false;
     }
     if has_at {
         return true;
     }
-    wrapping_sub(slash, a) == 3
+    (slash -% a) == 3
         && at(in s, a) == Ch::LowerS
-        && at(in s, wrapping_add(a, 1)) == Ch::LowerT
-        && at(in s, wrapping_add(a, 2)) == Ch::LowerD
+        && at(in s, a +% 1) == Ch::LowerT
+        && at(in s, a +% 2) == Ch::LowerD
 }
 
 fn component(in s: Slice[u8], from: u64, to: u64) -> bool {
@@ -1036,7 +1065,7 @@ fn component(in s: Slice[u8], from: u64, to: u64) -> bool {
     true
 }
 
-fn name_error(inout j: J, a: u64, b: u64) -> bool {
+fn name_error(inout j.{failed, has_pos, msg, st}: J, a: u64, b: u64) -> bool {
     j.msg.clear();
     put(inout j.msg, "invalid package name '");
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1050,7 +1079,12 @@ fn name_error(inout j: J, a: u64, b: u64) -> bool {
 
 // `peek_invalid_type` (whitespace already skipped): what the next value
 // is, then `fix_position`. Always an error.
-fn invalid_peek(inout j: J, in t: Slice[u8], in pre: Str, in name: Slice[u8]) -> bool {
+fn invalid_peek(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J,
+    in t: Slice[u8],
+    in pre: Str,
+    in name: Slice[u8]
+) -> bool {
     let c = at(in t, j.i);
     let mut u: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if c == Ch::LowerN {
@@ -1167,20 +1201,20 @@ const ONE_FIELD: u64 = 1;
 const TWO_FIELDS: u64 = 2;
 
 pub fn ty_struct(id: u64) -> u64 {
-    wrapping_add(TY_STRUCT, id)
+    TY_STRUCT +% id
 }
 
 pub fn ty_vec(id: u64) -> u64 {
-    wrapping_add(TY_VEC, id)
+    TY_VEC +% id
 }
 
 pub fn ty_enum(id: u64) -> u64 {
-    wrapping_add(TY_ENUM, id)
+    TY_ENUM +% id
 }
 
 // A `Vec` of the scalar `ty` (`Vec<u64>`, `Vec<String>`).
 pub fn ty_seq(ty: u64) -> u64 {
-    wrapping_add(TY_SEQ, ty)
+    TY_SEQ +% ty
 }
 
 // The structs a document is read as, and their fields in declaration
@@ -1206,7 +1240,7 @@ pub fn schema_new() -> Schema {
     }
 }
 
-fn add_text(inout s: Schema, in name: Str) -> (u64, u64) {
+fn add_text(inout s.{text}: Schema, in name: Str) -> (u64, u64) {
     let a = s.text.len();
     s.text.extend(in name.as_bytes());
     let b = s.text.len();
@@ -1214,7 +1248,7 @@ fn add_text(inout s: Schema, in name: Str) -> (u64, u64) {
 }
 
 // Begin the next struct (`name` as `struct <name>` messages show it).
-pub fn schema_struct(inout s: Schema, in name: Str) -> u64 {
+pub fn schema_struct(inout s.{structs, text, fields}: Schema, in name: Str) -> u64 {
     let id = s.structs.len() / STRUCT_WORDS;
     let first = s.fields.len() / FIELD_WORDS;
     let (a, b) = add_text(inout s, in name);
@@ -1226,20 +1260,20 @@ pub fn schema_struct(inout s: Schema, in name: Str) -> u64 {
 }
 
 // The next field of the struct last begun.
-pub fn schema_field(inout s: Schema, in name: Str, ty: u64, flags: u64) {
-    let k = wrapping_sub(s.structs.len() / STRUCT_WORDS, 1);
+pub fn schema_field(inout s.{fields, structs, text}: Schema, in name: Str, ty: u64, flags: u64) {
+    let k = (s.structs.len() / STRUCT_WORDS) -% 1;
     let (a, b) = add_text(inout s, in name);
     s.fields.push(a);
     s.fields.push(b);
     s.fields.push(ty);
     s.fields.push(flags);
-    let at = wrapping_add(wrapping_mul(k, STRUCT_WORDS), STRUCT_FIELD_COUNT);
+    let at = (k *% STRUCT_WORDS) +% STRUCT_FIELD_COUNT;
     let n = qw(in s.structs, at);
-    s.structs.try_set(at, wrapping_add(n, 1));
+    s.structs.try_set(at, n +% 1);
 }
 
 // Begin the next enum of unit variants; its id is its position.
-pub fn schema_enum(inout s: Schema) -> u64 {
+pub fn schema_enum(inout s.{enums, variants}: Schema) -> u64 {
     let id = s.enums.len() / ENUM_WORDS;
     let first = s.variants.len() / VARIANT_WORDS;
     s.enums.push(first);
@@ -1248,18 +1282,18 @@ pub fn schema_enum(inout s: Schema) -> u64 {
 }
 
 // The next variant of the enum last begun, by its serialized name.
-pub fn schema_variant(inout s: Schema, in name: Str) {
-    let k = wrapping_sub(s.enums.len() / ENUM_WORDS, 1);
+pub fn schema_variant(inout s.{enums, text, variants}: Schema, in name: Str) {
+    let k = (s.enums.len() / ENUM_WORDS) -% 1;
     let (a, b) = add_text(inout s, in name);
     s.variants.push(a);
     s.variants.push(b);
-    let at = wrapping_add(wrapping_mul(k, ENUM_WORDS), ENUM_VARIANT_COUNT);
+    let at = (k *% ENUM_WORDS) +% ENUM_VARIANT_COUNT;
     let n = qw(in s.enums, at);
-    s.enums.try_set(at, wrapping_add(n, 1));
+    s.enums.try_set(at, n +% 1);
 }
 
 fn st_word(in s: Schema, k: u64, i: u64) -> u64 {
-    qw(in s.structs, wrapping_add(wrapping_mul(k, STRUCT_WORDS), i))
+    qw(in s.structs, (k *% STRUCT_WORDS) +% i)
 }
 
 fn kcount(in s: Schema, k: u64) -> u64 {
@@ -1268,11 +1302,11 @@ fn kcount(in s: Schema, k: u64) -> u64 {
 
 // The index in the field table of field i of struct k.
 fn fglobal(in s: Schema, k: u64, i: u64) -> u64 {
-    wrapping_add(st_word(in s, k, STRUCT_FIRST_FIELD), i)
+    st_word(in s, k, STRUCT_FIRST_FIELD) +% i
 }
 
 fn fd_word(in s: Schema, f: u64, i: u64) -> u64 {
-    qw(in s.fields, wrapping_add(wrapping_mul(f, FIELD_WORDS), i))
+    qw(in s.fields, (f *% FIELD_WORDS) +% i)
 }
 
 fn ktype(in s: Schema, k: u64, i: u64) -> u64 {
@@ -1308,7 +1342,7 @@ fn absent_ok(flags: u64) -> bool {
 
 // An absent field's words: `None`, or the default of a scalar or a `Vec`.
 fn push_absent(inout w: ChunkSeq[u64], ty: u64, flags: u64) {
-    if flags & FLAG_OPTION == 0 && (ty == TY_STRING || ty == TY_NAME) {
+    if (flags & FLAG_OPTION) == 0 && (ty == TY_STRING || ty == TY_NAME) {
         w.push(0);
     }
     w.push(0);
@@ -1317,7 +1351,11 @@ fn push_absent(inout w: ChunkSeq[u64], ty: u64, flags: u64) {
 // ---------------------------------------------------------- values
 
 // `deserialize_str`: the decoded text is j.st[a..b].
-fn str_read(inout j: J, in t: Slice[u8], name: bool) -> (bool, u64, u64) {
+fn str_read(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J,
+    in t: Slice[u8],
+    name: bool
+) -> (bool, u64, u64) {
     let c = ws(inout j, in t);
     if c == EOF {
         perr(inout j, in t, E_EOF_VALUE);
@@ -1422,7 +1460,7 @@ fn num_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
 }
 
 // `deserialize_option`: `null`, or a value follows.
-fn option(inout j: J, in t: Slice[u8]) -> u64 {
+fn option(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) -> u64 {
     let c = ws(inout j, in t);
     if c != Ch::LowerN {
         return Opt::Some;
@@ -1436,7 +1474,7 @@ fn option(inout j: J, in t: Slice[u8]) -> u64 {
 
 // One value of field type `ty` onto the tape.
 fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool {
-    if flags & FLAG_OPTION != 0 {
+    if (flags & FLAG_OPTION) != 0 {
         let o = option(inout j, in t);
         if o == Opt::Failed {
             return false;
@@ -1448,16 +1486,16 @@ fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool
         j.words.push(1);
     }
     if ty >= TY_SEQ {
-        return scalar_seq_value(inout j, in t, in s, wrapping_sub(ty, TY_SEQ));
+        return scalar_seq_value(inout j, in t, in s, ty -% TY_SEQ);
     }
     if ty >= TY_VEC {
-        return struct_seq_value(inout j, in t, in s, wrapping_sub(ty, TY_VEC));
+        return struct_seq_value(inout j, in t, in s, ty -% TY_VEC);
     }
     if ty >= TY_ENUM {
-        return enum_value(inout j, in t, in s, wrapping_sub(ty, TY_ENUM));
+        return enum_value(inout j, in t, in s, ty -% TY_ENUM);
     }
     if ty >= TY_STRUCT {
-        return struct_value(inout j, in t, in s, wrapping_sub(ty, TY_STRUCT));
+        return struct_value(inout j, in t, in s, ty -% TY_STRUCT);
     }
     if ty == TY_STRING {
         return str_value(inout j, in t, false);
@@ -1474,7 +1512,11 @@ fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool
 // ---------------------------------------------------------- containers
 
 // `has_next_element`.
-fn next_element(inout j: J, in t: Slice[u8], inout first: bool) -> u64 {
+fn next_element(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    inout first: bool
+) -> u64 {
     let c = ws(inout j, in t);
     if c == EOF {
         perr(inout j, in t, E_EOF_LIST);
@@ -1505,7 +1547,11 @@ fn next_element(inout j: J, in t: Slice[u8], inout first: bool) -> u64 {
 }
 
 // `has_next_key`.
-fn next_key(inout j: J, in t: Slice[u8], inout first: bool) -> u64 {
+fn next_key(
+    inout j.{col_sub, failed, has_pos, i, msg, pos}: J,
+    in t: Slice[u8],
+    inout first: bool
+) -> u64 {
     let c = ws(inout j, in t);
     if c == EOF {
         perr(inout j, in t, E_EOF_OBJECT);
@@ -1542,7 +1588,7 @@ fn next_key(inout j: J, in t: Slice[u8], inout first: bool) -> u64 {
 }
 
 // `parse_object_colon`.
-fn colon(inout j: J, in t: Slice[u8]) -> bool {
+fn colon(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) -> bool {
     let c = ws(inout j, in t);
     if c == Ch::Colon {
         eat(inout j);
@@ -1555,7 +1601,7 @@ fn colon(inout j: J, in t: Slice[u8]) -> bool {
 }
 
 // A failed visit: `end_seq` still reads on, then `fix_position`.
-fn seq_failed(inout j: J, in t: Slice[u8]) -> bool {
+fn seq_failed(inout j.{col_sub, failed, has_pos, i, pos}: J, in t: Slice[u8]) -> bool {
     let c = ws(inout j, in t);
     if c == Ch::RBracket {
         eat(inout j);
@@ -1568,7 +1614,7 @@ fn seq_failed(inout j: J, in t: Slice[u8]) -> bool {
 }
 
 // A failed visit: `end_map` still reads on, then `fix_position`.
-fn map_failed(inout j: J, in t: Slice[u8]) -> bool {
+fn map_failed(inout j.{col_sub, failed, has_pos, i, pos}: J, in t: Slice[u8]) -> bool {
     let c = ws(inout j, in t);
     if c == Ch::RBrace {
         eat(inout j);
@@ -1578,7 +1624,7 @@ fn map_failed(inout j: J, in t: Slice[u8]) -> bool {
 }
 
 // `end_seq` after a visit that read every element it wanted.
-fn end_seq(inout j: J, in t: Slice[u8]) -> bool {
+fn end_seq(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) -> bool {
     let c = ws(inout j, in t);
     if c == Ch::RBracket {
         eat(inout j);
@@ -1597,7 +1643,12 @@ fn end_seq(inout j: J, in t: Slice[u8]) -> bool {
 }
 
 // `deserialize_seq` up to the `[`: false when it is not one.
-fn open(inout j: J, in t: Slice[u8], bracket: u64, in expected: Str) -> bool {
+fn open(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J,
+    in t: Slice[u8],
+    bracket: u64,
+    in expected: Str
+) -> bool {
     let c = ws(inout j, in t);
     if c == EOF {
         return perr(inout j, in t, E_EOF_VALUE);
@@ -1610,11 +1661,11 @@ fn open(inout j: J, in t: Slice[u8], bracket: u64, in expected: Str) -> bool {
 }
 
 fn variant_name_start(in s: Schema, v: u64) -> u64 {
-    qw(in s.variants, wrapping_mul(v, VARIANT_WORDS))
+    qw(in s.variants, v *% VARIANT_WORDS)
 }
 
 fn variant_name_end(in s: Schema, v: u64) -> u64 {
-    qw(in s.variants, wrapping_add(wrapping_mul(v, VARIANT_WORDS), 1))
+    qw(in s.variants, (v *% VARIANT_WORDS) +% 1)
 }
 
 fn put_variant_name(inout m: ChunkSeq[u8], in s: Schema, v: u64) {
@@ -1624,7 +1675,14 @@ fn put_variant_name(inout m: ChunkSeq[u8], in s: Schema, v: u64) {
 }
 
 // `Error::unknown_variant(variant, VARIANTS)`.
-fn unknown_variant(inout j: J, in s: Schema, a: u64, b: u64, first: u64, n: u64) {
+fn unknown_variant(
+    inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J,
+    in s: Schema,
+    a: u64,
+    b: u64,
+    first: u64,
+    n: u64
+) {
     j.msg.clear();
     put(inout j.msg, "unknown variant `");
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1636,14 +1694,14 @@ fn unknown_variant(inout j: J, in s: Schema, a: u64, b: u64, first: u64, n: u64)
     } else if n == TWO_FIELDS {
         put_variant_name(inout j.msg, in s, first);
         put(inout j.msg, " or ");
-        put_variant_name(inout j.msg, in s, wrapping_add(first, 1));
+        put_variant_name(inout j.msg, in s, first +% 1);
     } else {
         put(inout j.msg, "one of ");
         for i in 0..n {
             if i > 0 {
                 put(inout j.msg, ", ");
             }
-            put_variant_name(inout j.msg, in s, wrapping_add(first, i));
+            put_variant_name(inout j.msg, in s, first +% i);
         }
     }
     custom(inout j);
@@ -1665,23 +1723,23 @@ fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
     if !ok {
         return false;
     }
-    let base = wrapping_mul(e, ENUM_WORDS);
-    let first = qw(in s.enums, wrapping_add(base, ENUM_FIRST_VARIANT));
-    let n = qw(in s.enums, wrapping_add(base, ENUM_VARIANT_COUNT));
+    let base = e *% ENUM_WORDS;
+    let first = qw(in s.enums, base +% ENUM_FIRST_VARIANT);
+    let n = qw(in s.enums, base +% ENUM_VARIANT_COUNT);
     for i in 0..n {
-        let v = wrapping_add(first, i);
+        let v = first +% i;
         let va = variant_name_start(in s, v);
-        let vlen = wrapping_sub(variant_name_end(in s, v), va);
-        if wrapping_sub(b, a) != vlen {
+        let vlen = variant_name_end(in s, v) -% va;
+        if (b -% a) != vlen {
             continue;
         }
         let mut same = true;
         for x in 0..vlen {
-            let want = match s.text.try_get(wrapping_add(va, x)) {
+            let want = match s.text.try_get(va +% x) {
                 Option::Some(w) => widen_u64(w),
                 Option::None => EOF,
             };
-            if at(in j.st.as_slice(), wrapping_add(a, x)) != want {
+            if at(in j.st.as_slice(), a +% x) != want {
                 same = false;
                 break;
             }
@@ -1715,7 +1773,7 @@ fn scalar_seq_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool 
         if !value(inout j, in t, in s, ty, 0) {
             return seq_failed(inout j, in t);
         }
-        n = wrapping_add(n, 1);
+        n = n +% 1;
     }
     eat(inout j);
     j.words.try_set(slot, n);
@@ -1742,7 +1800,7 @@ fn struct_seq_value(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         if !struct_value(inout j, in t, in s, k) {
             return seq_failed(inout j, in t);
         }
-        n = wrapping_add(n, 1);
+        n = n +% 1;
     }
     eat(inout j);
     j.words.try_set(slot, n);
@@ -1776,7 +1834,13 @@ fn put_field_name(inout m: ChunkSeq[u8], in s: Schema, k: u64, i: u64) {
 }
 
 // `Error::unknown_field(field, FIELDS)`.
-fn unknown_field(inout j: J, in s: Schema, a: u64, b: u64, k: u64) -> bool {
+fn unknown_field(
+    inout j.{failed, has_pos, msg, st}: J,
+    in s: Schema,
+    a: u64,
+    b: u64,
+    k: u64
+) -> bool {
     j.msg.clear();
     put(inout j.msg, "unknown field `");
     let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1807,18 +1871,18 @@ fn unknown_field(inout j: J, in s: Schema, a: u64, b: u64, k: u64) -> bool {
 fn field_index(in j: J, in s: Schema, a: u64, b: u64, k: u64, hint: u64) -> u64 {
     let n = kcount(in s, k);
     for step in 0..n {
-        let h = wrapping_add(hint, step);
-        let i = if h >= n { wrapping_sub(h, n) } else { h };
+        let h = hint +% step;
+        let i = if h >= n { h -% n } else { h };
         let fa = kfield_start(in s, k, i);
-        let flen = wrapping_sub(kfield_end(in s, k, i), fa);
-        if wrapping_sub(b, a) == flen {
+        let flen = kfield_end(in s, k, i) -% fa;
+        if (b -% a) == flen {
             let mut same = true;
             for x in 0..flen {
-                let want = match s.text.try_get(wrapping_add(fa, x)) {
+                let want = match s.text.try_get(fa +% x) {
                     Option::Some(v) => widen_u64(v),
                     Option::None => EOF,
                 };
-                if at(in j.st.as_slice(), wrapping_add(a, x)) != want {
+                if at(in j.st.as_slice(), a +% x) != want {
                     same = false;
                     break;
                 }
@@ -1857,17 +1921,17 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         if !ok {
             return map_failed(inout j, in t);
         }
-        let hint = if last == MISSING || wrapping_add(last, 1) >= count {
+        let hint = if last == MISSING || (last +% 1) >= count {
             0
         } else {
-            wrapping_add(last, 1)
+            last +% 1
         };
         let f = field_index(in j, in s, a, b, k, hint);
         if f == count {
             unknown_field(inout j, in s, a, b, k);
             return map_failed(inout j, in t);
         }
-        if qw(in spans, wrapping_mul(f, 2)) != MISSING {
+        if qw(in spans, f *% 2) != MISSING {
             j.msg.clear();
             put(inout j.msg, "duplicate field ");
             put_field_name(inout j.msg, in s, k, f);
@@ -1882,12 +1946,12 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         if !value(inout j, in t, in s, ktype(in s, k, f), kflags(in s, k, f)) {
             return map_failed(inout j, in t);
         }
-        spans.try_set(wrapping_mul(f, 2), start);
-        spans.try_set(wrapping_add(wrapping_mul(f, 2), 1), j.words.len());
+        spans.try_set(f *% 2, start);
+        spans.try_set((f *% 2) +% 1, j.words.len());
     }
     // Required fields, in declaration order.
     for i in 0..count {
-        if qw(in spans, wrapping_mul(i, 2)) == MISSING && !absent_ok(kflags(in s, k, i)) {
+        if qw(in spans, i *% 2) == MISSING && !absent_ok(kflags(in s, k, i)) {
             j.msg.clear();
             put(inout j.msg, "missing field ");
             put_field_name(inout j.msg, in s, k, i);
@@ -1898,8 +1962,8 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     eat(inout j);
     let mut ordered: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..count {
-        let from = qw(in spans, wrapping_mul(i, 2));
-        let to = qw(in spans, wrapping_add(wrapping_mul(i, 2), 1));
+        let from = qw(in spans, i *% 2);
+        let to = qw(in spans, (i *% 2) +% 1);
         if from == MISSING {
             push_absent(inout ordered, ktype(in s, k, i), kflags(in s, k, i));
         } else {
@@ -1928,7 +1992,7 @@ fn struct_from_seq(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
             if !value(inout j, in t, in s, ty, flags) {
                 return seq_failed(inout j, in t);
             }
-        } else if flags & FLAG_DEFAULT != 0 {
+        } else if (flags & FLAG_DEFAULT) != 0 {
             push_absent(inout j.words, ty, flags);
         } else {
             j.msg.clear();
@@ -1963,15 +2027,15 @@ fn render(in j: J, in t: Slice[u8]) -> ChunkSeq[u8] {
     let mut line: u64 = 1;
     for i in 0..p {
         if at(in t, i) == Ch::Lf {
-            line = wrapping_add(line, 1);
-            line_start = wrapping_add(i, 1);
+            line = line +% 1;
+            line_start = i +% 1;
         }
     }
-    let col0 = wrapping_sub(p, line_start);
+    let col0 = p -% line_start;
     let col = if j.col_sub > col0 {
         0
     } else {
-        wrapping_sub(col0, j.col_sub)
+        col0 -% j.col_sub
     };
     put(inout r#out, " at line ");
     put_dec(inout r#out, line);

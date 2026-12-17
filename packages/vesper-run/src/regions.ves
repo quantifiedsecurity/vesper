@@ -1,18 +1,21 @@
 // Region blocks of the evaluator (split from machine.ves to keep each file
 // under the formatter's input cap).
 
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w, take_vector, return_vector
+};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, TyMode, Types};
+use @vesper/check-data::types::{TyKind, TyMode, Types, vars_new, substitute, bind_type_parameters};
 use @vesper/check-data::world::{Adt, constructor, bounds_new, mode_of};
+use @vesper/check-data::world::{region_sequence_layout, MAX_REGION_ALIGNMENT};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper-std/toml::debug::{put_debug_str};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/alloc::{
-    Book, Cfg, Fault, Placed, book_alloc, book_checkpoint, book_commit, book_new, book_release,
-    book_rewind, book_stats, book_view
+    Book, Cfg, Fault, Placed, Extended, book_extend, book_alloc, book_checkpoint, book_commit,
+    book_new, book_release, book_rewind, book_stats, book_view
 };
 use @vesper/serde::dragon::{Shortest, put_shortest, shortest, shortest_f32, shortest_len};
 use self::arith::{
@@ -31,7 +34,8 @@ use self::machine::{
     BOUND_WORDS, C_RET, EC_EFFECT, EC_KEY, EC_LABEL, EC_PAYLOAD, Fr, HS_REGION, M, NONE32, NONE64,
     TYPE_DEPTH_LIMIT, T_BOOL, T_DATA, T_F32, T_F64, T_STR, T_TUPLE, Val, agg, binding, decline,
     fail, field_index, find_target, func, item, kid, make, push_kid, put, put_sym, site, site_word,
-    stack_at, u64_val, undef, unit, val_at
+    stack_at, u64_val, undef, unit, val_at, new_seq, sq_at, FR_IR, ARG_WORDS, param,
+    SITE_GENERIC_ORDER, GENERIC_COUNT_OFFSET
 };
 
 // ----- regions -----------------------------------------------------------------
@@ -61,6 +65,9 @@ const RO_KEY: u64 = 14;
 const RO_LOOKUP: u64 = 15;
 const RO_REMOVE: u64 = 16;
 const RO_INSERT: u64 = 17;
+const RO_SEQ: u64 = 18;
+const MAX_SEQ_LENGTH: u64 = 4294967295;
+const GROWTH_FACTOR: u64 = 2;
 const INSERT_VALUE: u64 = 2;
 const BOX_INDEX_MASK: u64 = 4294967295;
 const GENERATION_STEP: u64 = 4294967296;
@@ -69,6 +76,7 @@ const UNKNOWN_HANDLE: Str = "region handle does not belong to this region";
 // `store::MAX_ALLOCATIONS`, `store::MAX_CHECKPOINTS` and `store::SLOT_ALIGN`.
 const REGION_MAX_ALLOCATIONS: u64 = 1048576;
 const REGION_MAX_CHECKPOINTS: u64 = 256;
+const REGION_SERIAL_COUNT: u64 = 4398046511104;
 const SLOT_ALIGN: u64 = 8;
 // The book's slot kind of a byte allocation (`KIND_BYTES` in the crate).
 const KIND_BYTES: u64 = 0;
@@ -100,8 +108,8 @@ pub copy struct Rm {
 
 // `store::slot_bytes`: the bytes a payload of layout size `size` occupies.
 fn slot_bytes(size: u64) -> u64 {
-    let slots = add(size, wrapping_sub(SLOT_ALIGN, 1)) / SLOT_ALIGN;
-    wrapping_mul(if slots == 0 { 1 } else { slots }, SLOT_ALIGN)
+    let slots = add(size, SLOT_ALIGN -% 1) / SLOT_ALIGN;
+    ((if slots == 0 { 1 } else { slots }) *% SLOT_ALIGN)
 }
 
 // The index of region `id`'s book in `books`, or NONE64 when it is not open.
@@ -115,15 +123,14 @@ fn book_of(in machine: M, id: u64) -> u64 {
 }
 
 // Moves book `index` (and its id) to the end of `books`.
-fn lift_book(inout machine: M, index: u64) {
-    let last = wrapping_sub(machine.books.len(), 1);
+fn lift_book(inout machine.{book_ids, books, book_spare}: M, index: u64) {
+    let last = machine.books.len() -% 1;
     if index >= last {
         return;
     }
-    let mut above: ChunkSeq[Book] = ChunkSeq::new[Book]();
     for i in index..last {
         match machine.books.pop() {
-            Option::Some(book) => above.push(sink book),
+            Option::Some(book) => machine.book_spare.push(sink book),
             Option::None => {},
         }
     }
@@ -134,7 +141,7 @@ fn lift_book(inout machine: M, index: u64) {
         },
     };
     loop {
-        match above.pop() {
+        match machine.book_spare.pop() {
             Option::Some(book) => machine.books.push(sink book),
             Option::None => {
                 break;
@@ -150,20 +157,28 @@ fn lift_book(inout machine: M, index: u64) {
 }
 
 // `Regions::open`: the book of a block of `capacity` bytes (`store::config`).
-fn region_open(inout machine: M, id: u64, capacity: u64) {
-    machine.books.push(book_new(Cfg {
-        initial: capacity,
-        max_chunk: capacity,
-        max_reserved: capacity,
-        max_align: SLOT_ALIGN,
-        max_allocations: REGION_MAX_ALLOCATIONS,
-        max_checkpoints: REGION_MAX_CHECKPOINTS,
-        retained: capacity
-    }));
+fn region_open(inout machine.{book_ids, books}: M, id: u64, capacity: u64) {
+    machine.books.push(region_book(capacity));
     machine.book_ids.push(id);
 }
 
-fn close_book(inout machine: M) {
+fn region_book(capacity: u64) -> Book {
+    let mut book = book_new(Cfg {
+        initial: capacity,
+        max_chunk: capacity,
+        max_reserved: capacity,
+        max_align: MAX_REGION_ALIGNMENT,
+        max_allocations: REGION_MAX_ALLOCATIONS,
+        max_checkpoints: REGION_MAX_CHECKPOINTS,
+        retained: capacity
+    });
+    // The allocator stops at u64::MAX. Its serials are opaque and compared
+    // only within this book, so use the final interval of the serial space.
+    book.next_serial = NONE64 -% REGION_SERIAL_COUNT;
+    book
+}
+
+fn close_book(inout machine.{book_ids, books, failed, message, declined}: M) {
     match machine.books.pop() {
         Option::Some(book) => {
             let live = book_stats(in book).live_linear;
@@ -176,12 +191,12 @@ fn close_book(inout machine: M) {
         },
         Option::None => {},
     }
-    machine.book_ids.truncate(wrapping_sub(machine.book_ids.len(), 1));
+    machine.book_ids.truncate(machine.book_ids.len() -% 1);
 }
 
-pub fn region_finish(inout machine: M) {
+pub fn region_finish(inout machine.{book_ids, books, declined, failed, message}: M) {
     loop {
-        if machine.books.len() == 0 {
+        if machine.books.is_empty() {
             break;
         }
         close_book(inout machine);
@@ -260,8 +275,8 @@ pub fn region_charge(inout machine: M, id: u64, size: u64) {
         Placed::Done { slot, serial, addr, pending } => {
             machine.rboxes.push(Rb {
                 region: id,
-                slot: slot,
-                serial: serial,
+                slot,
+                serial,
                 value: undef(),
                 generation: 0,
                 vacant: false,
@@ -325,7 +340,12 @@ fn put_fault(inout r#out: ChunkSeq[u8], f: Fault, from_checkpoint: bool) {
 }
 
 // A region fault ends the run (`RegionFault` as an error string).
-fn region_fail(inout machine: M, in prefix: Str, f: Fault, from_checkpoint: bool) {
+fn region_fail(
+    inout machine.{failed, message}: M,
+    in prefix: Str,
+    f: Fault,
+    from_checkpoint: bool
+) {
     if machine.failed {
         return;
     }
@@ -336,7 +356,12 @@ fn region_fail(inout machine: M, in prefix: Str, f: Fault, from_checkpoint: bool
 }
 
 // A `RegionBox` or `Watermark` handle (`eval::handle`).
-fn region_handle(inout machine: M, ty: u32, id: u64, index: u64) -> Val {
+fn region_handle(
+    inout machine.{heap, kid_names, kids, index_field_sym, region_sym}: M,
+    ty: u32,
+    id: u64,
+    index: u64
+) -> Val {
     let kid_start = machine.kids.len();
     push_kid(inout machine, machine.index_field_sym, u64_val(index));
     push_kid(inout machine, machine.region_sym, u64_val(id));
@@ -458,7 +483,7 @@ pub fn region_perform(inout machine: M, at: u64, code: u64, ty: u32) {
             return;
         }
         region_open(inout machine, id, capacity);
-        index = wrapping_sub(machine.books.len(), 1);
+        index = machine.books.len() -% 1;
     }
     lift_book(inout machine, index);
     let mut book = match machine.books.pop() {
@@ -478,7 +503,7 @@ pub fn region_perform(inout machine: M, at: u64, code: u64, ty: u32) {
 }
 
 fn allocate_record(
-    inout machine: M,
+    inout machine.{failed, message, rboxes}: M,
     inout book: Book,
     id: u64,
     value: Val,
@@ -512,14 +537,14 @@ fn allocate_record(
             let index = machine.rboxes.len();
             machine.rboxes.push(Rb {
                 region: id,
-                slot: slot,
-                serial: serial,
-                value: value,
+                slot,
+                serial,
+                value,
                 present: true,
                 generation: 0,
                 vacant: false,
-                base: base,
-                len: len
+                base,
+                len
             });
             return index;
         },
@@ -539,12 +564,12 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
     let mut bounds = bounds_new();
     let cursor = func(in machine, machine.frame.func_index).bounds_at;
     for i in 0..machine.program.op(cursor) {
-        let pair = add(inc(cursor), wrapping_mul(i, BOUND_WORDS));
+        let pair = add(inc(cursor), i *% BOUND_WORDS);
         bounds.set(n32(machine.program.op(pair)), wrapping_u8(machine.program.op(inc(pair))));
     }
     let element = machine.ctx.types.arg(ty, 1);
     let mode = mode_of(
-        inout machine.ctx.types,
+        in machine.ctx.types,
         in machine.ctx.names,
         in machine.ctx.world,
         element,
@@ -568,7 +593,7 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
         let size = if payload == 0 {
             value_layout_size(inout machine, value)
         } else {
-            wrapping_sub(payload, 1)
+            payload -% 1
         };
         if size == NONE64 {
             return unit();
@@ -588,7 +613,7 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
         }
     }
     let raw = if collection {
-        let bytes = wrapping_mul(inc(records), SLOT_ALIGN);
+        let bytes = inc(records) *% SLOT_ALIGN;
         allocate_record(inout machine, inout book, id, unit(), bytes, false, base, count)
     } else {
         base
@@ -676,7 +701,7 @@ fn storage_op(inout machine: M, inout book: Book, code: u64, id: u64, arg: Val) 
         return unit();
     }
     if code == RO_REMOVE {
-        let next = wrapping_add(boxed.generation, GENERATION_STEP);
+        let next = boxed.generation +% GENERATION_STEP;
         if next == 0 {
             fail(inout machine, "region bound exhausted: slot generation exhausted");
             return unit();
@@ -693,9 +718,137 @@ fn storage_op(inout machine: M, inout book: Book, code: u64, id: u64, arg: Val) 
     boxed.value
 }
 
+// The typed value table follows the bounds and external captures.
+const VALUE_TYPE_WORDS: u64 = 2;
+
+fn argument_type(in machine: M, caller: u64, value: u64) -> u32 {
+    let bounds = func(in machine, caller).bounds_at;
+    let captures = add(inc(bounds), machine.program.op(bounds) *% BOUND_WORDS);
+    let entries = add(inc(captures), machine.program.op(captures));
+    for i in 0..machine.program.op(entries) {
+        let pair = add(inc(entries), i *% VALUE_TYPE_WORDS);
+        if machine.program.op(pair) == value {
+            return n32(machine.program.op(inc(pair)));
+        }
+    }
+    NONE32
+}
+
+// A generic constructor may reserve before any element exists. Resolve its
+// type from the suspended direct calls, starting with the innermost one.
+fn sequence_element(inout machine: M, declared: u32) -> u32 {
+    let mut element = declared;
+    let mut depth = machine.stack.len();
+    while depth > 0 {
+        depth = depth -% 1;
+        let frame = stack_at(in machine, depth);
+        if frame.kind == FR_IR && frame.ip > 0 {
+            let block = machine.program.block(frame.block);
+            let index = add(block.i0, frame.ip -% 1);
+            let inst = machine.program.inst(index);
+            let target = u64_at(in machine.aux, index);
+            if inst.op == Op::Call && target != NONE64 {
+                let callee = func(in machine, target);
+                let bounds = callee.bounds_at;
+                let args = inc(inst.a);
+                let types = add(inc(args), machine.program.op(args) *% ARG_WORDS);
+                let count = machine.program.op(bounds);
+                if count == 0 {
+                    return element;
+                }
+                let mut vars = vars_new();
+                let order = site(in machine, index, SITE_GENERIC_ORDER);
+                if order != NONE64 {
+                    let size = add(order, GENERIC_COUNT_OFFSET);
+                    if site_word(in machine, size) != machine.program.op(types) {
+                        return element;
+                    }
+                    for i in 0..site_word(in machine, size) {
+                        let key = n32(site_word(in machine, add(inc(size), i)));
+                        vars.set(key, n32(machine.program.op(add(inc(types), i))));
+                    }
+                } else if count == 1 && machine.program.op(types) == 1 {
+                    vars.set(
+                        n32(machine.program.op(inc(bounds))),
+                        n32(machine.program.op(inc(types)))
+                    );
+                } else {
+                    machine.sequence_keys.clear();
+                    for i in 0..count {
+                        machine
+                            .sequence_keys
+                            .push(n32(machine.program.op(add(inc(bounds), i *% BOUND_WORDS))));
+                    }
+                    for i in 0..machine.program.op(args) {
+                        let value = machine.program.op(inc(add(inc(args), i *% ARG_WORDS)));
+                        let actual = argument_type(in machine, frame.func_index, value);
+                        if actual != NONE32 && i < callee.param_count {
+                            let pattern = param(in machine, add(callee.param_start, i)).ty;
+                            let matched = bind_type_parameters(
+                                inout machine.ctx.types,
+                                pattern,
+                                actual,
+                                in machine.sequence_keys,
+                                0,
+                                count,
+                                inout vars
+                            );
+                        }
+                    }
+                }
+                element = substitute(inout machine.ctx.types, element, in vars);
+            }
+        }
+    }
+    element
+}
+
 fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty: u32) -> Val {
     let arg = val_at(in machine.arg_vals, 0);
     let mark_sym = machine.ctx.world.k.watermark;
+    if code == RO_SEQ {
+        let mut layout = site_word(in machine, add(at, EC_PAYLOAD));
+        let mut element = machine.ctx.types.arg(ty, 1);
+        if layout == 0 {
+            element = sequence_element(inout machine, element);
+            let resolved = layout_of(
+                inout machine.layouts,
+                inout machine.ctx.types,
+                inout machine.ctx.names,
+                in machine.ctx.world,
+                element
+            );
+            match machine.layouts.nodes.try_get(w(resolved)) {
+                Option::Some(node) => {
+                    layout = inc(w(node.size));
+                },
+                Option::None => {},
+            }
+        }
+        if layout == 0 {
+            decline(inout machine, "an unresolved region sequence element layout", NONE32);
+            return unit();
+        }
+        let (stride, alignment) = region_sequence_layout(
+            in machine.ctx.types,
+            in machine.ctx.names,
+            machine.ctx.world.k,
+            element,
+            layout -% 1
+        );
+        if alignment > MAX_REGION_ALIGNMENT {
+            decline(inout machine, "an over-aligned region sequence element", NONE32);
+            return unit();
+        }
+        let value = new_seq(inout machine);
+        let mut sq = sq_at(in machine, value.payload);
+        sq.buffer = machine.region_buffers.len();
+        let mut buffer = empty_buffer(id, stride);
+        buffer.alignment = alignment;
+        machine.region_buffers.push(buffer);
+        let ok = machine.seqs.try_set(value.payload, sq);
+        return value;
+    }
     if code == RO_BOX || code == RO_REF || code == RO_SLICE || code == RO_SLOTS {
         return allocate_storage(inout machine, inout book, id, at, ty);
     }
@@ -715,7 +868,7 @@ fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty
         match book_checkpoint(inout book) {
             Result::Ok(serial) => {
                 let index = machine.rmarks.len();
-                machine.rmarks.push(Rm { region: id, serial: serial, present: true });
+                machine.rmarks.push(Rm { region: id, serial, present: true });
                 return region_handle(inout machine, mark_sym, id, index);
             },
             Result::Err(f) => region_fail(inout machine, "region bound exhausted: ", f, true),
@@ -759,6 +912,262 @@ fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty
     unit()
 }
 
+// The evaluator stores initialized Val cells separately from guest storage.
+// Reservations charge the same Book as boxes but never materialize spare cells.
+pub copy struct RegionBuffer {
+    region: u64,
+    slot: u64,
+    serial: u64,
+    stride: u64,
+    alignment: u64,
+    capacity: u64,
+}
+
+fn empty_buffer(region: u64, stride: u64) -> RegionBuffer {
+    let alignment = if stride < SLOT_ALIGN {
+        stride
+    } else {
+        SLOT_ALIGN
+    };
+    RegionBuffer { region, slot: NONE64, serial: 0, stride, alignment, capacity: 0 }
+}
+
+fn reserve_buffer(
+    inout book: Book,
+    inout buffer.{capacity, serial, slot, stride, alignment}: RegionBuffer,
+    len: u64,
+    extra: u64,
+    exact: bool
+) -> bool {
+    if len > MAX_SEQ_LENGTH || extra > MAX_SEQ_LENGTH -% len {
+        return false;
+    }
+    let required = add(len, extra);
+    if required <= buffer.capacity {
+        return true;
+    }
+    if buffer.stride == 0 {
+        buffer.capacity = required;
+        return true;
+    }
+    let doubled = buffer.capacity *% GROWTH_FACTOR;
+    let next = if !exact && doubled > required {
+        doubled
+    } else {
+        required
+    };
+    // Both stride (layout size) and capacity are at most u32::MAX.
+    if next > MAX_SEQ_LENGTH {
+        return false;
+    }
+    let bytes = (next -% buffer.capacity) *% buffer.stride;
+    if buffer.slot == NONE64 {
+        let alignment = buffer.alignment;
+        let mut placed = book_alloc(inout book, bytes, alignment, KIND_BYTES, 0, false, 0, 0);
+        match placed {
+            Placed::Need { cap, align } => {
+                placed = book_alloc(
+                    inout book,
+                    bytes,
+                    alignment,
+                    KIND_BYTES,
+                    0,
+                    false,
+                    REGION_CHUNK_BASE,
+                    cap
+                );
+            },
+            _ => {},
+        }
+        match placed {
+            Placed::Done { slot, serial, addr, pending } => {
+                buffer.slot = slot;
+                buffer.serial = serial;
+            },
+            _ => return false,
+        }
+    } else {
+        match book_extend(inout book, buffer.slot, buffer.serial, bytes, 0, 0) {
+            Extended::InPlace { dst } => {},
+            Extended::Relocated { slot, serial, src, dst, old_len, pending } => {
+                buffer.slot = slot;
+                buffer.serial = serial;
+            },
+            _ => return false,
+        }
+    }
+    buffer.capacity = next;
+    true
+}
+
+pub fn reserve_region(inout machine: M, id: u64, extra: u64, exact: bool, fallible: bool) -> bool {
+    let sq = sq_at(in machine, id);
+    if sq.buffer == NONE64 {
+        return true;
+    }
+    let mut buffer = match machine.region_buffers.try_get(sq.buffer) {
+        Option::Some(b) => b,
+        Option::None => {
+            fail(inout machine, UNKNOWN_HANDLE);
+            return false;
+        },
+    };
+    let index = book_of(in machine, buffer.region);
+    if index == NONE64 {
+        fail(inout machine, STALE_HANDLE);
+        return false;
+    }
+    lift_book(inout machine, index);
+    let mut book = match machine.books.pop() {
+        Option::Some(b) => b,
+        Option::None => {
+            fail(inout machine, UNKNOWN_HANDLE);
+            return false;
+        },
+    };
+    let success = reserve_buffer(inout book, inout buffer, sq.len, extra, exact);
+    machine.books.push(sink book);
+    if success {
+        let ok = machine.region_buffers.try_set(sq.buffer, buffer);
+    } else if !fallible {
+        fail(inout machine, "region bound exhausted: sequence growth");
+    }
+    success
+}
+
+test {
+    fn test_region_seq_tip_and_failure() -> bool {
+        let mut book = region_book(24);
+        let mut a = empty_buffer(1, 4);
+        for i in 0..4 {
+            if !reserve_buffer(inout book, inout a, i, 1, false) {
+                return false;
+            }
+        }
+        let serial = a.serial;
+        book_stats(in book).used == 16
+            && !reserve_buffer(inout book, inout a, 4, 1, false)
+            && !reserve_buffer(inout book, inout a, 4, NONE64, true)
+            && a.capacity == 4
+            && book_stats(in book).used == 16
+            && reserve_buffer(inout book, inout a, 4, 2, true)
+            && a.serial == serial
+            && book_stats(in book).used == 24
+            && book_stats(in book).tracked == 1
+    }
+
+    fn test_region_seq_interleaved_growth() -> bool {
+        let mut book = region_book(64);
+        let mut a = empty_buffer(1, 4);
+        let mut b = empty_buffer(1, 4);
+        reserve_buffer(inout book, inout a, 0, 4, true)
+            && reserve_buffer(inout book, inout b, 0, 4, true)
+            && book_stats(in book).used == 32
+            && reserve_buffer(inout book, inout a, 4, 1, false)
+            && book_stats(in book).used == 64
+            && book_stats(in book).tracked == 3
+            && reserve_buffer(inout book, inout a, 0, 8, false)
+            && book_stats(in book).used == 64
+    }
+
+    fn test_region_seq_alignment_and_zero_stride() -> bool {
+        let mut book = region_book(16);
+        let mut a = empty_buffer(1, 1);
+        let mut b = empty_buffer(1, 8);
+        let mut z = empty_buffer(1, 0);
+        reserve_buffer(inout book, inout a, 0, 1, false)
+            && book_stats(in book).used == 1
+            && reserve_buffer(inout book, inout z, 0, MAX_SEQ_LENGTH, true)
+            && !reserve_buffer(inout book, inout z, MAX_SEQ_LENGTH, 1, false)
+            && reserve_buffer(inout book, inout a, 1, 1, false)
+            && book_stats(in book).tracked == 1
+            && reserve_buffer(inout book, inout b, 0, 1, true)
+            && book_stats(in book).used == 16
+    }
+
+    fn test_region_seq_one_byte_short() -> bool {
+        let mut book = region_book(63);
+        let mut a = empty_buffer(1, 4);
+        let mut b = empty_buffer(1, 4);
+        if !reserve_buffer(inout book, inout a, 0, 4, true)
+            || !reserve_buffer(inout book, inout b, 0, 4, true)
+        {
+            return false;
+        }
+        let serial = book.next_serial;
+        !reserve_buffer(inout book, inout a, 4, 1, false)
+            && book.next_serial == serial
+            && book_stats(in book).used == 32
+            && book_stats(in book).tracked == 2
+            && a.capacity == 4
+            && reserve_buffer(inout book, inout b, 4, 1, false)
+            && book_stats(in book).used == 48
+            && book_stats(in book).tracked == 2
+    }
+
+    fn test_region_seq_metadata_limits() -> bool {
+        let mut book = region_book(64);
+        let mut a = empty_buffer(1, 4);
+        let mut b = empty_buffer(1, 4);
+        book.cfg.max_allocations = 1;
+        if !reserve_buffer(inout book, inout a, 0, 1, true)
+            || reserve_buffer(inout book, inout b, 0, 1, true)
+        {
+            return false;
+        }
+        book.cfg.max_allocations = REGION_MAX_ALLOCATIONS;
+        book.next_serial = NONE64 -% 1;
+        let mut c = empty_buffer(1, 4);
+        reserve_buffer(inout book, inout a, 1, 1, false)
+            && book.next_serial == NONE64 -% 1
+            && reserve_buffer(inout book, inout c, 0, 1, true)
+            && book.next_serial == NONE64
+            && !reserve_buffer(inout book, inout b, 0, 1, true)
+            && !reserve_buffer(inout book, inout a, 2, 1, true)
+            && reserve_buffer(inout book, inout c, 1, 1, false)
+            && book_stats(in book).used == 16
+            && book_stats(in book).tracked == 2
+    }
+
+    fn test_region_seq_wide_alignment() -> bool {
+        let mut book = region_book(32);
+        let mut byte = empty_buffer(1, 1);
+        let mut wide = empty_buffer(1, 16);
+        wide.alignment = wide.stride;
+        reserve_buffer(inout book, inout byte, 0, 1, false)
+            && reserve_buffer(inout book, inout wide, 0, 1, false)
+            && book_stats(in book).used == 32
+    }
+
+    // Simulate rejection of the first backing request independently of
+    // the logical record limit, then compare a retry with a clean book.
+    fn test_region_seq_backing_failure() -> bool {
+        let mut book = region_book(64);
+        let mut control = region_book(64);
+        let mut a = empty_buffer(1, 8);
+        let mut b = empty_buffer(1, 8);
+        let budget = book.cfg.max_reserved;
+        book.cfg.max_reserved = 0;
+        if reserve_buffer(inout book, inout a, 0, 4, true)
+            || book_stats(in book).used != 0
+            || book_stats(in book).reserved != 0
+            || book_stats(in book).tracked != 0
+            || a.capacity != 0
+            || a.slot != NONE64
+        {
+            return false;
+        }
+        book.cfg.max_reserved = budget;
+        reserve_buffer(inout book, inout a, 0, 4, true)
+            && reserve_buffer(inout control, inout b, 0, 4, true)
+            && a.serial == b.serial
+            && a.slot == b.slot
+            && a.capacity == b.capacity
+            && book_stats(in book).used == book_stats(in control).used
+            && book_stats(in book).reserved == book_stats(in control).reserved
+    }
+}
+
 // ----- region payload layouts ----------------------------------------------------
 
 // `eval::value_type`: the type of a region payload whose call type does not
@@ -800,7 +1209,7 @@ fn value_type(inout machine: M, value: Val, depth: u64) -> u32 {
         return machine.ctx.types.named0(known.string);
     } else if value.tag == T_TUPLE {
         let aggregate = agg(in machine, value);
-        let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout machine.ctx.types.work.ids);
         for i in 0..aggregate.kid_count {
             let item = value_type(
                 inout machine,
@@ -812,7 +1221,9 @@ fn value_type(inout machine: M, value: Val, depth: u64) -> u32 {
             }
             items.push(item);
         }
-        return machine.ctx.types.tuple(in items);
+        let ty = machine.ctx.types.tuple(in items);
+        return_vector[u32](inout machine.ctx.types.work.ids, sink items);
+        return ty;
     } else if value.tag == T_DATA {
         return data_type(inout machine, value, depth);
     }
@@ -845,10 +1256,8 @@ fn data_type(inout machine: M, value: Val, depth: u64) -> u32 {
     let adt = machine.ctx.world.adt(n32(adt_index));
     let variant = machine.ctx.world.variant(variant_index);
     // Per generic: its bound type id, or NONE32.
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for g in 0..w(adt.gn) {
-        bound.push(NONE32);
-    }
+    let mut bound = ChunkSeq::with_capacity[u32](w(adt.gn));
+    bound.resize(w(adt.gn), NONE32);
     for f in 0..w(variant.fc) {
         let field = machine.ctx.world.field(add(w(variant.fa), f));
         let at = field_index(in machine, aggregate, field.name);
@@ -863,18 +1272,13 @@ fn data_type(inout machine: M, value: Val, depth: u64) -> u32 {
             }
         }
     }
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for g in 0..w(adt.gn) {
-        let found = u32_at(in bound, g);
-        args.push(
-            if found == NONE32 {
-                machine.ctx.types.named0(machine.ctx.world.k.u64_)
-            } else {
-                found
-            }
-        );
+        if u32_at(in bound, g) == NONE32 {
+            let fallback = machine.ctx.types.named0(machine.ctx.world.k.u64_);
+            let ok = bound.try_set(g, fallback);
+        }
     }
-    machine.ctx.types.named(adt.name, in args)
+    machine.ctx.types.named(adt.name, in bound)
 }
 
 // `eval::bind_generics`: binds the generics of `adt` that `actual`

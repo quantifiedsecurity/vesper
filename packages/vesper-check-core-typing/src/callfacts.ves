@@ -18,7 +18,7 @@
 // pass computes every function's summary once, in name order, before the
 // first walk (`all_ranges`).
 
-use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/check-data::util::{add, n32, u32_at, w, take_vector, return_vector};
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::world::{constructor};
 use self::exprs::{Ck, Ex, fn_index};
@@ -114,6 +114,7 @@ copy struct Sc {
 // The summaries, and each function's body (by `fns` index, NONE32 for
 // none).
 struct Sm {
+    buffers: ChunkSeq[ChunkSeq[u32]],
     memo: ChunkSeq[CallRange],
     bodies: ChunkSeq[u32],
 }
@@ -127,7 +128,7 @@ fn unknown() -> Val {
 }
 
 fn range(lo: V, hi: V) -> Val {
-    Val { tag: VAL_RANGE, lo: lo, hi: hi }
+    Val { tag: VAL_RANGE, lo, hi }
 }
 
 fn unseen() -> CallRange {
@@ -181,10 +182,10 @@ fn clamp(v: Val, b: B) -> Val {
     if v_le(lo, hi) { range(lo, hi) } else { never() }
 }
 
-fn find(in scope: ChunkSeq[Sc], name: u32) -> u64 {
+fn find(in scope: Slice[Sc], name: u32) -> u64 {
     let mut i = scope.len();
     for step in 0..scope.len() {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match scope.try_get(i) {
             Option::Some(s) => {
                 if s.name == name {
@@ -198,7 +199,7 @@ fn find(in scope: ChunkSeq[Sc], name: u32) -> u64 {
 }
 
 fn push_name(inout scope: ChunkSeq[Sc], name: u32, b: B) {
-    scope.push(Sc { name: name, has: b.has, lo: b.lo, hi: b.hi });
+    scope.push(Sc { name, has: b.has, lo: b.lo, hi: b.hi });
 }
 
 fn pattern_names(in ck: Ck, pat: u32, inout r#out: ChunkSeq[u32]) {
@@ -232,11 +233,7 @@ fn is_constructor(in ck: Ck, callee: Ex) -> bool {
     if callee.y == NONE32 {
         return false;
     }
-    let qualifier = if callee.y == 0 {
-        NONE32
-    } else {
-        wrapping_sub(callee.y, 1)
-    };
+    let qualifier = if callee.y == 0 { NONE32 } else { callee.y -% 1 };
     constructor(in ck.ctx.world, qualifier, callee.z) != NONE64
 }
 
@@ -271,7 +268,11 @@ pub fn call_bounds(in ck: Ck, callee: Ex) -> B {
 
 // Every function's summary, by `fns` index.
 pub fn all_ranges(in ck: Ck) -> ChunkSeq[CallRange] {
-    let mut sm = Sm { memo: ChunkSeq::new[CallRange](), bodies: ChunkSeq::new[u32]() };
+    let mut sm = Sm {
+        memo: ChunkSeq::new[CallRange](),
+        bodies: ChunkSeq::new[u32](),
+        buffers: ChunkSeq::new[ChunkSeq[u32]]()
+    };
     for i in 0..ck.fns.len() {
         sm.memo.push(unseen());
         sm.bodies.push(NONE32);
@@ -293,7 +294,7 @@ pub fn all_ranges(in ck: Ck) -> ChunkSeq[CallRange] {
     r#out
 }
 
-fn set_memo(inout sm: Sm, f: u32, r: CallRange) {
+fn set_memo(inout sm.{memo}: Sm, f: u32, r: CallRange) {
     let _ok = sm.memo.try_set(w(f), r);
 }
 
@@ -321,8 +322,8 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
         return no_bounds();
     }
     set_memo(inout sm, f, CallRange { state: RANGE_PENDING, lo: v_zero(), hi: v_zero() });
-    let mut written = ChunkSeq::new[u32]();
-    written_names(in ck, body, inout written);
+    let mut written = take_vector[u32](inout sm.buffers);
+    written_names(in ck, body, inout written, inout sm.buffers);
     let mut scope = ChunkSeq::new[Sc]();
     for j in 0..w(sig.param_count) {
         match ck.params.try_get(add(w(sig.param_start), j)) {
@@ -335,9 +336,9 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
     // value is unbounded gives no summary. Its value is taken with only
     // the parameters in scope, and only names no pattern of the body
     // rebinds keep their bounds there.
-    let mut bound = ChunkSeq::new[u32]();
-    let mut returns = ChunkSeq::new[u32]();
-    collect_returns(in ck, body, inout bound, inout returns);
+    let mut bound = take_vector[u32](inout sm.buffers);
+    let mut returns = take_vector[u32](inout sm.buffers);
+    collect_returns(in ck, body, inout bound, inout returns, inout sm.buffers);
     for i in 0..bound.len() {
         push_name(inout scope, u32_at(in bound, i), no_bounds());
     }
@@ -350,6 +351,9 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
         };
         value = join(value, v);
     }
+    return_vector[u32](inout sm.buffers, sink bound);
+    return_vector[u32](inout sm.buffers, sink returns);
+    return_vector[u32](inout sm.buffers, sink written);
     let r#out = val_bounds(clamp(value, result));
     if r#out.has {
         set_memo(inout sm, f, CallRange { state: RANGE_SOME, lo: r#out.lo, hi: r#out.hi });
@@ -362,7 +366,13 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
 // The `return`s of a body (NONE32 for a bare one) and the names its
 // patterns bind (`let`, `match` arms, `for`, closure parameters, handler
 // state and clauses).
-fn collect_returns(in ck: Ck, id: u32, inout bound: ChunkSeq[u32], inout returns: ChunkSeq[u32]) {
+fn collect_returns(
+    in ck: Ck,
+    id: u32,
+    inout bound: ChunkSeq[u32],
+    inout returns: ChunkSeq[u32],
+    inout buffers: ChunkSeq[ChunkSeq[u32]]
+) {
     if id == NONE32 {
         return;
     }
@@ -409,11 +419,12 @@ fn collect_returns(in ck: Ck, id: u32, inout bound: ChunkSeq[u32], inout returns
             }
         }
     }
-    let mut kids = ChunkSeq::new[u32]();
+    let mut kids = take_vector[u32](inout buffers);
     children(in ck, e, inout kids);
     for i in 0..kids.len() {
-        collect_returns(in ck, u32_at(in kids, i), inout bound, inout returns);
+        collect_returns(in ck, u32_at(in kids, i), inout bound, inout returns, inout buffers);
     }
+    return_vector[u32](inout buffers, sink kids);
 }
 
 // Whether a call of the name row `callee` takes its argument `i` by value:
@@ -441,7 +452,12 @@ fn by_value(in ck: Ck, callee: Ex, i: u64) -> bool {
 // `written_names`: names assigned anywhere in the body (closures included)
 // or that a call may write: an argument it lends `inout` or passes to a
 // callee not known to take it by value, and a method receiver.
-fn written_names(in ck: Ck, id: u32, inout r#out: ChunkSeq[u32]) {
+fn written_names(
+    in ck: Ck,
+    id: u32,
+    inout r#out: ChunkSeq[u32],
+    inout buffers: ChunkSeq[ChunkSeq[u32]]
+) {
     if id == NONE32 {
         return;
     }
@@ -469,11 +485,12 @@ fn written_names(in ck: Ck, id: u32, inout r#out: ChunkSeq[u32]) {
             }
         }
     }
-    let mut kids = ChunkSeq::new[u32]();
+    let mut kids = take_vector[u32](inout buffers);
     children(in ck, e, inout kids);
     for i in 0..kids.len() {
-        written_names(in ck, u32_at(in kids, i), inout r#out);
+        written_names(in ck, u32_at(in kids, i), inout r#out, inout buffers);
     }
+    return_vector[u32](inout buffers, sink kids);
 }
 
 // `Summary::value`.
@@ -493,7 +510,7 @@ fn value_of(
         return range(v, v);
     }
     if e.kind == E_NAME {
-        return match scope.try_get(find(in scope, e.x)) {
+        return match scope.try_get(find(in scope.as_slice(), e.x)) {
             Option::Some(s) => {
                 if !s.has {
                     unknown()
@@ -533,11 +550,12 @@ fn value_of(
         for i in 0..w(e.n) {
             let arm = arm_at(in ck, e, i);
             let mark = scope.len();
-            let mut names = ChunkSeq::new[u32]();
+            let mut names = take_vector[u32](inout sm.buffers);
             pattern_names(in ck, arm.pat, inout names);
             for j in 0..names.len() {
                 push_name(inout scope, u32_at(in names, j), no_bounds());
             }
+            return_vector[u32](inout sm.buffers, sink names);
             let v = value_of(in ck, inout sm, in written, inout scope, arm.body);
             scope.truncate(mark);
             acc = join(acc, v);
@@ -604,11 +622,12 @@ fn block_value(
                     b = c;
                 }
             }
-            let mut names = ChunkSeq::new[u32]();
+            let mut names = take_vector[u32](inout sm.buffers);
             pattern_names(in ck, s.pat, inout names);
             for j in 0..names.len() {
                 push_name(inout scope, u32_at(in names, j), if simple { b } else { no_bounds() });
             }
+            return_vector[u32](inout sm.buffers, sink names);
         }
     }
     if e.x == NONE32 {
@@ -625,7 +644,7 @@ fn call_value(
     e: Ex
 ) -> Val {
     let callee = ck.ex(e.x);
-    if callee.kind != E_NAME || find(in scope, callee.x) != NONE64 {
+    if callee.kind != E_NAME || find(in scope.as_slice(), callee.x) != NONE64 {
         return unknown();
     }
     let f = user_function(in ck, callee);
@@ -736,7 +755,7 @@ fn refine(
     if name == NONE32 || contains(in written, name) {
         return;
     }
-    let s = match scope.try_get(find(in scope, name)) {
+    let s = match scope.try_get(find(in scope.as_slice(), name)) {
         Option::Some(s) => s,
         Option::None => return,
     };

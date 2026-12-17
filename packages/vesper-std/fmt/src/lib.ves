@@ -9,6 +9,29 @@ pub copy enum ParseIntError {
     OutOfRange
 }
 
+// Only the significant digits recurse (at most 64 for a u64). Write
+// padding directly at the most-significant digit, even for wide fields.
+fn push_digits(inout s: String, x: u64, radix: u64, width: u64) {
+    let (q, r) = div_rem(x, radix);
+    let left = if width == 0 { 0 } else { width -% 1 };
+    if q != 0 {
+        push_digits(inout s, q, radix, left);
+    } else {
+        for _i in 0..left {
+            let _ = s.push_char(widen_u32(ASCII_ZERO));
+        }
+    }
+    let _ = s.push_char(widen_u32(digit(r)));
+}
+
+// The String counterpart of write_u64_radix, sharing the byte
+// formatter's radix checks and digit mapping.
+pub fn append_radix(inout s: String, x: u64, radix: u64, width: u64) {
+    if radix >= MIN_RADIX && radix <= MAX_RADIX {
+        push_digits(inout s, x, radix, width);
+    }
+}
+
 const MIN_RADIX: u64 = 2;
 const MAX_RADIX: u64 = 36;
 
@@ -37,9 +60,9 @@ fn byte_or_zero(in s: Slice[u8], i: u64) -> u8 {
 // The ASCII digit for `d` (0..=35): `0`-`9`, then `a`-`z`.
 fn digit(d: u64) -> u8 {
     if d < 10 {
-        wrapping_add(ASCII_ZERO, wrapping_u8(d))
+        ASCII_ZERO +% wrapping_u8(d)
     } else {
-        wrapping_add(ASCII_LOWER_A, wrapping_u8(wrapping_sub(d, 10)))
+        ASCII_LOWER_A +% wrapping_u8(d -% 10)
     }
 }
 
@@ -47,11 +70,11 @@ fn digit(d: u64) -> u8 {
 // Letters of either case count from 10.
 fn digit_value(b: u8, radix: u64) -> u64 {
     let value = if b >= ASCII_ZERO && b <= ASCII_NINE {
-        widen_u64(wrapping_sub(b, ASCII_ZERO))
+        widen_u64(b -% ASCII_ZERO)
     } else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z {
-        wrapping_add(widen_u64(wrapping_sub(b, ASCII_LOWER_A)), 10)
+        widen_u64(b -% ASCII_LOWER_A) +% 10
     } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z {
-        wrapping_add(widen_u64(wrapping_sub(b, ASCII_UPPER_A)), 10)
+        widen_u64(b -% ASCII_UPPER_A) +% 10
     } else {
         radix
     };
@@ -79,7 +102,7 @@ fn reverse_tail(inout r#out: ChunkSeq[u8], from: u64) {
         if back <= front {
             break;
         }
-        back = wrapping_sub(back, 1);
+        back = back -% 1;
         if back <= front {
             break;
         }
@@ -87,7 +110,7 @@ fn reverse_tail(inout r#out: ChunkSeq[u8], from: u64) {
         let back_byte = byte_or_zero(in r#out.as_slice(), back);
         r#out.try_set(front, back_byte);
         r#out.try_set(back, front_byte);
-        front = wrapping_add(front, 1);
+        front = front +% 1;
     }
 }
 
@@ -106,7 +129,7 @@ pub fn write_u64_radix(inout r#out: ChunkSeq[u8], x: u64, radix: u64, min_digits
         let (quotient, remainder) = div_rem(rest, radix);
         r#out.push(digit(remainder));
         rest = quotient;
-        digits_written = wrapping_add(digits_written, 1);
+        digits_written = digits_written +% 1;
         if rest == 0 && digits_written >= min_digits {
             break;
         }
@@ -125,7 +148,7 @@ pub fn write_i64(inout r#out: ChunkSeq[u8], x: i64) {
         r#out.push(ASCII_MINUS);
         // `-(x + 1) + 1` in `u64`: the two's complement magnitude, exact for
         // `i64::MIN` as well.
-        let magnitude = wrapping_add(wrapping_u64(wrapping_sub(0, wrapping_add(x, 1))), 1);
+        let magnitude = wrapping_u64(0 -% (x +% 1)) +% 1;
         write_u64(inout r#out, magnitude);
     } else {
         write_u64(inout r#out, wrapping_u64(x));
@@ -162,7 +185,7 @@ pub fn parse_u64_radix(in s: Slice[u8], radix: u64) -> Result[u64, ParseIntError
     if radix < MIN_RADIX || radix > MAX_RADIX {
         return Result::Err(ParseIntError::InvalidDigit);
     }
-    if s.len() == 0 {
+    if s.is_empty() {
         return Result::Err(ParseIntError::EmptyInput);
     }
     // Above this, one more digit overflows whatever it is.
@@ -176,8 +199,8 @@ pub fn parse_u64_radix(in s: Slice[u8], radix: u64) -> Result[u64, ParseIntError
         if value > max_before_scaling {
             return Result::Err(ParseIntError::OutOfRange);
         }
-        let scaled = wrapping_mul(value, radix);
-        let next = wrapping_add(scaled, d);
+        let scaled = value *% radix;
+        let next = scaled +% d;
         if next < scaled {
             return Result::Err(ParseIntError::OutOfRange);
         }
@@ -216,13 +239,13 @@ pub fn parse_i64(in s: Slice[u8]) -> Result[i64, ParseIntError] {
         if d >= 10 {
             return Result::Err(ParseIntError::InvalidDigit);
         }
-        if magnitude > wrapping_sub(bound, d) / 10 {
+        if magnitude > (bound -% d) / 10 {
             return Result::Err(ParseIntError::OutOfRange);
         }
-        magnitude = wrapping_add(wrapping_mul(magnitude, 10), d);
+        magnitude = (magnitude *% 10) +% d;
     }
     if negative {
-        Result::Ok(wrapping_sub(0, wrapping_i64(magnitude)))
+        Result::Ok(0 -% wrapping_i64(magnitude))
     } else {
         Result::Ok(wrapping_i64(magnitude))
     }
@@ -233,7 +256,7 @@ pub fn parse_i64(in s: Slice[u8]) -> Result[i64, ParseIntError] {
 pub fn fnv1a64(in s: Slice[u8]) -> u64 {
     let mut h = FNV1A64_OFFSET;
     for b in s {
-        h = wrapping_mul(h ^ widen_u64(b), FNV1A64_PRIME);
+        h = (h ^ widen_u64(b)) *% FNV1A64_PRIME;
     }
     h
 }

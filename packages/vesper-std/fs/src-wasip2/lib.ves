@@ -93,7 +93,7 @@ pub fn raise_io[T](word: u64) -> T eff [Fail[IoError]] {
 
 pub fn raise_kind[T](kind: u32) -> T eff [Fail[IoError]] {
     Fail::raise(IoError {
-        kind: kind,
+        kind,
         os: 0,
     })
 }
@@ -192,7 +192,7 @@ fn read_opened_limit(
             if at >= limit {
                 break;
             }
-            let room = wrapping_sub(limit, at);
+            let room = limit -% at;
             let step: u64 = if room < 4096 { room } else { 4096 };
             let m = StdFs::vstd_fs_read(inout f, inout more[0..step], inout err);
             if m == 0 || err != 0 {
@@ -226,21 +226,17 @@ pub fn open_reader(in path: Slice[u8]) -> Reader eff [Ffi[StdFs], Fail[IoError]]
 
 // The next `max` bytes of the file, fewer only at its end, in `buf` (which
 // is resized to what was read and reused): how many, 0 at the end.
-pub fn read_chunk(
-    inout reader: Reader,
-    inout buf: ChunkSeq[u8],
-    max: u64
-) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
-    let left = wrapping_sub(reader.data.len(), reader.at);
+pub fn read_chunk(inout reader: Reader, inout buf: ChunkSeq[u8], max: u64) -> u64 {
+    let left = reader.data.len() -% reader.at;
     let n = if left < max { left } else { max };
     buf.resize(0, 0);
-    buf.extend(in reader.data[reader.at..wrapping_add(reader.at, n)]);
-    reader.at = wrapping_add(reader.at, n);
+    buf.extend(in reader.data[reader.at..reader.at +% n]);
+    reader.at = reader.at +% n;
     n
 }
 
 // Release the reader.
-pub fn close_reader(sink reader: Reader) eff [Ffi[StdFs]] {
+pub fn close_reader(sink reader: Reader) {
     let Reader { data: _, at: _ } = reader;
 }
 
@@ -328,14 +324,14 @@ fn push_hex(inout r#out: ChunkSeq[u8], n: u64) {
     loop {
         let d = wrapping_u8(wrapping_shr_u64(n, wrapping_u32(shift)) & 15);
         if d < 10 {
-            r#out.push(wrapping_add(d, 48));
+            r#out.push(d +% 48);
         } else {
-            r#out.push(wrapping_add(d, 87));
+            r#out.push(d +% 87);
         }
         if shift == 0 {
             break;
         }
-        shift = wrapping_sub(shift, 4);
+        shift = shift -% 4;
     }
 }
 
@@ -387,7 +383,7 @@ fn replace_path_inner(
         temp.truncate(prefix);
         push_hex(inout temp, StdFs::vstd_fs_unique());
         temp.extend(in ".tmp".as_bytes());
-        attempts = wrapping_add(attempts, 1);
+        attempts = attempts +% 1;
         err = 0;
         match StdFs::vstd_fs_open(in temp.as_slice(), mode_create_new(), inout err) {
             Option::Some(file) => break file,
@@ -492,8 +488,8 @@ pub fn read_nofollow_limit(
         ChunkSeq::new[u8]()
     };
     Opened {
-        bytes: bytes,
-        id: id,
+        bytes,
+        id,
     }
 }
 
@@ -532,7 +528,7 @@ pub fn remove_staged(in path: Slice[u8]) eff [Ffi[StdFs]] {
     let _ = StdFs::vstd_fs_remove_file(in path, inout err);
 }
 
-pub fn process_id() -> u32 eff [Ffi[StdFs]] {
+pub fn process_id() -> u32 {
     0
 }
 
@@ -595,10 +591,10 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     }
     StdFs::vstd_fs_dir_close(sink d);
 
-    let needs_slash = if path.len() == 0 {
+    let needs_slash = if path.is_empty() {
         false
     } else {
-        match path.try_get(wrapping_sub(path.len(), 1)) {
+        match path.try_get(path.len() -% 1) {
             Option::Some(b) => b != SLASH_BYTE,
             Option::None => false,
         }
@@ -644,7 +640,7 @@ pub fn create_dir_mode(in path: Str, mode: u32) eff [Ffi[StdFs], Fail[IoError]] 
 }
 
 // WASI 0.2 cannot set permission bits: `unsupported()`.
-pub fn set_permissions(in path: Str, mode: u32) eff [Ffi[StdFs], Fail[IoError]] {
+pub fn set_permissions(in path: Str, mode: u32) eff [Fail[IoError]] {
     let _ = path.len();
     let _ = mode;
     raise_kind(unsupported())
@@ -681,7 +677,7 @@ pub fn copy(in from: Str, in to: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
         if StdFs::vstd_fs_write(inout dst, in buf[0..n], inout err) != 0 {
             break;
         }
-        total = wrapping_add(total, n);
+        total = total +% n;
     }
     StdFs::vstd_fs_close(sink dst);
     StdFs::vstd_fs_close(sink src);
@@ -748,7 +744,7 @@ pub fn symlink_metadata_path(in path: Slice[u8]) -> Metadata eff [Ffi[StdFs], Fa
 // root), symbolic links left as they are. A relative path is rooted at `/`
 // (the guest knows no working directory), so two spellings of one directory
 // compare equal, which is all the package loader uses it for.
-pub fn canonicalize(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+pub fn canonicalize(in path: Str) -> ChunkSeq[u8] {
     canonicalize_path(in path.as_bytes())
 }
 
@@ -758,53 +754,50 @@ const DOT: u8 = 46;
 // The byte of `path` at `i`, or 0 past its end (a total read: `path[i]` would
 // add a bounds `Fail` to the caller's effect row).
 fn path_byte(in path: Slice[u8], i: u64) -> u8 {
-    match path.try_get(i) {
-        Option::Some(byte) => byte,
-        Option::None => 0,
-    }
+    path.try_get(i).unwrap_or(0)
 }
 
-pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] {
     let n = path.len();
     // The kept components, as start and end offsets into `path`.
     let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(n, 1) {
+    for i in 0..(n +% 1) {
         let at_end = i == n;
         if !at_end && path_byte(in path, i) != SLASH {
             continue;
         }
-        let len = wrapping_sub(i, start);
+        let len = i -% start;
         let first: u8 = if len > 0 {
             path_byte(in path, start)
         } else {
             0
         };
         let second: u8 = if len > 1 {
-            path_byte(in path, wrapping_add(start, 1))
+            path_byte(in path, start +% 1)
         } else {
             0
         };
         if len == 2 && first == DOT && second == DOT {
-            if kept.len() != 0 {
-                kept.truncate(wrapping_sub(kept.len(), 2));
+            if !kept.is_empty() {
+                kept.truncate(kept.len() -% 2);
             }
         } else if len != 0 && !(len == 1 && first == DOT) {
             kept.push(start);
             kept.push(i);
         }
-        start = wrapping_add(i, 1);
+        start = i +% 1;
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut k: u64 = 0;
     for _ in 0..kept.len() / 2 {
         let a = kept.try_get(k).unwrap_or(0);
-        let b = kept.try_get(wrapping_add(k, 1)).unwrap_or(0);
+        let b = kept.try_get(k +% 1).unwrap_or(0);
         r#out.push(SLASH);
         r#out.extend(in path[a..b]);
-        k = wrapping_add(k, 2);
+        k = k +% 2;
     }
-    if r#out.len() == 0 {
+    if r#out.is_empty() {
         r#out.push(SLASH);
     }
     r#out
@@ -878,7 +871,7 @@ const NOT_FOUND_MESSAGE: Str = "No such file or directory";
 // message for an OS error, so it is the kind's text (`entity not found`),
 // except for a missing path, which reads as Linux's message; it is followed
 // by ` (os error <n>)` when there is an OS error.
-pub fn error_text(e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+pub fn error_text(e: IoError) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if e.os == OS_NOT_FOUND {
         r#out.extend(in NOT_FOUND_MESSAGE.as_bytes());
@@ -891,29 +884,25 @@ pub fn error_text(e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     r#out
 }
 
+const DECIMAL_RADIX: u64 = 10;
+const DECIMAL_ZERO: u64 = 48;
+
+fn append_error_number(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_RADIX {
+        append_error_number(inout r#out, n / DECIMAL_RADIX);
+    }
+    r#out.push(wrapping_u8(DECIMAL_ZERO +% (n % DECIMAL_RADIX)));
+}
+
 // ` (os error <n>)`, with the number as Rust's `i32`.
 fn os_error_suffix(inout r#out: ChunkSeq[u8], os: u32) {
     r#out.extend(in " (os error ".as_bytes());
     let mut n = widen_u64(os);
     if os >= 2147483648 {
         r#out.push(45);
-        n = wrapping_sub(4294967296, n);
+        n = 4294967296 -% n;
     }
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    loop {
-        digits.push(wrapping_u8(wrapping_add(48, n % 10)));
-        n = n / 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let len = digits.len();
-    for i in 0..len {
-        match digits.try_get(wrapping_sub(wrapping_sub(len, 1), i)) {
-            Option::Some(d) => r#out.push(d),
-            Option::None => (),
-        }
-    }
+    append_error_number(inout r#out, n);
     r#out.push(41);
 }
 

@@ -59,11 +59,11 @@ fn word(in b: Slice[u8], inout r: Rd) -> u64 {
         Option::Some(x) => x,
         Option::None => 0,
     };
-    r.pos = wrapping_add(r.pos, WORD_BYTES);
+    r.pos = r.pos +% WORD_BYTES;
     x
 }
 
-fn g64(in v: ChunkSeq[u64], i: u64) -> u64 {
+fn g64(in v: Slice[u64], i: u64) -> u64 {
     match v.try_get(i) {
         Option::Some(x) => x,
         Option::None => 0,
@@ -79,7 +79,7 @@ fn bt(in b: Slice[u8], i: u64) -> u8 {
 
 fn same(in b: Slice[u8], x: u64, y: u64, n: u64) -> bool {
     for i in 0..n {
-        if bt(in b, wrapping_add(x, i)) != bt(in b, wrapping_add(y, i)) {
+        if bt(in b, x +% i) != bt(in b, y +% i) {
             return false;
         }
     }
@@ -104,8 +104,8 @@ fn cancel(inout tokens: ChunkSeq[u8], k: u64) {
 }
 
 fn swap_out(inout v: ChunkSeq[u64], i: u64) {
-    let last = wrapping_sub(v.len(), 1);
-    let _ = v.try_set(i, g64(in v, last));
+    let last = v.len() -% 1;
+    let _ = v.try_set(i, g64(in v.as_slice(), last));
     v.truncate(last);
 }
 
@@ -126,8 +126,8 @@ struct Debouncer {
 
 fn debouncer(delay: u64, max: u64) -> Debouncer {
     Debouncer {
-        delay: delay,
-        max: max,
+        delay,
+        max,
         u_at: ChunkSeq::new[u64](),
         u_len: ChunkSeq::new[u64](),
         generation: ChunkSeq::new[u64](),
@@ -141,14 +141,19 @@ fn debouncer(delay: u64, max: u64) -> Debouncer {
 
 fn entry(in d: Debouncer, in b: Slice[u8], at: u64, len: u64) -> u64 {
     for i in 0..d.u_at.len() {
-        if g64(in d.u_len, i) == len && same(in b, g64(in d.u_at, i), at, len) {
+        if g64(in d.u_len.as_slice(), i) == len
+            && same(in b, g64(in d.u_at.as_slice(), i), at, len)
+        {
             return i;
         }
     }
     NONE
 }
 
-fn remove(inout d: Debouncer, i: u64) {
+fn remove(
+    inout d.{armed, deadline, fired, generation, run_gen, run_tok, u_at, u_len}: Debouncer,
+    i: u64
+) {
     swap_out(inout d.u_at, i);
     swap_out(inout d.u_len, i);
     swap_out(inout d.generation, i);
@@ -196,15 +201,15 @@ fn touch(
         d.run_gen.push(NONE);
         d.run_tok.push(NONE);
     }
-    let _ = d.generation.try_set(i, wrapping_add(g64(in d.generation, i), 1));
-    let _ = d.deadline.try_set(i, wrapping_add(now, d.delay));
+    let _ = d.generation.try_set(i, g64(in d.generation.as_slice(), i) +% 1);
+    let _ = d.deadline.try_set(i, now +% d.delay);
     let _ = d.fired.try_set(i, 0);
-    if g64(in d.run_gen, i) != NONE {
-        cancel(inout tokens, g64(in d.run_tok, i));
+    if g64(in d.run_gen.as_slice(), i) != NONE {
+        cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
         let _ = d.run_gen.try_set(i, NONE);
         let _ = d.run_tok.try_set(i, NONE);
     }
-    if g64(in d.armed, i) == 1 {
+    if g64(in d.armed.as_slice(), i) == 1 {
         o.push(B_IGNORE);
     } else {
         let _ = d.armed.try_set(i, 1);
@@ -220,18 +225,18 @@ fn timer(inout d: Debouncer, inout o: ChunkSeq[u8], in b: Slice[u8], at: u64, le
         return;
     }
     let _ = d.armed.try_set(i, 0);
-    if g64(in d.fired, i) == 1 {
+    if g64(in d.fired.as_slice(), i) == 1 {
         o.push(B_IGNORE);
         return;
     }
-    let deadline = g64(in d.deadline, i);
+    let deadline = g64(in d.deadline.as_slice(), i);
     if now < deadline {
         let _ = d.armed.try_set(i, 1);
-        put_arm(inout o, wrapping_sub(deadline, now));
+        put_arm(inout o, deadline -% now);
         return;
     }
     let _ = d.fired.try_set(i, 1);
-    put_fire(inout o, g64(in d.generation, i));
+    put_fire(inout o, g64(in d.generation.as_slice(), i));
 }
 
 // `Debouncer::started`: keep the token of the run for `generation`, or
@@ -246,12 +251,12 @@ fn started(
     token: u64
 ) {
     let i = entry(in d, in b, at, len);
-    if i == NONE || g64(in d.generation, i) != generation {
+    if i == NONE || g64(in d.generation.as_slice(), i) != generation {
         cancel(inout tokens, token);
         return;
     }
-    if g64(in d.run_gen, i) != NONE {
-        cancel(inout tokens, g64(in d.run_tok, i));
+    if g64(in d.run_gen.as_slice(), i) != NONE {
+        cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
     }
     let _ = d.run_gen.try_set(i, generation);
     let _ = d.run_tok.try_set(i, token);
@@ -259,12 +264,12 @@ fn started(
 
 fn is_current(in d: Debouncer, in b: Slice[u8], at: u64, len: u64, generation: u64) -> bool {
     let i = entry(in d, in b, at, len);
-    i != NONE && g64(in d.generation, i) == generation
+    i != NONE && g64(in d.generation.as_slice(), i) == generation
 }
 
 fn finished(inout d: Debouncer, in b: Slice[u8], at: u64, len: u64, generation: u64) {
     let i = entry(in d, in b, at, len);
-    if i != NONE && g64(in d.run_gen, i) == generation {
+    if i != NONE && g64(in d.run_gen.as_slice(), i) == generation {
         let _ = d.run_gen.try_set(i, NONE);
         let _ = d.run_tok.try_set(i, NONE);
     }
@@ -275,16 +280,19 @@ fn forget(inout d: Debouncer, inout tokens: ChunkSeq[u8], in b: Slice[u8], at: u
     if i == NONE {
         return;
     }
-    if g64(in d.run_gen, i) != NONE {
-        cancel(inout tokens, g64(in d.run_tok, i));
+    if g64(in d.run_gen.as_slice(), i) != NONE {
+        cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
     }
     remove(inout d, i);
 }
 
-fn cancel_every_run(inout d: Debouncer, inout tokens: ChunkSeq[u8]) {
+fn cancel_every_run(
+    inout d.{armed, deadline, fired, generation, run_gen, run_tok, u_at, u_len}: Debouncer,
+    inout tokens: ChunkSeq[u8]
+) {
     for i in 0..d.u_at.len() {
-        if g64(in d.run_gen, i) != NONE {
-            cancel(inout tokens, g64(in d.run_tok, i));
+        if g64(in d.run_gen.as_slice(), i) != NONE {
+            cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
         }
     }
     d.u_at.truncate(0);
@@ -311,7 +319,7 @@ struct Pending {
 
 fn pending(max: u64) -> Pending {
     Pending {
-        max: max,
+        max,
         kind: ChunkSeq::new[u64](),
         value: ChunkSeq::new[u64](),
         s_at: ChunkSeq::new[u64](),
@@ -328,13 +336,14 @@ copy struct Id {
 }
 
 fn same_id(in p: Pending, in b: Slice[u8], i: u64, id: Id) -> bool {
-    if g64(in p.kind, i) != id.kind {
+    if g64(in p.kind.as_slice(), i) != id.kind {
         return false;
     }
     if id.kind == 0 {
-        return g64(in p.value, i) == id.value;
+        return g64(in p.value.as_slice(), i) == id.value;
     }
-    g64(in p.s_len, i) == id.s_len && same(in b, g64(in p.s_at, i), id.s_at, id.s_len)
+    g64(in p.s_len.as_slice(), i) == id.s_len
+        && same(in b, g64(in p.s_at.as_slice(), i), id.s_at, id.s_len)
 }
 
 fn find_id(in p: Pending, in b: Slice[u8], id: Id) -> u64 {
@@ -346,7 +355,7 @@ fn find_id(in p: Pending, in b: Slice[u8], id: Id) -> u64 {
     NONE
 }
 
-fn take(inout p: Pending, i: u64) {
+fn take(inout p.{kind, s_at, s_len, token, value}: Pending, i: u64) {
     swap_out(inout p.kind, i);
     swap_out(inout p.value, i);
     swap_out(inout p.s_at, i);
@@ -384,7 +393,7 @@ fn begin(
 // The request at `i` for the job `token`.
 fn pending_at(in p: Pending, in b: Slice[u8], id: Id, token: u64) -> u64 {
     for i in 0..p.kind.len() {
-        if same_id(in p, in b, i, id) && g64(in p.token, i) == token {
+        if same_id(in p, in b, i, id) && g64(in p.token.as_slice(), i) == token {
             return i;
         }
     }
@@ -392,22 +401,22 @@ fn pending_at(in p: Pending, in b: Slice[u8], id: Id, token: u64) -> u64 {
 }
 
 fn put_id(inout o: ChunkSeq[u8], in b: Slice[u8], in p: Pending, i: u64) {
-    if g64(in p.kind, i) == 0 {
+    if g64(in p.kind.as_slice(), i) == 0 {
         put(inout o, in "i");
-        let v = wrapping_i64(g64(in p.value, i));
+        let v = wrapping_i64(g64(in p.value.as_slice(), i));
         if v < 0 {
             o.push(B_MINUS);
-            put_u64(inout o, wrapping_sub(0, wrapping_u64(v)));
+            put_u64(inout o, 0 -% wrapping_u64(v));
         } else {
             put_u64(inout o, wrapping_u64(v));
         }
     } else {
-        let at = g64(in p.s_at, i);
-        let len = g64(in p.s_len, i);
+        let at = g64(in p.s_at.as_slice(), i);
+        let len = g64(in p.s_len.as_slice(), i);
         put(inout o, in "s");
         put_u64(inout o, len);
         o.push(B_LEN_END);
-        o.extend(in b[at..wrapping_add(at, len)]);
+        o.extend(in b[at..(at +% len)]);
     }
 }
 
@@ -422,7 +431,7 @@ pub fn lens_state(in input: Str) -> ChunkSeq[u64] {
     let rounds = word(in b, inout r);
     let n = word(in b, inout r);
     let ops_r = r;
-    let ops_t = Rd { pos: wrapping_mul(words, WORD_BYTES) };
+    let ops_t = Rd { pos: words *% WORD_BYTES };
     let mut r#out = ChunkSeq::new[u8]();
     let mut tokens = ChunkSeq::new[u8]();
     let mut d = debouncer(0, 0);
@@ -441,8 +450,8 @@ pub fn lens_state(in input: Str) -> ChunkSeq[u64] {
             let z = word(in b, inout r);
             let s_len = word(in b, inout r);
             let s_at = t.pos;
-            t.pos = wrapping_add(t.pos, s_len);
-            let id = Id { kind: y, value: x, s_at: s_at, s_len: s_len };
+            t.pos = t.pos +% s_len;
+            let id = Id { kind: y, value: x, s_at, s_len };
             if kind == D_NEW {
                 // A new debouncer: the old one is dropped, its runs untouched.
                 d.u_at.truncate(0);
@@ -490,11 +499,7 @@ pub fn lens_state(in input: Str) -> ChunkSeq[u64] {
                 timer(inout d, inout r#out, in b, s_at, s_len, x);
             } else if kind == D_STARTED {
                 // `NONE`: the token made last.
-                let token = if z == NONE {
-                    wrapping_sub(tokens.len(), 1)
-                } else {
-                    z
-                };
+                let token = if z == NONE { tokens.len() -% 1 } else { z };
                 started(inout d, inout tokens, in b, s_at, s_len, x, token);
                 r#out.push(B_DONE);
             } else if kind == D_IS_CURRENT {
@@ -515,7 +520,7 @@ pub fn lens_state(in input: Str) -> ChunkSeq[u64] {
             } else if kind == P_CANCEL {
                 let i = find_id(in p, in b, id);
                 if i != NONE {
-                    cancel(inout tokens, g64(in p.token, i));
+                    cancel(inout tokens, g64(in p.token.as_slice(), i));
                     take(inout p, i);
                 }
                 put_bool(inout r#out, i != NONE);
@@ -533,7 +538,7 @@ pub fn lens_state(in input: Str) -> ChunkSeq[u64] {
                         r#out.push(B_COMMA);
                     }
                     put_id(inout r#out, in b, in p, i);
-                    cancel(inout tokens, g64(in p.token, i));
+                    cancel(inout tokens, g64(in p.token.as_slice(), i));
                 }
                 p.kind.truncate(0);
                 p.value.truncate(0);

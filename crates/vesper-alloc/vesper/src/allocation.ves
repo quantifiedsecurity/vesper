@@ -17,7 +17,7 @@ pub fn reserve_slot(in b: Book) -> Option[Fault] {
 }
 
 fn push_slot_at(
-    inout b: Book,
+    inout b.{finalize_end, next_serial, nslots, slots}: Book,
     chunk: u64,
     chunk_base: u64,
     prior: u64,
@@ -29,35 +29,32 @@ fn push_slot_at(
 ) -> (u64, u64, u64) {
     let serial = b.next_serial;
     b.next_serial = inc(serial);
-    let addr = wrapping_add(chunk_base, start);
+    let addr = chunk_base +% start;
     // A new record starts zeroed. Only element buffers ever write the
     // element fields. Clear those fields on reuse, including relocated
     // buffers whose Elems bit was cleared when ownership moved.
-    let base = wrapping_mul(b.nslots, SLOT_WORDS);
+    let base = b.nslots *% SLOT_WORDS;
     if base == b.slots.len() {
-        b.slots.resize(wrapping_add(base, SLOT_WORDS), 0);
+        b.slots.resize(base +% SLOT_WORDS, 0);
     } else {
-        let prev_flags = match b.slots.try_get(wrapping_add(base, SlotWord::Flags)) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let prev_flags = b.slots.try_get(base +% SlotWord::Flags).unwrap_or(0);
         let previous = kind_of(prev_flags);
         if previous == Kind::Elements || previous == Kind::Frozen {
-            b.slots.try_set(wrapping_add(base, SlotWord::Elen), 0);
-            b.slots.try_set(wrapping_add(base, SlotWord::Ecap), 0);
-            b.slots.try_set(wrapping_add(base, SlotWord::Esize), 0);
-            b.slots.try_set(wrapping_add(base, SlotWord::Edrop), 0);
+            b.slots.try_set(base +% SlotWord::Elen, 0);
+            b.slots.try_set(base +% SlotWord::Ecap, 0);
+            b.slots.try_set(base +% SlotWord::Esize, 0);
+            b.slots.try_set(base +% SlotWord::Edrop, 0);
         }
     }
-    b.slots.try_set(wrapping_add(base, SlotWord::Serial), serial);
-    b.slots.try_set(wrapping_add(base, SlotWord::Chunk), chunk);
-    b.slots.try_set(wrapping_add(base, SlotWord::Prior), prior);
-    b.slots.try_set(wrapping_add(base, SlotWord::Start), start);
-    b.slots.try_set(wrapping_add(base, SlotWord::Len), len);
-    b.slots.try_set(wrapping_add(base, SlotWord::Align), align);
-    b.slots.try_set(wrapping_add(base, SlotWord::Flags), flags);
-    b.slots.try_set(wrapping_add(base, SlotWord::Fin), fin);
-    b.slots.try_set(wrapping_add(base, SlotWord::Addr), addr);
+    b.slots.try_set(base +% SlotWord::Serial, serial);
+    b.slots.try_set(base +% SlotWord::Chunk, chunk);
+    b.slots.try_set(base +% SlotWord::Prior, prior);
+    b.slots.try_set(base +% SlotWord::Start, start);
+    b.slots.try_set(base +% SlotWord::Len, len);
+    b.slots.try_set(base +% SlotWord::Align, align);
+    b.slots.try_set(base +% SlotWord::Flags, flags);
+    b.slots.try_set(base +% SlotWord::Fin, fin);
+    b.slots.try_set(base +% SlotWord::Addr, addr);
     let i = b.nslots;
     b.nslots = inc(i);
     if fin != 0 {
@@ -84,16 +81,32 @@ pub fn push_slot(
 // ----- allocation ----------------------------------------------------------------
 
 fn done(in b: Book, slot: u64, serial: u64, addr: u64) -> Placed {
-    Placed::Done { slot: slot, serial: serial, addr: addr, pending: b.pending.len() }
+    Placed::Done { slot, serial, addr, pending: b.pending.len() }
 }
 
 // A byte or value without a finalizer or linear obligation. No pending
 // actions may be skipped. On a miss the book is unchanged, so the caller
 // can retry with the complete allocation and fault protocol.
-pub fn book_try_alloc(inout b: Book, size: u64, align: u64, kind: u64) -> Bump {
+pub fn book_try_alloc(
+    inout b.{
+        chunks,
+        finalize_end,
+        next_serial,
+        nslots,
+        slots,
+        cfg.max_align,
+        cfg.max_allocations,
+        current,
+        nchunks,
+        pending
+    }: Book,
+    size: u64,
+    align: u64,
+    kind: u64
+) -> Bump {
     let miss = Bump { slot: 0, serial: 0, addr: NO_ADDRESS };
     if b.current >= b.nchunks
-        || b.pending.len() != 0
+        || !b.pending.is_empty()
         || size > ISIZE_MAX
         || b.nslots >= b.cfg.max_allocations
         || b.next_serial == MAX_U64
@@ -103,25 +116,16 @@ pub fn book_try_alloc(inout b: Book, size: u64, align: u64, kind: u64) -> Bump {
         return miss;
     }
     let cur = b.current;
-    let cbase = wrapping_mul(cur, CHUNK_WORDS);
-    let chunk_base = match b.chunks.try_get(wrapping_add(cbase, ChunkWord::Base)) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let cap = match b.chunks.try_get(wrapping_add(cbase, ChunkWord::Cap)) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let cursor = match b.chunks.try_get(wrapping_add(cbase, ChunkWord::Cursor)) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let c = Chunk { base: chunk_base, cap: cap, align: 0, cursor: cursor };
+    let cbase = cur *% CHUNK_WORDS;
+    let chunk_base = b.chunks.try_get(cbase +% ChunkWord::Base).unwrap_or(0);
+    let cap = b.chunks.try_get(cbase +% ChunkWord::Cap).unwrap_or(0);
+    let cursor = b.chunks.try_get(cbase +% ChunkWord::Cursor).unwrap_or(0);
+    let c = Chunk { base: chunk_base, cap, align: 0, cursor };
     let start = fit(c, size, align);
     if start == MAX_U64 {
         return miss;
     }
-    b.chunks.try_set(wrapping_add(cbase, ChunkWord::Cursor), wrapping_add(start, size));
+    b.chunks.try_set(cbase +% ChunkWord::Cursor, start +% size);
     let flags = pack(kind, State::Live, false, false, false);
     let (slot, serial, addr) = push_slot_at(
         inout b,
@@ -134,7 +138,7 @@ pub fn book_try_alloc(inout b: Book, size: u64, align: u64, kind: u64) -> Bump {
         flags,
         0
     );
-    Bump { slot: slot, serial: serial, addr: addr }
+    Bump { slot, serial, addr }
 }
 
 // A tracked byte (kind 0) or value (kind 1) allocation. `fin` is the value's
@@ -172,7 +176,7 @@ pub fn book_alloc(
             }
             done(in b, i, serial, addr)
         },
-        Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
+        Place::Need { cap, align } => Placed::Need { cap, align },
         Place::Fail(f) => Placed::Fail(f),
     }
 }
@@ -189,10 +193,10 @@ pub fn book_alloc_raw(
         Place::At { chunk, prior, start } => Placed::Done {
             slot: MAX_U64,
             serial: 0,
-            addr: wrapping_add(chunk_at(in b, chunk).base, start),
+            addr: chunk_at(in b, chunk).base +% start,
             pending: b.pending.len()
         },
-        Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
+        Place::Need { cap, align } => Placed::Need { cap, align },
         Place::Fail(f) => Placed::Fail(f),
     }
 }
@@ -248,7 +252,7 @@ pub fn book_alloc_elems(
             set_slot(inout b, i, s);
             done(in b, i, serial, addr)
         },
-        Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
+        Place::Need { cap, align } => Placed::Need { cap, align },
         Place::Fail(f) => Placed::Fail(f),
     }
 }

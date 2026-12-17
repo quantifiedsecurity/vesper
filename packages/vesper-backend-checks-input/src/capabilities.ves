@@ -46,7 +46,23 @@ fn specialized(in src: Ctx, in prog: Prog, syms: Syms, f: Fun) -> bool {
     false
 }
 
-fn policies(inout ctx: Cx, in src: Ctx, in prog: Prog, inout walk: Walk, f: Fun, name: u64) {
+struct PolicyScratch {
+    gates: ChunkSeq[u64],
+    trusted: ChunkSeq[u64],
+    allowed: ChunkSeq[u64],
+    secret: ChunkSeq[u64],
+    params: ChunkSeq[u64]
+}
+
+fn policies(
+    inout scratch.{allowed, gates, secret, trusted}: PolicyScratch,
+    inout ctx.{cap_const_time, cap_det_float, cap_realtime, names, pool}: Cx,
+    in src: Ctx,
+    in prog: Prog,
+    inout walk: Walk,
+    f: Fun,
+    name: u64
+) {
     let caps = walk.caps;
     if (caps & RT) != 0 {
         // The effect itself declares no budget. An explicit verifier
@@ -57,47 +73,65 @@ fn policies(inout ctx: Cx, in src: Ctx, in prog: Prog, inout walk: Walk, f: Fun,
         return;
     }
     let callees = sorted_callees(in src, in walk);
-    let mut gates = ChunkSeq::new[u64]();
-    let mut trusted = ChunkSeq::new[u64]();
-    let mut allowed = ChunkSeq::new[u64]();
+    scratch.gates.clear();
+    scratch.trusted.clear();
+    scratch.allowed.clear();
     for callee in callees.as_slice() {
         let key = w(ctx.names.intern_from(in src.names, callee));
         if (caps & CT) != 0 {
             if is_declassify_gate(in src, callee) {
-                gates.push(key);
+                scratch.gates.push(key);
             } else {
-                trusted.push(key);
+                scratch.trusted.push(key);
             }
         }
         if (caps & DF) != 0 {
-            allowed.push(key);
+            scratch.allowed.push(key);
         }
     }
     if (caps & CT) != 0 {
-        let mut secret = ChunkSeq::new[u64]();
+        scratch.secret.clear();
         for k in 0..w(f.param_count) {
             let param = prog.param(add(w(f.param_start), k));
             if secret_type(in src, inout walk, param.ty)
                 || walk.summaries.inferred.has(pair(f.name, n32(k)))
             {
-                secret.push(k);
+                scratch.secret.push(k);
             }
         }
         constant_time(
             inout ctx,
             name,
-            in secret.as_slice(),
-            in gates.as_slice(),
-            in trusted.as_slice()
+            in scratch.secret.as_slice(),
+            in scratch.gates.as_slice(),
+            in scratch.trusted.as_slice()
         );
     }
     if (caps & DF) != 0 {
-        det_float(inout ctx, name, in allowed.as_slice(), false);
+        det_float(inout ctx, name, in scratch.allowed.as_slice(), false);
     }
 }
 
-pub fn capture(inout ctx: Cx, inout src: Ctx, in prog: Prog) -> bool {
-    if ctx.failed || ctx.world_fns.len() != 0 || ctx.fn_count != 0 {
+pub fn capture(
+    inout ctx.{
+        canonical_nan,
+        cap_const_time,
+        cap_det_float,
+        cap_realtime,
+        cap_reject_unbounded,
+        error_text,
+        failed,
+        names,
+        pool,
+        world_by_name,
+        world_fns,
+        fn_count,
+        mode
+    }: Cx,
+    inout src: Ctx,
+    in prog: Prog
+) -> bool {
+    if ctx.failed || !ctx.world_fns.is_empty() || ctx.fn_count != 0 {
         ctx.failed = true;
         put(inout ctx.error_text, "capture verifier facts before native emission");
         return false;
@@ -107,6 +141,13 @@ pub fn capture(inout ctx: Cx, inout src: Ctx, in prog: Prog) -> bool {
     let caps_mode = ctx.mode == MODE_CAPABILITIES;
     ctx.cap_reject_unbounded = caps_mode;
     let mut summarized = false;
+    let mut scratch = PolicyScratch {
+        gates: ChunkSeq::new[u64](),
+        trusted: ChunkSeq::new[u64](),
+        allowed: ChunkSeq::new[u64](),
+        secret: ChunkSeq::new[u64](),
+        params: ChunkSeq::new[u64]()
+    };
     for k in 0..prog.funs.len() {
         let f = prog.fun(n32(k));
         let caps = caps_of(in src, syms, f.row);
@@ -116,15 +157,15 @@ pub fn capture(inout ctx: Cx, inout src: Ctx, in prog: Prog) -> bool {
         }
         // Visit ordinary functions too. A nested closure can be the
         // only place where a required verifier or DetFloat is declared.
-        start(inout src, in prog, inout walk, n32(k), caps, true);
+        start(in src, in prog, inout walk, n32(k), caps, true);
         if f.body != NONE32 {
             let _ = expr(inout src, in prog, inout walk, f.body);
         }
         let name = w(ctx.names.intern_from(in src.names, f.name));
-        let mut params = ChunkSeq::new[u64]();
+        scratch.params.clear();
         for j in 0..w(f.param_count) {
             let param = prog.param(add(w(f.param_start), j));
-            params.push(w(ctx.names.intern_from(in src.names, param.name)));
+            scratch.params.push(w(ctx.names.intern_from(in src.names, param.name)));
         }
         world_function(
             inout ctx,
@@ -135,13 +176,13 @@ pub fn capture(inout ctx: Cx, inout src: Ctx, in prog: Prog) -> bool {
             widen_u64(walk.closure_caps),
             specialized(in src, in prog, syms, f),
             is_declassify_gate(in src, f.name),
-            in params.as_slice()
+            in scratch.params.as_slice()
         );
         if ((caps | walk.closure_caps) & DF) != 0 {
             ctx.canonical_nan = true;
         }
         if caps_mode && caps != 0 {
-            policies(inout ctx, in src, in prog, inout walk, f, name);
+            policies(inout scratch, inout ctx, in src, in prog, inout walk, f, name);
         }
     }
     true

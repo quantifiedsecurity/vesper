@@ -76,21 +76,39 @@ fn byte_at(in b: Slice[u8], i: u64) -> u64 {
     }
 }
 
-// An image of `pixels`, which must hold exactly `width * height * 4` bytes.
-pub fn image_new(width: u64, height: u64, in pixels: Slice[u8]) -> Result[Image, ImageFault] {
+fn image_shape(width: u64, height: u64, len: u64) -> Result[(), ImageFault] {
     if width == 0 || height == 0 || width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE {
         return Result::Err(ImageFault::BadSize);
     }
     // Both sides are at most 8192, so the product cannot overflow.
-    let expected = wrapping_mul(wrapping_mul(width, height), IMAGE_BYTES_PER_PIXEL);
-    if pixels.len() != expected {
+    let expected = (width *% height) *% IMAGE_BYTES_PER_PIXEL;
+    if len != expected {
         return Result::Err(ImageFault::BadLength);
     }
-    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..pixels.len() {
-        copy.push(wrapping_u8(byte_at(in pixels, i)));
+    Result::Ok(())
+}
+
+// Take ownership of tightly packed RGBA pixels without copying.
+pub fn image_from_pixels(
+    width: u64,
+    height: u64,
+    sink pixels: ChunkSeq[u8]
+) -> Result[Image, ImageFault] {
+    match image_shape(width, height, pixels.len()) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(_) => Result::Ok(Image { width, height, pixels }),
     }
-    Result::Ok(Image { width: width, height: height, pixels: copy })
+}
+
+// An image of `pixels`, which must hold exactly `width * height * 4` bytes.
+pub fn image_new(width: u64, height: u64, in pixels: Slice[u8]) -> Result[Image, ImageFault] {
+    match image_shape(width, height, pixels.len()) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(_) => (),
+    }
+    let mut copy = ChunkSeq::with_capacity[u8](pixels.len());
+    copy.extend(in pixels);
+    Result::Ok(Image { width, height, pixels: copy })
 }
 
 pub fn image_width(in img: Image) -> u64 {
@@ -101,20 +119,13 @@ pub fn image_height(in img: Image) -> u64 {
     img.height
 }
 
-pub fn image_pixels(in img: Image) -> Slice[u8] {
-    img.pixels.as_slice()
-}
-
 // Channel `c` (0 red .. 3 alpha) of the pixel at `(x, y)`, or `None` outside
 // the image.
 pub fn image_channel(in img: Image, x: u64, y: u64, c: u64) -> Option[u64] {
     if x >= img.width || y >= img.height || c > LAST_CHANNEL {
         return Option::None;
     }
-    let at = wrapping_add(
-        wrapping_mul(wrapping_add(wrapping_mul(y, img.width), x), IMAGE_BYTES_PER_PIXEL),
-        c
-    );
+    let at = (((y *% img.width) +% x) *% IMAGE_BYTES_PER_PIXEL) +% c;
     Option::Some(byte_at(in img.pixels.as_slice(), at))
 }
 
@@ -124,50 +135,29 @@ pub fn div_u64(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
-    // Doublings of the divisor that still fit under `a`, and the quotient
-    // each stands for.
-    let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut weights: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Undo each doubling by shifting both values back one bit. Neither
+    // can overflow because the divisor stops doubling at the top bit.
     let mut part = b;
     let mut weight: u64 = 1;
-    while part <= a {
-        parts.push(part);
-        weights.push(weight);
-        if part >= TOP_BIT {
-            break;
-        }
-        part = wrapping_add(part, part);
-        weight = wrapping_add(weight, weight);
+    while part <= a && part < TOP_BIT {
+        part = part +% part;
+        weight = weight +% weight;
     }
     let mut rest = a;
     let mut quotient: u64 = 0;
-    let mut i = parts.len();
-    while i > 0 {
-        i = wrapping_sub(i, 1);
-        let p = match parts.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        if rest >= p {
-            rest = wrapping_sub(rest, p);
-            quotient = wrapping_add(
-                quotient,
-                match weights.try_get(i) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                }
-            );
+    while weight > 0 {
+        if rest >= part {
+            rest = rest -% part;
+            quotient = quotient +% weight;
         }
+        part = part >> 1;
+        weight = weight >> 1;
     }
     quotient
 }
 
 fn abs_diff(a: u64, b: u64) -> u64 {
-    if a > b {
-        wrapping_sub(a, b)
-    } else {
-        wrapping_sub(b, a)
-    }
+    if a > b { a -% b } else { b -% a }
 }
 
 // Compare `actual` with `golden` under `tolerance`.
@@ -175,19 +165,16 @@ pub fn image_compare(in golden: Image, in actual: Image, tolerance: Tolerance) -
     if golden.width != actual.width || golden.height != actual.height {
         return ImageCompare::SizeDiffers;
     }
-    let pixels = wrapping_mul(golden.width, golden.height);
+    let pixels = golden.width *% golden.height;
     let g = golden.pixels.as_slice();
     let a = actual.pixels.as_slice();
     let mut differing: u64 = 0;
     let mut max_delta: u64 = 0;
     for p in 0..pixels {
-        let base = wrapping_mul(p, IMAGE_BYTES_PER_PIXEL);
+        let base = p *% IMAGE_BYTES_PER_PIXEL;
         let mut delta: u64 = 0;
         for c in 0..IMAGE_BYTES_PER_PIXEL {
-            let d = abs_diff(
-                byte_at(in g, wrapping_add(base, c)),
-                byte_at(in a, wrapping_add(base, c))
-            );
+            let d = abs_diff(byte_at(in g, base +% c), byte_at(in a, base +% c));
             if d > delta {
                 delta = d;
             }
@@ -196,16 +183,11 @@ pub fn image_compare(in golden: Image, in actual: Image, tolerance: Tolerance) -
             max_delta = delta;
         }
         if delta > tolerance.max_channel_delta {
-            differing = wrapping_add(differing, 1);
+            differing = differing +% 1;
         }
     }
-    let allowed = div_u64(wrapping_mul(pixels, tolerance.max_differing_per_million), PER_MILLION);
-    let diff = ImageDiff {
-        pixels: pixels,
-        differing: differing,
-        max_channel_delta: max_delta,
-        allowed: allowed
-    };
+    let allowed = div_u64(pixels *% tolerance.max_differing_per_million, PER_MILLION);
+    let diff = ImageDiff { pixels, differing, max_channel_delta: max_delta, allowed };
     if differing > allowed {
         ImageCompare::Exceeds(diff)
     } else {

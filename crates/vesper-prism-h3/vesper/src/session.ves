@@ -6,9 +6,11 @@ use self::{
     DatagramPath, WtReadPre, DgramSendPlan, ConnCore
 };
 use self::int::{inc, min64, word, remove_word};
-use self::varint::{vdec, vput, put_record};
+use self::varint::{vdec, vput, put_record, put_header, record_len};
 use self::frame::{data_type, webtransport_stream_type};
-use self::capsule::{datagram_type, valid_utf8, max_close_reason, capsule_write_close};
+use self::capsule::{
+    datagram_type, valid_utf8, max_close_reason, capsule_write_close, close_code_len, close_type
+};
 use self::pool::{
     BytePool, OutMap, CmdBuf, SevBuf, MODE_HEADER, CAPSULE_NONE, CAPSULE_DATAGRAM, CAPSULE_CLOSE,
     CAPSULE_DRAIN, CMD_STOP_SENDING, CMD_RESET, SEV_STREAM, SEV_DATAGRAM, SEV_DRAINING, SEV_CLOSED,
@@ -49,7 +51,7 @@ const HELD_FLAG_FIN: u64 = 2;
 
 pub fn wt_code(n: u32) -> u64 {
     let v = widen_u64(n);
-    wrapping_add(wrapping_add(WT_APPLICATION_FIRST, v), v / WT_GREASE_STEP)
+    ((WT_APPLICATION_FIRST +% v) +% (v / WT_GREASE_STEP))
 }
 
 pub fn session_table_new() -> SessionTable {
@@ -138,7 +140,21 @@ pub fn session_known_gone(
     ! server || (session < next_peer_bidi && !set_u64_contains(in unparsed, session))
 }
 
-pub fn add_session(inout st: SessionTable, id: u64, kind: SessionKind) {
+pub fn add_session(
+    inout st.{
+        s_cap_len,
+        s_cap_mode,
+        s_cap_q,
+        s_cap_rem,
+        s_cap_ty,
+        s_flags,
+        s_id,
+        s_kind,
+        stats.sessions
+    }: SessionTable,
+    id: u64,
+    kind: SessionKind
+) {
     let f = bsearch_u64(in st.s_id.as_slice(), id);
     let k = kind_code(kind);
     if f.found {
@@ -162,8 +178,8 @@ pub fn add_session(inout st: SessionTable, id: u64, kind: SessionKind) {
 }
 
 fn adopt_stream(
-    inout st: SessionTable,
-    inout sev: SevBuf,
+    inout st.{stats.streams_accepted, w_flags, w_held_q, w_id, w_session}: SessionTable,
+    inout sev.{kinds, words}: SevBuf,
     id: u64,
     session: u64,
     rest_q: u64,
@@ -194,7 +210,27 @@ fn refuse(inout cmd: CmdBuf, id: u64, bidi: bool, code: u64) {
     }
 }
 
-pub fn establish_session(inout st: SessionTable, inout pool: BytePool, inout sev: SevBuf, id: u64) {
+pub fn establish_session(
+    inout st.{
+        h_flags,
+        h_id,
+        h_rest_q,
+        h_session,
+        pd_q,
+        pd_session,
+        s_flags,
+        stats.datagrams_received,
+        stats.streams_accepted,
+        w_flags,
+        w_held_q,
+        w_id,
+        w_session,
+        s_id
+    }: SessionTable,
+    inout pool: BytePool,
+    inout sev: SevBuf,
+    id: u64
+) {
     let f = bsearch_u64(in st.s_id.as_slice(), id);
     if !f.found {
         return;
@@ -250,8 +286,18 @@ pub fn establish_session(inout st: SessionTable, inout pool: BytePool, inout sev
 }
 
 fn hold_stream(
-    inout st: SessionTable,
-    inout pool: BytePool,
+    inout st.{h_flags, h_id, h_rest_q, h_session, stats.streams_rejected}: SessionTable,
+    inout pool.{
+        chunk_cls,
+        chunk_end,
+        chunk_next,
+        chunk_start,
+        free_heads,
+        q_free,
+        q_head,
+        q_len,
+        q_tail
+    }: BytePool,
     inout cmd: CmdBuf,
     id: u64,
     session: u64,
@@ -273,10 +319,34 @@ fn hold_stream(
 }
 
 pub fn incoming_wt_stream_fin(
-    inout st: SessionTable,
-    inout pool: BytePool,
+    inout st.{
+        h_flags,
+        h_id,
+        h_rest_q,
+        h_session,
+        stats.streams_accepted,
+        stats.streams_rejected,
+        w_flags,
+        w_held_q,
+        w_id,
+        w_session,
+        s_flags,
+        s_id,
+        s_kind
+    }: SessionTable,
+    inout pool.{
+        chunk_cls,
+        chunk_end,
+        chunk_next,
+        chunk_start,
+        free_heads,
+        q_free,
+        q_head,
+        q_len,
+        q_tail
+    }: BytePool,
     inout cmd: CmdBuf,
-    inout sev: SevBuf,
+    inout sev.{kinds, words}: SevBuf,
     id: u64,
     session: u64,
     bidi: bool,
@@ -315,8 +385,18 @@ pub fn incoming_wt_stream_fin(
 }
 
 pub fn drop_held_for(
-    inout st: SessionTable,
-    inout pool: BytePool,
+    inout st.{h_flags, h_id, h_rest_q, h_session, stats.streams_rejected}: SessionTable,
+    inout pool.{
+        chunk_cls,
+        chunk_end,
+        chunk_next,
+        chunk_start,
+        free_heads,
+        q_free,
+        q_head,
+        q_len,
+        q_tail
+    }: BytePool,
     inout cmd: CmdBuf,
     inout unparsed: ChunkSeq[u64],
     session: u64,
@@ -350,8 +430,32 @@ pub fn drop_held_for(
 }
 
 pub fn end_session(
-    inout st: SessionTable,
-    inout pool: BytePool,
+    inout st.{
+        h_flags,
+        h_id,
+        h_rest_q,
+        h_session,
+        pd_q,
+        pd_session,
+        s_flags,
+        stats.streams_rejected,
+        w_flags,
+        w_held_q,
+        w_id,
+        w_session,
+        s_id
+    }: SessionTable,
+    inout pool.{
+        chunk_cls,
+        chunk_end,
+        chunk_next,
+        chunk_start,
+        free_heads,
+        q_free,
+        q_head,
+        q_len,
+        q_tail
+    }: BytePool,
     inout r#out: OutMap,
     inout cmd: CmdBuf,
     inout sev: SevBuf,
@@ -441,7 +545,30 @@ pub fn end_session(
     }
 }
 
-pub fn forget_session(inout st: SessionTable, inout pool: BytePool, session: u64) {
+pub fn forget_session(
+    inout st.{
+        s_cap_len,
+        s_cap_mode,
+        s_cap_q,
+        s_cap_rem,
+        s_cap_ty,
+        s_flags,
+        s_id,
+        s_kind
+    }: SessionTable,
+    inout pool.{
+        chunk_cls,
+        chunk_end,
+        chunk_next,
+        chunk_start,
+        free_heads,
+        q_free,
+        q_head,
+        q_len,
+        q_tail
+    }: BytePool,
+    session: u64
+) {
     let f = bsearch_u64(in st.s_id.as_slice(), session);
     if f.found {
         let cq = word(in st.s_cap_q.as_slice(), f.idx);
@@ -466,7 +593,29 @@ pub copy struct SessionDataRes {
 }
 
 pub fn session_data(
-    inout st: SessionTable,
+    inout st.{
+        h_flags,
+        h_id,
+        h_rest_q,
+        h_session,
+        pd_q,
+        pd_session,
+        s_cap_len,
+        s_cap_mode,
+        s_cap_q,
+        s_cap_rem,
+        s_cap_ty,
+        s_flags,
+        s_id,
+        stats.datagrams_dropped,
+        stats.datagrams_received,
+        stats.streams_rejected,
+        w_flags,
+        w_held_q,
+        w_id,
+        w_session,
+        s_kind
+    }: SessionTable,
     inout pool: BytePool,
     inout r#out: OutMap,
     inout cmd: CmdBuf,
@@ -588,7 +737,14 @@ pub fn session_fin_ok(in st: SessionTable, in pool: BytePool, session: u64) -> b
 }
 
 pub fn on_quic_datagram(
-    inout st: SessionTable,
+    inout st.{
+        pd_q,
+        pd_session,
+        stats.datagrams_dropped,
+        stats.datagrams_received,
+        s_flags,
+        s_id
+    }: SessionTable,
     inout pool: BytePool,
     inout sev: SevBuf,
     sent: Settings,
@@ -604,7 +760,7 @@ pub fn on_quic_datagram(
     if n.value >= QUARTER_STREAM_LIMIT {
         return Result::Err(ConnectionError::Datagram);
     }
-    let session = wrapping_mul(n.value, 4);
+    let session = n.value *% 4;
     let payload = d[n.used..d.len()];
     let f = bsearch_u64(in st.s_id.as_slice(), session);
     if f.found {
@@ -696,15 +852,13 @@ pub fn send_datagram_prepare(
     if payload.len() > cfg_max_frame_payload {
         return Result::Err(SessionError::H3TooLarge);
     }
-    let mut cap = ChunkSeq::new[u8]();
-    let _ok1 = put_record(inout cap, datagram_type(), in payload);
-    if wrapping_add(wrapping_add(out_queued(in r#out, in pool, session), cap.len()), 9)
-        > cfg_max_stream_buffer
-    {
+    let cap_len = record_len(datagram_type(), payload.len());
+    if (((out_queued(in r#out, in pool, session)) +% cap_len) +% 9) > cfg_max_stream_buffer {
         return Result::Err(SessionError::H3TooLarge);
     }
     scratch.clear();
-    let _ok2 = put_record(inout scratch, data_type(), in cap.as_slice());
+    let _ok1 = put_header(inout scratch, data_type(), cap_len);
+    let _ok2 = put_record(inout scratch, datagram_type(), in payload);
     out_queue(inout r#out, inout pool, session, in scratch.as_slice());
     st.stats.datagrams_sent = inc(st.stats.datagrams_sent);
     Result::Ok(DgramSendPlan::SentCapsule)
@@ -726,10 +880,10 @@ pub fn queue_session_close(
         let kind = word(in st.s_kind.as_slice(), f.idx);
         let flags = word(in st.s_flags.as_slice(), f.idx);
         if kind == SESS_KIND_WT && (flags & SESS_CLOSED) == 0 {
-            let mut c = ChunkSeq::new[u8]();
-            let _ok1 = capsule_write_close(inout c, code, in reason);
-            let mut fbuf = ChunkSeq::new[u8]();
-            let _ok2 = put_record(inout fbuf, data_type(), in c.as_slice());
+            let cap_len = record_len(close_type(), close_code_len() +% reason.len());
+            let mut fbuf = ChunkSeq::with_capacity[u8](record_len(data_type(), cap_len));
+            let _ok1 = put_header(inout fbuf, data_type(), cap_len);
+            let _ok2 = capsule_write_close(inout fbuf, code, in reason);
             out_queue(inout r#out, inout pool, session, in fbuf.as_slice());
         }
     }
@@ -753,7 +907,7 @@ pub fn wt_can_open(
 }
 
 pub fn wt_register_opened(
-    inout c.{sess, pool, r#out}: ConnCore,
+    inout c.{r#out, pool, sess.w_flags, sess.w_held_q, sess.w_id, sess.w_session}: ConnCore,
     id: u64,
     session: u64,
     bidi: bool,
@@ -770,7 +924,12 @@ pub fn wt_register_opened(
     track_opened(inout c.sess, id, session, bidi);
 }
 
-fn track_opened(inout st: SessionTable, id: u64, session: u64, bidi: bool) {
+fn track_opened(
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
+    id: u64,
+    session: u64,
+    bidi: bool
+) {
     let flags = if !bidi { WT_FLAG_RECV_DONE } else { 0 };
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if f.found {
@@ -794,7 +953,11 @@ pub fn wt_session_of(in st: SessionTable, id: u64) -> Option[u64] {
     }
 }
 
-fn retire_wt(inout st: SessionTable, in pool: BytePool, idx: u64) {
+fn retire_wt(
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
+    in pool: BytePool,
+    idx: u64
+) {
     let flags = word(in st.w_flags.as_slice(), idx);
     let hq = word(in st.w_held_q.as_slice(), idx);
     if (flags & WT_FLAG_RECV_DONE) != 0
@@ -808,7 +971,11 @@ fn retire_wt(inout st: SessionTable, in pool: BytePool, idx: u64) {
     }
 }
 
-fn retire_wt_by_id(inout st: SessionTable, in pool: BytePool, id: u64) {
+fn retire_wt_by_id(
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
+    in pool: BytePool,
+    id: u64
+) {
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if f.found {
         retire_wt(inout st, in pool, f.idx);
@@ -833,7 +1000,7 @@ pub fn wt_can_write(
 }
 
 pub fn wt_on_write_reset(
-    inout st: SessionTable,
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
     in pool: BytePool,
     id: u64,
     code: u64
@@ -849,7 +1016,7 @@ pub fn wt_on_write_reset(
 }
 
 pub fn wt_finish_prepare(
-    inout st: SessionTable,
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
     in pool: BytePool,
     inout r#out: OutMap,
     id: u64,
@@ -874,7 +1041,7 @@ pub fn wt_finish_prepare(
 }
 
 pub fn wt_read_pre(
-    inout st: SessionTable,
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
     inout pool: BytePool,
     inout scratch: ChunkSeq[u8],
     id: u64,
@@ -899,12 +1066,16 @@ pub fn wt_read_pre(
         if fin {
             retire_wt(inout st, in pool, f.idx);
         }
-        return Result::Ok(WtReadPre::Done { len: d.len, fin: fin });
+        return Result::Ok(WtReadPre::Done { len: d.len, fin });
     }
     Result::Ok(WtReadPre::TryTransport)
 }
 
-pub fn wt_on_read_fin(inout st: SessionTable, in pool: BytePool, id: u64) -> bool {
+pub fn wt_on_read_fin(
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
+    in pool: BytePool,
+    id: u64
+) -> bool {
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if !f.found {
         return false;
@@ -916,7 +1087,7 @@ pub fn wt_on_read_fin(inout st: SessionTable, in pool: BytePool, id: u64) -> boo
 }
 
 pub fn wt_reset(
-    inout st: SessionTable,
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
     inout pool: BytePool,
     inout r#out: OutMap,
     inout cmd: CmdBuf,
@@ -938,7 +1109,7 @@ pub fn wt_reset(
 }
 
 pub fn wt_stop_sending(
-    inout st: SessionTable,
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
     inout pool: BytePool,
     inout cmd: CmdBuf,
     id: u64,
@@ -960,7 +1131,11 @@ pub fn wt_stop_sending(
     Result::Ok(())
 }
 
-pub fn wt_peer_fin(inout st: SessionTable, in pool: BytePool, id: u64) {
+pub fn wt_peer_fin(
+    inout st.{h_flags, w_flags, w_held_q, w_id, w_session, h_id}: SessionTable,
+    in pool: BytePool,
+    id: u64
+) {
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if f.found {
         let flags = word(in st.w_flags.as_slice(), f.idx);

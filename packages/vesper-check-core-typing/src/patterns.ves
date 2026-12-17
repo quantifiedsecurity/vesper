@@ -33,6 +33,9 @@ pub copy struct Pat {
 }
 
 pub struct Pats {
+    child_buffers: ChunkSeq[ChunkSeq[u32]],
+    // ADT ancestors during an inhabitation query. Queries never overlap.
+    ancestors: ChunkSeq[u32],
     pats: ChunkSeq[Pat],
     kids: ChunkSeq[u32],
     kid_names: ChunkSeq[u32],
@@ -45,7 +48,7 @@ pub struct Pats {
     index_syms: ChunkSeq[u32],
 }
 
-fn pat_rows_clone(in rows: ChunkSeq[Pat]) -> ChunkSeq[Pat] {
+fn pat_rows_clone(in rows: Slice[Pat]) -> ChunkSeq[Pat] {
     let mut copy = ChunkSeq::with_capacity[Pat](rows.len());
     for i in 0..rows.len() {
         match rows.try_get(i) {
@@ -64,7 +67,9 @@ fn pat_rows_clone(in rows: ChunkSeq[Pat]) -> ChunkSeq[Pat] {
 
 pub fn pats_clone_in_heap(in p: Pats) -> Pats {
     Pats {
-        pats: pat_rows_clone(in p.pats),
+        child_buffers: ChunkSeq::new[ChunkSeq[u32]](),
+        ancestors: ChunkSeq::new[u32](),
+        pats: pat_rows_clone(in p.pats.as_slice()),
         kids: copy_seq[u32](in p.kids),
         kid_names: copy_seq[u32](in p.kid_names),
         true_sym: p.true_sym,
@@ -77,6 +82,8 @@ pub fn pats_clone_in_heap(in p: Pats) -> Pats {
 
 pub fn pats_new(inout names: Names) -> Pats {
     let mut pats = Pats {
+        child_buffers: ChunkSeq::new[ChunkSeq[u32]](),
+        ancestors: ChunkSeq::new[u32](),
         pats: ChunkSeq::new[Pat](),
         kids: ChunkSeq::new[u32](),
         kid_names: ChunkSeq::new[u32](),
@@ -109,7 +116,7 @@ impl Pats {
 
     // A pattern with sub-patterns `kids` named `kid_names` (constructors).
     pub fn add(
-        inout self,
+        inout self.{kid_names, kids, pats},
         kind: u8,
         name: u32,
         in kids: ChunkSeq[u32],
@@ -125,17 +132,12 @@ impl Pats {
             }
         }
         let id = n32(self.pats.len());
-        self.pats.push(Pat {
-            kind: kind,
-            name: name,
-            kid_start: kid_start,
-            kid_count: n32(kids.len())
-        });
+        self.pats.push(Pat { kind, name, kid_start, kid_count: n32(kids.len()) });
         id
     }
 
     // The symbol of decimal `i`.
-    pub fn index_name(inout self, inout names: Names, i: u64) -> u32 {
+    pub fn index_name(inout self.{index_syms}, inout names: Names, i: u64) -> u32 {
         loop {
             if self.index_syms.len() > i {
                 break;
@@ -158,7 +160,7 @@ fn push_decimal_text(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= 10 {
         push_decimal_text(inout r#out, value / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % 10, 48)));
+    r#out.push(wrapping_u8((value % 10) +% 48));
 }
 
 fn contains(in seq: ChunkSeq[u32], value: u32) -> bool {
@@ -223,7 +225,7 @@ pub fn is_uninhabited(
             break;
         }
     }
-    seen.truncate(wrapping_sub(seen.len(), 1));
+    seen.truncate(seen.len() -% 1);
     all
 }
 
@@ -233,6 +235,10 @@ pub struct Matrix {
     cells: ChunkSeq[u32],
     row_count: u64,
     types: ChunkSeq[u32],
+}
+
+fn empty_matrix() -> Matrix {
+    Matrix { cells: ChunkSeq::new[u32](), row_count: 0, types: ChunkSeq::new[u32]() }
 }
 
 pub fn matrix_new(in types: ChunkSeq[u32]) -> Matrix {
@@ -245,10 +251,10 @@ pub fn matrix_new(in types: ChunkSeq[u32]) -> Matrix {
 
 impl Matrix {
     pub fn cell(in self, row: u64, col: u64) -> u32 {
-        u32_at(in self.cells, add(wrapping_mul(row, self.types.len()), col))
+        u32_at(in self.cells, add(row *% self.types.len(), col))
     }
 
-    pub fn push_row(inout self, in row: ChunkSeq[u32]) {
+    pub fn push_row(inout self.{cells, row_count}, in row: ChunkSeq[u32]) {
         for i in 0..row.len() {
             self.cells.push(u32_at(in row, i));
         }
@@ -271,14 +277,14 @@ fn ctors_new() -> Ctors {
     field_starts.push(0);
     Ctors {
         tags: ChunkSeq::new[u32](),
-        field_starts: field_starts,
+        field_starts,
         field_names: ChunkSeq::new[u32](),
         field_types: ChunkSeq::new[u32]()
     }
 }
 
 impl Ctors {
-    fn close(inout self, tag: u32) {
+    fn close(inout self.{field_starts, tags, field_names}, tag: u32) {
         self.tags.push(tag);
         self.field_starts.push(n32(self.field_names.len()));
     }
@@ -299,8 +305,13 @@ pub fn matrix_covered(
     }
     if matrix.row_count == 0 {
         for i in 0..width {
-            let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            if is_uninhabited(inout types, in world, u32_at(in matrix.types, i), inout seen) {
+            pats.ancestors.clear();
+            if is_uninhabited(
+                inout types,
+                in world,
+                u32_at(in matrix.types, i),
+                inout pats.ancestors
+            ) {
                 return true;
             }
         }
@@ -358,18 +369,16 @@ pub fn matrix_covered(
     }
     if !known {
         // No constructors: keep the rows whose first column is a wildcard.
-        let mut rest_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut rest = empty_matrix();
         for i in 1..width {
-            rest_types.push(u32_at(in matrix.types, i));
+            rest.types.push(u32_at(in matrix.types, i));
         }
-        let mut rest = matrix_new(in rest_types);
         for row_index in 0..matrix.row_count {
             if pats.wildcard(matrix.cell(row_index, 0)) {
-                let mut row: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 for col in 1..width {
-                    row.push(matrix.cell(row_index, col));
+                    rest.cells.push(matrix.cell(row_index, col));
                 }
-                rest.push_row(in row);
+                rest.row_count = inc(rest.row_count);
             }
         }
         return matrix_covered(inout types, inout names, in world, inout pats, in rest, inc(depth));
@@ -378,22 +387,20 @@ pub fn matrix_covered(
         let tag = u32_at(in ctors.tags, ctor_index);
         let field_start = w(u32_at(in ctors.field_starts, ctor_index));
         let field_end = w(u32_at(in ctors.field_starts, inc(ctor_index)));
-        let field_count = wrapping_sub(field_end, field_start);
-        let mut spec_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let field_count = field_end -% field_start;
+        let mut spec = empty_matrix();
         for i in field_start..field_end {
-            spec_types.push(u32_at(in ctors.field_types, i));
+            spec.types.push(u32_at(in ctors.field_types, i));
         }
         for i in 1..width {
-            spec_types.push(u32_at(in matrix.types, i));
+            spec.types.push(u32_at(in matrix.types, i));
         }
-        let mut spec = matrix_new(in spec_types);
         for row_index in 0..matrix.row_count {
             let pat_id = matrix.cell(row_index, 0);
-            let mut row: ChunkSeq[u32] = ChunkSeq::new[u32]();
             let mut keep = true;
             if pats.wildcard(pat_id) {
                 for i in 0..field_count {
-                    row.push(0);
+                    spec.cells.push(0);
                 }
             } else {
                 let pat = pats.pat(pat_id);
@@ -412,14 +419,14 @@ pub fn matrix_covered(
                             // variant: Rust's closure returns false.
                             return false;
                         }
-                        row.push(found);
+                        spec.cells.push(found);
                     }
                 } else if pat.kind == P_TUPLE
                     && tag == pats.tuple_sym
                     && w(pat.kid_count) == field_count
                 {
                     for j in 0..w(pat.kid_count) {
-                        row.push(pats.kid(add(w(pat.kid_start), j)));
+                        spec.cells.push(pats.kid(add(w(pat.kid_start), j)));
                     }
                 } else if (pat.kind == P_TRUE && tag == pats.true_sym)
                     || (pat.kind == P_FALSE && tag == pats.false_sym)
@@ -431,9 +438,9 @@ pub fn matrix_covered(
             }
             if keep {
                 for col in 1..width {
-                    row.push(matrix.cell(row_index, col));
+                    spec.cells.push(matrix.cell(row_index, col));
                 }
-                spec.push_row(in row);
+                spec.row_count = inc(spec.row_count);
             }
         }
         if !matrix_covered(inout types, inout names, in world, inout pats, in spec, inc(depth)) {
@@ -452,12 +459,10 @@ pub fn irrefutable(
     pat_id: u32,
     ty: u32
 ) -> bool {
-    let mut col_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    col_types.push(ty);
-    let mut matrix = matrix_new(in col_types);
-    let mut row: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    row.push(pat_id);
-    matrix.push_row(in row);
+    let mut matrix = empty_matrix();
+    matrix.types.push(ty);
+    matrix.cells.push(pat_id);
+    matrix.row_count = 1;
     matrix_covered(inout types, inout names, in world, inout pats, in matrix, 0)
 }
 
@@ -471,13 +476,11 @@ pub fn arms_cover(
     in arms: ChunkSeq[u32],
     ty: u32
 ) -> bool {
-    let mut col_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    col_types.push(ty);
-    let mut matrix = matrix_new(in col_types);
+    let mut matrix = empty_matrix();
+    matrix.types.push(ty);
     for i in 0..arms.len() {
-        let mut row: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        row.push(u32_at(in arms, i));
-        matrix.push_row(in row);
+        matrix.cells.push(u32_at(in arms, i));
     }
+    matrix.row_count = arms.len();
     matrix_covered(inout types, inout names, in world, inout pats, in matrix, 0)
 }

@@ -19,7 +19,8 @@ use @vesper/place-ir-lower::lower::{
 };
 use @vesper/run::machine::{
     SITE_HANDLE, SITE_EFFECT_CALL, SITE_TRY, FLAG_COERCE, FLAG_INIT_COERCE, FLAG_STATE, PAT_OTHER,
-    PAT_PAIR, PAT_WILD, SITE_ELEMENT_BIND, ELEMENT_VIEW_OTHER, SITE_STUB_CALL, SITE_BOX
+    PAT_PAIR, PAT_WILD, SITE_ELEMENT_BIND, ELEMENT_VIEW_OTHER, SITE_STUB_CALL, SITE_BOX,
+    SITE_GENERIC_ORDER
 };
 
 const MISSING_NAME: u32 = 4294967295;
@@ -107,7 +108,7 @@ impl ViewBinds {
 
     // The first word of `ii`'s row in `rows`.
     pub fn row_start(in self, ii: u64) -> u64 {
-        wrapping_mul(wrapping_sub(w(u32_at(in self.by_inst, ii)), 1), VIEW_ROW_WORDS)
+        (w(u32_at(in self.by_inst, ii)) -% 1) *% VIEW_ROW_WORDS
     }
 
     pub fn row_word(in self, at: u64) -> u64 {
@@ -120,7 +121,7 @@ fn ends_with_some(in names: Names, sym: u32) -> bool {
     if size < SOME_SUFFIX_LEN {
         return false;
     }
-    let at = wrapping_sub(size, SOME_SUFFIX_LEN);
+    let at = size -% SOME_SUFFIX_LEN;
     names.byte(sym, at) == SOME_BYTE_0
         && names.byte(sym, add(at, 1)) == SOME_BYTE_1
         && names.byte(sym, add(at, 2)) == SOME_BYTE_2
@@ -130,7 +131,7 @@ fn ends_with_some(in names: Names, sym: u32) -> bool {
 // Whether `place` is the name `root` spells from its byte `skip` on, or a
 // field or element path below it.
 fn rooted(in names: Names, place: u32, root: u32, skip: u64) -> bool {
-    let size = wrapping_sub(names.size(root), skip);
+    let size = names.size(root) -% skip;
     if names.size(place) < size {
         return false;
     }
@@ -201,10 +202,10 @@ fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
     loop {
         let mut at = end;
         while at > 0
-            && names.byte(sym, wrapping_sub(at, 1)) >= DIGIT_ZERO
-            && names.byte(sym, wrapping_sub(at, 1)) <= DIGIT_NINE
+            && names.byte(sym, at -% 1) >= DIGIT_ZERO
+            && names.byte(sym, at -% 1) <= DIGIT_NINE
         {
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
         }
         if at == end {
             return MISSING_DECL;
@@ -212,15 +213,15 @@ fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
         if seen == skip {
             let mut value: u64 = 0;
             for i in at..end {
-                let digit = widen_u64(wrapping_sub(names.byte(sym, i), DIGIT_ZERO));
-                value = add(wrapping_mul(value, DECIMAL_BASE), digit);
+                let digit = widen_u64(names.byte(sym, i) -% DIGIT_ZERO);
+                value = add(value *% DECIMAL_BASE, digit);
             }
             return value;
         }
-        if at == 0 || names.byte(sym, wrapping_sub(at, 1)) != BYTE_UNDERSCORE {
+        if at == 0 || names.byte(sym, at -% 1) != BYTE_UNDERSCORE {
             return MISSING_DECL;
         }
-        end = wrapping_sub(at, 1);
+        end = at -% 1;
         seen = inc(seen);
     }
 }
@@ -308,7 +309,7 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                 }
             }
         }
-        if view_values.len() == 0 {
+        if view_values.is_empty() {
             continue;
         }
         for bi in f.b0..add(f.b0, f.bc) {
@@ -357,7 +358,7 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
             }
         }
     }
-    ViewBinds { by_inst: by_inst, rows: rows }
+    ViewBinds { by_inst, rows }
 }
 
 const VIEW_ROW_WORDS: u64 = 3;
@@ -393,8 +394,8 @@ fn open_type(in types: Types, ty: u32) -> bool {
     false
 }
 
-fn instance_key(inout l: L, name: u32, in args: ChunkSeq[u32]) -> u64 {
-    if args.len() == 0 {
+fn instance_key(inout l.{ctx.names, ctx.types}: L, name: u32, in args: ChunkSeq[u32]) -> u64 {
+    if args.is_empty() {
         return 0;
     }
     let mut key = ChunkSeq::new[u8]();
@@ -465,7 +466,7 @@ fn region_capacity(in l: L, h: Hd) -> u64 {
     let start = l.ctx.names.start(sym);
     let end = l.ctx.names.end(sym);
     let marker = REGION_MARKER.as_bytes();
-    let length = wrapping_sub(end, start);
+    let length = end -% start;
     if length < marker.len() || !l.ctx.names.has_prefix(sym, in marker) {
         return 0;
     }
@@ -489,10 +490,7 @@ fn region_capacity(in l: L, h: Hd) -> u64 {
         if c < DIGIT_ZERO || c > DIGIT_NINE {
             return 0;
         }
-        value = wrapping_add(
-            wrapping_mul(value, DECIMAL_BASE),
-            widen_u64(wrapping_sub(c, DIGIT_ZERO))
-        );
+        value = (value *% DECIMAL_BASE) +% widen_u64(c -% DIGIT_ZERO);
     }
     value
 }
@@ -531,14 +529,20 @@ fn return_pattern(in a: Ast, ret: Cl, inout words: ChunkSeq[u64]) {
     words.push(second);
 }
 
-fn nested(inout l: L, in rows: ChunkSeq[u32], kind: u8, expr: u64, inout s: Sites) -> u64 {
+fn nested(
+    inout l.{ctx.names, ast}: L,
+    in rows: ChunkSeq[u32],
+    kind: u8,
+    expr: u64,
+    inout s.{edges}: Sites
+) -> u64 {
     let body = l.ast.ex(expr);
     let name = nested_name(inout l, kind, body.s0, body.s1);
     let slot = u32_at(in rows, w(name));
     if slot == 0 {
         return 0;
     }
-    s.edges.push(w(wrapping_sub(slot, 1)));
+    s.edges.push(w(slot -% 1));
     inc(w(name))
 }
 
@@ -548,7 +552,7 @@ fn handle_site(
     h: Hd,
     in rows: ChunkSeq[u32],
     global: u64,
-    inout s: Sites
+    inout s.{edges, words}: Sites
 ) -> bool {
     // A user-declared `Region` effect dispatches ordinary clauses.
     let region = builtin_region(in l, h.eff_name);
@@ -619,10 +623,10 @@ fn effect_operation(in names: Names, callee: u32) -> Option[(u32, u32)] {
     let start = names.start(callee);
     let end = names.end(callee);
     for i in inc(start)..end {
-        if names.byte(callee, wrapping_sub(i, start)) == super::COLON
-            && names.byte(callee, wrapping_sub(wrapping_sub(i, start), 1)) == super::COLON
+        if names.byte(callee, i -% start) == super::COLON
+            && names.byte(callee, (i -% start) -% 1) == super::COLON
         {
-            let name = names.lookup(in bytes[start..wrapping_sub(i, 1)]);
+            let name = names.lookup(in bytes[start..(i -% 1)]);
             let op = names.lookup(in bytes[inc(i)..end]);
             if name != MISSING_NAME && op != MISSING_NAME {
                 return Option::Some((name, op));
@@ -637,7 +641,7 @@ fn effect_operation(in names: Names, callee: u32) -> Option[(u32, u32)] {
 // result type): the layout size + 1 of the `T` of a `RegionBox[r, T]`
 // result, or 0 when the type does not fix it (the machine then sizes the
 // value).
-fn region_payload_word(inout l: L, ty: u32) -> u64 {
+fn region_payload_word(inout l.{ctx.names, ctx.types, ctx.world}: L, ty: u32) -> u64 {
     if ty == MISSING_NAME {
         return 0;
     }
@@ -710,7 +714,7 @@ fn call_site(
         return false;
     }
     let args_at = inc(inst.a);
-    let at = add(inc(args_at), wrapping_mul(l.program.op(args_at), ARG_WORDS));
+    let at = add(inc(args_at), l.program.op(args_at) *% ARG_WORDS);
     let count = l.program.op(at);
     let mut types = ChunkSeq::new[u32]();
     for i in 0..count {
@@ -738,7 +742,7 @@ fn call_site(
 // operand offset by value id. A match can bind it in a different block.
 fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut sources = ChunkSeq::new[u64]();
-    if spans.len() == 0 {
+    if spans.is_empty() {
         return sources;
     }
     sources.resize(count, MISSING_DECL);
@@ -756,7 +760,7 @@ fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> Chunk
                 continue;
             }
             for pair in 0..(spans.len() / VIEW_SPAN_WORDS) {
-                let at = wrapping_mul(pair, VIEW_SPAN_WORDS);
+                let at = pair *% VIEW_SPAN_WORDS;
                 if u64_at(in spans, at) == inst.s0 && u64_at(in spans, inc(at)) == inst.s1 {
                     let _ = sources.try_set(w(inst.dest), inst.a);
                     break;
@@ -772,7 +776,7 @@ fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> Chunk
 fn element_bind(
     in p: Program,
     inst: InstRow,
-    in sources: ChunkSeq[u64],
+    in sources: Slice[u64],
     global: u64,
     inout words: ChunkSeq[u64]
 ) -> bool {
@@ -811,7 +815,7 @@ fn box_site(
     in bindings: Bindings,
     in rows: ChunkSeq[u32],
     global: u64,
-    inout s: Sites
+    inout s.{edges, words}: Sites
 ) -> bool {
     let node = l.ctx.types.node(inst.ty);
     if node.kind != TyKind::Named || node.name != l.ctx.world.k.box_ || node.n != 1 {
@@ -830,7 +834,7 @@ fn box_site(
             let method = u32_at(in bindings.methods, k);
             let slot = u32_at(in rows, w(method));
             if slot != 0 {
-                s.edges.push(w(wrapping_sub(slot, 1)));
+                s.edges.push(w(slot -% 1));
             }
         }
     }
@@ -843,7 +847,7 @@ fn box_site(
 // A method of a boxed trait object dispatches through the receiver.
 // Preserve the dynamic receiver key used by Runtime::invoke_scoped.
 fn stub_site(
-    inout l: L,
+    inout l.{ctx.names, ctx.types, program}: L,
     inst: InstRow,
     in view: FnView,
     slot: u32,
@@ -869,8 +873,24 @@ pub fn effect_sites(inout l: L) -> Sites {
     effect_sites_with_bindings(inout l, in bindings)
 }
 
+// Bound names in PlaceIR are sorted. Retain declaration order for explicit
+// type arguments even if no value parameter mentions the element type.
+fn needs_generic_order(in l: L) -> bool {
+    for i in 0..l.program.insts.len() {
+        let inst = l.program.inst(i);
+        if inst.op == Op::Call
+            && inst.ty != MISSING_NAME
+            && l.ctx.types.name(inst.ty) == l.ctx.world.k.region_seq
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
     let mut s = empty_sites();
+    let ordered = needs_generic_order(in l);
     let views = view_binds(in l.program, in l.ctx.names);
     s.slots.resize(l.program.insts.len(), 0);
     let mut rows = ChunkSeq::new[u32]();
@@ -895,11 +915,17 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
                 let inst = l.program.inst(ii);
                 let edge_start = s.edges.len();
                 let mut ready = false;
-                if inst.op == Op::Bind && (sources.len() != 0 || views.is_view(ii)) {
+                if inst.op == Op::Bind && (!sources.is_empty() || views.is_view(ii)) {
                     // Prefer the checker's element-view spans; fall back to
                     // the written-through binds `view_binds` finds.
-                    if sources.len() != 0 {
-                        ready = element_bind(in l.program, inst, in sources, global, inout s.words);
+                    if !sources.is_empty() {
+                        ready = element_bind(
+                            in l.program,
+                            inst,
+                            in sources.as_slice(),
+                            global,
+                            inout s.words
+                        );
                     }
                     if !ready && views.is_view(ii) {
                         let row = views.row_start(ii);
@@ -910,14 +936,14 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
                         }
                         ready = true;
                     }
-                } else if inst.op == Op::Fip && bindings.tables.len() != 0 {
+                } else if inst.op == Op::Fip && !bindings.tables.is_empty() {
                     ready = box_site(in l, inst, in view, in bindings, in rows, global, inout s);
                 } else if inst.op == Op::Handle {
                     let slot = handlers
                         .try_get(l.program.op(add(inst.a, HANDLE_POOL_OPERAND)))
                         .unwrap_or(0);
                     if slot != 0 {
-                        let h = l.ast.handler(wrapping_sub(slot, 1));
+                        let h = l.ast.handler(slot -% 1);
                         ready = handle_site(inout l, inst, h, in rows, global, inout s);
                     }
                 } else if inst.op == Op::Call {
@@ -934,6 +960,27 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
                             global,
                             inout s.words
                         );
+                    } else if ordered {
+                        let index = l.ast.fn_index(callee);
+                        if index < l.ast.fns.len() {
+                            let target = l.ast.function(index);
+                            let args = inc(inst.a);
+                            let types = add(inc(args), l.program.op(args) *% ARG_WORDS);
+                            if target.generic_count > 1
+                                && l.program.op(types) == target.generic_count
+                            {
+                                let row = w(u32_at(in rows, w(callee))) -% 1;
+                                s.edges.push(row);
+                                s.words.push(global);
+                                s.words.push(SITE_GENERIC_ORDER);
+                                s.words.push(target.generic_count);
+                                for j in 0..target.generic_count {
+                                    let generic = l.ast.generic(add(target.generic_start, j));
+                                    s.words.push(w(generic.name));
+                                }
+                                ready = true;
+                            }
+                        }
                     }
                 } else if inst.op == Op::Closure {
                     // The closure's captured names and lifted body, as the
@@ -943,7 +990,7 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
                     if let Option::Some(body) = closure_body_row(in l, inst, inout row) {
                         let slot = u32_at(in rows, w(body));
                         if slot != 0 {
-                            s.edges.push(w(wrapping_sub(slot, 1)));
+                            s.edges.push(w(slot -% 1));
                             s.words.push(global);
                             s.words.extend(in row.as_slice());
                             ready = true;

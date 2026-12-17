@@ -145,7 +145,7 @@ pub fn prepared_for(
 }
 
 // Ids::next: hand out the counter, failing once it would overflow.
-pub fn next_id(inout p: Prepared) -> Option[u64] {
+pub fn next_id(inout p.{serial}: Prepared) -> Option[u64] {
     let n = p.serial;
     if n == MAX_U64 {
         Option::None
@@ -156,7 +156,7 @@ pub fn next_id(inout p: Prepared) -> Option[u64] {
 }
 
 // Push one patch, or record the patch budget failure and answer false.
-pub fn emit(inout p: Prepared, max: u64, o: Op) -> bool {
+pub fn emit(inout p.{fault, ops}: Prepared, max: u64, o: Op) -> bool {
     if p.ops.len() >= max {
         p.fault = Option::Some(ViewFault::Budget(Budget::Patches));
         false
@@ -166,7 +166,7 @@ pub fn emit(inout p: Prepared, max: u64, o: Op) -> bool {
     }
 }
 
-pub fn exhausted(inout p: Prepared) {
+pub fn exhausted(inout p.{fault}: Prepared) {
     p.fault = Option::Some(ViewFault::IdentityExhausted);
 }
 
@@ -178,18 +178,7 @@ pub fn exhausted(inout p: Prepared) {
 // the old node with tree node `ti`'s key and `new_of[oi]` the tree node
 // with old node `oi`'s key (none when absent). Keys are unique on both
 // sides.
-pub fn match_keys(
-    in old: Mounted,
-    in t: Tree,
-    inout old_of: ChunkSeq[u64],
-    inout new_of: ChunkSeq[u64]
-) {
-    for i in 0..t.nodes.len() {
-        old_of.push(NONE_ID);
-    }
-    for i in 0..old.nodes.len() {
-        new_of.push(NONE_ID);
-    }
+pub fn match_keys(in old: Mounted, in t: Tree, inout old_of: Slice[u64], inout new_of: Slice[u64]) {
     if !old.present {
         return;
     }
@@ -220,10 +209,7 @@ pub fn match_keys(
 
 // pos[ti]: the pre-order position of tree node `ti` (every node of a
 // validated tree is in its order).
-pub fn positions(in t: Tree, inout pos: ChunkSeq[u64]) {
-    for i in 0..t.nodes.len() {
-        pos.push(NONE_ID);
-    }
+pub fn positions(in t: Tree, inout pos: Slice[u64]) {
     for oi in 0..t.order.len() {
         pos.try_set(seq_u64(in t.order, oi), oi);
     }
@@ -231,7 +217,29 @@ pub fn positions(in t: Tree, inout pos: ChunkSeq[u64]) {
 
 pub fn mount_next(
     in old: Mounted,
-    inout p: Prepared,
+    inout p.{
+        cur_len,
+        cur_start,
+        fault,
+        m.keys,
+        m.kids,
+        m.kidx,
+        m.nodes,
+        m.present,
+        m.props,
+        m.sorted,
+        m.subs,
+        m.text,
+        prev,
+        serial,
+        tree.kids,
+        tree.kidx,
+        tree.nodes,
+        tree.order,
+        tree.props,
+        tree.sorted,
+        tree.subs
+    }: Prepared,
     in text: Slice[u8],
     in old_of: ChunkSeq[u64],
     in pos: ChunkSeq[u64]
@@ -449,7 +457,7 @@ pub fn teardown(in old: Mounted, inout p: Prepared, in found: ChunkSeq[u64], max
 }
 
 // Create new widgets, bind or update slots, subscribe, in pre-order.
-pub fn create(in old: Mounted, inout p: Prepared, max: u64) -> bool {
+pub fn create(in old: Mounted, inout p.{fault, ops, m, prev}: Prepared, max: u64) -> bool {
     for nj in 0..p.m.nodes.len() {
         let node = mnode(in p.m.nodes, nj);
         let prev = seq_u64(in p.prev, nj);
@@ -493,7 +501,10 @@ pub fn create(in old: Mounted, inout p: Prepared, max: u64) -> bool {
 }
 
 // Attach and reorder children: moves for retained edges, inserts for new.
-pub fn attach(inout p: Prepared, max: u64) -> bool {
+pub fn attach(
+    inout p.{fault, ops, cur, cur_len, cur_start, m.kids, m.kidx, m.nodes}: Prepared,
+    max: u64
+) -> bool {
     let mut work: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for nj in 0..p.m.nodes.len() {
         let node = mnode(in p.m.nodes, nj);
@@ -530,12 +541,16 @@ pub fn attach(inout p: Prepared, max: u64) -> bool {
 // plan::build: the sparse patch plan from `old` to the validated tree in
 // `p.tree` (or to nothing), in the same safe application order.
 pub fn plan(in old: Mounted, inout p: Prepared, has_tree: bool, in text: Slice[u8], max: u64) {
-    let mut old_of: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut new_of: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut pos: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let count = if has_tree { p.tree.nodes.len() } else { 0 };
+    let mut new_of = ChunkSeq::with_capacity[u64](old.nodes.len());
+    new_of.resize(old.nodes.len(), NONE_ID);
+    let mut pos = ChunkSeq::with_capacity[u64](count);
+    pos.resize(count, NONE_ID);
     if has_tree {
-        match_keys(in old, in p.tree, inout old_of, inout new_of);
-        positions(in p.tree, inout pos);
+        let mut old_of = ChunkSeq::with_capacity[u64](count);
+        old_of.resize(count, NONE_ID);
+        match_keys(in old, in p.tree, inout old_of.as_slice_mut(), inout new_of.as_slice_mut());
+        positions(in p.tree, inout pos.as_slice_mut());
         mount_next(in old, inout p, in text, in old_of, in pos);
         match p.fault {
             Option::Some(_) => {
@@ -544,8 +559,7 @@ pub fn plan(in old: Mounted, inout p: Prepared, has_tree: bool, in text: Slice[u
             Option::None => (),
         }
     }
-    // found[oi]: old node `oi`'s key in the new tree, or none.
-    let mut found: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](old.nodes.len());
+    // Convert the key matches to mounted positions in place for teardown.
     for oi in 0..old.nodes.len() {
         let node = mnode(in old.nodes, oi);
         let ti = seq_u64(in new_of, oi);
@@ -554,7 +568,7 @@ pub fn plan(in old: Mounted, inout p: Prepared, has_tree: bool, in text: Slice[u
         } else {
             seq_u64(in pos, ti)
         };
-        found.push(nj);
+        new_of.try_set(oi, nj);
         let same = nj != NONE_ID && mnode(in p.m.nodes, nj).kind == node.kind;
         p.succ.push(if same { nj } else { NONE_ID });
     }
@@ -570,7 +584,7 @@ pub fn plan(in old: Mounted, inout p: Prepared, has_tree: bool, in text: Slice[u
         if !detach(in old, inout p, max) {
             return;
         }
-        if !teardown(in old, inout p, in found, max) {
+        if !teardown(in old, inout p, in new_of, max) {
             return;
         }
     }

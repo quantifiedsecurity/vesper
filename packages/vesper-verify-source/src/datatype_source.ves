@@ -1,6 +1,7 @@
 // Lower nominal constructor equalities to the independent datatype kernel.
 // Word payloads are opaque u64 values: this lane proves structural facts
 // without enumerating their bit patterns or assuming word arithmetic.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take, take_word, token_spells, unlocated
 };
@@ -58,9 +59,9 @@ struct Query {
 }
 
 pub fn next(in p: Parser, pos: u64) -> u64 {
-    let mut i = wrapping_add(pos, 1);
+    let mut i = pos +% 1;
     while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     i
 }
@@ -91,9 +92,9 @@ pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
             return true;
         }
         if k == k_l_brace() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if k == k_r_brace() && depth != 0 {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else if k == k_l_paren() && depth != 0 {
             let field = next(in p, i);
             if !token_spells(in p.tokens, field, in src, in BOOLEAN)
@@ -156,10 +157,10 @@ fn read_sort(
         return Option::Some(WORD_SORT);
     }
     let name = symbol(inout p, k_upper())?;
-    let mut args = ChunkSeq::new[u64]();
+    let mut args = take_vector[u64](inout p.work.words);
     if take(inout p, k_l_bracket()) {
         loop {
-            args.push(read_sort(inout p, in src, in layouts, wrapping_add(depth, 1))?);
+            args.push(read_sort(inout p, in src, in layouts, depth +% 1)?);
             if !take(inout p, k_comma()) {
                 break;
             }
@@ -168,7 +169,9 @@ fn read_sort(
             return Option::None;
         }
     }
-    lookup(in layouts, name, in args)
+    let args_result = lookup(in layouts, name, in args);
+    return_vector[u64](inout p.work.words, sink args);
+    args_result
 }
 
 fn empty(first: u64, runtime: bool) -> Query {
@@ -176,12 +179,12 @@ fn empty(first: u64, runtime: bool) -> Query {
     offsets.push(0);
     let mut numbers = ChunkSeq::new[Numeral]();
     numbers.push(Numeral { value: 0, head: first });
-    numbers.push(Numeral { value: 1, head: wrapping_add(first, 1) });
+    numbers.push(Numeral { value: 1, head: first +% 1 });
     Query {
         arena: Arena {
             terms: Terms {
                 symbols: ChunkSeq::new[u64](),
-                offsets: offsets,
+                offsets,
                 children: ChunkSeq::new[u64](),
                 atom_left: ChunkSeq::new[u64](),
                 atom_right: ChunkSeq::new[u64]()
@@ -190,20 +193,20 @@ fn empty(first: u64, runtime: bool) -> Query {
             constructors: ChunkSeq::new[bool]()
         },
         parameters: ChunkSeq::new[Parameter](),
-        numbers: numbers,
+        numbers,
         missing: Option::None,
         views: ChunkSeq::new[Condition](),
         projections: ChunkSeq::new[Projection](),
-        runtime: runtime,
+        runtime,
         visible_result: Option::None,
         clauses_start: 0,
         clauses_end: 0,
-        next_head: wrapping_add(first, FIRST_FRESH_NUMERAL)
+        next_head: first +% FIRST_FRESH_NUMERAL
     }
 }
 
 fn term_node(
-    inout q: Query,
+    inout q.{arena}: Query,
     name: u64,
     sort: u64,
     constructor: bool,
@@ -222,7 +225,7 @@ fn term_node(
         }
     }
     let node = q.arena.sorts.len();
-    if node >= MAX_TERMS || wrapping_add(q.arena.terms.children.len(), fields.len()) > MAX_FIELDS {
+    if node >= MAX_TERMS || (q.arena.terms.children.len() +% fields.len()) > MAX_FIELDS {
         return Option::None;
     }
     q.arena.sorts.push(sort);
@@ -236,7 +239,7 @@ fn term_node(
 fn parameter(in q: Query, name: u32) -> Option[u64] {
     let mut i = q.parameters.len();
     while i != 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let prior = q.parameters.try_get(i)?;
         if prior.name == name {
             return Option::Some(prior.node);
@@ -275,9 +278,9 @@ fn formals(
             Option::None => return false
         };
         let head = q.next_head;
-        q.next_head = wrapping_add(head, 1);
+        q.next_head = head +% 1;
         match term_node(inout q, head, sort, false, in ChunkSeq::new[u64]()) {
-            Option::Some(v) => q.parameters.push(Parameter { name: name, node: v }),
+            Option::Some(v) => q.parameters.push(Parameter { name, node: v }),
             Option::None => return false,
         }
         if !take(inout p, k_comma()) {
@@ -287,7 +290,7 @@ fn formals(
     take(inout p, k_r_paren())
 }
 
-fn numeral(inout q: Query, value: u64) -> Option[u64] {
+fn numeral(inout q.{arena, next_head, numbers}: Query, value: u64) -> Option[u64] {
     let mut known: Option[u64] = Option::None;
     for n in q.numbers {
         if n.value == value {
@@ -299,8 +302,8 @@ fn numeral(inout q: Query, value: u64) -> Option[u64] {
         Option::Some(head) => head,
         Option::None => {
             let head = q.next_head;
-            q.next_head = wrapping_add(head, 1);
-            q.numbers.push(Numeral { value: value, head: head });
+            q.next_head = head +% 1;
+            q.numbers.push(Numeral { value, head });
             head
         },
     };
@@ -328,7 +331,7 @@ fn term_expected(
     let mut node = primary(inout p, in src, in layouts, inout q, depth, expected)?;
     while take(inout p, @vesper/front::kinds::k_dot()) {
         let sort = q.arena.sorts.try_get(node)?;
-        if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        if let Option::Some(layout) = layouts.try_get(sort -% FIRST_NOMINAL_SORT) {
             if !layout.record {
                 return Option::None;
             }
@@ -351,7 +354,7 @@ fn term_expected(
                 }
                 // A struct has exactly one constructor. Its reconstruction defines
                 // total selectors even when the record is symbolic.
-                let mut fields = ChunkSeq::new[u64]();
+                let mut fields = take_vector[u64](inout p.work.words);
                 for field_sort in variant.fields {
                     let field = fresh(inout q, field_sort)?;
                     q.projections
@@ -362,6 +365,7 @@ fn term_expected(
                 let fact = relation(inout q, node, view, true)?;
                 q.views.push(fact);
                 node = fields.try_get(index)?;
+                return_vector[u64](inout p.work.words, sink fields);
             } else {
                 return Option::None;
             }
@@ -422,7 +426,7 @@ fn primary(
     let name = symbol(inout p, k_upper())?;
     let mut selected: Option[u64] = Option::None;
     if let Option::Some(sort) = expected {
-        if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        if let Option::Some(layout) = layouts.try_get(sort -% FIRST_NOMINAL_SORT) {
             if layout.name == name {
                 selected = expected;
             }
@@ -446,7 +450,7 @@ fn primary(
     } else {
         symbol(inout p, k_upper())?
     };
-    let mut fields = ChunkSeq::new[u64]();
+    let mut fields = take_vector[u64](inout p.work.words);
     let mut labels = ChunkSeq::new[u32]();
     let close = if record { k_r_brace() } else { k_r_paren() };
     if take(inout p, if record { k_l_brace() } else { k_l_paren() }) {
@@ -467,9 +471,7 @@ fn primary(
             }
             let mut field_sort: Option[u64] = Option::None;
             if let Option::Some(sort) = selected {
-                if let Option::Some(layout) = layouts
-                    .try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))
-                {
+                if let Option::Some(layout) = layouts.try_get(sort -% FIRST_NOMINAL_SORT) {
                     for variant in layout.variants {
                         if variant.name == ctor {
                             let index = if record {
@@ -486,21 +488,15 @@ fn primary(
             }
             let field = match shorthand {
                 Option::Some(node) => node,
-                Option::None => term_expected(
-                    inout p,
-                    in src,
-                    in layouts,
-                    inout q,
-                    wrapping_add(depth, 1),
-                    field_sort
-                )?,
+                Option::None =>
+                    term_expected(inout p, in src, in layouts, inout q, depth +% 1, field_sort)?,
             };
             fields.push(field);
             if !take(inout p, k_comma()) {
                 break;
             }
         }
-        if !take(inout p, close) || (!record && fields.len() == 0) {
+        if !take(inout p, close) || (!record && fields.is_empty()) {
             return Option::None;
         }
     }
@@ -525,9 +521,7 @@ fn primary(
                 advance(inout p);
                 while take(inout p, @vesper/front::kinds::k_dot()) {
                     let sort = selected?;
-                    if let Option::Some(layout) = layouts
-                        .try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))
-                    {
+                    if let Option::Some(layout) = layouts.try_get(sort -% FIRST_NOMINAL_SORT) {
                         if !layout.record {
                             return Option::None;
                         }
@@ -552,7 +546,7 @@ fn primary(
     let mut result: Option[(u64, u64)] = Option::None;
     let mut ordered = ChunkSeq::new[u64]();
     for i in 0..layouts.len() {
-        let sort = wrapping_add(i, FIRST_NOMINAL_SORT);
+        let sort = i +% FIRST_NOMINAL_SORT;
         if let Option::Some(layout) = layouts.try_get(i) {
             if layout.name == name
                 && layout.record == record
@@ -565,6 +559,7 @@ fn primary(
                     {
                         let mut compatible = true;
                         let mut args = ChunkSeq::new[u64]();
+                        args.resize(fields.len(), 0);
                         for j in 0..fields.len() {
                             let index = if record {
                                 field_index(in labels, variant.labels.try_get(j)?)?
@@ -572,7 +567,7 @@ fn primary(
                                 j
                             };
                             let node = fields.try_get(index)?;
-                            args.push(node);
+                            let _ = args.try_set(j, node);
                             compatible = compatible
                                 && q.arena.sorts.try_get(node) == variant.fields.try_get(j);
                         }
@@ -596,14 +591,15 @@ fn primary(
             sorts.push(q.arena.sorts.try_get(node)?);
         }
         q.missing = Option::Some(Application {
-            name: name,
+            name,
             constructor: ctor,
-            boxed: boxed,
-            labels: labels,
+            boxed,
+            labels,
             fields: sorts
         });
         return Option::None;
     }
+    return_vector[u64](inout p.work.words, sink fields);
     let (head, sort) = result?;
     term_node(inout q, head, sort, true, in ordered)
 }
@@ -616,7 +612,7 @@ fn comparison(
 ) -> Option[Condition] {
     let left = term(inout p, in src, in layouts, inout q, 0)?;
     let sort = q.arena.sorts.try_get(left)?;
-    let comparison = operator(inout p, in src, in layouts, sort)?;
+    let comparison = operator(inout p, in src, in layouts.as_slice(), sort)?;
     let right = if comparison != Option::None {
         term_expected(inout p, in src, in layouts, inout q, 0, Option::Some(sort))?
     } else {
@@ -636,7 +632,7 @@ fn snapshot_operator(inout p: Parser, in src: Slice[u8]) -> bool {
 fn operator(
     inout p: Parser,
     in src: Slice[u8],
-    in layouts: ChunkSeq[Layout],
+    in layouts: Slice[Layout],
     sort: u64
 ) -> Option[Option[bool]] {
     if kind(in p) == @vesper/front::kinds::k_eq() {
@@ -651,15 +647,15 @@ fn operator(
     }
     // Runtime equality can only use structural certificate rules when every
     // reachable payload supports them. In particular, a copy binder admits NaN.
-    let mut pending = ChunkSeq::new[u64]();
-    let mut seen = ChunkSeq::new[u64]();
+    let mut pending = take_vector[u64](inout p.work.words);
+    let mut seen = take_vector[u64](inout p.work.words);
     pending.push(sort);
     while let Option::Some(next) = pending.pop() {
-        if next < FIRST_NOMINAL_SORT || contains(in seen, next) {
+        if next < FIRST_NOMINAL_SORT || contains(in seen.as_slice(), next) {
             continue;
         }
         seen.push(next);
-        if let Option::Some(layout) = layouts.try_get(wrapping_sub(next, FIRST_NOMINAL_SORT)) {
+        if let Option::Some(layout) = layouts.try_get(next -% FIRST_NOMINAL_SORT) {
             if layout.rigid {
                 return Option::None;
             }
@@ -670,10 +666,17 @@ fn operator(
             return Option::None;
         }
     }
+    return_vector[u64](inout p.work.words, sink pending);
+    return_vector[u64](inout p.work.words, sink seen);
     Option::Some(Option::Some(equal))
 }
 
-fn relation(inout q: Query, left: u64, right: u64, equal: bool) -> Option[Condition] {
+fn relation(
+    inout q.{arena.terms.atom_left, arena.terms.atom_right, arena.sorts}: Query,
+    left: u64,
+    right: u64,
+    equal: bool
+) -> Option[Condition] {
     if q.arena.sorts.try_get(left) != q.arena.sorts.try_get(right) {
         return Option::None;
     }
@@ -681,7 +684,7 @@ fn relation(inout q: Query, left: u64, right: u64, equal: bool) -> Option[Condit
         let first = at(in q.arena.terms.atom_left, i);
         let second = at(in q.arena.terms.atom_right, i);
         if (first == left && second == right) || (first == right && second == left) {
-            return Option::Some(Condition { atom: i, equal: equal });
+            return Option::Some(Condition { atom: i, equal });
         }
     }
     let atom = q.arena.terms.atom_left.len();
@@ -690,7 +693,7 @@ fn relation(inout q: Query, left: u64, right: u64, equal: bool) -> Option[Condit
     }
     q.arena.terms.atom_left.push(left);
     q.arena.terms.atom_right.push(right);
-    Option::Some(Condition { atom: atom, equal: equal })
+    Option::Some(Condition { atom, equal })
 }
 
 fn pattern_variant(inout p: Parser, in layout: Layout) -> Option[u64] {
@@ -718,9 +721,9 @@ fn pattern_variant(inout p: Parser, in layout: Layout) -> Option[u64] {
     Option::None
 }
 
-fn fresh(inout q: Query, sort: u64) -> Option[u64] {
+fn fresh(inout q.{arena, next_head}: Query, sort: u64) -> Option[u64] {
     let field_head = q.next_head;
-    q.next_head = wrapping_add(field_head, 1);
+    q.next_head = field_head +% 1;
     term_node(inout q, field_head, sort, false, in ChunkSeq::new[u64]())
 }
 
@@ -740,20 +743,20 @@ fn pattern_fields(
     if depth >= MAX_DEPTH {
         return Option::None;
     }
-    if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+    if let Option::Some(layout) = layouts.try_get(sort -% FIRST_NOMINAL_SORT) {
         if let Option::Some(variant) = layout.variants.try_get(index) {
-            let mut fields = ChunkSeq::new[u64]();
-            if variant.fields.len() != 0 {
+            let mut fields = take_vector[u64](inout p.work.words);
+            if !variant.fields.is_empty() {
                 if !wildcard && !take(inout p, k_l_paren()) {
                     return Option::None;
                 }
                 for field_sort in variant.fields {
-                    if !wildcard && fields.len() != 0 && !take(inout p, k_comma()) {
+                    if !wildcard && !fields.is_empty() && !take(inout p, k_comma()) {
                         return Option::None;
                     }
                     let field = if !wildcard && kind(in p) == k_upper() {
                         if let Option::Some(inner) = layouts
-                            .try_get(wrapping_sub(field_sort, FIRST_NOMINAL_SORT))
+                            .try_get(field_sort -% FIRST_NOMINAL_SORT)
                         {
                             if inner.variants.len() != 1
                                 || pattern_variant(inout p, in inner)? != 0
@@ -768,7 +771,7 @@ fn pattern_fields(
                                 scope,
                                 field_sort,
                                 0,
-                                wrapping_add(depth, 1),
+                                depth +% 1,
                                 false
                             )?
                         } else {
@@ -796,7 +799,9 @@ fn pattern_fields(
                     return Option::None;
                 }
             }
-            term_node(inout q, variant.head, sort, true, in fields)
+            let fields_result = term_node(inout q, variant.head, sort, true, in fields);
+            return_vector[u64](inout p.work.words, sink fields);
+            fields_result
         } else {
             return Option::None;
         }
@@ -805,7 +810,7 @@ fn pattern_fields(
     }
 }
 
-fn contains(in seen: ChunkSeq[u64], index: u64) -> bool {
+fn contains(in seen: Slice[u64], index: u64) -> bool {
     for prior in seen {
         if prior == index {
             return true;
@@ -842,7 +847,7 @@ fn match_goal(
             inout goals,
             start,
             expected,
-            wrapping_add(depth, 1)
+            depth +% 1
         )?;
         if !take(inout p, if block { k_r_brace() } else { k_r_paren() }) {
             return Option::None;
@@ -859,7 +864,7 @@ fn match_goal(
             relation(inout q, left, value, equal)?
         } else {
             let sort = q.arena.sorts.try_get(value)?;
-            if let Option::Some(equal) = operator(inout p, in src, in layouts, sort)? {
+            if let Option::Some(equal) = operator(inout p, in src, in layouts.as_slice(), sort)? {
                 // Compare the value of each leaf with the already typed left
                 // operand. A leaf of a different sort invalidates the proof.
                 return match_goal(
@@ -871,7 +876,7 @@ fn match_goal(
                     inout goals,
                     start,
                     Option::Some((value, equal)),
-                    wrapping_add(depth, 1)
+                    depth +% 1
                 );
             }
             let truth = term_node(inout q, TRUE_HEAD, BOOLEAN_SORT, true, in ChunkSeq::new[u64]())?;
@@ -879,36 +884,36 @@ fn match_goal(
         };
         let mut path = ChunkSeq::new[Condition]();
         path.extend(in guards.as_slice());
-        goals.push(Goal { fact: fact, guards: path, start: start, end: p.last_end });
+        goals.push(Goal { fact, guards: path, start, end: p.last_end });
         return Option::Some(true);
     }
     let scrutinee = term(inout p, in src, in layouts, inout q, 0)?;
     let sort = q.arena.sorts.try_get(scrutinee)?;
-    if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+    if let Option::Some(layout) = layouts.try_get(sort -% FIRST_NOMINAL_SORT) {
         if layout.rigid {
             return Option::None;
         }
         if !take(inout p, k_l_brace()) {
             return Option::None;
         }
-        let mut seen = ChunkSeq::new[u64]();
+        let mut seen = take_vector[u64](inout p.work.words);
         while kind(in p) != k_r_brace() {
             let wildcard = take_word(inout p, in src, in "_");
-            let mut cases = ChunkSeq::new[u64]();
+            let mut cases = take_vector[u64](inout p.work.words);
             if wildcard {
                 for i in 0..layout.variants.len() {
-                    if !contains(in seen, i) {
+                    if !contains(in seen.as_slice(), i) {
                         cases.push(i);
                     }
                 }
             } else {
                 let index = pattern_variant(inout p, in layout)?;
-                if contains(in seen, index) {
+                if contains(in seen.as_slice(), index) {
                     return Option::None;
                 }
                 cases.push(index);
             }
-            if cases.len() == 0 {
+            if cases.is_empty() {
                 return Option::None;
             }
             let arm = p.pos;
@@ -943,7 +948,7 @@ fn match_goal(
                         inout goals,
                         arm_start,
                         expected,
-                        wrapping_add(depth, 1)
+                        depth +% 1
                     )?;
                     if expected != Option::None || !take(inout p, k_and()) {
                         break;
@@ -952,6 +957,7 @@ fn match_goal(
                 guards.truncate(path);
                 q.parameters.truncate(scope);
             }
+            return_vector[u64](inout p.work.words, sink cases);
             if !take(inout p, k_comma()) {
                 break;
             }
@@ -959,6 +965,7 @@ fn match_goal(
         if seen.len() != layout.variants.len() || !take(inout p, k_r_brace()) {
             return Option::None;
         }
+        return_vector[u64](inout p.work.words, sink seen);
         Option::Some(true)
     } else {
         return Option::None;
@@ -966,17 +973,17 @@ fn match_goal(
 }
 
 fn literal(fact: Condition, opposite: bool) -> u64 {
-    let base = wrapping_mul(wrapping_add(fact.atom, 1), LITERAL_RADIX);
+    let base = (fact.atom +% 1) *% LITERAL_RADIX;
     if fact.equal != opposite {
         base
     } else {
-        wrapping_add(base, 1)
+        base +% 1
     }
 }
 
 fn contradicted(
     in q: Query,
-    in required: ChunkSeq[Condition],
+    in required: Slice[Condition],
     goal: Option[Condition],
     in vc: Slice[u8],
     budget: u64,
@@ -984,14 +991,15 @@ fn contradicted(
 ) -> bool {
     let mut literals = ChunkSeq::new[u64]();
     let mut offsets = ChunkSeq::new[u64]();
-    offsets.push(0);
+    offsets.resize(required.len() +% (if goal == Option::None { 1 } else { 1 +% 1 }), 0);
+
     for fact in required {
         literals.push(literal(fact, false));
-        offsets.push(literals.len());
+        let _ = offsets.try_set(literals.len(), literals.len());
     }
     if let Option::Some(fact) = goal {
         literals.push(literal(fact, true));
-        offsets.push(literals.len());
+        let _ = offsets.try_set(literals.len(), literals.len());
     }
     let limits = DatatypeLimits { lemmas: LEMMA_LIMIT, theory: budget, search: budget };
     let before = receipts.audit_proofs;
@@ -1054,7 +1062,7 @@ fn proof(
         }
         q.visible_result = if post { result } else { Option::None };
         loop {
-            if wrapping_add(required.len(), goals.len()) >= MAX_ATOMS {
+            if (required.len() +% goals.len()) >= MAX_ATOMS {
                 return invalid;
             }
             if post {
@@ -1087,7 +1095,7 @@ fn proof(
     }
     q.visible_result = Option::None;
     q.clauses_end = p.last_end;
-    if goals.len() == 0 || !take(inout p, k_l_brace()) {
+    if goals.is_empty() || !take(inout p, k_l_brace()) {
         return invalid;
     }
     let mut returns = ChunkSeq::new[Goal]();
@@ -1105,7 +1113,7 @@ fn proof(
             0
         )
             == Option::None
-            || returns.len() == 0
+            || returns.is_empty()
         {
             return invalid;
         }
@@ -1140,7 +1148,7 @@ fn proof(
             let payload = self::datatype_source_model::encode(in model);
             let signatures = self::datatype_source_model::signatures(in layouts, in q.numbers);
             let mut literals = ChunkSeq::new[u64]();
-            let mut offsets = ChunkSeq::new[u64]();
+            let mut offsets = take_vector[u64](inout p.work.words);
             offsets.push(0);
             for fact in required {
                 literals.push(literal(fact, false));
@@ -1157,12 +1165,13 @@ fn proof(
                 limits,
                 inout receipts
             );
+            return_vector[u64](inout p.work.words, sink offsets);
         }
     } else {
         return unlocated(
             if contradicted(
                 in q,
-                in required,
+                in required.as_slice(),
                 Option::None,
                 in src[signature_start..p.last_end],
                 budget,
@@ -1190,7 +1199,7 @@ fn proof(
             premises.extend(in goal.guards.as_slice());
             if contradicted(
                 in q,
-                in premises,
+                in premises.as_slice(),
                 Option::Some(goal.fact),
                 in src[goal.start..goal.end],
                 budget,
@@ -1212,7 +1221,7 @@ fn proof(
             } else {
                 UNKNOWN
             };
-            return Report { status: status, start: goal.start, end: goal.end };
+            return Report { status, start: goal.start, end: goal.end };
         }
     }
     unlocated(VERIFIED)
@@ -1233,7 +1242,7 @@ pub fn check(
         Option::Some(v) => v,
         Option::None => return invalid,
     };
-    if registry.source.len() != 0 && !declarations_typed(in registry.source.as_slice()) {
+    if !registry.source.is_empty() && !declarations_typed(in registry.source.as_slice()) {
         return invalid;
     }
     let mut erased = ChunkSeq::new[u8]();

@@ -2,6 +2,7 @@
 //! A recursive result may flow through a chain of boxed enum constructors
 //! before reaching a return. Emit the chain outside-in, advancing the
 //! destination cursor to the next iteration without growing the stack.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/native-backend::scalar::{CONSTANT, JUMP_LABEL, NO_VALUE};
@@ -82,7 +83,7 @@ fn exit_value(in low: L, f: FnR, b: BlockRow) -> Option[u64] {
     if b.ic == 0 {
         return Option::None;
     }
-    let last = low.program.inst(wrapping_sub(add(b.i0, b.ic), 1));
+    let last = low.program.inst(add(b.i0, b.ic) -% 1);
     if last.op == Op::Exit
         && last.n == EXIT_OPERANDS
         && n32(low.program.op(add(last.a, EXIT_OWNER_OPERAND))) == f.name
@@ -153,7 +154,7 @@ fn tmc_shape_ok(in low: L, f: FnR, in m: Function) -> bool {
     if m.handler.is_some() || m.lexical.is_some() || m.operation.is_some() {
         return false;
     }
-    if m.region.scope.loans.len() != 0 || m.continuation_return != NO_VALUE {
+    if !m.region.scope.loans.is_empty() || m.continuation_return != NO_VALUE {
         return false;
     }
     if m.selector.is_some() || m.string_scope.is_some() || m.sequence.output.is_some() {
@@ -221,22 +222,20 @@ fn tmc_call_step(
             boxed = NO_VALUE;
             current = w(next_inst.dest);
             replaced.push(current);
-        } else if (next_inst.op == Op::Read
+        } else if !((next_inst.op == Op::Read
             || next_inst.op == Op::Const
             || next_inst.op == Op::Binary
             || next_inst.op == Op::Unary
             || next_inst.op == Op::Unit)
-            && is_tmc_scalar(m.kind(w(next_inst.dest)))
+            && is_tmc_scalar(m.kind(w(next_inst.dest))))
         {
-            continue;
-        } else {
             return Option::None;
         }
     }
     if boxed != NO_VALUE || body_end == first {
         return Option::None;
     }
-    let last_body = low.program.inst(wrapping_sub(body_end, 1));
+    let last_body = low.program.inst(body_end -% 1);
     if w(last_body.dest) != current {
         return Option::None;
     }
@@ -249,11 +248,11 @@ fn tmc_call_step(
         return Option::None;
     }
     Option::Some(TmcStep {
-        block: block,
+        block,
         call_index: index,
         finish: current,
-        replaced: replaced,
-        spine: spine,
+        replaced,
+        spine,
     })
 }
 
@@ -270,7 +269,7 @@ pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan
         let b = low.program.block(add(row.b0, block));
         let exit = exit_value(in low, f, b);
         let body_end = if exit.is_some() {
-            wrapping_sub(add(b.i0, b.ic), 1)
+            add(b.i0, b.ic) -% 1
         } else {
             add(b.i0, b.ic)
         };
@@ -284,7 +283,7 @@ pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan
             if inst.op == Op::Call && n32(low.program.op(inst.a)) == f.name {
                 match tmc_call_step(in low, f, row, in m, block, b.i0, index, body_end, exit_val) {
                     Option::Some(step) => {
-                        if step.spine.len() != 0 {
+                        if !step.spine.is_empty() {
                             has_constructor = true;
                         }
                         steps.push(sink step);
@@ -319,7 +318,7 @@ pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan
         }
     }
     if has_constructor {
-        Option::Some(TmcPlan { header: NO_VALUE, steps: steps })
+        Option::Some(TmcPlan { header: NO_VALUE, steps })
     } else {
         Option::None
     }
@@ -353,22 +352,22 @@ pub fn lower_tmc_step(
     block: u64,
     header: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> bool {
-    if step.spine.len() != 0 {
+    if !step.spine.is_empty() {
         let allocator = graph.discover_import(NativeImport::Calloc);
         let exit = graph.discover_import(NativeImport::Exit);
         if allocator == NO_VALUE || exit == NO_VALUE {
             return false;
         }
-        let runtime = BoxRuntime { calloc: allocator, exit: exit };
+        let runtime = BoxRuntime { calloc: allocator, exit };
         let cells = enum_cells(in low, f.result);
         if cells == 0 || cells > MAX_RESULT_CELLS {
             return false;
         }
         let mut cursor = m.load_cell(m.result_home(), ScalarKind::U64);
         for rev in 0..step.spine.len() {
-            let node = match step.spine.try_get(wrapping_sub(step.spine.len(), inc(rev))) {
+            let node = match step.spine.try_get(step.spine.len() -% inc(rev)) {
                 Option::Some(node) => node,
                 Option::None => return false,
             };
@@ -392,19 +391,19 @@ pub fn lower_tmc_step(
                 if raw == NO_VALUE {
                     return false;
                 }
-                m.store_addressed(cursor, raw, ScalarKind::U64, wrapping_mul(cell, HOME_BYTES));
+                m.store_addressed(cursor, raw, ScalarKind::U64, cell *% HOME_BYTES);
                 cell = inc(cell);
             }
             for i in cell..cells {
                 let zero = m.record(CONSTANT, 0, 0, 0);
-                m.store_addressed(cursor, zero, ScalarKind::U64, wrapping_mul(i, HOME_BYTES));
+                m.store_addressed(cursor, zero, ScalarKind::U64, i *% HOME_BYTES);
             }
             cursor = next;
         }
         m.store_cell(cursor, m.result_home(), ScalarKind::U64);
     }
     let call_inst = low.program.inst(step.call_index);
-    let mut arg_vals = ChunkSeq::new[u64]();
+    let mut arg_vals = take_vector[u64](inout m.work.words);
     for arg in 0..f.param_count {
         let kind = m.value_kind(arg);
         if kind == ScalarKind::Unit {
@@ -431,5 +430,6 @@ pub fn lower_tmc_step(
         m.store_cell(val, home, kind);
     }
     let _ = m.record(JUMP_LABEL, header, 0, 0);
+    return_vector(inout m.work.words, sink arg_vals);
     true
 }

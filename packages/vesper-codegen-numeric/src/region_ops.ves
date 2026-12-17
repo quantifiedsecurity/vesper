@@ -1,9 +1,8 @@
 use @vesper/cranelift-native::codes::{Cv, TyCode};
 use @vesper/cranelift-native::api::{
     Ty, Value, call_conv_default, create_stack_slot, declare_function, import_function, ins_call,
-    ins_convert, ins_iconcat, ins_iconst, ins_isplit, ins_load, ins_stack_addr, ins_store,
-    inst_result, linkage_import, linkage_local, module_pointer_type, sig_new, sig_param, sig_return,
-    value_type, Module, Builder
+    ins_convert, ins_iconcat, ins_iconst, ins_stack_addr, ins_store, inst_result, linkage_import,
+    linkage_local, module_pointer_type, sig_new, sig_param, sig_return, Module, Builder
 };
 // The `numeric` hook's region blocks: `region_enter`, `region_exit` and
 // `region_perform` of src/regions/native.rs, emitted through the lent
@@ -16,6 +15,60 @@ use @vesper/cranelift-native::api::{
 // payload (`isplit`/`iconcat`, which the shim lacks) is never requested.
 
 pub const NUM_REGION: u32 = 10;
+
+// A sequence lives in its caller's frame. The grow helper receives the
+// owning region separately and updates the same descriptor on each call.
+pub const SEQ_LENGTH: i32 = 0;
+pub const SEQ_CAPACITY: i32 = 8;
+pub const SEQ_DATA: i32 = 16;
+pub const SEQ_STRIDE: i32 = 24;
+pub const SEQ_ALIGNMENT: i32 = 32;
+const SEQ_DESCRIPTOR_BYTES: u32 = 40;
+pub const SEQ_MAX_ALIGNMENT: i64 = 64;
+pub const SEQ_RESERVE_NAME: Str = "vesper_region_seq_reserve";
+pub const SEQ_EXACT: i64 = 1;
+pub const SEQ_FALLIBLE: i64 = 2;
+const SEQ_RESERVE_ARGS: u32 = 4;
+
+// The caller supplies the checked target layout. Refuse an invalid
+// layout before allocating a stack slot or changing the builder.
+pub fn region_sequence_new(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    stride: u32,
+    alignment: u32
+) -> Option[Value] {
+    if alignment == 0 || widen_i64(alignment) > SEQ_MAX_ALIGNMENT {
+        return None;
+    }
+    let mask = alignment -% 1;
+    if (alignment & mask) != 0 || (stride & mask) != 0 {
+        return None;
+    }
+    let desc = r_alloc(inout builder, in module, SEQ_DESCRIPTOR_BYTES);
+    let width = r_iconst(inout builder, widen_u64(stride));
+    let align = r_iconst(inout builder, widen_u64(alignment));
+    ins_store(inout builder, RF_PLAIN, width, desc, SEQ_STRIDE);
+    ins_store(inout builder, RF_PLAIN, align, desc, SEQ_ALIGNMENT);
+    Some(desc)
+}
+
+// The result is a word boolean. Infallible operations fault in the
+// emitted runtime, before any element store or length update.
+pub fn region_sequence_reserve(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    record: Value,
+    desc: Value,
+    additional: Value,
+    exact: bool,
+    fallible: bool
+) -> Value {
+    let flags = (if exact { SEQ_EXACT } else { 0 }) | (if fallible { SEQ_FALLIBLE } else { 0 });
+    let policy = ins_iconst(inout builder, rty(TyCode::I64), flags);
+    let args = r_args(record, desc, additional, policy, SEQ_RESERVE_ARGS);
+    r_call(inout builder, inout module, false, in SEQ_RESERVE_NAME, in args.as_slice())
+}
 
 // `numeric::REGION_*`.
 const RK_OPEN: u64 = 1;
@@ -39,10 +92,10 @@ const RW_FIRST: u64 = 2;
 const RF_PLAIN: u32 = 0;
 
 fn rty(code: u32) -> Ty {
-    Ty { code: code }
+    Ty { code }
 }
 
-fn r_iconst(inout builder: Builder, value: u64) -> Value {
+fn r_iconst(inout builder.{raw}: Builder, value: u64) -> Value {
     ins_iconst(inout builder, rty(TyCode::I64), wrapping_i64(value))
 }
 
@@ -64,7 +117,7 @@ fn r_operands(kind: u64) -> u64 {
 // `region_call`: declare `name` with one `i64` per argument and an `i64`
 // result (imported in a JIT module, local otherwise), and call it.
 fn r_call(
-    inout builder: Builder,
+    inout builder.{raw}: Builder,
     inout module: Module,
     jit: bool,
     in name: Str,
@@ -81,7 +134,7 @@ fn r_call(
         linkage_local()
     };
     let func_id = declare_function(inout module, in name.as_bytes(), linkage, sig);
-    let func_ref = import_function(inout builder, inout module, func_id);
+    let func_ref = module.import_function(inout builder, func_id);
     ins_call(inout builder, func_ref, in args);
     inst_result(inout builder, 0)
 }
@@ -102,7 +155,7 @@ fn r_args(first: Value, second: Value, third: Value, fourth: Value, count: u32) 
 }
 
 // `alloc`: a zeroed stack slot of `max(size, 8)` bytes.
-fn r_alloc(inout builder: Builder, inout module: Module, size: u32) -> Value {
+fn r_alloc(inout builder.{raw}: Builder, in module: Module, size: u32) -> Value {
     let bytes = if size < 8 { 8 } else { size };
     let slot = create_stack_slot(inout builder, bytes, 3);
     let ptr = ins_stack_addr(inout builder, module_pointer_type(in module), slot, 0);
@@ -117,72 +170,10 @@ fn r_words_of(size: u64) -> u64 {
     ((size +% 7)) >> 3
 }
 
-// `region_store_payload`: `value` (a scalar, or the address of an
-// aggregate of `size` bytes) into the payload `handle` word by word.
-fn r_store_payload(
-    inout builder: Builder,
-    inout module: Module,
-    jit: bool,
-    id: Value,
-    handle: Value,
-    value: Value,
-    size: u64,
-    aggregate: bool,
-) {
-    let mut words = ChunkSeq::with_capacity[u32](4);
-    if aggregate {
-        for i in 0..r_words_of(size) {
-            let word = ins_load(
-                inout builder,
-                rty(TyCode::I64),
-                RF_PLAIN,
-                value,
-                wrapping_i32((i *% 8))
-            );
-            words.push(word.id);
-        }
-    } else {
-        let ty = value_type(inout builder, value).code;
-        if ty == TyCode::I128 {
-            let lo = ins_isplit(inout builder, value);
-            let hi = inst_result(inout builder, 1);
-            words.push(lo.id);
-            words.push(hi.id);
-        } else {
-            let word = if ty == TyCode::F64 {
-                ins_convert(inout builder, Cv::Bitcast, rty(TyCode::I64), value)
-            } else if ty == TyCode::F32 {
-                let bits = ins_convert(inout builder, Cv::Bitcast, rty(TyCode::I32), value);
-                ins_convert(inout builder, Cv::Uextend, rty(TyCode::I64), bits)
-            } else if ty < TyCode::I64 {
-                ins_convert(inout builder, Cv::Uextend, rty(TyCode::I64), value)
-            } else {
-                value
-            };
-            words.push(word.id);
-        }
-    }
-    for i in 0..words.len() {
-        let word = match words.try_get(i) {
-            Some(word_id) => Value { id: word_id },
-            None => value,
-        };
-        let index = r_iconst(inout builder, i);
-        let args = r_args(id, handle, index, word, 4);
-        let _r = r_call(
-            inout builder,
-            inout module,
-            jit,
-            in "vesper_region_store",
-            in args.as_slice()
-        );
-    }
-}
-
 // `region_load_payload`: the payload `handle`, a scalar of shim type `ty_code`
 // or the address of a fresh copy of an aggregate of `size` bytes.
 fn r_load_payload(
-    inout builder: Builder,
+    inout builder.{raw}: Builder,
     inout module: Module,
     jit: bool,
     id: Value,
@@ -192,7 +183,7 @@ fn r_load_payload(
     ty_code: u32,
 ) -> Value {
     if aggregate {
-        let ptr = r_alloc(inout builder, inout module, wrapping_u32(size));
+        let ptr = r_alloc(inout builder, in module, wrapping_u32(size));
         for i in 0..r_words_of(size) {
             let index = r_iconst(inout builder, i);
             let args = r_args(id, handle, index, index, 3);

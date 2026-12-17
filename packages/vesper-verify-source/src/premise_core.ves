@@ -25,7 +25,7 @@ pub struct Premises {
 pub fn premises(enabled: bool) -> Premises {
     Premises {
         guards: ChunkSeq::new[GuardSpan](),
-        enabled: enabled,
+        enabled,
         lean_requested: false,
         loop_proofs: ChunkSeq::new[u8](),
         vacuous: false,
@@ -34,13 +34,13 @@ pub fn premises(enabled: bool) -> Premises {
     }
 }
 
-pub fn observed_trigger_growth(inout evidence: Premises, span: GuardSpan) {
+pub fn observed_trigger_growth(inout evidence.{trigger_growth}: Premises, span: GuardSpan) {
     if evidence.trigger_growth.len() < self::trigger_advice::MAX_TRIGGER_WARNINGS {
         evidence.trigger_growth.push(span);
     }
 }
 
-pub fn guard(inout evidence: Premises, span: GuardSpan) {
+pub fn guard(inout evidence.{guards}: Premises, span: GuardSpan) {
     for prior in evidence.guards {
         if prior.start == span.start && prior.end == span.end {
             return;
@@ -52,8 +52,8 @@ pub fn guard(inout evidence: Premises, span: GuardSpan) {
 }
 
 fn intersection(
-    in clauses: ChunkSeq[Postcondition],
-    in active: ChunkSeq[bool],
+    in clauses: Slice[Postcondition],
+    in active: Slice[bool],
     omit: u64,
     domain: u64
 ) -> u64 {
@@ -71,20 +71,20 @@ fn intersection(
 
 // The CDCL result carries a checked RUP proof. Walk back from its final
 // empty clause, keeping only the original source clauses it depends on.
-fn proof_premises(in proof: Proof, in owners: ChunkSeq[u64], premise_count: u64) -> ChunkSeq[bool] {
+fn proof_premises(in proof: Proof, in owners: Slice[u64], premise_count: u64) -> ChunkSeq[bool] {
     let assumptions = owners.len();
-    let steps = wrapping_sub(proof.hint_offsets.len(), 1);
+    let steps = proof.hint_offsets.len() -% 1;
     let mut needed = ChunkSeq::new[bool]();
-    needed.resize(wrapping_add(assumptions, steps), false);
-    let marked = needed.try_set(wrapping_sub(needed.len(), 1), true);
+    needed.resize(assumptions +% steps, false);
+    let marked = needed.try_set(needed.len() -% 1, true);
     let mut step = steps;
     while step > 0 {
-        step = wrapping_sub(step, 1);
-        if !needed.try_get(wrapping_add(assumptions, step)).unwrap_or(false) {
+        step = step -% 1;
+        if !needed.try_get(assumptions +% step).unwrap_or(false) {
             continue;
         }
         let start = proof.hint_offsets.try_get(step).unwrap_or(0);
-        let end = proof.hint_offsets.try_get(wrapping_add(step, 1)).unwrap_or(0);
+        let end = proof.hint_offsets.try_get(step +% 1).unwrap_or(0);
         for i in start..end {
             let hint = proof.hints.try_get(i).unwrap_or(DOMAIN_CLAUSE);
             let marked = needed.try_set(hint, true);
@@ -95,7 +95,7 @@ fn proof_premises(in proof: Proof, in owners: ChunkSeq[u64], premise_count: u64)
     for clause in 1..assumptions {
         if needed.try_get(clause).unwrap_or(false) {
             let owner = owners.try_get(clause).unwrap_or(DOMAIN_CLAUSE);
-            let marked = active.try_set(wrapping_sub(owner, 1), true);
+            let marked = active.try_set(owner -% 1, true);
         }
     }
     active
@@ -105,17 +105,11 @@ pub fn explain(
     in input: ChunkSeq[Postcondition],
     rows: u64,
     budget: u64,
-    inout evidence: Premises
+    inout evidence.{clauses, enabled, vacuous}: Premises
 ) {
     evidence.clauses.truncate(0);
     evidence.vacuous = true;
-    explain_against(
-        in input,
-        rows,
-        wrapping_sub(shl(1, wrapping_u32(rows)), 1),
-        budget,
-        inout evidence
-    );
+    explain_against(in input, rows, shl(1, wrapping_u32(rows)) -% 1, budget, inout evidence);
 }
 
 pub fn explain_against(
@@ -123,13 +117,13 @@ pub fn explain_against(
     rows: u64,
     candidates: u64,
     budget: u64,
-    inout evidence: Premises
+    inout evidence.{clauses, enabled}: Premises
 ) {
     if !evidence.enabled || rows == 0 || rows >= MASK_BITS || input.len() > MAX_PREMISES {
         return;
     }
-    let domain = candidates & wrapping_sub(shl(1, wrapping_u32(rows)), 1);
-    if domain == 0 || input.len() == 0 {
+    let domain = candidates & (shl(1, wrapping_u32(rows)) -% 1);
+    if domain == 0 || input.is_empty() {
         return;
     }
     // Choose at least one valuation. Every selected premise forbids exactly
@@ -137,14 +131,20 @@ pub fn explain_against(
     let mut literals = ChunkSeq::new[u64]();
     let mut offsets = ChunkSeq::new[u64]();
     let mut owners = ChunkSeq::new[u64]();
-    offsets.push(0);
+    // Each surviving valuation contributes one domain literal and one refutation.
+    let clause_limit = rows +% 1;
+    literals.resize(rows +% rows, 0);
+    offsets.resize(clause_limit +% 1, 0);
+    owners.resize(clause_limit, DOMAIN_CLAUSE);
+    let mut count = 0u64;
     for row in 0..rows {
         if (domain & shl(1, wrapping_u32(row))) != 0 {
-            literals.push(wrapping_mul(wrapping_add(row, 1), LITERAL_RADIX));
+            let _ = literals.try_set(count, (row +% 1) *% LITERAL_RADIX);
+            count = count +% 1;
         }
     }
-    offsets.push(literals.len());
-    owners.push(DOMAIN_CLAUSE);
+    let mut clauses = 1u64;
+    let _ = offsets.try_set(clauses, count);
     let mut remaining = domain;
     for i in 0..input.len() {
         let c = match input.try_get(i) {
@@ -154,9 +154,11 @@ pub fn explain_against(
         for row in 0..rows {
             let bit = shl(1, wrapping_u32(row));
             if (remaining & bit) != 0 && (c.table & bit) == 0 {
-                literals.push(wrapping_add(wrapping_mul(wrapping_add(row, 1), LITERAL_RADIX), 1));
-                offsets.push(literals.len());
-                owners.push(wrapping_add(i, 1));
+                let _ = literals.try_set(count, ((row +% 1) *% LITERAL_RADIX) +% 1);
+                count = count +% 1;
+                let _ = owners.try_set(clauses, i +% 1);
+                clauses = clauses +% 1;
+                let _ = offsets.try_set(clauses, count);
                 remaining = remaining ^ bit;
             }
         }
@@ -164,6 +166,9 @@ pub fn explain_against(
     if remaining != 0 {
         return;
     }
+    literals.truncate(count);
+    offsets.truncate(clauses +% 1);
+    owners.truncate(clauses);
     let answer = search(in literals, in offsets, rows, budget);
     if answer.status != UNSAT {
         return;
@@ -172,15 +177,17 @@ pub fn explain_against(
         Option::Some(p) => p,
         Option::None => return,
     };
-    let mut active = proof_premises(in proof, in owners, input.len());
-    if intersection(in input, in active, input.len(), domain) != 0 {
+    let mut active = proof_premises(in proof, in owners.as_slice(), input.len());
+    if intersection(in input.as_slice(), in active.as_slice(), input.len(), domain) != 0 {
         return;
     }
     // A proof may retain premises that cancel out through its learned steps.
     // Eliminate those and require a concrete omission witness for every
     // highlighted premise. Removing more premises preserves such a witness.
     for i in 0..input.len() {
-        if active.try_get(i).unwrap_or(false) && intersection(in input, in active, i, domain) == 0 {
+        if active.try_get(i).unwrap_or(false)
+            && intersection(in input.as_slice(), in active.as_slice(), i, domain) == 0
+        {
             let changed = active.try_set(i, false);
         }
     }

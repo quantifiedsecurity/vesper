@@ -80,7 +80,7 @@ pub fn calls(inout ctx: Cx, in p: AtomicPolicy) -> Calls {
         st(inout defined, name, 1);
         let first = fw(in ctx, i, F_INSTS);
         for j in 0..fw(in ctx, i, F_NINSTS) {
-            let row = wrapping_add(first, j);
+            let row = first +% j;
             let kind = iw(in ctx, row, I_CALL);
             if kind == CALL_DIRECT {
                 edges.add_edge(n32(name), n32(g(in direct, row)));
@@ -103,54 +103,56 @@ pub fn calls(inout ctx: Cx, in p: AtomicPolicy) -> Calls {
             }
         }
         let libs = fw(in ctx, i, F_LIBCALLS);
-        for k in 0..fw(in ctx, i, wrapping_add(F_LIBCALLS, 1)) {
-            edges.add_edge(n32(name), n32(pw(in ctx, wrapping_add(libs, k))));
+        for k in 0..fw(in ctx, i, F_LIBCALLS +% 1) {
+            edges.add_edge(n32(name), n32(pw(in ctx, libs +% k)));
         }
     }
     let graph = edges.build();
-    let mut roots = ChunkSeq::new[u32]();
+    // Reuse the reachability input for the complement traversal.
+    let mut queue = ChunkSeq::new[u32]();
+    queue.resize(p.isr_roots.len(), 0);
+    let mut tail: u64 = 0;
     for root in p.isr_roots.as_slice() {
         if g(in defined, root) == 1 {
-            roots.push(n32(root));
+            let _ = queue.try_set(tail, n32(root));
+            tail = tail +% 1;
         }
     }
-    let in_isr = reachable_from_all(in graph, in roots.as_slice());
+    queue.truncate(tail);
+    let in_isr = reachable_from_all(in graph, in queue.as_slice());
     // A helper also callable from thread context still needs a guard.
     // Propagate that context from the complement, stopping at ISR roots.
     let mut isr_only = ChunkSeq::new[bool]();
     isr_only.extend(in in_isr.as_slice());
-    let mut queue = ChunkSeq::new[u32]();
+    // Each entry function seeds at most once. Only ISR-only vertices can be added later.
+    queue.resize(ctx.fn_count +% graph.node_count(), 0);
+    tail = 0;
     for i in 0..ctx.fn_count {
         let name = fw(in ctx, i, F_NAME);
         if !in_isr.try_get(name).unwrap_or(false) {
-            queue.push(n32(name));
+            let _ = queue.try_set(tail, n32(name));
+            tail = tail +% 1;
         }
     }
     let mut head: u64 = 0;
     loop {
-        if head >= queue.len() {
+        if head >= tail {
             break;
         }
         let v = queue.try_get(head).unwrap_or(0);
-        head = wrapping_add(head, 1);
+        head = head +% 1;
         let (lo, hi) = graph.succ_range(v);
         for e in lo..hi {
             let next = graph.succ_edge(e);
             let id = w(next);
             if isr_only.try_get(id).unwrap_or(false) && !contains(in p.isr_roots, id) {
                 isr_only[? id] = false;
-                queue.push(next);
+                let _ = queue.try_set(tail, next);
+                tail = tail +% 1;
             }
         }
     }
-    Calls {
-        graph: graph,
-        direct: direct,
-        unresolved: unresolved,
-        defined: defined,
-        in_isr: in_isr,
-        isr_only: isr_only
-    }
+    Calls { graph, direct, unresolved, defined, in_isr, isr_only }
 }
 
 fn forbidden(in p: AtomicPolicy, name: u64) -> bool {
@@ -167,16 +169,17 @@ fn path(in c: Calls, in p: AtomicPolicy, start: u64, isr: bool) -> ChunkSeq[u64]
         return result;
     }
     let mut prev = filled(c.graph.node_count(), NONE);
-    let mut queue = ChunkSeq::new[u64]();
-    queue.push(start);
+    let mut queue = filled(c.graph.node_count() +% 1, NONE);
+    let mut tail: u64 = 1;
+    st(inout queue, 0, start);
     st(inout prev, start, start);
     let mut head: u64 = 0;
     loop {
-        if head >= queue.len() {
+        if head >= tail {
             return result;
         }
         let mut v = g(in queue, head);
-        head = wrapping_add(head, 1);
+        head = head +% 1;
         if g(in c.unresolved, v) == 1 {
             result.push(NONE);
         } else {
@@ -189,11 +192,12 @@ fn path(in c: Calls, in p: AtomicPolicy, start: u64, isr: bool) -> ChunkSeq[u64]
                 }
                 if g(in c.defined, next) == 1 && g(in prev, next) == NONE {
                     st(inout prev, next, v);
-                    queue.push(next);
+                    st(inout queue, tail, next);
+                    tail = tail +% 1;
                 }
             }
         }
-        if result.len() != 0 {
+        if !result.is_empty() {
             loop {
                 result.push(v);
                 if v == start {
@@ -206,7 +210,7 @@ fn path(in c: Calls, in p: AtomicPolicy, start: u64, isr: bool) -> ChunkSeq[u64]
 }
 
 pub fn check_effect(
-    inout ctx: Cx,
+    inout ctx.{raw_findings, report.text, names}: Cx,
     in c: Calls,
     in p: AtomicPolicy,
     caller: u64,
@@ -221,7 +225,7 @@ pub fn check_effect(
         return;
     }
     let chain = path(in c, in p, start, isr);
-    if chain.len() == 0 {
+    if chain.is_empty() {
         return;
     }
     if isr {
@@ -233,7 +237,7 @@ pub fn check_effect(
         if k != 0 {
             put(inout ctx.report.text, " -> ");
         }
-        let name = g(in chain, wrapping_sub(chain.len(), wrapping_add(k, 1)));
+        let name = g(in chain, chain.len() -% (k +% 1));
         if name == NONE {
             put(inout ctx.report.text, "<indirect call>");
         } else {

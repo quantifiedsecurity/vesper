@@ -6,13 +6,14 @@
 // (name order), `f`, `requires_f` (or NONE) and `ensures_f`, each with its
 // generics (name, mode bound, row flag); the rest is the AST section.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::input::{Reader};
 use @vesper/check-data::types::{Types, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{add, inc, u32_at, u64_at, w};
 use @vesper/place-ir-lower::ast::{FnR};
 use @vesper/place-ir-lower::lower::{L};
 use self::ast::{SrcFn};
-use self::build::{B, B_EXPLICIT, D_DEF, K_DEF, OP_EQ, T, T_ARROW, T_BOOL, T_FORALL};
+use self::build::{B, B_EXPLICIT, D_DEF, K_DEF, OP_EQ, T, T_ARROW, T_BOOL, T_FORALL, put_decimal};
 use self::gen::{Y, inferred};
 use self::tm::{
     app, app1, app_args, ascribe, empty, explicit, field, get, global, global2, lambda, lref, named,
@@ -58,7 +59,7 @@ fn read_gens(
         let name = u32_at(in nmap, reader.word(in bytes));
         let bound = reader.word(in bytes);
         let row = reader.word(in bytes) != 0;
-        gens.push(Gen { name: name, bound: bound, row: row });
+        gens.push(Gen { name, bound, row });
     }
 }
 
@@ -91,9 +92,9 @@ pub fn read_contracts(
         read_gens(inout reader, in bytes, in nmap, inout all_contracts.gens);
         let ens_gen_end = all_contracts.gens.len();
         all_contracts.list.push(Contract {
-            func: func,
-            requires: requires,
-            ensures: ensures,
+            func,
+            requires,
+            ensures,
             fa: fn_gen_start,
             fz: req_gen_start,
             ra: req_gen_start,
@@ -112,7 +113,7 @@ fn push_fn_gens(in low: L, f: FnR, inout gens: ChunkSeq[Gen]) {
     }
 }
 
-fn prefixed_fn(inout low: L, in prefix: Str, name: u32) -> u64 {
+fn prefixed_fn(inout low.{ctx.names, ast}: L, in prefix: Str, name: u32) -> u64 {
     let mut buf = ChunkSeq::new[u8]();
     buf.extend(in prefix.as_bytes());
     low.ctx.names.write(name, inout buf);
@@ -153,12 +154,12 @@ pub fn contracts_from_lowering(inout low: L, world_fn_count: u64) -> Contracts {
             func: f.name,
             requires: req_name,
             ensures: ensures_fn.name,
-            fa: fa,
-            fz: fz,
-            ra: ra,
-            rz: rz,
-            ea: ea,
-            ez: ez
+            fa,
+            fz,
+            ra,
+            rz,
+            ea,
+            ez
         });
     }
     all_contracts
@@ -176,7 +177,7 @@ fn put(inout r#out: ChunkSeq[u8], in text: Str) {
 }
 
 // `ContractError` text into `err`.
-fn predicate_error(inout builder: B, inout err: ChunkSeq[u8], predicate: u32, in reason: Str) {
+fn predicate_error(in builder: B, inout err: ChunkSeq[u8], predicate: u32, in reason: Str) {
     put(inout err, in "contract predicate for '");
     builder.names.write(predicate, inout err);
     put(inout err, in "': ");
@@ -184,7 +185,7 @@ fn predicate_error(inout builder: B, inout err: ChunkSeq[u8], predicate: u32, in
 }
 
 fn signature_error(
-    inout builder: B,
+    in builder: B,
     inout err: ChunkSeq[u8],
     func: u32,
     predicate: u32,
@@ -198,45 +199,29 @@ fn signature_error(
     builder.names.write(predicate, inout err);
     put(inout err, in reason);
     if count != NONE {
-        let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut rest = count;
-        loop {
-            digits.push(wrapping_add(48, wrapping_u8(rest % 10)));
-            rest = rest / 10;
-            if rest == 0 {
-                break;
-            }
-        }
-        let mut digit_index = digits.len();
-        loop {
-            if digit_index == 0 {
-                break;
-            }
-            digit_index = wrapping_sub(digit_index, 1);
-            err.push(digits.try_get(digit_index).unwrap_or(48));
-        }
+        put_decimal(inout err, count);
         put(inout err, in " parameter(s) of the function's types");
         put(inout err, in tail);
     }
 }
 
-fn unsupported_prefix(inout builder: B, inout err: ChunkSeq[u8], func: u32) {
+fn unsupported_prefix(in builder: B, inout err: ChunkSeq[u8], func: u32) {
     put(inout err, in "contract for '");
     builder.names.write(func, inout err);
     put(inout err, in "' is unsupported: ");
 }
 
-fn unsupported(inout builder: B, inout err: ChunkSeq[u8], func: u32, in reason: Str) {
-    unsupported_prefix(inout builder, inout err, func);
+fn unsupported(in builder: B, inout err: ChunkSeq[u8], func: u32, in reason: Str) {
+    unsupported_prefix(in builder, inout err, func);
     put(inout err, in reason);
 }
 
 // An internal (`Unsupported`) error from the builder's first failure.
-fn internal(inout builder: B, inout err: ChunkSeq[u8], func: u32) -> bool {
+fn internal(in builder: B, inout err: ChunkSeq[u8], func: u32) -> bool {
     if !builder.failed {
         return false;
     }
-    unsupported_prefix(inout builder, inout err, func);
+    unsupported_prefix(in builder, inout err, func);
     err.extend(in builder.err.as_slice());
     true
 }
@@ -301,7 +286,7 @@ fn holds(
     in extra: ChunkSeq[T]
 ) -> T {
     let mut arguments = empty();
-    let gen_count = wrapping_sub(pred_gen_end, pred_gen_start);
+    let gen_count = pred_gen_end -% pred_gen_start;
     for i in 0..gen_count {
         let pred_gen = gen_at(in all_contracts, add(pred_gen_start, i));
         let fn_gen = gen_at(in all_contracts, add(fn_gen_start, i));
@@ -388,7 +373,7 @@ pub fn contracts(
                     ""
                 };
                 if reason.len() > 0 {
-                    predicate_error(inout builder, inout err, pred.name, in reason);
+                    predicate_error(in builder, inout err, pred.name, in reason);
                     return false;
                 }
             }
@@ -401,7 +386,7 @@ pub fn contracts(
         }
         if fn_has_row {
             unsupported(
-                inout builder,
+                in builder,
                 inout err,
                 contract.func,
                 in "row-polymorphic functions have no contract proposition"
@@ -409,7 +394,7 @@ pub fn contracts(
             return false;
         }
         // the signatures
-        let mut param_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut param_tys: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
         for i in 0..func.param_count {
             param_tys.push(ctx.ast.param_ty(func, i));
         }
@@ -419,7 +404,7 @@ pub fn contracts(
             let gen_end = if k == 0 { contract.rz } else { contract.ez };
             if pred_index != NONE {
                 let pred = ctx.ast.function(pred_index);
-                let mut expected: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut expected: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
                 for i in 0..param_tys.len() {
                     expected.push(u32_at(in param_tys, i));
                 }
@@ -431,8 +416,8 @@ pub fn contracts(
                         }
                     }
                 }
-                let gen_count = wrapping_sub(gen_end, gen_start);
-                let fn_gen_count = wrapping_sub(contract.fz, contract.fa);
+                let gen_count = gen_end -% gen_start;
+                let fn_gen_count = contract.fz -% contract.fa;
                 let mut same = gen_count == fn_gen_count;
                 if same {
                     for i in 0..gen_count {
@@ -445,7 +430,7 @@ pub fn contracts(
                 }
                 if !same {
                     signature_error(
-                        inout builder,
+                        in builder,
                         inout err,
                         contract.func,
                         pred.name,
@@ -477,7 +462,7 @@ pub fn contracts(
                         ""
                     };
                     signature_error(
-                        inout builder,
+                        in builder,
                         inout err,
                         contract.func,
                         pred.name,
@@ -487,6 +472,7 @@ pub fn contracts(
                     );
                     return false;
                 }
+                return_vector[u32](inout builder.work.ids, sink expected);
             }
         }
         // the model monad's failures
@@ -497,7 +483,7 @@ pub fn contracts(
         let frow_node = types.row(types.node(func.row).r2);
         if frow_node.tail != 0 {
             unsupported(
-                inout builder,
+                in builder,
                 inout err,
                 contract.func,
                 in "open effect rows have no model monad"
@@ -513,7 +499,7 @@ pub fn contracts(
         }
         if !all_fail {
             unsupported(
-                inout builder,
+                in builder,
                 inout err,
                 contract.func,
                 in "only pure and Fail[E] functions have a model monad"
@@ -527,20 +513,20 @@ pub fn contracts(
             let failure_ty = ty(inout builder, in types, in ctx, error_ty);
             failures.push(failure_ty);
         }
-        if internal(inout builder, inout err, contract.func) {
+        if internal(in builder, inout err, contract.func) {
             return false;
         }
         // a right-associated sum
         let nfail = failures.len();
         let mut fail = T { a: 0, n: 0 };
         if nfail > 0 {
-            fail = get(in failures, wrapping_sub(nfail, 1));
-            let mut k = wrapping_sub(nfail, 1);
+            fail = get(in failures, nfail -% 1);
+            let mut k = nfail -% 1;
             loop {
                 if k == 0 {
                     break;
                 }
-                k = wrapping_sub(k, 1);
+                k = k -% 1;
                 let sum = global(inout builder, in "Sum");
                 let mut sum_args = empty();
                 sum_args.push(get(in failures, k));
@@ -551,7 +537,7 @@ pub fn contracts(
         let fn_status = u64_at(in status, func_index);
         let fuel = fn_status == 1;
         if fn_status == 2 {
-            unsupported_prefix(inout builder, inout err, contract.func);
+            unsupported_prefix(in builder, inout err, contract.func);
             put(inout err, in "it has no total form: ");
             for q in u64_at(in reason_starts, func_index)..u64_at(in reason_ends, func_index) {
                 err.push(reasons.try_get(q).unwrap_or(0));
@@ -634,7 +620,7 @@ pub fn contracts(
                 let throw = global2(inout builder, in "MonadExcept", in "throw");
                 let thrown = app1(inout builder, throw, error2);
                 let error_sym = builder.intern(in "$error");
-                let mut lam_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut lam_params: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
                 lam_params.push(error_sym);
                 let raise_lambda = inferred(inout builder, in lam_params, thrown);
                 let raise_sym = builder.intern(in "raise");
@@ -645,6 +631,7 @@ pub fn contracts(
                 let cap_name = builder.numbered(in "$cap", index);
                 let call_arg = named_arg_sym(inout builder, cap_name, raise_record);
                 call_args.push(call_arg);
+                return_vector[u32](inout builder.work.ids, sink lam_params);
             }
         }
         if fuel {
@@ -751,7 +738,7 @@ pub fn contracts(
             if k == 0 {
                 break;
             }
-            k = wrapping_sub(k, 1);
+            k = k -% 1;
             let mut single = empty();
             single.push(get(in binders, k));
             let exists_body = lambda(inout builder, in single, admissible);
@@ -783,13 +770,14 @@ pub fn contracts(
         builder.w(2);
         builder.put(admissible);
         let defs = builder.since(mark);
-        if internal(inout builder, inout err, contract.func) {
+        if internal(in builder, inout err, contract.func) {
             return false;
         }
         for i in 0..defs.n {
             contract_words.push(u64_at(in builder.words, add(defs.a, i)));
         }
         names.push(contract.func);
+        return_vector[u32](inout builder.work.ids, sink param_tys);
     }
     true
 }

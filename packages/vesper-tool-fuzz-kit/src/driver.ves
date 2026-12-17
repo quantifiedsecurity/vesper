@@ -22,7 +22,7 @@ use @vesper/tool-kit::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start};
 use @vesper-std/fs::is_dir_path;
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/hash::blake3::{blake3, digest_byte};
 
 // The executions of a campaign when `--execs` is not given.
 const DEFAULT_EXECS: u64 = 2000;
@@ -302,7 +302,7 @@ fn is_tape_name(in name: Slice[u8]) -> bool {
     if name.len() <= ext.len() {
         return false;
     }
-    same(in name[wrapping_sub(name.len(), ext.len())..name.len()], in ext)
+    same(in name[(name.len() -% ext.len())..name.len()], in ext)
 }
 
 // A counterexample found before the campaign: a saved tape that fails.
@@ -421,7 +421,7 @@ fn replay_corpus(
             continue;
         }
         let path = join_path(in dir, in names.bytes[start..end]);
-        replayed = wrapping_add(replayed, 1);
+        replayed = replayed +% 1;
         if !replay_tape(
             inout c,
             in plan,
@@ -456,11 +456,7 @@ fn save_corpus(
         Option::None => (),
     }
     let count = tapes_count(in report.corpus);
-    let total = if has_failing {
-        wrapping_add(count, 1)
-    } else {
-        count
-    };
+    let total = if has_failing { count +% 1 } else { count };
     for i in 0..total {
         let words = if i < count {
             tapes_get(in report.corpus, i)
@@ -480,17 +476,17 @@ fn save_tape(
     inout error: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs]] {
     let text = tape_to_text(in words);
-    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in text.as_slice()), inout digest);
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let digest = blake3(in text.as_slice());
+
+    let mut path = join_path(in dir, in "".as_bytes());
     for i in 0..TAPE_NAME_HEX_BYTES {
-        match digest.try_get(i) {
-            Option::Some(b) => push_hex(inout name, widen_u64(b), 2),
+        match digest_byte(digest, i) {
+            Option::Some(b) => push_hex(inout path, widen_u64(b), 2),
             Option::None => (),
         }
     }
-    name.extend(in TAPE_EXTENSION.as_bytes());
-    let path = join_path(in dir, in name.as_slice());
+    path.extend(in TAPE_EXTENSION.as_bytes());
+
     match write_file(in path.as_slice(), in text.as_slice()) {
         Option::Some(e) => {
             io_message(in path.as_slice(), e, inout error);
@@ -509,7 +505,7 @@ fn fuzz_regression(
     in o: Options,
     in source: Slice[u8],
     in tail: Slice[u8],
-    in call: Slice[u8],
+    in args: Slice[Value],
     in kind: Slice[u8],
     in tape: Slice[u64],
     inout r#out: ChunkSeq[u8],
@@ -517,29 +513,29 @@ fn fuzz_regression(
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut stem = copy_bytes(in o.target.as_slice());
     put(inout stem, in "_regression");
-    let mut comment: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout comment, in "vesper fuzz [");
+    let at = stem.len();
+    put(inout stem, in "vesper fuzz [");
     for i in 0..kind.len() {
         match kind.try_get(i) {
             Option::Some(b) => {
                 if b == LINE_FEED {
-                    comment.push(SPACE);
+                    stem.push(SPACE);
                 } else {
-                    comment.push(b);
+                    stem.push(b);
                 }
             },
             Option::None => (),
         }
     }
-    put(inout comment, in "] tape ");
-    push_tape_inline(inout comment, in tape);
-    let body = regression_body(in o.target.as_slice(), in tail, in call);
+    put(inout stem, in "] tape ");
+    push_tape_inline(inout stem, in tape);
+    let body = regression_body(in o.target.as_slice(), in tail, in args);
     write_regression(
         inout c,
         in source,
         in o.regressions.as_slice(),
-        in stem.as_slice(),
-        in comment.as_slice(),
+        in stem[0..at],
+        in stem[at..stem.len()],
         in body.as_slice(),
         inout r#out,
         inout error
@@ -547,14 +543,18 @@ fn fuzz_regression(
 }
 
 // `fn {name}() <tail> {` and the call of the target.
-fn regression_body(in target: Slice[u8], in tail: Slice[u8], in call: Slice[u8]) -> ChunkSeq[u8] {
+fn regression_body(
+    in target: Slice[u8],
+    in tail: Slice[u8],
+    in args: Slice[Value]
+) -> ChunkSeq[u8] {
     let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout body, in "fn {name}() ");
     put_bytes(inout body, in tail);
     put(inout body, in " {\n    ");
     put_bytes(inout body, in target);
     body.push(40);
-    put_bytes(inout body, in call);
+    push_call_args(inout body, in args);
     put(inout body, in ")\n}\n");
     body
 }
@@ -694,22 +694,22 @@ fn fuzz_session(
         tail: copy_bytes(in tail.as_slice()),
         has_shadow: o.has_differential,
         shadow: copy_bytes(in o.differential.as_slice()),
-        has_coverage: has_coverage,
+        has_coverage,
         coverage: coverage_id,
-        has_shadow_coverage: has_shadow_coverage,
+        has_shadow_coverage,
         shadow_coverage: shadow_coverage_id,
         constants: literals(in source),
         has_requires: false,
         requires: ChunkSeq::new[u8](),
         seed: o.seed,
-        execs: execs,
+        execs,
         random: o.random,
     };
     let mut args_out: ChunkSeq[Value] = ChunkSeq::new[Value]();
     let mut found = found_none();
     let mut replayed: u64 = 0;
-    if o.has_corpus {
-        if !replay_corpus(
+    if (o.has_corpus)
+        && (!replay_corpus(
             inout c,
             in plan,
             in o.corpus.as_slice(),
@@ -717,9 +717,9 @@ fn fuzz_session(
             inout replayed,
             inout args_out,
             inout error
-        ) {
-            return EXIT_FAILED;
-        }
+        ))
+    {
+        return EXIT_FAILED;
     }
     if !found.has {
         let report = campaign(inout c, in plan, inout args_out);
@@ -761,16 +761,16 @@ fn fuzz_session(
             put(inout r#out, in " corpus tape(s) replayed");
         }
         r#out.push(LINE_FEED);
-        if o.has_corpus {
-            if !save_corpus(
+        if (o.has_corpus)
+            && (!save_corpus(
                 in o.corpus.as_slice(),
                 in report,
                 in found.tape.as_slice(),
                 found.has,
                 inout error
-            ) {
-                return EXIT_FAILED;
-            }
+            ))
+        {
+            return EXIT_FAILED;
         }
     }
     if o.has_differential {
@@ -797,14 +797,13 @@ fn fuzz_session(
             return EXIT_FAILED;
         },
     };
-    let mut call: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_call_args(inout call, in args.as_slice());
+
     put(inout r#out, in "counterexample (");
     put_bytes(inout r#out, in found.at.as_slice());
     put(inout r#out, in "): ");
     put_bytes(inout r#out, in o.target.as_slice());
     r#out.push(40);
-    put_bytes(inout r#out, in call.as_slice());
+    push_call_args(inout r#out, in args.as_slice());
     put(inout r#out, in ")\nfailure [");
     put_bytes(inout r#out, in found.kind.as_slice());
     put(inout r#out, in "]: ");
@@ -812,20 +811,20 @@ fn fuzz_session(
     put(inout r#out, in "\ntape: ");
     push_tape_inline(inout r#out, in found.tape.as_slice());
     r#out.push(LINE_FEED);
-    if o.has_regressions {
-        if !fuzz_regression(
+    if (o.has_regressions)
+        && (!fuzz_regression(
             inout c,
             in o,
             in source,
             in tail.as_slice(),
-            in call.as_slice(),
+            in args.as_slice(),
             in found.kind.as_slice(),
             in found.tape.as_slice(),
             inout r#out,
             inout error
-        ) {
-            return EXIT_FAILED;
-        }
+        ))
+    {
+        return EXIT_FAILED;
     }
     put(inout error, in "fuzz: counterexample found for '");
     put_bytes(inout error, in o.target.as_slice());
@@ -840,7 +839,7 @@ fn refute_regression(
     inout c: Compiler,
     in o: Options,
     in source: Slice[u8],
-    in call: Slice[u8],
+    in args: Slice[Value],
     in tape: Slice[u64],
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
@@ -856,18 +855,18 @@ fn refute_regression(
     };
     let mut stem = copy_bytes(in o.target.as_slice());
     put(inout stem, in "_refuted");
-    let mut comment: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout comment, in "vesper verify --refute: ");
-    put_bytes(inout comment, in o.target.as_slice());
-    put(inout comment, in " is false here; tape ");
-    push_tape_inline(inout comment, in tape);
-    let body = regression_body(in o.target.as_slice(), in tail.as_slice(), in call);
+    let at = stem.len();
+    put(inout stem, in "vesper verify --refute: ");
+    put_bytes(inout stem, in o.target.as_slice());
+    put(inout stem, in " is false here; tape ");
+    push_tape_inline(inout stem, in tape);
+    let body = regression_body(in o.target.as_slice(), in tail.as_slice(), in args);
     write_regression(
         inout c,
         in source,
         in o.regressions.as_slice(),
-        in stem.as_slice(),
-        in comment.as_slice(),
+        in stem[0..at],
+        in stem[at..stem.len()],
         in body.as_slice(),
         inout r#out,
         inout error
@@ -974,7 +973,7 @@ fn refute_session(
         tail: ChunkSeq::new[u8](),
         has_shadow: false,
         shadow: ChunkSeq::new[u8](),
-        has_coverage: has_coverage,
+        has_coverage,
         coverage: coverage_id,
         has_shadow_coverage: false,
         shadow_coverage: 0,
@@ -982,7 +981,7 @@ fn refute_session(
         has_requires: o.has_requires,
         requires: copy_bytes(in o.requires.as_slice()),
         seed: o.seed,
-        execs: execs,
+        execs,
         random: false,
     };
     let mut args_out: ChunkSeq[Value] = ChunkSeq::new[Value]();
@@ -1023,14 +1022,13 @@ fn refute_session(
     if !same(in fate.kind.as_slice(), in refuted_kind().as_bytes()) {
         return crashed(in o, in settled, inout error);
     }
-    let mut call: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_call_args(inout call, in args_out.as_slice());
+
     put(inout r#out, in "refute ");
     put_bytes(inout r#out, in o.target.as_slice());
     put(inout r#out, in ": counterexample ");
     put_bytes(inout r#out, in o.target.as_slice());
     r#out.push(40);
-    put_bytes(inout r#out, in call.as_slice());
+    push_call_args(inout r#out, in args_out.as_slice());
     put(inout r#out, in ") is false (found after ");
     put_number(inout r#out, report.found_at);
     put(inout r#out, in " execution(s), shrunk in ");
@@ -1038,18 +1036,18 @@ fn refute_session(
     put(inout r#out, in " run(s))\ntape: ");
     push_tape_inline(inout r#out, in settled.tape.as_slice());
     r#out.push(LINE_FEED);
-    if o.has_regressions {
-        if !refute_regression(
+    if (o.has_regressions)
+        && (!refute_regression(
             inout c,
             in o,
             in source,
-            in call.as_slice(),
+            in args_out.as_slice(),
             in settled.tape.as_slice(),
             inout r#out,
             inout error
-        ) {
-            return EXIT_FAILED;
-        }
+        ))
+    {
+        return EXIT_FAILED;
     }
     put(inout error, in "verify --refute: contract '");
     put_bytes(inout error, in o.target.as_slice());
@@ -1123,12 +1121,10 @@ pub fn tool_main(refute: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProce
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut status = run(in args, refute, inout r#out, inout error);
-    if r#out.len() != 0 {
-        if !print(in r#out.as_slice()) {
-            status = EXIT_PANIC;
-        }
+    if (!r#out.is_empty()) && (!print(in r#out.as_slice())) {
+        status = EXIT_PANIC;
     }
-    if status == EXIT_FAILED || (status == EXIT_PANIC && error.len() != 0) {
+    if status == EXIT_FAILED || (status == EXIT_PANIC && !error.is_empty()) {
         report_error(in error.as_slice());
     }
     status

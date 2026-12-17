@@ -11,7 +11,8 @@
 // is ours, not the `object` crate's.
 
 use self::codes::{Absent, Ehdr, Et, Ident, RelEnt, Shdr, Shf, Shn, Sht, Stb, Stt, Stv, SymEnt};
-use self::util::{Span, add, rd16, rd32, rd64, rd8, push16, push32, push64, grow};
+use self::util::{Span, add, rd16, rd32, rd64, rd8, push16, push32, push64, grow, put32, put64};
+use self::stub::{Reloc, symbol_text};
 
 const ELF_ALIGN: u64 = 8;
 
@@ -130,7 +131,7 @@ fn c_string(in req: Slice[u8], table_at: u64, table_len: u64, at: u64) -> Option
         return Option::None;
     }
     match req[start..end].find_byte(0) {
-        Option::Some(n) => Option::Some(Span { start: start, len: n }),
+        Option::Some(n) => Option::Some(Span { start, len: n }),
         Option::None => Option::None,
     }
 }
@@ -172,9 +173,9 @@ pub fn parse_object(
     inout why: ChunkSeq[u8]
 ) -> Obj {
     let mut obj = Obj {
-        name: name,
-        base: base,
-        len: len,
+        name,
+        base,
+        len,
         e_type: 0,
         machine: 0,
         e_flags: 0,
@@ -225,13 +226,13 @@ pub fn parse_object(
     if shnum == Absent::Row
         || shstrndx == Absent::Row
         || shnum > obj.len / Shdr::Bytes
-        || !inside(obj, shoff, wrapping_mul(shnum, Shdr::Bytes))
+        || !inside(obj, shoff, shnum *% Shdr::Bytes)
     {
         why.extend(in "invalid section header table".as_bytes());
         return obj;
     }
     for i in 0..shnum {
-        let header_at = add(shoff, wrapping_mul(i, Shdr::Bytes));
+        let header_at = add(shoff, i *% Shdr::Bytes);
         let sh_type = wrapping_u32(w32(o32(in req, obj, add(header_at, Shdr::Kind))));
         let offset = w64(o64(in req, obj, add(header_at, Shdr::Offset)));
         let size = w64(o64(in req, obj, add(header_at, Shdr::Size)));
@@ -239,16 +240,16 @@ pub fn parse_object(
         secs.push(Sec {
             name_at: widen_u64(wrapping_u32(w32(o32(in req, obj, header_at)))),
             name_len: 0,
-            sh_type: sh_type,
+            sh_type,
             flags: w64(o64(in req, obj, add(header_at, Shdr::Flags))),
             data_at: add(base, offset),
-            size: size,
+            size,
             link: wrapping_u32(w32(o32(in req, obj, add(header_at, Shdr::Link)))),
             info: wrapping_u32(w32(o32(in req, obj, add(header_at, Shdr::Info)))),
             align: w64(o64(in req, obj, add(header_at, Shdr::Addralign))),
             entsize: w64(o64(in req, obj, add(header_at, Shdr::Entsize))),
             rel_chain: 0,
-            data_ok: data_ok,
+            data_ok,
             name_ok: false
         });
     }
@@ -310,7 +311,7 @@ pub fn parse_object(
         if i <= 1 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let section = sec(in secs, obj, i);
         if section.sh_type == Sht::Rel
             || section.sh_type == Sht::Rela
@@ -377,7 +378,7 @@ pub fn sym(in req: Slice[u8], obj: Obj, i: u64) -> Sym {
             size: 0
         };
     }
-    let entry_at = add(obj.sym_data_at, wrapping_mul(i, SymEnt::Bytes));
+    let entry_at = add(obj.sym_data_at, i *% SymEnt::Bytes);
     let name_off = match rd32(in req, entry_at) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
@@ -436,7 +437,7 @@ pub fn rel_at(in req: Slice[u8], rel_sec: Sec, index: u64) -> Rel {
     } else {
         RelEnt::RelBytes
     };
-    let at = add(rel_sec.data_at, wrapping_mul(index, size));
+    let at = add(rel_sec.data_at, index *% size);
     let info = rd64(in req, add(at, RelEnt::Info)).unwrap_or(0);
     let addend = if rel_sec.sh_type == Sht::Rela {
         rd64(in req, add(at, RelEnt::Addend)).unwrap_or(0)
@@ -447,11 +448,41 @@ pub fn rel_at(in req: Slice[u8], rel_sec: Sec, index: u64) -> Rel {
         offset: rd64(in req, at).unwrap_or(0),
         sym_index: info >> 32,
         r_type: wrapping_u32(info & 4294967295),
-        addend: addend
+        addend
     }
 }
 
 // ----- the stub object writer -----------------------------------------------
+
+struct Names {
+    bytes: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    lens: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+}
+
+impl Names {
+    fn append(inout self.{bytes, starts, lens}, in name: Str) {
+        add_name(inout self.bytes, inout self.starts, inout self.lens, in name);
+    }
+
+    fn write(inout self, inout data: ChunkSeq[u8]) {
+        data.push(0);
+        string_table(
+            in self.bytes,
+            in self.starts,
+            in self.lens,
+            1,
+            inout data,
+            inout self.offsets,
+            inout self.order
+        );
+        self.bytes.clear();
+        self.starts.clear();
+        self.lens.clear();
+    }
+}
 
 // The string table `object::write::StringTable` writes: strings sorted
 // by their reversed bytes, largest first (so a string that ends another
@@ -464,10 +495,11 @@ pub fn string_table(
     in lens: ChunkSeq[u64],
     base: u64,
     inout data: ChunkSeq[u8],
-    inout offsets: ChunkSeq[u64]
+    inout offsets: ChunkSeq[u64],
+    inout order: ChunkSeq[u64]
 ) {
     let n = starts.len();
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    order.clear();
     for i in 0..n {
         // Insertion sort; tables here hold a handful of strings.
         let mut pos = order.len();
@@ -484,8 +516,8 @@ pub fn string_table(
             if slot <= add(pos, 1) {
                 break;
             }
-            slot = wrapping_sub(slot, 1);
-            let prev = order.try_get(wrapping_sub(slot, 1)).unwrap_or(0);
+            slot = slot -% 1;
+            let prev = order.try_get(slot -% 1).unwrap_or(0);
             let ok = order.try_set(slot, prev);
         }
         let ok = order.try_set(pos, i);
@@ -496,12 +528,18 @@ pub fn string_table(
     let mut prev: u64 = Absent::Row;
     for k in 0..order.len() {
         let id = order.try_get(k).unwrap_or(0);
-        let start = at64(in starts, id);
-        let len = at64(in lens, id);
+        let start = at64(in starts.as_slice(), id);
+        let len = at64(in lens.as_slice(), id);
         if prev != Absent::Row
-            && ends_with(in strs, at64(in starts, prev), at64(in lens, prev), start, len)
+            && ends_with(
+                in strs.as_slice(),
+                at64(in starts.as_slice(), prev),
+                at64(in lens.as_slice(), prev),
+                start,
+                len
+            )
         {
-            let ok = offsets.try_set(id, wrapping_sub(wrapping_sub(offset, len), 1));
+            let ok = offsets.try_set(id, (offset -% len) -% 1);
         } else {
             let ok = offsets.try_set(id, offset);
             for byte_index in 0..len {
@@ -514,23 +552,23 @@ pub fn string_table(
     }
 }
 
-fn at64(in values: ChunkSeq[u64], i: u64) -> u64 {
+fn at64(in values: Slice[u64], i: u64) -> u64 {
     values.try_get(i).unwrap_or(0)
 }
 
 // Byte `pos` (1-based from the end) of string `id`, 0 past its start.
 fn rev_byte(
-    in strs: ChunkSeq[u8],
+    in strs: Slice[u8],
     in starts: ChunkSeq[u64],
     in lens: ChunkSeq[u64],
     id: u64,
     pos: u64
 ) -> u8 {
-    let len = at64(in lens, id);
+    let len = at64(in lens.as_slice(), id);
     if pos > len {
         return 0;
     }
-    strs.try_get(add(at64(in starts, id), wrapping_sub(len, pos))).unwrap_or(0)
+    strs.try_get(add(at64(in starts.as_slice(), id), len -% pos)).unwrap_or(0)
 }
 
 // String `a` sorts before string `b`.
@@ -543,8 +581,8 @@ fn rev_greater(
 ) -> bool {
     let mut pos: u64 = 1;
     loop {
-        let a_byte = rev_byte(in strs, in starts, in lens, a, pos);
-        let b_byte = rev_byte(in strs, in starts, in lens, b, pos);
+        let a_byte = rev_byte(in strs.as_slice(), in starts, in lens, a, pos);
+        let b_byte = rev_byte(in strs.as_slice(), in starts, in lens, b, pos);
         if a_byte != b_byte {
             return a_byte > b_byte;
         }
@@ -558,7 +596,7 @@ fn rev_greater(
 // `strs[whole_start..whole_start + whole_len]` ends with
 // `strs[suffix_start..suffix_start + suffix_len]`.
 fn ends_with(
-    in strs: ChunkSeq[u8],
+    in strs: Slice[u8],
     whole_start: u64,
     whole_len: u64,
     suffix_start: u64,
@@ -567,7 +605,7 @@ fn ends_with(
     if suffix_len > whole_len {
         return false;
     }
-    let tail_at = add(whole_start, wrapping_sub(whole_len, suffix_len));
+    let tail_at = add(whole_start, whole_len -% suffix_len);
     for i in 0..suffix_len {
         if strs.try_get(add(tail_at, i)) != strs.try_get(add(suffix_start, i)) {
             return false;
@@ -581,15 +619,15 @@ fn pad_to(inout r#out: ChunkSeq[u8], align: u64) {
         let len = r#out.len();
         let remainder = len % align;
         if remainder != 0 {
-            let at = grow(inout r#out, wrapping_sub(align, remainder));
+            let at = grow(inout r#out, align -% remainder);
         }
     }
 }
 
 // The stub as `object::write` lays out a relocatable ELF64 object with one
 // `.text.boot` section of `code` (aligned to `align`), its RELA relocations
-// and global hidden symbols: the defined ones first (symbol `i < defined`
-// names `names[starts[i]..]` at `values[i]`), then the undefined ones in
+// and global hidden symbols: the defined start and exit symbols first,
+// followed by the undefined ones in
 // the order the relocations first name them. Section indices: 1
 // `.text.boot`, 2 `.rela.text.boot`, 3 `.symtab`, 4 `.strtab`,
 // 5 `.shstrtab`.
@@ -598,43 +636,20 @@ pub fn write_stub_object(
     e_flags: u32,
     align: u64,
     in code: ChunkSeq[u8],
-    in names: ChunkSeq[u8],
-    in starts: ChunkSeq[u64],
-    in lens: ChunkSeq[u64],
+    in symbols: ChunkSeq[u64],
     defined: u64,
-    in values: ChunkSeq[u64],
-    in rel_offsets: ChunkSeq[u64],
-    in rel_syms: ChunkSeq[u64],
-    in rel_types: ChunkSeq[u32]
+    start: u64,
+    exit_offset: u64,
+    in relocs: ChunkSeq[Reloc]
 ) -> ChunkSeq[u8] {
-    let sym_count = starts.len();
-    let reloc_count = rel_offsets.len();
+    let sym_count = symbols.len();
+    let reloc_count = relocs.len();
     // Offsets, as the writer reserves them.
     let text_off = align_to(Ehdr::Bytes, align);
     let symtab_off = align_to(add(text_off, code.len()), ELF_ALIGN);
-    let symtab_size = wrapping_mul(add(sym_count, 1), SymEnt::Bytes);
-    let mut strtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    strtab.push(0);
-    let mut str_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    string_table(in names, in starts, in lens, 1, inout strtab, inout str_offsets);
+    let symtab_size = add(sym_count, 1) *% SymEnt::Bytes;
     let strtab_off = add(symtab_off, symtab_size);
-    let rela_off = align_to(add(strtab_off, strtab.len()), ELF_ALIGN);
-    let rela_size = wrapping_mul(reloc_count, RelEnt::RelaBytes);
-    // Section names, in the order the writer adds them.
-    let mut sh_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut sh_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut sh_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    add_name(inout sh_names, inout sh_starts, inout sh_lens, in ".text.boot");
-    add_name(inout sh_names, inout sh_starts, inout sh_lens, in ".rela.text.boot");
-    add_name(inout sh_names, inout sh_starts, inout sh_lens, in ".symtab");
-    add_name(inout sh_names, inout sh_starts, inout sh_lens, in ".strtab");
-    add_name(inout sh_names, inout sh_starts, inout sh_lens, in ".shstrtab");
-    let mut shstrtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    shstrtab.push(0);
-    let mut sh_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    string_table(in sh_names, in sh_starts, in sh_lens, 1, inout shstrtab, inout sh_offsets);
-    let shstrtab_off = add(rela_off, rela_size);
-    let shoff = align_to(add(shstrtab_off, shstrtab.len()), ELF_ALIGN);
+    let rela_size = reloc_count *% RelEnt::RelaBytes;
     let shnum: u64 = 6;
 
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -652,7 +667,8 @@ pub fn write_stub_object(
     push32(inout r#out, Ident::Current);
     push64(inout r#out, 0);
     push64(inout r#out, 0);
-    push64(inout r#out, shoff);
+    let shoff_at = r#out.len();
+    push64(inout r#out, 0);
     push32(inout r#out, e_flags);
     push16(inout r#out, Ehdr::Bytes);
     push16(inout r#out, 0);
@@ -660,49 +676,75 @@ pub fn write_stub_object(
     push16(inout r#out, Shdr::Bytes);
     push16(inout r#out, wrapping_u16(shnum));
     // `.shstrtab` is the last header.
-    push16(inout r#out, wrapping_u16(wrapping_sub(shnum, 1)));
+    push16(inout r#out, wrapping_u16(shnum -% 1));
     // Section data.
     pad_to(inout r#out, align);
     r#out.extend(in code.as_slice());
     // Symbols: the null symbol, then every symbol (all global).
     pad_to(inout r#out, ELF_ALIGN);
     let null_sym = grow(inout r#out, SymEnt::Bytes);
+    let mut names = Names {
+        bytes: ChunkSeq::new[u8](),
+        starts: ChunkSeq::new[u64](),
+        lens: ChunkSeq::new[u64](),
+        order: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+    };
     for i in 0..sym_count {
-        push32(inout r#out, wrapping_u32(at64(in str_offsets, i)));
+        let text = symbol_text(symbols.try_get(i).unwrap_or(0));
+        names.append(in text);
+        push32(inout r#out, 0);
         if i < defined {
             // STB_GLOBAL, STT_FUNC; STV_HIDDEN; in `.text.boot`.
             r#out.push((Stb::Global << Stb::Shift) | Stt::Func);
             r#out.push(Stv::Hidden);
             push16(inout r#out, 1);
-            push64(inout r#out, at64(in values, i));
+            push64(inout r#out, if i == 0 { start } else { exit_offset });
         } else {
             // STB_GLOBAL, STT_NOTYPE; STV_HIDDEN; undefined.
-            r#out.push((Stb::Global << Stb::Shift) | Stt::Notype);
+            r#out.push(Stb::Global << Stb::Shift);
             r#out.push(Stv::Hidden);
             push16(inout r#out, 0);
             push64(inout r#out, 0);
         }
         push64(inout r#out, 0);
     }
-    r#out.extend(in strtab.as_slice());
+    names.write(inout r#out);
+    let strtab_len = r#out.len() -% strtab_off;
+    for i in 0..sym_count {
+        let slot = add(symtab_off, add(i, 1) *% SymEnt::Bytes);
+        put32(inout r#out, slot, wrapping_u32(at64(in names.offsets.as_slice(), i)));
+    }
     pad_to(inout r#out, ELF_ALIGN);
+    let rela_off = r#out.len();
     for k in 0..reloc_count {
-        push64(inout r#out, at64(in rel_offsets, k));
-        let r_type = match rel_types.try_get(k) {
-            Option::Some(v) => widen_u64(v),
-            Option::None => 0,
+        let reloc = match relocs.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => Reloc { at: 0, symbol: 0, r_type: 0 },
         };
+        push64(inout r#out, reloc.at);
+        let r_type = widen_u64(reloc.r_type);
         // Symbol indices start at 1 (after the null symbol).
-        push64(inout r#out, wrapping_shl_u64(add(at64(in rel_syms, k), 1), 32) | r_type);
+        push64(inout r#out, wrapping_shl_u64(add(reloc.symbol, 1), 32) | r_type);
         push64(inout r#out, 0);
     }
-    r#out.extend(in shstrtab.as_slice());
+    // Reuse the symbol name workspace for the section names.
+    names.append(in ".text.boot");
+    names.append(in ".rela.text.boot");
+    names.append(in ".symtab");
+    names.append(in ".strtab");
+    names.append(in ".shstrtab");
+    let shstrtab_off = r#out.len();
+    names.write(inout r#out);
+    let shstrtab_len = r#out.len() -% shstrtab_off;
     pad_to(inout r#out, ELF_ALIGN);
+    let shoff = r#out.len();
+    put64(inout r#out, shoff_at, shoff);
     // Section headers.
     let null_header = grow(inout r#out, Shdr::Bytes);
     section_header(
         inout r#out,
-        at64(in sh_offsets, 0),
+        at64(in names.offsets.as_slice(), 0),
         Sht::Progbits,
         Shf::Alloc | Shf::Execinstr,
         text_off,
@@ -714,7 +756,7 @@ pub fn write_stub_object(
     );
     section_header(
         inout r#out,
-        at64(in sh_offsets, 1),
+        at64(in names.offsets.as_slice(), 1),
         Sht::Rela,
         Shf::InfoLink,
         rela_off,
@@ -726,7 +768,7 @@ pub fn write_stub_object(
     );
     section_header(
         inout r#out,
-        at64(in sh_offsets, 2),
+        at64(in names.offsets.as_slice(), 2),
         Sht::Symtab,
         0,
         symtab_off,
@@ -738,11 +780,11 @@ pub fn write_stub_object(
     );
     section_header(
         inout r#out,
-        at64(in sh_offsets, 3),
+        at64(in names.offsets.as_slice(), 3),
         Sht::Strtab,
         0,
         strtab_off,
-        strtab.len(),
+        strtab_len,
         0,
         0,
         1,
@@ -750,11 +792,11 @@ pub fn write_stub_object(
     );
     section_header(
         inout r#out,
-        at64(in sh_offsets, 4),
+        at64(in names.offsets.as_slice(), 4),
         Sht::Strtab,
         0,
         shstrtab_off,
-        shstrtab.len(),
+        shstrtab_len,
         0,
         0,
         1,
@@ -783,7 +825,7 @@ fn align_to(value: u64, align: u64) -> u64 {
     if remainder == 0 {
         value
     } else {
-        add(value, wrapping_sub(align, remainder))
+        add(value, align -% remainder)
     }
 }
 

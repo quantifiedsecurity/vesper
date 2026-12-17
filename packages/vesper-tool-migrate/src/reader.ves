@@ -2,6 +2,7 @@
 // resolution, structs, enums, prototypes and the top-level declaration loop.
 // The Rust-crate branches (`rust_function`, `rejected_field`, rust aliases,
 // annotations) belong to rust.ves.
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/migrate::{
     DeclarationNode, Declarations, migrate_c_array_bound, migrate_declarations,
     migrate_exceeds_budget
@@ -90,7 +91,7 @@ fn pointer_to(inout st: St, inner: u64, inner_const: bool, nullability: u8) -> u
     (st.tys.len() -% 1)
 }
 
-fn set_row(inout st: St, at: u64, t: CTy) {
+fn set_row(inout st.{tys}: St, at: u64, t: CTy) {
     st.tys.try_set(at, t);
 }
 
@@ -152,7 +153,7 @@ pub fn resolve(inout st: St, d: DeclarationNode) -> u64 eff [Fail[u8]] {
                 base = a;
             } else {
                 let ws = words(in st, s);
-                base = word_type(inout st, s, in ws);
+                base = word_type(inout st, s, in ws.as_slice());
             }
         }
     }
@@ -214,7 +215,7 @@ pub fn resolve(inout st: St, d: DeclarationNode) -> u64 eff [Fail[u8]] {
 
 // The type named by the words of a C type that is neither builtin nor a
 // typedef.
-fn word_type(inout st: St, s: Sp, in ws: ChunkSeq[Sp]) -> u64 eff [Fail[u8]] {
+fn word_type(inout st: St, s: Sp, in ws: Slice[Sp]) -> u64 eff [Fail[u8]] {
     if ws.len() == 1 {
         let w = ws.try_get(0).unwrap_or(sp(0, 0));
         if sp_is(in st, w, in "void") {
@@ -237,7 +238,7 @@ fn word_type(inout st: St, s: Sp, in ws: ChunkSeq[Sp]) -> u64 eff [Fail[u8]] {
             return named_ty(inout st, CT_ENUM, n);
         }
     }
-    let mut tags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut tags: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     for i in 0..ws.len() {
         let tag = spec_tag(in st, ws.try_get(i).unwrap_or(sp(0, 0)));
         if tag == SPEC_TAG_UNKNOWN {
@@ -249,7 +250,9 @@ fn word_type(inout st: St, s: Sp, in ws: ChunkSeq[Sp]) -> u64 eff [Fail[u8]] {
         }
         tags.push(tag);
     }
-    integer_ty(inout st, in tags.as_slice())
+    let rendered = integer_ty(inout st, in tags.as_slice());
+    return_vector[u8](inout st.bytes_work, sink tags);
+    rendered
 }
 
 // `Reader::record` for a C struct: its fields, and its wire declaration
@@ -304,7 +307,7 @@ pub fn record(
     st.sfields.extend(in fields.as_slice());
     st.structs.push(LStruct {
         name: key,
-        f0: f0,
+        f0,
         fc: fields.len(),
         wire_ok: !failed,
         refusal: failure,
@@ -362,7 +365,7 @@ pub fn enumeration(
         st.const_values.push(value);
         let negative = value >= I32_MIN_BITS;
         let mag = if negative { (0 -% value) } else { value };
-        vars.push(LVar { name: id, negative: negative, hi: 0, mag: mag });
+        vars.push(LVar { name: id, negative, hi: 0, mag });
         next = (value +% 1);
     }
     if d.ty != d.end_ty {
@@ -388,7 +391,7 @@ pub fn enumeration(
     }
     st.enums.push(LEnum {
         name: key,
-        v0: v0,
+        v0,
         vc: vars.len(),
         carrier_ok: false,
         carrier: S_NONE,
@@ -447,11 +450,11 @@ pub fn prototype(
             ),
         };
     }
-    let mut indices: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut indices: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
     let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     let mut pnames: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
-    let mut ptys: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut decay: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    let mut ptys: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+    let mut decay: ChunkSeq[bool] = take_vector[bool](inout st.flags_work);
     for i in 0..children.len() {
         let param = children.try_get(i).unwrap_or(blank_node());
         if param.kind == NONNULL_INDEX {
@@ -465,10 +468,11 @@ pub fn prototype(
         }
         let mut id = name_of(inout st, param);
         if sp_len(id) == 0 {
-            let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut o: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
             put(inout o, in "arg");
             put_u64(inout o, pnames.len());
             id = intern(inout st, in o.as_slice());
+            return_vector[u8](inout st.bytes_work, sink o);
         }
         unique(inout st, inout names, id, in "duplicate declaration");
         let resolved = resolve(inout st, param);
@@ -482,7 +486,7 @@ pub fn prototype(
         ptys.push(t);
     }
     let ret = resolve(inout st, d);
-    lift_function(
+    let rendered = lift_function(
         inout st,
         key,
         in pnames,
@@ -492,7 +496,11 @@ pub fn prototype(
         d.nonnull_all,
         in indices,
         d.returns_nonnull
-    )
+    );
+    return_vector[u64](inout st.words_work, sink indices);
+    return_vector[u64](inout st.words_work, sink ptys);
+    return_vector[bool](inout st.flags_work, sink decay);
+    rendered
 }
 
 // Insert `v` into the sorted set `set`.

@@ -1,6 +1,7 @@
 //! Local vector values are addresses of typed frame slots. The instruction
 //! stream uses the backend's 128-bit operations on each register chunk.
 //! No vector address is passed through the public scalar ABI.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, inc, n32, w, u64_at};
 use @vesper/check-data::world::{vector_words, vector_lanes};
 use @vesper/native-backend::scalar::{
@@ -108,21 +109,21 @@ pub fn vector_frame() -> VectorFrame {
 }
 
 impl VectorFrame {
-    pub fn reserve(inout self, in low: L, ty: u32, dest: u64) -> bool {
+    pub fn reserve(inout self.{bytes, slots}, in low: L, ty: u32, dest: u64) -> bool {
         let words = vector_words(in low.ctx.types, in low.ctx.names, low.ctx.world.k, ty);
         if words == 0 {
             return false;
         }
-        let bytes = wrapping_mul(w(words), WORD_BYTES);
+        let bytes = w(words) *% WORD_BYTES;
         if dest >= self.slots.len() {
             self.slots.resize(inc(dest), Slot { offset: 0, bytes: 0 });
         }
-        let _ = self.slots.try_set(dest, Slot { offset: self.bytes, bytes: bytes });
+        let _ = self.slots.try_set(dest, Slot { offset: self.bytes, bytes });
         self.bytes = add(self.bytes, bytes);
         true
     }
 
-    pub fn allocate(inout self, base: u64) -> u64 {
+    pub fn allocate(inout self.{base, bytes}, base: u64) -> u64 {
         self.base = base;
         if self.bytes == 0 {
             return base;
@@ -150,7 +151,7 @@ impl Function {
         let address = self.vector_address(dest);
         let bytes = self.vectors.slot(dest).bytes;
         for chunk in 0..vector_lanes(bytes, CHUNK_BYTES) {
-            let offset = wrapping_mul(chunk, CHUNK_BYTES);
+            let offset = chunk *% CHUNK_BYTES;
             let v = self.record(VECTOR_LOAD, source, offset, 0);
             let _ = self.record(VECTOR_STORE, address, v, offset);
         }
@@ -163,7 +164,7 @@ pub fn plan_vector(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
         return false;
     }
     let count = low.program.op(add(inst.a, COUNT_AT));
-    if count != wrapping_sub(inst.n, FIRST_VALUE) {
+    if count != (inst.n -% FIRST_VALUE) {
         return false;
     }
     for i in 0..count {
@@ -301,21 +302,21 @@ fn vector_binary(family: u64, op: u64, floats: bool) -> u64 {
 fn packed_index(start: u64, bits: u64) -> u64 {
     let mut word: u64 = 0;
     for i in 0..vector_lanes(QWORD_BITS, bits) {
-        word = word | wrapping_shl_u64(add(start, i), n32(wrapping_mul(i, bits)));
+        word = word | wrapping_shl_u64(add(start, i), n32(i *% bits));
     }
     word
 }
 
 fn mask_or_reduce(in op: LaneOp, family: u64, sub: u64, source: u64, inout m: Function) -> u64 {
     let width = elem_width(op.elem);
-    let bits = wrapping_mul(width, BYTE_BITS);
+    let bits = width *% BYTE_BITS;
     let per = vector_lanes(VECTOR_BITS, bits);
     if family == EXTRACT {
         let index = op.constants.try_get(0).unwrap_or(NO_VALUE);
         if index >= op.lanes {
             return NO_VALUE;
         }
-        let x = m.record(LOAD, source, wrapping_mul(index, width), bits);
+        let x = m.record(LOAD, source, index *% width, bits);
         if op.elem >= ELEM_F32 {
             return m.record(BITS_TO_FLOAT, x, 0, bits);
         }
@@ -332,7 +333,7 @@ fn mask_or_reduce(in op: LaneOp, family: u64, sub: u64, source: u64, inout m: Fu
             };
             let mut acc = m.record(FLOAT_LOAD, source, 0, bits);
             for i in 1..op.lanes {
-                let lane = m.record(FLOAT_LOAD, source, wrapping_mul(i, width), bits);
+                let lane = m.record(FLOAT_LOAD, source, i *% width, bits);
                 acc = m.record(code, acc, lane, bits);
             }
             return acc;
@@ -341,7 +342,7 @@ fn mask_or_reduce(in op: LaneOp, family: u64, sub: u64, source: u64, inout m: Fu
             let cond = comparison(if sub == REDUCE_MIN { LT } else { GT }, op.elem == ELEM_I64);
             let mut acc = m.record(LOAD, source, 0, bits);
             for i in 1..op.lanes {
-                let lane = m.record(LOAD, source, wrapping_mul(i, width), bits);
+                let lane = m.record(LOAD, source, i *% width, bits);
                 let take = m.record(COMPARE, lane, acc, cond);
                 acc = m.record(SELECT, take, lane, acc);
             }
@@ -360,19 +361,19 @@ fn mask_or_reduce(in op: LaneOp, family: u64, sub: u64, source: u64, inout m: Fu
         };
         let mut acc = m.record(LOAD, source, 0, bits);
         for i in 1..op.lanes {
-            let lane = m.record(LOAD, source, wrapping_mul(i, width), bits);
+            let lane = m.record(LOAD, source, i *% width, bits);
             acc = m.record(code, acc, lane, bits);
         }
         return acc;
     }
     let mut mask = NO_VALUE;
     for chunk in 0..vector_lanes(op.lanes, per) {
-        let v = m.record(VECTOR_LOAD, source, wrapping_mul(chunk, CHUNK_BYTES), 0);
+        let v = m.record(VECTOR_LOAD, source, chunk *% CHUNK_BYTES, 0);
         let part = m.record(VECTOR_HIGH_BITS, v, 0, bits);
         if chunk == 0 {
             mask = part;
         } else {
-            let shifted = m.record(SHL, part, wrapping_mul(chunk, per), QWORD_BITS);
+            let shifted = m.record(SHL, part, chunk *% per, QWORD_BITS);
             mask = m.record(OR, mask, shifted, QWORD_BITS);
         }
     }
@@ -385,7 +386,7 @@ fn mask_or_reduce(in op: LaneOp, family: u64, sub: u64, source: u64, inout m: Fu
     if family == MASK_COUNT {
         return m.record(POPULATION_COUNT, mask, 0, QWORD_BITS);
     }
-    let all = wrapping_shr_u64(ALL_BITS, n32(wrapping_sub(QWORD_BITS, op.lanes)));
+    let all = wrapping_shr_u64(ALL_BITS, n32(QWORD_BITS -% op.lanes));
     let goal = m.record(CONSTANT, if family == MASK_ALL { all } else { 0 }, 0, 0);
     m.record(COMPARE, mask, goal, if family == MASK_ALL { EQUAL } else { NOT_EQUAL })
 }
@@ -491,9 +492,9 @@ fn scalable_op(family: u64, sub: u64) -> u64 {
 fn runtime_call(
     code: u64,
     dest: u64,
-    in args: ChunkSeq[u64],
+    in args: Slice[u64],
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> u64 {
     if !m.aarch64 || code == NO_VALUE || args.len() > RT_OPERANDS {
         return NO_VALUE;
@@ -525,12 +526,12 @@ fn float_lanes(
     dest: u64,
     in args: ChunkSeq[u64],
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> u64 {
     // Baseline x86 lacks FMA. Use the scalar math import to round only once.
     let fused = family == MUL_ADD;
     let width = elem_width(op.elem);
-    let bits = wrapping_mul(width, BYTE_BITS);
+    let bits = width *% BYTE_BITS;
     let out_bits = if fused {
         bits
     } else if sub == WIDEN {
@@ -539,7 +540,7 @@ fn float_lanes(
         DWORD_BITS
     };
     let out_width = vector_lanes(out_bits, BYTE_BITS);
-    if m.vectors.slot(dest).bytes != wrapping_mul(out_width, op.lanes) {
+    if m.vectors.slot(dest).bytes != (out_width *% op.lanes) {
         return NO_VALUE;
     }
     let address = m.vector_address(dest);
@@ -554,12 +555,12 @@ fn float_lanes(
         ScalarKind::F64
     };
     for i in 0..op.lanes {
-        let offset = wrapping_mul(i, width);
+        let offset = i *% width;
         let first = m.record(FLOAT_LOAD, u64_at(in args, 0), offset, bits);
         let lane = if fused {
             let second = m.record(FLOAT_LOAD, u64_at(in args, 1), offset, bits);
             let third = m.record(FLOAT_LOAD, u64_at(in args, THIRD_ARG), offset, bits);
-            let inputs = FloatOperands { first: first, second: second, third: third };
+            let inputs = FloatOperands { first, second, third };
             lower_float_math(FloatMath::Fma, kind, inputs, inout m, inout graph)
         } else {
             m.record(
@@ -576,7 +577,7 @@ fn float_lanes(
         if lane == NO_VALUE {
             return NO_VALUE;
         }
-        let _ = m.record(store, address, lane, wrapping_mul(i, out_width));
+        let _ = m.record(store, address, lane, i *% out_width);
     }
     address
 }
@@ -624,13 +625,13 @@ fn masked_transfer(
     write: bool,
     inout m: Function
 ) {
-    let bits = wrapping_mul(width, BYTE_BITS);
+    let bits = width *% BYTE_BITS;
     let scratch_offset = add(m.vectors.base, m.vectors.bytes);
     let scratch = m.record(STACK_ADDRESS, HOME_SLOT, scratch_offset, 0);
     let _ = m.record(STORE_QWORD, scratch, fill, 0);
     let store = if width == 1 { STORE_BYTE } else { STORE_QWORD };
     for i in 0..lanes {
-        let at = wrapping_mul(i, width);
+        let at = i *% width;
         let lane = m.record(CONSTANT, i, 0, 0);
         let inside = m.record(COMPARE, lane, remaining, UNSIGNED_LESS);
         let active = if mask != NO_VALUE {
@@ -657,17 +658,17 @@ fn lower_lanes(
     in op: LaneOp,
     block: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> u64 {
     let family = wrapping_shr_u64(op.intrinsic, INTRINSIC_FAMILY_SHIFT);
     let sub = op.intrinsic & VECTOR_LANE_WIDTH_MASK;
     let count = low.program.op(add(inst.a, COUNT_AT));
     let width = elem_width(op.elem);
-    let bits = wrapping_mul(width, BYTE_BITS);
+    let bits = width *% BYTE_BITS;
     let per = vector_lanes(VECTOR_BITS, bits);
-    let bytes = wrapping_mul(width, op.lanes);
+    let bytes = width *% op.lanes;
     if bytes == 0
-        || (bytes & wrapping_sub(CHUNK_BYTES, 1)) != 0
+        || (bytes & (CHUNK_BYTES -% 1)) != 0
         || (op.scalable == Scalable::Fixed && op.lanes > QWORD_BITS)
     {
         return NO_VALUE;
@@ -676,7 +677,7 @@ fn lower_lanes(
     if text && (count != TEXT_OPERANDS || op.elem != ELEM_U8 || op.scalable != Scalable::Fixed) {
         return NO_VALUE;
     }
-    let mut args = ChunkSeq::new[u64]();
+    let mut args = take_vector[u64](inout m.work.words);
     for i in 0..count {
         let v = low.program.op(add(add(inst.a, FIRST_VALUE), i));
         if text && i == 0 && m.kind(v) != ScalarKind::TextView {
@@ -734,9 +735,12 @@ fn lower_lanes(
         if !scalar && (slot == NO_VALUE || m.vectors.slot(w(inst.dest)).bytes != result_bytes) {
             return NO_VALUE;
         }
-        return runtime_call(code, slot, in args, inout m, inout graph);
+        let result = runtime_call(code, slot, in args.as_slice(), inout m, inout graph);
+        return_vector(inout m.work.words, sink args);
+        return result;
     }
     if (family >= MASK_COUNT && family <= FAMILY_REDUCE) || family == EXTRACT {
+        return_vector(inout m.work.words, sink args);
         return mask_or_reduce(in op, family, sub, a, inout m);
     }
     let dest = w(inst.dest);
@@ -746,7 +750,9 @@ fn lower_lanes(
     if (family == MUL_ADD && !m.aarch64)
         || (family == FAMILY_CONVERT && (sub == WIDEN || sub == NARROW))
     {
-        return float_lanes(in op, family, sub, dest, in args, inout m, inout graph);
+        let result = float_lanes(in op, family, sub, dest, in args, inout m, inout graph);
+        return_vector(inout m.work.words, sink args);
+        return result;
     }
     if m.vectors.slot(dest).bytes != bytes {
         return NO_VALUE;
@@ -777,6 +783,7 @@ fn lower_lanes(
                 false,
                 inout m
             );
+            return_vector(inout m.work.words, sink args);
             return address;
         }
         // Clamp before narrowing to a byte.
@@ -793,8 +800,8 @@ fn lower_lanes(
         broadcast = m.record(VECTOR_SPLAT, raw, 0, bits);
     }
     for chunk in 0..vector_lanes(bytes, CHUNK_BYTES) {
-        let offset = wrapping_mul(chunk, CHUNK_BYTES);
-        let start = wrapping_mul(chunk, per);
+        let offset = chunk *% CHUNK_BYTES;
+        let start = chunk *% per;
         let value = if (family == ACTIVE || family == TEXT_BOUNDS) && broadcast != NO_VALUE {
             let indices = m.record(
                 VECTOR_CONSTANT,
@@ -834,7 +841,7 @@ fn lower_lanes(
                 if index >= op.lanes {
                     return NO_VALUE;
                 }
-                let lane = m.record(LOAD, a, wrapping_mul(index, width), bits);
+                let lane = m.record(LOAD, a, index *% width, bits);
                 v = m.record(
                     VECTOR_INSERT,
                     v,
@@ -843,9 +850,10 @@ fn lower_lanes(
                 );
             }
             v
-        } else if family == FROM || family == ACTIVE {
-            return NO_VALUE;
         } else {
+            if family == FROM || family == ACTIVE {
+                return NO_VALUE;
+            }
             let left = m.record(VECTOR_LOAD, a, offset, 0);
             if family == BIT_NOT || family == MASK_NOT {
                 let ones = m.record(VECTOR_CONSTANT, ALL_BITS, ALL_BITS, 0);
@@ -860,9 +868,10 @@ fn lower_lanes(
                     _ => return NO_VALUE,
                 };
                 m.record(code, left, 0, bits)
-            } else if b == NO_VALUE {
-                return NO_VALUE;
             } else {
+                if b == NO_VALUE {
+                    return NO_VALUE;
+                }
                 if family == FAMILY_SHIFT {
                     let code = if sub == SHIFT_LEFT {
                         VECTOR_SHL
@@ -875,7 +884,7 @@ fn lower_lanes(
                     } else {
                         return NO_VALUE;
                     };
-                    let mask = m.record(CONSTANT, wrapping_sub(bits, 1), 0, 0);
+                    let mask = m.record(CONSTANT, bits -% 1, 0, 0);
                     let shift = m.record(AND, b, mask, QWORD_BITS);
                     m.record(code, left, shift, bits)
                 } else if family == REPLACE {
@@ -883,7 +892,7 @@ fn lower_lanes(
                     if index >= op.lanes {
                         return NO_VALUE;
                     }
-                    let i = wrapping_sub(index, start);
+                    let i = index -% start;
                     if i >= per {
                         left
                     } else {
@@ -973,7 +982,9 @@ fn lower_lanes(
         };
         let _ = m.record(VECTOR_STORE, address, value, offset);
     }
-    address
+    let result_value = address;
+    return_vector(inout m.work.words, sink args);
+    result_value
 }
 
 pub fn lower_vector(
@@ -981,7 +992,7 @@ pub fn lower_vector(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> bool {
     let pool = low.program.pool_row(low.program.op(inst.a));
     if pool.kind != PoolKind::MakeVector {
@@ -989,7 +1000,7 @@ pub fn lower_vector(
     }
     let value = if m.aarch64 && low.ctx.names.spells(pool.label, in SVE_QUERY.as_bytes()) {
         let args = ChunkSeq::new[u64]();
-        let lanes = runtime_call(RT_PROBE, NO_VALUE, in args, inout m, inout graph);
+        let lanes = runtime_call(RT_PROBE, NO_VALUE, in args.as_slice(), inout m, inout graph);
         let zero = m.record(CONSTANT, 0, 0, 0);
         m.record(COMPARE, lanes, zero, NOT_EQUAL)
     } else if low.ctx.names.has_prefix(pool.label, in QUERY_PREFIX.as_bytes()) {
@@ -1016,7 +1027,7 @@ pub fn lower_vector_memory(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> Option[bool] {
     let code = sequence_op(in low, inst);
     if code != Option::Some(SequenceOp::VectorLoad)
@@ -1043,7 +1054,7 @@ fn emit_memory(
     block: u64,
     io: SliceOp,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> bool {
     let receiver = match sequence_argument(in low, inst, 0) {
         Option::Some(arg) => arg,
@@ -1064,12 +1075,12 @@ fn emit_memory(
     let count = low.program.op(add(inst.a, CALL_COUNT));
     let predicated = count == PREDICATED_ARGS;
     let width = elem_width(io.elem);
-    let bytes = wrapping_mul(width, io.lanes);
+    let bytes = width *% io.lanes;
     let dest = w(inst.dest);
     if (io.store == 0 && m.vectors.slot(dest).bytes != bytes) || io.lanes == 0 {
         return false;
     }
-    let mut args = ChunkSeq::new[u64]();
+    let mut args = take_vector[u64](inout m.work.words);
     for i in 0..count {
         let arg = match sequence_argument(in low, inst, i) {
             Option::Some(arg) => arg,
@@ -1126,20 +1137,22 @@ fn emit_memory(
     let buffer = if io.store == 0 {
         m.vector_address(dest)
     } else {
-        u64_at(in args, wrapping_sub(count, 1))
+        u64_at(in args, count -% 1)
     };
     if io.scalable != Scalable::Fixed {
         if io.scalable != Scalable::Sve2 || !predicated || !byte || io.masked == 0 {
             return false;
         }
-        let mut operands = ChunkSeq::new[u64]();
+        let mut operands = take_vector[u64](inout m.work.words);
         operands.push(base);
         operands.push(remaining);
         operands.push(u64_at(in args, MASK_OPERAND));
         operands.push(u64_at(in args, PAYLOAD_OPERAND));
         let code = if io.store == 0 { RT_LOAD } else { RT_STORE };
         let slot = if io.store == 0 { buffer } else { NO_VALUE };
-        let result = runtime_call(code, slot, in operands, inout m, inout graph);
+        let result = runtime_call(code, slot, in operands.as_slice(), inout m, inout graph);
+        return_vector(inout m.work.words, sink operands);
+        return_vector(inout m.work.words, sink args);
         return result != NO_VALUE
             && (io.store != 0 || m.define(add(m.arguments, dest), block, result));
     }
@@ -1150,7 +1163,7 @@ fn emit_memory(
             return false;
         }
         for i in 0..vector_lanes(bytes, CHUNK_BYTES) {
-            let at = wrapping_mul(i, CHUNK_BYTES);
+            let at = i *% CHUNK_BYTES;
             let read = if io.store == 0 { base } else { buffer };
             let write = if io.store == 0 { buffer } else { base };
             let v = m.record(VECTOR_LOAD, read, at, 0);
@@ -1175,5 +1188,7 @@ fn emit_memory(
             inout m
         );
     }
-    io.store != 0 || m.define(add(m.arguments, dest), block, buffer)
+    let result_value = io.store != 0 || m.define(add(m.arguments, dest), block, buffer);
+    return_vector(inout m.work.words, sink args);
+    result_value
 }

@@ -180,13 +180,8 @@ fn find_tb_idx(in mono: MonoTables, name: u32) -> u64 {
     NONE64
 }
 
-fn seen_contains(
-    in diags: MonoDiags,
-    span_start: u64,
-    span_end: u64,
-    in msg: ChunkSeq[u8]
-) -> bool {
-    let new_len = msg.len();
+fn seen_contains(in diags: MonoDiags, span_start: u64, span_end: u64, start: u64) -> bool {
+    let new_len = diags.msg_bytes.len() -% start;
     for i in 0..diags.codes.len() {
         if u64_at(in diags.span_start, i) != span_start
             || u64_at(in diags.span_end, i) != span_end
@@ -200,7 +195,9 @@ fn seen_contains(
         }
         let mut eq = true;
         for j in 0..stored_len {
-            if u8_at(in diags.msg_bytes, add(stored_start, j)) != u8_at(in msg, j) {
+            if u8_at(in diags.msg_bytes, add(stored_start, j))
+                != u8_at(in diags.msg_bytes, add(start, j))
+            {
                 eq = false;
                 break;
             }
@@ -219,23 +216,25 @@ pub fn push_diag(
     span_end: u64,
     in msg: ChunkSeq[u8]
 ) {
+    let start = diags.msg_bytes.len();
+    diags.msg_bytes.extend(in msg.as_slice());
+    finish_diag(inout diags, code, span_start, span_end, start)
+}
+
+// Finalize text written directly to the diagnostic arena.
+pub fn finish_diag(inout diags: MonoDiags, code: u8, span_start: u64, span_end: u64, start: u64) {
     diags.codes.push(code);
     diags.span_start.push(span_start);
     diags.span_end.push(span_end);
-    diags.msg_start.push(n32(diags.msg_bytes.len()));
-    diags.msg_len.push(n32(msg.len()));
-    diags.msg_bytes.extend(in msg.as_slice());
+    diags.msg_start.push(n32(start));
+    diags.msg_len.push(n32(diags.msg_bytes.len() -% start));
 }
 
-fn push_unique_diag(
-    inout diags: MonoDiags,
-    code: u8,
-    span_start: u64,
-    span_end: u64,
-    in msg: ChunkSeq[u8]
-) {
-    if !seen_contains(in diags, span_start, span_end, in msg) {
-        push_diag(inout diags, code, span_start, span_end, in msg);
+fn push_unique_diag(inout diags: MonoDiags, code: u8, span_start: u64, span_end: u64, start: u64) {
+    if !seen_contains(in diags, span_start, span_end, start) {
+        finish_diag(inout diags, code, span_start, span_end, start);
+    } else {
+        diags.msg_bytes.truncate(start);
     }
 }
 
@@ -284,14 +283,7 @@ fn get_cx(in pool: CxPool, fn_idx: u64) -> CxHeader {
     for i in 0..model_count {
         scope_models.push(u32_at(in pool.scope_models, add(model_start, i)));
     }
-    CxHeader {
-        env_params: env_params,
-        assumptions: assumptions,
-        args: args,
-        scope_at: scope_at,
-        scope_len: scope_len,
-        scope_models: scope_models
-    }
+    CxHeader { env_params, assumptions, args, scope_at, scope_len, scope_models }
 }
 
 // The context header of function `fn_idx` (its generics and their bounds).
@@ -319,9 +311,9 @@ pub fn get_call_cx(in pool: CxPool, in mono: MonoTables, fn_idx: u64, call_idx: 
         env_params: base.env_params,
         assumptions: base.assumptions,
         args: base.args,
-        scope_at: scope_at,
-        scope_len: scope_len,
-        scope_models: scope_models
+        scope_at,
+        scope_len,
+        scope_models
     }
 }
 
@@ -333,6 +325,8 @@ pub fn close_bounded(
 ) -> ChunkSeq[u8] {
     let fn_count = mono.fn_names.len();
     let mut bounded = ChunkSeq::with_capacity[u8](fn_count);
+    let mut to_add = ChunkSeq::new[u32]();
+    to_add.resize(fn_count, 0);
     for fi in 0..fn_count {
         let is_bounded = u32_at(in mono.fn_bound_count, fi) > 0
             || u8_at(in mono.fn_is_stub, fi) != 0;
@@ -340,7 +334,7 @@ pub fn close_bounded(
     }
     loop {
         let mut changed = false;
-        let mut to_add = ChunkSeq::new[u32]();
+        let mut add_count: u64 = 0;
         for fi in 0..fn_count {
             if u8_at(in bounded, fi) != 0 || u32_at(in mono.fn_gen_count, fi) == 0 {
                 continue;
@@ -383,14 +377,15 @@ pub fn close_bounded(
                 }
             }
             if open {
-                to_add.push(n32(fi));
+                let _ = to_add.try_set(add_count, n32(fi));
+                add_count = add_count +% 1;
                 changed = true;
             }
         }
         if !changed {
             break;
         }
-        for i in 0..to_add.len() {
+        for i in 0..add_count {
             let _ok = bounded.try_set(w(u32_at(in to_add, i)), 1);
         }
     }
@@ -402,19 +397,19 @@ pub fn close_bounded(
             let target = w(u32_at(in mono.fval_target, fval_idx));
             if u8_at(in bounded, target) != 0 {
                 let target_name = u32_at(in mono.fn_names, target);
-                let mut msg = ChunkSeq::new[u8]();
-                msg.push(39);
-                put_sym_bytes(in names, target_name, inout msg);
+                let message_start = errors.msg_bytes.len();
+                errors.msg_bytes.push(39);
+                put_sym_bytes(in names, target_name, inout errors.msg_bytes);
                 put_str(
-                    inout msg,
+                    inout errors.msg_bytes,
                     "' has trait-bounded type parameters and cannot be used as a function value; call it directly (dictionary passing is not supported)"
                 );
-                push_diag(
+                finish_diag(
                     inout errors,
                     CODE_E0607,
                     u64_at(in mono.fval_span_start, fval_idx),
                     u64_at(in mono.fval_span_end, fval_idx),
-                    in msg
+                    message_start
                 );
             }
         }
@@ -444,11 +439,12 @@ fn check_one_obligation(
     in args: Slice[u32],
     span_start: u64,
     span_end: u64,
-    in what: ChunkSeq[u8],
+    message_start: u64,
     inout errors: MonoDiags
 ) {
     let outcome = select_in_cx(inout sess, in context, trait_name, ty, 0, in args);
     if outcome.status == ST_OK || (outcome.status == ST_ERR && outcome.val == 5) {
+        errors.msg_bytes.truncate(message_start);
         return;
     }
     let mut trait_text = ChunkSeq::new[u8]();
@@ -464,21 +460,20 @@ fn check_one_obligation(
     );
     let generic = fn_mentions_generic(in sess.ctx.types, in mono, fn_idx, ty);
     let mut code = raw_code;
-    let mut msg = ChunkSeq::new[u8]();
-    put_bytes(inout msg, in what.as_slice());
-    put_str(inout msg, ": ");
-    put_bytes(inout msg, in raw_msg.as_slice());
+
+    put_str(inout errors.msg_bytes, ": ");
+    put_bytes(inout errors.msg_bytes, in raw_msg.as_slice());
     if generic && (code == CODE_E0607 || code == CODE_E0608) {
         code = CODE_E0608;
-        put_str(inout msg, "; add the bound `");
-        display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
-        put_str(inout msg, ": ");
-        put_sym_bytes(in sess.ctx.names, trait_name, inout msg);
-        put_str(inout msg, "` to '");
-        put_sym_bytes(in sess.ctx.names, u32_at(in mono.fn_names, fn_idx), inout msg);
-        msg.push(39);
+        put_str(inout errors.msg_bytes, "; add the bound `");
+        display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+        put_str(inout errors.msg_bytes, ": ");
+        put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
+        put_str(inout errors.msg_bytes, "` to '");
+        put_sym_bytes(in sess.ctx.names, u32_at(in mono.fn_names, fn_idx), inout errors.msg_bytes);
+        errors.msg_bytes.push(39);
     }
-    push_unique_diag(inout errors, code, span_start, span_end, in msg);
+    push_unique_diag(inout errors, code, span_start, span_end, message_start);
 }
 
 fn check_type_obligations(
@@ -534,19 +529,20 @@ fn check_type_obligations(
                 continue;
             }
             let trait_name = u32_at(in mono.tb_trait, entry_idx);
-            let mut what = ChunkSeq::new[u8]();
-            put_str(inout what, "type '");
-            display(in sess.ctx.types, in sess.ctx.names, ty, inout what);
-            put_str(inout what, "' requires ");
-            display(in sess.ctx.types, in sess.ctx.names, arg, inout what);
-            put_str(inout what, ": ");
-            put_sym_bytes(in sess.ctx.names, trait_name, inout what);
+            let message_start = errors.msg_bytes.len();
+            put_str(inout errors.msg_bytes, "type '");
+            display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, "' requires ");
+            display(in sess.ctx.types, in sess.ctx.names, arg, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, ": ");
+            put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
             let targ_start = w(u32_at(in mono.tb_arg_start, entry_idx));
             let targ_count = w(u32_at(in mono.tb_arg_count, entry_idx));
             let mut targs = ChunkSeq::with_capacity[u32](targ_count);
+            targs.resize(targ_count, 0);
             for ai in 0..targ_count {
                 let raw_targ = u32_at(in mono.tb_args, add(targ_start, ai));
-                targs.push(substitute(inout sess.ctx.types, raw_targ, in vars));
+                let _ = targs.try_set(ai, substitute(inout sess.ctx.types, raw_targ, in vars));
             }
             let context = get_cx(in pool, fn_idx);
             check_one_obligation(
@@ -559,7 +555,7 @@ fn check_type_obligations(
                 in targs.as_slice(),
                 fn_span_start,
                 fn_span_end,
-                in what,
+                message_start,
                 inout errors
             );
         }
@@ -628,23 +624,34 @@ pub fn check_obligations(
                 let targ_start = w(u32_at(in mono.bnd_arg_start, bound_idx));
                 let targ_count = w(u32_at(in mono.bnd_arg_count, bound_idx));
                 let mut args = ChunkSeq::with_capacity[u32](targ_count);
+                args.resize(targ_count, 0);
                 for ai in 0..targ_count {
                     let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
-                    args.push(substitute(inout sess.ctx.types, raw_arg, in vars));
+                    let _ = args.try_set(ai, substitute(inout sess.ctx.types, raw_arg, in vars));
                 }
-                let mut what = ChunkSeq::new[u8]();
-                what.push(39);
-                put_sym_bytes(in sess.ctx.names, u32_at(in mono.fn_names, callee), inout what);
-                put_str(inout what, "' requires ");
-                display(in sess.ctx.types, in sess.ctx.names, ty, inout what);
-                put_str(inout what, ": ");
-                put_sym_bytes(in sess.ctx.names, trait_name, inout what);
+                let message_start = errors.msg_bytes.len();
+                errors.msg_bytes.push(39);
+                put_sym_bytes(
+                    in sess.ctx.names,
+                    u32_at(in mono.fn_names, callee),
+                    inout errors.msg_bytes
+                );
+                put_str(inout errors.msg_bytes, "' requires ");
+                display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+                put_str(inout errors.msg_bytes, ": ");
+                put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
                 if !closed(in sess.ctx.types, ty) {
                     put_str(
-                        inout what,
+                        inout errors.msg_bytes,
                         ", but the type argument cannot be inferred; annotate the arguments"
                     );
-                    push_diag(inout errors, CODE_E0607, call_span_start, call_span_end, in what);
+                    finish_diag(
+                        inout errors,
+                        CODE_E0607,
+                        call_span_start,
+                        call_span_end,
+                        message_start
+                    );
                     continue;
                 }
                 let context = get_call_cx(in pool, in mono, fi, call_idx);
@@ -658,7 +665,7 @@ pub fn check_obligations(
                     in args.as_slice(),
                     call_span_start,
                     call_span_end,
-                    in what,
+                    message_start,
                     inout errors
                 );
             }
@@ -851,14 +858,14 @@ pub fn read_mono_tables(
             call_models_start.push(n32(call_scope_models.len()));
             let model_base = call_scope_models.len();
             for _ in 0..scope_count {
-                call_scope_at.push(n32(wrapping_sub(call_scope_models.len(), model_base)));
+                call_scope_at.push(n32(call_scope_models.len() -% model_base));
                 let models_len = reader.word(in bytes);
                 call_scope_len.push(n32(models_len));
                 for _ in 0..models_len {
                     call_scope_models.push(sym(in nmap, reader.word(in bytes)));
                 }
             }
-            call_models_count.push(n32(wrapping_sub(call_scope_models.len(), model_base)));
+            call_models_count.push(n32(call_scope_models.len() -% model_base));
         }
 
         fn_fval_start.push(n32(fval_span_start.len()));
@@ -880,56 +887,56 @@ pub fn read_mono_tables(
 
     (
         MonoTables {
-            adt_names: adt_names,
-            adt_gen_start: adt_gen_start,
-            adt_gen_count: adt_gen_count,
-            adt_gen_names: adt_gen_names,
-            tb_adt_names: tb_adt_names,
-            tb_entry_start: tb_entry_start,
-            tb_entry_count: tb_entry_count,
-            tb_param_idx: tb_param_idx,
-            tb_trait: tb_trait,
-            tb_arg_start: tb_arg_start,
-            tb_arg_count: tb_arg_count,
-            tb_args: tb_args,
-            fn_names: fn_names,
-            fn_is_stub: fn_is_stub,
-            fn_span_start: fn_span_start,
-            fn_span_end: fn_span_end,
-            fn_gen_start: fn_gen_start,
-            fn_gen_count: fn_gen_count,
-            gen_names: gen_names,
-            fn_bound_start: fn_bound_start,
-            fn_bound_count: fn_bound_count,
-            bnd_trait: bnd_trait,
-            bnd_ty: bnd_ty,
-            bnd_arg_start: bnd_arg_start,
-            bnd_arg_count: bnd_arg_count,
-            bnd_args: bnd_args,
-            fn_call_start: fn_call_start,
-            fn_call_count: fn_call_count,
-            call_span_start: call_span_start,
-            call_span_end: call_span_end,
-            call_callee: call_callee,
-            call_var_start: call_var_start,
-            call_var_count: call_var_count,
-            call_var_name: call_var_name,
-            call_var_ty: call_var_ty,
-            call_scopes_start: call_scopes_start,
-            call_scopes_count: call_scopes_count,
-            call_scope_at: call_scope_at,
-            call_scope_len: call_scope_len,
-            call_models_start: call_models_start,
-            call_models_count: call_models_count,
-            call_scope_models: call_scope_models,
-            fn_fval_start: fn_fval_start,
-            fn_fval_count: fn_fval_count,
-            fval_span_start: fval_span_start,
-            fval_span_end: fval_span_end,
-            fval_target: fval_target,
-            fn_walk_start: fn_walk_start,
-            fn_walk_count: fn_walk_count,
-            walk_tys: walk_tys,
+            adt_names,
+            adt_gen_start,
+            adt_gen_count,
+            adt_gen_names,
+            tb_adt_names,
+            tb_entry_start,
+            tb_entry_count,
+            tb_param_idx,
+            tb_trait,
+            tb_arg_start,
+            tb_arg_count,
+            tb_args,
+            fn_names,
+            fn_is_stub,
+            fn_span_start,
+            fn_span_end,
+            fn_gen_start,
+            fn_gen_count,
+            gen_names,
+            fn_bound_start,
+            fn_bound_count,
+            bnd_trait,
+            bnd_ty,
+            bnd_arg_start,
+            bnd_arg_count,
+            bnd_args,
+            fn_call_start,
+            fn_call_count,
+            call_span_start,
+            call_span_end,
+            call_callee,
+            call_var_start,
+            call_var_count,
+            call_var_name,
+            call_var_ty,
+            call_scopes_start,
+            call_scopes_count,
+            call_scope_at,
+            call_scope_len,
+            call_models_start,
+            call_models_count,
+            call_scope_models,
+            fn_fval_start,
+            fn_fval_count,
+            fval_span_start,
+            fval_span_end,
+            fval_target,
+            fn_walk_start,
+            fn_walk_count,
+            walk_tys,
             fn_box_start: ChunkSeq::new[u32](),
             fn_box_count: ChunkSeq::new[u32](),
             box_span_start: ChunkSeq::new[u64](),
@@ -1034,7 +1041,16 @@ pub fn mono_check_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 pub fn read_box_coercions(
     inout reader: Reader,
     in bytes: Slice[u8],
-    inout mono: MonoTables,
+    inout mono.{
+        box_application,
+        box_span_end,
+        box_span_start,
+        box_trait,
+        box_ty,
+        fn_box_count,
+        fn_box_start,
+        fn_names
+    }: MonoTables,
     in nmap: ChunkSeq[u32],
     in tmap: ChunkSeq[u32]
 ) {

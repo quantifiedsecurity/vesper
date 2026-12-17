@@ -2,6 +2,7 @@
 // (crates/vesper-migrate/src/lib.rs). Every table is a flat `ChunkSeq` of copy
 // rows, and every name or text a range of one arena, so a lifted function is
 // a few ranges of the tables rather than a tree of owned strings.
+use @vesper/tool-kit::{take_vector, return_vector};
 use self::text::{BYTE_LBRACKET, BYTE_RBRACKET, Sp, compare, put, put_signed, put_u64, sp, sp_len};
 use @vesper/migrate::{DeclarationNode};
 use @vesper/tool-kit::{byte_at};
@@ -378,7 +379,7 @@ pub copy struct CTy {
 
 pub fn blank_cty(kind: u8) -> CTy {
     CTy {
-        kind: kind,
+        kind,
         scalar: S_NONE,
         name: sp(0, 0),
         inner: 0,
@@ -429,6 +430,10 @@ pub fn blank_field() -> LField {
 // reader's symbol tables.
 
 pub struct St {
+    pub bytes_work: ChunkSeq[ChunkSeq[u8]],
+    pub words_work: ChunkSeq[ChunkSeq[u64]],
+    pub flags_work: ChunkSeq[ChunkSeq[bool]],
+    pub spans_work: ChunkSeq[ChunkSeq[Sp]],
     pub arena: ChunkSeq[u8],
     // The source text is `arena[0..text_len]`; synthesized text follows it.
     pub text_len: u64,
@@ -475,9 +480,13 @@ pub fn new_st(source: Slice[u8], rust: bool) -> St {
     arena.extend(in source);
     let end = arena.len();
     St {
-        arena: arena,
+        bytes_work: ChunkSeq::new[ChunkSeq[u8]](),
+        words_work: ChunkSeq::new[ChunkSeq[u64]](),
+        flags_work: ChunkSeq::new[ChunkSeq[bool]](),
+        spans_work: ChunkSeq::new[ChunkSeq[Sp]](),
+        arena,
         text_len: end,
-        rust: rust,
+        rust,
         origin_name: sp(0, 0),
         fns: ChunkSeq::new[LFn](),
         lparams: ChunkSeq::new[LParam](),
@@ -510,18 +519,18 @@ pub fn new_st(source: Slice[u8], rust: bool) -> St {
 }
 
 // Append `text` to the arena.
-pub fn intern(inout st: St, in text: Slice[u8]) -> Sp {
+pub fn intern(inout st.{arena}: St, in text: Slice[u8]) -> Sp {
     let a = st.arena.len();
     st.arena.extend(in text);
     sp(a, st.arena.len())
 }
 
-pub fn intern_str(inout st: St, in text: Str) -> Sp {
+pub fn intern_str(inout st.{arena}: St, in text: Str) -> Sp {
     intern(inout st, in text.as_bytes())
 }
 
 // A copy of the range `s` at the end of the arena.
-pub fn dup(inout st: St, s: Sp) -> Sp {
+pub fn dup(inout st.{arena}: St, s: Sp) -> Sp {
     let a = st.arena.len();
     let mut i = s.a;
     while i < s.b {
@@ -562,29 +571,61 @@ pub fn sp_cmp(in st: St, x: Sp, y: Sp) -> u8 {
 
 // Record the error `kind` at `line` (0: none) with the text `message` and
 // raise it.
-pub fn fail[T](inout st: St, kind: u8, line: u64, in message: Slice[u8]) -> T eff [Fail[u8]] {
+pub fn fail[T](
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    kind: u8,
+    line: u64,
+    in message: Slice[u8]
+) -> T eff [Fail[u8]] {
     let at = intern(inout st, in message);
+    fail_at(inout st, kind, line, at)
+}
+
+pub fn fail_since[T](
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    kind: u8,
+    line: u64,
+    start: u64
+) -> T eff [Fail[u8]] {
+    let at = sp(start, st.arena.len());
+    fail_at(inout st, kind, line, at)
+}
+
+fn fail_at[T](
+    inout st.{err_kind, err_line, err_message}: St,
+    kind: u8,
+    line: u64,
+    at: Sp
+) -> T eff [Fail[u8]] {
     st.err_kind = kind;
     st.err_line = line;
     st.err_message = at;
     Fail::raise(FAILED)
 }
 
-pub fn fail_str[T](inout st: St, kind: u8, line: u64, in message: Str) -> T eff [Fail[u8]] {
+pub fn fail_str[T](
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    kind: u8,
+    line: u64,
+    in message: Str
+) -> T eff [Fail[u8]] {
     fail(inout st, kind, line, in message.as_bytes())
 }
 
-pub fn syntax[T](inout st: St, in message: Str) -> T eff [Fail[u8]] {
+pub fn syntax[T](
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    in message: Str
+) -> T eff [Fail[u8]] {
     fail_str(inout st, E_SYNTAX, 0, in message)
 }
 
 // A refusal of `item` with the detail text in `detail`.
-pub fn refusal(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Refusal {
+pub fn refusal(inout st.{arena}: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Refusal {
     let d = intern(inout st, in detail);
-    Refusal { item: item, reason: reason, detail: d }
+    Refusal { item, reason, detail: d }
 }
 
-pub fn refusal_str(inout st: St, item: Sp, reason: u8, in detail: Str) -> Refusal {
+pub fn refusal_str(inout st.{arena}: St, item: Sp, reason: u8, in detail: Str) -> Refusal {
     refusal(inout st, item, reason, in detail.as_bytes())
 }
 
@@ -615,7 +656,7 @@ pub fn refusal_cmp(in st: St, a: Refusal, b: Refusal) -> u8 {
 }
 
 // The unlifted `Ord` of the refusals, stable.
-pub fn sort_refusals(inout st: St, inout rows: ChunkSeq[Refusal]) {
+pub fn sort_refusals(in st: St, inout rows: ChunkSeq[Refusal]) {
     let n = rows.len();
     let mut i: u64 = 1;
     while i < n {
@@ -637,7 +678,7 @@ pub fn sort_refusals(inout st: St, inout rows: ChunkSeq[Refusal]) {
 
 // Every refusal, including the partial ones (no `.vsys` entry, no wire layout,
 // no enum carrier), sorted for stable reports (`Migration::all_refusals`).
-pub fn all_refusals(inout st: St) -> ChunkSeq[Refusal] {
+pub fn all_refusals(in st: St) -> ChunkSeq[Refusal] {
     let mut all: ChunkSeq[Refusal] = ChunkSeq::new[Refusal]();
     for i in 0..st.refusals.len() {
         all.push(refusals_row(in st, i));
@@ -660,7 +701,7 @@ pub fn all_refusals(inout st: St) -> ChunkSeq[Refusal] {
             all.push(e.refusal);
         }
     }
-    sort_refusals(inout st, inout all);
+    sort_refusals(in st, inout all);
     all
 }
 
@@ -696,24 +737,26 @@ pub fn wrap_text(inout st: St, in open: Str, inner: Sp, in close: Str) -> Sp {
 
 // `name[inner]`.
 pub fn bracket_text(inout st: St, in name: Str, inner: Sp) -> Sp {
-    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut t: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     put(inout t, in name);
     t.push(BYTE_LBRACKET);
     put_sp(inout t, in st, inner);
     t.push(BYTE_RBRACKET);
-    intern(inout st, in t.as_slice())
+    let rendered = intern(inout st, in t.as_slice());
+    return_vector[u8](inout st.bytes_work, sink t);
+    rendered
 }
 
-pub fn decimal_text(inout st: St, v: u64) -> Sp {
-    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_u64(inout t, v);
-    intern(inout st, in t.as_slice())
+pub fn decimal_text(inout st.{arena}: St, v: u64) -> Sp {
+    let start = st.arena.len();
+    put_u64(inout st.arena, v);
+    sp(start, st.arena.len())
 }
 
-pub fn signed_text(inout st: St, negative: bool, mag: u64) -> Sp {
-    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_signed(inout t, negative, mag);
-    intern(inout st, in t.as_slice())
+pub fn signed_text(inout st.{arena}: St, negative: bool, mag: u64) -> Sp {
+    let start = st.arena.len();
+    put_signed(inout st.arena, negative, mag);
+    sp(start, st.arena.len())
 }
 
 pub fn len_of(s: Sp) -> u64 {

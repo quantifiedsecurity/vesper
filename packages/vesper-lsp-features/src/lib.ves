@@ -51,13 +51,16 @@ use self::nav::{
 };
 pub use self::nav::{SELECTION_ACCEPTED, SELECTION_DECLINED, SELECTION_REFUSED};
 
+const WORD_BYTES: u64 = 8;
+const PAIR_BYTES: u64 = WORD_BYTES +% WORD_BYTES;
+
 copy struct Reader {
     pos: u64
 }
 
 fn word(in bytes: Slice[u8], inout reader: Reader) -> u64 {
     let value = bytes.try_read_u64_le(reader.pos).unwrap_or(0);
-    reader.pos = wrapping_add(reader.pos, 8);
+    reader.pos = reader.pos +% WORD_BYTES;
     value
 }
 
@@ -80,7 +83,7 @@ fn read_index(in bytes: Slice[u8], inout reader: Reader) -> Limits {
 // The input text `off .. off + len` as a `String` (the harness writes only
 // UTF-8 there).
 fn text_at(in bytes: Slice[u8], off: u64, len: u64) -> String {
-    match String::from_utf8(in bytes[off..wrapping_add(off, len)]) {
+    match String::from_utf8(in bytes[off..(off +% len)]) {
         Option::Some(text) => text,
         Option::None => String::new(),
     }
@@ -98,7 +101,7 @@ fn plain_error(code: u64) -> ChunkSeq[u64] {
 }
 
 fn uri_ok(in uri: Str) -> bool {
-    uri.len() != 0 && uri.len() <= MAX_URI_BYTES
+    !uri.is_empty() && uri.len() <= MAX_URI_BYTES
 }
 
 // One `document_symbols` value: `{"kind","name","range","selectionRange"}`,
@@ -170,12 +173,12 @@ fn symbols_json_body(
             err_span = SpanError::InvalidLimits;
             return false;
         }
-        remaining = wrapping_sub(remaining, wrapping_add(n, 1));
+        remaining = remaining -% (n +% 1);
         if i > 0 {
             body.push(44);
-            total = wrapping_add(total, 1);
+            total = total +% 1;
         }
-        total = wrapping_add(total, n);
+        total = total +% n;
         if hierarchical {
             put_bytes(inout body, in symbol_json.as_slice());
         } else {
@@ -273,7 +276,7 @@ pub fn lsp_document_symbols(in input: Str) -> ChunkSeq[u64] {
     let uri_len = word(in bytes, inout reader);
     let src_len = word(in bytes, inout reader);
     let uri = text_at(in bytes, reader.pos, uri_len);
-    let src = text_at(in bytes, wrapping_add(reader.pos, uri_len), src_len);
+    let src = text_at(in bytes, reader.pos +% uri_len, src_len);
     let mut index = index_new(sink src, in limits);
     let mut r#out = ChunkSeq::new[u8]();
     symbols_answer(inout r#out, inout index, in uri, hierarchical);
@@ -293,7 +296,7 @@ pub fn lsp_document_symbols_kept(in input: Str) -> ChunkSeq[u64] {
     let uri_len = word(in bytes, inout reader);
     let src_len = word(in bytes, inout reader);
     let uri = text_at(in bytes, reader.pos, uri_len);
-    let src = text_at(in bytes, wrapping_add(reader.pos, uri_len), src_len);
+    let src = text_at(in bytes, reader.pos +% uri_len, src_len);
     let mut index = index_new(sink src, in limits);
     let mut r#out = ChunkSeq::new[u8]();
     for i in 0..n {
@@ -349,22 +352,34 @@ fn definition_answer(
             return;
         }
     }
-    let span = wrapping_sub(target, 1);
-    let mut location = ChunkSeq::new[u8]();
-    put(inout location, in "{\"range\":");
-    if !put_source_range(inout location, inout index, span >> 32, span & 4294967295) {
-        put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
-        return;
-    }
-    put(inout location, in ",\"uri\":");
-    put_string(inout location, in uri.as_bytes());
-    location.push(125);
-    if location.len() > MAX_OUTPUT_BYTES {
-        put_error_answer(inout r#out, ERR_OUTPUT_BYTES, SpanError::InvalidLimits);
-        return;
-    }
+    let span = target -% 1;
+    let mark = r#out.len();
     r#out.push(82);
-    put_bytes(inout r#out, in location.as_slice());
+    if !put_location(inout r#out, inout index, span, in uri) {
+        r#out.truncate(mark);
+        if ix_err(in index) != ERR_NONE {
+            put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
+        } else {
+            put_error_answer(inout r#out, ERR_OUTPUT_BYTES, SpanError::InvalidLimits);
+        }
+    }
+}
+
+fn put_location(inout r#out: ChunkSeq[u8], inout index: Ix, span: u64, in uri: Str) -> bool {
+    let mark = r#out.len();
+    put(inout r#out, in "{\"range\":");
+    if !put_source_range(inout r#out, inout index, span >> 32, span & 4294967295) {
+        r#out.truncate(mark);
+        return false;
+    }
+    put(inout r#out, in ",\"uri\":");
+    put_string(inout r#out, in uri.as_bytes());
+    r#out.push(125);
+    if (r#out.len() -% mark) > MAX_OUTPUT_BYTES {
+        r#out.truncate(mark);
+        return false;
+    }
+    true
 }
 
 fn put_error_answer(inout r#out: ChunkSeq[u8], code: u64, e: SpanError) {
@@ -418,20 +433,8 @@ pub fn definition_json(
             return true;
         }
     }
-    let span = wrapping_sub(target, 1);
-    let mut location = ChunkSeq::new[u8]();
-    put(inout location, in "{\"range\":");
-    if !put_source_range(inout location, inout index, span >> 32, span & 4294967295) {
-        return false;
-    }
-    put(inout location, in ",\"uri\":");
-    put_string(inout location, in uri_s.as_bytes());
-    location.push(125);
-    if location.len() > MAX_OUTPUT_BYTES {
-        return false;
-    }
-    put_bytes(inout r#out, in location.as_slice());
-    true
+    let span = target -% 1;
+    put_location(inout r#out, inout index, span, in uri_s)
 }
 
 // The error `textDocument/definition` answers for a cursor of a checked
@@ -492,7 +495,7 @@ pub fn lsp_definition(in input: Str) -> ChunkSeq[u64] {
     let uri_len = word(in bytes, inout reader);
     let src_len = word(in bytes, inout reader);
     let uri = text_at(in bytes, reader.pos, uri_len);
-    let src = text_at(in bytes, wrapping_add(reader.pos, uri_len), src_len);
+    let src = text_at(in bytes, reader.pos +% uri_len, src_len);
     if !uri_ok(in uri) {
         return plain_error(ERR_URI_BYTES);
     }
@@ -519,10 +522,8 @@ pub fn lsp_definitions(in input: Str) -> ChunkSeq[u64] {
     let uri_len = word(in bytes, inout reader);
     let src_len = word(in bytes, inout reader);
     let n = word(in bytes, inout reader);
-    let mut cursors = ChunkSeq::new[u64]();
-    for i in 0..wrapping_add(n, n) {
-        cursors.push(word(in bytes, inout reader));
-    }
+    let mut cursors = reader;
+    reader.pos = reader.pos +% (n *% PAIR_BYTES);
     // 1 when the documentation-link facts follow (doc_links.ves).
     let has_facts = word(in bytes, inout reader) == 1;
     let mut facts_reader = WordReader { pos: reader.pos };
@@ -533,7 +534,7 @@ pub fn lsp_definitions(in input: Str) -> ChunkSeq[u64] {
     };
     reader.pos = facts_reader.pos;
     let uri = text_at(in bytes, reader.pos, uri_len);
-    let src = text_at(in bytes, wrapping_add(reader.pos, uri_len), src_len);
+    let src = text_at(in bytes, reader.pos +% uri_len, src_len);
     let mut r#out = ChunkSeq::new[u8]();
     let mut index = index_new(sink src, in limits);
     for i in 0..n {
@@ -550,14 +551,8 @@ pub fn lsp_definitions(in input: Str) -> ChunkSeq[u64] {
             put_error_answer(inout r#out, ERR_URI_BYTES, SpanError::InvalidLimits);
             continue;
         }
-        let line = match cursors.try_get(wrapping_add(i, i)) {
-            Option::Some(v) => wrapping_u32(v),
-            Option::None => 0,
-        };
-        let character = match cursors.try_get(wrapping_add(wrapping_add(i, i), 1)) {
-            Option::Some(v) => wrapping_u32(v),
-            Option::None => 0,
-        };
+        let line = wrapping_u32(word(in bytes, inout cursors));
+        let character = wrapping_u32(word(in bytes, inout cursors));
         definition_answer(inout r#out, inout index, in uri, line, character, in facts, has_facts);
     }
     pack(in r#out.as_slice())
@@ -573,15 +568,13 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
     let limits = read_index(in bytes, inout reader);
     let query_len = word(in bytes, inout reader);
     let docs = word(in bytes, inout reader);
-    let mut lens = ChunkSeq::new[u64]();
-    for i in 0..wrapping_add(docs, docs) {
-        lens.push(word(in bytes, inout reader));
-    }
+    let mut lens = reader;
+    reader.pos = reader.pos +% (docs *% PAIR_BYTES);
     if docs > MAX_DOCUMENTS || query_len > MAX_QUERY_BYTES {
         return plain_error(ERR_DOCUMENTS_QUERY);
     }
-    let query = bytes[reader.pos..wrapping_add(reader.pos, query_len)];
-    let mut at = wrapping_add(reader.pos, query_len);
+    let query = bytes[reader.pos..(reader.pos +% query_len)];
+    let mut at = reader.pos +% query_len;
     let mut remaining = MAX_OUTPUT_BYTES;
     let mut total: u64 = 2;
     let mut count: u64 = 0;
@@ -589,12 +582,11 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
     r#out.push(82);
     r#out.push(91);
     for doc_index in 0..docs {
-        let uri_len = lens.try_get(wrapping_add(doc_index, doc_index)).unwrap_or(0);
-        let src_len = lens.try_get(wrapping_add(wrapping_add(doc_index, doc_index), 1))
-            .unwrap_or(0);
+        let uri_len = word(in bytes, inout lens);
+        let src_len = word(in bytes, inout lens);
         let uri = text_at(in bytes, at, uri_len);
-        let src = text_at(in bytes, wrapping_add(at, uri_len), src_len);
-        at = wrapping_add(wrapping_add(at, uri_len), src_len);
+        let src = text_at(in bytes, at +% uri_len, src_len);
+        at = (at +% uri_len) +% src_len;
         if !uri_ok(in uri) {
             return plain_error(ERR_URI_BYTES);
         }
@@ -609,7 +601,7 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
             if count >= MAX_SYMBOLS {
                 return plain_error(ERR_SYMBOLS);
             }
-            if wrapping_add(decl_name_len(in index, i), uri.len()) > remaining {
+            if (decl_name_len(in index, i) +% uri.len()) > remaining {
                 return plain_error(ERR_OUTPUT_BYTES);
             }
             let mut symbol_json = ChunkSeq::new[u8]();
@@ -629,14 +621,14 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
             if n >= remaining {
                 return plain_error(ERR_OUTPUT_BYTES);
             }
-            remaining = wrapping_sub(remaining, wrapping_add(n, 1));
+            remaining = remaining -% (n +% 1);
             if count > 0 {
                 r#out.push(44);
-                total = wrapping_add(total, 1);
+                total = total +% 1;
             }
-            total = wrapping_add(total, n);
+            total = total +% n;
             put_bytes(inout r#out, in symbol_json.as_slice());
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     if total > MAX_OUTPUT_BYTES {
@@ -686,7 +678,7 @@ pub fn workspace_symbols_doc(
         if count >= MAX_SYMBOLS {
             return false;
         }
-        if wrapping_add(decl_name_len(in index, i), uri_s.len()) > remaining {
+        if (decl_name_len(in index, i) +% uri_s.len()) > remaining {
             return false;
         }
         let mut symbol_json = ChunkSeq::new[u8]();
@@ -706,14 +698,14 @@ pub fn workspace_symbols_doc(
         if n >= remaining {
             return false;
         }
-        remaining = wrapping_sub(remaining, wrapping_add(n, 1));
+        remaining = remaining -% (n +% 1);
         if count > 0 {
             r#out.push(44);
-            total = wrapping_add(total, 1);
+            total = total +% 1;
         }
-        total = wrapping_add(total, n);
+        total = total +% n;
         put_bytes(inout r#out, in symbol_json.as_slice());
-        count = wrapping_add(count, 1);
+        count = count +% 1;
     }
     total <= MAX_OUTPUT_BYTES
 }
@@ -757,10 +749,8 @@ pub fn lsp_hovers(in input: Str) -> ChunkSeq[u64] {
         }
     }
     let n = word(in bytes, inout reader);
-    let mut cursors = ChunkSeq::new[u64]();
-    for i in 0..wrapping_add(n, n) {
-        cursors.push(word(in bytes, inout reader));
-    }
+    let mut cursors = reader;
+    reader.pos = reader.pos +% (n *% PAIR_BYTES);
     let src_len = word(in bytes, inout reader);
     let src = text_at(in bytes, reader.pos, src_len);
     let mut r#out = ChunkSeq::new[u8]();
@@ -775,14 +765,8 @@ pub fn lsp_hovers(in input: Str) -> ChunkSeq[u64] {
                 reindex(inout index);
             }
         }
-        let line = match cursors.try_get(wrapping_add(i, i)) {
-            Option::Some(v) => wrapping_u32(v),
-            Option::None => 0,
-        };
-        let character = match cursors.try_get(wrapping_add(wrapping_add(i, i), 1)) {
-            Option::Some(v) => wrapping_u32(v),
-            Option::None => 0,
-        };
+        let line = wrapping_u32(word(in bytes, inout cursors));
+        let character = wrapping_u32(word(in bytes, inout cursors));
         let code = hover_answer(inout r#out, inout index, inout facts, line, character);
         if code != ERR_NONE {
             put_error_answer(inout r#out, code, ix_span_err(in index));
@@ -823,7 +807,7 @@ pub fn hover_session(
             fn_result.try_get(i).unwrap_or(4294967295)
         );
         for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
-            let at = wrapping_add(next, j);
+            let at = next +% j;
             fact_param(
                 inout facts,
                 param_start.try_get(at).unwrap_or(0),
@@ -832,7 +816,7 @@ pub fn hover_session(
                 param_ty.try_get(at).unwrap_or(4294967295)
             );
         }
-        next = wrapping_add(next, fn_param_count.try_get(i).unwrap_or(0));
+        next = next +% fn_param_count.try_get(i).unwrap_or(0);
     }
     let mut index = index_new(sink src, in default_index_limits());
     let code = hover_answer(inout result, inout index, inout facts, line, character);
@@ -872,7 +856,7 @@ pub fn callout_session(
             fn_result.try_get(i).unwrap_or(MISSING_ID)
         );
         for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
-            let at = wrapping_add(next, j);
+            let at = next +% j;
             fact_param(
                 inout facts,
                 param_start.try_get(at).unwrap_or(0),
@@ -881,7 +865,7 @@ pub fn callout_session(
                 param_ty.try_get(at).unwrap_or(MISSING_ID)
             );
         }
-        next = wrapping_add(next, fn_param_count.try_get(i).unwrap_or(0));
+        next = next +% fn_param_count.try_get(i).unwrap_or(0);
     }
     let mut index = index_new(sink src, in default_index_limits());
     for i in 0..span_start.len() {
@@ -983,10 +967,10 @@ pub fn lsp_anvil_actions(in input: Str) -> ChunkSeq[u64] {
     let name_len = word(in b, inout r);
     let args_len = word(in b, inout r);
     let uri_at = r.pos;
-    let src_at = wrapping_add(uri_at, uri_len);
-    let name_at = wrapping_add(src_at, src_len);
-    let args_at = wrapping_add(name_at, name_len);
-    let args_end = wrapping_add(args_at, args_len);
+    let src_at = uri_at +% uri_len;
+    let name_at = src_at +% src_len;
+    let args_at = name_at +% name_len;
+    let args_end = args_at +% args_len;
     let mut r#out = ChunkSeq::new[u8]();
     for k in 0..rounds {
         anvil_actions(

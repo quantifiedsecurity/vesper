@@ -12,6 +12,7 @@
 // declared type this port cannot spell yet (function types, effect rows,
 // integer literals) makes the whole collection decline.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{Ast, ArgNode, ClauseNode, ConfNode, EffectNode, EffectsNode, FnNode, GenericNode};
 use @vesper/ast::{ImplNode, ItemNode};
 use @vesper/ast::{ParamNode, StmtNode, expr_at, list_at, list_len, none, pat_at, type_at};
@@ -131,7 +132,7 @@ struct Col {
     linear_any: bool,
 }
 
-fn byte(in bytes: ChunkSeq[u8], i: u64) -> u8 {
+fn byte(in bytes: Slice[u8], i: u64) -> u8 {
     bytes.try_get(i).unwrap_or(0)
 }
 
@@ -142,7 +143,7 @@ fn is_ident_byte(b: u8) -> bool {
         || b == UNDERSCORE
 }
 
-fn text_bytes(in text: String) -> ChunkSeq[u8] {
+fn text_bytes(in text: Str) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in text.as_bytes());
     bytes
@@ -151,11 +152,11 @@ fn text_bytes(in text: String) -> ChunkSeq[u8] {
 // Whether `src[at..at + word.len()]` is `word`.
 fn spells_at(in src: ChunkSeq[u8], at: u64, in word: ChunkSeq[u8]) -> bool {
     let len = word.len();
-    if wrapping_add(at, len) > src.len() {
+    if (at +% len) > src.len() {
         return false;
     }
     for k in 0..len {
-        if byte(in src, wrapping_add(at, k)) != byte(in word, k) {
+        if byte(in src.as_slice(), at +% k) != byte(in word.as_slice(), k) {
             return false;
         }
     }
@@ -166,24 +167,24 @@ fn spells_at(in src: ChunkSeq[u8], at: u64, in word: ChunkSeq[u8]) -> bool {
 // (the range's edges count as boundaries), or NOT_FOUND.
 fn find_word(in src: ChunkSeq[u8], start: u64, end: u64, in word: ChunkSeq[u8]) -> u64 {
     let len = word.len();
-    if end > src.len() || start > end || len == 0 || len > wrapping_sub(end, start) {
+    if end > src.len() || start > end || len == 0 || len > (end -% start) {
         return NOT_FOUND;
     }
-    let last = wrapping_sub(end, len);
+    let last = end -% len;
     let mut at = start;
     loop {
         if at > last {
             return NOT_FOUND;
         }
         if spells_at(in src, at, in word) {
-            let after = wrapping_add(at, len);
-            let before_ok = at == start || !is_ident_byte(byte(in src, wrapping_sub(at, 1)));
-            let after_ok = after == end || !is_ident_byte(byte(in src, after));
+            let after = at +% len;
+            let before_ok = at == start || !is_ident_byte(byte(in src.as_slice(), at -% 1));
+            let after_ok = after == end || !is_ident_byte(byte(in src.as_slice(), after));
             if before_ok && after_ok {
                 return at;
             }
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
 }
 
@@ -201,14 +202,14 @@ fn put_decimal(inout r#out: ChunkSeq[u8], n: u64) {
     if n >= DECIMAL_BASE {
         put_decimal(inout r#out, n / DECIMAL_BASE);
     }
-    r#out.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, widen_u64(ASCII_ZERO))));
+    r#out.push(wrapping_u8((n % DECIMAL_BASE) +% widen_u64(ASCII_ZERO)));
 }
 
 fn hex_digit(d: u8) -> u8 {
     if d < 10 {
-        wrapping_add(ASCII_ZERO, d)
+        ASCII_ZERO +% d
     } else {
-        wrapping_add(HEX_LETTER_OFFSET, d)
+        HEX_LETTER_OFFSET +% d
     }
 }
 
@@ -293,6 +294,21 @@ fn is_known(in c: Col, ty: u32) -> bool {
 // The checker type spelled by the AST type `ty` (`NONE` or an Infer node is
 // `Type::Infer`). A form this port cannot spell declines the collection.
 fn from_ast(inout c: Col, in ast: Ast, ty: u32) -> u32 {
+    let mut args = take_vector[u32](inout c.ck.work.ids);
+    let mut passes = take_vector[u8](inout c.ck.work.bytes);
+    let checked = from_ast_with_buffers(inout c, in ast, ty, inout args, inout passes);
+    return_vector[u32](inout c.ck.work.ids, sink args);
+    return_vector[u8](inout c.ck.work.bytes, sink passes);
+    checked
+}
+
+fn from_ast_with_buffers(
+    inout c: Col,
+    in ast: Ast,
+    ty: u32,
+    inout args: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8]
+) -> u32 {
     if ty == NONE {
         return infer_type(in c);
     }
@@ -306,7 +322,7 @@ fn from_ast(inout c: Col, in ast: Ast, ty: u32) -> u32 {
         } else {
             node.a
         };
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.clear();
         for i in 0..list_len(in ast, list) {
             let arg = from_ast(inout c, in ast, list_at(in ast, list, i));
             args.push(arg);
@@ -319,12 +335,12 @@ fn from_ast(inout c: Col, in ast: Ast, ty: u32) -> u32 {
         return c.ck.ctx.types.named(sym, in args);
     }
     if node.kind == AST_TYPE_FUNCTION {
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        args.clear();
+        passes.clear();
         for i in 0..(list_len(in ast, node.a) / FUNCTION_PARAM_WORDS) {
-            let at = wrapping_mul(i, FUNCTION_PARAM_WORDS);
+            let at = i *% FUNCTION_PARAM_WORDS;
             passes.push(wrapping_u8(widen_u64(list_at(in ast, node.a, at))));
-            let arg = from_ast(inout c, in ast, list_at(in ast, node.a, wrapping_add(at, 1)));
+            let arg = from_ast(inout c, in ast, list_at(in ast, node.a, at +% 1));
             args.push(arg);
         }
         let result = from_ast(inout c, in ast, node.b);
@@ -350,15 +366,26 @@ fn from_ast(inout c: Col, in ast: Ast, ty: u32) -> u32 {
 
 // The checker row of the AST effects `effects` (`none()` is the empty row).
 fn from_ast_effects(inout c: Col, in ast: Ast, effects: u32) -> u32 {
+    let mut args = take_vector[u32](inout c.ck.work.ids);
+    let checked = from_ast_effects_with_buffers(inout c, in ast, effects, inout args);
+    return_vector[u32](inout c.ck.work.ids, sink args);
+    checked
+}
+
+fn from_ast_effects_with_buffers(
+    inout c: Col,
+    in ast: Ast,
+    effects: u32,
+    inout args: ChunkSeq[u32]
+) -> u32 {
     let node = effects_at(in ast, effects);
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..list_len(in ast, node.instances) {
         let eff = effect_at(in ast, list_at(in ast, node.instances, i));
         let mut label: u32 = 0;
         if eff.label != none() {
             let spelled = text_bytes(name_text(in ast, eff.label));
-            label = wrapping_add(c.ck.ctx.names.intern(in spelled.as_slice()), 1);
+            label = c.ck.ctx.names.intern(in spelled.as_slice()) +% 1;
         }
         let spelled = text_bytes(name_text(in ast, eff.name));
         let name = c.ck.ctx.names.intern(in spelled.as_slice());
@@ -368,12 +395,12 @@ fn from_ast_effects(inout c: Col, in ast: Ast, effects: u32) -> u32 {
             let arg = from_ast(inout c, in ast, list_at(in ast, eff.args, j));
             args.push(arg);
         }
-        effs.push(EffNode { label: label, name: name, a: first, n: n32(count) });
+        effs.push(EffNode { label, name, a: first, n: n32(count) });
     }
     let mut tail: u32 = 0;
     if node.tail != none() {
         let spelled = text_bytes(name_text(in ast, node.tail));
-        tail = wrapping_add(c.ck.ctx.names.intern(in spelled.as_slice()), 1);
+        tail = c.ck.ctx.names.intern(in spelled.as_slice()) +% 1;
     }
     c.ck.ctx.types.mk_row(in effs, in args, tail)
 }
@@ -388,8 +415,8 @@ fn effect_at(in ast: Ast, i: u32) -> EffectNode {
         .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: 0, args: none() })
 }
 
-fn mode(inout c: Col, ty: u32) -> u8 {
-    mode_of(inout c.ck.ctx.types, in c.ck.ctx.names, in c.ck.ctx.world, ty, in c.bounds)
+fn mode(in c.{ck.ctx.types, bounds, ck.ctx.names, ck.ctx.world}: Col, ty: u32) -> u8 {
+    mode_of(in c.ck.ctx.types, in c.ck.ctx.names, in c.ck.ctx.world, ty, in c.bounds)
 }
 
 fn put_type(in c: Col, ty: u32, inout r#out: ChunkSeq[u8]) {
@@ -405,7 +432,12 @@ fn expr_type(in c: Col, e_start: u32, e_end: u32) -> u32 {
 // ----------------------------------------------------------------- facts
 
 // Adds a hover row; its index.
-fn hover(inout c: Col, start: u64, end: u64, in text: ChunkSeq[u8]) -> u32 {
+fn hover(
+    inout c.{hover_at, hover_end, hover_len, hover_start, texts}: Col,
+    start: u64,
+    end: u64,
+    in text: ChunkSeq[u8]
+) -> u32 {
     let id = n32(c.hover_start.len());
     c.hover_start.push(start);
     c.hover_end.push(end);
@@ -415,7 +447,14 @@ fn hover(inout c: Col, start: u64, end: u64, in text: ChunkSeq[u8]) -> u32 {
     id
 }
 
-fn add_binding(inout c: Col, name: u32, start: u64, end: u64, linear: bool, hover_id: u32) {
+fn add_binding(
+    inout c.{active, b_end, b_hover, b_linear, b_name, b_start}: Col,
+    name: u32,
+    start: u64,
+    end: u64,
+    linear: bool,
+    hover_id: u32
+) {
     let id = n32(c.b_name.len());
     c.b_name.push(name);
     c.b_start.push(start);
@@ -428,17 +467,31 @@ fn add_binding(inout c: Col, name: u32, start: u64, end: u64, linear: bool, hove
 // `Collector::bind`: the binding of `name` minted in `start..end` with type
 // `ty` (Infer when the checker did not record one).
 fn bind(inout c: Col, in ast: Ast, name: u32, start: u64, end: u64, ty: u32) {
+    let mut text = take_vector[u8](inout c.ck.work.bytes);
+    bind_with_buffers(inout c, in ast, name, start, end, ty, inout text);
+    return_vector[u8](inout c.ck.work.bytes, sink text);
+}
+
+fn bind_with_buffers(
+    inout c: Col,
+    in ast: Ast,
+    name: u32,
+    start: u64,
+    end: u64,
+    ty: u32,
+    inout text: ChunkSeq[u8]
+) {
     let spelled = text_bytes(name_text(in ast, name));
     let at = find_word(in c.src, start, end, in spelled);
     if at == NOT_FOUND {
         return;
     }
-    let mint_end = wrapping_add(at, spelled.len());
-    let m = mode(inout c, ty);
+    let mint_end = at +% spelled.len();
+    let m = mode(in c, ty);
     let known = is_known(in c, ty);
     let mut hover_id = NONE;
     if known {
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.clear();
         text.extend(in spelled.as_slice());
         put_text(inout text, " : ");
         put_type(in c, ty, inout text);
@@ -459,18 +512,14 @@ fn find_constructor(in c: Col, in name: ChunkSeq[u8]) -> u64 {
     let mut first = NOT_FOUND;
     let mut last = NOT_FOUND;
     let mut count: u64 = 0;
-    let limit = if name.len() >= 1 {
-        wrapping_sub(name.len(), 1)
-    } else {
-        0
-    };
+    let limit = if name.len() >= 1 { name.len() -% 1 } else { 0 };
     for i in 0..limit {
         if spells_at(in name, i, in sep) {
             if first == NOT_FOUND {
                 first = i;
             }
             last = i;
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     // The checker has no namespace resolution for longer paths.
@@ -482,14 +531,14 @@ fn find_constructor(in c: Col, in name: ChunkSeq[u8]) -> u64 {
     if count == 1 {
         let mut qual_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for i in 0..last {
-            qual_bytes.push(byte(in name, i));
+            qual_bytes.push(byte(in name.as_slice(), i));
         }
         qual = c.ck.ctx.names.lookup(in qual_bytes.as_slice());
         if qual == NONE {
             return NO_CONSTRUCTOR;
         }
-        for i in wrapping_add(last, PATH_SEPARATOR_LEN)..name.len() {
-            short_bytes.push(byte(in name, i));
+        for i in (last +% PATH_SEPARATOR_LEN)..name.len() {
+            short_bytes.push(byte(in name.as_slice(), i));
         }
     } else {
         short_bytes.extend(in name.as_slice());
@@ -530,8 +579,8 @@ fn bind_pattern(inout c: Col, in ast: Ast, pat: u32, ty: u32) {
         }
         let fields = (list_len(in ast, p.b) / PAIR_WORDS);
         for i in 0..fields {
-            let field_name = list_at(in ast, p.b, wrapping_mul(i, PAIR_WORDS));
-            let q = list_at(in ast, p.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+            let field_name = list_at(in ast, p.b, i *% PAIR_WORDS);
+            let q = list_at(in ast, p.b, (i *% PAIR_WORDS) +% 1);
             let mut part = infer_type(in c);
             if found != NO_CONSTRUCTOR {
                 let variant = c.ck.ctx.world.variant(variant_index);
@@ -551,7 +600,7 @@ fn bind_pattern(inout c: Col, in ast: Ast, pat: u32, ty: u32) {
 }
 
 // Ends a lexical scope opened when `active` had `mark` entries.
-fn close(inout c: Col, mark: u64) {
+fn close(inout c.{active}: Col, mark: u64) {
     c.active.truncate(mark);
 }
 
@@ -567,7 +616,7 @@ fn leaves(inout c: Col, in ast: Ast, e_id: u32, write: bool) -> bool {
         let end = widen_u64(e.end);
         let len = spelled.len();
         if end >= len {
-            let start = wrapping_sub(end, len);
+            let start = end -% len;
             if spells_at(in c.src, start, in spelled) {
                 c.leaf_start.push(start);
                 c.leaf_end.push(end);
@@ -587,7 +636,7 @@ struct Callee {
     offset: u64,
 }
 
-fn callee_of(inout c: Col, in ast: Ast, callee_id: u32) -> Callee {
+fn callee_of(in c: Col, in ast: Ast, callee_id: u32) -> Callee {
     let callee = expr_at(in ast, callee_id);
     if callee.kind == EX_NAME {
         let spelled = text_bytes(name_text(in ast, callee.a));
@@ -630,7 +679,7 @@ fn param_pass(in c: Col, function: u32, index: u64) -> u8 {
     if index >= w(sig.param_count) {
         return 255;
     }
-    match c.ck.params.try_get(wrapping_add(w(sig.param_start), index)) {
+    match c.ck.params.try_get(w(sig.param_start) +% index) {
         Option::Some(p) => p.pass,
         Option::None => 255,
     }
@@ -645,14 +694,14 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
             if i == 0 {
                 break;
             }
-            i = wrapping_sub(i, 1);
+            i = i -% 1;
             let id = c.active.try_get(i).unwrap_or(NONE);
             let at = w(id);
             if c.b_name.try_get(at).unwrap_or(NONE) == e.a
                 && c.b_start.try_get(at).unwrap_or(0) <= widen_u64(e.start)
             {
                 if spells_at(in c.src, widen_u64(e.start), in spelled)
-                    && wrapping_add(widen_u64(e.start), spelled.len()) == widen_u64(e.end)
+                    && (widen_u64(e.start) +% spelled.len()) == widen_u64(e.end)
                 {
                     c.occ_owner.push(id);
                     c.occ_start.push(widen_u64(e.start));
@@ -680,12 +729,7 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
         }
     } else if e.kind == EX_STRUCT {
         for i in 0..(list_len(in ast, e.b) / PAIR_WORDS) {
-            expr(
-                inout c,
-                in ast,
-                list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
-                false
-            );
+            expr(inout c, in ast, list_at(in ast, e.b, (i *% PAIR_WORDS) +% 1), false);
         }
     } else if e.kind == EX_BLOCK {
         let mark = c.active.len();
@@ -708,7 +752,7 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
         }
         close(inout c, mark);
     } else if e.kind == EX_CALL {
-        let resolved = callee_of(inout c, in ast, e.a);
+        let resolved = callee_of(in c, in ast, e.a);
         let callee = expr_at(in ast, e.a);
         if callee.kind == EX_FIELD {
             let receiver_pass = param_pass(in c, resolved.function, 0);
@@ -724,7 +768,7 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
             if a.explicit {
                 pass = a.pass;
             } else {
-                pass = param_pass(in c, resolved.function, wrapping_add(resolved.offset, i));
+                pass = param_pass(in c, resolved.function, resolved.offset +% i);
             }
             expr(inout c, in ast, a.expr, pass == PASS_INOUT || pass == PASS_SINK);
         }
@@ -753,13 +797,8 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
         let ty = expr_type(in c, value.start, value.end);
         for i in 0..(list_len(in ast, e.b) / PAIR_WORDS) {
             let mark = c.active.len();
-            bind_pattern(inout c, in ast, list_at(in ast, e.b, wrapping_mul(i, PAIR_WORDS)), ty);
-            expr(
-                inout c,
-                in ast,
-                list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
-                false
-            );
+            bind_pattern(inout c, in ast, list_at(in ast, e.b, i *% PAIR_WORDS), ty);
+            expr(inout c, in ast, list_at(in ast, e.b, (i *% PAIR_WORDS) +% 1), false);
             close(inout c, mark);
         }
     } else if e.kind == EX_FOR {
@@ -793,7 +832,7 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
             bind(inout c, in ast, p.name, widen_u64(p.start), widen_u64(p.end), ty);
             // Only an owned (`sink`) parameter carries an obligation.
             if p.pass != PASS_SINK && c.active.len() > 0 {
-                let last = c.active.try_get(wrapping_sub(c.active.len(), 1)).unwrap_or(NONE);
+                let last = c.active.try_get(c.active.len() -% 1).unwrap_or(NONE);
                 let _ = c.b_linear.try_set(w(last), false);
             }
         }
@@ -827,6 +866,18 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
 // ------------------------------------------------------------- functions
 
 fn function(inout c: Col, in ast: Ast, fn_id: u32, self_ty: u32) {
+    let mut text = take_vector[u8](inout c.ck.work.bytes);
+    function_with_buffers(inout c, in ast, fn_id, self_ty, inout text);
+    return_vector[u8](inout c.ck.work.bytes, sink text);
+}
+
+fn function_with_buffers(
+    inout c: Col,
+    in ast: Ast,
+    fn_id: u32,
+    self_ty: u32,
+    inout text: ChunkSeq[u8]
+) {
     let f = fn_at(in ast, fn_id);
     c.bounds = bounds_new();
     for i in 0..list_len(in ast, f.generics) {
@@ -851,15 +902,15 @@ fn function(inout c: Col, in ast: Ast, fn_id: u32, self_ty: u32) {
         if self_ty != NONE && is_self(in name) && !is_known(in c, ty) {
             ty = from_ast(inout c, in ast, self_ty);
         }
-        let m = mode(inout c, ty);
+        let m = mode(in c, ty);
         // Skip the pass keyword before searching for the name.
-        let span = wrapping_sub(widen_u64(p.end), widen_u64(p.start));
+        let span = widen_u64(p.end) -% widen_u64(p.start);
         let keyword = if pass_len(p.pass) < span {
             pass_len(p.pass)
         } else {
             span
         };
-        let search = wrapping_add(widen_u64(p.start), keyword);
+        let search = widen_u64(p.start) +% keyword;
         let mut at = find_word(in c.src, search, widen_u64(p.end), in name);
         if at == NOT_FOUND {
             at = find_word(in c.src, widen_u64(p.start), widen_u64(p.end), in name);
@@ -867,8 +918,8 @@ fn function(inout c: Col, in ast: Ast, fn_id: u32, self_ty: u32) {
         if at == NOT_FOUND {
             continue;
         }
-        let mint_end = wrapping_add(at, name.len());
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mint_end = at +% name.len();
+        text.clear();
         put_text(inout text, pass_name(p.pass));
         text.push(SPACE_BYTE);
         text.extend(in name.as_slice());
@@ -895,9 +946,48 @@ fn function(inout c: Col, in ast: Ast, fn_id: u32, self_ty: u32) {
 }
 
 // The linear bindings of the function just walked, by where they are minted.
-fn emit_linear(inout c: Col, in ast: Ast) {
+fn emit_linear(
+    inout c.{
+        ck.work.words,
+        ck.work.bytes,
+        linear_any,
+        linear_json,
+        b_end,
+        b_hover,
+        b_linear,
+        b_name,
+        b_start,
+        occ_end,
+        occ_owner,
+        occ_start
+    }: Col,
+    in ast: Ast
+) {
+    let mut order = take_vector[u64](inout c.ck.work.words);
+    let mut uses = take_vector[u8](inout c.ck.work.bytes);
+    emit_linear_with_buffers(inout c, in ast, inout order, inout uses);
+    return_vector[u64](inout c.ck.work.words, sink order);
+    return_vector[u8](inout c.ck.work.bytes, sink uses);
+}
+
+fn emit_linear_with_buffers(
+    inout c.{
+        linear_any,
+        linear_json,
+        b_end,
+        b_hover,
+        b_linear,
+        b_name,
+        b_start,
+        occ_end,
+        occ_owner,
+        occ_start
+    }: Col,
+    in ast: Ast,
+    inout order: ChunkSeq[u64],
+    inout uses: ChunkSeq[u8]
+) {
     let count = c.b_name.len();
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..count {
         let start = c.b_start.try_get(i).unwrap_or(0);
         let mut at = order.len();
@@ -906,13 +996,13 @@ fn emit_linear(inout c: Col, in ast: Ast) {
             if at == 0 {
                 break;
             }
-            let prev = order.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            let prev = order.try_get(at -% 1).unwrap_or(0);
             if c.b_start.try_get(prev).unwrap_or(0) <= start {
                 break;
             }
             let _ = order.try_set(at, prev);
-            let _ = order.try_set(wrapping_sub(at, 1), i);
-            at = wrapping_sub(at, 1);
+            let _ = order.try_set(at -% 1, i);
+            at = at -% 1;
         }
     }
     for k in 0..count {
@@ -925,7 +1015,7 @@ fn emit_linear(inout c: Col, in ast: Ast) {
         }
         c.linear_any = true;
         let mut discharge = NOT_FOUND;
-        let mut uses: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        uses.clear();
         let mut first = true;
         for o in 0..c.occ_owner.len() {
             if w(c.occ_owner.try_get(o).unwrap_or(NONE)) == id {
@@ -1056,9 +1146,15 @@ fn conf_at(in ast: Ast, i: u32) -> ConfNode {
 }
 
 // The effects of the world, by name, as `{"linear":l,"name":n}` rows.
-fn effects_json(in c: Col) -> ChunkSeq[u8] {
+fn effects_json(inout c: Col) -> ChunkSeq[u8] {
+    let mut order = take_vector[u64](inout c.ck.work.words);
+    let checked = effects_json_with_buffers(in c, inout order);
+    return_vector[u64](inout c.ck.work.words, sink order);
+    checked
+}
+
+fn effects_json_with_buffers(in c: Col, inout order: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let count = c.ck.ctx.world.effects.len();
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..count {
         let mut mine: ChunkSeq[u8] = ChunkSeq::new[u8]();
         c.ck.ctx.names.write(c.ck.ctx.world.effect_row(n32(i)).name, inout mine);
@@ -1068,15 +1164,15 @@ fn effects_json(in c: Col) -> ChunkSeq[u8] {
             if at == 0 {
                 break;
             }
-            let prev = order.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            let prev = order.try_get(at -% 1).unwrap_or(0);
             let mut theirs: ChunkSeq[u8] = ChunkSeq::new[u8]();
             c.ck.ctx.names.write(c.ck.ctx.world.effect_row(n32(prev)).name, inout theirs);
             if !bytes_less(in mine, in theirs) {
                 break;
             }
             let _ = order.try_set(at, prev);
-            let _ = order.try_set(wrapping_sub(at, 1), i);
-            at = wrapping_sub(at, 1);
+            let _ = order.try_set(at -% 1, i);
+            at = at -% 1;
         }
     }
     let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1103,7 +1199,7 @@ fn effects_json(in c: Col) -> ChunkSeq[u8] {
 // The tensor prelude's linear effects `check::check` adds to the world of a
 // module that declares a `wire struct` (`tensor_types::active` elaborates it),
 // unless the module declares them itself.
-fn add_wire_prelude_effects(inout c: Col) {
+fn add_wire_prelude_effects(inout c.{ck.ctx.names, ck.ctx.world}: Col) {
     let pool_name = c.ck.ctx.names.intern(in WIRE_PRELUDE_POOL.as_bytes());
     let tensor_name = c.ck.ctx.names.intern(in WIRE_PRELUDE_TENSOR.as_bytes());
     if c.ck.ctx.world.effect_index(pool_name) == NONE {
@@ -1118,8 +1214,8 @@ fn add_wire_prelude_effects(inout c: Col) {
 fn bytes_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
     let shared = if a.len() < b.len() { a.len() } else { b.len() };
     for i in 0..shared {
-        let x = byte(in a, i);
-        let y = byte(in b, i);
+        let x = byte(in a.as_slice(), i);
+        let y = byte(in b.as_slice(), i);
         if x != y {
             return x < y;
         }
@@ -1139,8 +1235,8 @@ pub fn collect_chroma(
     let mut src: ChunkSeq[u8] = ChunkSeq::new[u8]();
     src.extend(in source.as_bytes());
     let mut c = Col {
-        src: src,
-        ck: ck,
+        src,
+        ck,
         bounds: bounds_new(),
         declined: false,
         hover_start: ChunkSeq::new[u64](),
@@ -1190,7 +1286,7 @@ pub fn collect_chroma(
     if wire_prelude {
         add_wire_prelude_effects(inout c);
     }
-    let effects = effects_json(in c);
+    let effects = effects_json(inout c);
     json.extend(in effects.as_slice());
     put_text(inout json, "],\"field_leaves\":[");
     for i in 0..c.leaf_start.len() {
@@ -1225,7 +1321,7 @@ pub fn collect_chroma(
         put_text(inout json, ",\"text\":");
         let at = c.hover_at.try_get(i).unwrap_or(0);
         let len = c.hover_len.try_get(i).unwrap_or(0);
-        put_json_string(inout json, in c.texts[at..wrapping_add(at, len)]);
+        put_json_string(inout json, in c.texts[at..(at +% len)]);
         put_text(inout json, "}");
     }
     put_text(inout json, "],\"linear_bindings\":[");

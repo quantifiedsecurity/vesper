@@ -120,19 +120,19 @@ fn add(a: u64, b: u64) -> u64 eff [Fail[GErr]] {
     add_or(a, b, 10, 0)
 }
 
-fn work(inout b: Pb, n: u64) -> Unit eff [Fail[GErr]] {
+fn work(inout b.{remaining}: Pb, n: u64) -> Unit eff [Fail[GErr]] {
     if n > b.remaining {
         fail(18, 0);
     }
     b.remaining = b.remaining -% n;
 }
 
-fn metadata(inout b: Pb, n: u64) -> Unit eff [Fail[GErr]] {
+fn metadata(inout b.{metadata, max_metadata}: Pb, n: u64) -> Unit eff [Fail[GErr]] {
     b.metadata = add(b.metadata, n);
     bound(b.metadata, b.max_metadata, 19);
 }
 
-fn node(inout b: Pb, depth: u64) -> Unit eff [Fail[GErr]] {
+fn node(inout b.{nodes, remaining, max_depth, max_nodes}: Pb, depth: u64) -> Unit eff [Fail[GErr]] {
     bound(depth, b.max_depth, 17);
     b.nodes = add(b.nodes, 1);
     bound(b.nodes, b.max_nodes, 16);
@@ -142,7 +142,11 @@ fn node(inout b: Pb, depth: u64) -> Unit eff [Fail[GErr]] {
 
 // Budget::reserve for one message's field vector of length `len` and
 // emulated capacity `cap`.
-fn reserve(inout b: Pb, len: u64, inout cap: u64) -> Unit eff [Fail[GErr]] {
+fn reserve(
+    inout b.{max_metadata, metadata, remaining, field_size, max_nodes}: Pb,
+    len: u64,
+    inout cap: u64
+) -> Unit eff [Fail[GErr]] {
     if len == cap {
         let old = cap;
         let doubled = if old == 0 { 4 } else { mul_or(old, 2, 10, 0) };
@@ -251,7 +255,7 @@ pub fn validate(in schema: Slice[u64], root: u64, in lim: Slice[u64]) -> Unit ef
     }
 }
 
-fn mget(in meta: ChunkSeq[u64], i: u64) -> u64 {
+fn mget(in meta: Slice[u64], i: u64) -> u64 {
     (meta.try_get(i)).unwrap_or(0)
 }
 
@@ -263,13 +267,13 @@ fn schema_depth(
     depth: u64
 ) -> u64 eff [Fail[GErr]] {
     work(inout b, 1);
-    let color = mget(in meta, id *% META_WORDS);
+    let color = mget(in meta.as_slice(), id *% META_WORDS);
     if color == VISITING {
         fail(2, id);
     }
     bound(depth, b.max_depth, 17);
     if color == DONE {
-        return mget(in meta, (id *% META_WORDS) +% 1);
+        return mget(in meta.as_slice(), (id *% META_WORDS) +% 1);
     }
     meta.try_set(id *% META_WORDS, VISITING);
     let mut height: u64 = 1;
@@ -292,7 +296,7 @@ fn schema_depth(
 // Schema::lookup: the offset of field `number` of message `id`.
 fn lookup(
     in schema: Slice[u64],
-    inout b: Pb,
+    inout b.{remaining}: Pb,
     id: u64,
     number: u64,
     at: u64
@@ -361,7 +365,7 @@ pub fn parse_exact(
     r#out
 }
 
-fn var(in input: Slice[u8], inout b: Pb, end: u64) -> u64 eff [Fail[GErr]] {
+fn var(in input: Slice[u8], inout b.{pos, remaining}: Pb, end: u64) -> u64 eff [Fail[GErr]] {
     let start = b.pos;
     let mut w = b.remaining;
     let p = leb_decode(in input, start, end, inout w, start, 8, 7, 10, 18);
@@ -371,7 +375,11 @@ fn var(in input: Slice[u8], inout b: Pb, end: u64) -> u64 eff [Fail[GErr]] {
 }
 
 // (start, end) of a length-delimited range.
-fn range(in input: Slice[u8], inout b: Pb, end: u64) -> u64 eff [Fail[GErr]] {
+fn range(
+    in input: Slice[u8],
+    inout b.{pos, remaining, max_payload}: Pb,
+    end: u64
+) -> u64 eff [Fail[GErr]] {
     let len = var(in input, inout b, end);
     bound(len, max_wire(), 10);
     bound(len, b.max_payload, 15);
@@ -495,7 +503,12 @@ fn sext32(n: u64) -> u64 {
     }
 }
 
-fn scalar(in input: Slice[u8], inout b: Pb, kind: u64, end: u64) -> u64 eff [Fail[GErr]] {
+fn scalar(
+    in input: Slice[u8],
+    inout b.{pos, remaining}: Pb,
+    kind: u64,
+    end: u64
+) -> u64 eff [Fail[GErr]] {
     if kind >= K_FIXED32 && kind <= K_SFIXED64 {
         let len: u64 = if kind == K_FIXED32 || kind == K_SFIXED32 {
             FIXED32_BYTES
@@ -761,13 +774,13 @@ pub copy struct Wr {
     size: u64
 }
 
-fn put_var(inout r#out: Slice[u8], inout wr: Wr, n: u64) {
+fn put_var(inout r#out: Slice[u8], inout wr.{pos}: Wr, n: u64) {
     let len = leb_len(n);
     put_leb(inout r#out, wr.pos, n, len);
     wr.pos = wr.pos +% len;
 }
 
-fn put_scalar(inout r#out: Slice[u8], inout wr: Wr, tag: u64, x: u64) {
+fn put_scalar(inout r#out: Slice[u8], inout wr.{pos}: Wr, tag: u64, x: u64) {
     if tag == K_FIXED32 || tag == K_SFIXED32 {
         r#out.try_write_u32_le(wr.pos, wrapping_u32(x));
         wr.pos = wr.pos +% FIXED32_BYTES;

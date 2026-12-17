@@ -67,10 +67,7 @@ pub fn unknown_register() -> u64 {
 }
 
 fn word(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn writable(access: u64) -> bool {
@@ -93,19 +90,19 @@ fn rmw_hazard(access: u64) -> bool {
 
 // FieldModel::mask of the field `f` (an index into the field table).
 fn field_mask(in fields: Slice[u64], f: u64) -> u64 {
-    let at = wrapping_mul(f, FIELD_STRIDE);
+    let at = f *% FIELD_STRIDE;
     let offset = word(in fields, at);
-    let width = word(in fields, wrapping_add(at, QUERY_RMW_HAZARD));
+    let width = word(in fields, at +% QUERY_RMW_HAZARD);
     let ones = if width >= WORD_BITS {
         18446744073709551615
     } else {
-        wrapping_sub(wrapping_shl_u64(1, wrapping_u32(width)), 1)
+        wrapping_shl_u64(1, wrapping_u32(width)) -% 1
     };
     wrapping_shl_u64(ones, wrapping_u32(offset))
 }
 
 fn field_access(in fields: Slice[u64], f: u64) -> u64 {
-    word(in fields, wrapping_add(wrapping_mul(f, FIELD_STRIDE), 2))
+    word(in fields, (f *% FIELD_STRIDE) +% 2)
 }
 
 // RegisterModel::width_mask of the register at word `at`.
@@ -114,18 +111,18 @@ fn width_mask(in regs: Slice[u64], at: u64) -> u64 {
     if size >= WORD_BITS {
         18446744073709551615
     } else {
-        wrapping_sub(wrapping_shl_u64(1, wrapping_u32(size)), 1)
+        wrapping_shl_u64(1, wrapping_u32(size)) -% 1
     }
 }
 
 // RegisterModel::mask_where over the fields of the register at `at`, for
 // the fields that are not writable.
 fn ro_mask(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> u64 {
-    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
-    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
+    let first = word(in regs, at +% QUERY_RMW_HAZARD);
+    let count = word(in regs, at +% QUERY_CONSUMING_READ);
     let mut mask: u64 = 0;
     for i in 0..count {
-        let f = wrapping_add(first, i);
+        let f = first +% i;
         if !writable(field_access(in fields, f)) {
             mask = mask | field_mask(in fields, f);
         }
@@ -134,10 +131,10 @@ fn ro_mask(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> u64 {
 }
 
 fn any_field(in regs: Slice[u64], in fields: Slice[u64], at: u64, kind: u64) -> bool {
-    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
-    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
+    let first = word(in regs, at +% QUERY_RMW_HAZARD);
+    let count = word(in regs, at +% QUERY_CONSUMING_READ);
     for i in 0..count {
-        let access = field_access(in fields, wrapping_add(first, i));
+        let access = field_access(in fields, first +% i);
         if kind == QUERY_WRITABLE && writable(access) {
             return true;
         }
@@ -154,13 +151,13 @@ fn any_field(in regs: Slice[u64], in fields: Slice[u64], at: u64, kind: u64) -> 
 // RegisterModel::class() == WriteOnly: at least one field (no fields reads
 // as ReadOnly) and every field write-only.
 fn is_write_only(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> bool {
-    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
-    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
+    let first = word(in regs, at +% QUERY_RMW_HAZARD);
+    let count = word(in regs, at +% QUERY_CONSUMING_READ);
     if count == 0 {
         return false;
     }
     for i in 0..count {
-        if field_access(in fields, wrapping_add(first, i)) != ACCESS_WRITE_ONLY {
+        if field_access(in fields, first +% i) != ACCESS_WRITE_ONLY {
             return false;
         }
     }
@@ -241,10 +238,10 @@ pub fn model_fits(in regs: Slice[u64], in fields: Slice[u64], count: u64) -> boo
     }
     let limit = fields.len() / FIELD_STRIDE;
     for i in 0..count {
-        let at = wrapping_mul(i, REG_STRIDE);
-        let first = word(in regs, wrapping_add(at, REG_FIRST_FIELD));
-        let len = word(in regs, wrapping_add(at, REG_FIELD_COUNT));
-        if first > limit || len > wrapping_sub(limit, first) {
+        let at = i *% REG_STRIDE;
+        let first = word(in regs, at +% REG_FIRST_FIELD);
+        let len = word(in regs, at +% REG_FIELD_COUNT);
+        if first > limit || len > (limit -% first) {
             return false;
         }
     }
@@ -270,7 +267,7 @@ pub fn check_access(
         report(inout acc, inst, RULE_UNKNOWN, DETAIL_NONE, 0);
         return;
     }
-    let at = wrapping_mul(reg, REG_STRIDE);
+    let at = reg *% REG_STRIDE;
     if !store {
         read_findings(in regs, in fields, at, consume, inst, inout acc);
         return;
@@ -297,15 +294,15 @@ pub fn m_check_trace(
     let mut acc: ChunkSeq[u64] = ChunkSeq::new();
     let n = ops.len() / OP_STRIDE;
     for i in 0..n {
-        let base = wrapping_mul(i, OP_STRIDE);
+        let base = i *% OP_STRIDE;
         let kind = word(in ops, base);
-        let reg = word(in ops, wrapping_add(base, 1));
-        let a = word(in ops, wrapping_add(base, 2));
-        let b = word(in ops, wrapping_add(base, 3));
+        let reg = word(in ops, base +% 1);
+        let a = word(in ops, base +% 2);
+        let b = word(in ops, base +% 3);
         if reg == unknown_register() {
             report(inout acc, i, RULE_UNKNOWN, DETAIL_NONE, 0);
         } else {
-            let at = wrapping_mul(reg, REG_STRIDE);
+            let at = reg *% REG_STRIDE;
             if kind == OP_READ {
                 read_findings(in regs, in fields, at, false, i, inout acc);
             } else if kind == OP_CONSUME {

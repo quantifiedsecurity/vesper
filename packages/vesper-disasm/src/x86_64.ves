@@ -122,7 +122,7 @@ const FIRST_HIGH_BYTE_REGISTER: u64 = 4;
 
 pub fn decode_x86_64(in code: Slice[u8], start: u64) -> Decoded {
     let mut s = State {
-        start: start,
+        start,
         at: start,
         ok: true,
         operand16: false,
@@ -145,16 +145,16 @@ pub fn decode_x86_64(in code: Slice[u8], start: u64) -> Decoded {
         text: ChunkSeq::new[u8](),
     };
     let decoded = decode(in code, inout s);
-    let length = wrapping_sub(s.at, start);
+    let length = s.at -% start;
     if !decoded || !s.ok || length > MAX_INSTRUCTION_BYTES {
         return invalid();
     }
     Decoded {
-        length: length,
+        length,
         kind: s.kind,
         target: s.target,
         data_kind: s.data_kind,
-        data: wrapping_add(s.at, s.data_disp),
+        data: s.at +% s.data_disp,
         text: s.text,
     }
 }
@@ -212,10 +212,10 @@ struct ModRm {
     rip: bool,
 }
 
-fn next(in code: Slice[u8], inout s: State) -> u64 {
+fn next(in code: Slice[u8], inout s.{at, ok}: State) -> u64 {
     match code.try_get(s.at) {
         Option::Some(v) => {
-            s.at = wrapping_add(s.at, 1);
+            s.at = s.at +% 1;
             widen_u64(v)
         },
         Option::None => {
@@ -233,11 +233,11 @@ fn peek(in code: Slice[u8], at: u64) -> u64 {
 }
 
 // A little-endian immediate of `bytes` bytes.
-fn immediate(in code: Slice[u8], inout s: State, bytes: u64) -> u64 {
+fn immediate(in code: Slice[u8], inout s.{at, ok}: State, bytes: u64) -> u64 {
     let mut value: u64 = 0;
     for i in 0..bytes {
         let byte = next(in code, inout s);
-        value = value | wrapping_shl_u64(byte, wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(i *% BITS_PER_BYTE));
     }
     value
 }
@@ -245,6 +245,9 @@ fn immediate(in code: Slice[u8], inout s: State, bytes: u64) -> u64 {
 fn decode(in code: Slice[u8], inout s: State) -> bool {
     loop {
         let byte = peek(in code, s.at);
+        if byte == ADDRESS_SIZE_PREFIX {
+            return false;
+        }
         if byte == OPERAND_SIZE_PREFIX {
             s.operand16 = true;
         } else if byte == REP_PREFIX {
@@ -259,13 +262,11 @@ fn decode(in code: Slice[u8], inout s: State) -> bool {
             || byte == SEGMENT_SS
             || byte == SEGMENT_DS
             || byte == SEGMENT_ES
-        {} else if byte == ADDRESS_SIZE_PREFIX {
-            return false;
-        } else {
+        {} else {
             break;
         }
-        s.at = wrapping_add(s.at, 1);
-        if wrapping_sub(s.at, s.start) >= MAX_INSTRUCTION_BYTES {
+        s.at = s.at +% 1;
+        if (s.at -% s.start) >= MAX_INSTRUCTION_BYTES {
             return false;
         }
     }
@@ -335,7 +336,7 @@ fn decode(in code: Slice[u8], inout s: State) -> bool {
     one_byte(in code, inout s, op)
 }
 
-fn read_modrm(in code: Slice[u8], inout s: State) -> ModRm {
+fn read_modrm(in code: Slice[u8], inout s.{at, ok, b, r, x}: State) -> ModRm {
     let byte = next(in code, inout s);
     let mode = wrapping_shr_u64(byte, MOD_SHIFT);
     let field = wrapping_shr_u64(byte, REG_SHIFT) & FIELD_MASK;
@@ -476,12 +477,12 @@ fn gpr_name(reg: u64, size: u64, rex: bool) -> Str {
     }
 }
 
-fn gpr(inout s: State, reg: u64, size: u64) {
+fn gpr(inout s.{text, rex}: State, reg: u64, size: u64) {
     let rex = s.rex;
     put(inout s.text, in gpr_name(reg, size, rex));
 }
 
-fn vector(inout s: State, reg: u64) {
+fn vector(inout s.{text, vex_l}: State, reg: u64) {
     if s.vex_l {
         put(inout s.text, "%ymm");
     } else {
@@ -490,12 +491,12 @@ fn vector(inout s: State, reg: u64) {
     put_decimal(inout s.text, reg);
 }
 
-fn xmm(inout s: State, reg: u64) {
+fn xmm(inout s.{text}: State, reg: u64) {
     put(inout s.text, "%xmm");
     put_decimal(inout s.text, reg);
 }
 
-fn memory(inout s: State, in m: ModRm) {
+fn memory(inout s.{data_disp, data_kind, rex, text, segment}: State, in m: ModRm) {
     if m.rip {
         s.data_kind = DATA_CONSTANT;
         s.data_disp = m.disp;
@@ -534,7 +535,7 @@ fn memory(inout s: State, in m: ModRm) {
 // A memory operand as Cranelift's own `Amode` prints it, for the few
 // instructions it prints itself, such as `call *321(%rsi,%rcx,8)`: a
 // signed decimal displacement, no spaces, and the scale always.
-fn legacy_memory(inout s: State, in m: ModRm) {
+fn legacy_memory(inout s.{rex, text}: State, in m: ModRm) {
     put_signed_decimal(inout s.text, m.disp);
     put(inout s.text, "(");
     if m.rip {
@@ -552,7 +553,7 @@ fn legacy_memory(inout s: State, in m: ModRm) {
 }
 
 // A general-purpose register or memory operand.
-fn rm(inout s: State, in m: ModRm, size: u64) {
+fn rm(inout s.{data_disp, data_kind, rex, segment, text}: State, in m: ModRm, size: u64) {
     if m.memory {
         memory(inout s, in m);
     } else {
@@ -561,7 +562,7 @@ fn rm(inout s: State, in m: ModRm, size: u64) {
 }
 
 // A vector register or memory operand.
-fn vrm(inout s: State, in m: ModRm) {
+fn vrm(inout s.{data_disp, data_kind, rex, segment, text, vex_l}: State, in m: ModRm) {
     if m.memory {
         memory(inout s, in m);
     } else {
@@ -569,13 +570,13 @@ fn vrm(inout s: State, in m: ModRm) {
     }
 }
 
-fn comma(inout s: State) {
+fn comma(inout s.{text}: State) {
     put(inout s.text, ", ");
 }
 
-fn imm(inout s: State, value: u64, size: u64) {
+fn imm(inout s.{text}: State, value: u64, size: u64) {
     put(inout s.text, "$");
-    put_hex(inout s.text, low_bits(value, wrapping_mul(size, BITS_PER_BYTE)));
+    put_hex(inout s.text, low_bits(value, size *% BITS_PER_BYTE));
 }
 
 fn suffix(size: u64) -> Str {
@@ -598,7 +599,7 @@ fn operand_size(in s: State) -> u64 {
     }
 }
 
-fn mnemonic(inout s: State, in name: Str, size: u64) {
+fn mnemonic(inout s.{text, lock}: State, in name: Str, size: u64) {
     if s.lock {
         put(inout s.text, "lock ");
     }
@@ -607,12 +608,17 @@ fn mnemonic(inout s: State, in name: Str, size: u64) {
     put(inout s.text, " ");
 }
 
-fn plain(inout s: State, in name: Str) {
+fn plain(inout s.{text}: State, in name: Str) {
     put(inout s.text, in name);
 }
 
 // Intel `op E, G`: AT&T `op G, E`.
-fn emit_eg(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> ModRm {
+fn emit_eg(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, lock, ok, r, rex, segment, text, x}: State,
+    in name: Str,
+    size: u64
+) -> ModRm {
     let m = read_modrm(in code, inout s);
     mnemonic(inout s, in name, size);
     gpr(inout s, m.reg, size);
@@ -622,7 +628,12 @@ fn emit_eg(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> ModRm
 }
 
 // Intel `op G, E`: AT&T `op E, G`.
-fn emit_ge(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> ModRm {
+fn emit_ge(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, lock, ok, r, rex, segment, text, x}: State,
+    in name: Str,
+    size: u64
+) -> ModRm {
     let m = read_modrm(in code, inout s);
     mnemonic(inout s, in name, size);
     rm(inout s, in m, size);
@@ -633,19 +644,19 @@ fn emit_ge(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> ModRm
 
 // The immediate of `size` bytes (4 for a 64-bit operand), sign-extended
 // to the operand.
-fn operand_immediate(in code: Slice[u8], inout s: State, size: u64) -> u64 {
+fn operand_immediate(in code: Slice[u8], inout s.{at, ok}: State, size: u64) -> u64 {
     if size == QWORD {
         return sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
     }
     immediate(in code, inout s, size)
 }
 
-fn imm8_extended(in code: Slice[u8], inout s: State) -> u64 {
+fn imm8_extended(in code: Slice[u8], inout s.{at, ok}: State) -> u64 {
     sign_extend(immediate(in code, inout s, BYTE), BYTE * BITS_PER_BYTE)
 }
 
-fn relative_target(inout s: State, displacement: u64) {
-    s.target = wrapping_add(s.at, displacement);
+fn relative_target(inout s.{target, at}: State, displacement: u64) {
+    s.target = s.at +% displacement;
 }
 
 // ---------------------------------------------------- condition codes
@@ -1122,7 +1133,7 @@ const DIVIDE_TRAP: u64 = 252;
 // Cranelift's assembler names the registers an instruction uses without
 // encoding them in a comment: `cqto  ;; implicit: %rdx, %rax`, and with a
 // division's trap, `idivq %r15 ;; implicit: %rax, %rdx, trap=252`.
-fn implicit(inout s: State, first: u64, second: u64, size: u64, trap: bool) {
+fn implicit(inout s.{rex, text}: State, first: u64, second: u64, size: u64, trap: bool) {
     put(inout s.text, " ;; implicit: ");
     gpr(inout s, first, size);
     if second != NO_REGISTER {
@@ -1206,7 +1217,7 @@ fn scalar(in s: State) -> bool {
     s.rep || s.repne
 }
 
-fn vector_mnemonic(inout s: State, in name: Str, in tail: Str) {
+fn vector_mnemonic(inout s.{text, vex}: State, in name: Str, in tail: Str) {
     if s.vex {
         put(inout s.text, "v");
     }
@@ -1215,7 +1226,7 @@ fn vector_mnemonic(inout s: State, in name: Str, in tail: Str) {
     put(inout s.text, " ");
 }
 
-fn vvvv_operand(inout s: State, nds: bool) {
+fn vvvv_operand(inout s.{text, vex_l, vex, vvvv}: State, nds: bool) {
     if s.vex && nds {
         let reg = s.vvvv;
         vector(inout s, reg);
@@ -1224,7 +1235,13 @@ fn vvvv_operand(inout s: State, nds: bool) {
 }
 
 // `op xmm/mem, [vvvv,] xmm`: a load form or a register operation.
-fn packed(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nds: bool) -> bool {
+fn packed(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, vvvv, x}: State,
+    in name: Str,
+    in tail: Str,
+    nds: bool
+) -> bool {
     let m = read_modrm(in code, inout s);
     vector_mnemonic(inout s, in name, in tail);
     vrm(inout s, in m);
@@ -1237,7 +1254,12 @@ fn packed(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nds: b
 // A conversion between lane widths, `op xmm/mem, xmm`: with VEX.L one of
 // its registers is a ymm register, the destination when the lanes widen
 // and the source when they narrow.
-fn packed_convert(in code: Slice[u8], inout s: State, in name: Str, widen: bool) -> bool {
+fn packed_convert(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, x}: State,
+    in name: Str,
+    widen: bool
+) -> bool {
     let m = read_modrm(in code, inout s);
     let wide = s.vex_l;
     vector_mnemonic(inout s, in name, "");
@@ -1251,7 +1273,12 @@ fn packed_convert(in code: Slice[u8], inout s: State, in name: Str, widen: bool)
 }
 
 // `op xmm, xmm/mem`: a store form.
-fn packed_store(in code: Slice[u8], inout s: State, in name: Str, in tail: Str) -> bool {
+fn packed_store(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, x}: State,
+    in name: Str,
+    in tail: Str
+) -> bool {
     let m = read_modrm(in code, inout s);
     vector_mnemonic(inout s, in name, in tail);
     vector(inout s, m.reg);
@@ -1261,7 +1288,13 @@ fn packed_store(in code: Slice[u8], inout s: State, in name: Str, in tail: Str) 
 }
 
 // `op $imm, xmm/mem, [vvvv,] xmm`.
-fn packed_imm(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nds: bool) -> bool {
+fn packed_imm(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, vvvv, x}: State,
+    in name: Str,
+    in tail: Str,
+    nds: bool
+) -> bool {
     let m = read_modrm(in code, inout s);
     let value = immediate(in code, inout s, BYTE);
     vector_mnemonic(inout s, in name, in tail);
@@ -1276,7 +1309,13 @@ fn packed_imm(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nd
 
 // `op gpr/mem, [vvvv,] xmm` with the source's size in the mnemonic's
 // `l` or `q`, as `cvtsi2sdq`.
-fn from_gpr(in code: Slice[u8], inout s: State, in name: Str, sized: bool, nds: bool) -> bool {
+fn from_gpr(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, vvvv, x, w}: State,
+    in name: Str,
+    sized: bool,
+    nds: bool
+) -> bool {
     let m = read_modrm(in code, inout s);
     let size = if s.w { QWORD } else { DWORD };
     if s.vex {
@@ -1295,7 +1334,12 @@ fn from_gpr(in code: Slice[u8], inout s: State, in name: Str, sized: bool, nds: 
 }
 
 // `op xmm/mem, gpr`.
-fn to_gpr(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> bool {
+fn to_gpr(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, x}: State,
+    in name: Str,
+    size: u64
+) -> bool {
     let m = read_modrm(in code, inout s);
     vector_mnemonic(inout s, in name, "");
     vrm(inout s, in m);
@@ -1621,9 +1665,10 @@ fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
                 "cvtss2sd"
             } else if s.repne {
                 "cvtsd2ss"
-            } else if s.operand16 {
-                return packed_convert(in code, inout s, "cvtpd2ps", false);
             } else {
+                if s.operand16 {
+                    return packed_convert(in code, inout s, "cvtpd2ps", false);
+                }
                 return packed_convert(in code, inout s, "cvtps2pd", true);
             };
             return packed(in code, inout s, in name, "", scalar(in s));
@@ -1905,7 +1950,26 @@ fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
 }
 
 // 66 0F D1..FF.
-fn packed_integer(in code: Slice[u8], inout s: State, op: u64) -> bool {
+fn packed_integer(
+    in code: Slice[u8],
+    inout s.{
+        at,
+        b,
+        data_disp,
+        data_kind,
+        ok,
+        r,
+        rex,
+        segment,
+        text,
+        vex,
+        vex_l,
+        vvvv,
+        x,
+        operand16
+    }: State,
+    op: u64
+) -> bool {
     if !s.operand16 {
         return false;
     }
@@ -1963,7 +2027,11 @@ const SHIFT_LEFT: u64 = 6;
 const SHIFT_LEFT_BYTES: u64 = 7;
 
 // 66 0F 71..73 /n ib: `op $imm, xmm` (VEX: `op $imm, xmm, vvvv`).
-fn packed_shift_imm(in code: Slice[u8], inout s: State, op: u64) -> bool {
+fn packed_shift_imm(
+    in code: Slice[u8],
+    inout s.{at, b, ok, r, text, vex, vex_l, x, operand16, vvvv}: State,
+    op: u64
+) -> bool {
     if !s.operand16 {
         return false;
     }
@@ -2099,7 +2167,11 @@ fn map_0f38(in code: Slice[u8], inout s: State, op: u64) -> bool {
 }
 
 // VEX 66 0F38 96..BF: the fused multiply-adds.
-fn fma(in code: Slice[u8], inout s: State, op: u64) -> bool {
+fn fma(
+    in code: Slice[u8],
+    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex_l, x, vvvv, w}: State,
+    op: u64
+) -> bool {
     let order = match op & FMA_ORDER_MASK {
         FMA_ORDER_132 => "132",
         FMA_ORDER_213 => "213",
@@ -2224,7 +2296,29 @@ const BLENDV_VEX_B: u64 = 0x4c;
 const RORX: u64 = 0xf0;
 const IS4_REGISTER_SHIFT: u32 = 4;
 
-fn map_0f3a(in code: Slice[u8], inout s: State, op: u64) -> bool {
+fn map_0f3a(
+    in code: Slice[u8],
+    inout s.{
+        at,
+        b,
+        data_disp,
+        data_kind,
+        lock,
+        ok,
+        r,
+        rex,
+        segment,
+        text,
+        vex,
+        vex_l,
+        vvvv,
+        x,
+        operand16,
+        repne,
+        w
+    }: State,
+    op: u64
+) -> bool {
     if op == RORX {
         if !s.vex || !s.repne {
             return false;

@@ -19,6 +19,7 @@
 // that did not halt, only which tokens the recovery consumes, and those
 // paths are transliterated.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
     ARRAY_EXPANSION_LIMIT, ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD,
@@ -43,7 +44,7 @@ use self::{
     GHOST_MEASURE_TYPE_NAME, GHOST_INDEX_BOUND_NAME, GHOST_INDEX_EXPR_NAME, MODE_SPEC_TYPE_NAME,
     EX_FIELD, EX_UNARY, EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
 };
-use self::text::{parse_float, parse_f32, decode_string};
+use self::text::{float_literal, decode_string};
 use self::{OUT_RECEIVER_MARKER, OUT_STORAGE};
 use self::region_calls::{specialize_regions};
 use self::effect_aliases::{expand_effect_aliases};
@@ -155,6 +156,8 @@ copy enum ConstantLowering {
 
 // The lowering state.
 pub struct L {
+    scratch: WorkVectors,
+    conditions: ChunkSeq[ChunkSeq[PendingConditional]],
     // The front end's parse: tokens, CST events, `halted`.
     p: P,
     // The source, for interning token text.
@@ -215,7 +218,7 @@ pub struct L {
 // ---------------------------------------------------------------- helpers
 
 pub fn inc(x: u64) -> u64 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 pub fn n32(x: u64) -> u32 {
@@ -233,7 +236,7 @@ pub fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
     }
 }
 
-fn u8_at(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn u8_at(in s: Slice[u8], i: u64) -> u8 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -272,7 +275,7 @@ pub fn source_may_name_upper(in source: Str, in names: Str) -> bool {
     }
     let mut diagnostics = diags_new();
     let tokens = lex_raw(in bytes, inout diagnostics);
-    if tokens.limited || tokens.rejected || diagnostics.code.len() != 0 {
+    if tokens.limited || tokens.rejected || !diagnostics.code.is_empty() {
         return true;
     }
     for i in 0..tokens.kind.len() {
@@ -310,11 +313,11 @@ fn tend(in l: L, i: u64) -> u64 {
 
 // `Parser::index`.
 fn idx(in l: L, n: u64) -> u64 {
-    let j = wrapping_add(w(u32_at(in l.p.rank, l.pos)), n);
+    let j = w(u32_at(in l.p.rank, l.pos)) +% n;
     if j < l.p.sig.len() {
         w(u32_at(in l.p.sig, j))
     } else {
-        wrapping_sub(l.p.ntok, 1)
+        l.p.ntok -% 1
     }
 }
 
@@ -415,12 +418,12 @@ fn index_ahead(in l: L) -> bool {
 
 // ---------------------------------------------------------------- names
 
-pub fn intern_buf(inout l: L) -> u32 {
+pub fn intern_buf(inout l.{ast.names, buf}: L) -> u32 {
     let s = l.ast.names.intern(in l.buf);
     s.id()
 }
 
-fn intern_text(inout l: L, a: u64, b: u64) -> u32 {
+fn intern_text(inout l.{ast.names, text}: L, a: u64, b: u64) -> u32 {
     let s = l.ast.names.intern(in l.text[a..b]);
     s.id()
 }
@@ -431,7 +434,7 @@ fn tok_name(inout l: L, i: u64) -> u32 {
     if fs != 0 {
         let m = u32_at(in l.symmap, fs);
         if m != 0 {
-            return wrapping_sub(m, 1);
+            return m -% 1;
         }
     }
     let a = tstart(in l, i);
@@ -439,7 +442,7 @@ fn tok_name(inout l: L, i: u64) -> u32 {
     intern_text(inout l, a, b)
 }
 
-pub fn push_name(inout l: L, sym: u32) {
+pub fn push_name(inout l.{buf, ast.names}: L, sym: u32) {
     l.ast.names.resolve_into(symbol_from_id(sym), inout l.buf);
 }
 
@@ -450,7 +453,7 @@ fn push_tok(inout l: L, i: u64) {
 }
 
 // `a` + `sep` + `b` as one symbol.
-pub fn join_names(inout l: L, a: u32, in sep: Str, b: u32) -> u32 {
+pub fn join_names(inout l.{ast.names, buf}: L, a: u32, in sep: Str, b: u32) -> u32 {
     l.buf.clear();
     push_name(inout l, a);
     l.buf.push_str(in sep);
@@ -458,7 +461,7 @@ pub fn join_names(inout l: L, a: u32, in sep: Str, b: u32) -> u32 {
     intern_buf(inout l)
 }
 
-fn decimal_name(inout l: L, v: u64) -> u32 {
+fn decimal_name(inout l.{ast.names, buf}: L, v: u64) -> u32 {
     l.buf.clear();
     push_decimal(inout l.buf, v);
     intern_buf(inout l)
@@ -468,7 +471,7 @@ pub fn push_decimal(inout s: String, v: u64) {
     if v >= 10 {
         push_decimal(inout s, v / 10);
     }
-    s.push_char(wrapping_u32(wrapping_add(v % 10, 48)));
+    s.push_char(wrapping_u32((v % 10) +% 48));
 }
 
 fn same_name(a: u32, b: u32) -> bool {
@@ -481,20 +484,27 @@ fn bound(in l: L, sym: u32) -> bool {
     u32_at(in l.vals, w(sym)) != 0
 }
 
-fn val_insert(inout l: L, sym: u32) {
+fn val_insert(inout l.{vals, vals_trail}: L, sym: u32) {
     val_declare(inout l, sym, none(), false, none(), false);
 }
 
-fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool, initializer: u32, borrowed: bool) {
+fn val_declare(
+    inout l.{vals, vals_trail}: L,
+    sym: u32,
+    ty: u32,
+    mutable: bool,
+    initializer: u32,
+    borrowed: bool
+) {
     if sym == none() {
         return;
     }
     let i = w(sym);
     if i >= l.vals.len() {
-        l.vals.resize(wrapping_add(i, 64), 0);
+        l.vals.resize(i +% 64, 0);
     }
     let c = u32_at(in l.vals, i);
-    l.vals.try_set(i, wrapping_add(c, 1));
+    l.vals.try_set(i, c +% 1);
     l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer, borrowed });
 }
 
@@ -502,19 +512,19 @@ fn vals_mark(in l: L) -> u64 {
     l.vals_trail.len()
 }
 
-fn vals_restore(inout l: L, mark: u64) {
+fn vals_restore(inout l.{vals, vals_trail}: L, mark: u64) {
     loop {
         if l.vals_trail.len() <= mark {
             return;
         }
-        let last = wrapping_sub(l.vals_trail.len(), 1);
+        let last = l.vals_trail.len() -% 1;
         let sym = match l.vals_trail.try_get(last) {
             Option::Some(binding) => binding.name,
             Option::None => return,
         };
         l.vals_trail.truncate(last);
         let c = u32_at(in l.vals, w(sym));
-        l.vals.try_set(w(sym), wrapping_sub(c, 1));
+        l.vals.try_set(w(sym), c -% 1);
     }
 }
 
@@ -549,7 +559,7 @@ pub fn capture_literal_type(inout l: L, id: u32, node: ExprNode) -> u32 {
                 Option::Some(bounds) => bounds,
                 Option::None => return none(),
             };
-            let min_magnitude = wrapping_add(signed.maximum, 1);
+            let min_magnitude = signed.maximum +% 1;
             if literal.hi != 0 || (literal.neg && literal.bits > min_magnitude) {
                 "i128"
             } else if !literal.neg && literal.bits > signed.maximum {
@@ -632,7 +642,7 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
             if result != none() || node.b != 0 {
                 return result;
             }
-            let mut actuals = ChunkSeq::new[u32]();
+            let mut actuals = take_vector[u32](inout l.scratch.ids);
             for i in 0..list_len(in l.ast, node.c) {
                 let id = list_at(in l.ast, node.c, i);
                 if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](id)) {
@@ -640,7 +650,9 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
                     actuals.push(ty);
                 }
             }
-            return generator_inferred_call_result(inout l, node, in actuals);
+            let inferred = generator_inferred_call_result(inout l, node, in actuals);
+            return_vector[u32](inout l.scratch.ids, sink actuals);
+            return inferred;
         }
     } else if node.kind == EX_STRUCT {
         return named(inout l, node.a, 0);
@@ -719,7 +731,7 @@ fn bind_pattern(inout l: L, pat: u32) {
     } else if p.kind == 5 {
         let n = list_len(in l.ast, p.b) >> 1;
         for i in 0..n {
-            let q = list_at(in l.ast, p.b, wrapping_add(wrapping_mul(i, 2), 1));
+            let q = list_at(in l.ast, p.b, (i *% 2) +% 1);
             bind_pattern(inout l, q);
         }
     }
@@ -731,13 +743,13 @@ pub fn mark(in l: L) -> u64 {
     l.stk.len()
 }
 
-pub fn push(inout l: L, v: u32) {
+pub fn push(inout l.{stk}: L, v: u32) {
     l.stk.push(v);
 }
 
 // The words pushed on the scratch stack since `m`, as a list.
-pub fn list_from(inout l: L, m: u64) -> u32 {
-    let n = wrapping_sub(l.stk.len(), m);
+pub fn list_from(inout l.{ast.lists, ast.pool, stk}: L, m: u64) -> u32 {
+    let n = l.stk.len() -% m;
     if n == 0 {
         return 0;
     }
@@ -747,17 +759,17 @@ pub fn list_from(inout l: L, m: u64) -> u32 {
         l.ast.pool.push(v);
     }
     l.stk.truncate(m);
-    let r = l.ast.lists.alloc(ListRef { first: first, len: n32(n) });
+    let r = l.ast.lists.alloc(ListRef { first, len: n32(n) });
     r.raw()
 }
 
-pub fn lit(inout l: L, kind: u8, neg: bool, bits: u64) -> u32 {
+pub fn lit(inout l.{ast.lits}: L, kind: u8, neg: bool, bits: u64) -> u32 {
     lit_wide(inout l, kind, neg, bits, 0)
 }
 
 // A literal whose 128-bit magnitude is `hi`:`bits` (Int and WideInt).
-fn lit_wide(inout l: L, kind: u8, neg: bool, bits: u64, hi: u64) -> u32 {
-    let i = l.ast.lits.alloc(Lit { kind: kind, neg: neg, bits: bits, hi: hi });
+fn lit_wide(inout l.{ast.lits}: L, kind: u8, neg: bool, bits: u64, hi: u64) -> u32 {
+    let i = l.ast.lits.alloc(Lit { kind, neg, bits, hi });
     i.raw()
 }
 
@@ -776,21 +788,14 @@ pub fn mk(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) ->
     if kind == EX_NAME {
         note_inline_reference(inout l, a);
     }
-    let i = l.ast.exprs.alloc(ExprNode {
-        kind: kind,
-        start: n32(start),
-        end: n32(end),
-        a: a,
-        b: b,
-        c: c,
-        d: none(),
-        e: none()
-    });
+    let i = l.ast
+        .exprs
+        .alloc(ExprNode { kind, start: n32(start), end: n32(end), a, b, c, d: none(), e: none() });
     i.raw()
 }
 
 pub fn mk5(
-    inout l: L,
+    inout l.{ast.exprs}: L,
     kind: u8,
     start: u64,
     end: u64,
@@ -800,50 +805,39 @@ pub fn mk5(
     d: u32,
     e: u32
 ) -> u32 {
-    let i = l.ast.exprs.alloc(ExprNode {
-        kind: kind,
-        start: n32(start),
-        end: n32(end),
-        a: a,
-        b: b,
-        c: c,
-        d: d,
-        e: e
-    });
+    let i = l.ast.exprs.alloc(ExprNode { kind, start: n32(start), end: n32(end), a, b, c, d, e });
     i.raw()
 }
 
-pub fn mkp(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) -> u32 {
-    let i = l.ast
-        .pats
-        .alloc(PatNode { kind: kind, start: n32(start), end: n32(end), a: a, b: b, c: c });
+pub fn mkp(inout l.{ast.pats}: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) -> u32 {
+    let i = l.ast.pats.alloc(PatNode { kind, start: n32(start), end: n32(end), a, b, c });
     i.raw()
 }
 
-pub fn mkt(inout l: L, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
-    let i = l.ast.types.alloc(TypeNode { kind: kind, a: a, b: b, c: c, d: d });
+pub fn mkt(inout l.{ast.types}: L, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let i = l.ast.types.alloc(TypeNode { kind, a, b, c, d });
     i.raw()
 }
 
-pub fn named(inout l: L, name: u32, args: u32) -> u32 {
+pub fn named(inout l.{ast.types}: L, name: u32, args: u32) -> u32 {
     mkt(inout l, 1, name, args, 0, 0)
 }
 
-pub fn infer(inout l: L) -> u32 {
+pub fn infer(inout l.{ast.types}: L) -> u32 {
     mkt(inout l, INFERRED_TYPE, 0, 0, 0, 0)
 }
 
-pub fn unit(inout l: L) -> u32 {
+pub fn unit(inout l.{ast.types}: L) -> u32 {
     mkt(inout l, 2, 0, 0, 0, 0)
 }
 
-pub fn effects_node(inout l: L, instances: u32, tail: u32) -> u32 {
-    let i = l.ast.effects.alloc(EffectsNode { instances: instances, tail: tail });
+pub fn effects_node(inout l.{ast.effects}: L, instances: u32, tail: u32) -> u32 {
+    let i = l.ast.effects.alloc(EffectsNode { instances, tail });
     i.raw()
 }
 
-fn effect_node(inout l: L, label: u32, name: u32, args: u32) -> u32 {
-    let i = l.ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args });
+fn effect_node(inout l.{ast.effect_nodes}: L, label: u32, name: u32, args: u32) -> u32 {
+    let i = l.ast.effect_nodes.alloc(EffectNode { label, name, args });
     i.raw()
 }
 
@@ -872,14 +866,17 @@ fn set_owner(inout l: L, b: u32, owner: u32) {
     l.ast.bounds.set(idx_from_raw[BoundNode](b), v);
 }
 
-pub fn push_bound(inout l: L, param: u32, tr: u32, start: u64, end: u64, owner: u32) {
-    let i = l.ast.bounds.alloc(BoundNode {
-        param: param,
-        trait_ref: tr,
-        start: n32(start),
-        end: n32(end),
-        owner: owner
-    });
+pub fn push_bound(
+    inout l.{ast.bounds, ast.m_bounds}: L,
+    param: u32,
+    tr: u32,
+    start: u64,
+    end: u64,
+    owner: u32
+) {
+    let i = l.ast
+        .bounds
+        .alloc(BoundNode { param, trait_ref: tr, start: n32(start), end: n32(end), owner });
     l.ast.m_bounds.push(i.raw());
 }
 
@@ -900,8 +897,8 @@ pub fn fn_at(in l: L, f: u32) -> FnNode {
     )
 }
 
-pub fn item_node(inout l: L, kind: u8, node: u32) -> u32 {
-    let i = l.ast.items.alloc(ItemNode { kind: kind, node: node });
+pub fn item_node(inout l.{ast.items}: L, kind: u8, node: u32) -> u32 {
+    let i = l.ast.items.alloc(ItemNode { kind, node });
     i.raw()
 }
 
@@ -919,11 +916,11 @@ fn u32_value(in l: L, i: u64) -> (bool, u64) {
     let e = tend(in l, i);
     let mut v: u64 = 0;
     for j in s..e {
-        let c = u8_at(in l.p.src, j);
+        let c = u8_at(in l.p.src.as_slice(), j);
         if c < 48 || c > 57 {
             return (false, 0);
         }
-        v = wrapping_add(wrapping_mul(v, 10), widen_u64(wrapping_sub(c, 48)));
+        v = (v *% 10) +% widen_u64(c -% 48);
         if v > 4294967295 {
             return (false, 0);
         }
@@ -937,8 +934,8 @@ fn literal(inout l: L) -> u32 {
     if k == k_character() || k == k_byte() {
         let i = bump(inout l);
         let is_byte = k == k_byte();
-        let start = wrapping_add(tstart(in l, i), if is_byte { 2 } else { 1 });
-        let end = wrapping_sub(tend(in l, i), 1);
+        let start = tstart(in l, i) +% (if is_byte { 2 } else { 1 });
+        let end = tend(in l, i) -% 1;
         let scalar = character_scalar(in l.p.src.as_slice(), start, end, is_byte).unwrap_or(0);
         lit(inout l, 1, false, widen_u64(scalar))
     } else if k == k_int() || k == k_suffixed_int() {
@@ -972,17 +969,14 @@ fn literal(inout l: L) -> u32 {
         let end = tend(in l, i);
         let suffix_length: u64 = 3;
         let digit_end = if k == k_suffixed_float() {
-            wrapping_sub(end, suffix_length)
+            end -% suffix_length
         } else {
             end
         };
-        let bits = if k == k_suffixed_float()
-            && u8_at(in l.p.src, wrapping_add(digit_end, 1)) == 51
-        {
-            parse_f32(in l.p.src, start, digit_end)
-        } else {
-            parse_float(in l.p.src, start, digit_end)
-        };
+        let binary32 = k == k_suffixed_float()
+            && u8_at(in l.p.src.as_slice(), digit_end +% 1) == 51;
+        let bits = float_literal(in l.p.src, start, digit_end, binary32, inout l.scratch.words);
+
         lit(inout l, 2, false, bits)
     } else if k == k_true() {
         bump(inout l);
@@ -992,8 +986,8 @@ fn literal(inout l: L) -> u32 {
         lit(inout l, 3, false, 0)
     } else if k == k_byte_string() {
         let i = bump(inout l);
-        let mut at = wrapping_add(tstart(in l, i), 2);
-        let end = wrapping_sub(tend(in l, i), 1);
+        let mut at = tstart(in l, i) +% 2;
+        let end = tend(in l, i) -% 1;
         l.buf.clear();
         loop {
             if at >= end {
@@ -1022,7 +1016,7 @@ fn literal(inout l: L) -> u32 {
 
 // The negation of an Int literal (`-n` on the i128; the WideInt 2^127 is
 // `i128::MIN`, any other WideInt stays as it is).
-fn negate(inout l: L, li: u32) -> u32 {
+fn negate(inout l.{ast}: L, li: u32) -> u32 {
     let v = lit_at(in l.ast, li);
     if v.kind == 1 {
         lit_wide(inout l, 1, !v.neg && (v.bits != 0 || v.hi != 0), v.bits, v.hi)
@@ -1283,7 +1277,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                 owner: l.s.empty
             });
             l.pending.push(bound.raw());
-            let generic = l.ast.generics.alloc(GenericNode { name: name, bound: 0, row: false });
+            let generic = l.ast.generics.alloc(GenericNode { name, bound: 0, row: false });
             push(inout l, generic.raw());
             if !eat(inout l, k_comma()) {
                 break;
@@ -1366,7 +1360,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
         if region {
             l.regions.push(name);
         } else {
-            let g = l.ast.generics.alloc(GenericNode { name: name, bound: bound, row: row });
+            let g = l.ast.generics.alloc(GenericNode { name, bound, row });
             push(inout l, g.raw());
         }
         if !eat(inout l, k_comma()) || l.pos == before {
@@ -1434,9 +1428,7 @@ fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
             modality = if md == 3 { 2 } else { md };
         }
         let t = wrap_ghost_type(inout l, t, ghost);
-        let f = l.ast
-            .fields
-            .alloc(FieldNode { name: name, ty: t, modality: modality, temperature: temperature });
+        let f = l.ast.fields.alloc(FieldNode { name, ty: t, modality, temperature });
         push(inout l, f.raw());
         if !eat(inout l, k_comma()) {
             break;
@@ -1464,7 +1456,7 @@ fn attr_paren_args(inout l: L) {
         if at(in l, k_l_paren()) {
             depth = inc(depth);
         } else if at(in l, k_r_paren()) {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
         bump(inout l);
     }
@@ -1568,7 +1560,7 @@ fn skip_test_block(inout l: L) {
         if at(in l, k_l_brace()) {
             depth = inc(depth);
         } else if at(in l, k_r_brace()) {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
         bump(inout l);
     }
@@ -1642,9 +1634,8 @@ fn at_ghost_fn(in l: L, offset: u64) -> bool {
     (nth(in l, offset) == k_at()
         && nth(in l, inc(offset)) == k_lower()
         && at_text(in l, inc(offset), in PROOF_ATTR_TEXT)
-        && nth(in l, wrapping_add(offset, TWO_TOKEN_GHOST_OFFSET)) == k_fn())
-        || (at_zero(in l, offset)
-            && nth(in l, wrapping_add(offset, TWO_TOKEN_GHOST_OFFSET)) == k_fn())
+        && nth(in l, offset +% TWO_TOKEN_GHOST_OFFSET) == k_fn())
+        || (at_zero(in l, offset) && nth(in l, offset +% TWO_TOKEN_GHOST_OFFSET) == k_fn())
         || (nth(in l, offset) == k_lower()
             && at_text(in l, offset, in GHOST_MODIFIER_TEXT)
             && nth(in l, inc(offset)) == k_fn())
@@ -1654,7 +1645,7 @@ fn at_ghost_decl(in l: L, start: u64) -> bool {
     let zero = at_zero(in l, start);
     let offset = if zero { inc(start) } else { start };
     let next = nth(in l, inc(offset));
-    let after = nth(in l, wrapping_add(offset, 2));
+    let after = nth(in l, offset +% 2);
     let decl = nth(in l, mode_prefix_end(in l, inc(offset)));
     (zero || at_text(in l, offset, in "ghost"))
         && (next == k_struct()
@@ -1810,7 +1801,7 @@ fn declaration(inout l: L) -> u32 {
     let mut fip = false;
     let mut has_test_attr = false;
     let mut inspect = false;
-    let mut derive_requests = ChunkSeq::new[u32]();
+    let mut derive_requests = take_vector[u32](inout l.scratch.ids);
     let mut seen: u8 = 0;
     let mut public = false;
     loop {
@@ -1861,7 +1852,7 @@ fn declaration(inout l: L) -> u32 {
         expect(inout l, k_eq());
         let row = effect_row(inout l);
         expect(inout l, k_semi());
-        l.aliases.push(EffectAlias { name: name, row: row, start: n32(start), end: n32(l.last) });
+        l.aliases.push(EffectAlias { name, row, start: n32(start), end: n32(l.last) });
         return none();
     }
     if at_word(in l, 0, w_trait()) {
@@ -1935,7 +1926,7 @@ fn declaration(inout l: L) -> u32 {
         if m == 3 { 1 } else { m }
     };
     let k = kind(in l);
-    if k == k_struct() {
+    let declared = if k == k_struct() {
         bump(inout l);
         let name = upper(inout l);
         record_ghost_decl(inout l, name, ghost_span);
@@ -1943,24 +1934,24 @@ fn declaration(inout l: L) -> u32 {
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
         let fs = fields(inout l, cli, name, gs);
-        let v = l.ast.variants.alloc(VariantNode { name: name, fields: fs, named: true });
+        let v = l.ast.variants.alloc(VariantNode { name, fields: fs, named: true });
         let m = mark(in l);
         push(inout l, v.raw());
         let vs = list_from(inout l, m);
         let end = l.last;
         let a = l.ast.adts.alloc(AdtNode {
-            name: name,
+            name,
             mode: md,
             generics: gs,
             variants: vs,
             is_enum: false,
-            tiled: tiled,
+            tiled,
             tile_width: tile,
-            wire: wire,
+            wire,
             start: n32(start),
             end: n32(end)
         });
-        if derive_requests.len() != 0 {
+        if !derive_requests.is_empty() {
             request_derivations(inout l, name, gs, in derive_requests);
         }
         item_node(inout l, 1, a.raw())
@@ -2007,7 +1998,7 @@ fn declaration(inout l: L) -> u32 {
             } else {
                 0
             };
-            let v = l.ast.variants.alloc(VariantNode { name: vname, fields: fs, named: named });
+            let v = l.ast.variants.alloc(VariantNode { name: vname, fields: fs, named });
             push(inout l, v.raw());
             if !eat(inout l, k_comma()) {
                 break;
@@ -2017,7 +2008,7 @@ fn declaration(inout l: L) -> u32 {
         let vs = list_from(inout l, m);
         let end = l.last;
         let a = l.ast.adts.alloc(AdtNode {
-            name: name,
+            name,
             mode: md,
             generics: gs,
             variants: vs,
@@ -2049,10 +2040,10 @@ fn declaration(inout l: L) -> u32 {
         let ops = list_from(inout l, m);
         let end = l.last;
         let e = l.ast.effect_decls.alloc(EffectDeclNode {
-            name: name,
+            name,
             linear: md == 2,
             generics: gs,
-            ops: ops,
+            ops,
             start: n32(start),
             end: n32(end)
         });
@@ -2067,7 +2058,9 @@ fn declaration(inout l: L) -> u32 {
         impl_decl(inout l, start)
     } else {
         none()
-    }
+    };
+    return_vector[u32](inout l.scratch.ids, sink derive_requests);
+    declared
 }
 
 fn set_fn_start(inout l: L, f: u32, start: u64) {
@@ -2107,7 +2100,11 @@ fn mode_bound_ref(inout l: L, modes: u64, start: u64, end: u64) -> u32 {
     trait_ref_node(inout l, none(), marker, args, start, end)
 }
 
-fn record_ghost_decl(inout l: L, name: u32, span: Option[(u64, u64)]) {
+fn record_ghost_decl(
+    inout l.{ast.bounds, ast.m_bounds, ast.names, ast.trait_refs}: L,
+    name: u32,
+    span: Option[(u64, u64)]
+) {
     if let Option::Some((start, end)) = span {
         let marker = l.ast.names.intern(in GHOST_DECL_NAME).id();
         let tr = trait_ref_node(inout l, none(), marker, 0, start, end);
@@ -2155,7 +2152,7 @@ fn quotient_decl(inout l: L, public: bool) -> u32 {
     let modes = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
     expect(inout l, k_l_brace());
     let entries = mark(in l);
-    let mut method_attributes = ChunkSeq::new[u32]();
+    let mut method_attributes = take_vector[u32](inout l.scratch.ids);
     let mut has_attributes = false;
     while at_method(in l) || node_ahead(in l, NodeKind::QuotientMethodAttribute) {
         let start = cur_start(in l);
@@ -2206,10 +2203,11 @@ fn quotient_decl(inout l: L, public: bool) -> u32 {
         let attributes = mkt(inout l, TYPE_TUPLE, attributes, 0, 0, 0);
         push(inout l, attributes);
     }
+    return_vector[u32](inout l.scratch.ids, sink method_attributes);
     let args = list_from(inout l, entries);
     let marker = l.ast.names.intern(in QUOTIENT_TYPE_NAME).id();
     let target = named(inout l, marker, args);
-    let item = l.ast.impls.alloc(ImplNode { ty: target, generics: gs, methods: methods });
+    let item = l.ast.impls.alloc(ImplNode { ty: target, generics: gs, methods });
     item_node(inout l, 4, item.raw())
 }
 
@@ -2284,18 +2282,21 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
             push_bound(inout l, b.param, b.trait_ref, w(b.start), w(b.end), o);
         }
     }
-    let im = l.ast.impls.alloc(ImplNode { ty: t, generics: gs, methods: methods });
+    let im = l.ast.impls.alloc(ImplNode { ty: t, generics: gs, methods });
     item_node(inout l, 4, im.raw())
 }
 
-fn trait_ref_node(inout l: L, package: u32, name: u32, args: u32, start: u64, end: u64) -> u32 {
-    let i = l.ast.trait_refs.alloc(TraitRefNode {
-        package: package,
-        name: name,
-        args: args,
-        start: n32(start),
-        end: n32(end)
-    });
+fn trait_ref_node(
+    inout l.{ast.trait_refs}: L,
+    package: u32,
+    name: u32,
+    args: u32,
+    start: u64,
+    end: u64
+) -> u32 {
+    let i = l.ast
+        .trait_refs
+        .alloc(TraitRefNode { package, name, args, start: n32(start), end: n32(end) });
     i.raw()
 }
 
@@ -2404,13 +2405,9 @@ fn lower_type_alias(inout l: L, start: u64, public: bool) {
     expect(inout l, k_eq());
     let target = ty(inout l);
     expect(inout l, k_semi());
-    let _ = l.ast.type_aliases.alloc(TypeAliasNode {
-        name: name,
-        params: params,
-        ty: target,
-        start: n32(start),
-        end: n32(l.last)
-    });
+    let _ = l.ast
+        .type_aliases
+        .alloc(TypeAliasNode { name, params, ty: target, start: n32(start), end: n32(l.last) });
     if public {
         l.ast.m_public.push(name);
     }
@@ -2536,13 +2533,13 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     vals_restore(inout l, old_values);
     let end = l.last;
     let f = l.ast.fns.alloc(FnNode {
-        name: name,
-        fip: fip,
+        name,
+        fip,
         generics: gs,
         params: ps,
-        result: result,
+        result,
         effects: effs,
-        body: body,
+        body,
         start: n32(start),
         end: n32(end)
     });
@@ -2591,7 +2588,7 @@ fn row_names_region(in l: L, list: u32, label: u32) -> bool {
 }
 
 // The row of the members pushed since `m` followed by `row`'s own.
-fn region_row_with(inout l: L, m: u64, row: EffectsNode) -> u32 {
+fn region_row_with(inout l.{stk, ast}: L, m: u64, row: EffectsNode) -> u32 {
     for i in 0..list_len(in l.ast, row.instances) {
         let e = list_at(in l.ast, row.instances, i);
         push(inout l, e);
@@ -2663,14 +2660,14 @@ fn const_item(inout l: L, start: u64) -> u32 {
         fip: false,
         generics: 0,
         params: 0,
-        result: result,
+        result,
         effects: effs,
-        body: body,
+        body,
         start: n32(start),
         end: n32(end)
     });
     l.ast.constants.push(ConstantDecl {
-        name: name,
+        name,
         ty: result,
         initializer: value,
         function: f.raw(),
@@ -2829,7 +2826,7 @@ fn const_pattern_lit(
     let (ok, n) = fold_member(in l.ast, value, in ops, in known, bounds, name);
     if ok {
         let negative = folded_integer_negative(n, bounds);
-        lit(inout l, LIT_INT, negative, if negative { wrapping_sub(0, n) } else { n })
+        lit(inout l, LIT_INT, negative, if negative { 0 -% n } else { n })
     } else {
         none()
     }
@@ -2867,7 +2864,7 @@ fn wide_value(negative: bool, bits: u64, hi: u64) -> Option[i128] {
     )
 }
 
-fn wide_literal(inout l: L, value: i128) -> u32 {
+fn wide_literal(inout l.{ast.lits}: L, value: i128) -> u32 {
     let negative = value < 0;
     let magnitude = if negative {
         wrapping_neg_i128(value)
@@ -2988,11 +2985,11 @@ fn fold_wide_op(op: u64, a: i128, b: i128) -> Option[i128] {
     } else if op == FOLD_XOR {
         Option::Some(a ^ b)
     } else if op == FOLD_WRAP_ADD {
-        Option::Some(wrapping_add(a, b))
+        Option::Some(a +% b)
     } else if op == FOLD_WRAP_SUB {
-        Option::Some(wrapping_sub(a, b))
+        Option::Some(a -% b)
     } else if op == FOLD_WRAP_MUL {
-        Option::Some(wrapping_mul(a, b))
+        Option::Some(a *% b)
     } else if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
         Option::Some(wide_saturate(op, a, b))
     } else {
@@ -3090,16 +3087,12 @@ pub fn integer_fold_bounds(in name: Str) -> Option[IntegerFoldBounds] {
 }
 
 pub fn integer_fold_bounds_for_width(width: u64, signed: bool) -> IntegerFoldBounds {
-    let value_bits = if !signed {
-        width
-    } else {
-        wrapping_sub(width, 1)
-    };
+    let value_bits = if !signed { width } else { width -% 1 };
     IntegerFoldBounds {
-        maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, value_bits))),
-        width: width,
+        maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(64 -% value_bits)),
+        width,
         wrapping: true,
-        signed: signed
+        signed
     }
 }
 
@@ -3388,7 +3381,7 @@ fn shift_literal_kind(
     in ast: Ast,
     id: u32,
     in ops: ChunkSeq[u32],
-    in known: ChunkSeq[ConstantOperand],
+    in known: Slice[ConstantOperand],
     named: Option[(IntegerFoldBounds, u32)]
 ) -> Option[(IntegerFoldBounds, u32)] {
     let source = shift_count_type_source(in ast, id, in ops);
@@ -3440,7 +3433,13 @@ fn fold_shift_amount(
             integer_fold_bounds_for_width(BARE_SHIFT_COUNT_WIDTH, false)
         );
     }
-    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops, in known, enclosing) {
+    let (bounds, kind) = match shift_literal_kind(
+        in ast,
+        id,
+        in ops,
+        in known.as_slice(),
+        enclosing
+    ) {
         Option::Some(value) => value,
         Option::None => return (false, 0),
     };
@@ -3508,7 +3507,7 @@ pub fn fold_integer_operand(
     bounds: IntegerFoldBounds
 ) -> (bool, u64) {
     if negative {
-        (bounds.signed && magnitude <= inc(bounds.maximum), wrapping_sub(0, magnitude))
+        (bounds.signed && magnitude <= inc(bounds.maximum), 0 -% magnitude)
     } else {
         (magnitude <= bounds.maximum, magnitude)
     }
@@ -3530,7 +3529,7 @@ pub fn fold_integer_unary(op: u64, value: u64, bounds: IntegerFoldBounds) -> (bo
         );
     }
     if op == FOLD_SUB && (value == 0 || bounds.signed && value != ~bounds.maximum) {
-        return (true, wrapping_sub(0, value));
+        return (true, 0 -% value);
     }
     (false, 0)
 }
@@ -3540,8 +3539,8 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
     let max = wrapping_i64(bounds.maximum);
     let min = ~max;
     if op == FOLD_DIV || op == FOLD_REM {
-        let left = wrapping_u64(if a < 0 { wrapping_sub(0, a) } else { a });
-        let divisor = wrapping_u64(if b < 0 { wrapping_sub(0, b) } else { b });
+        let left = wrapping_u64(if a < 0 { 0 -% a } else { a });
+        let divisor = wrapping_u64(if b < 0 { 0 -% b } else { b });
         if divisor == 0 {
             return (false, 0);
         }
@@ -3587,7 +3586,7 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
     } else if op == FOLD_SHR && b >= 0 && wrapping_u64(b) < bounds.width {
         Some(wrapping_shr_i64(a, wrapping_u32(b)))
     } else {
-        let shift = wrapping_u32(wrapping_sub(64, bounds.width));
+        let shift = wrapping_u32(64 -% bounds.width);
         let amount = wrapping_u32(wrapping_u64(b) & (bounds.width -% 1));
         let value = match op {
             FOLD_WRAP_ADD => a +% b,
@@ -3650,11 +3649,11 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                 let next = if prev_neg {
                     // -(m) + 1 is -(m - 1) on the 128-bit magnitude.
                     let hi = if prev_bits == 0 {
-                        wrapping_sub(prev_hi, 1)
+                        prev_hi -% 1
                     } else {
                         prev_hi
                     };
-                    let lo = wrapping_sub(prev_bits, 1);
+                    let lo = prev_bits -% 1;
                     lit_wide(inout l, 1, lo != 0 || hi != 0, lo, hi)
                 } else {
                     lit(inout l, 1, false, inc(prev_bits))
@@ -3715,7 +3714,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
             params: 0,
             result: repr,
             effects: effs,
-            body: body,
+            body,
             start: n32(start),
             end: n32(end)
         });
@@ -3725,7 +3724,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
             initializer: value,
             function: f.raw(),
             literal: cl,
-            untyped: untyped,
+            untyped,
             public: l.decl_public,
         });
         let it = item_node(inout l, 2, f.raw());
@@ -3771,17 +3770,14 @@ fn params(inout l: L, end: u8) -> u32 {
             let count = list_len(in l.ast, branches) / PROJECTION_BRANCH_WORDS;
             let paths = mark(in l);
             for i in 0..count {
-                let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
-                push(
-                    inout l,
-                    list_at(in l.ast, branches, wrapping_add(at, PROJECTION_BRANCH_PATH))
-                );
+                let at = i *% PROJECTION_BRANCH_WORDS;
+                push(inout l, list_at(in l.ast, branches, at +% PROJECTION_BRANCH_PATH));
             }
             let path_list = list_from(inout l, paths);
             let modes = mark(in l);
             let mut marked = false;
             for i in 0..count {
-                let branch = list_at(in l.ast, branches, wrapping_mul(i, PROJECTION_BRANCH_WORDS));
+                let branch = list_at(in l.ast, branches, i *% PROJECTION_BRANCH_WORDS);
                 marked = marked || branch != 0;
                 let mode = pass_mode(wrapping_u8(branch));
                 if mode == TyPass::Out || (mode == TyPass::Inout && ps != TyPass::Out) {
@@ -3812,9 +3808,9 @@ fn params(inout l: L, end: u8) -> u32 {
         let t = wrap_ghost_type(inout l, t, ghost);
         let last = l.last;
         let p = l.ast.params.alloc(ParamNode {
-            name: name,
+            name,
             pass: ps,
-            projections: projections,
+            projections,
             projection_passes: projection_modes,
             ty: t,
             start: n32(start),
@@ -3897,9 +3893,9 @@ fn place_tree(inout l: L, inherited: u8) -> u32 {
             let inner = place_tree(inout l, branch);
             let m = mark(in l);
             for i in 0..(list_len(in l.ast, inner) / PROJECTION_BRANCH_WORDS) {
-                let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
+                let at = i *% PROJECTION_BRANCH_WORDS;
                 let branch_mode = list_at(in l.ast, inner, at);
-                let proj = list_at(in l.ast, inner, wrapping_add(at, PROJECTION_BRANCH_PATH));
+                let proj = list_at(in l.ast, inner, at +% PROJECTION_BRANCH_PATH);
                 let pm = mark(in l);
                 push(inout l, name);
                 for j in 0..list_len(in l.ast, proj) {
@@ -4315,11 +4311,7 @@ fn has_symbolic_array(in a: Ast, t: u32, marker: u32) -> bool {
     }
     if node.kind == TYPE_FUNCTION {
         for i in 0..(list_len(in a, node.a) / FUNCTION_PARAM_WORDS) {
-            let child = list_at(
-                in a,
-                node.a,
-                wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE)
-            );
+            let child = list_at(in a, node.a, (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE);
             if has_symbolic_array(in a, child, marker) {
                 return true;
             }
@@ -4374,7 +4366,7 @@ pub fn type_leaves(in a: Ast, t: u32) -> u64 {
 }
 
 pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
-    let s = wrapping_add(a, b);
+    let s = a +% b;
     if s < a { 18446744073709551615 } else { s }
 }
 
@@ -4385,12 +4377,12 @@ fn saturating_mul_u64(a: u64, b: u64) -> u64 {
     }
     let big = if a > b { a } else { b };
     let small = if a > b { b } else { a };
-    let hi = wrapping_mul(big >> 32, small);
+    let hi = (big >> 32) *% small;
     if (hi >> 32) != 0 {
         return max;
     }
-    let lo = wrapping_mul(big & 4294967295, small);
-    let sum = wrapping_add(lo, wrapping_shl_u64(hi, 32));
+    let lo = (big & 4294967295) *% small;
+    let sum = lo +% wrapping_shl_u64(hi, 32);
     if sum < lo { max } else { sum }
 }
 
@@ -4615,7 +4607,7 @@ fn use_item(inout l: L, public: bool) {
             }
             bump(inout l);
             bump(inout l);
-            supers = wrapping_add(supers, 1);
+            supers = supers +% 1;
         }
         none()
     } else {
@@ -4659,15 +4651,15 @@ fn use_item(inout l: L, public: bool) {
         break;
     }
     expect(inout l, k_semi());
-    names_list = list_from(inout l, wrapping_add(pm, segs));
+    names_list = list_from(inout l, pm +% segs);
     path_list = list_from(inout l, pm);
     let end = l.last;
     let u = l.ast.uses.alloc(UseNode {
-        package: package,
-        supers: supers,
+        package,
+        supers,
         path: path_list,
         names: names_list,
-        public: public,
+        public,
         start: n32(start),
         end: n32(end)
     });
@@ -4699,9 +4691,7 @@ fn use_name(inout l: L) -> u32 {
         none()
     };
     let end = l.last;
-    let u = l.ast
-        .use_names
-        .alloc(UseNameNode { name: name, alias: alias, start: n32(start), end: n32(end) });
+    let u = l.ast.use_names.alloc(UseNameNode { name, alias, start: n32(start), end: n32(end) });
     u.raw()
 }
 
@@ -4804,10 +4794,16 @@ fn use_model(inout l: L, scope_start: u64, scope_end: u64) {
     push_model_use(inout l, model, start, scope_start, scope_end);
 }
 
-fn push_model_use(inout l: L, model: u32, start: u64, scope_start: u64, scope_end: u64) {
+fn push_model_use(
+    inout l.{ast.m_model_uses, ast.model_uses, last}: L,
+    model: u32,
+    start: u64,
+    scope_start: u64,
+    scope_end: u64
+) {
     let end = l.last;
     let u = l.ast.model_uses.alloc(ModelUseNode {
-        model: model,
+        model,
         start: n32(start),
         end: n32(end),
         scope_start: n32(scope_start),
@@ -4850,7 +4846,7 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
     let am = mark(in l);
     // Associated types and methods interleave in source; collect them on
     // two stacks: the methods go on `later` until the assoc list is built.
-    let mut later = ChunkSeq::new[u32]();
+    let mut later = take_vector[u32](inout l.scratch.ids);
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
             break;
@@ -4873,7 +4869,7 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
             let end = l.last;
             let a = l.ast
                 .assoc_decls
-                .alloc(AssocDeclNode { name: an, bound: bound, start: n32(s), end: n32(end) });
+                .alloc(AssocDeclNode { name: an, bound, start: n32(s), end: n32(end) });
             push(inout l, a.raw());
         } else if at(in l, k_fn()) {
             let bm = l.ast.m_bounds.len();
@@ -4892,14 +4888,15 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
         let f = u32_at(in later, i);
         push(inout l, f);
     }
+    return_vector[u32](inout l.scratch.ids, sink later);
     let methods = list_from(inout l, mm);
     let end = l.last;
     let t = l.ast.traits.alloc(TraitNode {
-        name: name,
-        public: public,
+        name,
+        public,
         generics: gs,
-        assoc: assoc,
-        methods: methods,
+        assoc,
+        methods,
         start: n32(start),
         end: n32(end)
     });
@@ -4970,7 +4967,7 @@ fn conformance_rest(
     let wheres = list_from(inout l, wm);
     expect(inout l, k_l_brace());
     let am = mark(in l);
-    let mut later = ChunkSeq::new[u32]();
+    let mut later = take_vector[u32](inout l.scratch.ids);
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
             break;
@@ -5005,17 +5002,18 @@ fn conformance_rest(
         let f = u32_at(in later, i);
         push(inout l, f);
     }
+    return_vector[u32](inout l.scratch.ids, sink later);
     let methods = list_from(inout l, mm);
     let end = l.last;
     let c = l.ast.confs.alloc(ConfNode {
-        model: model,
-        public: public,
+        model,
+        public,
         generics: gs,
         trait_ref: tr,
-        self_ty: self_ty,
-        wheres: wheres,
-        assoc: assoc,
-        methods: methods,
+        self_ty,
+        wheres,
+        assoc,
+        methods,
         start: n32(start),
         end: n32(end)
     });
@@ -5138,7 +5136,7 @@ pub fn block(inout l: L) -> u32 {
                 let end = widen_u64(en.end);
                 let closes = end != 0
                     && end <= l.p.src.len()
-                    && u8_at(in l.p.src, wrapping_sub(end, 1)) == 125;
+                    && u8_at(in l.p.src.as_slice(), end -% 1) == 125;
                 if (scoped_model || is_block_like(en.kind))
                     && closes
                     && !at(in l, k_r_brace())
@@ -5175,10 +5173,14 @@ pub fn block(inout l: L) -> u32 {
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
-pub fn let_stmt(inout l: L, pat: u32, annotation: u32, value: u32, mutable: bool) -> u32 {
-    let node = l.ast
-        .stmts
-        .alloc(StmtNode { kind: 1, pat: pat, ty: annotation, value: value, mutable: mutable });
+pub fn let_stmt(
+    inout l.{ast.stmts}: L,
+    pat: u32,
+    annotation: u32,
+    value: u32,
+    mutable: bool
+) -> u32 {
+    let node = l.ast.stmts.alloc(StmtNode { kind: 1, pat, ty: annotation, value, mutable });
     node.raw()
 }
 
@@ -5193,7 +5195,7 @@ fn let_else_binders(inout l: L, pat: u32) {
         }
     } else if p.kind == 5 {
         for i in 0..(list_len(in l.ast, p.b) >> 1) {
-            let child = list_at(in l.ast, p.b, wrapping_add(wrapping_mul(i, 2), 1));
+            let child = list_at(in l.ast, p.b, (i *% 2) +% 1);
             let_else_binders(inout l, child);
         }
     }
@@ -5262,14 +5264,14 @@ fn lower_let_else(
     (outer, infer(inout l), initializer)
 }
 
-pub fn expr_stmt(inout l: L, e: u32) -> u32 {
+pub fn expr_stmt(inout l.{ast.stmts}: L, e: u32) -> u32 {
     let s = l.ast
         .stmts
         .alloc(StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: e, mutable: false });
     s.raw()
 }
 
-fn push_stmt(inout l: L, e: u32) {
+fn push_stmt(inout l.{ast.stmts, stk}: L, e: u32) {
     let stmt = expr_stmt(inout l, e);
     push(inout l, stmt);
 }
@@ -5291,7 +5293,7 @@ fn core_while(in l: L) -> bool {
             depth = inc(depth);
         } else if k == k_r_paren() || k == k_r_bracket() || k == k_r_brace() {
             if depth > 0 {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
         } else if k == k_lower() && depth == 0 && after_operand {
             return false;
@@ -5513,7 +5515,7 @@ copy struct PendingConditional {
 }
 
 fn if_expr(inout l: L) -> u32 {
-    let mut pending = ChunkSeq::new[PendingConditional]();
+    let mut pending = take_vector[PendingConditional](inout l.conditions);
     let mut result = none();
     loop {
         let start = cur_start(in l);
@@ -5560,6 +5562,7 @@ fn if_expr(inout l: L) -> u32 {
             end
         );
     }
+    return_vector[PendingConditional](inout l.conditions, sink pending);
     result
 }
 
@@ -5743,7 +5746,7 @@ fn closure(inout l: L) -> u32 {
     let body = expr(inout l);
     vals_restore(inout l, outer);
     let end = l.last;
-    let flags = wrapping_add(widen_u32(md), if infer_effects { 256 } else { 0 });
+    let flags = widen_u32(md) +% (if infer_effects { 256 } else { 0 });
     let closure = mk5(inout l, 15, start, end, ps, flags, result, effs, body);
     if modes == 0 {
         return closure;
@@ -5754,8 +5757,8 @@ fn closure(inout l: L) -> u32 {
     mk(inout l, EX_BINARY, start, end, op, closure, mask)
 }
 
-fn clause(inout l: L, name: u32, pats: u32, body: u32) -> u32 {
-    let c = l.ast.clauses.alloc(ClauseNode { name: name, pats: pats, body: body });
+fn clause(inout l.{ast.clauses}: L, name: u32, pats: u32, body: u32) -> u32 {
+    let c = l.ast.clauses.alloc(ClauseNode { name, pats, body });
     c.raw()
 }
 
@@ -5792,39 +5795,27 @@ fn handler_head(inout l: L) -> HandlerHead {
         expect(inout l, k_eq());
         state_expr = expr(inout l);
     }
-    HandlerHead {
-        start: start,
-        effect: eff_node,
-        label: label,
-        name: name,
-        state_pat: state_pat,
-        state_expr: state_expr
-    }
+    HandlerHead { start, effect: eff_node, label, name, state_pat, state_expr }
 }
 
-fn handler_op(inout l: L, in heads: ChunkSeq[HandlerHead]) -> u32 {
+fn handler_op(inout l: L, in heads: Slice[HandlerHead]) -> u32 {
     let (selector, operation) = if at_path_root(in l) {
         let (path, _) = qualified_path(inout l);
         let symbol = symbol_from_id(path);
         let (start, end) = l.ast.names.span(symbol);
         let mut at = end;
-        while at > start && l.ast.names.text_byte(wrapping_sub(at, 1)).unwrap_or(0) != b':' {
-            at = wrapping_sub(at, 1);
+        while at > start && l.ast.names.text_byte(at -% 1).unwrap_or(0) != b':' {
+            at = at -% 1;
         }
         // A recovered path can lack a `::` (Rust then keeps the bare name).
-        if !(at > wrapping_add(start, 1)
-            && l.ast.names.text_byte(wrapping_sub(at, 2)).unwrap_or(0) == b':')
-        {
+        if !(at > (start +% 1) && l.ast.names.text_byte(at -% 2).unwrap_or(0) == b':') {
             return path;
         }
-        let prefix = wrapping_sub(wrapping_sub(at, start), 2);
+        let prefix = (at -% start) -% 2;
         let head = l.ast.names.lookup_span(symbol, 0, prefix);
         let mut text = String::new();
         let _ = l.ast.names.resolve_into(symbol, inout text);
-        let op = l.ast
-            .names
-            .intern(in text[wrapping_sub(at, start)..wrapping_sub(end, start)])
-            .id();
+        let op = l.ast.names.intern(in text[(at -% start)..(end -% start)]).id();
         let selector = match head {
             Option::Some(symbol) => symbol.id(),
             Option::None => none(),
@@ -5841,22 +5832,18 @@ fn handler_op(inout l: L, in heads: ChunkSeq[HandlerHead]) -> u32 {
         let symbol = symbol_from_id(name);
         let (start, end) = l.ast.names.span(symbol);
         let mut at = end;
-        while at > start && l.ast.names.text_byte(wrapping_sub(at, 1)).unwrap_or(0) != b':' {
-            at = wrapping_sub(at, 1);
+        while at > start && l.ast.names.text_byte(at -% 1).unwrap_or(0) != b':' {
+            at = at -% 1;
         }
-        let colons = at > wrapping_add(start, 1)
-            && l.ast.names.text_byte(wrapping_sub(at, 2)).unwrap_or(0) == b':';
+        let colons = at > (start +% 1) && l.ast.names.text_byte(at -% 2).unwrap_or(0) == b':';
         if !colons {
             return name;
         }
-        let prefix = wrapping_sub(wrapping_sub(at, start), 2);
+        let prefix = (at -% start) -% 2;
         let head = l.ast.names.lookup_span(symbol, 0, prefix);
         let mut text = String::new();
         let _ = l.ast.names.resolve_into(symbol, inout text);
-        let op = l.ast
-            .names
-            .intern(in text[wrapping_sub(at, start)..wrapping_sub(end, start)])
-            .id();
+        let op = l.ast.names.intern(in text[(at -% start)..(end -% start)]).id();
         let selector = match head {
             Option::Some(symbol) => symbol.id(),
             Option::None => none(),
@@ -5924,7 +5911,7 @@ fn handle_expr(inout l: L) -> u32 {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
             break;
         }
-        let op = handler_op(inout l, in heads);
+        let op = handler_op(inout l, in heads.as_slice());
         expect(inout l, k_l_paren());
         let ps = pattern_list(inout l, k_r_paren());
         expect(inout l, k_r_paren());
@@ -5948,7 +5935,7 @@ fn handle_expr(inout l: L) -> u32 {
         let binder = l.ast.names.intern(in "$handler_return").id();
         let mut i = heads.len();
         while i > 1 {
-            i = wrapping_sub(i, 1);
+            i = i -% 1;
             if let Option::Some(head) = heads.try_get(i) {
                 // Rust keys the identity return of each extra head to the
                 // byte after that head's start, not to the wrapped body.
@@ -5995,7 +5982,7 @@ fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool, name: u32
 }
 
 fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u32) -> u32 {
-    let at_start = if be == 0 { 0 } else { wrapping_sub(be, 1) };
+    let at_start = if be == 0 { 0 } else { be -% 1 };
     let bind = mkp(inout l, 2, at_start, be, binder, none(), none());
     let pat = if stateful {
         let fields = mark(in l);
@@ -6167,7 +6154,7 @@ fn binary(inout l: L, min: u8) -> u32 {
         } else if option_operator {
             OPTION_PRECEDENCE
         } else {
-            wrapping_u8(wrapping_mul(widen_u64(core), 2))
+            wrapping_u8(widen_u64(core) *% 2)
         };
         if prec == 0 || prec < min {
             break;
@@ -6227,7 +6214,7 @@ fn binary(inout l: L, min: u8) -> u32 {
         } else if option_operator {
             binary(inout l, prec)
         } else {
-            binary(inout l, wrapping_add(prec, 1))
+            binary(inout l, prec +% 1)
         };
         let s = espan_start(in l, lhs);
         let e = espan_end(in l, rhs);
@@ -6244,7 +6231,7 @@ fn binary(inout l: L, min: u8) -> u32 {
     lhs
 }
 
-fn generated_binder(inout l: L, in prefix: Str, start: u64) -> u32 {
+fn generated_binder(inout l.{ast.names, buf}: L, in prefix: Str, start: u64) -> u32 {
     l.buf.clear();
     l.buf.push_str(in prefix);
     push_decimal(inout l.buf, start);
@@ -6432,7 +6419,7 @@ fn postfix(inout l: L) -> u32 {
             let base = ex(in l, e);
             let typed_member = base.kind == 2
                 && l.pos != 0
-                && tk(in l, wrapping_sub(l.pos, 1)) == k_upper()
+                && tk(in l, l.pos -% 1) == k_upper()
                 && bracket_member_at(in l.p.t, idx(in l, 0), l.p.ntok);
             if typed_member {
                 let outer = type_args(inout l);
@@ -6535,14 +6522,14 @@ fn args(inout l: L) -> u32 {
             let written = place_tree(inout l, ps);
             let rows = mark(in l);
             for i in 0..(list_len(in l.ast, written) / PROJECTION_BRANCH_WORDS) {
-                let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
+                let at = i *% PROJECTION_BRANCH_WORDS;
                 let branch = widen_u32(pass_mode(wrapping_u8(list_at(in l.ast, written, at))));
                 if branch == widen_u32(TyPass::Out)
                     || (branch == widen_u32(TyPass::Inout) && mode != TyPass::Out)
                 {
                     mode = wrapping_u8(branch);
                 }
-                let path = list_at(in l.ast, written, wrapping_add(at, PROJECTION_BRANCH_PATH));
+                let path = list_at(in l.ast, written, at +% PROJECTION_BRANCH_PATH);
                 push(inout l, branch);
                 push(inout l, path);
             }
@@ -6554,7 +6541,7 @@ fn args(inout l: L) -> u32 {
             pass: mode,
             explicit: ps >= EXPLICIT_PASS_BASE || projections != 0,
             expr: value,
-            projections: projections
+            projections
         });
         push(inout l, a.raw());
         if !eat(inout l, k_comma()) {
@@ -6597,7 +6584,7 @@ fn primary(inout l: L) -> u32 {
             let suffix = if token_kind == k_suffixed_int() {
                 integer_suffix_start(in l.p.src.as_slice(), start, end)
             } else {
-                wrapping_sub(end, 3)
+                end -% 3
             };
             let kind = intern_text(inout l, suffix, end);
             l.buf.clear();
@@ -6686,7 +6673,7 @@ fn primary(inout l: L) -> u32 {
             }
         }
         expect(inout l, k_r_paren());
-        if wrapping_sub(l.stk.len(), m) == 1 && !comma {
+        if (l.stk.len() -% m) == 1 && !comma {
             let only = u32_at(in l.stk, m);
             l.stk.truncate(m);
             return only;
@@ -6788,7 +6775,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
     let name = mk(inout l, 2, vs, ve, sp, none(), none());
     let pat = mkp(inout l, 2, vs, ve, sp, none(), none());
     let t = infer(inout l);
-    let st = l.ast.stmts.alloc(StmtNode { kind: 1, pat: pat, ty: t, value: value, mutable: false });
+    let st = l.ast.stmts.alloc(StmtNode { kind: 1, pat, ty: t, value, mutable: false });
     let sm = mark(in l);
     push(inout l, st.raw());
     let stmts = list_from(inout l, sm);
@@ -6971,12 +6958,8 @@ fn pattern_atom(inout l: L) -> u32 {
         l.buf.push_str(in "$mut_pat_");
         push_decimal(inout l.buf, binding_start);
         let temporary = intern_buf(inout l);
-        l.conditional_bindings.push(ConditionalBinding {
-            name: binding,
-            temporary: temporary,
-            start: binding_start,
-            end: end
-        });
+        l.conditional_bindings
+            .push(ConditionalBinding { name: binding, temporary, start: binding_start, end });
         return mkp(inout l, 2, start, end, temporary, none(), none());
     }
     let token_kind = kind(in l);
@@ -6993,7 +6976,7 @@ fn pattern_atom(inout l: L) -> u32 {
             intern_text(inout l, suffix, end)
         } else if token_kind == k_suffixed_float() {
             let float_suffix_length: u64 = 3;
-            intern_text(inout l, wrapping_sub(end, float_suffix_length), end)
+            intern_text(inout l, end -% float_suffix_length, end)
         } else {
             none()
         };
@@ -7148,9 +7131,9 @@ fn fold_local_constants(inout l: L) {
     let mut first_edge = ChunkSeq::new[u32]();
     first_edge.resize(count, none());
     let mut edges = ChunkSeq::new[LocalDependent]();
-    let mut pending = ChunkSeq::new[u32]();
-    let mut ready = ChunkSeq::new[u32]();
-    let mut refs = ChunkSeq::new[u32]();
+    let mut pending = take_vector[u32](inout l.scratch.ids);
+    let mut ready = take_vector[u32](inout l.scratch.ids);
+    let mut refs = take_vector[u32](inout l.scratch.ids);
     for i in 0..count {
         let declaration = constant_at(in l, i);
         rows.try_set(w(declaration.name), n32(i));
@@ -7170,8 +7153,8 @@ fn fold_local_constants(inout l: L) {
                 }
                 let next = u32_at(in first_edge, w(target));
                 first_edge.try_set(w(target), n32(edges.len()));
-                edges.push(LocalDependent { row: n32(i), next: next });
-                dependencies = wrapping_add(dependencies, 1);
+                edges.push(LocalDependent { row: n32(i), next });
+                dependencies = dependencies +% 1;
             }
             if dependencies == 0 {
                 ready.push(n32(i));
@@ -7179,6 +7162,7 @@ fn fold_local_constants(inout l: L) {
         }
         pending.push(dependencies);
     }
+    return_vector[u32](inout l.scratch.ids, sink refs);
     let mut cursor: u64 = 0;
     while cursor < ready.len() {
         let row = w(u32_at(in ready, cursor));
@@ -7201,7 +7185,7 @@ fn fold_local_constants(inout l: L) {
         let mut edge = u32_at(in first_edge, row);
         while edge != none() {
             if let Option::Some(link) = edges.try_get(w(edge)) {
-                let left = wrapping_sub(u32_at(in pending, w(link.row)), 1);
+                let left = u32_at(in pending, w(link.row)) -% 1;
                 pending.try_set(w(link.row), left);
                 if left == 0 {
                     ready.push(link.row);
@@ -7212,6 +7196,8 @@ fn fold_local_constants(inout l: L) {
             }
         }
     }
+    return_vector[u32](inout l.scratch.ids, sink pending);
+    return_vector[u32](inout l.scratch.ids, sink ready);
 }
 
 // Whether unary operator `op` is `-` or `~`: an integer initializer such
@@ -7279,7 +7265,7 @@ pub fn fold_constant_body(inout ast: Ast, body: u32, result: u32, literal: u32) 
 // `lower_const_uses`: every use `NAME` of a constant this module declares
 // becomes a call of `const$NAME` (with an empty callee span).
 fn lower_const_uses(inout l: L) {
-    if l.ast.constants.len() == 0 {
+    if l.ast.constants.is_empty() {
         return;
     }
     let mut is_const = ChunkSeq::new[u8]();
@@ -7311,13 +7297,13 @@ fn lower_const_uses(inout l: L) {
     let n = l.ast.exprs.len();
     for i in 0..n {
         let e = ex(in l, n32(i));
-        if e.kind == 2 && u8_at(in is_const, widen_u64(e.a)) == 1 {
+        if e.kind == 2 && u8_at(in is_const.as_slice(), widen_u64(e.a)) == 1 {
             let c = match lit_of.try_get(widen_u64(e.a)) {
                 Option::Some(c) => c,
                 Option::None => none(),
             };
             let mut v = e;
-            if u8_at(in untyped_of, widen_u64(e.a)) == 1 && c != none() {
+            if u8_at(in untyped_of.as_slice(), widen_u64(e.a)) == 1 && c != none() {
                 // An untyped value enum member is its literal.
                 v.kind = 1;
                 v.a = c;
@@ -7359,7 +7345,7 @@ fn lower_const_uses(inout l: L) {
     }
 }
 
-fn syms_new(inout a: Ast) -> Syms {
+fn syms_new(inout a.{names}: Ast) -> Syms {
     Syms {
         error: a.names.intern(in "<error>").id(),
         empty: a.names.intern(in "").id(),
@@ -7436,20 +7422,19 @@ fn lower_permanent(
     ast_perm_end: u64,
     constant_lowering: ConstantLowering
 ) -> L {
-    if ast_perm >= ast_perm_end || wrapping_sub(ast_perm_end, ast_perm) < PARSE_AST_MIN_ROOM {
+    if ast_perm >= ast_perm_end || (ast_perm_end -% ast_perm) < PARSE_AST_MIN_ROOM {
         return lower_utf8(in source, constant_lowering);
     }
     let m_parse = stage2_heap_mark();
     let raw = lower_utf8(in source, constant_lowering);
-    if raw.p.d.code.len() != 0 {
+    if !raw.p.d.code.is_empty() {
         return raw;
     }
-    let mut tmp = String::new();
     let s_ast = stage2_heap_swap(ast_perm);
     let mut ed = diags_new();
     let et = lex(in "".as_bytes(), inout ed);
     let ep = parse_tokens(in "".as_bytes(), sink et, sink ed, 0, 0);
-    let out_ast = ast_clone_in_heap(in raw.ast, inout tmp);
+    let out_ast = ast_clone_in_heap(in raw.ast);
     let out_s = Syms {
         widen_character: raw.s.widen_character,
         widen_byte: raw.s.widen_byte,
@@ -7475,6 +7460,8 @@ fn lower_permanent(
     };
     let out_desync = raw.desync;
     let r#out = L {
+        scratch: work_vectors(),
+        conditions: ChunkSeq::new[ChunkSeq[PendingConditional]](),
         p: ep,
         text: String::new(),
         ast: out_ast,
@@ -7509,7 +7496,7 @@ fn lower_permanent(
         s: out_s,
         tests: false,
         span_base: raw.span_base,
-        constant_lowering: constant_lowering
+        constant_lowering
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -7531,6 +7518,33 @@ pub fn lower_source(in source: Str) -> L {
 }
 
 test {
+    fn test_declaration_keeps_each_public_item_identity() -> bool {
+        let lowered = lower_source(
+            in "pub copy struct Limits {} pub copy struct Position {} pub fn locate() {}"
+        );
+        if !lowered.p.d.code.is_empty()
+            || lowered.ast.m_items.len() != 3
+            || lowered.ast.m_public.len() != 3
+        {
+            return false;
+        }
+        for i in 0..lowered.ast.m_items.len() {
+            let id = u32_at(in lowered.ast.m_items, i);
+            let name = item_name(in lowered, id);
+            let expected = if i == 0 {
+                "Limits"
+            } else if i == 1 {
+                "Position"
+            } else {
+                "locate"
+            };
+            if !lowered.ast.names.symbol_eq(symbol_from_id(name), in expected) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn test_reap_and_escrow_lower_without_losing_the_pass() -> bool {
         let source = "linear struct Ticket { reap: u64, reap(sink self, escrow page: u64) eff [IoReap @ <= 1] { let Ticket { reap } = self; } }";
         let lowered = lower_source(in source);
@@ -7606,8 +7620,11 @@ test {
         let source = "pub gen fn items(first: i64) -> i64 { let mut value: i64 = first; yield value; value = 22; yield value; }";
         let lowered = lower_source(in source);
         if lowered.p.d.code.len() != 0
-            || lowered.desync != 0
-            || lowered.ast.m_items.len() != 3
+            || lowered.desync
+                != 0
+                // The constructor, frame and impl are followed by EffStream and Stream.
+        || lowered.ast.m_items.len() != 5
+            || lowered.ast.confs.len() != 2
             || lowered.ast.m_public.len() != 1
         {
             return false;
@@ -7707,7 +7724,9 @@ fn lower_core_bytes_limited(
     let s = syms_new(inout a);
     let span_base = p.src.len();
     let mut l = L {
-        p: p,
+        scratch: work_vectors(),
+        conditions: ChunkSeq::new[ChunkSeq[PendingConditional]](),
+        p,
         text: retained,
         ast: a,
         symmap: ChunkSeq::new[u32](),
@@ -7738,16 +7757,16 @@ fn lower_core_bytes_limited(
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
-        s: s,
+        s,
         tests: include_tests,
-        span_base: span_base,
-        constant_lowering: constant_lowering
+        span_base,
+        constant_lowering
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
     }
     run(inout l);
-    if l.desync == 0 && l.p.d.code.len() == 0 {
+    if l.desync == 0 && l.p.d.code.is_empty() {
         let _ = specialize_regions(inout l.ast);
     }
     l
@@ -7825,8 +7844,10 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         text.push_str(in source);
     }
     let mut l = L {
-        p: p,
-        text: text,
+        scratch: work_vectors(),
+        conditions: ChunkSeq::new[ChunkSeq[PendingConditional]](),
+        p,
+        text,
         ast: a,
         symmap: ChunkSeq::new[u32](),
         pos: 0,
@@ -7856,9 +7877,9 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
-        s: s,
+        s,
         tests: include_tests,
-        span_base: span_base,
+        span_base,
         constant_lowering: ConstantLowering::Standalone
     };
     if oversized || l.p.halted || l.p.t.limited {
@@ -7888,7 +7909,9 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
     let p = parse_tokens(in "".as_bytes(), sink et, sink ed, max_diagnostics(), hard_depth());
     let s = syms_new(inout a);
     L {
-        p: p,
+        scratch: work_vectors(),
+        conditions: ChunkSeq::new[ChunkSeq[PendingConditional]](),
+        p,
         text: String::new(),
         ast: a,
         symmap: ChunkSeq::new[u32](),
@@ -7919,9 +7942,9 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
-        s: s,
+        s,
         tests: false,
-        span_base: span_base,
+        span_base,
         constant_lowering: ConstantLowering::Standalone
     }
 }
@@ -7934,7 +7957,7 @@ fn run(inout l: L) {
         let a = w(u32_at(in l.p.t.sym_start, k));
         let b = w(u32_at(in l.p.t.sym_end, k));
         let s = intern_text(inout l, a, b);
-        l.symmap.try_set(inc(k), wrapping_add(s, 1));
+        l.symmap.try_set(inc(k), s +% 1);
     }
     // Token event positions, for `index_ahead`.
     l.evpos.resize(l.p.ntok, 0);
@@ -7965,7 +7988,7 @@ fn run(inout l: L) {
             depth = inc(depth);
         } else if k == k_r_brace() {
             if depth > 0 {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
             if depth == 0 {
                 skipping_test = false;
@@ -8009,7 +8032,7 @@ fn run(inout l: L) {
         }
     }
     if !l.p.surface {
-        if l.ast.constants.len() != 0 && l.constant_lowering != ConstantLowering::ExpandedPackage {
+        if !l.ast.constants.is_empty() && l.constant_lowering != ConstantLowering::ExpandedPackage {
             fold_local_constants(inout l);
         }
         // Package resolution binds names with the module's import and
@@ -8020,7 +8043,7 @@ fn run(inout l: L) {
         }
         // As in Rust (`parser.rs`): aliases expand unless the parse halted, even
         // after a syntax error.
-        if l.aliases.len() != 0 && !l.p.halted {
+        if !l.aliases.is_empty() && !l.p.halted {
             expand_effect_aliases(inout l);
         }
     }
@@ -8040,7 +8063,7 @@ pub fn node_ahead(in l: L, kind: u32) -> bool {
         if v == 4294967295 {
             // A node closing.
         } else if v >= 2147483648 {
-            if wrapping_sub(v, 2147483648) == kind {
+            if (v -% 2147483648) == kind {
                 return true;
             }
         } else if !trivia_kind(tk(in l, w(v))) {
@@ -8066,13 +8089,13 @@ fn skip_node(inout l: L, kind: u32) {
         e = inc(e);
         if v == 4294967295 {
             if depth > 0 {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
                 if depth == 0 {
                     break;
                 }
             }
         } else if v >= 2147483648 {
-            if depth > 0 || wrapping_sub(v, 2147483648) == kind {
+            if depth > 0 || (v -% 2147483648) == kind {
                 depth = inc(depth);
             }
         } else if depth > 0 && !trivia_kind(tk(in l, w(v))) {
@@ -8087,7 +8110,7 @@ pub fn at_text(in l: L, n: u64, in text: Str) -> bool {
     let i = idx(in l, n);
     let a = tstart(in l, i);
     let b = tend(in l, i);
-    if wrapping_sub(b, a) != text.len() {
+    if (b -% a) != text.len() {
         return false;
     }
     let t = text.as_bytes();
@@ -8096,7 +8119,7 @@ pub fn at_text(in l: L, n: u64, in text: Str) -> bool {
             Option::Some(c) => c,
             Option::None => 0,
         };
-        if u8_at(in l.p.src, wrapping_add(a, j)) != c {
+        if u8_at(in l.p.src.as_slice(), a +% j) != c {
             return false;
         }
     }
@@ -8161,9 +8184,9 @@ fn phrase_body(inout l: L) {
     }
 }
 
-fn push_let(inout l: L, pat: u32, value: u32) {
+fn push_let(inout l.{ast.stmts, ast.types, stk}: L, pat: u32, value: u32) {
     let t = infer(inout l);
-    let s = l.ast.stmts.alloc(StmtNode { kind: 1, pat: pat, ty: t, value: value, mutable: false });
+    let s = l.ast.stmts.alloc(StmtNode { kind: 1, pat, ty: t, value, mutable: false });
     push(inout l, s.raw());
 }
 
@@ -8327,7 +8350,7 @@ fn expand_constant_array_types(inout l: L) {
         if length > max_array_length() || elements > max_array_length() || length > remaining {
             continue;
         }
-        remaining = wrapping_sub(remaining, length);
+        remaining = remaining -% length;
         // The length's own type node stays in the arena: a constant's name is
         // no type, so it becomes the integer-literal type it stands for.
         if length_ref.kind == TYPE_NAMED {
@@ -8338,7 +8361,7 @@ fn expand_constant_array_types(inout l: L) {
         for _ in 0..length {
             l.ast.pool.push(element);
         }
-        let list = l.ast.lists.alloc(ListRef { first: first, len: n32(length) }).raw();
+        let list = l.ast.lists.alloc(ListRef { first, len: n32(length) }).raw();
         let expanded = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
         l.ast.types.set(idx_from_raw[TypeNode](n32(id)), expanded);
     }

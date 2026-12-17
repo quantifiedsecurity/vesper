@@ -4,7 +4,7 @@
 use self::dap::serve;
 use @vesper/chrono::lineage::{audit_complete, chain, leaked, open_obligations, provenance_ids};
 use @vesper/chrono::replay::{
-    ReplayBundle, ReplaySession, from_bundle_detail, reverse_watch_inout, seek
+    ReplayBundle, ReplaySession, ReplayDetail, build_session, reverse_watch_inout, seek
 };
 use @vesper/chrono-bundle::bundle::{
     LIMIT_IMAGE, LIMIT_METADATA, LIMIT_PAYLOAD, LIMIT_RECORDS, LIMIT_REDACTIONS, LIMIT_SNAPSHOTS,
@@ -58,7 +58,7 @@ const CODE_AUTHENTICATION: u32 = 6;
 const CODE_LIMIT_EXCEEDED: u32 = 7;
 const CODE_TRAILING_BYTES: u32 = 8;
 const CODE_MALFORMED: u32 = 9;
-// The `ReplayError` source of a failed `from_bundle_detail`.
+// The `ReplayError` source of a failed `build_session`.
 const INDEX_TIMELINE: u32 = 1;
 const INDEX_LINEAGE: u32 = 2;
 // The `LineageError` variants, by the code `record` and `chain` answer.
@@ -173,18 +173,16 @@ fn is_help(in text: Slice[u8]) -> bool {
 
 // `{value:>width$}`.
 fn put_padded(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_decimal(inout digits, value);
-    let mut pad = width;
-    if digits.len() < width {
-        pad = wrapping_sub(width, digits.len());
-    } else {
-        pad = 0;
+    let mut digits: u64 = 1;
+    let mut rest = value;
+    while rest >= DECIMAL_RADIX {
+        rest = rest / DECIMAL_RADIX;
+        digits = digits +% 1;
     }
-    for _i in 0..pad {
+    for _ in digits..width {
         r#out.push(SPACE);
     }
-    r#out.extend(in digits.as_slice());
+    push_decimal(inout r#out, value);
 }
 
 // `{value:#x}` when `least` is 1 and `{value:#06x}` when it is 4.
@@ -192,7 +190,7 @@ fn put_hex_alt(inout r#out: ChunkSeq[u8], value: u64, least: u64) {
     let mut width: u64 = 1;
     let mut rest = value >> NIBBLE_SHIFT;
     while rest != 0 {
-        width = wrapping_add(width, 1);
+        width = width +% 1;
         rest = rest >> NIBBLE_SHIFT;
     }
     if width < least {
@@ -222,7 +220,7 @@ pub fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
         radix = HEX_RADIX;
     }
     if start < text.len() && byte_at(in text, start) == PLUS {
-        start = wrapping_add(start, 1);
+        start = start +% 1;
     }
     if start >= text.len() {
         return false;
@@ -232,7 +230,7 @@ pub fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
         let c = byte_at(in text, i);
         let mut digit: u64 = 0;
         if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-            digit = widen_u64(wrapping_sub(c, DIGIT_ZERO));
+            digit = widen_u64(c -% DIGIT_ZERO);
         } else if radix == HEX_RADIX {
             match hex_value(c) {
                 Option::Some(v) => digit = widen_u64(v),
@@ -249,8 +247,8 @@ pub fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
         if acc > limit {
             return false;
         }
-        let scaled = wrapping_mul(acc, radix);
-        let next = wrapping_add(scaled, digit);
+        let scaled = acc *% radix;
+        let next = scaled +% digit;
         if next < scaled {
             return false;
         }
@@ -264,8 +262,8 @@ pub fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
 // `i` in valid UTF-8, or 0.
 fn white_space_at(in t: Slice[u8], i: u64) -> u64 {
     let a = byte_at(in t, i);
-    let b = byte_at(in t, wrapping_add(i, 1));
-    let c = byte_at(in t, wrapping_add(i, 2));
+    let b = byte_at(in t, i +% 1);
+    let c = byte_at(in t, i +% 2);
     if (a >= ASCII_TAB && a <= ASCII_CARRIAGE_RETURN) || a == ASCII_SPACE {
         return 1;
     }
@@ -304,18 +302,18 @@ fn is_utf8(in t: Slice[u8]) -> bool {
     let mut i: u64 = 0;
     while i < n {
         let a = byte_at(in t, i);
-        let b = byte_at(in t, wrapping_add(i, 1));
-        let c = byte_at(in t, wrapping_add(i, 2));
-        let d = byte_at(in t, wrapping_add(i, 3));
+        let b = byte_at(in t, i +% 1);
+        let c = byte_at(in t, i +% 2);
+        let d = byte_at(in t, i +% 3);
         if a < CONTINUATION_MIN {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         } else if a >= TWO_BYTE_MIN && a <= TWO_BYTE_MAX {
-            if wrapping_add(i, 1) >= n || !is_continuation(b) {
+            if (i +% 1) >= n || !is_continuation(b) {
                 return false;
             }
-            i = wrapping_add(i, 2);
+            i = i +% 2;
         } else if a >= THREE_BYTE_MIN && a <= THREE_BYTE_MAX {
-            if wrapping_add(i, 2) >= n || !is_continuation(c) {
+            if (i +% 2) >= n || !is_continuation(c) {
                 return false;
             }
             // No overlong forms (E0 A0..) and no surrogates (ED ..9F).
@@ -332,9 +330,9 @@ fn is_utf8(in t: Slice[u8]) -> bool {
             if b < low || b > high {
                 return false;
             }
-            i = wrapping_add(i, 3);
+            i = i +% 3;
         } else if a >= FOUR_BYTE_MIN && a <= FOUR_BYTE_MAX {
-            if wrapping_add(i, 3) >= n || !is_continuation(c) || !is_continuation(d) {
+            if (i +% 3) >= n || !is_continuation(c) || !is_continuation(d) {
                 return false;
             }
             // No overlong forms (F0 90..) and nothing past U+10FFFF (F4 ..8F).
@@ -351,7 +349,7 @@ fn is_utf8(in t: Slice[u8]) -> bool {
             if b < low || b > high {
                 return false;
             }
-            i = wrapping_add(i, 4);
+            i = i +% 4;
         } else {
             return false;
         }
@@ -366,13 +364,13 @@ fn is_continuation(b: u8) -> bool {
 // The value of one hex digit, either case.
 fn hex_value(c: u8) -> Option[u8] {
     if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-        return Option::Some(wrapping_sub(c, DIGIT_ZERO));
+        return Option::Some(c -% DIGIT_ZERO);
     }
     if c >= LOWER_A && c <= LOWER_F {
-        return Option::Some(wrapping_add(wrapping_sub(c, LOWER_A), TEN));
+        return Option::Some((c -% LOWER_A) +% TEN);
     }
     if c >= UPPER_A && c <= UPPER_F {
-        return Option::Some(wrapping_add(wrapping_sub(c, UPPER_A), TEN));
+        return Option::Some((c -% UPPER_A) +% TEN);
     }
     Option::None
 }
@@ -389,7 +387,7 @@ fn parse_key(in text: Slice[u8], inout key: ChunkSeq[u8]) -> bool {
         if start >= text.len() || len == 0 {
             break;
         }
-        start = wrapping_add(start, len);
+        start = start +% len;
     }
     let mut end = text.len();
     loop {
@@ -398,8 +396,8 @@ fn parse_key(in text: Slice[u8], inout key: ChunkSeq[u8]) -> bool {
         }
         let mut step: u64 = 0;
         for k in 1..CHAR_RANGE_END {
-            if step == 0 && end >= wrapping_add(start, k) {
-                let from = wrapping_sub(end, k);
+            if step == 0 && end >= (start +% k) {
+                let from = end -% k;
                 if white_space_at(in text, from) == k {
                     step = k;
                 }
@@ -408,28 +406,31 @@ fn parse_key(in text: Slice[u8], inout key: ChunkSeq[u8]) -> bool {
         if step == 0 {
             break;
         }
-        end = wrapping_sub(end, step);
+        end = end -% step;
     }
-    if wrapping_sub(end, start) != KEY_HEX_DIGITS {
+    if (end -% start) != KEY_HEX_DIGITS {
         return false;
     }
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let original = key.len();
     for i in 0..KEY_BYTES {
-        let at = wrapping_add(start, wrapping_mul(i, HEX_PAIR));
+        let at = start +% (i *% HEX_PAIR);
         match hex_value(byte_at(in text, at)) {
-            Option::Some(hi) => match hex_value(byte_at(in text, wrapping_add(at, 1))) {
+            Option::Some(hi) => match hex_value(byte_at(in text, at +% 1)) {
                 Option::Some(lo) => {
-                    bytes.push(wrapping_u8(wrapping_add(
-                        wrapping_mul(widen_u64(hi), HEX_RADIX),
-                        widen_u64(lo)
-                    )));
+                    key.push(wrapping_u8((widen_u64(hi) *% HEX_RADIX) +% widen_u64(lo)));
                 },
-                Option::None => return false,
+                Option::None => {
+                    key.truncate(original);
+                    return false;
+                },
             },
-            Option::None => return false,
+            Option::None => {
+                key.truncate(original);
+                return false;
+            },
         }
     }
-    key.extend(in bytes.as_slice());
+
     true
 }
 
@@ -717,7 +718,21 @@ fn flag_message(in flag: Slice[u8], in suffix: Str, inout error: ChunkSeq[u8]) {
 
 fn parse_options(
     in args: Arguments,
-    inout options: Options,
+    inout options
+        .{
+            before,
+            dap,
+            has_before,
+            has_input,
+            has_key,
+            has_lineage,
+            has_watch,
+            input,
+            key,
+            lineage,
+            timeline,
+            watch
+        }: Options,
     inout error: ChunkSeq[u8]
 ) -> Parsed eff [Ffi[StdFs]] {
     let count = argument_count(in args);
@@ -725,7 +740,7 @@ fn parse_options(
     while i < count {
         let arg = argument(in args, i);
         let a = arg.as_slice();
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if is_help(in a) {
             return Parsed::Help;
         }
@@ -740,7 +755,7 @@ fn parse_options(
                 return Parsed::Failed;
             }
             let value = argument(in args, i);
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             if is_key {
                 let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 if !parse_key(in value.as_slice(), inout key) {
@@ -788,18 +803,19 @@ fn parse_options(
             options.dap = true;
         } else if same(in a, in FLAG_TIMELINE.as_bytes()) {
             options.timeline = true;
-        } else if starts_with_byte(in a, OPTION_START) {
-            error.extend(in UNKNOWN_OPTION_PREFIX.as_bytes());
-            error.extend(in a);
-            error.extend(in UNKNOWN_OPTION_SUFFIX.as_bytes());
-            return Parsed::Failed;
         } else {
+            if starts_with_byte(in a, OPTION_START) {
+                error.extend(in UNKNOWN_OPTION_PREFIX.as_bytes());
+                error.extend(in a);
+                error.extend(in UNKNOWN_OPTION_SUFFIX.as_bytes());
+                return Parsed::Failed;
+            }
             if options.has_input {
                 error.extend(in ONE_BUNDLE.as_bytes());
                 return Parsed::Failed;
             }
             options.has_input = true;
-            options.input = argument(in args, wrapping_sub(i, 1));
+            options.input = argument(in args, i -% 1);
         }
     }
     Parsed::Go
@@ -807,7 +823,7 @@ fn parse_options(
 
 fn push_u64_le(inout r#out: ChunkSeq[u8], value: u64, bytes: u64) {
     for i in 0..bytes {
-        let shift = wrapping_u32(wrapping_mul(i, BITS_PER_BYTE));
+        let shift = wrapping_u32(i *% BITS_PER_BYTE);
         r#out.push(wrapping_u8(wrapping_shr_u64(value, shift) & BYTE_MASK));
     }
 }
@@ -875,7 +891,7 @@ fn fiber_of(in b: ReplayBundle, seq: u64) -> u64 {
         return 0;
     }
     let recs = b.records.as_slice();
-    match recs.try_get(wrapping_sub(seq, b.first_seq)) {
+    match recs.try_get(seq -% b.first_seq) {
         Option::Some(r) => r.fiber_id,
         Option::None => 0,
     }
@@ -1019,7 +1035,8 @@ fn inspect(
     }
     if options.has_lineage {
         let id = options.lineage;
-        let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut ids = open;
+        ids.clear();
         let mut evicted_ancestor: u64 = 0;
         let code = provenance_ids(in session.lineage, id, inout ids, inout evicted_ancestor);
         if code != 0 {
@@ -1042,11 +1059,8 @@ fn inspect(
         }
         let mut at = ids.len();
         while at > 0 {
-            at = wrapping_sub(at, 1);
-            let obligation = match ids.try_get(at) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+            at = at -% 1;
+            let obligation = ids.try_get(at).unwrap_or(0);
             put(inout r#out, in "lineage ");
             push_decimal(inout r#out, id);
             put(inout r#out, in ": obligation ");
@@ -1076,7 +1090,7 @@ fn inspect(
             }
         }
     }
-    if lost.len() != 0 {
+    if !lost.is_empty() {
         put(inout error, in "replay: ");
         push_decimal(inout error, lost.len());
         put(inout error, in " obligation(s) leaked: ");
@@ -1167,8 +1181,8 @@ fn run(
         snapshots: bundle.snapshots,
         redactions: bundle.redactions,
     };
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    match from_bundle_detail(sink replay_bundle, inout words) {
+    let mut info = ReplayDetail { err: 0, first: 0, second: 0 };
+    match build_session(sink replay_bundle, inout info) {
         Result::Ok(session) => {
             let mut live = session;
             if options.dap {
@@ -1183,18 +1197,9 @@ fn run(
             put(inout error, in REPLAY_ERROR);
             if code == INDEX_LINEAGE {
                 put(inout error, in LINEAGE_ERROR_OPEN);
-                let lineage_code = match words.try_get(0) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                let first = match words.try_get(1) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                let second = match words.try_get(2) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
+                let lineage_code = widen_u64(info.err);
+                let first = info.first;
+                let second = info.second;
                 put_lineage_error(inout error, lineage_code, first, second);
                 error.push(PAREN_CLOSE);
             } else if code == INDEX_TIMELINE {
@@ -1219,7 +1224,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let ok = run(in args, inout r#out, inout error);
     let mut status = EXIT_OK;
-    if r#out.len() != 0 && !print(in r#out.as_slice()) {
+    if !r#out.is_empty() && !print(in r#out.as_slice()) {
         status = EXIT_PANIC;
     }
     if !ok {

@@ -76,16 +76,22 @@ fn cursor_at(in timeline: ChronoTimelineIndex, lamport_seq: u64) -> TraceCursor 
         Option::None => 0,
     };
     TraceCursor {
-        epoch_id: epoch_id,
-        lamport_seq: lamport_seq,
+        epoch_id,
+        lamport_seq,
     }
+}
+
+pub struct ReplayDetail {
+    pub err: u32,
+    pub first: u64,
+    pub second: u64,
 }
 
 fn index_bundle(
     in bundle: ReplayBundle,
     inout timeline: ChronoTimelineIndex,
     inout lineage: ObligationLineage,
-    inout detail: ChunkSeq[u64],
+    inout detail: ReplayDetail,
 ) -> u32 {
     let snaps = bundle.snapshots.as_slice();
     let mut si: u64 = 0;
@@ -109,7 +115,7 @@ fn index_bundle(
             }
             Option::None => {}
         }
-        si = wrapping_add(si, 1);
+        si = si +% 1;
     }
 
     let recs = bundle.records.as_slice();
@@ -146,7 +152,7 @@ fn index_bundle(
                                     lamport_seq: rec.lamport_seq,
                                     fiber_id: rec.fiber_id,
                                     source_span_id: obl.source_span_id,
-                                    kind: kind,
+                                    kind,
                                 };
                                 let err = record_lineage(inout lineage, obl.obligation_id, hop);
                                 if err != 0 {
@@ -156,9 +162,7 @@ fn index_bundle(
                                         hop,
                                         err
                                     );
-                                    detail.push(widen_u64(err));
-                                    detail.push(first);
-                                    detail.push(second);
+                                    detail = ReplayDetail { err, first, second };
                                     return 2;
                                 }
                             }
@@ -170,7 +174,7 @@ fn index_bundle(
             }
             Option::None => {}
         }
-        ri = wrapping_add(ri, 1);
+        ri = ri +% 1;
     }
     0
 }
@@ -180,6 +184,20 @@ fn index_bundle(
 pub fn from_bundle_detail(
     sink bundle: ReplayBundle,
     inout detail: ChunkSeq[u64],
+) -> Result[ReplaySession, u32] {
+    let mut info = ReplayDetail { err: 0, first: 0, second: 0 };
+    let session = build_session(sink bundle, inout info);
+    if info.err != 0 {
+        detail.push(widen_u64(info.err));
+        detail.push(info.first);
+        detail.push(info.second);
+    }
+    session
+}
+
+pub fn build_session(
+    sink bundle: ReplayBundle,
+    inout detail: ReplayDetail,
 ) -> Result[ReplaySession, u32] {
     let mut timeline = new_index();
     let mut lineage = if bundle.evicted_records > 0 {
@@ -193,14 +211,17 @@ pub fn from_bundle_detail(
     }
     let cursor = cursor_at(in timeline, bundle.next_seq);
     Result::Ok(ReplaySession {
-        bundle: bundle,
-        timeline: timeline,
-        lineage: lineage,
-        cursor: cursor,
+        bundle,
+        timeline,
+        lineage,
+        cursor,
     })
 }
 
-pub fn seek(inout s: ReplaySession, lamport_seq: u64) -> Result[TraceCursor, u32] {
+pub fn seek(
+    inout s.{cursor, bundle.first_seq, bundle.next_seq, timeline}: ReplaySession,
+    lamport_seq: u64
+) -> Result[TraceCursor, u32] {
     if lamport_seq < s.bundle.first_seq || lamport_seq > s.bundle.next_seq {
         return Result::Err(5);
     }
@@ -208,15 +229,17 @@ pub fn seek(inout s: ReplaySession, lamport_seq: u64) -> Result[TraceCursor, u32
     Result::Ok(s.cursor)
 }
 
-pub fn step_back(inout s: ReplaySession) -> Result[TraceCursor, u32] {
+pub fn step_back(
+    inout s.{bundle.first_seq, bundle.next_seq, cursor, timeline}: ReplaySession
+) -> Result[TraceCursor, u32] {
     if s.cursor.lamport_seq <= s.bundle.first_seq {
         return Result::Err(4);
     }
-    seek(inout s, wrapping_sub(s.cursor.lamport_seq, 1))
+    seek(inout s, s.cursor.lamport_seq -% 1)
 }
 
 pub fn reverse_watch_inout(
-    inout s: ReplaySession,
+    inout s.{cursor, timeline}: ReplaySession,
     place_hash: u64,
 ) -> Result[TraceCursor, u32] {
     let q = find_last_writer_before_probed(in s.timeline, place_hash, s.cursor.lamport_seq);
@@ -236,7 +259,7 @@ pub fn query_linear_lineage_into(
         Result::Err(_) => Result::Err(2),
         Result::Ok(c) => {
             let hops = c.as_slice();
-            let needed = wrapping_mul(hops.len(), obligation_hop_bytes());
+            let needed = hops.len() *% obligation_hop_bytes();
             if max_scratch < needed {
                 return Result::Err(9);
             }
@@ -265,12 +288,12 @@ pub fn query_linear_lineage_into(
                                 Option::None => 0,
                             };
                             r#out.push(b);
-                            k = wrapping_add(k, 1);
+                            k = k +% 1;
                         }
                     }
                     Option::None => {}
                 }
-                i = wrapping_add(i, 1);
+                i = i +% 1;
             }
             Result::Ok(r#out)
         }
@@ -291,7 +314,7 @@ fn snapshot_is_redacted(in redactions: Slice[RedactionEntry], epoch_id: u32) -> 
             }
             Option::None => {}
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     false
 }
@@ -324,7 +347,7 @@ pub fn plan_replay_window(
                         to_seq: 0,
                     };
                 }
-                (true, ep.arena_cow_offset, wrapping_add(ep.start_lamport_seq, 1))
+                (true, ep.arena_cow_offset, ep.start_lamport_seq +% 1)
             }
             Option::None => (false, 0, 1),
         }
@@ -337,7 +360,7 @@ pub fn plan_replay_window(
             err_seq: from_seq,
             has_snapshot: has_snap,
             snapshot_idx: snap_idx,
-            from_seq: from_seq,
+            from_seq,
             to_seq: lamport_seq,
         };
     }
@@ -346,12 +369,12 @@ pub fn plan_replay_window(
         err_seq: 0,
         has_snapshot: has_snap,
         snapshot_idx: snap_idx,
-        from_seq: from_seq,
+        from_seq,
         to_seq: lamport_seq,
     }
 }
 
 pub fn from_bundle(sink bundle: ReplayBundle) -> Result[ReplaySession, u32] {
-    let mut detail: ChunkSeq[u64] = ChunkSeq::new();
-    from_bundle_detail(sink bundle, inout detail)
+    let mut detail = ReplayDetail { err: 0, first: 0, second: 0 };
+    build_session(sink bundle, inout detail)
 }

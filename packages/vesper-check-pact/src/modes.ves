@@ -42,7 +42,9 @@ pub fn derive_adt_scheme(
     let adt = world.adt(adt_idx);
     let gen_count = w(adt.gn);
     let mut is_row: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](gen_count);
+    is_row.resize(gen_count, 0);
     let mut bounds_max: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](gen_count);
+    bounds_max.resize(gen_count, 0);
     let mut non_row: u64 = 0;
     let mut combos: u64 = 1;
     let mut too_many = false;
@@ -50,15 +52,15 @@ pub fn derive_adt_scheme(
     for i in 0..gen_count {
         let generic = world.generic(add(w(adt.ga), i));
         if generic.row {
-            is_row.push(1);
-            bounds_max.push(0);
+            let _ = is_row.try_set(i, 1);
+            let _ = bounds_max.try_set(i, 0);
         } else {
-            is_row.push(0);
-            bounds_max.push(generic.bound);
+            let _ = is_row.try_set(i, 0);
+            let _ = bounds_max.try_set(i, generic.bound);
             non_row = inc(non_row);
             let ways = inc(widen_u64(generic.bound));
             if !too_many {
-                combos = wrapping_mul(combos, ways);
+                combos = combos *% ways;
                 if combos > MAX_MODE_COMBINATIONS {
                     too_many = true;
                 }
@@ -72,7 +74,7 @@ pub fn derive_adt_scheme(
             base: M_COPY,
             joins: ChunkSeq::new[u32](),
             non_row_count: non_row,
-            combos: combos
+            combos
         };
     }
 
@@ -80,28 +82,29 @@ pub fn derive_adt_scheme(
     // parameter names never shadow existing ADTs in `world`.
     let no_u32: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut param_syms: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](gen_count);
+    param_syms.resize(gen_count, 0);
     let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](gen_count);
+    args.resize(gen_count, 0);
     let row_empty = types.row_type(types.empty_row);
     for i in 0..gen_count {
         if u8_at(in is_row, i) != 0 {
-            param_syms.push(0);
-            args.push(row_empty);
+            let _ = param_syms.try_set(i, 0);
+            let _ = args.try_set(i, row_empty);
         } else {
             let sym = synth_param_sym(inout names, i);
-            param_syms.push(sym);
+            let _ = param_syms.try_set(i, sym);
             let param_ty = types.named(sym, in no_u32);
-            args.push(param_ty);
+            let _ = args.try_set(i, param_ty);
         }
     }
     let applied = types.named(adt.name, in args);
 
     // Evaluate all combinations in Cartesian odometer order `[0, 0, ..., 0]` first.
     let mut modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](gen_count);
-    for _ in 0..gen_count {
-        modes.push(0);
-    }
+    modes.resize(gen_count, 0);
 
     let mut observed: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](combos);
+    observed.resize(combos, 0);
     let mut step: u64 = 0;
     loop {
         if step >= combos {
@@ -113,8 +116,8 @@ pub fn derive_adt_scheme(
                 bounds.set(u32_at(in param_syms, i), u8_at(in modes, i));
             }
         }
-        let mode = mode_of(inout types, in names, in world, applied, in bounds);
-        observed.push(mode);
+        let mode = mode_of(in types, in names, in world, applied, in bounds);
+        let _ = observed.try_set(step, mode);
 
         // Advance odometer.
         let mut pos = gen_count;
@@ -122,9 +125,9 @@ pub fn derive_adt_scheme(
             if pos == 0 {
                 break;
             }
-            pos = wrapping_sub(pos, 1);
+            pos = pos -% 1;
             if u8_at(in is_row, pos) == 0 {
-                let next_mode = wrapping_add(u8_at(in modes, pos), 1);
+                let next_mode = u8_at(in modes, pos) +% 1;
                 if next_mode <= u8_at(in bounds_max, pos) {
                     let _ = modes.try_set(pos, next_mode);
                     break;
@@ -139,31 +142,30 @@ pub fn derive_adt_scheme(
 
     // Compute stride of each parameter in odometer order to probe single-param bumps.
     let mut stride: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](gen_count);
-    for _ in 0..gen_count {
-        stride.push(0);
-    }
+    stride.resize(gen_count, 0);
     let mut stride_acc: u64 = 1;
     let mut idx = gen_count;
     loop {
         if idx == 0 {
             break;
         }
-        idx = wrapping_sub(idx, 1);
+        idx = idx -% 1;
         if u8_at(in is_row, idx) == 0 {
             let _ = stride.try_set(idx, stride_acc);
-            stride_acc = wrapping_mul(stride_acc, inc(widen_u64(u8_at(in bounds_max, idx))));
+            stride_acc = stride_acc *% inc(widen_u64(u8_at(in bounds_max, idx)));
         }
     }
 
     let mut joins: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut join_mask: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](gen_count);
+    join_mask.resize(gen_count, 0);
     for i in 0..gen_count {
         let mut depends = false;
         if u8_at(in is_row, i) == 0 {
             let max_mode = widen_u64(u8_at(in bounds_max, i));
             let param_stride = stride.try_get(i).unwrap_or(0);
             for mode_value in 1..inc(max_mode) {
-                let obs_index = wrapping_mul(mode_value, param_stride);
+                let obs_index = mode_value *% param_stride;
                 if u8_at(in observed, obs_index) > base {
                     depends = true;
                 }
@@ -171,17 +173,15 @@ pub fn derive_adt_scheme(
         }
         if depends {
             joins.push(n32(i));
-            join_mask.push(1);
+            let _ = join_mask.try_set(i, 1);
         } else {
-            join_mask.push(0);
+            let _ = join_mask.try_set(i, 0);
         }
     }
 
     // Verify the fitted `(base, joins)` matches every observed combination.
     let mut check_modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](gen_count);
-    for _ in 0..gen_count {
-        check_modes.push(0);
-    }
+    check_modes.resize(gen_count, 0);
     let mut ok = true;
     for k in 0..combos {
         let mut expected = base;
@@ -201,9 +201,9 @@ pub fn derive_adt_scheme(
             if pos == 0 {
                 break;
             }
-            pos = wrapping_sub(pos, 1);
+            pos = pos -% 1;
             if u8_at(in is_row, pos) == 0 {
-                let next_mode = wrapping_add(u8_at(in check_modes, pos), 1);
+                let next_mode = u8_at(in check_modes, pos) +% 1;
                 if next_mode <= u8_at(in bounds_max, pos) {
                     let _ = check_modes.try_set(pos, next_mode);
                     break;
@@ -216,18 +216,12 @@ pub fn derive_adt_scheme(
     if !ok {
         return DerivedScheme {
             status: SCHEME_UNREPRESENTABLE,
-            base: base,
-            joins: joins,
+            base,
+            joins,
             non_row_count: non_row,
-            combos: combos
+            combos
         };
     }
 
-    DerivedScheme {
-        status: SCHEME_OK,
-        base: base,
-        joins: joins,
-        non_row_count: non_row,
-        combos: combos
-    }
+    DerivedScheme { status: SCHEME_OK, base, joins, non_row_count: non_row, combos }
 }

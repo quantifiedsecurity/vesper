@@ -1,4 +1,8 @@
-fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
+fn assemble(
+    inout pl.{buf, tex, cross, final_waits, nq, qpos}: Planner,
+    in g: Graph,
+    inout r#out.{barriers, cmds, order}: PlanOut
+) {
     let n = g.passes.len();
     let nq = pl.nq;
     // Barrier slots: texture groups in key order, split into boxes, then
@@ -35,7 +39,7 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
                     }
                     members.push(e.sub);
                     coords.push(SubPos { flat: e.sub, mip: e.mip, slice: e.slice, plane: e.plane });
-                    j = wrapping_add(j, 1);
+                    j = j +% 1;
                 },
                 Option::None => {
                     break;
@@ -43,7 +47,7 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
             }
         }
         let res = get_resource(in g, widen_u64(head.resource));
-        let ranges = boxes(res, in members, in coords);
+        let ranges = boxes(res, in members, in coords.as_slice());
         for k in 0..ranges.len() {
             match ranges.try_get(k) {
                 Option::Some(range) => file_barrier(
@@ -119,14 +123,14 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
                     if x.slot != head.slot || x.value != head.value {
                         break;
                     }
-                    j = wrapping_add(j, 1);
+                    j = j +% 1;
                 },
                 Option::None => {
                     break;
                 },
             }
         }
-        let r = SlotRange { start: k, count: wrapping_sub(j, k) };
+        let r = SlotRange { start: k, count: (j -% k) };
         let at = widen_u64(head.value);
         if head.slot == 0 {
             pre.try_set(at, r);
@@ -143,20 +147,18 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
         pass_queue.push(get_pass(in g, p).queue);
     }
     let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for q in 0..nq {
-        counts.push(0);
-    }
+    counts.resize(nq, 0);
     for x in 0..r#out.order.len() {
-        let p = get32(in r#out.order, x);
-        let q = widen_u64(get32(in pass_queue, widen_u64(p)));
-        let bumped = wrapping_add(get64(in counts, q), 1);
+        let p = get32(in r#out.order.as_slice(), x);
+        let q = widen_u64(get32(in pass_queue.as_slice(), widen_u64(p)));
+        let bumped = get64(in counts.as_slice(), q) +% 1;
         counts.try_set(q, bumped);
     }
     let mut q_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut acc: u64 = 0;
     for q in 0..nq {
         q_start.push(acc);
-        acc = wrapping_add(acc, get64(in counts, q));
+        acc = acc +% get64(in counts.as_slice(), q);
     }
     q_start.push(acc);
     let mut by_q: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -165,33 +167,33 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
     }
     let mut fill: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for q in 0..nq {
-        fill.push(get64(in q_start, q));
+        fill.push(get64(in q_start.as_slice(), q));
     }
     for x in 0..r#out.order.len() {
-        let p = get32(in r#out.order, x);
-        let q = widen_u64(get32(in pass_queue, widen_u64(p)));
-        let at = get64(in fill, q);
+        let p = get32(in r#out.order.as_slice(), x);
+        let q = widen_u64(get32(in pass_queue.as_slice(), widen_u64(p)));
+        let at = get64(in fill.as_slice(), q);
         by_q.try_set(at, p);
-        fill.try_set(q, wrapping_add(at, 1));
+        fill.try_set(q, at +% 1);
     }
     let mut ck = Clocks {
-        nq: nq,
+        nq,
         qpos: ChunkSeq::new[u32](),
-        pass_queue: pass_queue,
-        by_q: by_q,
-        q_start: q_start,
+        pass_queue,
+        by_q,
+        q_start,
         knowledge: ChunkSeq::new[u32](),
         clock: ChunkSeq::new[u32](),
         signaled: ChunkSeq::new[bool]()
     };
     for p in 0..n {
-        ck.qpos.push(get32(in pl.qpos, p));
+        ck.qpos.push(get32(in pl.qpos.as_slice(), p));
         ck.signaled.push(false);
         for q in 0..nq {
             ck.clock.push(0);
         }
     }
-    for x in 0..wrapping_mul(nq, nq) {
+    for x in 0..(nq *% nq) {
         ck.knowledge.push(0);
     }
     let mut waits: ChunkSeq[WaitRec] = ChunkSeq::new[WaitRec]();
@@ -200,9 +202,9 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
         wait_at.push(SlotRange { start: 0, count: 0 });
     }
     for x in 0..r#out.order.len() {
-        let p = get32(in r#out.order, x);
-        let q = get32(in ck.pass_queue, widen_u64(p));
-        let producers = producers_of(in pl.cross, p);
+        let p = get32(in r#out.order.as_slice(), x);
+        let q = get32(in ck.pass_queue.as_slice(), widen_u64(p));
+        let producers = producers_of(in pl.cross.as_slice(), p);
         let w = needed_waits(inout ck, q, in producers);
         wait_at.try_set(widen_u64(p), SlotRange { start: waits.len(), count: w.len() });
         for i in 0..w.len() {
@@ -211,18 +213,18 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
                 Option::None => (),
             }
         }
-        let qrow = wrapping_mul(widen_u64(q), nq);
-        let position = get32(in ck.qpos, widen_u64(p));
-        ck.knowledge.try_set(wrapping_add(qrow, widen_u64(q)), position);
-        let crow = wrapping_mul(widen_u64(p), nq);
+        let qrow = widen_u64(q) *% nq;
+        let position = get32(in ck.qpos.as_slice(), widen_u64(p));
+        ck.knowledge.try_set(qrow +% widen_u64(q), position);
+        let crow = widen_u64(p) *% nq;
         for k in 0..nq {
-            let tick = get32(in ck.knowledge, wrapping_add(qrow, k));
-            ck.clock.try_set(wrapping_add(crow, k), tick);
+            let tick = get32(in ck.knowledge.as_slice(), qrow +% k);
+            ck.clock.try_set(crow +% k, tick);
         }
     }
     let mut final_lists: ChunkSeq[Pair] = ChunkSeq::new[Pair]();
     for q in 0..nq {
-        let producers = producers_of(in pl.final_waits, wrapping_u32(q));
+        let producers = producers_of(in pl.final_waits.as_slice(), wrapping_u32(q));
         if producers.len() > 0 {
             let w = needed_waits(inout ck, wrapping_u32(q), in producers);
             for i in 0..w.len() {
@@ -241,54 +243,69 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
     }
     // Fence values: 1, 2, ... in each queue's stream order.
     let mut value_of: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for p in 0..n {
-        value_of.push(0);
-    }
+    value_of.resize(n, 0);
     for q in 0..nq {
         let mut v: u64 = 0;
-        for x in get64(in ck.q_start, q)..get64(in ck.q_start, wrapping_add(q, 1)) {
-            let p = widen_u64(get32(in ck.by_q, x));
-            if getb(in ck.signaled, p) {
-                v = wrapping_add(v, 1);
+        for x in get64(in ck.q_start.as_slice(), q)..get64(in ck.q_start, q +% 1) {
+            let p = widen_u64(get32(in ck.by_q.as_slice(), x));
+            if getb(in ck.signaled.as_slice(), p) {
+                v = v +% 1;
                 value_of.try_set(p, v);
             }
         }
     }
     for q in 0..nq {
         let q32 = wrapping_u32(q);
-        for x in get64(in ck.q_start, q)..get64(in ck.q_start, wrapping_add(q, 1)) {
-            let p32 = get32(in ck.by_q, x);
+        for x in get64(in ck.q_start.as_slice(), q)..get64(in ck.q_start, q +% 1) {
+            let p32 = get32(in ck.by_q.as_slice(), x);
             let p = widen_u64(p32);
-            let wr = get_range(in wait_at, p);
-            for i in wr.start..wrapping_add(wr.start, wr.count) {
+            let wr = get_range(in wait_at.as_slice(), p);
+            for i in wr.start..(wr.start +% wr.count) {
                 match waits.try_get(i) {
                     Option::Some(w) => r#out.cmds.push(CmdRec {
                         queue: q32,
                         tag: 0,
                         a: widen_u64(w.queue),
-                        b: get64(in value_of, widen_u64(w.producer))
+                        b: get64(in value_of.as_slice(), widen_u64(w.producer))
                     }),
                     Option::None => (),
                 }
             }
-            emit_slot(inout r#out, in items, in pending, get_range(in pre, p), q32);
+            emit_slot(
+                inout r#out,
+                in items.as_slice(),
+                in pending.as_slice(),
+                get_range(in pre.as_slice(), p),
+                q32
+            );
             r#out.cmds.push(CmdRec { queue: q32, tag: 2, a: p, b: 0 });
-            emit_slot(inout r#out, in items, in pending, get_range(in post, p), q32);
-            if getb(in ck.signaled, p) {
-                r#out.cmds.push(CmdRec { queue: q32, tag: 3, a: 0, b: get64(in value_of, p) });
+            emit_slot(
+                inout r#out,
+                in items.as_slice(),
+                in pending.as_slice(),
+                get_range(in post.as_slice(), p),
+                q32
+            );
+            if getb(in ck.signaled.as_slice(), p) {
+                r#out.cmds.push(CmdRec {
+                    queue: q32,
+                    tag: 3,
+                    a: 0,
+                    b: get64(in value_of.as_slice(), p)
+                });
             }
         }
         let mut f: u64 = 0;
         loop {
             match final_lists.try_get(f) {
-                Option::Some(dq) => match final_lists.try_get(wrapping_add(f, 1)) {
+                Option::Some(dq) => match final_lists.try_get(f +% 1) {
                     Option::Some(d) => {
                         if dq.key == q32 {
                             r#out.cmds.push(CmdRec {
                                 queue: q32,
                                 tag: 0,
                                 a: widen_u64(dq.value),
-                                b: get64(in value_of, widen_u64(d.value))
+                                b: get64(in value_of.as_slice(), widen_u64(d.value))
                             });
                         }
                     },
@@ -298,9 +315,15 @@ fn assemble(inout pl: Planner, in g: Graph, inout r#out: PlanOut) {
                     break;
                 },
             }
-            f = wrapping_add(f, 2);
+            f = f +% 2;
         }
-        emit_slot(inout r#out, in items, in pending, get_range(in fin, q), q32);
+        emit_slot(
+            inout r#out,
+            in items.as_slice(),
+            in pending.as_slice(),
+            get_range(in fin.as_slice(), q),
+            q32
+        );
     }
 }
 
@@ -329,7 +352,7 @@ pub fn graph_plan(in g: Graph, split_barriers: bool) -> PlanOut {
     }
     let mut pl = Planner {
         split: split_barriers,
-        nq: nq,
+        nq,
         qpos: ChunkSeq::new[u32](),
         gpos: ChunkSeq::new[u32](),
         has_writer: ChunkSeq::new[bool](),
@@ -350,14 +373,12 @@ pub fn graph_plan(in g: Graph, split_barriers: bool) -> PlanOut {
         pl.gpos.push(0);
     }
     let mut counts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for q in 0..nq {
-        counts.push(0);
-    }
+    counts.resize(nq, 0);
     for x in 0..r#out.order.len() {
-        let p = widen_u64(get32(in r#out.order, x));
+        let p = widen_u64(get32(in r#out.order.as_slice(), x));
         pl.gpos.try_set(p, wrapping_u32(x));
         let q = widen_u64(get_pass(in g, p).queue);
-        let c = wrapping_add(get32(in counts, q), 1);
+        let c = get32(in counts.as_slice(), q) +% 1;
         counts.try_set(q, c);
         pl.qpos.try_set(p, c);
     }
@@ -376,7 +397,7 @@ pub fn graph_plan(in g: Graph, split_barriers: bool) -> PlanOut {
         } else {
             pl.base.push(wrapping_u32(pl.segs.len()));
             let sid = wrapping_u32(pl.states.len());
-            pl.segs.push(Seg { start: 0, end: res.size, sid: sid, next: none32() });
+            pl.segs.push(Seg { start: 0, end: res.size, sid, next: none32() });
             pl.states.push(new_state(false, Layout::Undefined));
         }
     }
@@ -393,7 +414,7 @@ pub fn graph_plan(in g: Graph, split_barriers: bool) -> PlanOut {
         }
     }
     for x in 0..r#out.order.len() {
-        let p = get32(in r#out.order, x);
+        let p = get32(in r#out.order.as_slice(), x);
         match plan_pass(inout pl, in g, p) {
             PlanFault::None => (),
             f => {

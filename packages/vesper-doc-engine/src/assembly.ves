@@ -39,6 +39,7 @@ const LIB: Str = "lib";
 const MOD: Str = "mod";
 
 struct Graph {
+    walk: self::walk::WalkScratch,
     packages: Strs,
     versions: Strs,
     dependencies: Strs,
@@ -61,12 +62,12 @@ fn module_path(inout o: ChunkSeq[u8], in file: Slice[u8]) {
     if file.len() >= PREFIX.len() && same_str(in file[0..PREFIX.len()], in PREFIX) {
         from = PREFIX.len();
     }
-    let end = wrapping_sub(file.len(), SUFFIX.len());
+    let end = file.len() -% SUFFIX.len();
     let mut segments = strs_new();
     for k in from..end {
         if byte(in file, k) == SLASH {
             push(inout segments, in file[from..k]);
-            from = wrapping_add(k, 1);
+            from = k +% 1;
         }
     }
     let stem = file[from..end];
@@ -82,8 +83,13 @@ fn module_path(inout o: ChunkSeq[u8], in file: Slice[u8]) {
     }
 }
 
-fn add(inout g: Graph, pkg: u64, in file: Slice[u8], in b: Slice[u8]) -> bool {
-    if g.n >= MAX_FILES || wrapping_add(g.source.len(), b.len()) > MAX_PACKAGE_SOURCE {
+fn add(
+    inout g.{files, modules, n, source, walk}: Graph,
+    pkg: u64,
+    in file: Slice[u8],
+    in b: Slice[u8]
+) -> bool {
+    if g.n >= MAX_FILES || (g.source.len() +% b.len()) > MAX_PACKAGE_SOURCE {
         return false;
     }
     let text = match String::from_utf8(in b) {
@@ -93,14 +99,14 @@ fn add(inout g: Graph, pkg: u64, in file: Slice[u8], in b: Slice[u8]) -> bool {
     let mut diagnostics = diags_new();
     let tokens = lex_raw(in b, inout diagnostics);
     let budget = budget_error(in tokens);
-    if diagnostics.code.len() != 0 || budget.len() != 0 {
+    if !diagnostics.code.is_empty() || !budget.is_empty() {
         return false;
     }
     let lowered = lower_source(in text.as_str());
-    if lowered.p.d.code.len() != 0
+    if !lowered.p.d.code.is_empty()
         || lowered.desync != 0
         || lowered.ast.m_items.len() > MAX_ITEMS
-        || ast_walk(in lowered.ast, true).status != WALK_OK
+        || ast_walk(in lowered.ast, true, inout g.walk).status != WALK_OK
         || surface_expansion(in lowered.ast, MAX_TYPE_NODES).status != SURFACE_OK
     {
         return false;
@@ -113,12 +119,12 @@ fn add(inout g: Graph, pkg: u64, in file: Slice[u8], in b: Slice[u8]) -> bool {
     module_path(inout g.modules, in file);
     push_word(inout g.modules, g.n);
     string(inout g.modules, in b);
-    g.n = wrapping_add(g.n, 1);
+    g.n = g.n +% 1;
     true
 }
 
 fn dep(in m: LoadedManifest, i: u64, field: u64) -> u64 {
-    m.deps.try_get(wrapping_add(wrapping_mul(i, DEP_WORDS), field)).unwrap_or(0)
+    m.deps.try_get((i *% DEP_WORDS) +% field).unwrap_or(0)
 }
 
 fn dependencies(
@@ -136,6 +142,7 @@ fn dependencies(
     let mut added = strs_new();
     let mut optional = strs_new();
     let mut targets = ChunkSeq::new[u64]();
+    targets.resize(m.deps.len() / DEP_WORDS, ROOT);
     for i in 0..(m.deps.len() / DEP_WORDS) {
         let name = m.pool[dep(in m, i, DEP_NAME_START)..dep(in m, i, DEP_NAME_END)];
         if dep(in m, i, DEP_OPTIONAL) != 0 {
@@ -156,7 +163,7 @@ fn dependencies(
         let req = m.pool[dep(in m, i, DEP_REQ_START)..dep(in m, i, DEP_REQ_END)];
         let version = child.pool[child.version_start..child.version_end];
         if !child.ok
-            || child.errors.len() != 0
+            || !child.errors.is_empty()
             || !same(in name, in child.pool[child.name_start..child.name_end])
             || !version_matches(in req, in version)
         {
@@ -179,7 +186,7 @@ fn dependencies(
                     return false;
                 }
             }
-            if !dependencies(inout g, in path.as_slice(), in child, wrapping_add(depth, 1)) {
+            if !dependencies(inout g, in path.as_slice(), in child, depth +% 1) {
                 return false;
             }
         } else {
@@ -189,37 +196,37 @@ fn dependencies(
             }
         }
         push(inout added, in name);
-        targets.push(target);
+        let _ = targets.try_set(count(in added) -% 1, target);
     }
-    let mut record = ChunkSeq::new[u8]();
+
     let part = get(in g.packages, pkg);
-    string(inout record, in part.as_slice());
-    push_word(inout record, count(in added));
+    string(inout g.dependencies.bytes, in part.as_slice());
+    push_word(inout g.dependencies.bytes, count(in added));
     for i in 0..count(in added) {
         let part = get(in added, i);
-        string(inout record, in part.as_slice());
-        push_word(inout record, targets.try_get(i).unwrap_or(ROOT));
+        string(inout g.dependencies.bytes, in part.as_slice());
+        push_word(inout g.dependencies.bytes, targets.try_get(i).unwrap_or(ROOT));
     }
-    push_word(inout record, count(in optional));
+    push_word(inout g.dependencies.bytes, count(in optional));
     for i in 0..count(in optional) {
         let part = get(in optional, i);
-        string(inout record, in part.as_slice());
+        string(inout g.dependencies.bytes, in part.as_slice());
     }
     // Children finish before their parent. Store records by package index.
-    push(inout g.dependencies, in record.as_slice());
+    g.dependencies.ends.push(g.dependencies.bytes.len());
     g.record_order.push(pkg);
     true
 }
 
 // Immediately after assemble_next_bytes, names holds the resolver's
 // bindings for exactly that module, including re-exported definitions.
-fn aliases(inout catalog: Catalog, in a: Assembly, file: u64) -> bool {
+fn aliases(inout catalog.{aliases, local, target}: Catalog, in a: Assembly, file: u64) -> bool {
     let start = widen_u64(at32(in a.loader.mod_use_first, file));
     let n = widen_u64(at32(in a.loader.mod_use_len, file));
-    for j in start..wrapping_add(start, n) {
+    for j in start..(start +% n) {
         let first = widen_u64(at32(in a.loader.use_names_first, j));
         let names = widen_u64(at32(in a.loader.use_names_len, j));
-        for k in first..wrapping_add(first, names) {
+        for k in first..(first +% names) {
             let sym = local_of(in a.loader, k);
             let mut local = String::new();
             push_sym(in a.loader, sym, inout local);
@@ -254,7 +261,7 @@ fn aliases(inout catalog: Catalog, in a: Assembly, file: u64) -> bool {
 }
 
 pub fn check(
-    inout catalog: Catalog,
+    inout catalog.{aliases, local, target}: Catalog,
     in root: Slice[u8],
     in manifest: Slice[u8],
     in files: Strs,
@@ -264,6 +271,7 @@ pub fn check(
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let mut error = ChunkSeq::new[u8]();
     let mut g = Graph {
+        walk: self::walk::walk_scratch(),
         packages: strs_new(),
         versions: strs_new(),
         dependencies: strs_new(),
@@ -282,7 +290,7 @@ pub fn check(
         }
     }
     let m = parse_manifest(in manifest);
-    if !m.ok || m.errors.len() != 0 || !dependencies(inout g, in root, in m, 0) {
+    if !m.ok || !m.errors.is_empty() || !dependencies(inout g, in root, in m, 0) {
         put(inout error, in "package dependency or manifest validation failed");
         return error;
     }
@@ -319,7 +327,7 @@ pub fn check(
             put(inout error, in "intra-doc link budget exceeded");
             return error;
         }
-        if wrapping_add(i, 1) == count(in files) {
+        if (i +% 1) == count(in files) {
             public_count = assembly.loader.public_out.len();
         }
         modules.push(sink m.ast);
@@ -350,7 +358,7 @@ pub fn check(
             error.extend(in reason.as_slice());
         },
     }
-    if !compare || error.len() != 0 {
+    if !compare || !error.is_empty() {
         return error;
     }
     if !self::versions::export_api(

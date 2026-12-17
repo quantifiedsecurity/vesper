@@ -61,7 +61,7 @@ fn path(in root: Str, in leaf: Str) -> String {
     value
 }
 
-fn add(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
+fn add(inout spec.{process}: CommandSpec, in value: Str) -> bool {
     add_arg(inout spec, in value) == Result::Ok(())
 }
 
@@ -80,7 +80,7 @@ fn limits() -> Limits {
     Limits { timeout_ms: IO_MS, capture_bytes_per_stream: API_BYTES }
 }
 
-fn blob(inout spec: CommandSpec, in hex: Slice[u8]) -> bool eff [Ffi[StdProcess]] {
+fn blob(inout spec.{process}: CommandSpec, in hex: Slice[u8]) -> bool {
     let mut name = String::new();
     name.push_str(in BLOBS);
     if let Option::Some(text) = String::from_utf8(in hex) {
@@ -90,7 +90,7 @@ fn blob(inout spec: CommandSpec, in hex: Slice[u8]) -> bool eff [Ffi[StdProcess]
     false
 }
 
-fn descriptor(inout spec: CommandSpec, in digest: Str) -> bool eff [Ffi[StdProcess]] {
+fn descriptor(inout spec.{process}: CommandSpec, in digest: Str) -> bool {
     let bytes = digest.as_bytes();
     let offset = SHA_PREFIX.len();
     bytes.len() > offset && blob(inout spec, in bytes[offset..bytes.len()])
@@ -99,7 +99,7 @@ fn descriptor(inout spec: CommandSpec, in digest: Str) -> bool eff [Ffi[StdProce
 // Give the guest only the pinned closure, never a host directory mount.
 fn pack(
     in options: PodOptions,
-    in services: ChunkSeq[PodService]
+    in services: Slice[PodService]
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut spec = match prepare(in AETHER_TAR, in options.workspace.as_str(), limits()) {
         Result::Ok(spec) => spec,
@@ -188,7 +188,7 @@ fn hash_file(in file: Str, expected: u64, inout key: String) -> bool eff [Ffi[St
             break;
         }
         update(inout hasher, in chunk.as_slice());
-        left = wrapping_sub(left, count);
+        left = left -% count;
     }
     let after = os_file_id(fd, inout error);
     os_close(fd);
@@ -204,7 +204,7 @@ fn identify(
 ) -> Option[String] eff [Ffi[StdFs], Ffi[Blake3]] {
     let mut key = String::new();
     if memory_mib > 0
-        && hash_file(in path(in root, in ram).as_str(), wrapping_mul(memory_mib, MIB), inout key)
+        && hash_file(in path(in root, in ram).as_str(), memory_mib *% MIB, inout key)
         && hash_file(in path(in root, in STATE).as_str(), 0, inout key)
         && hash_file(in path(in root, in DISK).as_str(), 0, inout key)
     {
@@ -305,7 +305,7 @@ fn restore(in cwd: Str, in store: Str, in ram: Str) -> bool eff [Ffi[StdProcess]
     api(in cwd, in PUT, in "/snapshot/load", in body.as_str())
 }
 
-fn live(inout vm: BlackBoxProc, wait_ms: u64) -> bool eff [Ffi[StdProcess]] {
+fn live(inout vm.{child, exit_status}: BlackBoxProc, wait_ms: u64) -> bool eff [Ffi[StdProcess]] {
     match poll(inout vm, wait_ms) {
         Result::Ok(Option::None) => true,
         _ => false,
@@ -340,9 +340,9 @@ fn launch(in options: PodOptions) -> Option[BlackBoxProc] eff [Ffi[StdFs], Ffi[S
 }
 
 fn ready(
-    inout vm: BlackBoxProc,
+    inout vm.{child, exit_status}: BlackBoxProc,
     in options: PodOptions,
-    in services: ChunkSeq[PodService]
+    in services: Slice[PodService]
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilBundle]] {
     for service in services {
         if let Result::Err(_) = await_tcp(
@@ -356,7 +356,7 @@ fn ready(
             return false;
         }
     }
-    services.len() != 0 && live(inout vm, 0)
+    ! services.is_empty() && live(inout vm, 0)
 }
 
 fn close_vm(sink vm: BlackBoxProc, inout logs: ContainerLogs) -> bool eff [Ffi[StdProcess]] {
@@ -387,7 +387,7 @@ pub fn capture(
     Fail[IoError]
 ] {
     let root = options.workspace.as_str();
-    if !safe_path(in root) || !pack(in options, in services) {
+    if !safe_path(in root) || !pack(in options, in services.as_slice()) {
         return false;
     }
     let mut vm = match launch(in options) {
@@ -395,7 +395,7 @@ pub fn capture(
         Option::None => return false,
     };
     let saved = boot(in root, memory_mib)
-        && ready(inout vm, in options, in services)
+        && ready(inout vm, in options, in services.as_slice())
         && checkpoint(in root);
     if finish_lease(saved, close_vm(sink vm, inout logs)) != LeaseOutcome::PassedAndReaped {
         return false;
@@ -411,8 +411,8 @@ pub fn capture(
 }
 
 fn watch(
-    inout vm: BlackBoxProc,
-    inout test: BlackBoxProc,
+    inout vm.{child, exit_status}: BlackBoxProc,
+    inout test.{child, exit_status}: BlackBoxProc,
     started: u64,
     deadline: u64
 ) -> Result[Unit, PodError] eff [Ffi[AnvilBundle], Ffi[StdProcess]] {
@@ -421,13 +421,13 @@ fn watch(
             return Result::Err(PodError::PodServiceUnavailable);
         }
         let elapsed = match monotonic_ms() {
-            Option::Some(now) => wrapping_sub(now, started),
+            Option::Some(now) => now -% started,
             Option::None => return Result::Err(PodError::PodClockUnavailable),
         };
         if elapsed >= deadline {
             return Result::Err(PodError::PodSuiteTimedOut);
         }
-        let left = wrapping_sub(deadline, elapsed);
+        let left = deadline -% elapsed;
         match poll(inout test, if left < POLL_MS { left } else { POLL_MS }) {
             Result::Ok(Option::Some(_)) => return Result::Ok(()),
             Result::Ok(Option::None) => {},
@@ -437,9 +437,9 @@ fn watch(
 }
 
 fn run_case(
-    inout vm: BlackBoxProc,
+    inout vm.{child, exit_status}: BlackBoxProc,
     sink spec: CommandSpec
-) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdProcess]] {
     let deadline = command_timeout(in spec);
     let started = match monotonic_ms() {
         Option::Some(now) => now,
@@ -469,7 +469,7 @@ fn report_reset(start: Option[u64]) eff [Ffi[AnvilBundle], Ffi[StdFs]] {
         if let Option::Some(after) = monotonic_ms() {
             let mut line = String::new();
             line.push_str(in "Anvil Aether reset_ms=");
-            push_u64(inout line, wrapping_sub(after, before));
+            push_u64(inout line, after -% before);
             line.push_str(in "\n");
             handle Fail[IoError] in {
                 write_stderr(in line.as_bytes());
@@ -524,7 +524,7 @@ pub fn fork_case(
         },
     };
     let restored = restore(in options.workspace.as_str(), in store.as_str(), in ram.as_str())
-        && ready(inout vm, in options, in services);
+        && ready(inout vm, in options, in services.as_slice());
     let announced = handle Fail[IoError] in {
         if restored {
             write_stdout(in AETHER_READY.as_bytes());

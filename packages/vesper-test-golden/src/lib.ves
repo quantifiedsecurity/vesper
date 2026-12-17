@@ -56,18 +56,15 @@ pub copy struct Call {
 }
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn hex_digit(b: u8) -> u64 {
     let v = widen_u64(b);
     if b >= ASCII_ZERO && b <= ASCII_NINE {
-        wrapping_sub(v, ZERO_CHAR)
+        v -% ZERO_CHAR
     } else if b >= ASCII_A && b <= ASCII_F {
-        wrapping_sub(v, LETTER_BASE)
+        v -% LETTER_BASE
     } else {
         NOT_A_DIGIT
     }
@@ -77,7 +74,7 @@ fn hex_digit(b: u8) -> u64 {
 pub fn parse_hex(in s: Slice[u8]) -> u64 {
     let mut value: u64 = 0;
     for i in 0..s.len() {
-        value = wrapping_add(wrapping_mul(value, HEX_RADIX), hex_digit(byte_at(in s, i)));
+        value = (value *% HEX_RADIX) +% hex_digit(byte_at(in s, i));
     }
     value
 }
@@ -89,7 +86,7 @@ fn line_end(in text: Slice[u8], from: u64) -> u64 {
         if i >= n || byte_at(in text, i) == LINE_FEED {
             return i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -100,7 +97,7 @@ fn token_end(in text: Slice[u8], from: u64, end: u64) -> u64 {
         if i >= end || byte_at(in text, i) == SPACE {
             return i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -126,13 +123,11 @@ pub fn index(in text: Slice[u8]) -> Index {
             let first = byte_at(in text, at);
             if first == BLOB_MARK {
                 let id_end = token_end(in text, at, end);
-                ix.blob_ids.push(parse_hex(in text[wrapping_add(at, 1)..id_end]));
-                ix.blob_starts.push(wrapping_add(id_end, 1));
+                ix.blob_ids.push(parse_hex(in text[(at +% 1)..id_end]));
+                ix.blob_starts.push(id_end +% 1);
                 ix.blob_ends.push(end);
-                let body = wrapping_add(id_end, 1);
-                if wrapping_sub(end, body) >= SHARED_WORDS_CHARS
-                    && byte_at(in text, body) == WORDS_MARK
-                {
+                let body = id_end +% 1;
+                if (end -% body) >= SHARED_WORDS_CHARS && byte_at(in text, body) == WORDS_MARK {
                     ix.shared_starts.push(body);
                     ix.shared_words.push(decode_words(in text[body..end]));
                 }
@@ -141,7 +136,7 @@ pub fn index(in text: Slice[u8]) -> Index {
                 ix.call_ends.push(end);
             }
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
     ix
 }
@@ -152,15 +147,9 @@ pub fn call_count(in ix: Index) -> u64 {
 }
 
 pub fn call(in ix: Index, i: u64) -> Call {
-    let start = match ix.call_starts.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let end = match ix.call_ends.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    Call { start: start, end: end }
+    let start = ix.call_starts.try_get(i).unwrap_or(0);
+    let end = ix.call_ends.try_get(i).unwrap_or(0);
+    Call { start, end }
 }
 
 // The range of token `k` of the call's line (0 is the function name), or an
@@ -176,16 +165,16 @@ fn token_range(in text: Slice[u8], c: Call, k: u64) -> (u64, u64) {
         if seen == k {
             return (at, end);
         }
-        seen = wrapping_add(seen, 1);
-        at = wrapping_add(end, 1);
+        seen = seen +% 1;
+        at = end +% 1;
     }
 }
 
 fn is_arrow(in text: Slice[u8], r: (u64, u64)) -> bool {
     let (a, b) = r;
-    wrapping_sub(b, a) == ARROW_LEN
+    (b -% a) == ARROW_LEN
         && byte_at(in text, a) == ARROW_DASH
-        && byte_at(in text, wrapping_add(a, 1)) == ARROW_HEAD
+        && byte_at(in text, a +% 1) == ARROW_HEAD
 }
 
 // The token number of the `->` of the line.
@@ -197,7 +186,7 @@ fn arrow_at(in text: Slice[u8], c: Call) -> u64 {
         if a >= c.end || is_arrow(in text, r) {
             return k;
         }
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
 }
 
@@ -208,7 +197,7 @@ pub fn name(in text: Slice[u8], c: Call) -> (u64, u64) {
 
 // How many arguments the call has.
 pub fn arg_count(in text: Slice[u8], c: Call) -> u64 {
-    wrapping_sub(arrow_at(in text, c), 1)
+    arrow_at(in text, c) -% 1
 }
 
 // A token as its own text, or the text of the blob it names.
@@ -217,30 +206,21 @@ fn resolve(in text: Slice[u8], in ix: Index, r: (u64, u64)) -> (u64, u64) {
     if a >= b || byte_at(in text, a) != BLOB_MARK {
         return r;
     }
-    let id = parse_hex(in text[wrapping_add(a, 1)..b]);
+    let id = parse_hex(in text[(a +% 1)..b]);
     let mut lo: u64 = 0;
     let mut hi = ix.blob_ids.len();
     loop {
         if lo >= hi {
             return (b, b);
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
-        let found = match ix.blob_ids.try_get(mid) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let mid = lo +% ((hi -% lo) >> 1);
+        let found = ix.blob_ids.try_get(mid).unwrap_or(0);
         if found == id {
-            let s = match ix.blob_starts.try_get(mid) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let e = match ix.blob_ends.try_get(mid) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+            let s = ix.blob_starts.try_get(mid).unwrap_or(0);
+            let e = ix.blob_ends.try_get(mid).unwrap_or(0);
             return (s, e);
         } else if found < id {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -249,12 +229,12 @@ fn resolve(in text: Slice[u8], in ix: Index, r: (u64, u64)) -> (u64, u64) {
 
 // The text of argument `i` (blobs resolved).
 pub fn arg(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> (u64, u64) {
-    resolve(in text, in ix, token_range(in text, c, wrapping_add(i, 1)))
+    resolve(in text, in ix, token_range(in text, c, i +% 1))
 }
 
 // Whether the call returned (`ok`) rather than failed (`err`).
 pub fn returned(in text: Slice[u8], c: Call) -> bool {
-    let (a, b) = token_range(in text, c, wrapping_add(arrow_at(in text, c), 1));
+    let (a, b) = token_range(in text, c, arrow_at(in text, c) +% 1);
     a < b && byte_at(in text, a) == STATUS_OK
 }
 
@@ -262,7 +242,7 @@ pub fn returned(in text: Slice[u8], c: Call) -> bool {
 // returned `()`. Most calls have one result token; a command line records
 // the exit status, then the output streams.
 pub fn result_at(in text: Slice[u8], in ix: Index, c: Call, k: u64) -> (u64, u64) {
-    let token = wrapping_add(wrapping_add(arrow_at(in text, c), 2), k);
+    let token = (arrow_at(in text, c) +% 2) +% k;
     resolve(in text, in ix, token_range(in text, c, token))
 }
 
@@ -284,7 +264,7 @@ pub fn decode_words(in tok: Slice[u8]) -> ChunkSeq[u64] {
     for i in 1..n {
         if byte_at(in tok, i) == LIST_SEPARATOR {
             words.push(parse_hex(in tok[start..i]));
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
     words.push(parse_hex(in tok[start..n]));
@@ -321,10 +301,7 @@ pub fn words_arg(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[
 // The word of an `n` token (a `w` token's first word).
 pub fn decode_word(in tok: Slice[u8]) -> u64 {
     let words = decode_words(in tok);
-    match words.try_get(0) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    words.try_get(0).unwrap_or(0)
 }
 
 // The bytes of an `s` token.
@@ -333,13 +310,13 @@ pub fn decode_bytes(in tok: Slice[u8]) -> ChunkSeq[u8] {
     let n = tok.len();
     let mut i: u64 = 1;
     loop {
-        if wrapping_add(i, 1) >= n {
+        if (i +% 1) >= n {
             break;
         }
         let hi = hex_digit(byte_at(in tok, i));
-        let lo = hex_digit(byte_at(in tok, wrapping_add(i, 1)));
-        bytes.push(wrapping_u8(wrapping_add(wrapping_mul(hi, HEX_RADIX), lo)));
-        i = wrapping_add(i, BYTE_HEX_DIGITS);
+        let lo = hex_digit(byte_at(in tok, i +% 1));
+        bytes.push(wrapping_u8((hi *% HEX_RADIX) +% lo));
+        i = i +% BYTE_HEX_DIGITS;
     }
     bytes
 }
@@ -348,25 +325,25 @@ pub fn decode_bytes(in tok: Slice[u8]) -> ChunkSeq[u8] {
 
 fn hex_char(d: u64) -> u8 {
     if d < HEX_LETTERS {
-        wrapping_u8(wrapping_add(d, ZERO_CHAR))
+        wrapping_u8(d +% ZERO_CHAR)
     } else {
-        wrapping_u8(wrapping_add(d, LETTER_BASE))
+        wrapping_u8(d +% LETTER_BASE)
     }
 }
 
 fn push_hex(inout o: ChunkSeq[u8], v: u64) {
-    let mut digits = ChunkSeq::new[u8]();
+    let mut shift: u64 = 0;
     let mut rest = v;
-    loop {
-        digits.push(hex_char(rest & NIBBLE_MASK));
+    while rest >= HEX_RADIX {
+        shift = shift +% NIBBLE_BITS;
         rest = rest >> NIBBLE_BITS;
-        if rest == 0 {
+    }
+    loop {
+        o.push(hex_char(wrapping_shr_u64(v, wrapping_u32(shift)) & NIBBLE_MASK));
+        if shift == 0 {
             break;
         }
-    }
-    let n = digits.len();
-    for i in 0..n {
-        o.push(byte_at(in digits.as_slice(), wrapping_sub(wrapping_sub(n, 1), i)));
+        shift = shift -% NIBBLE_BITS;
     }
 }
 
@@ -375,19 +352,24 @@ pub fn push_word(inout o: ChunkSeq[u8], v: u64) {
     push_hex(inout o, v);
 }
 
-pub fn push_words(inout o: ChunkSeq[u8], in words: Slice[u64]) {
+// Emit a list incrementally, including the marker for an empty list.
+pub fn start_words(inout o: ChunkSeq[u8]) -> u64 {
     o.push(WORDS_MARK);
+    0
+}
+
+pub fn append_word(inout o: ChunkSeq[u8], inout count: u64, value: u64) {
+    if count != 0 {
+        o.push(LIST_SEPARATOR);
+    }
+    push_hex(inout o, value);
+    count = count +% 1;
+}
+
+pub fn push_words(inout o: ChunkSeq[u8], in words: Slice[u64]) {
+    let mut count = start_words(inout o);
     for i in 0..words.len() {
-        if i > 0 {
-            o.push(LIST_SEPARATOR);
-        }
-        push_hex(
-            inout o,
-            match words.try_get(i) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            }
-        );
+        append_word(inout o, inout count, words.try_get(i).unwrap_or(0));
     }
 }
 
@@ -432,19 +414,19 @@ pub fn matches(
             if e >= got.len() || byte_at(in got, e) == SPACE {
                 break;
             }
-            e = wrapping_add(e, 1);
+            e = e +% 1;
         }
         let want = text[a..b];
-        if want.len() != wrapping_sub(e, at) {
+        if want.len() != (e -% at) {
             return false;
         }
         for i in 0..want.len() {
-            if byte_at(in want, i) != byte_at(in got, wrapping_add(at, i)) {
+            if byte_at(in want, i) != byte_at(in got, at +% i) {
                 return false;
             }
         }
-        at = wrapping_add(e, 1);
-        k = wrapping_add(k, 1);
+        at = e +% 1;
+        k = k +% 1;
     }
     true
 }

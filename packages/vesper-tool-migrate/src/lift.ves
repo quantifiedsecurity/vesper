@@ -1,6 +1,7 @@
 // The C lift of crates/vesper-migrate/src/c.rs: a prototype's parameters and
 // result become Vesper extern parameters and `.vsys` parameters. The decision
 // tables are the kernels of @vesper/migrate.
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/migrate::{
     migrate_aliasing_pair, migrate_borrow_mode_id, migrate_c_classify_nonptr_param,
     migrate_c_classify_ptr_param, migrate_c_classify_ret, migrate_c_classify_wire_type,
@@ -101,7 +102,7 @@ fn lifted_ok() -> Lifted {
     Lifted { ok: true, refusal: blank_refusal() }
 }
 
-fn refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Lifted {
+fn refused(inout st.{arena}: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Lifted {
     Lifted { ok: false, refusal: refusal(inout st, item, reason, in detail) }
 }
 
@@ -109,8 +110,8 @@ fn refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Lifted {
 // reserved or taken.
 pub fn safe_idents(inout st: St, in names: ChunkSeq[Sp]) -> ChunkSeq[Sp] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut starts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+    let mut lens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
     for i in 0..names.len() {
         let n = names.try_get(i).unwrap_or(sp(0, 0));
         starts.push(buf.len());
@@ -124,16 +125,19 @@ pub fn safe_idents(inout st: St, in names: ChunkSeq[Sp]) -> ChunkSeq[Sp] {
         in lens.as_slice(),
         inout under.as_slice_mut()
     );
+    return_vector[u64](inout st.words_work, sink starts);
+    return_vector[u64](inout st.words_work, sink lens);
     let mut outb: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     for i in 0..names.len() {
         let n = names.try_get(i).unwrap_or(sp(0, 0));
-        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut o: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
         put_sp_text(inout o, in st, n);
         let u = under.try_get(i).unwrap_or(0);
         for _k in 0..u {
             o.push(BYTE_UNDERSCORE);
         }
         outb.push(intern(inout st, in o.as_slice()));
+        return_vector[u8](inout st.bytes_work, sink o);
     }
     outb
 }
@@ -147,8 +151,8 @@ fn put_sp_text(inout o: ChunkSeq[u8], in st: St, s: Sp) {
 // range.
 pub fn aliasing_pair(inout st: St, in params: ChunkSeq[SysParam], from: u64, count: u64) -> Sp {
     let mut keys: ChunkSeq[SysParam] = ChunkSeq::new[SysParam]();
-    let mut classes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut classes: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+    let mut flags: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     for k in 0..count {
         let p = params.try_get((from +% k)).unwrap_or(blank_sysparam());
         if p.kind == SP_VALUE {
@@ -190,6 +194,8 @@ pub fn aliasing_pair(inout st: St, in params: ChunkSeq[SysParam], from: u64, cou
         flags.push(f);
     }
     let packed = migrate_aliasing_pair(in classes.as_slice(), in flags.as_slice());
+    return_vector[u64](inout st.words_work, sink classes);
+    return_vector[u8](inout st.bytes_work, sink flags);
     if packed == ALIAS_NONE {
         return sp(0, 0);
     }
@@ -279,7 +285,7 @@ pub fn wire_class(inout st: St, t: u64) -> WireClass {
         reason = c.reason;
         detail = c.detail;
     }
-    WireClass { class: class, refusal_reason: reason, detail: detail }
+    WireClass { class, refusal_reason: reason, detail }
 }
 
 pub fn wire_ok(class: u8) -> bool {
@@ -291,14 +297,14 @@ pub fn wire_ok(class: u8) -> bool {
 fn resolve_nonnull(
     inout st: St,
     item: Sp,
-    in ptys: ChunkSeq[u64],
-    in pnames: ChunkSeq[Sp],
+    in ptys: Slice[u64],
+    in pnames: Slice[Sp],
     nn_all: bool,
     in nn_idx: ChunkSeq[u64],
     inout flags: ChunkSeq[u8]
 ) -> Lifted {
-    let mut is_pointer: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut qual: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut is_pointer: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
+    let mut qual: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     for i in 0..ptys.len() {
         let c = ty_row(in st, ptys.try_get(i).unwrap_or(0));
         if c.kind == CT_POINTER {
@@ -323,13 +329,15 @@ fn resolve_nonnull(
         in nn_idx.as_slice(),
         inout outb.as_slice_mut()
     );
+    return_vector[u8](inout st.bytes_work, sink is_pointer);
+    return_vector[u8](inout st.bytes_work, sink qual);
     let status = packed >> STATUS_SHIFT;
     let payload = packed & PAYLOAD_MASK;
     if status == NONNULL_OK {
         flags = outb;
         return lifted_ok();
     }
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut o: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     if status == NONNULL_BAD_INDEX {
         put(inout o, in "`nonnull(");
         put_u64(inout o, payload);
@@ -339,7 +347,9 @@ fn resolve_nonnull(
         put_sp(inout o, in st, pnames.try_get(payload).unwrap_or(sp(0, 0)));
         put(inout o, in "` is `_Nullable` but listed by `nonnull`");
     }
-    refused(inout st, item, R_BAD_ANNOTATION, in o.as_slice())
+    let rendered = refused(inout st, item, R_BAD_ANNOTATION, in o.as_slice());
+    return_vector[u8](inout st.bytes_work, sink o);
+    rendered
 }
 
 // `lift_return`: the Vesper result type and the `.vsys` result.
@@ -350,7 +360,7 @@ pub copy struct Ret {
     pub refusal: Refusal,
 }
 
-fn ret_refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Ret {
+fn ret_refused(inout st.{arena}: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Ret {
     Ret {
         ok: false,
         text: sp(0, 0),
@@ -359,7 +369,7 @@ fn ret_refused(inout st: St, item: Sp, reason: u8, in detail: Slice[u8]) -> Ret 
     }
 }
 
-fn render_ret(inout st: St, class: u8, in name: Slice[u8]) -> Sp {
+fn render_ret(inout st.{arena}: St, class: u8, in name: Slice[u8]) -> Sp {
     let mut buf = zeroed((name.len() +% RENDER_RET_SLACK));
     let n = migrate_c_render_ret(class, in name, inout buf.as_slice_mut());
     intern(inout st, in buf.as_slice()[0..n])
@@ -388,14 +398,14 @@ fn lift_return(inout st: St, item: Sp, ret: u64, returns_nonnull: bool) -> Ret {
     let class = migrate_c_classify_ret(kind, ptr_scalar, ptr_nonnull, returns_nonnull);
     if class == RET_UNIT {
         let text = render_ret(inout st, 0, in "".as_bytes());
-        return Ret { ok: true, text: text, value: blank_sysval(), refusal: blank_refusal() };
+        return Ret { ok: true, text, value: blank_sysval(), refusal: blank_refusal() };
     }
     if class == RET_SCALAR {
         let text = render_ret(inout st, 1, in scalar_name(c.scalar).as_bytes());
         let mut v = blank_sysval();
         v.kind = SV_SCALAR;
         v.scalar = c.scalar;
-        return Ret { ok: true, text: text, value: v, refusal: blank_refusal() };
+        return Ret { ok: true, text, value: v, refusal: blank_refusal() };
     }
     if class == RET_ADDRESS || class == RET_NULLABLE_ADDRESS {
         let e = ty_row(in st, c.inner);
@@ -404,7 +414,7 @@ fn lift_return(inout st: St, item: Sp, ret: u64, returns_nonnull: bool) -> Ret {
         v.kind = SV_ADDRESS;
         v.scalar = e.scalar;
         v.nullable = class == RET_NULLABLE_ADDRESS;
-        return Ret { ok: true, text: text, value: v, refusal: blank_refusal() };
+        return Ret { ok: true, text, value: v, refusal: blank_refusal() };
     }
     if class == RET_OPAQUE {
         return ret_refused(
@@ -451,7 +461,7 @@ fn pointee_kind(c: CTy) -> u8 {
     PEEK_OTHER
 }
 
-fn element_name(inout st: St, c: CTy) -> Sp {
+fn element_name(inout st.{arena}: St, c: CTy) -> Sp {
     if c.kind == CT_SCALAR {
         return intern_str(inout st, in scalar_name(c.scalar));
     }
@@ -498,7 +508,15 @@ pub fn lift_function(
 ) -> Lifted {
     let item = item_of(inout st, in "fn", name);
     let mut nonnull: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let nn = resolve_nonnull(inout st, item, in ptys, in pnames, nn_all, in nn_idx, inout nonnull);
+    let nn = resolve_nonnull(
+        inout st,
+        item,
+        in ptys.as_slice(),
+        in pnames.as_slice(),
+        nn_all,
+        in nn_idx,
+        inout nonnull
+    );
     if !nn.ok {
         return nn;
     }
@@ -688,7 +706,7 @@ pub fn lift_function(
     }
     let why = aliasing_pair(inout st, in sys, 0, sys.len());
     if sp_len(why) != 0 {
-        return refused(inout st, item, R_ALIASING, in st.arena[why.a..why.b]);
+        return Lifted { ok: false, refusal: Refusal { item, reason: R_ALIASING, detail: why } };
     }
     let r = lift_return(inout st, item, ret, returns_nonnull);
     if !r.ok {
@@ -701,16 +719,16 @@ pub fn lift_function(
     let a0 = st.assumptions.len();
     st.assumptions.extend(in assumptions.as_slice());
     st.fns.push(LFn {
-        name: name,
-        p0: p0,
+        name,
+        p0,
         pn: lifted.len(),
         result: r.text,
         sys_ok: true,
-        s0: s0,
+        s0,
         sn: sys.len(),
         res: r.value,
         refusal: blank_refusal(),
-        a0: a0,
+        a0,
         an: assumptions.len(),
     });
     lifted_ok()

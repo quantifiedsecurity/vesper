@@ -38,7 +38,7 @@ fn byte_at(in bytes: Slice[u8], i: u64) -> u64 {
 // The frame of one record.
 pub fn frame_bytes(lsn: u64, in payload: Slice[u8]) -> ChunkSeq[u8] {
     let n = payload.len();
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(FRAME_HEADER_BYTES, n));
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](FRAME_HEADER_BYTES +% n);
     r#out.resize(FRAME_HEADER_BYTES, 0);
     r#out.try_write_u32_le(LEN_AT, wrapping_u32(n));
     r#out.try_write_u64_le(LSN_AT, lsn);
@@ -50,7 +50,7 @@ pub fn frame_bytes(lsn: u64, in payload: Slice[u8]) -> ChunkSeq[u8] {
 // Whether `bytes[at..at + len]` is well-formed UTF-8 (the rules of Rust's
 // `str::from_utf8`: no overlong forms, no surrogates, at most U+10FFFF).
 fn valid_utf8(in bytes: Slice[u8], at: u64, len: u64) -> bool {
-    let end = wrapping_add(at, len);
+    let end = at +% len;
     let mut i = at;
     loop {
         if i >= end {
@@ -58,7 +58,7 @@ fn valid_utf8(in bytes: Slice[u8], at: u64, len: u64) -> bool {
         }
         let b0 = byte_at(in bytes, i);
         if b0 < 128 {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         let width = if b0 >= 194 && b0 <= 223 {
@@ -70,10 +70,10 @@ fn valid_utf8(in bytes: Slice[u8], at: u64, len: u64) -> bool {
         } else {
             return false;
         };
-        if wrapping_sub(end, i) < width {
+        if (end -% i) < width {
             return false;
         }
-        let b1 = byte_at(in bytes, wrapping_add(i, 1));
+        let b1 = byte_at(in bytes, i +% 1);
         // The second byte's range depends on the first (overlongs,
         // surrogates and the U+10FFFF bound).
         let (lo, hi) = if b0 == 224 {
@@ -91,12 +91,12 @@ fn valid_utf8(in bytes: Slice[u8], at: u64, len: u64) -> bool {
             return false;
         }
         for k in 2..width {
-            let b = byte_at(in bytes, wrapping_add(i, k));
+            let b = byte_at(in bytes, i +% k);
             if b < 128 || b > 191 {
                 return false;
             }
         }
-        i = wrapping_add(i, width);
+        i = i +% width;
     }
 }
 
@@ -107,13 +107,7 @@ fn stop(
     expected: u64,
     found: u64
 ) -> ScanResult {
-    ScanResult {
-        records: records,
-        valid_bytes: offset,
-        damage: damage,
-        expected: expected,
-        found: found
-    }
+    ScanResult { records, valid_bytes: offset, damage, expected, found }
 }
 
 // Scan a medium with the `wal-frame-v1` policy: the longest prefix of
@@ -127,30 +121,24 @@ pub fn scan_bytes(in bytes: Slice[u8]) -> ScanResult {
         if offset >= n {
             return stop(sink records, offset, DAMAGE_NONE, 0, 0);
         }
-        let rest = wrapping_sub(n, offset);
+        let rest = n -% offset;
         if rest < FRAME_HEADER_BYTES {
             return stop(sink records, offset, DAMAGE_TORN_HEADER, 0, 0);
         }
-        let len = match bytes.try_read_u32_le(wrapping_add(offset, LEN_AT)) {
+        let len = match bytes.try_read_u32_le(offset +% LEN_AT) {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
         };
-        let lsn = match bytes.try_read_u64_le(wrapping_add(offset, LSN_AT)) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        if wrapping_sub(rest, FRAME_HEADER_BYTES) < len {
+        let lsn = bytes.try_read_u64_le(offset +% LSN_AT).unwrap_or(0);
+        if (rest -% FRAME_HEADER_BYTES) < len {
             return stop(sink records, offset, DAMAGE_TORN_PAYLOAD, 0, 0);
         }
-        let start = wrapping_add(offset, FRAME_HEADER_BYTES);
-        let stored = match bytes.try_read_u64_le(wrapping_add(offset, CHECK_AT)) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        if sha256_lsn_check_u64(lsn, in bytes[start..wrapping_add(start, len)]) != stored {
+        let start = offset +% FRAME_HEADER_BYTES;
+        let stored = bytes.try_read_u64_le(offset +% CHECK_AT).unwrap_or(0);
+        if sha256_lsn_check_u64(lsn, in bytes[start..(start +% len)]) != stored {
             return stop(sink records, offset, DAMAGE_BAD_CHECK, 0, 0);
         }
-        let expected = wrapping_add(count, 1);
+        let expected = count +% 1;
         if lsn != expected {
             return stop(sink records, offset, DAMAGE_OUT_OF_ORDER, expected, lsn);
         }
@@ -161,6 +149,6 @@ pub fn scan_bytes(in bytes: Slice[u8]) -> ScanResult {
         records.push(start);
         records.push(len);
         count = expected;
-        offset = wrapping_add(start, len);
+        offset = start +% len;
     }
 }

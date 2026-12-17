@@ -95,7 +95,7 @@ pub copy struct Ops {
     wmul: u32
 }
 
-pub fn ops_new(inout tree: Tree) -> Ops {
+pub fn ops_new(inout tree.{ast.names}: Tree) -> Ops {
     Ops {
         add: tree.ast.names.intern(in "+").id(),
         sub: tree.ast.names.intern(in "-").id(),
@@ -183,7 +183,7 @@ fn sym_len(in tree: Tree, sym: u32) -> u64 {
 
 fn closed_kind(code: u8) -> u8 {
     if code >= 1 && code <= 4 {
-        wrapping_sub(code, 1)
+        code -% 1
     } else {
         255
     }
@@ -263,14 +263,14 @@ fn is_int_literal(in tree: Tree, expr: ExprNode) -> bool {
     expr.kind == X_LITERAL && lit_at(in tree.ast, expr.a).kind == 1
 }
 
-fn term_at(in terms: ChunkSeq[TermRow], id: u32) -> TermRow {
+fn term_at(in terms: Slice[TermRow], id: u32) -> TermRow {
     match terms.try_get(widen_u64(id)) {
         Option::Some(v) => v,
         Option::None => TermRow { kind: 255, tag: 255, op: 0, value: 0, a: 0, b: 0 },
     }
 }
 
-fn in_range(in terms: ChunkSeq[TermRow], id: u32) -> bool {
+fn in_range(in terms: Slice[TermRow], id: u32) -> bool {
     widen_u64(id) < terms.len()
 }
 
@@ -357,20 +357,25 @@ fn term_key(term: TermRow) -> u64 {
         | widen_u64(term.b)
 }
 
-fn const_word_at(in words: ChunkSeq[u64], i: u64) -> u64 {
+fn const_word_at(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
 // Whether the constant stored at `i` is `bits` (`term.value`'s two words).
 fn const_is(in los: ChunkSeq[u64], in his: ChunkSeq[u64], i: u64, lo: u64, hi: u64) -> bool {
-    const_word_at(in los, i) == lo && const_word_at(in his, i) == hi
+    const_word_at(in los.as_slice(), i) == lo && const_word_at(in his.as_slice(), i) == hi
 }
 
 // `intern`: a linear search, one unit of work per compared term. The
 // search runs over the `keys` column, and the units are charged at once
 // (`work_units`), which spends and refuses exactly as one charge per
 // compared term does.
-fn intern_term(inout bound: Bound, term: TermRow, inout budget: Budget, inout id: u32) -> u8 {
+fn intern_term(
+    inout bound.{consts_hi, consts_lo, keys, terms, terms_cap}: Bound,
+    term: TermRow,
+    inout budget.{max_metadata_bytes, max_work, metadata, work, max_terms}: Budget,
+    inout id: u32
+) -> u8 {
     let key = term_key(term);
     let constant = term.tag == T_CONST;
     let bits = wrapping_u128(term.value);
@@ -387,9 +392,9 @@ fn intern_term(inout bound: Bound, term: TermRow, inout budget: Budget, inout id
             found = i;
             break;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    let compared = if found < n { wrapping_add(found, 1) } else { n };
+    let compared = if found < n { found +% 1 } else { n };
     let e = work_units(inout budget, compared);
     if e != 0 {
         return e;
@@ -398,7 +403,7 @@ fn intern_term(inout bound: Bound, term: TermRow, inout budget: Budget, inout id
         id = wrapping_u32(found);
         return 0;
     }
-    let e = limit(wrapping_add(n, 1), budget.max_terms);
+    let e = limit(n +% 1, budget.max_terms);
     if e != 0 {
         return e;
     }
@@ -418,9 +423,9 @@ fn intern_term(inout bound: Bound, term: TermRow, inout budget: Budget, inout id
 
 fn binary_term(kind: u8, wrapping: bool, op: u8, left: u32, right: u32) -> TermRow {
     TermRow {
-        kind: kind,
+        kind,
         tag: if wrapping { T_WRAPPING } else { T_CHECKED },
-        op: op,
+        op,
         value: 0,
         a: left,
         b: right
@@ -438,11 +443,11 @@ pub copy struct Frame {
 }
 
 fn enter(expr: u32, depth: u64) -> Frame {
-    Frame { finish: false, expr: expr, depth: depth, op: 0, wrapping: false }
+    Frame { finish: false, expr, depth, op: 0, wrapping: false }
 }
 
 fn finish(op: u8, wrapping: bool) -> Frame {
-    Frame { finish: true, expr: 0, depth: 0, op: op, wrapping: wrapping }
+    Frame { finish: true, expr: 0, depth: 0, op, wrapping }
 }
 
 // ---------------------------------------------------------------- bind
@@ -453,7 +458,19 @@ pub fn bind_source(
     in ops: Ops,
     in types: ChunkSeq[TypeRow],
     root: u32,
-    inout budget: Budget,
+    inout budget
+        .{
+            max_metadata_bytes,
+            max_name_bytes,
+            max_terms,
+            max_work,
+            metadata,
+            names,
+            work,
+            max_depth,
+            max_input_nodes,
+            max_variables
+        }: Budget,
     inout bound: Bound
 ) -> u8 {
     let source = expr_at(in tree.ast, root);
@@ -497,7 +514,7 @@ pub fn bind_source(
         if e != 0 {
             return e;
         }
-        let mut term = TermRow { kind: kind, tag: 0, op: 0, value: 0, a: 0, b: 0 };
+        let mut term = TermRow { kind, tag: 0, op: 0, value: 0, a: 0, b: 0 };
         if frame.finish {
             let right = match bound.values.pop() {
                 Option::Some(v) => v,
@@ -510,7 +527,7 @@ pub fn bind_source(
             term = binary_term(kind, frame.wrapping, frame.op, left, right);
         } else {
             let expr = expr_at(in tree.ast, frame.expr);
-            nodes = wrapping_add(nodes, 1);
+            nodes = nodes +% 1;
             let e = limit(nodes, budget.max_input_nodes);
             if e != 0 {
                 return e;
@@ -523,7 +540,7 @@ pub fn bind_source(
             if e != 0 {
                 return e;
             }
-            let deeper = wrapping_add(frame.depth, 1);
+            let deeper = frame.depth +% 1;
             if is_int_literal(in tree, expr) {
                 let value = int_value(in tree, expr);
                 if !fits(kind, value) {
@@ -542,7 +559,7 @@ pub fn bind_source(
                         Option::Some(v) => v,
                         Option::None => none(),
                     };
-                    let e = work(inout budget, wrapping_add(sym_len(in tree, previous), len));
+                    let e = work(inout budget, sym_len(in tree, previous) +% len);
                     if e != 0 {
                         return e;
                     }
@@ -552,7 +569,7 @@ pub fn bind_source(
                     }
                 }
                 if found == none() {
-                    let e = limit(wrapping_add(bound.names.len(), 1), budget.max_variables);
+                    let e = limit(bound.names.len() +% 1, budget.max_variables);
                     if e != 0 {
                         return e;
                     }
@@ -605,7 +622,7 @@ pub fn bind_source(
                     if type_code(in types, callee.start, callee.end) != 0 {
                         return E_INVALID_INTRINSIC_ORIGIN;
                     }
-                    nodes = wrapping_add(nodes, 1);
+                    nodes = nodes +% 1;
                     let e = limit(nodes, budget.max_input_nodes);
                     if e != 0 {
                         return e;
@@ -630,7 +647,7 @@ pub fn bind_source(
                     if e != 0 {
                         return e;
                     }
-                    bound.origins.push(Origin { op: op, callee: expr.a });
+                    bound.origins.push(Origin { op, callee: expr.a });
                     let e = reserve(
                         inout budget,
                         bound.stack.len(),
@@ -692,10 +709,10 @@ fn bound_origin(in bound: Bound, op: u8) -> u32 {
 // ---------------------------------------------------------------- terms
 
 fn saturating_add(a: u64, b: u64) -> u64 {
-    if a > wrapping_sub(18446744073709551615, b) {
+    if a > (18446744073709551615 -% b) {
         18446744073709551615
     } else {
-        wrapping_add(a, b)
+        a +% b
     }
 }
 
@@ -705,7 +722,7 @@ const OVERFLOW: u64 = 18446744073709551615;
 
 fn bytes_of(count: u64, size: u64) -> u64 {
     if count < 281474976710656 {
-        wrapping_mul(count, size)
+        count *% size
     } else {
         checked_mul_u64(count, size).unwrap_or(OVERFLOW)
     }
@@ -723,7 +740,17 @@ pub fn validate_terms(
     in tree: Tree,
     in bound: Bound,
     in terms: ChunkSeq[TermRow],
-    inout budget: Budget,
+    inout budget
+        .{
+            max_metadata_bytes,
+            max_work,
+            metadata,
+            work,
+            max_depth,
+            max_name_bytes,
+            max_output_nodes,
+            max_terms
+        }: Budget,
     inout shapes: ChunkSeq[Shape]
 ) -> u8 {
     shapes.clear();
@@ -771,60 +798,57 @@ pub fn validate_terms(
             Shape { depth: 1, nodes: 1, names: len, bytes: len }
         } else if is_binary(current) {
             let wrapping = current.tag == T_WRAPPING;
-            if !in_range(in terms, current.a) {
+            if !in_range(in terms.as_slice(), current.a) {
                 return E_INVALID_TERM_INDEX;
             }
             if widen_u64(current.a) >= id {
                 return E_NON_TOPOLOGICAL_TERM;
             }
-            if !in_range(in terms, current.b) {
+            if !in_range(in terms.as_slice(), current.b) {
                 return E_INVALID_TERM_INDEX;
             }
             if widen_u64(current.b) >= id {
                 return E_NON_TOPOLOGICAL_TERM;
             }
-            let left_shape = shape_at(in shapes, current.a);
-            let right_shape = shape_at(in shapes, current.b);
+            let left_shape = shape_at(in shapes.as_slice(), current.a);
+            let right_shape = shape_at(in shapes.as_slice(), current.b);
             let mut depth = left_shape.depth;
             if right_shape.depth > depth {
                 depth = right_shape.depth;
             }
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
             let e = limit(depth, budget.max_depth);
             if e != 0 {
                 return e;
             }
             let wrap_count: u64 = if wrapping { 1 } else { 0 };
             let nodes = capped_sum(
-                wrapping_add(wrap_count, 1),
+                wrap_count +% 1,
                 capped_sum(left_shape.nodes, right_shape.nodes, budget.max_output_nodes),
                 budget.max_output_nodes
             );
             let names = capped_sum(
-                wrapping_mul(wrap_count, WRAPPING_NAME_LEN),
+                wrap_count *% WRAPPING_NAME_LEN,
                 capped_sum(left_shape.names, right_shape.names, budget.max_name_bytes),
                 budget.max_name_bytes
             );
-            let overhead = wrapping_add(
-                wrapping_add(wrapping_mul(8, S_EXPR), wrapping_mul(2, S_ARG)),
-                op_name_len(wrapping)
-            );
+            let overhead = ((8 *% S_EXPR) +% (2 *% S_ARG)) +% op_name_len(wrapping);
             let bytes = capped_sum(
                 overhead,
                 capped_sum(left_shape.bytes, right_shape.bytes, budget.max_metadata_bytes),
                 budget.max_metadata_bytes
             );
-            Shape { depth: depth, nodes: nodes, names: names, bytes: bytes }
+            Shape { depth, nodes, names, bytes }
         } else {
             return E_UNSUPPORTED_AST;
         };
         shapes.push(shape);
-        id = wrapping_add(id, 1);
+        id = id +% 1;
     }
     0
 }
 
-fn shape_at(in shapes: ChunkSeq[Shape], id: u32) -> Shape {
+fn shape_at(in shapes: Slice[Shape], id: u32) -> Shape {
     match shapes.try_get(widen_u64(id)) {
         Option::Some(v) => v,
         Option::None => Shape { depth: 0, nodes: 0, names: 0, bytes: 0 },
@@ -836,7 +860,7 @@ pub fn compare_input(
     in bound: Bound,
     in terms: ChunkSeq[TermRow],
     input: u32,
-    inout budget: Budget,
+    inout budget.{max_metadata_bytes, max_work, metadata, work, max_input_nodes}: Budget,
     inout stack: ChunkSeq[Pair]
 ) -> u8 {
     stack.clear();
@@ -856,21 +880,21 @@ pub fn compare_input(
         if e != 0 {
             return e;
         }
-        if !in_range(in bound.terms, left) || !in_range(in terms, right) {
+        if !in_range(in bound.terms.as_slice(), left) || !in_range(in terms.as_slice(), right) {
             return E_INVALID_TERM_INDEX;
         }
-        let source_term = term_at(in bound.terms, left);
-        let cert_term = term_at(in terms, right);
+        let source_term = term_at(in bound.terms.as_slice(), left);
+        let cert_term = term_at(in terms.as_slice(), right);
         if source_term.kind != cert_term.kind {
             return E_INPUT_MISMATCH;
         }
-        nodes = wrapping_add(nodes, 1);
+        nodes = nodes +% 1;
         if is_binary(source_term) && is_binary(cert_term) {
             if source_term.tag != cert_term.tag || source_term.op != cert_term.op {
                 return E_INPUT_MISMATCH;
             }
             if source_term.tag == T_WRAPPING {
-                nodes = wrapping_add(nodes, 1);
+                nodes = nodes +% 1;
             }
             let e = reserve(inout budget, stack.len(), inout cap, 2, S_INPUT_PAIR);
             if e != 0 {
@@ -890,7 +914,7 @@ pub fn compare_input(
 }
 
 fn out_frame(expr: u32, id: u32, depth: u64) -> OutFrame {
-    OutFrame { expr: expr, id: id, depth: depth }
+    OutFrame { expr, id, depth }
 }
 
 // `Expr == Expr` for a callee: both `Name`s here (`call_parts` passed).
@@ -913,7 +937,17 @@ pub fn compare_output(
     candidate: u32,
     in terms: ChunkSeq[TermRow],
     output: u32,
-    inout budget: Budget,
+    inout budget
+        .{
+            max_metadata_bytes,
+            max_name_bytes,
+            max_work,
+            metadata,
+            names,
+            work,
+            max_depth,
+            max_output_nodes
+        }: Budget,
     inout stack: ChunkSeq[OutFrame]
 ) -> u8 {
     let root = expr_at(in tree.ast, candidate);
@@ -937,7 +971,7 @@ pub fn compare_output(
         if e != 0 {
             return e;
         }
-        nodes = wrapping_add(nodes, 1);
+        nodes = nodes +% 1;
         let e = limit(depth, budget.max_depth);
         if e != 0 {
             return e;
@@ -950,11 +984,11 @@ pub fn compare_output(
         if e != 0 {
             return e;
         }
-        if !in_range(in terms, id) {
+        if !in_range(in terms.as_slice(), id) {
             return E_INVALID_TERM_INDEX;
         }
-        let current = term_at(in terms, id);
-        let deeper = wrapping_add(depth, 1);
+        let current = term_at(in terms.as_slice(), id);
+        let deeper = depth +% 1;
         if is_int_literal(in tree, expr)
             && current.tag == T_CONST
             && int_value(in tree, expr) == current.value
@@ -1028,7 +1062,7 @@ pub fn compare_output(
             if op != current.op {
                 return E_OUTPUT_MISMATCH;
             }
-            nodes = wrapping_add(nodes, 1);
+            nodes = nodes +% 1;
             let e = limit(deeper, budget.max_depth);
             if e != 0 {
                 return e;
@@ -1039,7 +1073,7 @@ pub fn compare_output(
             }
             let mut found = false;
             for i in 0..bound.origins.len() {
-                let e = work(inout budget, wrapping_add(1, WRAPPING_NAME_LEN));
+                let e = work(inout budget, 1 +% WRAPPING_NAME_LEN);
                 if e != 0 {
                     return e;
                 }
@@ -1083,7 +1117,7 @@ fn build_expr(
     in terms: ChunkSeq[TermRow],
     id: u32
 ) -> u32 {
-    let current = term_at(in terms, id);
+    let current = term_at(in terms.as_slice(), id);
     if current.tag == T_CONST {
         return add_int(inout tree, current.value, bound.start, bound.end);
     }
@@ -1119,7 +1153,18 @@ pub fn build_candidate(
     in bound: Bound,
     in terms: ChunkSeq[TermRow],
     root: u32,
-    inout budget: Budget,
+    inout budget
+        .{
+            max_depth,
+            max_metadata_bytes,
+            max_name_bytes,
+            max_output_nodes,
+            max_terms,
+            max_work,
+            metadata,
+            names,
+            work
+        }: Budget,
     inout r#out: u32
 ) -> u8 {
     let mut shapes = ChunkSeq::new[Shape]();
@@ -1130,7 +1175,7 @@ pub fn build_candidate(
     if widen_u64(root) >= shapes.len() {
         return E_INVALID_TERM_INDEX;
     }
-    let shape = shape_at(in shapes, root);
+    let shape = shape_at(in shapes.as_slice(), root);
     let e = limit(shape.nodes, budget.max_output_nodes);
     if e != 0 {
         return e;
@@ -1147,7 +1192,7 @@ pub fn build_candidate(
     if e != 0 {
         return e;
     }
-    let e = work(inout budget, wrapping_mul(shape.nodes, 8));
+    let e = work(inout budget, shape.nodes *% 8);
     if e != 0 {
         return e;
     }
@@ -1165,7 +1210,7 @@ pub fn build_candidate(
         if id == 0 {
             break;
         }
-        id = wrapping_sub(id, 1);
+        id = id -% 1;
         let e = work(inout budget, 1);
         if e != 0 {
             return e;
@@ -1174,7 +1219,7 @@ pub fn build_candidate(
         if !marked {
             continue;
         }
-        let current = term_at(in terms, wrapping_u32(id));
+        let current = term_at(in terms.as_slice(), wrapping_u32(id));
         if is_binary(current) {
             let wrapping = current.tag == T_WRAPPING;
             if wrapping {
@@ -1199,13 +1244,7 @@ pub fn build_candidate(
         return e;
     }
     let mut stack_cap: u64 = 0;
-    let e = reserve(
-        inout budget,
-        0,
-        inout stack_cap,
-        wrapping_add(wrapping_mul(shape.nodes, 2), 1),
-        S_BUILD_FRAME
-    );
+    let e = reserve(inout budget, 0, inout stack_cap, (shape.nodes *% 2) +% 1, S_BUILD_FRAME);
     if e != 0 {
         return e;
     }
@@ -1220,7 +1259,7 @@ pub fn build_candidate(
 
 // ---------------------------------------------------------------- rules
 
-fn proof_at(in proofs: ChunkSeq[ProofRow], id: u32) -> ProofRow {
+fn proof_at(in proofs: Slice[ProofRow], id: u32) -> ProofRow {
     match proofs.try_get(widen_u64(id)) {
         Option::Some(v) => v,
         Option::None => ProofRow {
@@ -1241,7 +1280,7 @@ fn proof_at(in proofs: ChunkSeq[ProofRow], id: u32) -> ProofRow {
 }
 
 // `prior`: an earlier proof step.
-fn prior(in proofs: ChunkSeq[ProofRow], id: u32, current: u64) -> u8 {
+fn prior(in proofs: Slice[ProofRow], id: u32, current: u64) -> u8 {
     if widen_u64(id) >= proofs.len() {
         return E_INVALID_PROOF_INDEX;
     }
@@ -1252,7 +1291,7 @@ fn prior(in proofs: ChunkSeq[ProofRow], id: u32, current: u64) -> u8 {
 }
 
 fn constant(in terms: ChunkSeq[TermRow], id: u32, value: i128) -> bool {
-    let term = term_at(in terms, id);
+    let term = term_at(in terms.as_slice(), id);
     term.tag == T_CONST && term.value == value
 }
 
@@ -1264,13 +1303,13 @@ fn application(
     left: u32,
     right: u32
 ) -> bool {
-    let term = term_at(in terms, id);
+    let term = term_at(in terms.as_slice(), id);
     let tag = if wrapping { T_WRAPPING } else { T_CHECKED };
     term.tag == tag && term.op == op && term.a == left && term.b == right
 }
 
 fn total_leaf(in terms: ChunkSeq[TermRow], id: u32) -> bool {
-    let term = term_at(in terms, id);
+    let term = term_at(in terms.as_slice(), id);
     term.tag == T_CONST || term.tag == T_INPUT
 }
 
@@ -1302,13 +1341,13 @@ fn check_rule(
     if step.len != arity || (arity < 2 && step.b1 != 0) || (arity < 3 && step.b2 != 0) {
         return E_INVALID_SUBSTITUTION;
     }
-    if !in_range(in terms, step.b0) {
+    if !in_range(in terms.as_slice(), step.b0) {
         return E_INVALID_TERM_INDEX;
     }
-    if arity >= 2 && !in_range(in terms, step.b1) {
+    if arity >= 2 && !in_range(in terms.as_slice(), step.b1) {
         return E_INVALID_TERM_INDEX;
     }
-    if arity >= 3 && !in_range(in terms, step.b2) {
+    if arity >= 3 && !in_range(in terms.as_slice(), step.b2) {
         return E_INVALID_TERM_INDEX;
     }
     let x = step.b0;
@@ -1318,11 +1357,11 @@ fn check_rule(
     if guarded {
         let erased = if rule == 16 { y } else { x };
         if step.has_guard {
-            let e = prior(in proofs, step.guard, index);
+            let e = prior(in proofs.as_slice(), step.guard, index);
             if e != 0 {
                 return e;
             }
-            let premise = proof_at(in proofs, step.guard);
+            let premise = proof_at(in proofs.as_slice(), step.guard);
             if !((premise.from == erased && total_leaf(in terms, premise.to))
                 || (premise.to == erased && total_leaf(in terms, premise.from)))
             {
@@ -1336,8 +1375,8 @@ fn check_rule(
     }
     let from = step.from;
     let to = step.to;
-    let source = term_at(in terms, from);
-    let target = term_at(in terms, to);
+    let source = term_at(in terms.as_slice(), from);
+    let target = term_at(in terms.as_slice(), to);
     let valid = if rule == 1
         || rule == 3
         || rule == 4
@@ -1401,7 +1440,7 @@ fn check_rule(
             && application(in terms, source.a, true, OP_ADD, x, y)
             && to == x
     } else {
-        let op_index = wrapping_sub(rule, 19) % 3;
+        let op_index = (rule -% 19) % 3;
         let op = if op_index == 0 {
             OP_ADD
         } else if op_index == 1 {
@@ -1409,8 +1448,8 @@ fn check_rule(
         } else {
             OP_MUL
         };
-        let x_term = term_at(in terms, x);
-        let y_term = term_at(in terms, y);
+        let x_term = term_at(in terms.as_slice(), x);
+        let y_term = term_at(in terms.as_slice(), y);
         if x_term.tag != T_CONST || y_term.tag != T_CONST || target.tag != T_CONST {
             return E_INVALID_RULE_INSTANCE;
         }
@@ -1421,11 +1460,11 @@ fn check_rule(
         let mut expected: i128 = 0;
         if wrapping {
             let raw = if op == OP_ADD {
-                wrapping_add(x_value, y_value)
+                x_value +% y_value
             } else if op == OP_SUB {
-                wrapping_sub(x_value, y_value)
+                x_value -% y_value
             } else {
-                wrapping_mul(x_value, y_value)
+                x_value *% y_value
             };
             expected = wrap(source.kind, raw);
             ok = true;
@@ -1476,7 +1515,7 @@ pub fn scratch_new() -> Scratch {
 // `verify_with_budget`: the certificate proves the source equal to the
 // candidate, under `budget` (continued from the producer).
 pub fn verify(
-    inout tree: Tree,
+    in tree: Tree,
     in ops: Ops,
     in types: ChunkSeq[TypeRow],
     source: u32,
@@ -1526,7 +1565,9 @@ pub fn verify(
     if e != 0 {
         return e;
     }
-    if !in_range(in cert.terms, cert.input) || !in_range(in cert.terms, cert.output) {
+    if !in_range(in cert.terms.as_slice(), cert.input)
+        || !in_range(in cert.terms.as_slice(), cert.output)
+    {
         return E_INVALID_TERM_INDEX;
     }
     let e = compare_input(
@@ -1544,12 +1585,14 @@ pub fn verify(
         if e != 0 {
             return e;
         }
-        let step = proof_at(in cert.proofs, wrapping_u32(index));
-        if !in_range(in cert.terms, step.from) || !in_range(in cert.terms, step.to) {
+        let step = proof_at(in cert.proofs.as_slice(), wrapping_u32(index));
+        if !in_range(in cert.terms.as_slice(), step.from)
+            || !in_range(in cert.terms.as_slice(), step.to)
+        {
             return E_INVALID_TERM_INDEX;
         }
-        let from = term_at(in cert.terms, step.from);
-        let to = term_at(in cert.terms, step.to);
+        let from = term_at(in cert.terms.as_slice(), step.from);
+        let to = term_at(in cert.terms.as_slice(), step.to);
         if step.tag == 0 {
             if !same_term(from, to) {
                 return E_INVALID_EQUALITY;
@@ -1566,42 +1609,42 @@ pub fn verify(
             if from.tag != to.tag || from.op != to.op {
                 return E_INVALID_EQUALITY;
             }
-            let e = prior(in cert.proofs, step.p0, index);
+            let e = prior(in cert.proofs.as_slice(), step.p0, index);
             if e != 0 {
                 return e;
             }
-            let first = proof_at(in cert.proofs, step.p0);
+            let first = proof_at(in cert.proofs.as_slice(), step.p0);
             if first.from != from.a || first.to != to.a {
                 return E_INVALID_EQUALITY;
             }
-            let e = prior(in cert.proofs, step.p1, index);
+            let e = prior(in cert.proofs.as_slice(), step.p1, index);
             if e != 0 {
                 return e;
             }
-            let second = proof_at(in cert.proofs, step.p1);
+            let second = proof_at(in cert.proofs.as_slice(), step.p1);
             if second.from != from.b || second.to != to.b {
                 return E_INVALID_EQUALITY;
             }
         } else if step.tag == 3 {
-            let e = prior(in cert.proofs, step.p0, index);
+            let e = prior(in cert.proofs.as_slice(), step.p0, index);
             if e != 0 {
                 return e;
             }
-            let first = proof_at(in cert.proofs, step.p0);
+            let first = proof_at(in cert.proofs.as_slice(), step.p0);
             if first.from != step.to || first.to != step.from {
                 return E_INVALID_EQUALITY;
             }
         } else {
-            let e = prior(in cert.proofs, step.p0, index);
+            let e = prior(in cert.proofs.as_slice(), step.p0, index);
             if e != 0 {
                 return e;
             }
-            let e = prior(in cert.proofs, step.p1, index);
+            let e = prior(in cert.proofs.as_slice(), step.p1, index);
             if e != 0 {
                 return e;
             }
-            let first = proof_at(in cert.proofs, step.p0);
-            let second = proof_at(in cert.proofs, step.p1);
+            let first = proof_at(in cert.proofs.as_slice(), step.p0);
+            let second = proof_at(in cert.proofs.as_slice(), step.p1);
             if first.from != step.from || second.to != step.to || first.to != second.from {
                 return E_INVALID_EQUALITY;
             }
@@ -1610,11 +1653,11 @@ pub fn verify(
     if widen_u64(cert.conclusion) >= cert.proofs.len() {
         return E_INVALID_PROOF_INDEX;
     }
-    let conclusion = proof_at(in cert.proofs, cert.conclusion);
+    let conclusion = proof_at(in cert.proofs.as_slice(), cert.conclusion);
     if conclusion.from != cert.input || conclusion.to != cert.output {
         return E_INVALID_EQUALITY;
     }
-    let shape = shape_at(in scratch.shapes, cert.output);
+    let shape = shape_at(in scratch.shapes.as_slice(), cert.output);
     let e = limit(shape.nodes, budget.max_output_nodes);
     if e != 0 {
         return e;

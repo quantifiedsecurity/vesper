@@ -22,8 +22,99 @@ mod vwasm;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::packages::{build_compiler_package_probe, write_probe};
-use support::{Compiler, fresh, repo, stage_a, with_large_stack};
+use support::{Compiler, fresh, repo, with_large_stack};
 use vwasm::{Outcome, build_runner, entry_export, vwasm_run};
+
+// Compile the same checkout once for this test process. Only the immutable
+// compiler and its symbol map are shared. PreparedComponent::run creates a
+// new store, guest instance and WASI context for each individual build.
+fn shared_stage_a() -> std::sync::Arc<Compiler> {
+    use std::sync::{Arc, OnceLock};
+    static STAGE: OnceLock<Arc<Compiler>> = OnceLock::new();
+    Arc::clone(STAGE.get_or_init(|| Arc::new(support::stage_a(&fresh("seed-runner-stage-a")))))
+}
+
+/// This graph has only one reachable block. The first pass records one edit
+/// per dead block. Later passes cross the compaction interval repeatedly,
+/// so the entire edit stream must survive reuse of its original storage.
+/// Run with cargo test -p vesper-stage2-gate --test seed_runner stage2_compacts_clif_between_passes.
+#[test]
+fn stage2_compacts_clif_between_passes() {
+    const STRESS_FUEL: u64 = 250_000_000_000;
+    // A 600,000-block graph with 480 passes retained 135,612,736 bytes on
+    // Wasm64 after compaction, versus 203,103,168 with two reserved arenas.
+    // Allow layout variation while detecting a return to the old footprint.
+    const MAX_RETAINED_BYTES: u64 = 160 * 1024 * 1024;
+    const SOURCE: &str = r#"use @vesper/native-clif-opt::{run_steps, STEP_REMOVE_UNREACHABLE};
+use @vesper/clif::codes::{E_REMOVE_BLOCK, E_END};
+use @vesper/check-data::util::{stage2_heap_mark};
+const BLOCKS: u64 = 600000;
+// Each pass allocates a fresh visited bitmap. Allocate over two 128 MiB
+// intervals after the initial edit stream so its storage is reused.
+const STEP_COUNT: u64 = 480;
+const WORD_BYTES: u64 = 8;
+const WORDS_PER_BLOCK: u64 = 4;
+const HEADER_WORDS: u64 = 9;
+const BLOCK_COUNT_WORD: u64 = 4;
+const LAYOUT_COUNT_WORD: u64 = 8;
+const EDIT_WORDS: u64 = 2;
+fn word(inout bytes: ChunkSeq[u8], n: u64) {
+    let offset = bytes.len();
+    bytes.resize(offset +% WORD_BYTES, 0);
+    let _ = bytes.try_write_u64_le(offset, n);
+}
+pub fn main() -> u64 {
+    let mut input = ChunkSeq::with_capacity[u8]((HEADER_WORDS +% (BLOCKS *% WORDS_PER_BLOCK)) *% WORD_BYTES);
+    for i in 0..HEADER_WORDS {
+        word(inout input, if i == BLOCK_COUNT_WORD || i == LAYOUT_COUNT_WORD { BLOCKS } else { 0 });
+    }
+    for i in 0..BLOCKS {
+        word(inout input, i);
+        word(inout input, 0);
+        word(inout input, 0);
+        word(inout input, 0);
+    }
+    let mut steps = ChunkSeq::new[u64]();
+    steps.resize(STEP_COUNT, STEP_REMOVE_UNREACHABLE);
+    let start = stage2_heap_mark();
+    let script = run_steps(in input.as_slice(), in steps.as_slice());
+    let retained = stage2_heap_mark() -% start;
+    let mut cursor: u64 = 0;
+    for i in 1..BLOCKS {
+        if script.try_get(cursor) != Option::Some(E_REMOVE_BLOCK)
+           || script.try_get(cursor +% 1) != Option::Some(i) {
+            return 0;
+        }
+        cursor = cursor +% EDIT_WORDS;
+    }
+    if script.try_get(cursor) != Option::Some(E_END) || script.len() != cursor +% 1 {
+        return 0;
+    }
+    retained
+}"#;
+    with_large_stack(|| {
+        let compiler = shared_stage_a();
+        let dir = fresh("compact-clif");
+        let manifest = support::packages::source_probe_manifest(
+            "compact-clif",
+            "@vesper/native-clif-opt",
+            "packages/vesper-native-clif-opt",
+            SOURCE,
+        );
+        write_probe(&dir.join("wrap"), &manifest, SOURCE);
+        let probe = build_compiler_package_probe(&compiler, &dir).unwrap();
+        let ctx = support::Ctx {
+            fuel: Some(STRESS_FUEL),
+            ..Default::default()
+        };
+        let retained = support::run(&probe, &ctx).unwrap();
+        assert_ne!(retained, 0, "compaction clobbered the edit stream");
+        assert!(
+            retained <= MAX_RETAINED_BYTES,
+            "optimizer retained {retained} bytes"
+        );
+    });
+}
 
 /// Wasmtime fuel of one corpus program.
 const FUEL: u64 = 20_000_000;
@@ -40,9 +131,11 @@ const REGION_FIXTURES: &[&str] = &[
     "aggregates.ves",
     "commit_reclaim.ves",
     "fault_bound.ves",
+    "fault_sequence.ves",
     "linear_take.ves",
     "nested_functions.ves",
     "recursion.ves",
+    "sequence.ves",
 ];
 
 // Keep this fixture local to the gate. Adding it to the shared corpus
@@ -111,7 +204,7 @@ fn eligible(src: &str) -> bool {
 fn stage2_checks_named_pattern_rests() {
     with_large_stack(|| {
         let dir = fresh("named-pattern-rests");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let copy_fields = "
 copy struct Cell[T] { value: T }
 copy enum Packet { Data { answer: u64, spare: Cell[u64] }, Empty }
@@ -202,7 +295,7 @@ fn main() -> u64 {
 fn stage2_wasm_resolves_scoped_models_and_derives() {
     with_large_stack(|| {
         let dir = fresh("wasm-trait-evidence");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 @derive(Eq)
 copy struct Point { n: u64 }
@@ -228,7 +321,7 @@ fn main() -> u64 {
 fn stage2_resolves_trait_and_model_names_in_their_modules() {
     with_large_stack(|| {
         let dir = fresh("trait-model-namespaces");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let package = dir.join("wrap");
         let source = r#"use self::left::{Point as LPoint, Score as LeftScore, Selected as LeftModel};
 use self::right as rhs;
@@ -288,7 +381,7 @@ impl Read for Point {
 fn stage2_requires_named_trait_evidence_at_cross_module_calls() {
     with_large_stack(|| {
         let dir = fresh("named-trait-dispatch");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let package = dir.join("wrap");
         let source = r#"
 use self::records::{Envelope};
@@ -402,7 +495,7 @@ pub fn skip_write[T: Sink](in value: T) {}
 fn stage2_wasm_uses_the_projected_integer_width() {
     with_large_stack(|| {
         let dir = fresh("wasm-associated-type-width");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 copy struct Point { n: u8 }
 trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
@@ -437,7 +530,7 @@ fn main() -> u64 {
 fn stage2_result_propagation_prefers_the_local_fail_handler() {
     with_large_stack(|| {
         let dir = fresh("local-fail-propagation");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn wide_handler() -> Result[u64, u8] {
     let value = handle Fail[u64] in {
@@ -496,7 +589,7 @@ fn main() -> u64 {
 fn stage2_option_try_returns_to_its_owner() {
     with_large_stack(|| {
         let dir = fresh("option-propagation");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn source(flag: bool) -> Option[u64] {
     if flag { Option::Some(41) } else { Option::None }
@@ -688,7 +781,7 @@ fn main() -> u64 { answer(Option::Some(1)).unwrap_or(0) }
 fn stage2_expands_transparent_type_aliases() {
     with_large_stack(|| {
         let dir = fresh("transparent-type-aliases");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 use self::types::Counts;
 type Answer = Counts[u64];
@@ -734,7 +827,7 @@ fn main() -> u64 {
 fn stage2_byte_strings_are_read_only() {
     with_large_stack(|| {
         let dir = fresh("wasm-byte-strings");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn first(in bytes: Slice[u8]) -> u8 {
     bytes[?0] ?? 0u8
@@ -804,7 +897,7 @@ fn main() -> u64 {
 fn stage2_checks_explicit_method_receiver_modes() {
     with_large_stack(|| {
         let dir = fresh("method-receiver-modes");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"linear struct Ticket { n: u64 }
 impl Ticket {
     fn bump(inout self, n: u64) { self.n = self.n +% n; }
@@ -870,7 +963,7 @@ fn main() -> u64 {
 fn stage2_checks_explicit_argument_modes() {
     with_large_stack(|| {
         let dir = fresh("argument-modes");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn read(value: u64) -> u64 { value }
 fn read_generic[T: copy](value: T) -> T { value }
@@ -1041,7 +1134,7 @@ fn main() -> u64 {
 fn stage2_checks_linear_handler_resumptions_on_each_path() {
     with_large_stack(|| {
         let dir = fresh("linear-handler-resumption");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 linear effect Ask { fn ask(flag: bool) -> u64; }
 effect Stop { fn stop() -> u64; }
@@ -1159,7 +1252,7 @@ fn main() -> u64 { probe(41) }
 fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
     with_large_stack(|| {
         let dir = fresh("call-sugar");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let package = dir.join("wrap");
         write_probe(
             &package,
@@ -1238,7 +1331,7 @@ fn main() -> u64 {
 fn stage2_runs_imported_catalog() {
     with_large_stack(|| {
         let dir = fresh("catalog");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let compile = |package: &str, source: &str| {
             let manifest = support::packages::source_probe_manifest(
                 "catalog",
@@ -1996,7 +2089,7 @@ pub fn main()->u64 {
 fn stage2_checks_independent_projection_modes() {
     with_large_stack(|| {
         let dir = fresh("projected-pass-modes");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 copy struct Limit { maximum: u64 }
 copy struct Budget { work: u64, cap: Limit }
@@ -2141,7 +2234,7 @@ fn main() -> u64 eff [Fail[RuntimeError]] {
 fn stage2_keeps_projected_loans_while_evaluating_arguments() {
     with_large_stack(|| {
         let dir = fresh("projected-argument-evaluation");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 copy struct Budget { work: u64, cap: u64 }
 fn update(b.{inout work}: Budget, delta: u64) -> u64 { b.work = b.work +% delta; b.work }
@@ -2229,7 +2322,7 @@ fn main() -> u64 { read(Item::Value(42)) }
 fn stage2_tracks_indexed_loans_while_evaluating_arguments() {
     with_large_stack(|| {
         let dir = fresh("slice-argument-loans");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn read(head: Slice[u64], n: u64) -> u64 { n +% head.len() }
 fn probe() -> u64 eff [Fail[RuntimeError]] {
@@ -2338,7 +2431,7 @@ fn main() -> u64 {
 fn stage2_reserves_lent_closure_capture_loans() {
     with_large_stack(|| {
         let dir = fresh("lent-closures");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn sum(inout n: u64, read: linear fn() -> u64) -> u64 {
     n = n +% read();
@@ -2382,7 +2475,7 @@ fn main() -> u64 {
 fn stage2_resolves_escaped_lower_names() {
     with_large_stack(|| {
         let dir = fresh("raw-identifiers");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 struct Record { r#out: u64 }
 fn r#sink(r#in: Record) -> u64 { r#in.r#out }
@@ -2419,7 +2512,7 @@ fn main() -> u64 { (pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1)
 fn stage2_checks_implicit_sequence_view_loans() {
     with_large_stack(|| {
         let dir = fresh("sequence-view-loans");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 struct Buffers { left: ChunkSeq[u8], right: ChunkSeq[u8] }
 fn read[T: copy](in bytes: Slice[T], inout other: ChunkSeq[u8]) -> u64 {
@@ -2499,10 +2592,690 @@ const REGION_CAPACITY_REFUSAL: &str =
     "E0002 35..36 region capacity must be between 1 byte and 1 GiB";
 
 #[test]
+fn stage2_region_seq_storage() {
+    with_large_stack(|| {
+        let dir = fresh("region-seq");
+        let compiler = shared_stage_a();
+        let fill = r#"
+            let mut a = r.seq[u32]();
+            a.push(10u32);
+            a.push(20u32);
+            a.push(30u32);
+            a.push(40u32);
+        "#;
+        for (name, capacity, body, expected) in [
+            ("tip", 32, "a.push(50u32); r.used()", Some(32)),
+            ("short", 31, "a.push(50u32); r.used()", None),
+            (
+                "exact",
+                24,
+                "a.reserve_exact(2); a.push(50u32); r.used()",
+                Some(24),
+            ),
+            (
+                "rollback",
+                23,
+                r#"
+                if a.try_reserve_exact(2) { 0u64 } else {
+                    a.reserve_exact(1);
+                    r.used() +% (a.try_get(3).unwrap_or(0u32) :> u64)
+                }"#,
+                Some(60),
+            ),
+            (
+                "reuse",
+                16,
+                "a.clear(); a.push(1u32); r.used() +% a.len()",
+                Some(17),
+            ),
+            (
+                "move",
+                64,
+                r#"
+                let mut b = r.seq[u32]();
+                b.reserve_exact(4);
+                a.push(50u32);
+                r.used() +% (a.try_get(1).unwrap_or(0u32) :> u64)"#,
+                Some(84),
+            ),
+            (
+                "non-tip-short",
+                63,
+                r#"
+                let mut b = r.seq[u32]();
+                b.reserve_exact(4);
+                a.push(50u32);
+                r.used()"#,
+                None,
+            ),
+        ] {
+            let source =
+                format!("fn main() -> u64 {{ region r(cap = {capacity}) {{ {fill} {body} }} }}");
+            let module = build(&compiler, &dir, name, &source)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let actual = support::run(&module, &support::Ctx::default());
+            match expected {
+                Some(value) => assert_eq!(actual.unwrap(), value, "{name}"),
+                None => assert!(actual.is_err(), "{name} should exhaust the region"),
+            }
+        }
+    });
+}
+
+#[test]
+fn stage2_region_seq_dependency_body_change() {
+    const CALL: &str = "ticket[r: Region]()";
+    const CLIENT: &str = r#"use @vesper-test/dep::{ticket};
+fn main() -> u64 {
+    region r(cap = 32) {
+        let work = r.seq[u32]();
+        ticket[r: Region]() +% work.len()
+    }
+}"#;
+    const READ: &str = "pub fn ticket[r: Region]() -> u64 eff [r: Region] { r.used() }";
+    const MARK: &str = "pub fn ticket[r: Region]() -> u64 eff [r: Region] { let m = r.checkpoint(); r.commit(sink m); r.used() }";
+    with_large_stack(|| {
+        let dir = fresh("region-seq-dep");
+        let compiler = shared_stage_a();
+        let dep = dir.join("dep");
+        let client = format!(
+            r#"{}
+[dependencies]
+"@vesper-test/dep" = {{ version = "^0.1", path = "../dep" }}
+"#,
+            manifest("client")
+        );
+        write_probe(&dir.join("wrap"), &client, CLIENT);
+        write_probe(&dep, &manifest("dep"), READ);
+        let check = || build_compiler_package_probe(&compiler, &dir);
+        let control = check().unwrap();
+        let source = dep.join("src/lib.ves");
+        std::fs::write(&source, MARK).unwrap();
+        let error = check().expect_err("body-only change introduced a checkpoint");
+        let start = CLIENT.find(CALL).unwrap();
+        let span = format!("bytes {start}..{}", start + CALL.len());
+        assert!(error.contains("E0796") && error.contains(&span), "{error}");
+        std::fs::write(&source, READ).unwrap();
+        assert!(
+            check().unwrap() == control,
+            "restored dependency changed the component"
+        );
+    });
+}
+
+#[test]
+fn stage2_region_seq_action_traces() {
+    // A small independent oracle. Each owner retains one initialized element,
+    // so the extra count is always relative to length one. Model storage as a
+    // log of ranges, including the dead ranges retained by a displacement.
+    use std::fmt::Write as _;
+
+    const OWNERS: [(&str, usize, u8); 2] = [("a", 1, 7), ("b", 4, 23)];
+    const REQUESTS: [usize; 5] = [0, 1, 2, 4, 7];
+    const STEPS: usize = 12;
+    const BUDGETS: [usize; 4] = [8, 23, 48, 97];
+
+    with_large_stack(|| {
+        let dir = fresh("region-seq-actions");
+        let compiler = shared_stage_a();
+        for (seed, limit) in BUDGETS.into_iter().enumerate() {
+            let mut source = format!("fn main() -> u64 {{ region r(cap = {limit}) {{\n");
+            let mut log = Vec::<(usize, usize)>::new();
+            let mut capacities = [1; OWNERS.len()];
+            let mut used = 0usize;
+            for (id, (owner, stride, value)) in OWNERS.into_iter().enumerate() {
+                let bits = stride * u8::BITS as usize;
+                writeln!(
+                    source,
+                    "let mut {owner} = r.seq[u{bits}](); {owner}.push({value}u{bits});"
+                )
+                .unwrap();
+                used = used.next_multiple_of(stride);
+                log.push((id, used));
+                used += stride;
+            }
+            for step in 0..STEPS {
+                let id = (step + seed) % OWNERS.len();
+                let (owner, stride, _) = OWNERS[id];
+                let extra = REQUESTS[(step + seed) % REQUESTS.len()];
+                let required = 1 + extra;
+                let (last, start) = *log.last().unwrap();
+                let offset = if last == id {
+                    start
+                } else {
+                    used.next_multiple_of(stride)
+                };
+                let end = offset + required * stride;
+                let grows = required > capacities[id];
+                let ok = !grows || end <= limit;
+                if ok && grows {
+                    if last != id {
+                        log.push((id, offset));
+                    }
+                    capacities[id] = required;
+                    used = end;
+                }
+                writeln!(source, "let ok{step} = {owner}.try_reserve_exact({extra});").unwrap();
+                writeln!(
+                    source,
+                    "if ok{step} != {ok} || r.used() != {used}u64 {{ return {}u64; }}",
+                    step + 1
+                )
+                .unwrap();
+                for (name, width, value) in OWNERS {
+                    let bits = width * u8::BITS as usize;
+                    writeln!(source, "if {name}.try_get(0).unwrap_or(0u{bits}) != {value}u{bits} {{ return {}u64; }}", step + 1).unwrap();
+                }
+            }
+            source.push_str("0u64 } }");
+            let name = format!("actions-{limit}");
+            let module = build(&compiler, &dir, &name, &source)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mismatch = support::run(&module, &support::Ctx::default()).unwrap();
+            assert_eq!(
+                mismatch, 0,
+                "{name}: first divergent step {mismatch}\n{source}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_region_seq_limits() {
+    // The record test creates one bounded byte buffer per iteration. Raise
+    // only its fuel budget. Its total physical storage stays below 256 MiB.
+    const RECORD_STRESS_FUEL: u64 = 2_000_000_000;
+    with_large_stack(|| {
+        let dir = fresh("region-seq-limits");
+        let compiler = shared_stage_a();
+        for (name, source, expected) in [
+            (
+                "physical",
+                r#"fn main() -> u64 {
+    region r(cap = 1073741824) {
+        let mut a = r.seq[u16]();
+        a.push(23u16);
+        if a.try_reserve_exact(536870911) { 0u64 } else {
+            a.push(42u16);
+            r.used() +% (a.try_get(0).unwrap_or(0u16) :> u64)
+        }
+    }
+}"#,
+                27,
+            ),
+            (
+                "many",
+                r#"fn main() -> u64 {
+    region r(cap = 4096) {
+        let mut a = r.seq[u8]();
+        for i in 0..4096u64 {
+            a.reserve_exact(1);
+            a.push(i as% u8);
+        }
+        r.used() +% (a.try_get(4095).unwrap_or(0u8) :> u64)
+    }
+}"#,
+                4351,
+            ),
+            (
+                "interleaved",
+                r#"fn main() -> u64 {
+    region r(cap = 64) {
+        let mut a = r.seq[u32]();
+        a.reserve(4);
+        a.push(9u32);
+        let mut b = r.seq[u32]();
+        b.reserve_exact(4);
+        b.push(11u32);
+        let v = b.as_slice();
+        a.reserve(4);
+        r.used() +% (a.try_get(0).unwrap_or(0u32) :> u64) +% (v.try_get(0).unwrap_or(0u32) :> u64)
+    }
+}"#,
+                84,
+            ),
+            (
+                "records",
+                r#"fn main() -> u64 {
+    region r(cap = 1048577) {
+        for i in 0..1048576u64 {
+            let mut a = r.seq[u8]();
+            a.push(i as% u8);
+        }
+        let mut b = r.seq[u8]();
+        if b.try_reserve_exact(1) { 0u64 } else { r.used() }
+    }
+}"#,
+                1048576,
+            ),
+            (
+                "zoverflow",
+                r#"fn main() -> u64 {
+    region r(cap = 1) {
+        let mut a = r.seq[Unit]();
+        a.push(());
+        if a.try_reserve_exact(4294967295) { 0u64 } else { r.used() +% a.len() }
+    }
+}"#,
+                1,
+            ),
+            (
+                "rollback",
+                r#"fn main() -> u64 {
+    region r(cap = 8) {
+        let mut a = r.seq[u32]();
+        a.push(23u32);
+        if a.try_reserve_exact(18446744073709551615u64) { 0u64 } else {
+            a.push(42u32);
+            r.used() +% (a.try_get(0).unwrap_or(0u32) :> u64)
+        }
+    }
+}"#,
+                31,
+            ),
+        ] {
+            let ctx = support::Ctx {
+                fuel: (name == "records").then_some(RECORD_STRESS_FUEL),
+                ..Default::default()
+            };
+            let narrow = build(&compiler, &dir, name, source)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                support::run(&narrow, &ctx).unwrap(),
+                expected,
+                "wasm32 {name}"
+            );
+            // Packed u16 elements occupy one word each in the Wasm buffer.
+            // This request exceeds the wasm32 address space without ever
+            // committing that memory. A wide heap could satisfy it. Avoid
+            // an actual multi-GiB commitment on CI.
+            if name == "physical" {
+                continue;
+            }
+            let wide = compiler
+                .build_wide(
+                    &dir,
+                    &["/out/wrap", "/out/wide.wasm"],
+                    &dir.join("wide.wasm"),
+                )
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                support::run(&wide, &ctx).unwrap(),
+                expected,
+                "memory64 {name}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_region_seq_rejections() {
+    with_large_stack(|| {
+        let dir = fresh("region-seq-rejections");
+        let compiler = shared_stage_a();
+        build(
+            &compiler,
+            &dir,
+            "region-seq-independent",
+            "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let w = a.seq[u32](); region b { mark[b: Region]() } } }",
+        )
+        .expect("a checkpoint on a distinct region must remain legal");
+        for (name, source) in [
+            (
+                "region-seq-read-callback",
+                "fn main() -> u64 { region a { let m = a.checkpoint(); a.commit(sink m); let w = a.seq[u32](); let f = || {w.len()}; f() } }",
+            ),
+            (
+                "region-seq-read-alias",
+                "fn main() -> u64 { region a { let m = a.checkpoint(); a.commit(sink m); let w = a.seq[u32](); let f = || {a.used()}; let g = f; g() } }",
+            ),
+            (
+                "region-seq-deferred",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let f = || {let m = a.checkpoint(); a.commit(sink m); 0u64 }; 0u64 } }",
+            ),
+            (
+                "region-seq-branded-closure",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let f: fn() -> u64 eff [a: Region] = || { w.len() }; f() } }",
+            ),
+            (
+                "region-seq-unrelated-callback",
+                "fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; region b { let w = b.seq[u32](); (if true { cb } else { cb })() } } }",
+            ),
+            (
+                "region-seq-temporary-after-checkpoint",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let pair = (mark[a: Region](), a.seq[u32]()); 0u64 } }",
+            ),
+            (
+                "region-seq-pruned-helper",
+                "fn read[r: Region](in w: RegionSeq[r, u32]) -> u64 { w.len() } fn unused() -> u64 { region a { let w = a.seq[u32](); read[a: Region](in w) } } fn main() -> u64 { 0u64 }",
+            ),
+            (
+                "region-seq-annotation",
+                "fn main() -> u64 { region a { let mut w: RegionSeq[a,u64] = a.seq[u64](); w.push(2u64); w.len() } }",
+            ),
+            (
+                "region-seq-shadow",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let w = a.seq[u32](); region a { mark[a: Region]() } } }",
+            ),
+            (
+                "region-seq-drop",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let _ = w; let m = a.checkpoint(); a.commit(sink m); 1u64 } }",
+            ),
+            (
+                "region-seq-movedrop",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let moved = w; let _ = moved; let m = a.checkpoint(); a.commit(sink m); 1u64 } }",
+            ),
+            (
+                "region-seq-mark2",
+                "fn main() -> u64 { region a { let m = a.checkpoint(); let n = m; a.commit(sink n); let w = a.seq[u32](); w.len() } }",
+            ),
+            (
+                "region-seq-cbread2",
+                "fn main() -> u64 { region a { let f = || { a.used() }; let m = a.checkpoint(); a.commit(sink m); let w = a.seq[u32](); f() } }",
+            ),
+        ] {
+            build(&compiler, &dir, name, source).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        for (name, source, code) in [
+            (
+                "region-seq-discardagg",
+                "fn main() -> u64 { let f = region a { let both = (a.seq[u32](),0u64); || {let _ = both; 1u64} }; f() }",
+                "E0791",
+            ),
+            (
+                "region-seq-discardnested",
+                "fn main() -> u64 { let f = region a { let w = a.seq[u32](); || { let f = || {let _ = w; 1u64}; f() } }; f() }",
+                "E0791",
+            ),
+            (
+                "region-seq-escapebox",
+                "fn main() -> u64 { let f = region a { let w = a.seq[u32](); Box::new(w) }; 1u64 }",
+                "E0791",
+            ),
+            (
+                "region-seq-annheap",
+                "fn main() -> u64 { region a { let w:ChunkSeq[u32] = a.seq[u32](); w.len() } }",
+                "E0403",
+            ),
+            (
+                "region-seq-crossseq",
+                "fn main() -> u64 { region a { region b { let w:RegionSeq[a,u32] = b.seq[u32](); w.len() } } }",
+                "E0792",
+            ),
+            (
+                "region-seq-badlate",
+                "fn update[r: Region](inout w: RegionSeq[r, u32]) { w.push(1u32); } fn main() -> u64 { region a { region b { let mut w = a.seq[u32](); update[b:Region](inout w); w.len() } } }",
+                "E0792",
+            ),
+            (
+                "region-seq-annotationwidth",
+                "fn main() -> u64 { region a { let mut w: RegionSeq[a,u32] = a.seq[u64](); w.push(2u32); w.len() } }",
+                "E0403",
+            ),
+            (
+                "region-seq-alignment",
+                "fn main() -> u64 { region a { let w = a.seq[VVec[Sve2, u8]](); w.len() } }",
+                "E0798",
+            ),
+            (
+                "region-seq-invoked",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let f = || {let m = a.checkpoint(); a.commit(sink m); 0u64 }; f() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-checkpoint-alias",
+                "fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); let alias = cb; alias() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-dyn-box-generic",
+                "trait Shape { fn area(in self) -> u64; } struct Wrap[T: mod affine] { x:T } impl[T: mod affine] Shape for Wrap[T] { fn area(in self) -> u64 {1u64} } fn main() -> u64 { region a { let w = a.seq[u32](); let b: Box[dyn Shape] = Box::new[dyn Shape](Wrap { x:w }); b.area() } }",
+                "E0791",
+            ),
+            (
+                "region-seq-dyn-argument",
+                "trait Shape { fn area(in self) -> u64; } fn use_it(in obj:dyn Shape) -> u64 { obj.area() } fn main() -> u64 { region a { let w = a.seq[u32](); use_it(in w) } }",
+                "E0791",
+            ),
+            (
+                "region-seq-function-erasure",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let f: fn() -> u64 = || { w.len() }; f() } }",
+                "E0791",
+            ),
+            (
+                "region-seq-argument-erasure",
+                "fn read(in f:fn() -> u64) -> u64 { f() } fn main() -> u64 { region a { let w = a.seq[u32](); let f = || { w.len() }; read(in f) } }",
+                "E0791",
+            ),
+            (
+                "region-seq-closure-row",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let f = || -> u64 eff [] { w.len() }; f() } }",
+                "E0791",
+            ),
+            (
+                "region-seq-nested-capture",
+                "fn main() -> u64 { let g = region a {let w = a.seq[u32](); let cb = || { w.len() }; || { let _ = cb; 0u64 } }; g() }",
+                "E0791",
+            ),
+            (
+                "region-seq-closure-call",
+                "fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); (|| { let m = a.checkpoint(); a.commit(sink m); 0u64 })() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-conditional-call",
+                "fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); (if true { cb } else { cb })() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-field-call",
+                "struct Hold[T] { cb:T } fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); let h = Hold {cb:cb}; (h.cb)() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-conditional-construction",
+                "fn main() -> u64 { region a { let cb = || { let z = a.seq[u32](); z.len() }; let m = a.checkpoint(); let z = (if true { cb } else { cb })(); a.commit(sink m); z } }",
+                "E0796",
+            ),
+            (
+                "region-seq-branded-call",
+                "fn main() -> u64 { region a { let cb: fn() -> u64 eff [a: Region] = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); cb() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-shadow-call",
+                "fn cb() -> u64 { 0u64 } fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); cb() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-forwarded-call",
+                "fn call[r: Region](in f:fn() -> u64 eff [r:Region]) -> u64 { f() } fn main() -> u64 { region a { let cb = || { let m = a.checkpoint(); a.commit(sink m); 0u64 }; let w = a.seq[u32](); call[a:Region](in cb) } }",
+                "E0796",
+            ),
+            (
+                "region-seq-temporary-before-checkpoint",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let pair = (a.seq[u32](), mark[a: Region]()); 0u64 } }",
+                "E0796",
+            ),
+            (
+                "region-seq-tuple",
+                "fn main() -> u64 { region a { let both = (a.seq[u32](),0u64); let m = a.checkpoint(); a.commit(sink m); 1u64 } }",
+                "E0796",
+            ),
+            (
+                "region-seq-tuplehelper",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let both = (a.seq[u32](),0u64); mark[a: Region]() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-caller",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let w = a.seq[u32](); let f = || mark[a: Region](); f() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-movemark",
+                "fn main() -> u64 { region a { let w = a.seq[u32](); let moved = w; let m = a.checkpoint(); a.commit(sink m); moved.len() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-callback",
+                "fn main() -> u64 { region a { let f = || { let m = a.checkpoint(); a.commit(sink m); 1u64 }; let w = a.seq[u32](); f() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-callback2",
+                "fn main() -> u64 { region a { let f = || { let w = a.seq[u32](); w.len() }; let m = a.checkpoint(); let result = f(); a.commit(sink m); result } }",
+                "E0796",
+            ),
+            (
+                "region-seq-mark1",
+                "fn main() -> u64 { region a { let m = a.checkpoint(); let n = m; let w = a.seq[u32](); a.commit(sink n); w.len() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-pruned-conflict",
+                "fn mark[r: Region](in w: RegionSeq[r, u32]) -> u64 { let m = r.checkpoint(); r.commit(sink m); w.len() } fn main() -> u64 { 0u64 }",
+                "E0796",
+            ),
+            (
+                "region-seq-param2",
+                "fn mark[r: Region](in w: RegionSeq[r, u32]) -> u64 { let m = r.checkpoint(); r.commit(sink m); w.len() } fn main() -> u64 { region a { mark[a: Region](in a.seq[u32]()) } }",
+                "E0796",
+            ),
+            (
+                "region-seq-badarith",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); w.reserve_exact(true); w.len() } }",
+                "E0200",
+            ),
+            (
+                "region-seq-nogenerics",
+                "fn main() -> u64 { region r { let w = r.seq(); w.len() } }",
+                "E0790",
+            ),
+            (
+                "region-seq-unknown",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); w.resize(8, 4u32); w.len() } }",
+                "E0790",
+            ),
+            (
+                "region-seq-wrong",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); let mut q = r.seq[u64](); q.push(6u64); w.extend(in q.as_slice()); w.len() } }",
+                "E0403",
+            ),
+            (
+                "region-seq-viewhelper",
+                "fn update[r: Region](inout w: RegionSeq[r, u32]) { w.push(1u32); } fn main() -> u64 { region r { let mut w = r.seq[u32](); let view = w.as_slice(); update[r: Region](inout w); view.len() } }",
+                "E1531",
+            ),
+            (
+                "region-seq-viewmove",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); let view = w.as_slice(); let moved = w; view.len() } }",
+                "E1531",
+            ),
+            (
+                "region-seq-badtype",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); w.push(true); w.len() } }",
+                "E0200",
+            ),
+            (
+                "region-seq-badwidth",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); w.push(1u64); w.len() } }",
+                "E0200",
+            ),
+            (
+                "region-seq-asheap",
+                "fn store(inout w: ChunkSeq[u32]) { w.push(42u32); } fn main() -> u64 { region r { let mut w = r.seq[u32](); store(inout w); w.len() } }",
+                "E0403",
+            ),
+            (
+                "region-seq-longer",
+                "fn main() -> u64 { region r { region a { let mut w = r.seq[RegionRef[a, u64]](); w.push(a.ref(42u64)); w.len() } } }",
+                "E0403",
+            ),
+            (
+                "region-seq-bound",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); let s = w.as_slice(); w.push(1u32); s.len() } }",
+                "E1531",
+            ),
+            (
+                "region-seq-frozen",
+                "fn main() -> u64 { region r { let w = r.seq[u32](); w.push(42u32); w.len() } }",
+                "E0313",
+            ),
+            (
+                "region-seq-mutborrow",
+                "fn bad[r: Region](in w: RegionSeq[r, u32]) { w.push(1u32); } fn main() -> u64 { region r { let w = r.seq[u32](); bad[r: Region](in w); w.len() } }",
+                "E0307",
+            ),
+            (
+                "region-seq-callee",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn main() -> u64 { region a { let w = a.seq[u32](); mark[a: Region]() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-callee2",
+                "fn alloc[r: Region]() -> u64 { let w = r.seq[u32](); w.len() } fn main() -> u64 { region a { let m = a.checkpoint(); let n = alloc[a: Region](); a.commit(sink m); n } }",
+                "E0796",
+            ),
+            (
+                "region-seq-recur",
+                "fn mark[r: Region]() -> u64 { let m = r.checkpoint(); r.commit(sink m); 0u64 } fn recurse[r: Region](x:bool) -> u64 { if x { recurse[r: Region](false) } else { mark[r: Region]() } }
+fn main() -> u64 { region a { let w = a.seq[u32](); recurse[a: Region](true) } }",
+                "E0796",
+            ),
+            (
+                "region-seq-copy",
+                "fn main() -> u64 { region r { let w = r.seq[ChunkSeq[u32]](); w.len() } }",
+                "E0793",
+            ),
+            (
+                "region-seq-ret",
+                "fn main() -> u64 { let w = region r { r.seq[u32]() }; w.len() }",
+                "E0791",
+            ),
+            (
+                "region-seq-capture",
+                "fn main() -> u64 { let f = region r { let w = r.seq[u32](); || w.len() }; f() }",
+                "E0791",
+            ),
+            (
+                "region-seq-discard",
+                "fn main() -> u64 { let f = region r { let w = r.seq[u32](); || { let _ = w; 0u64 } }; f() }",
+                "E0791",
+            ),
+            (
+                "region-seq-move",
+                "fn main() -> u64 { region r { let w = r.seq[u32](); let x = w; w.len() } }",
+                "E0303",
+            ),
+            (
+                "region-seq-before",
+                "fn main() -> u64 { region r { let w = r.seq[u32](); let m = r.checkpoint(); r.rewind(sink m); w.len() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-after",
+                "fn main() -> u64 { region r { let m = r.checkpoint(); let w = r.seq[u32](); r.commit(sink m); w.len() } }",
+                "E0796",
+            ),
+            (
+                "region-seq-self",
+                "fn main() -> u64 { region r { let mut w = r.seq[u32](); w.extend_from_slice(in w.as_slice()); w.len() } }",
+                "E0301",
+            ),
+        ] {
+            let error =
+                build(&compiler, &dir, name, source).expect_err("invalid region sequence accepted");
+            assert!(error.contains(code), "{name} expected {code}, got {error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_dereferences_region_boxes() {
     with_large_stack(|| {
         let dir = fresh("region-deref");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn read(b: RegionBox[r, u64]) -> u64 eff [r: Region] { *b }
 fn main() -> u64 {
@@ -2583,7 +3356,7 @@ fn main() -> u64 {
 fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
     with_large_stack(|| {
         let dir = fresh("region-runtime");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         // The same sources and results are mandatory in tests/regions_backends.rs.
         let source = |name: &str| {
             std::fs::read_to_string(repo().join("tests/regions").join(format!("{name}.ves")))
@@ -2603,6 +3376,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "growth",
             "consumed",
             "nested_take",
+            "sequence_rewind",
             "reuse",
             "wide",
             "churn",
@@ -2789,7 +3563,7 @@ fn main() -> u64 {
 fn stage2_resolves_named_array_type_lengths() {
     with_large_stack(|| {
         let dir = fresh("symbolic-array-lengths");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 use self::dimensions::WIDTH;
 enum Size: u64 { Rows = 1 }
@@ -2878,7 +3652,7 @@ fn main() -> u64 {
 fn stage2_executes_wide_integer_surface_operators() {
     with_large_stack(|| {
         let dir = fresh("wide-integer-operators");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 fn unsigned(a: u128, b: u128) -> (u128, u128, u128) { (a +| b, a -| b, a *| b) }
 fn signed(a: i128, b: i128) -> (i128, i128, i128) { (a +| b, a -| b, a *| b) }
@@ -2919,7 +3693,7 @@ fn main() -> u64 {
 fn stage2_matches_inclusive_integer_ranges() {
     with_large_stack(|| {
         let dir = fresh("range-patterns");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 const LOW: i64 = -4;
 const HIGH: i64 = 1 + 2;
@@ -2994,7 +3768,7 @@ fn main() -> u64 {
 fn stage2_calls_an_indexed_callable() {
     with_large_stack(|| {
         let dir = fresh("indexed-callable");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 const SELECT: u64 = 1;
 fn main() -> u64 {
@@ -3040,7 +3814,7 @@ fn main() -> u64 {
 fn stage2_folds_constant_dependencies_across_modules() {
     with_large_stack(|| {
         let dir = fresh("constant-dependencies");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let package = dir.join("wrap");
         write_probe(
             &package,
@@ -3178,7 +3952,7 @@ fn main() -> u64 {
 fn stage2_validates_constant_initializers() {
     with_large_stack(|| {
         let dir = fresh("constant-initializers");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let aggregate = r#"
 copy struct Answer { words: (u64, u64) }
 const PART: u64 = { let n: u64 = 20; n };
@@ -3215,7 +3989,7 @@ fn main() -> u64 { 42 }
 fn stage2_reads_aggregate_constants_from_static_data() {
     with_large_stack(|| {
         let dir = fresh("static-aggregate-constants");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 copy struct Board { row: [u64; 2], low: i64 }
 const ALIAS: Board = SOURCE;
@@ -3359,7 +4133,7 @@ fn main() -> u64 {
 fn stage2_shares_nested_or_pattern_arms() {
     with_large_stack(|| {
         let dir = fresh("nested-or-patterns");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"
 enum Shade { Light, Dark }
 fn classify(x: Option[(Shade, u64, u64)]) -> u64 {
@@ -3426,7 +4200,7 @@ fn main() -> u64 { classify(Option::Some((Shade::Dark, 1, 42))) }
 fn stage2_updates_structs_in_source_order() {
     with_large_stack(|| {
         let dir = fresh("struct-updates");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let order = r#"
 copy struct Cell[T: copy] { first: T, second: T }
 fn take_next(inout tick: u8) -> u8 {
@@ -3488,7 +4262,7 @@ fn main() -> u64 {
 fn stage2_falls_through_failed_match_guards() {
     with_large_stack(|| {
         let dir = fresh("match-guards");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let linear = r#"
 linear struct Ticket { value: u64 }
 fn inspect(in ticket: Ticket) -> u64 {
@@ -3570,7 +4344,7 @@ fn main() -> u64 {
 fn stage2_distinguishes_negation_and_integer_complement() {
     with_large_stack(|| {
         let dir = fresh("prefix-complement");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let wasm = build(
             &compiler,
             &dir,
@@ -3608,7 +4382,7 @@ fn stage2_distinguishes_negation_and_integer_complement() {
 fn stage2_routes_multi_effect_handler_clauses() {
     with_large_stack(|| {
         let dir = fresh("multi-effect-handler");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let source = r#"copy enum LeftError { Hit }
 copy enum RightError { Hit }
 fn choose(code: u64) -> u64 {
@@ -3668,7 +4442,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
         let runner = build_runner(&dir);
-        let a = stage_a(&dir);
+        let a = shared_stage_a();
         let engine = vwasm::core_engine();
         let export = entry_export();
         let region_dir = repo().join("tests/fixtures/regions");
@@ -4023,7 +4797,7 @@ fn stage1_front_end_runs_under_vwasm() {
         let root = repo();
         let dir = fresh("vwasm-stage1");
         let runner = build_runner(&dir);
-        let a = stage_a(&dir);
+        let a = shared_stage_a();
         let read_lf = |p: &std::path::Path| -> String {
             std::fs::read_to_string(p).unwrap().replace("\r\n", "\n")
         };
@@ -4200,7 +4974,7 @@ const SPLIT_BOUND_SPELLINGS: [(&str, &str, &str); 5] = [
 fn stage2_accepts_slice_arguments_split_at_a_shared_bound() {
     with_large_stack(|| {
         let dir = fresh("split-shared-bound");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         let mut failures = vec![];
         for (name, first, second) in SPLIT_BOUND_SPELLINGS {
             let source = format!(
@@ -4234,7 +5008,7 @@ const OVERLAPPING_BOUND_SPELLINGS: [(&str, &str, &str); 3] = [
 fn stage2_refuses_overlapping_slice_arguments_with_constant_bounds() {
     with_large_stack(|| {
         let dir = fresh("overlap-const-bound");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         for (name, first, second) in OVERLAPPING_BOUND_SPELLINGS {
             let source = format!(
                 "const MID: u64 = 4;

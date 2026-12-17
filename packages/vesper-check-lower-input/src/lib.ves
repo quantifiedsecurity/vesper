@@ -51,6 +51,7 @@ use @vesper/ast::contracts::{
     elaborate as elaborate_contracts, ensure_emit_effect, has_contracts, needs_emit_effect,
     problem_code, problem_message
 };
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::lower::{lower_source, source_may_name_upper};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{
@@ -249,22 +250,17 @@ fn status(code: u64) -> ChunkSeq[u64] {
     r#out
 }
 
-fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+fn word_at(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
 }
 
 // Little-endian bytes of `words` from index `from`.
 fn le_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    let mut r#out = ChunkSeq::with_capacity[u8](words.len() *% WORD_BYTES);
     for i in from..words.len() {
-        let v = word_at(in words, i);
+        let v = word_at(in words.as_slice(), i);
         for b in 0..WORD_BYTES {
-            r#out.push(wrapping_u8(
-                wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
-            ));
+            r#out.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(b) *% BYTE_BITS) & BYTE_MASK));
         }
     }
     r#out
@@ -332,7 +328,7 @@ pub fn run_lowering_pact(in m: InjectedModule) -> Option[RunLowering] {
     let mut code = PRODUCED;
     let mut t = typed_injected(in m, inout code)?;
     let input = lower_typed(inout t);
-    if input.element_views || input.views.len() != 0 {
+    if input.element_views || !input.views.is_empty() {
         return Option::None;
     }
     Option::Some(RunLowering { words: input.words, calls: input.calls })
@@ -459,7 +455,7 @@ fn typed_pact_lowering(in m: InjectedModule, inout code: u64) -> Option[Typed] {
     } else {
         lowering_typing_input_words_of(in m.text.as_str(), in m.module)
     };
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
     }
@@ -495,15 +491,14 @@ pub fn optimizer_types_pact(in m: InjectedModule) -> Option[OptimizerTypes] {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
-    let mut scratch = String::new();
-    let ast = ast_clone_in_heap(in m.module, inout scratch);
+    let ast = ast_clone_in_heap(in m.module);
     optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
 }
 
 // A handled operation can lack an ordinary call-result span. A monomorphic
 // operation has a single declared result, even across suspension. Generic
 // calls still need the instantiated type from the expression table.
-fn annotate_operation_results(in ck: Ck, inout ast: Ast) {
+fn annotate_operation_results(inout ck: Ck, inout ast: Ast) {
     for i in 0..ast.stmts.len() {
         let mut st = match ast.stmts.at(i) {
             Option::Some(st) => st,
@@ -533,7 +528,7 @@ fn annotate_operation_results(in ck: Ck, inout ast: Ast) {
         if sig.generic_count != 0 {
             continue;
         }
-        let spelled = ast_type(in ck.ctx, inout ast, sig.result);
+        let spelled = ast_type(inout ck.ctx, inout ast, sig.result);
         if spelled != none() {
             st.ty = spelled;
             let _ = ast.stmts.set(idx_from_raw[StmtNode](wrapping_u32(i)), st);
@@ -543,17 +538,21 @@ fn annotate_operation_results(in ck: Ck, inout ast: Ast) {
 
 fn lean_lower_words_typed(inout t: Typed) -> ChunkSeq[u64] {
     let lower = lower_typed(inout t);
-    if word_at(in lower.words, 0) != PRODUCED {
+    if word_at(in lower.words.as_slice(), 0) != PRODUCED {
         return lower.words;
     }
     let mut r#out = lower.words;
-    let call_section = calls_words(in t.ck.calls, in t.ck.call_vars);
+    let call_section = calls_words(
+        in t.ck.calls,
+        in t.ck.call_vars,
+        inout t.ck.ctx.types.work.words
+    );
     r#out.extend(in call_section.as_slice());
     r#out
 }
 
 fn emit_ir_words_of(sink input: LowerInput) -> ChunkSeq[u64] {
-    if word_at(in input.words, 0) != PRODUCED {
+    if word_at(in input.words.as_slice(), 0) != PRODUCED {
         return input.words;
     }
     if input.extras {
@@ -683,7 +682,7 @@ fn typed_for_lowering(
         return typed_lowering_of(in source, in a, inout code);
     }
     let typing = verification_typing_input_words(in source);
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
     }
@@ -752,6 +751,12 @@ fn lint_module_in(
     } else {
         parsed
     };
+    // Keep the checker, lowered functions and lint facts on the same
+    // desugared module, including nested Option propagation.
+    let a = match option_try_module(in source, in a) {
+        Option::Some(rewritten) => rewritten,
+        Option::None => a,
+    };
     let (checked, option) = lint_world_kind(
         in source,
         in a,
@@ -761,7 +766,7 @@ fn lint_module_in(
         inout code
     )?;
     let mut world = checked;
-    let (module, facts) = facts_with_prelude(sink a, sink option, inout world);
+    let (module, facts) = facts_with_prelude(sink a, in option, in world);
     Option::Some((module, world, facts))
 }
 
@@ -781,7 +786,7 @@ fn lint_world_kind(
     let after = if order_only {
         0
     } else {
-        wrapping_add(lint_last_function_end(in a), 1)
+        lint_last_function_end(in a) +% 1
     };
     let world = lint_world_from_typed(inout t, native_regions, after, inout code)?;
     Option::Some((world, t.w.s.option))
@@ -867,12 +872,14 @@ fn lint_world_from_typed(
         return Option::None;
     }
     let l = lowered_world_from(inout t, false, false, after, native_regions, inout code)?;
-    Option::Some(LintWorld {
-        l: l,
-        private_effects: ChunkSeq::new[u32](),
-        calls: copy_seq(in t.ck.calls),
-        call_vars: copy_seq(in t.ck.call_vars)
-    })
+    Option::Some(
+        self::lint_input::indexed_world(
+            sink l,
+            0,
+            sink copy_seq(in t.ck.calls),
+            sink copy_seq(in t.ck.call_vars)
+        )
+    )
 }
 
 // What the editor tools read of a module the Vesper checker accepts
@@ -912,8 +919,7 @@ pub fn editor_lens_of(in source: Str, in a: Ast, inout code: u64) -> Option[Edit
 // world checks after errors decline (`error_world_rows`): a tensor program, a
 // collection diagnostic, a skipped function or a type left unknown.
 fn prepare_contracts_and_emit(in a: Ast) -> Option[Ast] {
-    let mut scratch = String::new();
-    let mut prepared = ast_clone_in_heap(in a, inout scratch);
+    let mut prepared = ast_clone_in_heap(in a);
     if needs_emit_effect(in prepared) {
         ensure_emit_effect(inout prepared);
     }
@@ -956,7 +962,7 @@ fn editor_lens_partial_prepared(in source: Str, in a: Ast, inout code: u64) -> O
         },
     }
     let typing = typing_input_words_of(in source, in a);
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
     }
@@ -992,7 +998,7 @@ pub fn editor_hover_of(in source: Str, in a: Ast, inout code: u64) -> Option[Edi
     let t = typed_of(in source, in a, inout code)?;
     let lens = editor_lens_words(in t.ck);
     let rows = editor_hover_rows(in t.ck);
-    Option::Some(EditorHover { lens: lens, ctx: t.ck.ctx, rows: rows })
+    Option::Some(EditorHover { lens, ctx: t.ck.ctx, rows })
 }
 
 // The type nodes the editor profile's metadata gate counts over the module
@@ -1023,8 +1029,7 @@ pub fn editor_chroma_facts(in source: Str, in a: Ast, inout code: u64) -> Option
     // ran; the typed world declines it as an elaboration, so type the module
     // without the flag (it changes no expression type, only the tensor
     // prelude's effects `check::check` adds to the world: `wire`).
-    let mut scratch = String::new();
-    let mut plain = ast_clone_in_heap(in a, inout scratch);
+    let mut plain = ast_clone_in_heap(in a);
     let mut wire = false;
     for k in 0..plain.adts.len() {
         match plain.adts.at(k) {
@@ -1222,7 +1227,7 @@ fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed
 // The typed module `a`, or the module its struct updates desugar to.
 fn typed_with_updates(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
     let t = typed_of(in source, in a, inout code)?;
-    if t.ck.struct_updates.len() == 0 {
+    if t.ck.struct_updates.is_empty() {
         return Option::Some(t);
     }
     match struct_update_lowering_module(in source, in a) {
@@ -1297,7 +1302,7 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
     } else {
         typing_input_words_of(in source, in a)
     };
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
     }
@@ -1363,16 +1368,25 @@ fn typed_from(
 // Reuse the diagnostic pass's ownership walk for functions where a rewind
 // needs that distinction. Never lower a deferred site without a proof.
 fn checked_rewinds(inout ck: Ck) -> bool {
-    if ck.pending_rewinds.len() == 0 {
+    let mut user = take_vector[u8](inout ck.work.bytes);
+    let mut checked = take_vector[bool](inout ck.work.flags);
+    let checked = checked_rewinds_with_buffers(inout ck, inout user, inout checked);
+    return_vector[u8](inout ck.work.bytes, sink user);
+    return_vector[bool](inout ck.work.flags, sink checked);
+    checked
+}
+
+fn checked_rewinds_with_buffers(
+    inout ck: Ck,
+    inout user: ChunkSeq[u8],
+    inout checked: ChunkSeq[bool]
+) -> bool {
+    if ck.pending_rewinds.is_empty() {
         return true;
     }
-    let mut user = ChunkSeq::new[u8]();
-    for _i in 0..ck.params.len() {
-        user.push(1);
-    }
+    user.resize(ck.params.len(), 1);
     let spans = row_spans(in ck, ROW_FUNCTION);
     let operations = failing_operations(in ck);
-    let mut checked = ChunkSeq::new[bool]();
     for _i in 0..span_count(in spans) {
         checked.push(false);
     }
@@ -1391,7 +1405,7 @@ fn checked_rewinds(inout ck: Ck) -> bool {
                 let rows = ck.r#out.len();
                 let ok = linear_proof(inout ck, in user, in operations, lo, hi, inout findings);
                 ck.r#out.truncate(rows);
-                if !ok || findings.len() != 0 {
+                if !ok || !findings.is_empty() {
                     return false;
                 }
                 let _ = checked.try_set(k, true);
@@ -1418,7 +1432,7 @@ fn typed_from_in(
     in answer_texts: ChunkSeq[u8],
     inout code: u64
 ) -> Option[Typed] {
-    if w.c.diags.len() != 0 {
+    if !w.c.diags.is_empty() {
         code = DECLINED_COLLECT;
         return Option::None;
     }
@@ -1460,12 +1474,12 @@ fn typed_from_in(
         code = DECLINED_EARLY_TRY;
         return Option::None;
     }
-    if ck.option_tries.len() != 0 {
+    if !ck.option_tries.is_empty() {
         code = DECLINED_OPTION_TRY;
         return Option::None;
     }
     set_world_rows(inout ck.ctx, in rows);
-    Option::Some(Typed { w: w, ck: ck, checked: rows.checked })
+    Option::Some(Typed { w, ck, checked: rows.checked })
 }
 
 fn lower_input(in source: Str) -> LowerInput {
@@ -1483,8 +1497,8 @@ fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
 }
 
 // `lower_input` of a typed world.
-fn lower_typed(inout t: Typed) -> LowerInput {
-    if t.ck.struct_updates.len() != 0 {
+fn lower_typed(inout t.{ck, checked, w}: Typed) -> LowerInput {
+    if !t.ck.struct_updates.is_empty() {
         return declined(DECLINED_STRUCT_UPDATE);
     }
     let facts = closure_facts(inout t.ck);
@@ -1514,7 +1528,7 @@ fn lower_typed(inout t: Typed) -> LowerInput {
         words: r#out,
         element_views: section.element_views,
         extras: section.extras,
-        calls: calls_words(in t.ck.calls, in t.ck.call_vars),
+        calls: calls_words(in t.ck.calls, in t.ck.call_vars, inout t.ck.ctx.types.work.words),
         views: copy_seq[u64](in t.ck.views)
     }
 }
@@ -1523,7 +1537,7 @@ fn lower_typed(inout t: Typed) -> LowerInput {
 // tests/common/fip_words.rs over the checked world, as mutant `mutant`
 // rewrites it): `PRODUCED`, the context core typing ends with, then the
 // fip task section (fip.ves), or a decline code.
-fn fip_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
+fn fip_stream(inout t.{ck.ctx, checked, w}: Typed, mutant: u64) -> ChunkSeq[u64] {
     fip_stream_in(inout t.ck.ctx, in t.w, t.checked, mutant)
 }
 
@@ -1545,7 +1559,7 @@ fn fip_stream_in(inout ctx: Ctx, in w: Collected, checked: u64, mutant: u64) -> 
 
 // `fip_check` of the stream of `t`'s world as written, run in a scratch copy
 // of the context whose garbage the heap reset frees (see `effects_check`).
-fn fip_checked(inout t: Typed) -> ChunkSeq[u64] {
+fn fip_checked(inout t.{checked, ck.ctx, w}: Typed) -> ChunkSeq[u64] {
     let base = stage2_heap_mark();
     if base == NO_HEAP_MARK {
         return fip_check(in fip_stream(inout t, fip_as_written()));
@@ -1572,7 +1586,7 @@ pub fn fip_input_words(in source: Str) -> ChunkSeq[u64] {
 // diagnostics as `check_fip` packs them (`pack_text`), or the stream's
 // decline code.
 fn fip_check(in input: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let first = word_at(in input, 0);
+    let first = word_at(in input.as_slice(), 0);
     if first != PRODUCED {
         return status(first);
     }
@@ -1616,7 +1630,7 @@ pub fn fip_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
 // typing ends with (its world as the mutant rewrites it), then the lane 9
 // world section (regions.ves), or a decline code. The task reads no
 // bodies, so a world core typing checked cleanly needs no body count.
-fn regions_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
+fn regions_stream(inout t.{ck.ctx, w}: Typed, mutant: u64) -> ChunkSeq[u64] {
     regions_stream_in(inout t.ck.ctx, in t.w, mutant)
 }
 
@@ -1666,7 +1680,7 @@ fn region_rows_in(inout ctx: Ctx, in w: Collected, in bodies: StrBodies) -> Regi
     let regions = regions_stream_in(inout ctx, in w, regions_as_written());
     let first = word_at(in regions, 0);
     if first != PRODUCED {
-        return RegionRows { first: first, world: no_world() };
+        return RegionRows { first, world: no_world() };
     }
     let world_bytes = le_bytes(in regions, 1);
     RegionRows { first: PRODUCED, world: post_world_bytes(in world_bytes.as_slice(), in bodies) }
@@ -1674,7 +1688,7 @@ fn region_rows_in(inout ctx: Ctx, in w: Collected, in bodies: StrBodies) -> Regi
 
 // `region_rows_in` over a scratch copy of the context: the stream, its bytes
 // and the checks' garbage are freed by the heap reset, only the rows stay.
-fn region_rows(inout t: Typed, in bodies: StrBodies) -> RegionRows {
+fn region_rows(inout t.{ck.ctx, w}: Typed, in bodies: StrBodies) -> RegionRows {
     let base = stage2_heap_mark();
     if base == NO_HEAP_MARK {
         return region_rows_in(inout t.ck.ctx, in t.w, in bodies);
@@ -1709,7 +1723,7 @@ pub fn regions_input_words(in source: Str) -> ChunkSeq[u64] {
 // over a regions input stream: `PRODUCED` then the diagnostics as
 // `regions_seqs_world` packs them, or the stream's decline code.
 fn regions_check(in input: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let first = word_at(in input, 0);
+    let first = word_at(in input.as_slice(), 0);
     if first != PRODUCED {
         return status(first);
     }
@@ -1763,6 +1777,29 @@ fn atomics_stream(
     in program: Program,
     lowered: bool
 ) -> ChunkSeq[u64] {
+    let mut ir = take_vector[u64](inout ctx.types.work.words);
+    let checked = atomics_stream_with_buffers(
+        inout ctx,
+        in w,
+        checked,
+        mutant,
+        in program,
+        lowered,
+        inout ir
+    );
+    return_vector[u64](inout ctx.types.work.words, sink ir);
+    checked
+}
+
+fn atomics_stream_with_buffers(
+    inout ctx: Ctx,
+    in w: Collected,
+    checked: u64,
+    mutant: u64,
+    in program: Program,
+    lowered: bool,
+    inout ir: ChunkSeq[u64]
+) -> ChunkSeq[u64] {
     let section = atomics_section(inout ctx, in w, mutant);
     if section.shape {
         return status(DECLINED_ATOMICS_SHAPE);
@@ -1770,7 +1807,6 @@ fn atomics_stream(
     if section.bodies != checked {
         return status(DECLINED_UNCHECKED);
     }
-    let mut ir = ChunkSeq::new[u64]();
     if lowered && mutant <= atomics_cell() {
         if !ir_section(inout ctx, in program, mutant == atomics_cell(), inout ir) {
             return status(DECLINED_VALUE_ORDER);
@@ -1809,7 +1845,7 @@ fn lowered_world_from(
     native_regions: bool,
     inout code: u64
 ) -> Option[L] {
-    if t.ck.struct_updates.len() != 0 {
+    if !t.ck.struct_updates.is_empty() {
         code = DECLINED_STRUCT_UPDATE;
         return Option::None;
     }
@@ -1863,7 +1899,7 @@ fn lower_input_world(
     native_regions: bool,
     inout code: u64
 ) -> Option[L] {
-    let first = word_at(in lowering.words, 0);
+    let first = word_at(in lowering.words.as_slice(), 0);
     if first != PRODUCED {
         code = first;
         return Option::None;
@@ -1932,7 +1968,7 @@ pub fn atomics_input_words(in source: Str) -> ChunkSeq[u64] {
 // diagnostics of `check_world` and `check_program`), or the stream's
 // decline code.
 fn atomics_check(in input: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let first = word_at(in input, 0);
+    let first = word_at(in input.as_slice(), 0);
     if first != PRODUCED {
         return status(first);
     }
@@ -1956,7 +1992,7 @@ pub fn atomics_from_source(in source: Str) -> ChunkSeq[u64] {
 fn put_answer(inout r#out: ChunkSeq[u64], in answer: ChunkSeq[u64]) -> u64 {
     r#out.push(answer.len());
     r#out.extend(in answer.as_slice());
-    word_at(in answer, 0)
+    word_at(in answer.as_slice(), 0)
 }
 
 // `atomics_from_source` of the world as written and of the differential's
@@ -2049,7 +2085,7 @@ fn lower_and_check(in source: Str, with_program: bool, check_local_returns: bool
 // passes omitted by Place IR's uniform pass word.
 fn check_lowered(inout t: Typed, with_program: bool, check_local_returns: bool) -> ChunkSeq[u64] {
     let lowering = lower_typed(inout t);
-    let first = word_at(in lowering.words, 0);
+    let first = word_at(in lowering.words.as_slice(), 0);
     if first != PRODUCED {
         return status(first);
     }
@@ -2067,12 +2103,14 @@ fn check_lowered(inout t: Typed, with_program: bool, check_local_returns: bool) 
     lower_all(inout l);
     let mut r#out = status(PRODUCED);
     if with_program {
-        let mut program = ChunkSeq::new[u64]();
-        put_program(in l.program, in l.ctx.types, in l.ctx.names, inout program);
-        program.push(l.lowered);
-        program.push(l.skipped);
-        r#out.push(program.len());
-        r#out.extend(in program.as_slice());
+        let size_at = r#out.len();
+        r#out.push(0);
+        let start = r#out.len();
+        put_program(in l.program, in l.ctx.types, in l.ctx.names, inout r#out);
+        r#out.push(l.lowered);
+        r#out.push(l.skipped);
+        let size = r#out.len() -% start;
+        let _ = r#out.try_set(size_at, size);
     }
     let modes = match read_modes(inout t.ck, in t.w.s.module, in l) {
         Option::Some(modes) => modes,
@@ -2158,7 +2196,7 @@ pub fn lower_check_words(in source: Str) -> ChunkSeq[u64] {
 // @vesper/check-effects' input from a typed world (`encode_world` of
 // tests/common/effects_words.rs): `PRODUCED`, the context core typing ends
 // with, then the task section (effects.ves), or a decline code.
-fn effects_stream(inout t: Typed) -> ChunkSeq[u64] {
+fn effects_stream(inout t.{ck.ctx, ck.call_vars, ck.calls, w}: Typed) -> ChunkSeq[u64] {
     effects_stream_in(inout t.ck.ctx, in t.w, in t.ck.calls, in t.ck.call_vars)
 }
 
@@ -2180,7 +2218,7 @@ fn effects_stream_in(
 // `capability_effects::check_world` of a typed world: `PRODUCED` then the
 // diagnostics as `check_effects_bytes` packs them (`pack_text` of
 // `write_bin`), or the stream's decline code.
-fn effects_check(inout t: Typed) -> ChunkSeq[u64] {
+fn effects_check(inout t.{ck.call_vars, ck.calls, ck.ctx, w}: Typed) -> ChunkSeq[u64] {
     let base = stage2_heap_mark();
     if base == NO_HEAP_MARK {
         let input = effects_stream(inout t);
@@ -2278,7 +2316,7 @@ fn isa_lacks_body(in text: Slice[u8]) -> bool {
                 return false;
             }
             let b = text.try_get(at).unwrap_or(0);
-            at = wrapping_add(at, 1);
+            at = at +% 1;
             if b == ISA_LINE_END {
                 break;
             }
@@ -2288,7 +2326,7 @@ fn isa_lacks_body(in text: Slice[u8]) -> bool {
 
 fn starts_with_at(in text: Slice[u8], at: u64, in prefix: Slice[u8]) -> bool {
     for i in 0..prefix.len() {
-        if text.try_get(wrapping_add(at, i)) != prefix.try_get(i) {
+        if text.try_get(at +% i) != prefix.try_get(i) {
             return false;
         }
     }
@@ -2328,8 +2366,8 @@ fn post_declined_code(code: u64) -> CheckedFields {
 // The bytes of a `pack_text` answer at `words[from..]`: its byte
 // length, then the text.
 fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
-    let n = word_at(in words, from);
-    let all = le_bytes(in words, wrapping_add(from, 1));
+    let n = word_at(in words.as_slice(), from);
+    let all = le_bytes(in words, from +% 1);
     let mut r#out = ChunkSeq::new[u8]();
     r#out.extend(in all[0..n]);
     r#out
@@ -2430,7 +2468,7 @@ fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
     } else {
         checked_typing_input_words_of(in m.text.as_str(), in m.module)
     };
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
     }
@@ -2504,7 +2542,7 @@ fn atomics_plain_in(inout ctx: Ctx, in w: Collected, checked: u64) -> AtomicsRow
     let first = word_at(in atomics, 0);
     if first != PRODUCED {
         return AtomicsRows {
-            first: first,
+            first,
             split: AtomicsSplit { world: ChunkSeq::new[u8](), program: ChunkSeq::new[u8]() }
         };
     }
@@ -2514,7 +2552,7 @@ fn atomics_plain_in(inout ctx: Ctx, in w: Collected, checked: u64) -> AtomicsRow
 
 // The atomics rules of a world without the atomic prelude, over a scratch
 // copy of the context whose garbage the heap reset frees (see `region_rows`).
-fn atomics_plain(inout t: Typed) -> AtomicsRows {
+fn atomics_plain(inout t.{ck.ctx, checked, w}: Typed) -> AtomicsRows {
     let base = stage2_heap_mark();
     if base == NO_HEAP_MARK {
         return atomics_plain_in(inout t.ck.ctx, in t.w, t.checked);
@@ -2541,8 +2579,8 @@ fn read_atomics(in words: ChunkSeq[u64]) -> AtomicsSplit {
     let top = stage2_heap_mark();
     let world = copy_seq(in rows.world);
     let program = copy_seq(in rows.program);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if top < base || need > wrapping_sub(top, base) {
+    let need = stage2_heap_mark() -% top;
+    if top < base || need > (top -% base) {
         return rows;
     }
     stage2_heap_reset(base);
@@ -2561,25 +2599,40 @@ fn post_checks_typed(
     sink typed: Typed,
     injected: bool
 ) -> CheckedFields {
+    let mut retry = false;
+    post_checks_graph(in source, in a, in original, sink typed, injected, inout retry)
+}
+
+fn post_checks_graph(
+    in source: Str,
+    in a: Ast,
+    in original: Ast,
+    sink typed: Typed,
+    injected: bool,
+    inout retry: bool
+) -> CheckedFields {
     let mut t = typed;
     let mut code = PRODUCED;
     let mut post = post_new();
     let effects = effects_check(inout t);
-    let effects_first = word_at(in effects, 0);
+    let effects_first = word_at(in effects.as_slice(), 0);
     if effects_first != PRODUCED {
         return post_declined_code(effects_first);
     }
     let effects_bytes = packed_bytes(in effects, 1);
     post.add_bin(in effects_bytes.as_slice());
     if mentions_vector(in source) {
-        let mut body_ids = ChunkSeq::new[u32]();
+        let mut body_ids = take_vector[u32](inout t.ck.work.ids);
         let walk = match isa_input(inout t.ck.ctx, in t.w, inout body_ids) {
             Option::Some(input) => input,
-            Option::None => return post_declined(REASON_VECTOR_ADTS),
+            Option::None => {
+                return_vector[u32](inout t.ck.work.ids, sink body_ids);
+                return post_declined(REASON_VECTOR_ADTS);
+            },
         };
-        let mut scratch = String::new();
-        let mut tree = ast_clone_in_heap(in t.w.s.module, inout scratch);
+        let mut tree = ast_clone_in_heap(in t.w.s.module);
         let text = isa_text_of(in walk.as_slice(), inout tree, in body_ids);
+        return_vector[u32](inout t.ck.work.ids, sink body_ids);
         if isa_lacks_body(in text.as_slice()) {
             return post_declined(REASON_VECTOR);
         }
@@ -2623,7 +2676,9 @@ fn post_checks_typed(
         // `regions::check_world`, then `fip::check_world`: both run while
         // there are no diagnostics yet. The region rule follows only the
         // `rewind` call, which the source must name.
-        if region_active(in t.w.c, in t.w.s) && mentions_any(in source, REWIND_WORDS) {
+        if region_active(in t.w.c, in t.w.s)
+            && (mentions_any(in source, REWIND_WORDS) || mentions_any(in source, CHECKPOINT_WORDS))
+        {
             let mut l = match lowered_world(inout t, false, false, inout code) {
                 Option::Some(l) => l,
                 Option::None => return post_declined_code(code),
@@ -2637,6 +2692,9 @@ fn post_checks_typed(
         let fip = fip_checked(inout t);
         let fip_first = word_at(in fip, 0);
         if fip_first != PRODUCED {
+            // No prior diagnostics. The compiler can lower a handler
+            // whose captures the limited closure pass cannot model.
+            retry = post.len() == 0 && fip_first == DECLINED_FOREIGN;
             return post_declined_code(fip_first);
         }
         let fip_text = packed_bytes(in fip, 1);
@@ -2645,8 +2703,9 @@ fn post_checks_typed(
     const_diagnostics(inout t.ck.ctx, in t.w, inout post);
     if post.len() == 0 {
         let checked = check_lowered(inout t, false, false);
-        let ir_first = word_at(in checked, 0);
+        let ir_first = word_at(in checked.as_slice(), 0);
         if ir_first != PRODUCED {
+            retry = ir_first == DECLINED_FOREIGN;
             return post_declined_code(ir_first);
         }
         post.add_ir_words(in checked, 1);
@@ -2681,7 +2740,7 @@ fn post_checks_typed(
                 },
             }
         }
-        match telemetry_rows(in t.ck, in original) {
+        match telemetry_rows(inout t.ck, in original) {
             Option::Some(rows) => post.add_diags(in merge_diags(in trace, in rows)),
             Option::None => return post_declined(REASON_TRACE),
         }
@@ -2689,7 +2748,7 @@ fn post_checks_typed(
     // `check::check` adds the E0110 of each `use` import last: imports resolve
     // only through the package loader.
     let uses = use_spans(in original);
-    if injected && uses.len() != 0 {
+    if injected && !uses.is_empty() {
         return post_declined(REASON_USE_INJECTED);
     }
     let mut i: u64 = 0;
@@ -2697,11 +2756,11 @@ fn post_checks_typed(
         post.add_plain(
             USE_OUTSIDE_PACKAGE,
             USE_MESSAGE.as_bytes(),
-            word_at(in uses, i),
-            word_at(in uses, wrapping_add(i, 1)),
+            word_at(in uses.as_slice(), i),
+            word_at(in uses.as_slice(), i +% 1),
             USE_HELP
         );
-        i = wrapping_add(i, USE_SPAN_WORDS);
+        i = i +% USE_SPAN_WORDS;
     }
     let (count, bytes) = post.fields();
     CheckedFields::Fields(count, bytes)
@@ -2721,7 +2780,7 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
     }
     let mut code = PRODUCED;
     let typing = typing_input_words_of(in source, in a);
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         return post_declined_code(DECLINED_WORLD);
     }
     let w = checked_collected_of(in a);
@@ -2743,7 +2802,7 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
     };
     let mut post = post_new();
     let regions = regions_stream(inout t, regions_as_written());
-    let first = word_at(in regions, 0);
+    let first = word_at(in regions.as_slice(), 0);
     if first != PRODUCED {
         return post_declined_code(first);
     }
@@ -2764,7 +2823,7 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
         in empty,
         false
     );
-    let atomics_first = word_at(in atomics, 0);
+    let atomics_first = word_at(in atomics.as_slice(), 0);
     if atomics_first != PRODUCED {
         return post_declined_code(atomics_first);
     }
@@ -2799,7 +2858,7 @@ fn graph_member_rows(in a: Ast, sink fields: CheckedFields, inout retry: bool) -
     match fields {
         CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
         CheckedFields::Fields(count, bytes) => {
-            let total = wrapping_add(count, more);
+            let total = count +% more;
             let mut joined = ChunkSeq::new[u8]();
             put_count(inout joined, total);
             let kept = bytes.as_slice();
@@ -2824,16 +2883,16 @@ fn may_have_untyped_enum(in source: Str) -> bool {
         if b.try_get(i) != Option::Some(COLON_BYTE) {
             continue;
         }
-        let mut j = wrapping_add(i, 1);
+        let mut j = i +% 1;
         loop {
             match b.try_get(j) {
                 Option::Some(c) => {
                     if c == SPACE_BYTE || c == TAB_BYTE || c == NEWLINE_BYTE {
-                        j = wrapping_add(j, 1);
+                        j = j +% 1;
                         continue;
                     }
                     if c == UNDERSCORE_BYTE {
-                        match b.try_get(wrapping_add(j, 1)) {
+                        match b.try_get(j +% 1) {
                             Option::Some(n) => {
                                 if !is_identifier_byte(n) {
                                     return true;
@@ -2884,7 +2943,7 @@ pub fn completed(in source: Str, sink deferred: DeferredFields) -> CheckedFields
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
-            world_after(in source, in a, count, sink bytes, sink why)
+            world_after(in source, in a, count, in bytes, sink why)
         },
         DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
     }
@@ -2895,7 +2954,7 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
     let fields = match checked_fields_of_deferred(in source, in a) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
-            world_after(in source, in a, count, sink bytes, sink why)
+            world_after(in source, in a, count, in bytes, sink why)
         },
         DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
     };
@@ -2981,7 +3040,7 @@ fn probe_output(in source: Str, in reason: ChunkSeq[u8]) -> bool {
 pub fn checked_all(in source: Str) -> CheckedFields {
     let (deferred, found) = checked_markers_deferred(in source);
     // A generator's lowered glue is generated code: its calls need no marker.
-    let markers = if found.len() != 0 && has_generator(in lower_source(in source).ast) {
+    let markers = if !found.is_empty() && has_generator(in lower_source(in source).ast) {
         ChunkSeq::new[u64]()
     } else {
         found
@@ -3001,7 +3060,7 @@ pub fn checked_all(in source: Str) -> CheckedFields {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
-            world_after(in source, in a, count, sink bytes, sink why)
+            world_after(in source, in a, count, in bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
@@ -3045,7 +3104,7 @@ fn graph_before_markers(
     inout retry: bool
 ) -> CheckedFields {
     let (deferred, found) = checked_markers_for_graph(in source, in a, inout retry);
-    markers = if found.len() != 0 && has_generator(in a) {
+    markers = if !found.is_empty() && has_generator(in a) {
         ChunkSeq::new[u64]()
     } else {
         found
@@ -3063,11 +3122,11 @@ fn graph_before_markers(
         },
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
-            world_after(in source, in a, count, sink bytes, sink why)
+            world_after(in source, in a, count, in bytes, sink why)
         },
-        DeferredFields::CleanModule(m) => post_checks_module(sink m),
+        DeferredFields::CleanModule(m) => post_module_for_graph(sink m, inout retry),
     };
-    if markers.len() != 0 {
+    if !markers.is_empty() {
         retry = false;
     }
     graph_member_rows(in a, sink fields, inout retry)
@@ -3077,6 +3136,11 @@ fn graph_before_markers(
 // whose spans are not the source's (pass 2's instances, the tensor lowering)
 // is not relocated here: only a clean answer is carried over.
 pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
+    let mut retry = false;
+    post_module_for_graph(sink module, inout retry)
+}
+
+fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> CheckedFields {
     let mut m = module;
     let lowered_generators = without_generated_bodies(inout m.module);
     let mut code = PRODUCED;
@@ -3084,7 +3148,14 @@ pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
         Option::Some(t) => t,
         Option::None => return post_declined_code(code),
     };
-    match post_checks_typed(in m.text.as_str(), in m.module, in m.original, sink t, m.injected) {
+    match post_checks_graph(
+        in m.text.as_str(),
+        in m.module,
+        in m.original,
+        sink t,
+        m.injected,
+        inout retry
+    ) {
         CheckedFields::Fields(count, bytes) => {
             if count != 0 && m.second {
                 return post_declined(REASON_MONOMORPHIZED);
@@ -3111,7 +3182,7 @@ pub fn world_after(
     in source: Str,
     in a: Ast,
     count: u64,
-    sink bytes: ChunkSeq[u8],
+    in bytes: ChunkSeq[u8],
     sink why: ChunkSeq[u8]
 ) -> CheckedFields {
     match error_world_rows(in source, in a) {
@@ -3119,11 +3190,11 @@ pub fn world_after(
             // The front end wrote the E0110 of each `use` import among its
             // rows; Rust adds them after every other row, these checks' too.
             let imports = use_spans(in a);
-            if more != 0 && imports.len() != 0 {
+            if more != 0 && !imports.is_empty() {
                 return CheckedFields::Declined(why);
             }
             // Each byte string starts with its count (a u64 LE).
-            let total = wrapping_add(count, more);
+            let total = count +% more;
             let mut joined = ChunkSeq::new[u8]();
             put_count(inout joined, total);
             let kept = bytes.as_slice();
@@ -3211,7 +3282,7 @@ pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
 // itself. Always collect, type and lower the resulting module from scratch.
 pub fn lowered_option_source(in source: Str, inout code: u64) -> Option[L] {
     let input = lower_source(in source);
-    if input.p.d.code.len() != 0 || input.desync != 0 {
+    if !input.p.d.code.is_empty() || input.desync != 0 {
         code = DECLINED_WORLD;
         return Option::None;
     }
@@ -3251,7 +3322,7 @@ pub fn lower_preflight(
     inout code: u64,
     inout calls: ChunkSeq[u64]
 ) -> Option[L] {
-    if t.ck.struct_updates.len() == 0 {
+    if t.ck.struct_updates.is_empty() {
         if let Destinations::OutAbsent = destinations(in a) {
             return finish_with_calls(inout t, false, inout code, inout calls);
         }
@@ -3324,7 +3395,7 @@ fn finish_with_calls(
     if wasm_views {
         mark_element_views(inout l, in t.ck.views);
     }
-    let section = calls_words(in t.ck.calls, in t.ck.call_vars);
+    let section = calls_words(in t.ck.calls, in t.ck.call_vars, inout t.ck.ctx.types.work.words);
     calls.extend(in section.as_slice());
     Option::Some(l)
 }
@@ -3406,7 +3477,7 @@ pub struct OptimizerTypes {
     inferred: ChunkSeq[u64]
 }
 
-fn code_of(inout ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
+fn code_of(in ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
     let node = ctx.types.node(ty);
     if node.kind == TyKind::Lit {
         return CODE_INT_LITERAL;
@@ -3428,7 +3499,7 @@ fn code_of(inout ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
 }
 
 // A list of `words` in the AST's pool; list 0 is the empty one.
-fn ast_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
+fn ast_list(inout ast.{lists, pool}: Ast, in words: Slice[u32]) -> u32 {
     let n = words.len();
     if n == 0 {
         return 0;
@@ -3440,13 +3511,13 @@ fn ast_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
             Option::None => {}
         }
     }
-    let list = ast.lists.alloc(ListRef { first: first, len: wrapping_u32(n) });
+    let list = ast.lists.alloc(ListRef { first, len: wrapping_u32(n) });
     list.raw()
 }
 
 // The AST name spelled like checker symbol `sym`, or `none()` for a symbol
 // that is not UTF-8.
-fn ast_name(in ctx: Ctx, inout ast: Ast, sym: u32) -> u32 {
+fn ast_name(in ctx: Ctx, inout ast.{names}: Ast, sym: u32) -> u32 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     ctx.names.write(sym, inout text);
     match String::from_utf8(in text.as_slice()) {
@@ -3458,14 +3529,28 @@ fn ast_name(in ctx: Ctx, inout ast: Ast, sym: u32) -> u32 {
 // The AST effects of checker row `row_id` (the instances with their labels
 // and arguments, and the tail), or `none()` for a row with a type the AST
 // cannot spell.
-fn ast_effects(in ctx: Ctx, inout ast: Ast, row_id: u32) -> u32 {
+fn ast_effects(inout ctx: Ctx, inout ast: Ast, row_id: u32) -> u32 {
+    let mut ids = take_vector[u32](inout ctx.types.work.ids);
+    let mut args = take_vector[u32](inout ctx.types.work.ids);
+    let checked = ast_effects_with_buffers(inout ctx, inout ast, row_id, inout ids, inout args);
+    return_vector[u32](inout ctx.types.work.ids, sink ids);
+    return_vector[u32](inout ctx.types.work.ids, sink args);
+    checked
+}
+
+fn ast_effects_with_buffers(
+    inout ctx: Ctx,
+    inout ast: Ast,
+    row_id: u32,
+    inout ids: ChunkSeq[u32],
+    inout args: ChunkSeq[u32]
+) -> u32 {
     let row = ctx.types.row(row_id);
-    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..widen_u64(row.n) {
-        let eff = ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
+        let eff = ctx.types.effect_at(widen_u64(row.a) +% i);
         let mut label = none();
         if eff.label != 0 {
-            label = ast_name(in ctx, inout ast, wrapping_sub(eff.label, 1));
+            label = ast_name(in ctx, inout ast, eff.label -% 1);
             if label == none() {
                 return none();
             }
@@ -3474,47 +3559,63 @@ fn ast_effects(in ctx: Ctx, inout ast: Ast, row_id: u32) -> u32 {
         if name == none() {
             return none();
         }
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.clear();
         for j in 0..widen_u64(eff.n) {
-            let item = ctx.types.items.try_get(wrapping_add(widen_u64(eff.a), j)).unwrap_or(none());
-            let arg = ast_type(in ctx, inout ast, item);
+            let item = ctx.types.items.try_get(widen_u64(eff.a) +% j).unwrap_or(none());
+            let arg = ast_type(inout ctx, inout ast, item);
             if arg == none() {
                 return none();
             }
             args.push(arg);
         }
-        let args_list = ast_list(inout ast, in args);
-        let id = ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args_list });
+        let args_list = ast_list(inout ast, in args.as_slice());
+        let id = ast.effect_nodes.alloc(EffectNode { label, name, args: args_list });
         ids.push(id.raw());
     }
-    let instances = ast_list(inout ast, in ids);
+    let instances = ast_list(inout ast, in ids.as_slice());
     let mut tail = none();
     if row.tail != 0 {
-        tail = ast_name(in ctx, inout ast, wrapping_sub(row.tail, 1));
+        tail = ast_name(in ctx, inout ast, row.tail -% 1);
         if tail == none() {
             return none();
         }
     }
-    ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+    ast.effects.alloc(EffectsNode { instances, tail }).raw()
 }
 
 // The AST type of checker type `ty`, or `none()` for one the optimizer's
 // `let` annotations do not write yet (literals, inferred).
-fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
+fn ast_type(inout ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
+    let mut words = take_vector[u32](inout ctx.types.work.ids);
+    let mut args = take_vector[u32](inout ctx.types.work.ids);
+    let checked = ast_type_with_buffers(inout ctx, inout ast, ty, inout words, inout args);
+    return_vector[u32](inout ctx.types.work.ids, sink words);
+    return_vector[u32](inout ctx.types.work.ids, sink args);
+    checked
+}
+
+fn ast_type_with_buffers(
+    inout ctx: Ctx,
+    inout ast: Ast,
+    ty: u32,
+    inout words: ChunkSeq[u32],
+    inout args: ChunkSeq[u32]
+) -> u32 {
     let node = ctx.types.node(ty);
     if node.kind == TyKind::Fn {
-        let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        words.clear();
         for i in 0..widen_u64(node.n) {
-            let param = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
+            let item = ctx.types.arg(ty, i);
+            let param = ast_type(inout ctx, inout ast, item);
             if param == none() {
                 return none();
             }
             words.push(wrapping_u32(widen_u64(ctx.types.param_pass(ty, i))));
             words.push(param);
         }
-        let params = ast_list(inout ast, in words);
-        let result = ast_type(in ctx, inout ast, node.r);
-        let effects = ast_effects(in ctx, inout ast, node.r2);
+        let params = ast_list(inout ast, in words.as_slice());
+        let result = ast_type(inout ctx, inout ast, node.r);
+        let effects = ast_effects(inout ctx, inout ast, node.r2);
         if result == none() || effects == none() {
             return none();
         }
@@ -3528,7 +3629,7 @@ fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
         return id.raw();
     }
     if node.kind == TyKind::Row {
-        let effects = ast_effects(in ctx, inout ast, node.r2);
+        let effects = ast_effects(inout ctx, inout ast, node.r2);
         if effects == none() {
             return none();
         }
@@ -3538,15 +3639,15 @@ fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
     }
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..widen_u64(node.n) {
-        let arg = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
+        let item = ctx.types.arg(ty, i);
+        let arg = ast_type(inout ctx, inout ast, item);
         if arg == none() {
             return none();
         }
         args.push(arg);
     }
-    let list = ast_list(inout ast, in args);
+    let list = ast_list(inout ast, in args.as_slice());
     if node.kind == TyKind::Tuple {
         let id = ast.types.alloc(TypeNode { kind: AST_TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 });
         return id.raw();
@@ -3599,7 +3700,7 @@ fn intrinsic_callee_rows(
     first: u64,
     last: u64
 ) -> ChunkSeq[bool] {
-    let count = wrapping_sub(last, first);
+    let count = last -% first;
     let mut skip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
     skip.resize(count, false);
     let wadd = ast.names.intern(in WRAPPING_ADD).id();
@@ -3630,11 +3731,11 @@ fn intrinsic_callee_rows(
         }
         let row = find_span(
             in ctx.world.expr_types,
-            wrapping_add(lo, widen_u64(callee.start)),
-            wrapping_add(lo, widen_u64(callee.end))
+            lo +% widen_u64(callee.start),
+            lo +% widen_u64(callee.end)
         );
         if row >= first && row < last {
-            let _ = skip.try_set(wrapping_sub(row, first), true);
+            let _ = skip.try_set(row -% first, true);
         }
     }
     skip
@@ -3642,18 +3743,18 @@ fn intrinsic_callee_rows(
 
 // The index of the first row of sorted `rows` that starts at or after
 // `start`, or the row count when there is none.
-fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
+fn first_row_from(in rows: Slice[SpanRow], start: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = rows.len();
     loop {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         match rows.try_get(mid) {
             Option::Some(row) => {
                 if row.start < start {
-                    lo = wrapping_add(mid, 1);
+                    lo = mid +% 1;
                 } else {
                     hi = mid;
                 }
@@ -3730,7 +3831,7 @@ fn optimizer_types_kind(
         typed_of_kind(in source, in ast, generators, inout code)?
     };
     let mut result = optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)?;
-    annotate_operation_results(in t.ck, inout result.ast);
+    annotate_operation_results(inout t.ck, inout result.ast);
     Option::Some(result)
 }
 
@@ -3759,7 +3860,7 @@ fn put_type_tree(inout ctx: Ctx, ty: u32, inout rows: TypeRows) {
         ctx.names.write(node.name, inout rows.text);
         rows.words.push(TYPE_ROW_NAMED);
         rows.words.push(start);
-        rows.words.push(wrapping_sub(rows.text.len(), start));
+        rows.words.push(rows.text.len() -% start);
     } else {
         rows.words.push(TYPE_ROW_TUPLE);
     }
@@ -3794,7 +3895,7 @@ pub fn bridge_retryable_typing_detail(detail: u64) -> bool {
     if detail < TYPING_DETAIL_BASE {
         return detail != 0;
     }
-    let code = wrapping_sub(detail, TYPING_DETAIL_BASE);
+    let code = detail -% TYPING_DETAIL_BASE;
     code == DECLINED_VIEW_ARGS || code == DECLINED_EARLY_TRY || code == DECLINED_OPTION_TRY
 }
 
@@ -3859,7 +3960,7 @@ fn bridge_typing(in source: Str, in a: Ast, first: bool, inout why: u64) -> Opti
     } else {
         checked_typing_input_words_of(in source, in a)
     };
-    if word_at(in typing, 0) != PRODUCED {
+    if word_at(in typing.as_slice(), 0) != PRODUCED {
         why = typing_declined_why(in source, in a);
         return Option::None;
     }
@@ -3943,13 +4044,13 @@ fn optimizer_rows_spelling(
     // The module's rows are contiguous in the sorted world: scratch tables
     // cover only them, since a package of hundreds of modules would
     // otherwise allocate one world-sized table per module.
-    let first = first_row_from(in ctx.world.expr_types, lo);
+    let first = first_row_from(in ctx.world.expr_types.as_slice(), lo);
     let last = if hi == NO_SPAN_LIMIT {
         ctx.world.expr_types.len()
     } else {
-        first_row_from(in ctx.world.expr_types, wrapping_add(hi, 1))
+        first_row_from(in ctx.world.expr_types.as_slice(), hi +% 1)
     };
-    let count = wrapping_sub(last, first);
+    let count = last -% first;
     let mut codes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The callees of `wrapping_*` calls: the Rust checker never types them
     // (they are reserved intrinsics), and the optimizer reads a typed callee
@@ -3959,7 +4060,7 @@ fn optimizer_rows_spelling(
     let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
     mine.resize(count, false);
     for i in 0..count {
-        let row = match ctx.world.expr_types.try_get(wrapping_add(first, i)) {
+        let row = match ctx.world.expr_types.try_get(first +% i) {
             Option::Some(r) => r,
             Option::None => return Option::None,
         };
@@ -3967,9 +4068,9 @@ fn optimizer_rows_spelling(
             continue;
         }
         let _ = mine.try_set(i, true);
-        codes.push(wrapping_sub(row.start, lo));
-        codes.push(wrapping_sub(row.end, lo));
-        codes.push(code_of(inout ctx, row.ty, u8_name, u32_name));
+        codes.push(row.start -% lo);
+        codes.push(row.end -% lo);
+        codes.push(code_of(in ctx, row.ty, u8_name, u32_name));
     }
     // The `let`s with no written type, by the row of their value's span.
     let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
@@ -3985,11 +4086,11 @@ fn optimizer_rows_spelling(
         let value = expr_at(in ast, st.value);
         let row = find_span(
             in ctx.world.expr_types,
-            wrapping_add(lo, widen_u64(value.start)),
-            wrapping_add(lo, widen_u64(value.end))
+            lo +% widen_u64(value.start),
+            lo +% widen_u64(value.end)
         );
         if row >= first && row < last {
-            let _ = wanted.try_set(wrapping_sub(row, first), true);
+            let _ = wanted.try_set(row -% first, true);
         }
     }
     let mut inferred: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -3997,12 +4098,12 @@ fn optimizer_rows_spelling(
         if !wanted.try_get(i).unwrap_or(false) || !mine.try_get(i).unwrap_or(false) {
             continue;
         }
-        let row = match ctx.world.expr_types.try_get(wrapping_add(first, i)) {
+        let row = match ctx.world.expr_types.try_get(first +% i) {
             Option::Some(r) => r,
             Option::None => return Option::None,
         };
         let defaulted = default_type(inout ctx.types, row.ty);
-        let spelled = ast_type(in ctx, inout ast, defaulted);
+        let spelled = ast_type(inout ctx, inout ast, defaulted);
         // A type the AST cannot spell (a function, a row, an inferred
         // variable) leaves its `let` unannotated: the annotation only
         // records what the checker infers again when the module is lowered.
@@ -4012,11 +4113,11 @@ fn optimizer_rows_spelling(
             }
             continue;
         }
-        inferred.push(wrapping_sub(row.start, lo));
-        inferred.push(wrapping_sub(row.end, lo));
+        inferred.push(row.start -% lo);
+        inferred.push(row.end -% lo);
         inferred.push(widen_u64(spelled));
     }
-    Option::Some(OptimizerTypes { ast: ast, codes: codes, inferred: inferred })
+    Option::Some(OptimizerTypes { ast, codes, inferred })
 }
 
 // What `tensor_types` makes of a module that the AST optimizer rewrote (or
@@ -4053,7 +4154,7 @@ const SPACE: u8 = 32;
 
 // `text` as Rust's `{:?}` writes a `str`: quoted, with `"` and `\` and the
 // line and tab controls escaped (a diagnostic message is ASCII).
-fn push_debug_str(inout buf: ChunkSeq[u8], in text: ChunkSeq[u8]) {
+fn push_debug_str(inout buf: ChunkSeq[u8], in text: Slice[u8]) {
     buf.push(QUOTE);
     for i in 0..text.len() {
         let b = text.try_get(i).unwrap_or(0);
@@ -4082,19 +4183,15 @@ pub fn tensor_diagnostics_debug(in found: TensorDiagnostics) -> ChunkSeq[u8] {
         if i != 0 {
             buf.extend(in DEBUG_SEPARATOR.as_bytes());
         }
-        let mut code = ChunkSeq::new[u8]();
-        code.extend(in TENSOR_CODE_PREFIX.as_bytes());
-        push_decimal(inout code, widen_u64(found.codes.try_get(i).unwrap_or(0)));
-        let mut message = ChunkSeq::new[u8]();
         let from = found.msg_starts.try_get(i).unwrap_or(0);
         let to = found.msg_ends.try_get(i).unwrap_or(0);
-        for k in from..to {
-            message.push(found.text.try_get(k).unwrap_or(0));
-        }
         buf.extend(in DEBUG_ROW_OPEN.as_bytes());
-        push_debug_str(inout buf, in code);
+        buf.push(QUOTE);
+        buf.extend(in TENSOR_CODE_PREFIX.as_bytes());
+        push_decimal(inout buf, widen_u64(found.codes.try_get(i).unwrap_or(0)));
+        buf.push(QUOTE);
         buf.extend(in DEBUG_MESSAGE.as_bytes());
-        push_debug_str(inout buf, in message);
+        push_debug_str(inout buf, in found.text[from..to]);
         buf.extend(in DEBUG_SPAN.as_bytes());
         push_decimal(inout buf, found.starts.try_get(i).unwrap_or(0));
         buf.extend(in DEBUG_RANGE.as_bytes());
@@ -4153,21 +4250,17 @@ pub fn tensor_module_of(in a: Ast) -> TensorModule {
 // table (editor_proof.ves), or None with the decline code in `code`, or for a
 // module with a function outside its own text.
 pub fn editor_proof_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorProof] {
-    let t = typed_of(in source, in a, inout code)?;
-    editor_proof_words(in source, in a, in t.ck)
+    let mut t = typed_of(in source, in a, inout code)?;
+    editor_proof_words(in source, in a, inout t.ck)
 }
 
 // The bytes of `lean_lower_input_words` of `source`, or none when the
 // host side declines the module (the extraction cannot run on it).
 pub fn lean_lower_input_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
     let words = lean_lower_input_words(in source);
-    if word_at(in words, 0) != PRODUCED {
+    if word_at(in words.as_slice(), 0) != PRODUCED {
         return Option::None;
     }
     // The stream after the status word, as the host's emit step sends it.
-    let mut stream = ChunkSeq::with_capacity[u64](words.len());
-    for i in 1..words.len() {
-        stream.push(words.try_get(i).unwrap_or(0));
-    }
-    Option::Some(to_bytes(in stream))
+    Option::Some(le_bytes(in words, 1))
 }

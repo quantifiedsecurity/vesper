@@ -63,11 +63,11 @@ pub struct Facts {
     ssize: ChunkSeq[u64]
 }
 
-fn u64_of(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn u64_of(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn u8_of(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn u8_of(in s: Slice[u8], i: u64) -> u8 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -142,14 +142,14 @@ pub copy struct Range {
     len: u64
 }
 
-fn slot_at(in s: ChunkSeq[Slot], i: u64) -> Slot {
+fn slot_at(in s: Slice[Slot], i: u64) -> Slot {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => Slot { slot_id: 0, bind: 0, sidx: 0, key: 0, rank: 0, size: 0 },
     }
 }
 
-fn range_at(in s: ChunkSeq[Range], i: u64) -> Range {
+fn range_at(in s: Slice[Range], i: u64) -> Range {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => Range { start: 0, len: 0 },
@@ -203,16 +203,17 @@ impl CallSlots {
 
 // The successor blocks of a terminator, in order, without repeats (Rust's
 // `succs`): its block operands.
-fn successors(in p: Program, bk: BlockRow, inout r#out: ChunkSeq[u64]) {
-    r#out.clear();
+fn append_successors(in p: Program, bk: BlockRow, inout r#out: ChunkSeq[u64]) {
+    let first = r#out.len();
     for j in 0..bk.tn {
         let x = add(bk.ta, j);
         if p.tag(x) == Tag::Block {
             let t = p.op(x);
             let mut seen = false;
-            for k in 0..r#out.len() {
-                if u64_of(in r#out, k) == t {
+            for k in first..r#out.len() {
+                if u64_of(in r#out.as_slice(), k) == t {
                     seen = true;
+                    break;
                 }
             }
             if !seen {
@@ -269,7 +270,7 @@ pub fn flows_to_return(in p: Program, f: FnRow, b0: u64, v0: u64) -> bool {
 // The first slot of `live` (from `from`) with key `key`, or `len`.
 fn first_with_key(in live: ChunkSeq[Slot], key: u64) -> u64 {
     for k in 0..live.len() {
-        if slot_at(in live, k).key == key {
+        if slot_at(in live.as_slice(), k).key == key {
             return k;
         }
     }
@@ -277,12 +278,12 @@ fn first_with_key(in live: ChunkSeq[Slot], key: u64) -> u64 {
 }
 
 fn remove_at(inout live: ChunkSeq[Slot], at: u64) -> Slot {
-    let s = slot_at(in live, at);
+    let s = slot_at(in live.as_slice(), at);
     let n = live.len();
     for k in inc(at)..n {
-        live.try_set(wrapping_sub(k, 1), slot_at(in live, k));
+        live.try_set(k -% 1, slot_at(in live.as_slice(), k));
     }
-    live.truncate(wrapping_sub(n, 1));
+    live.truncate(n -% 1);
     s
 }
 
@@ -294,7 +295,7 @@ fn bump_rank(inout ranks: ChunkSeq[i64], inout touched: ChunkSeq[u64], key: u64)
     if r == 0 {
         touched.push(key);
     }
-    ranks.try_set(key, wrapping_add(r, 1));
+    ranks.try_set(key, r +% 1);
     r
 }
 
@@ -302,6 +303,28 @@ fn bump_rank(inout ranks: ChunkSeq[i64], inout touched: ChunkSeq[u64], key: u64)
 // slot's.
 fn confirmed(need: u64, rank: i64, s: Slot) -> bool {
     need == s.key && rank == s.rank
+}
+
+// Retain capacity across @fip functions. The per-join flags are reset
+// before each merge, independently of the function's output tables.
+struct ReuseScratch {
+    targets: ChunkSeq[u64],
+    slab: ChunkSeq[Slot],
+    live: ChunkSeq[Slot],
+    active: ChunkSeq[u64],
+    ranks: ChunkSeq[i64],
+    touched: ChunkSeq[u64],
+    joins: ChunkSeq[JoinSlot],
+    incoming: ChunkSeq[u64],
+    used: ChunkSeq[u8],
+    used_first: ChunkSeq[u8],
+    matched: ChunkSeq[u64]
+}
+
+copy struct JoinSlot {
+    block: u64,
+    value: u64,
+    start: u64
 }
 
 pub fn reuse_program(
@@ -315,15 +338,37 @@ pub fn reuse_program(
     if !facts.active {
         return;
     }
+    let mut work = ReuseScratch {
+        targets: ChunkSeq::new[u64](),
+        slab: ChunkSeq::new[Slot](),
+        live: ChunkSeq::new[Slot](),
+        active: ChunkSeq::new[u64](),
+        ranks: ChunkSeq::new[i64](),
+        touched: ChunkSeq::new[u64](),
+        joins: ChunkSeq::new[JoinSlot](),
+        incoming: ChunkSeq::new[u64](),
+        used: ChunkSeq::new[u8](),
+        used_first: ChunkSeq::new[u8](),
+        matched: ChunkSeq::new[u64]()
+    };
     for fi in 0..p.fn_count() {
-        if u8_of(in facts.fip, fi) == 0 {
+        if u8_of(in facts.fip.as_slice(), fi) == 0 {
             continue;
         }
         let f = p.function(fi);
         if f.bc == 0 {
             continue;
         }
-        if !reuse_function(inout p, in names, in cls, in facts, in orig, fi, inout r#out) {
+        if !reuse_function(
+            inout p,
+            in names,
+            in cls,
+            in facts,
+            in orig.as_slice(),
+            fi,
+            inout work,
+            inout r#out
+        ) {
             return;
         }
     }
@@ -335,77 +380,77 @@ fn reuse_function(
     in names: Names,
     in cls: ChunkSeq[u8],
     in facts: Facts,
-    in orig: ChunkSeq[u64],
+    in orig: Slice[u64],
     fi: u64,
+    inout work: ReuseScratch,
     inout r#out: Reuse
 ) -> bool {
     let f = p.function(fi);
     let nb = f.bc;
     let v = fn_view(in p, f);
     // edges in (source, target-order) order, Rust's preds/succs
-    let mut es: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut et: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut tmp: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    work.targets.clear();
     let mut indeg: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
     indeg.resize(nb, 0);
     let mut sstart: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(nb));
     for b in 0..nb {
-        sstart.push(es.len());
-        successors(in p, p.block(add(f.b0, b)), inout tmp);
-        for k in 0..tmp.len() {
-            let t = u64_of(in tmp, k);
-            es.push(b);
-            et.push(t);
-            indeg.try_set(t, inc(u64_of(in indeg, t)));
+        let first = work.targets.len();
+        sstart.push(first);
+        append_successors(in p, p.block(add(f.b0, b)), inout work.targets);
+        for k in first..work.targets.len() {
+            let t = u64_of(in work.targets.as_slice(), k);
+            indeg.try_set(t, inc(u64_of(in indeg.as_slice(), t)));
         }
     }
-    sstart.push(es.len());
+    sstart.push(work.targets.len());
     // preds in edge order
     let mut pstart: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(nb));
     let mut acc: u64 = 0;
     for b in 0..nb {
         pstart.push(acc);
-        acc = add(acc, u64_of(in indeg, b));
+        acc = add(acc, u64_of(in indeg.as_slice(), b));
     }
     pstart.push(acc);
     let mut pfill: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
     for b in 0..nb {
-        pfill.push(u64_of(in pstart, b));
+        pfill.push(u64_of(in pstart.as_slice(), b));
     }
-    let mut preds: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](es.len());
-    preds.resize(es.len(), 0);
-    for k in 0..es.len() {
-        let t = u64_of(in et, k);
-        let at = u64_of(in pfill, t);
-        preds.try_set(at, u64_of(in es, k));
-        pfill.try_set(t, inc(at));
+    let mut preds: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](work.targets.len());
+    preds.resize(work.targets.len(), 0);
+    for b in 0..nb {
+        for k in u64_of(in sstart.as_slice(), b)..u64_of(in sstart.as_slice(), inc(b)) {
+            let t = u64_of(in work.targets.as_slice(), k);
+            let at = u64_of(in pfill.as_slice(), t);
+            preds.try_set(at, b);
+            pfill.try_set(t, inc(at));
+        }
     }
     // reachable from block 0
     let mut reach: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nb);
     reach.resize(nb, 0);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Once all predecessors are written, reuse their cursor storage.
+    let mut stack = pfill;
+    stack.clear();
     stack.push(0);
     loop {
         let n = stack.len();
         if n == 0 {
             break;
         }
-        let b = u64_of(in stack, wrapping_sub(n, 1));
-        stack.truncate(wrapping_sub(n, 1));
-        if b >= nb || u8_of(in reach, b) != 0 {
+        let b = u64_of(in stack.as_slice(), n -% 1);
+        stack.truncate(n -% 1);
+        if b >= nb || u8_of(in reach.as_slice(), b) != 0 {
             continue;
         }
         reach.try_set(b, 1);
-        for k in u64_of(in sstart, b)..u64_of(in sstart, inc(b)) {
-            stack.push(u64_of(in et, k));
+        for k in u64_of(in sstart.as_slice(), b)..u64_of(in sstart.as_slice(), inc(b)) {
+            stack.push(u64_of(in work.targets.as_slice(), k));
         }
     }
     // Kahn's order
     let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
-    let mut deg: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nb);
     for b in 0..nb {
-        let d = u64_of(in indeg, b);
-        deg.push(d);
+        let d = u64_of(in indeg.as_slice(), b);
         if d == 0 {
             order.push(b);
         }
@@ -415,12 +460,12 @@ fn reuse_function(
         if head >= order.len() {
             break;
         }
-        let b = u64_of(in order, head);
+        let b = u64_of(in order.as_slice(), head);
         head = inc(head);
-        for k in u64_of(in sstart, b)..u64_of(in sstart, inc(b)) {
-            let s = u64_of(in et, k);
-            let d = wrapping_sub(u64_of(in deg, s), 1);
-            deg.try_set(s, d);
+        for k in u64_of(in sstart.as_slice(), b)..u64_of(in sstart.as_slice(), inc(b)) {
+            let s = u64_of(in work.targets.as_slice(), k);
+            let d = u64_of(in indeg.as_slice(), s) -% 1;
+            indeg.try_set(s, d);
             if d == 0 {
                 order.push(s);
             }
@@ -430,9 +475,9 @@ fn reuse_function(
         return true;
     }
 
-    let ret_key = u64_of(in facts.ret, fi);
+    let ret_key = u64_of(in facts.ret.as_slice(), fi);
     let mut next_join: u64 = v.next_value;
-    let mut slab: ChunkSeq[Slot] = ChunkSeq::new[Slot]();
+    work.slab.clear();
     let mut exits: ChunkSeq[Range] = ChunkSeq::with_capacity[Range](nb);
     let mut exit_caller: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nb);
     for b in 0..nb {
@@ -440,81 +485,65 @@ fn reuse_function(
         exit_caller.push(0);
     }
     let mut calls = read_call_slots(in p, f);
-    // join slots in block order: block, dest value, incoming
-    // (block, value, slot) triples in jin[js..je]
-    let mut jb: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut jv: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut jstart: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut jin: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ranks: ChunkSeq[i64] = ChunkSeq::new[i64]();
-    ranks.resize(inc(facts.keys), 0);
-    let mut touched: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut active: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut rp: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut live: ChunkSeq[Slot] = ChunkSeq::new[Slot]();
+    work.joins.clear();
+    work.incoming.clear();
+    work.ranks.clear();
+    work.ranks.resize(inc(facts.keys), 0);
+    work.touched.clear();
     for oi in 0..nb {
-        let b = u64_of(in order, oi);
-        if u8_of(in reach, b) == 0 {
+        let b = u64_of(in order.as_slice(), oi);
+        if u8_of(in reach.as_slice(), b) == 0 {
             continue;
         }
         let bk = p.block(add(f.b0, b));
-        rp.clear();
-        active.clear();
-        for k in u64_of(in pstart, b)..u64_of(in pstart, inc(b)) {
-            let q = u64_of(in preds, k);
-            if u8_of(in reach, q) != 0 {
-                rp.push(q);
-                if !never_edge(in p, in cls, in v, p.block(add(f.b0, q)), b) {
-                    active.push(q);
+        work.active.clear();
+        for k in u64_of(in pstart.as_slice(), b)..u64_of(in pstart.as_slice(), inc(b)) {
+            let q = u64_of(in preds.as_slice(), k);
+            if u8_of(in reach.as_slice(), q) != 0
+                && !never_edge(in p, in cls, in v, p.block(add(f.b0, q)), b)
+            {
+                work.active.push(q);
+            }
+        }
+        if work.active.is_empty() {
+            // If all reachable edges carry Never, keep them in source order.
+            for k in u64_of(in pstart.as_slice(), b)..u64_of(in pstart.as_slice(), inc(b)) {
+                let q = u64_of(in preds.as_slice(), k);
+                if u8_of(in reach.as_slice(), q) != 0 {
+                    work.active.push(q);
                 }
             }
         }
-        if active.len() == 0 {
-            for k in 0..rp.len() {
-                active.push(u64_of(in rp, k));
-            }
-        }
-        live.clear();
-        if active.len() == 1 {
-            let r = range_at(in exits, u64_of(in active, 0));
+        work.live.clear();
+        if work.active.len() == 1 {
+            let r = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), 0));
             for k in 0..r.len {
-                live.push(slot_at(in slab, add(r.start, k)));
+                work.live.push(slot_at(in work.slab.as_slice(), add(r.start, k)));
             }
-        } else if active.len() > 1 {
-            join(
-                in slab,
-                in exits,
-                in active,
-                b,
-                inout live,
-                inout next_join,
-                inout jb,
-                inout jv,
-                inout jstart,
-                inout jin
-            );
+        } else if work.active.len() > 1 {
+            join(inout work, in exits, b, inout next_join);
         }
         let mut caller_used = false;
-        for k in 0..active.len() {
-            if u8_of(in exit_caller, u64_of(in active, k)) != 0 {
+        for k in 0..work.active.len() {
+            if u8_of(in exit_caller.as_slice(), u64_of(in work.active.as_slice(), k)) != 0 {
                 caller_used = true;
             }
         }
         let mut next_slot: i64 = 0;
-        for k in 0..live.len() {
-            let mut s = slot_at(in live, k);
-            s.rank = bump_rank(inout ranks, inout touched, s.key);
+        for k in 0..work.live.len() {
+            let mut s = slot_at(in work.live.as_slice(), k);
+            s.rank = bump_rank(inout work.ranks, inout work.touched, s.key);
             s.slot_id = next_slot;
-            next_slot = wrapping_add(next_slot, 1);
-            live.try_set(k, s);
+            next_slot = next_slot +% 1;
+            work.live.try_set(k, s);
         }
         let n_inst = bk.ic;
         for k in 0..n_inst {
             let row = add(bk.i0, k);
             let i = p.inst(row);
             let src = orig.try_get(row).unwrap_or(row);
-            let kind = u8_of(in facts.kind, src);
-            let fa = u64_of(in facts.a, src);
+            let kind = u8_of(in facts.kind.as_slice(), src);
+            let fa = u64_of(in facts.a.as_slice(), src);
             if i.op == Op::Bind {
                 if kind == F_BIND_ERR {
                     r#out.status = S_FIP_ERROR;
@@ -522,19 +551,19 @@ fn reuse_function(
                     return false;
                 }
                 if kind == F_BIND {
-                    for j in 0..u64_of(in facts.n, src) {
-                        let key = u64_of(in facts.skey, add(fa, j));
-                        let size = u64_of(in facts.ssize, add(fa, j));
-                        let r = bump_rank(inout ranks, inout touched, key);
-                        live.push(Slot {
+                    for j in 0..u64_of(in facts.n.as_slice(), src) {
+                        let key = u64_of(in facts.skey.as_slice(), add(fa, j));
+                        let size = u64_of(in facts.ssize.as_slice(), add(fa, j));
+                        let r = bump_rank(inout work.ranks, inout work.touched, key);
+                        work.live.push(Slot {
                             slot_id: next_slot,
                             bind: i.dest,
                             sidx: j,
-                            key: key,
+                            key,
                             rank: r,
-                            size: size
+                            size
                         });
-                        next_slot = wrapping_add(next_slot, 1);
+                        next_slot = next_slot +% 1;
                     }
                 }
             } else if i.op == Op::Fip {
@@ -547,9 +576,9 @@ fn reuse_function(
                         return false;
                     }
                     if kind == F_NEED {
-                        let at = first_with_key(in live, fa);
-                        if at < live.len() {
-                            let chosen = remove_at(inout live, at);
+                        let at = first_with_key(in work.live, fa);
+                        if at < work.live.len() {
+                            let chosen = remove_at(inout work.live, at);
                             if confirmed(fa, chosen.rank, chosen) {
                                 r#out.matched = inc(r#out.matched);
                                 let np = p.pool.len();
@@ -579,9 +608,9 @@ fn reuse_function(
                         caller_used = true;
                         calls.set(i.dest, CS_CALLER, 0, 0, 0);
                     } else {
-                        let at = first_with_key(in live, fa);
-                        if at < live.len() {
-                            let chosen = remove_at(inout live, at);
+                        let at = first_with_key(in work.live, fa);
+                        if at < work.live.len() {
+                            let chosen = remove_at(inout work.live, at);
                             if confirmed(fa, chosen.rank, chosen) {
                                 r#out.matched = inc(r#out.matched);
                                 calls.set(i.dest, CS_REUSE, chosen.bind, chosen.sidx, chosen.size);
@@ -591,55 +620,51 @@ fn reuse_function(
                 }
             }
         }
-        for k in 0..touched.len() {
-            ranks.try_set(u64_of(in touched, k), 0);
+        for k in 0..work.touched.len() {
+            work.ranks.try_set(u64_of(in work.touched.as_slice(), k), 0);
         }
-        touched.clear();
-        exits.try_set(b, Range { start: slab.len(), len: live.len() });
-        for k in 0..live.len() {
-            slab.push(slot_at(in live, k));
+        work.touched.clear();
+        exits.try_set(b, Range { start: work.slab.len(), len: work.live.len() });
+        for k in 0..work.live.len() {
+            work.slab.push(slot_at(in work.live.as_slice(), k));
         }
         if caller_used {
             exit_caller.try_set(b, 1);
         }
     }
-    write_trailer(inout p, fi, in calls, in jb, in jv, in jstart, in jin);
+    write_trailer(inout p, fi, in calls, in work.joins.as_slice(), in work.incoming, inout exits);
     true
 }
 
 // The slots every active predecessor shares (src/ir_opt.rs's two passes:
 // identical slots, then slots of one key merged into a join slot).
 fn join(
-    in slab: ChunkSeq[Slot],
+    inout work.{incoming, joins, live, matched, used, used_first, active, slab}: ReuseScratch,
     in exits: ChunkSeq[Range],
-    in active: ChunkSeq[u64],
     b: u64,
-    inout live: ChunkSeq[Slot],
-    inout next_join: u64,
-    inout jb: ChunkSeq[u64],
-    inout jv: ChunkSeq[u64],
-    inout jstart: ChunkSeq[u64],
-    inout jin: ChunkSeq[u64]
+    inout next_join: u64
 ) {
-    let first = range_at(in exits, u64_of(in active, 0));
-    let rest = wrapping_sub(active.len(), 1);
+    let first = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), 0));
+    let rest = work.active.len() -% 1;
     // used flags of the rest's slots, by slab position
-    let mut used: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](slab.len());
-    used.resize(slab.len(), 0);
-    let mut used_first: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](first.len);
-    used_first.resize(first.len, 0);
-    let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    work.used.clear();
+    work.used.resize(work.slab.len(), 0);
+    work.used_first.clear();
+    work.used_first.resize(first.len, 0);
     for i0 in 0..first.len {
-        let s0 = slot_at(in slab, add(first.start, i0));
-        matched.clear();
+        let s0 = slot_at(in work.slab.as_slice(), add(first.start, i0));
+        work.matched.clear();
         let mut all = true;
         for pi in 0..rest {
-            let r = range_at(in exits, u64_of(in active, inc(pi)));
+            let r = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), inc(pi)));
             let mut found: u64 = NONE64;
             for k in 0..r.len {
                 let at = add(r.start, k);
-                let o = slot_at(in slab, at);
-                if u8_of(in used, at) == 0 && o.bind == s0.bind && o.sidx == s0.sidx {
+                let o = slot_at(in work.slab.as_slice(), at);
+                if u8_of(in work.used.as_slice(), at) == 0
+                    && o.bind == s0.bind
+                    && o.sidx == s0.sidx
+                {
                     found = at;
                     break;
                 }
@@ -648,30 +673,30 @@ fn join(
                 all = false;
                 break;
             }
-            matched.push(found);
+            work.matched.push(found);
         }
         if all {
-            used_first.try_set(i0, 1);
-            for k in 0..matched.len() {
-                used.try_set(u64_of(in matched, k), 1);
+            work.used_first.try_set(i0, 1);
+            for k in 0..work.matched.len() {
+                work.used.try_set(u64_of(in work.matched.as_slice(), k), 1);
             }
-            live.push(s0);
+            work.live.push(s0);
         }
     }
     for i0 in 0..first.len {
-        if u8_of(in used_first, i0) != 0 {
+        if u8_of(in work.used_first.as_slice(), i0) != 0 {
             continue;
         }
-        let s0 = slot_at(in slab, add(first.start, i0));
-        matched.clear();
+        let s0 = slot_at(in work.slab.as_slice(), add(first.start, i0));
+        work.matched.clear();
         let mut all = true;
         for pi in 0..rest {
-            let r = range_at(in exits, u64_of(in active, inc(pi)));
+            let r = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), inc(pi)));
             let mut found: u64 = NONE64;
             for k in 0..r.len {
                 let at = add(r.start, k);
-                let o = slot_at(in slab, at);
-                if u8_of(in used, at) == 0 && o.key == s0.key {
+                let o = slot_at(in work.slab.as_slice(), at);
+                if u8_of(in work.used.as_slice(), at) == 0 && o.key == s0.key {
                     found = at;
                     break;
                 }
@@ -680,27 +705,25 @@ fn join(
                 all = false;
                 break;
             }
-            matched.push(found);
+            work.matched.push(found);
         }
         if all {
-            used_first.try_set(i0, 1);
+            work.used_first.try_set(i0, 1);
             let canon = next_join;
             next_join = inc(next_join);
-            jb.push(b);
-            jv.push(canon);
-            jstart.push(jin.len());
-            jin.push(u64_of(in active, 0));
-            jin.push(w(s0.bind));
-            jin.push(s0.sidx);
-            for k in 0..matched.len() {
-                let at = u64_of(in matched, k);
-                used.try_set(at, 1);
-                let sp = slot_at(in slab, at);
-                jin.push(u64_of(in active, inc(k)));
-                jin.push(w(sp.bind));
-                jin.push(sp.sidx);
+            work.joins.push(JoinSlot { block: b, value: canon, start: work.incoming.len() });
+            work.incoming.push(u64_of(in work.active.as_slice(), 0));
+            work.incoming.push(w(s0.bind));
+            work.incoming.push(s0.sidx);
+            for k in 0..work.matched.len() {
+                let at = u64_of(in work.matched.as_slice(), k);
+                work.used.try_set(at, 1);
+                let sp = slot_at(in work.slab.as_slice(), at);
+                work.incoming.push(u64_of(in work.active.as_slice(), inc(k)));
+                work.incoming.push(w(sp.bind));
+                work.incoming.push(sp.sidx);
             }
-            live.push(Slot {
+            work.live.push(Slot {
                 slot_id: 0,
                 bind: n32(canon),
                 sidx: 0,
@@ -741,7 +764,7 @@ fn read_call_slots(in p: Program, f: FnRow) -> CallSlots {
 fn trailer_rest(in p: Program, f: FnRow) -> u64 {
     let mut at = f.ta;
     let n = p.op(at);
-    at = add(inc(at), wrapping_mul(n, 5));
+    at = add(inc(at), n *% 5);
     let nj = p.op(at);
     at = inc(at);
     for i in 0..nj {
@@ -749,7 +772,7 @@ fn trailer_rest(in p: Program, f: FnRow) -> u64 {
         at = add(at, 2);
         for j in 0..k {
             let m = p.op(add(at, 2));
-            at = add(at, add(3, wrapping_mul(m, 3)));
+            at = add(at, add(3, m *% 3));
         }
     }
     at
@@ -762,10 +785,9 @@ fn write_trailer(
     inout p: Program,
     fi: u64,
     in calls: CallSlots,
-    in jb: ChunkSeq[u64],
-    in jv: ChunkSeq[u64],
-    in jstart: ChunkSeq[u64],
-    in jin: ChunkSeq[u64]
+    in joins: Slice[JoinSlot],
+    in jin: ChunkSeq[u64],
+    inout ranges: ChunkSeq[Range]
 ) {
     let f = p.function(fi);
     let rest = trailer_rest(in p, f);
@@ -779,7 +801,7 @@ fn write_trailer(
     for step in 0..n {
         let mut best: u64 = n;
         for k in 0..n {
-            if u8_of(in done, k) == 0
+            if u8_of(in done.as_slice(), k) == 0
                 && (best == n || at32(in calls.v, k) < at32(in calls.v, best))
             {
                 best = k;
@@ -787,69 +809,58 @@ fn write_trailer(
         }
         done.try_set(best, 1);
         p.put(w(at32(in calls.v, best)), Tag::Value);
-        p.put(u64_of(in calls.kind, best), Tag::Raw);
+        p.put(u64_of(in calls.kind.as_slice(), best), Tag::Raw);
         p.put(w(at32(in calls.bind, best)), Tag::Value);
-        p.put(u64_of(in calls.sidx, best), Tag::Raw);
-        p.put(u64_of(in calls.size, best), Tag::Raw);
+        p.put(u64_of(in calls.sidx.as_slice(), best), Tag::Raw);
+        p.put(u64_of(in calls.size.as_slice(), best), Tag::Raw);
     }
-    // join slots: entries of a block are contiguous (one visit per block);
-    // blocks in ascending order
-    let ne = jb.len();
-    let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..ne {
-        let b = u64_of(in jb, k);
-        let mut seen = false;
-        for j in 0..blocks.len() {
-            if u64_of(in blocks, j) == b {
-                seen = true;
-            }
-        }
-        if !seen {
-            blocks.push(b);
-        }
+    // All exits have now been consumed. Reuse their storage to index the
+    // contiguous join slots of each block, then emit in ascending block order.
+    ranges.clear();
+    if !joins.is_empty() {
+        ranges.resize(f.bc, Range { start: 0, len: 0 });
     }
-    let nbk = blocks.len();
-    p.put(nbk, Tag::Raw);
-    let mut bdone: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](nbk);
-    bdone.resize(nbk, 0);
-    for step in 0..nbk {
-        let mut best: u64 = nbk;
-        for k in 0..nbk {
-            if u8_of(in bdone, k) == 0
-                && (best == nbk || u64_of(in blocks, k) < u64_of(in blocks, best))
-            {
-                best = k;
-            }
+    let mut count: u64 = 0;
+    for k in 0..joins.len() {
+        let entry = match joins.try_get(k) {
+            Option::Some(entry) => entry,
+            Option::None => continue,
+        };
+        let mut span = range_at(in ranges.as_slice(), entry.block);
+        if span.len == 0 {
+            span.start = k;
+            count = inc(count);
         }
-        bdone.try_set(best, 1);
-        let b = u64_of(in blocks, best);
-        let mut count: u64 = 0;
-        for k in 0..ne {
-            if u64_of(in jb, k) == b {
-                count = inc(count);
-            }
+        span.len = inc(span.len);
+        ranges.try_set(entry.block, span);
+    }
+    p.put(count, Tag::Raw);
+    for b in 0..ranges.len() {
+        let span = range_at(in ranges.as_slice(), b);
+        if span.len == 0 {
+            continue;
         }
         p.put(b, Tag::Block);
-        p.put(count, Tag::Raw);
-        for k in 0..ne {
-            if u64_of(in jb, k) != b {
-                continue;
-            }
-            let s = u64_of(in jstart, k);
-            let e = if inc(k) < ne {
-                u64_of(in jstart, inc(k))
-            } else {
-                jin.len()
+        p.put(span.len, Tag::Raw);
+        for k in span.start..add(span.start, span.len) {
+            let entry = match joins.try_get(k) {
+                Option::Some(entry) => entry,
+                Option::None => continue,
             };
-            p.put(u64_of(in jv, k), Tag::Value);
+            let s = entry.start;
+            let e = match joins.try_get(inc(k)) {
+                Option::Some(next) => next.start,
+                Option::None => jin.len(),
+            };
+            p.put(entry.value, Tag::Value);
             p.put(0, Tag::Raw);
-            let m = wrapping_sub(e, s) / 3;
+            let m = (e -% s) / 3;
             p.put(m, Tag::Raw);
             for q in 0..m {
-                let at = add(s, wrapping_mul(q, 3));
-                p.put(u64_of(in jin, at), Tag::Block);
-                p.put(u64_of(in jin, inc(at)), Tag::Value);
-                p.put(u64_of(in jin, add(at, 2)), Tag::Raw);
+                let at = add(s, q *% 3);
+                p.put(u64_of(in jin.as_slice(), at), Tag::Block);
+                p.put(u64_of(in jin.as_slice(), inc(at)), Tag::Value);
+                p.put(u64_of(in jin.as_slice(), add(at, 2)), Tag::Raw);
             }
         }
     }
@@ -860,6 +871,6 @@ fn write_trailer(
     }
     let mut nf = f;
     nf.ta = ta;
-    nf.tn = wrapping_sub(p.ops.len(), ta);
+    nf.tn = p.ops.len() -% ta;
     p.fns.try_set(fi, nf);
 }

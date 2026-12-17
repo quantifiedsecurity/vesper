@@ -137,7 +137,7 @@ impl Gen {
                 TABLE_COPIED
             }
         );
-        extra.push(wrapping_mul(words.len(), WORD_BYTES));
+        extra.push(words.len() *% WORD_BYTES);
         extra.extend(in words.as_slice());
         true
     }
@@ -152,7 +152,7 @@ impl Gen {
         if row.term != Term::Return || row.ic == 0 {
             return false;
         }
-        let constructor_at = add(row.i0, wrapping_sub(row.ic, 1));
+        let constructor_at = add(row.i0, row.ic -% 1);
         let constructor = self.program.inst(constructor_at);
         if (constructor.op != Op::Tuple && constructor.op != Op::Data)
             || w(constructor.dest) != self.program.op(row.ta)
@@ -214,7 +214,7 @@ impl Gen {
             let mut at = add(inc(count_at), i);
             if named {
                 at = inc(count_at);
-                let end = add(at, wrapping_mul(count, NAMED_FIELD_WORDS));
+                let end = add(at, count *% NAMED_FIELD_WORDS);
                 while at < end && self.program.op(at) != w(field.name) {
                     at = add(at, NAMED_FIELD_WORDS);
                 }
@@ -231,7 +231,7 @@ impl Gen {
                 // defines the field, at the field's offset.
                 if offset % WORD_BYTES != 0
                     || offset >= size
-                    || w(field_layout.size) > wrapping_sub(size, offset)
+                    || w(field_layout.size) > (size -% offset)
                     || !self
                         .table_nested_words(start, end, value, field.layout, offset, inout words)
                 {
@@ -248,7 +248,7 @@ impl Gen {
             if lane == 0
                 || offset % WORD_BYTES != 0
                 || offset >= size
-                || width > wrapping_sub(size, offset)
+                || width > (size -% offset)
                 || w(self.layouts.node(field.layout).size) != width
             {
                 return false;
@@ -329,9 +329,9 @@ impl Gen {
         false
     }
 
-    // The lane of each element of the tuple type `ty`, a word apart from
-    // offset 0, when each is a one-word integer, `bool` or `f64`.
-    fn table_elements(inout self, ty: u32, inout lanes: ChunkSeq[u64]) -> bool {
+    // Record the count and first lane, validating every element as a
+    // one-word integer, `bool` or `f64` a word apart from offset 0.
+    fn table_elements(inout self, ty: u32, inout count: u64, inout first_lane: u64) -> bool {
         let d = default_type(inout self.ctx.types, ty);
         if self.ctx.types.node(d).kind != TyKind::Tuple {
             return false;
@@ -344,37 +344,29 @@ impl Gen {
             in self.ctx.world,
             d
         );
-        let mut fields: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut ok = l != NONE32 && self.layouts.node(l).kind == L_PRODUCT;
         if ok {
             let node = self.layouts.node(l);
-            ok = widen_u64(node.size) == wrapping_mul(widen_u64(node.n), WORD_BYTES) && node.n != 0;
+            ok = widen_u64(node.size) == (widen_u64(node.n) *% WORD_BYTES) && node.n != 0;
             for k in 0..widen_u64(node.n) {
                 let lf = self.layouts.lfield(add(widen_u64(node.a), k));
-                if wrapping_u64(widen_i64(lf.offset)) != wrapping_mul(k, WORD_BYTES)
+                if wrapping_u64(widen_i64(lf.offset)) != (k *% WORD_BYTES)
                     || widen_u64(self.layouts.node(lf.layout).size) != WORD_BYTES
                 {
                     ok = false;
                 }
-                fields.push(lf.ty);
+                let lane = self.table_scalar_lane(lf.ty);
+                if lane == 0 {
+                    ok = false;
+                }
+                if k == 0 {
+                    first_lane = lane;
+                }
             }
+            count = widen_u64(node.n);
         }
         self.layouts.reset(mark);
-        if !ok {
-            return false;
-        }
-        for k in 0..fields.len() {
-            let ft = match fields.try_get(k) {
-                Option::Some(t) => t,
-                Option::None => return false,
-            };
-            let lane = self.table_scalar_lane(ft);
-            if lane == 0 {
-                return false;
-            }
-            lanes.push(lane);
-        }
-        true
+        ok
     }
 
     // The lane of an encodable scalar field, else 0.
@@ -515,7 +507,7 @@ impl Gen {
         if budget == 0 {
             return true;
         }
-        budget = wrapping_sub(budget, 1);
+        budget = budget -% 1;
         let at = self.table_def(f, id);
         if at == NONE64 {
             // A block parameter.
@@ -561,8 +553,9 @@ impl Gen {
             return true;
         }
         let (bi, ii) = self.table_position(f, at);
-        let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut stack = self.take_words();
         let r = self.table_resolve(f, self.program.op(x.a), bi, ii, inout stack, inout budget);
+        self.recycle_words(sink stack);
         if r == RESOLVED_UNKNOWN {
             return true;
         }
@@ -594,7 +587,7 @@ impl Gen {
         if budget == 0 {
             return true;
         }
-        budget = wrapping_sub(budget, 1);
+        budget = budget -% 1;
         let at = self.table_def(f, id);
         if at == NONE64 {
             return false;
@@ -610,8 +603,9 @@ impl Gen {
             return true;
         }
         let (bi, ii) = self.table_position(f, at);
-        let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut stack = self.take_words();
         let r = self.table_resolve(f, self.program.op(x.a), bi, ii, inout stack, inout budget);
+        self.recycle_words(sink stack);
         if r == RESOLVED_UNKNOWN {
             return true;
         }
@@ -652,7 +646,7 @@ impl Gen {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             if at >= row.i0 && at < add(row.i0, row.ic) {
-                return (bi, wrapping_sub(at, row.i0));
+                return (bi, at -% row.i0);
             }
         }
         (0, 0)
@@ -685,8 +679,18 @@ impl Gen {
         inout stack: ChunkSeq[u64],
         inout budget: u64
     ) -> u64 {
-        let mut memo: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        self.table_resolve_memo(f, name, bi, ii, inout stack, inout memo, inout budget)
+        let mut memo = self.take_words();
+        let resolved = self.table_resolve_memo(
+            f,
+            name,
+            bi,
+            ii,
+            inout stack,
+            inout memo,
+            inout budget
+        );
+        self.recycle_words(sink memo);
+        resolved
     }
 
     fn table_resolve_memo(
@@ -702,14 +706,14 @@ impl Gen {
         if budget == 0 {
             return RESOLVED_UNKNOWN;
         }
-        budget = wrapping_sub(budget, 1);
+        budget = budget -% 1;
         let row = self.program.block(add(f.b0, bi));
         let mut k = ii;
         loop {
             if k == 0 {
                 break;
             }
-            k = wrapping_sub(k, 1);
+            k = k -% 1;
             if self.table_defines(add(row.i0, k), name) {
                 return add(row.i0, k);
             }
@@ -722,7 +726,7 @@ impl Gen {
         if ii == row.ic {
             let cached = memo.try_get(bi).unwrap_or(0);
             if cached != 0 {
-                return wrapping_sub(cached, 1);
+                return cached -% 1;
             }
         }
         if bi == 0 {

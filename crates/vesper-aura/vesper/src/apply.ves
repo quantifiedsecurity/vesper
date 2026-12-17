@@ -45,7 +45,7 @@ pub fn stale_widget() -> Option[BackendFault] {
     Option::Some(BackendFault::StaleWidget)
 }
 
-pub fn record(inout s: RState, lim: Lim, e: Op) -> Option[BackendFault] {
+pub fn record(inout s.{events}: RState, lim: Lim, e: Op) -> Option[BackendFault] {
     if s.events.len() >= lim.patches {
         return budget(Budget::EventBatch);
     }
@@ -64,7 +64,7 @@ pub fn same_text(in s: RState, v: RSlot, in text: Slice[u8], tstart: u64, tlen: 
     }
 }
 
-pub fn push_text(inout s: RState, in text: Slice[u8], tstart: u64, tlen: u64) -> u64 {
+pub fn push_text(inout s.{text}: RState, in text: Slice[u8], tstart: u64, tlen: u64) -> u64 {
     let at = s.text.len();
     if fits(tstart, tlen, text.len()) {
         s.text.extend(in text[tstart..add(tstart, tlen)]);
@@ -106,7 +106,7 @@ pub fn apply_patch(
 }
 
 // RecordingSnapshot::validate_final over the staged state.
-pub fn validate_final(inout rec: Recorder) -> Option[BackendFault] {
+pub fn validate_final(in rec: Recorder) -> Option[BackendFault] {
     let lim = rec.lim;
     if !rec.stage.has_root {
         if rec.stage.nwidgets == 0 && rec.stage.nslots == 0 && rec.stage.nsubs == 0 {
@@ -153,13 +153,12 @@ pub fn validate_final(inout rec: Recorder) -> Option[BackendFault] {
     // order, so the walk does not scan every edge for every widget.
     let nw = rec.stage.widgets.len();
     let mut first: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(nw));
-    for i in 0..inc(nw) {
-        first.push(0);
-    }
-    let mut owner: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ne);
+    first.resize(inc(nw), 0);
+    let mut owner = ChunkSeq::with_capacity[u64](inc(ne));
+    owner.resize(ne, NONE_ID);
     for e in 0..ne {
         let p = widget_index(in rec.stage, redge(in rec.stage.edges, e).parent);
-        owner.push(p);
+        owner.try_set(e, p);
         if p != NONE_ID {
             let count = seq_u64(in first, inc(p));
             first.try_set(inc(p), inc(count));
@@ -170,11 +169,12 @@ pub fn validate_final(inout rec: Recorder) -> Option[BackendFault] {
         first.try_set(inc(i), sum);
     }
     let mut next_at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nw);
-    next_at.extend(in first[0..nw]);
-    let mut kids: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ne);
-    for e in 0..ne {
-        kids.push(NONE_ID);
+    next_at.resize(nw, 0);
+    for i in 0..nw {
+        next_at.try_set(i, seq_u64(in first, i));
     }
+    let mut kids: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ne);
+    kids.resize(ne, NONE_ID);
     for e in 0..ne {
         let p = seq_u64(in owner, e);
         if p != NONE_ID {
@@ -184,24 +184,25 @@ pub fn validate_final(inout rec: Recorder) -> Option[BackendFault] {
         }
     }
     let mut seen_at: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](nw);
-    for i in 0..nw {
-        seen_at.push(false);
-    }
+    seen_at.resize(nw, false);
     // The walk holds widget indices; a stale child fails when it is pushed.
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut depths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    stack.push(widget_index(in rec.stage, rec.stage.root));
-    depths.push(1);
+    // Reuse the grouping buffers. A parent is expanded only once, so
+    // pending visits are bounded by the root plus one per edge.
+    let mut stack = owner;
+    let mut depths = next_at;
+    stack.resize(inc(ne), 0);
+    depths.resize(inc(ne), 0);
+    stack.try_set(0, widget_index(in rec.stage, rec.stage.root));
+    depths.try_set(0, 1);
+    let mut top: u64 = 1;
     let mut seen: u64 = 0;
     loop {
-        let top = stack.len();
         if top == 0 {
             break;
         }
-        let i = seq_u64(in stack, dec(top));
-        let depth = seq_u64(in depths, dec(top));
-        stack.truncate(dec(top));
-        depths.truncate(dec(top));
+        top = dec(top);
+        let i = seq_u64(in stack, top);
+        let depth = seq_u64(in depths, top);
         if depth > lim.depth {
             return budget(Budget::Depth);
         }
@@ -223,8 +224,9 @@ pub fn validate_final(inout rec: Recorder) -> Option[BackendFault] {
             if !cw.has_parent || cw.parent != widget {
                 return invalid(Invalid::BrokenParent);
             }
-            stack.push(c);
-            depths.push(inc(depth));
+            stack.try_set(top, c);
+            depths.try_set(top, inc(depth));
+            top = inc(top);
         }
     }
     if seen != n {
@@ -279,7 +281,7 @@ pub fn do_recorder_apply(
     if has_reject && reject >= count {
         return Option::Some(BackendFault::Injected(count));
     }
-    match validate_final(inout rec) {
+    match validate_final(in rec) {
         Option::Some(f) => {
             return Option::Some(f);
         },

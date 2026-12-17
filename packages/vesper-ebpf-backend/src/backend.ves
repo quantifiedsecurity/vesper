@@ -15,7 +15,9 @@
 // scalar, where s is 0 u8, 1 u32, 2 u64, 3 i64, 4 bool.
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
-use @vesper/check-data::util::{add, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    push_i128_decimal, add, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, default_type, display, TyKind, TyPass};
 use @vesper/check-data::world::{Adt, Variant, World, set_by_symbol};
@@ -324,7 +326,7 @@ fn intern(inout names: Names, in lit: Str) -> u32 {
     names.intern(in lit.as_bytes())
 }
 
-fn bool_at(in seq: ChunkSeq[bool], i: u64) -> bool {
+fn bool_at(in seq: Slice[bool], i: u64) -> bool {
     seq.try_get(i).unwrap_or(false)
 }
 
@@ -342,7 +344,14 @@ fn set64(inout seq: ChunkSeq[u64], i: u64, value: u64) {
 
 // Records the first error (`unsupported(rule, function, span, ...)`); the
 // caller appends the message.
-fn fail(inout backend: G, rule: u8, function: u32, has_span: bool, s0: u64, s1: u64) {
+fn fail(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    rule: u8,
+    function: u32,
+    has_span: bool,
+    s0: u64,
+    s1: u64
+) {
     backend.err = E_UNSUPPORTED;
     backend.err_rule = rule;
     backend.err_fn = function;
@@ -352,7 +361,7 @@ fn fail(inout backend: G, rule: u8, function: u32, has_span: bool, s0: u64, s1: 
     backend.message.clear();
 }
 
-fn fail_asm(inout backend: G) {
+fn fail_asm(inout backend.{err, message}: G) {
     backend.err = E_ASM;
     backend.message.clear();
 }
@@ -364,7 +373,7 @@ fn last_segment(in names: Names, symbol: u32, inout r#out: ChunkSeq[u8]) {
     let mut start: u64 = 0;
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= n {
+        if (i +% 1) >= n {
             break;
         }
         if names.byte(symbol, i) == 58 && names.byte(symbol, inc(i)) == 58 {
@@ -416,54 +425,6 @@ fn name_cmp(in names: Names, a: u32, b: u32) -> i64 {
         1
     } else {
         0
-    }
-}
-
-// The decimal text of a 128-bit two's-complement integer (lo, hi words).
-fn push_i128(inout message: ChunkSeq[u8], lo: u64, hi: u64) {
-    let neg = (hi >> 63) != 0;
-    let mut abs_lo = lo;
-    let mut abs_hi = hi;
-    if neg {
-        abs_lo = wrapping_sub(0, lo);
-        abs_hi = if lo == 0 {
-            wrapping_sub(0, hi)
-        } else {
-            wrapping_sub(NONE64, hi)
-        };
-        message.push(45);
-    }
-    if abs_hi == 0 {
-        push_decimal(inout message, abs_lo);
-        return;
-    }
-    // four 32-bit limbs, divided by ten until zero
-    let mut limbs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    limbs.push(abs_hi >> 32);
-    limbs.push(abs_hi & 4294967295);
-    limbs.push(abs_lo >> 32);
-    limbs.push(abs_lo & 4294967295);
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    loop {
-        let mut zero = true;
-        let mut rem: u64 = 0;
-        for i in 0..4 {
-            let dividend = wrapping_add(wrapping_shl_u64(rem, 32), u64_at(in limbs, i));
-            let quotient = dividend / 10;
-            rem = dividend % 10;
-            set64(inout limbs, i, quotient);
-            if quotient != 0 {
-                zero = false;
-            }
-        }
-        digits.push(wrapping_u8(wrapping_add(rem, 48)));
-        if zero {
-            break;
-        }
-    }
-    let n = digits.len();
-    for i in 0..n {
-        message.push(u8_at(in digits, wrapping_sub(wrapping_sub(n, 1), i)));
     }
 }
 
@@ -538,7 +499,7 @@ fn op_uses(in program: Program, inst: InstRow, inout r#out: ChunkSeq[u32]) {
     } else if op == Op::Data {
         let n = program.op(inc(operand_at));
         for k in 0..n {
-            r#out.push(pos32(in program, add(add(operand_at, 3), wrapping_mul(k, 2))));
+            r#out.push(pos32(in program, add(add(operand_at, 3), k *% 2)));
         }
     } else if op == Op::Call || op == Op::Tiled || op == Op::Seq || op == Op::Fip {
         args_values(in program, inc(operand_at), inout r#out);
@@ -554,7 +515,7 @@ fn op_uses(in program: Program, inst: InstRow, inout r#out: ChunkSeq[u32]) {
 fn args_values(in program: Program, at: u64, inout r#out: ChunkSeq[u32]) {
     let n = program.op(at);
     for k in 0..n {
-        r#out.push(pos32(in program, add(at, add(2, wrapping_mul(k, 4)))));
+        r#out.push(pos32(in program, add(at, add(2, k *% 4))));
     }
 }
 
@@ -575,12 +536,12 @@ fn term_uses(in program: Program, block: BlockRow, inout r#out: ChunkSeq[u32]) {
 // Block parameter `k` of `block`, and their count.
 fn block_nparams(in program: Program, block: BlockRow) -> u64 {
     let token_count = program.op(inc(block.ha));
-    program.op(add(block.ha, add(3, wrapping_mul(token_count, 2))))
+    program.op(add(block.ha, add(3, token_count *% 2)))
 }
 
 fn block_param(in program: Program, block: BlockRow, k: u64) -> u32 {
     let token_count = program.op(inc(block.ha));
-    pos32(in program, add(add(block.ha, add(4, wrapping_mul(token_count, 2))), k))
+    pos32(in program, add(add(block.ha, add(4, token_count *% 2)), k))
 }
 
 fn fn_block(in program: Program, func: FnRow, block_index: u64) -> BlockRow {
@@ -599,7 +560,7 @@ fn ir_index(in backend: G, name: u32) -> u64 {
 // ----- types ---------------------------------------------------------------------
 
 // `Scalar::of`.
-fn scalar_of(inout ctx: Ctx, ty: u32) -> u8 {
+fn scalar_of(inout ctx.{types, world.k}: Ctx, ty: u32) -> u8 {
     let defaulted = default_type(inout ctx.types, ty);
     let node = ctx.types.node(defaulted);
     if node.kind != TyKind::Named || node.n != 0 {
@@ -671,7 +632,7 @@ fn type_name(in ctx: Ctx, ty: u32) -> u32 {
 }
 
 // `repr` without its error: the representation, or REP_BAD.
-fn repr_of(inout ctx: Ctx, ty: u32) -> u8 {
+fn repr_of(inout ctx.{types, names, world}: Ctx, ty: u32) -> u8 {
     let defaulted = default_type(inout ctx.types, ty);
     let scalar = scalar_of(inout ctx, defaulted);
     if scalar != S_NONE {
@@ -708,7 +669,7 @@ fn repr_of(inout ctx: Ctx, ty: u32) -> u8 {
 }
 
 fn add8(a: u8, b: u8) -> u8 {
-    wrapping_add(a, b)
+    a +% b
 }
 
 fn fieldless(in world: World, adt: Adt) -> bool {
@@ -722,8 +683,8 @@ fn fieldless(in world: World, adt: Adt) -> bool {
 
 // `repr`: the representation of `ty`, or the TYPE error (REP_BAD).
 fn repr(
-    inout backend: G,
-    inout ctx: Ctx,
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    inout ctx.{names, types, world}: Ctx,
     ty: u32,
     function: u32,
     has_span: bool,
@@ -778,7 +739,7 @@ fn snake(in names: Names, symbol: u32, inout r#out: ChunkSeq[u8]) {
             if i > 0 {
                 r#out.push(95);
             }
-            r#out.push(wrapping_add(ch, 32));
+            r#out.push(ch +% 32);
         } else {
             r#out.push(ch);
         }
@@ -806,7 +767,7 @@ fn add_eop(inout backend: G, inout names: Names, eff: u32, op: u32, eop: EOp) {
     let key_sym = names.intern(in key.as_slice());
     let existing = eop_index(in backend, key_sym);
     if existing != 0 {
-        let ok = backend.eops.try_set(wrapping_sub(existing, 1), eop);
+        let ok = backend.eops.try_set(existing -% 1, eop);
     } else {
         set_by_symbol(inout backend.eop_by_callee, key_sym, inc32(n32(backend.eops.len())));
         backend.eops.push(eop);
@@ -839,7 +800,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         txt(inout backend.message, "` not found");
         return false;
     }
-    let entry_fn = extra.func(wrapping_sub(entry_index, 1));
+    let entry_fn = extra.func(entry_index -% 1);
     if entry_fn.param_count != 0 {
         fail(inout backend, R_ENTRY, entry, true, entry_fn.s0, entry_fn.s1);
         txt(
@@ -867,7 +828,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         backend.message.push(96);
         return false;
     }
-    if !check_action(inout backend, inout ctx, in extra, result_name) {
+    if !check_action(inout backend, in ctx, in extra, result_name) {
         return false;
     }
     // Reachable functions, entry first (depth-first order).
@@ -887,7 +848,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         }
         set_by_symbol(inout seen, name, 1);
         let world_index = extra.fn_index(name);
-        let func = extra.func(wrapping_sub(world_index, 1));
+        let func = extra.func(world_index -% 1);
         if func.generic_count != 0 {
             fail(inout backend, R_GENERIC, name, true, func.s0, func.s1);
             txt(
@@ -914,7 +875,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
             txt(inout backend.message, "function has no body");
             return false;
         }
-        let ir_fn = program.function(wrapping_sub(ir_pos, 1));
+        let ir_fn = program.function(ir_pos -% 1);
         found.clear();
         for block_index in 0..ir_fn.bc {
             let block = fn_block(in program, ir_fn, block_index);
@@ -951,7 +912,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         }
         let n = found.len();
         for k in 0..n {
-            stack.push(u32_at(in found, wrapping_sub(wrapping_sub(n, 1), k)));
+            stack.push(u32_at(in found, (n -% 1) -% k));
         }
     }
     true
@@ -962,7 +923,7 @@ fn effect_prefix(inout names: Names, callee: u32) -> u32 {
     let n = names.size(callee);
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= n {
+        if (i +% 1) >= n {
             return NONE32;
         }
         if names.byte(callee, i) == 58 && names.byte(callee, inc(i)) == 58 {
@@ -1014,7 +975,12 @@ fn variant_names_are(in ctx: Ctx, adt: Adt, action: u8) -> bool {
     true
 }
 
-fn check_action(inout backend: G, inout ctx: Ctx, in extra: Extra, enum_name: u32) -> bool {
+fn check_action(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message, action}: G,
+    in ctx: Ctx,
+    in extra: Extra,
+    enum_name: u32
+) -> bool {
     let id = ctx.world.lookup(enum_name);
     // Rust indexes `world.adts` here; a checked world always has it.
     let adt = ctx.world.adt(id);
@@ -1064,7 +1030,7 @@ fn effect_rule(
         txt(inout backend.message, "` is not declared");
         return false;
     }
-    let decl = extra.decl(wrapping_sub(decl_pos, 1));
+    let decl = extra.decl(decl_pos -% 1);
     if decl.generic_count != 0 {
         fail(inout backend, R_EFFECT, function, true, decl.s0, decl.s1);
         txt(inout backend.message, "effect `");
@@ -1086,7 +1052,13 @@ fn effect_rule(
 }
 
 // `bad(op, want)`: a recognised operation with the wrong signature.
-fn bad_signature(inout backend: G, in ctx: Ctx, function: u32, decl: XEff, op: u32) {
+fn bad_signature(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    in ctx: Ctx,
+    function: u32,
+    decl: XEff,
+    op: u32
+) {
     fail(inout backend, R_EFFECT, function, true, decl.s0, decl.s1);
     backend.message.push(96);
     sym(inout backend.message, in ctx.names, decl.name);
@@ -1235,8 +1207,8 @@ fn helper_effect(
 // `unify` of `map_effect`: false (with the MAP error) when `ty` is not a
 // map scalar or disagrees with `slot`.
 fn unify(
-    inout backend: G,
-    inout ctx: Ctx,
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    inout ctx.{types, world.k, names}: Ctx,
     function: u32,
     decl: XEff,
     inout slot: u8,
@@ -1276,7 +1248,11 @@ fn unify(
     true
 }
 
-fn map_err(inout backend: G, function: u32, decl: XEff) {
+fn map_err(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    function: u32,
+    decl: XEff
+) {
     fail(inout backend, R_MAP, function, true, decl.s0, decl.s1);
 }
 
@@ -1420,15 +1396,7 @@ fn map_effect(
     let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut map_kind: u8 = 0;
     let mut max: u32 = 0;
-    if !map_spec(
-        inout ctx,
-        in program,
-        in backend,
-        spec_sym,
-        inout map_kind,
-        inout max,
-        inout why
-    ) {
+    if !map_spec(in ctx, in program, in backend, spec_sym, inout map_kind, inout max, inout why) {
         map_err(inout backend, function, decl);
         txt(inout backend.message, "map effect `");
         sym(inout backend.message, in ctx.names, name);
@@ -1492,7 +1460,7 @@ fn map_effect(
         kind: map_kind,
         key: key_bytes,
         value: value_bytes,
-        max: max,
+        max,
         flags: 0
     });
     backend.map_effects.push(name);
@@ -1509,9 +1477,9 @@ fn map_effect(
                 helper: 0,
                 map: index,
                 map_op: u8_at(in map_ops, k),
-                key: key,
-                value: value,
-                map_kind: map_kind
+                key,
+                value,
+                map_kind
             }
         );
     }
@@ -1534,7 +1502,7 @@ pub fn validate_map(
             ascii = false;
         }
     }
-    if name.len() == 0 || name.len() >= OBJ_NAME_LEN || !ascii {
+    if name.is_empty() || name.len() >= OBJ_NAME_LEN || !ascii {
         txt(inout why, "map name \"");
         why.extend(in name.as_slice());
         txt(inout why, "\" must be 1..=15 ASCII bytes");
@@ -1589,7 +1557,7 @@ fn data_field(
 ) -> InstRow {
     let field_count = program.op(inc(inst.a));
     for k in 0..field_count {
-        let pair_at = add(add(inst.a, 2), wrapping_mul(k, 2));
+        let pair_at = add(add(inst.a, 2), k *% 2);
         if is(in names, pos32(in program, pair_at), field) {
             return def_of(in program, func, pos32(in program, inc(pair_at)), inout found);
         }
@@ -1601,7 +1569,7 @@ fn data_field(
 // `map_spec`: the kind and size of a constant `BpfMapSpec` function, or
 // the reason it is not one.
 fn map_spec(
-    inout ctx: Ctx,
+    in ctx: Ctx,
     in program: Program,
     in backend: G,
     name: u32,
@@ -1614,7 +1582,7 @@ fn map_spec(
         txt(inout why, "function not found");
         return false;
     }
-    let func = program.function(wrapping_sub(ir_pos, 1));
+    let func = program.function(ir_pos -% 1);
     let param_count = program.op(func.ha);
     let result = header_result(in program, func);
     if param_count != 0 || !is(in ctx.names, type_name(in ctx, result), "BpfMapSpec") {
@@ -1683,7 +1651,7 @@ fn map_spec(
     let hi = program.op(add(max_inst.a, 2));
     if hi != 0 || lo > 4294967295 {
         txt(inout why, "max_entries ");
-        push_i128(inout why, lo, hi);
+        push_i128_decimal(inout why, hi, lo);
         txt(inout why, " is out of range");
         return false;
     }
@@ -1708,7 +1676,7 @@ fn header_result(in program: Program, func: FnRow) -> u32 {
     pos32(in program, header_after_params(in program, func))
 }
 
-fn read_params(inout backend: G, in program: Program, func: FnRow) {
+fn read_params(inout backend.{params}: G, in program: Program, func: FnRow) {
     backend.params.clear();
     let param_count = program.op(func.ha);
     let mut at = inc(func.ha);
@@ -1718,9 +1686,9 @@ fn read_params(inout backend: G, in program: Program, func: FnRow) {
         let proj_count = program.op(add(at, 2));
         let ty_at = add(at, add(3, proj_count));
         backend.params.push(PInfo {
-            name: name,
-            pass: pass,
-            proj_count: proj_count,
+            name,
+            pass,
+            proj_count,
             ty: pos32(in program, ty_at),
             s0: program.op(inc(ty_at)),
             s1: program.op(add(ty_at, 2))
@@ -1745,7 +1713,7 @@ fn fn_pos(in backend: G, name: u32) -> u64 {
 fn world_fn(in extra: Extra, name: u32, inout found: bool) -> XFn {
     let index = extra.fn_index(name);
     found = index != 0;
-    extra.func(wrapping_sub(index, 1))
+    extra.func(index -% 1)
 }
 
 // `returns_directly`.
@@ -1775,9 +1743,9 @@ fn returns_directly(in program: Program, func: FnRow, block_index: u64, value: u
 
 // `tail_self_calls` of function `k` into `backend.tails`, and its callees
 // (not counting tail self-calls) into `backend.callees`, sorted by name.
-fn calls_of(inout backend: G, inout ctx: Ctx, in program: Program, k: u64) -> bool {
+fn calls_of(inout backend: G, in ctx: Ctx, in program: Program, k: u64) -> bool {
     let name = u32_at(in backend.functions, k);
-    let func = program.function(wrapping_sub(ir_index(in backend, name), 1));
+    let func = program.function(ir_index(in backend, name) -% 1);
     let tail_start = backend.tails.len();
     for block_index in 0..func.bc {
         let block = fn_block(in program, func, block_index);
@@ -1800,7 +1768,7 @@ fn calls_of(inout backend: G, inout ctx: Ctx, in program: Program, k: u64) -> bo
         }
     }
     backend.tail_starts.push(tail_start);
-    backend.tail_counts.push(wrapping_sub(backend.tails.len(), tail_start));
+    backend.tail_counts.push(backend.tails.len() -% tail_start);
     let callee_start = backend.callees.len();
     for block_index in 0..func.bc {
         let block = fn_block(in program, func, block_index);
@@ -1817,7 +1785,7 @@ fn calls_of(inout backend: G, inout ctx: Ctx, in program: Program, k: u64) -> bo
         }
     }
     backend.callee_starts.push(callee_start);
-    backend.callee_counts.push(wrapping_sub(backend.callees.len(), callee_start));
+    backend.callee_counts.push(backend.callees.len() -% callee_start);
     true
 }
 
@@ -1847,14 +1815,14 @@ fn insert_sorted(inout seq: ChunkSeq[u32], from: u64, symbol: u32, in names: Nam
         at = inc(at);
     }
     seq.push(0);
-    let mut j = wrapping_sub(seq.len(), 1);
+    let mut j = seq.len() -% 1;
     loop {
         if j <= at {
             break;
         }
-        let prev = u32_at(in seq, wrapping_sub(j, 1));
+        let prev = u32_at(in seq, j -% 1);
         set32(inout seq, j, prev);
-        j = wrapping_sub(j, 1);
+        j = j -% 1;
     }
     set32(inout seq, at, symbol);
 }
@@ -1888,7 +1856,7 @@ fn cycle(in backend: G, k: u64, inout path: ChunkSeq[u64], inout done: ChunkSeq[
     }
     path.push(k);
     for j in 0..callee_count(in backend, k) {
-        let callee_pos = wrapping_sub(fn_pos(in backend, callee_at(in backend, k, j)), 1);
+        let callee_pos = fn_pos(in backend, callee_at(in backend, k, j)) -% 1;
         if cycle(in backend, callee_pos, inout path, inout done) {
             return true;
         }
@@ -1901,14 +1869,11 @@ fn cycle(in backend: G, k: u64, inout path: ChunkSeq[u64], inout done: ChunkSeq[
 // `chain`: the worst call-chain bytes from function `k`, and its path.
 fn chain(in backend: G, k: u64, inout path: ChunkSeq[u64]) -> u32 {
     let frame = u32_at(in backend.frames, k);
-    let own = wrapping_mul(
-        wrapping_add(frame, wrapping_sub(FRAME_ALIGN, 1)) / FRAME_ALIGN,
-        FRAME_ALIGN
-    );
+    let own = ((frame +% (FRAME_ALIGN -% 1)) / FRAME_ALIGN) *% FRAME_ALIGN;
     let mut best: u32 = 0;
     let mut best_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for j in 0..callee_count(in backend, k) {
-        let callee_pos = wrapping_sub(fn_pos(in backend, callee_at(in backend, k, j)), 1);
+        let callee_pos = fn_pos(in backend, callee_at(in backend, k, j)) -% 1;
         let mut sub_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let callee_bytes = chain(in backend, callee_pos, inout sub_path);
         if callee_bytes > best {
@@ -1920,7 +1885,7 @@ fn chain(in backend: G, k: u64, inout path: ChunkSeq[u64]) -> u32 {
     path.clear();
     path.push(k);
     path.extend(in best_path.as_slice());
-    wrapping_add(own, best)
+    (own +% best)
 }
 
 fn join_names(
@@ -1971,7 +1936,7 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
         set_by_symbol(inout backend.fn_pos, u32_at(in backend.functions, k), inc32(n32(k)));
     }
     for k in 0..backend.functions.len() {
-        if !calls_of(inout backend, inout ctx, in program, k) {
+        if !calls_of(inout backend, in ctx, in program, k) {
             return false;
         }
     }
@@ -2010,7 +1975,7 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
         if !lower_fn(inout backend, inout ctx, in program, in extra, k) {
             return false;
         }
-        backend.frames.push(wrapping_mul(backend.slot_count, 8));
+        backend.frames.push(backend.slot_count *% 8);
     }
     for k in 0..backend.functions.len() {
         let frame_bytes = u32_at(in backend.frames, k);
@@ -2044,7 +2009,7 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
             backend.name.push(ch);
         }
     }
-    if backend.name.len() == 0 {
+    if backend.name.is_empty() {
         txt(inout backend.name, "prog");
     }
     let mut bad: u64 = 0;
@@ -2086,7 +2051,23 @@ fn vty(in backend: G, v: u32) -> u32 {
     backend.value_types.try_get(w(v)).unwrap_or(NONE32)
 }
 
-fn grow_values(inout backend: G, v: u32) {
+fn grow_values(
+    inout backend
+        .{
+            def_block,
+            is_tail,
+            last_use_block,
+            last_use_inst,
+            loc_kinds,
+            loc_values,
+            reprs,
+            use_max,
+            use_min,
+            value_count,
+            value_types
+        }: G,
+    v: u32
+) {
     let n = inc(w(v));
     if n <= backend.value_count {
         return;
@@ -2104,7 +2085,25 @@ fn grow_values(inout backend: G, v: u32) {
     backend.last_use_block.resize(n, 0);
 }
 
-fn set_loc(inout backend: G, v: u32, kind: u8, value: u64) {
+fn set_loc(
+    inout backend
+        .{
+            def_block,
+            is_tail,
+            last_use_block,
+            last_use_inst,
+            loc_kinds,
+            loc_values,
+            reprs,
+            use_max,
+            use_min,
+            value_count,
+            value_types
+        }: G,
+    v: u32,
+    kind: u8,
+    value: u64
+) {
     grow_values(inout backend, v);
     set8(inout backend.loc_kinds, w(v), kind);
     set64(inout backend.loc_values, w(v), value);
@@ -2122,7 +2121,24 @@ fn local_index(in backend: G, name: u32) -> u64 {
     w(u32_at(in backend.local_by_name, w(name)))
 }
 
-fn note_use(inout backend: G, v: u32, block_index: u64) {
+fn note_use(
+    inout backend
+        .{
+            def_block,
+            is_tail,
+            last_use_block,
+            last_use_inst,
+            loc_kinds,
+            loc_values,
+            reprs,
+            use_max,
+            use_min,
+            value_count,
+            value_types
+        }: G,
+    v: u32,
+    block_index: u64
+) {
     grow_values(inout backend, v);
     if block_index < u64_at(in backend.use_min, w(v)) {
         set64(inout backend.use_min, w(v), block_index);
@@ -2135,7 +2151,31 @@ fn note_use(inout backend: G, v: u32, block_index: u64) {
     }
 }
 
-fn reset_fn(inout backend: G) {
+fn reset_fn(
+    inout backend
+        .{
+            block_labels,
+            def_block,
+            is_tail,
+            key_slot,
+            last_line,
+            last_use_block,
+            last_use_inst,
+            loc_kinds,
+            loc_values,
+            local_by_name,
+            local_names,
+            local_rep,
+            local_slot,
+            reprs,
+            slot_count,
+            use_max,
+            use_min,
+            val_slot,
+            value_count,
+            value_types
+        }: G
+) {
     backend.value_count = 0;
     backend.value_types.clear();
     backend.loc_kinds.clear();
@@ -2169,7 +2209,7 @@ fn lower_fn(
 ) -> bool {
     reset_fn(inout backend);
     let name = u32_at(in backend.functions, k);
-    let func = program.function(wrapping_sub(ir_index(in backend, name), 1));
+    let func = program.function(ir_index(in backend, name) -% 1);
     backend.f_index = k;
     backend.f_name = name;
     backend.f_entry = k == 0;
@@ -2190,7 +2230,7 @@ fn lower_fn(
     let mut at = inc(header_after_params(in program, func));
     at = inc(at);
     let bound_count = program.op(at);
-    at = add(at, add(1, wrapping_mul(bound_count, 2)));
+    at = add(at, add(1, bound_count *% 2));
     let name_count = program.op(at);
     at = add(at, inc(name_count));
     let value_count = program.op(at);
@@ -2219,16 +2259,37 @@ fn lower_fn(
     emit(inout backend, inout ctx, in program, in extra, func)
 }
 
-fn fn_err(inout backend: G, rule: u8) {
+fn fn_err(
+    inout backend
+        .{
+            err,
+            err_fn,
+            err_has_span,
+            err_rule,
+            err_s0,
+            err_s1,
+            message,
+            f_has_span,
+            f_name,
+            f_s0,
+            f_s1
+        }: G,
+    rule: u8
+) {
     fail(inout backend, rule, backend.f_name, backend.f_has_span, backend.f_s0, backend.f_s1);
 }
 
-fn err_at(inout backend: G, rule: u8, s0: u64, s1: u64) {
+fn err_at(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message, f_name}: G,
+    rule: u8,
+    s0: u64,
+    s1: u64
+) {
     fail(inout backend, rule, backend.f_name, true, s0, s1);
 }
 
 // `check_signature`.
-fn check_signature(inout backend: G, inout ctx: Ctx) -> bool {
+fn check_signature(inout backend: G, inout ctx.{names, types, world}: Ctx) -> bool {
     let mut reg_count: u64 = 0;
     for k in 0..backend.params.len() {
         let param = param_at(in backend, k);
@@ -2289,7 +2350,7 @@ fn check_signature(inout backend: G, inout ctx: Ctx) -> bool {
         return false;
     }
     if rep >= REP_OPT {
-        let payload = wrapping_sub(rep, REP_OPT);
+        let payload = rep -% REP_OPT;
         if payload != S_U8 && payload != S_U32 && payload != S_BOOL {
             fn_err(inout backend, R_CALL);
             txt(
@@ -2304,7 +2365,7 @@ fn check_signature(inout backend: G, inout ctx: Ctx) -> bool {
 
 fn take_slots(inout next: u32, n: u32) -> u32 {
     let first = next;
-    next = wrapping_add(next, n);
+    next = next +% n;
     first
 }
 
@@ -2319,7 +2380,7 @@ fn allocate(
     let mut next: u32 = 0;
     let local_count = program.op(locals_at);
     for i in 0..local_count {
-        let at = add(inc(locals_at), wrapping_mul(i, 2));
+        let at = add(inc(locals_at), i *% 2);
         let local_name = pos32(in program, at);
         let ty = pos32(in program, inc(at));
         let rep = repr(
@@ -2337,8 +2398,8 @@ fn allocate(
         let slot = take_slots(inout next, rep_slots(rep));
         let local_pos = local_index(in backend, local_name);
         if local_pos != 0 {
-            set32(inout backend.local_slot, wrapping_sub(local_pos, 1), slot);
-            set8(inout backend.local_rep, wrapping_sub(local_pos, 1), rep);
+            set32(inout backend.local_slot, local_pos -% 1, slot);
+            set8(inout backend.local_rep, local_pos -% 1, rep);
         } else {
             set_by_symbol(
                 inout backend.local_by_name,
@@ -2357,7 +2418,7 @@ fn allocate(
             let inst = block_inst(in program, block, k);
             if inst.op == Op::Call {
                 let eop_pos = eop_index(in backend, pos32(in program, inst.a));
-                if eop_pos != 0 && eop_at(in backend, wrapping_sub(eop_pos, 1)).kind == EO_MAP {
+                if eop_pos != 0 && eop_at(in backend, eop_pos -% 1).kind == EO_MAP {
                     uses_map = true;
                 }
             }
@@ -2514,12 +2575,12 @@ fn allocate(
                     }
                 }
                 if !reused {
-                    pool_top = wrapping_add(pool_top, size);
+                    pool_top = pool_top +% size;
                 }
                 if pool_top > pool_max {
                     pool_max = pool_top;
                 }
-                set_loc(inout backend, dest, L_SLOT, w(wrapping_add(base, slot)));
+                set_loc(inout backend, dest, L_SLOT, w(base +% slot));
                 if u64_at(in backend.last_use_block, w(dest)) != stamp {
                     backend.free_slot.push(slot);
                     backend.free_size.push(size);
@@ -2535,13 +2596,13 @@ fn allocate(
                     && loc_kind(in backend, v) == L_SLOT
                     && loc_val(in backend, v) >= w(base)
                 {
-                    backend.free_slot.push(n32(wrapping_sub(loc_val(in backend, v), w(base))));
+                    backend.free_slot.push(n32(loc_val(in backend, v) -% w(base)));
                     backend.free_size.push(rep_slots(vrep(in backend, v)));
                 }
             }
         }
     }
-    backend.slot_count = wrapping_add(base, pool_max);
+    backend.slot_count = base +% pool_max;
     true
 }
 
@@ -2560,14 +2621,14 @@ fn is_param_def(in backend: G, in program: Program, func: FnRow, v: u32) -> bool
     false
 }
 
-fn swap_remove(inout backend: G, index: u64) {
+fn swap_remove(inout backend.{free_size, free_slot}: G, index: u64) {
     let n = backend.free_slot.len();
-    let last_slot = u32_at(in backend.free_slot, wrapping_sub(n, 1));
-    let last_size = u32_at(in backend.free_size, wrapping_sub(n, 1));
+    let last_slot = u32_at(in backend.free_slot, n -% 1);
+    let last_size = u32_at(in backend.free_size, n -% 1);
     set32(inout backend.free_slot, index, last_slot);
     set32(inout backend.free_size, index, last_size);
-    backend.free_slot.truncate(wrapping_sub(n, 1));
-    backend.free_size.truncate(wrapping_sub(n, 1));
+    backend.free_slot.truncate(n -% 1);
+    backend.free_size.truncate(n -% 1);
 }
 
 fn sort_dedup(inout seq: ChunkSeq[u32]) {
@@ -2579,19 +2640,19 @@ fn sort_dedup(inout seq: ChunkSeq[u32]) {
             if j == 0 {
                 break;
             }
-            let prev = u32_at(in seq, wrapping_sub(j, 1));
+            let prev = u32_at(in seq, j -% 1);
             if prev <= item {
                 break;
             }
             set32(inout seq, j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         set32(inout seq, j, item);
     }
     let mut kept: u64 = 0;
     for i in 0..n {
         let item = u32_at(in seq, i);
-        if i == 0 || item != u32_at(in seq, wrapping_sub(kept, 1)) {
+        if i == 0 || item != u32_at(in seq, kept -% 1) {
             set32(inout seq, kept, item);
             kept = inc(kept);
         }
@@ -2601,7 +2662,7 @@ fn sort_dedup(inout seq: ChunkSeq[u32]) {
 
 // ----- emission -----------------------------------------------------------------------
 
-fn mov_imm(inout backend: G, reg: u8, value: i64) {
+fn mov_imm(inout backend.{asm.slots}: G, reg: u8, value: i64) {
     if value >= -2147483648 && value <= 2147483647 {
         backend.asm.mov_i(reg, wrapping_i32(value));
     } else {
@@ -2609,15 +2670,21 @@ fn mov_imm(inout backend: G, reg: u8, value: i64) {
     }
 }
 
-fn st(inout backend: G, slot: u32, reg: u8) {
+fn st(inout backend.{asm.slots}: G, slot: u32, reg: u8) {
     backend.asm.stx(Size::DW, R10, slot_off(slot), reg);
 }
 
-fn st_imm(inout backend: G, slot: u32, value: i32) {
+fn st_imm(inout backend.{asm.slots}: G, slot: u32, value: i32) {
     backend.asm.st(Size::DW, R10, slot_off(slot), value);
 }
 
-fn undefined(inout backend: G, in ctx: Ctx, v: u32, s0: u64, s1: u64) {
+fn undefined(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, f_name, message}: G,
+    in ctx: Ctx,
+    v: u32,
+    s0: u64,
+    s1: u64
+) {
     err_at(inout backend, R_OPERATION, s0, s1);
     txt(inout backend.message, "value v");
     push_decimal(inout backend.message, w(v));
@@ -2641,7 +2708,7 @@ fn ld(inout backend: G, in ctx: Ctx, reg: u8, v: u32, part: u32, s0: u64, s1: u6
         };
         mov_imm(inout backend, reg, imm_value);
     } else {
-        let slot = wrapping_add(n32(loc_val(in backend, v)), part);
+        let slot = n32(loc_val(in backend, v)) +% part;
         backend.asm.ldx(Size::DW, reg, R10, slot_off(slot));
     }
     true
@@ -2677,13 +2744,18 @@ fn copy_to(inout backend: G, in ctx: Ctx, dst: u32, v: u32, parts: u32, s0: u64,
         if !ld(inout backend, in ctx, R1, v, part, s0, s1) {
             return false;
         }
-        st(inout backend, wrapping_add(dst, part), R1);
+        st(inout backend, dst +% part, R1);
     }
     true
 }
 
 // `LineTable::at` and `line`.
-fn line(inout backend: G, in extra: Extra, offset: u64, force: bool) {
+fn line(
+    inout backend.{asm.lines, asm.slots, last_line, line_starts}: G,
+    in extra: Extra,
+    offset: u64,
+    force: bool
+) {
     if !extra.has_source {
         return;
     }
@@ -2694,14 +2766,14 @@ fn line(inout backend: G, in extra: Extra, offset: u64, force: bool) {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         if u64_at(in backend.line_starts, mid) <= offset {
             lo = inc(mid);
         } else {
             hi = mid;
         }
     }
-    let line_index = if lo < 1 { 0 } else { wrapping_sub(lo, 1) };
+    let line_index = if lo < 1 { 0 } else { lo -% 1 };
     let start = u64_at(in backend.line_starts, line_index);
     let n = extra.source.len();
     let mut end = start;
@@ -2711,11 +2783,7 @@ fn line(inout backend: G, in extra: Extra, offset: u64, force: bool) {
         }
         end = inc(end);
     }
-    let col = if offset > start {
-        wrapping_sub(offset, start)
-    } else {
-        0
-    };
+    let col = if offset > start { offset -% start } else { 0 };
     let line_num = n32(inc(line_index));
     if force || line_num != backend.last_line {
         let mut text_start = start;
@@ -2727,10 +2795,10 @@ fn line(inout backend: G, in extra: Extra, offset: u64, force: bool) {
             text_start = inc(text_start);
         }
         loop {
-            if text_end <= text_start || !space(u8_at(in extra.source, wrapping_sub(text_end, 1))) {
+            if text_end <= text_start || !space(u8_at(in extra.source, text_end -% 1)) {
                 break;
             }
-            text_end = wrapping_sub(text_end, 1);
+            text_end = text_end -% 1;
         }
         backend.asm.line(line_num, n32(inc(col)), text_start, text_end);
         backend.last_line = line_num;
@@ -2741,7 +2809,7 @@ fn space(byte: u8) -> bool {
     byte == 32 || (byte >= 9 && byte <= 13)
 }
 
-fn asm_err_bind(inout backend: G, label: u64) -> bool {
+fn asm_err_bind(inout backend.{asm.labels, asm.slots, err, message}: G, label: u64) -> bool {
     if backend.asm.bind(label) {
         return true;
     }
@@ -2768,13 +2836,13 @@ fn emit(
         let mut arg_reg: u64 = 0;
         for param_index in 0..backend.params.len() {
             let param = param_at(in backend, param_index);
-            let local_pos = wrapping_sub(local_index(in backend, param.name), 1);
+            let local_pos = local_index(in backend, param.name) -% 1;
             let rep = u8_at(in backend.local_rep, local_pos);
             if rep != REP_UNIT {
                 st(
                     inout backend,
                     u32_at(in backend.local_slot, local_pos),
-                    wrapping_add(R2, wrapping_u8(arg_reg))
+                    R2 +% wrapping_u8(arg_reg)
                 );
                 arg_reg = inc(arg_reg);
             }
@@ -2926,14 +2994,14 @@ fn instruction(
             );
             return false;
         }
-        let slot = u32_at(in backend.local_slot, wrapping_sub(local_pos, 1));
-        let rep = u8_at(in backend.local_rep, wrapping_sub(local_pos, 1));
+        let slot = u32_at(in backend.local_slot, local_pos -% 1);
+        let rep = u8_at(in backend.local_rep, local_pos -% 1);
         let mut dest: u32 = 0;
         let mut ok = true;
         if dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
             for part in 0..rep_slots(rep) {
-                backend.asm.ldx(Size::DW, R1, R10, slot_off(wrapping_add(slot, part)));
-                st(inout backend, wrapping_add(dest, part), R1);
+                backend.asm.ldx(Size::DW, R1, R10, slot_off(slot +% part));
+                st(inout backend, dest +% part, R1);
             }
         }
         return ok;
@@ -2961,8 +3029,8 @@ fn instruction(
             txt(inout backend.message, "`: only whole scalar locals are writable");
             return false;
         }
-        let slot = u32_at(in backend.local_slot, wrapping_sub(local_pos, 1));
-        let rep = u8_at(in backend.local_rep, wrapping_sub(local_pos, 1));
+        let slot = u32_at(in backend.local_slot, local_pos -% 1);
+        let rep = u8_at(in backend.local_rep, local_pos -% 1);
         if is(in ctx.names, assign_op, "=") {
             return copy_to(inout backend, in ctx, slot, value, rep_slots(rep), s0, s1);
         }
@@ -2983,10 +3051,10 @@ fn instruction(
         for part in 0..n {
             bin_op.push(ctx.names.byte(assign_op, part));
         }
-        if n > 0 && u8_at(in bin_op, wrapping_sub(n, 1)) == 61 {
-            bin_op.truncate(wrapping_sub(n, 1));
+        if n > 0 && u8_at(in bin_op, n -% 1) == 61 {
+            bin_op.truncate(n -% 1);
         }
-        if !arith(inout backend, in ctx, in bin_op, wrapping_sub(rep, REP_SCALAR), s0, s1) {
+        if !arith(inout backend, in ctx, in bin_op, rep -% REP_SCALAR, s0, s1) {
             return false;
         }
         st(inout backend, slot, R1);
@@ -3139,7 +3207,7 @@ fn binary(inout backend: G, inout ctx: Ctx, in program: Program, inst: InstRow) 
     }
     let mut op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     ctx.names.write(bin_op, inout op_text);
-    if !arith(inout backend, in ctx, in op_text, wrapping_sub(operand, REP_SCALAR), s0, s1) {
+    if !arith(inout backend, in ctx, in op_text, operand -% REP_SCALAR, s0, s1) {
         return false;
     }
     if has_dest {
@@ -3165,7 +3233,15 @@ fn bytes_are(in bytes: ChunkSeq[u8], in lit: Str) -> bool {
 // `arith`: r1 = r1 <op> r2, wrapping at the width of scalar `scalar`.
 // `i64` division and remainder are the ISA v4 `sdiv`/`smod`; the checker
 // has ruled out a zero divisor and `i64::MIN / -1` (Rust's `arith`).
-fn arith(inout backend: G, in ctx: Ctx, in op: ChunkSeq[u8], scalar: u8, s0: u64, s1: u64) -> bool {
+fn arith(
+    inout backend
+        .{asm.slots, err, err_fn, err_has_span, err_rule, err_s0, err_s1, f_name, message}: G,
+    in ctx: Ctx,
+    in op: ChunkSeq[u8],
+    scalar: u8,
+    s0: u64,
+    s1: u64
+) -> bool {
     let signed = scalar == S_I64;
     let alu = if bytes_are(in op, "+") || bytes_are(in op, "wrapping_add") {
         AluOp::Add
@@ -3227,8 +3303,8 @@ fn bind(
             backend.message.push(96);
             return false;
         }
-        let slot = u32_at(in backend.local_slot, wrapping_sub(local_pos, 1));
-        let rep = u8_at(in backend.local_rep, wrapping_sub(local_pos, 1));
+        let slot = u32_at(in backend.local_slot, local_pos -% 1);
+        let rep = u8_at(in backend.local_rep, local_pos -% 1);
         return copy_to(inout backend, in ctx, slot, value, rep_slots(rep), s0, s1);
     }
     if kind == Pat::Constructor {
@@ -3255,7 +3331,7 @@ fn bind(
                 if !ld(inout backend, in ctx, R1, value, 1, s0, s1) {
                     return false;
                 }
-                st(inout backend, u32_at(in backend.local_slot, wrapping_sub(local_pos, 1)), R1);
+                st(inout backend, u32_at(in backend.local_slot, local_pos -% 1), R1);
                 return true;
             }
             if sub_kind == Pat::Wild || sub_kind == Pat::Literal {
@@ -3294,15 +3370,9 @@ fn call(
     let nargs = program.op(args);
     let eop_pos = eop_index(in backend, callee);
     if eop_pos != 0 {
-        return effect_op(
-            inout backend,
-            in ctx,
-            in program,
-            eop_at(in backend, wrapping_sub(eop_pos, 1)),
-            inst
-        );
+        return effect_op(inout backend, in ctx, in program, eop_at(in backend, eop_pos -% 1), inst);
     }
-    if bool_at(in backend.is_tail, w(inst.dest)) {
+    if bool_at(in backend.is_tail.as_slice(), w(inst.dest)) {
         // assign the parameters, jump back; the arguments live in value
         // slots, so no parameter is overwritten before it is read
         for param_index in 0..backend.params.len() {
@@ -3310,10 +3380,10 @@ fn call(
                 break;
             }
             let param = param_at(in backend, param_index);
-            let local_pos = wrapping_sub(local_index(in backend, param.name), 1);
+            let local_pos = local_index(in backend, param.name) -% 1;
             let rep = u8_at(in backend.local_rep, local_pos);
             if rep != REP_UNIT {
-                let arg = pos32(in program, add(args, add(2, wrapping_mul(param_index, 4))));
+                let arg = pos32(in program, add(args, add(2, param_index *% 4)));
                 if !ld(inout backend, in ctx, R1, arg, 0, s0, s1) {
                     return false;
                 }
@@ -3332,7 +3402,7 @@ fn call(
         backend.message.push(96);
         return false;
     }
-    let label = u64_at(in backend.fn_label, wrapping_sub(pos, 1));
+    let label = u64_at(in backend.fn_label, pos -% 1);
     let mut has_span = false;
     let callee_fn = world_fn(in extra, callee, inout has_span);
     let mut arg_reg: u64 = 0;
@@ -3341,7 +3411,7 @@ fn call(
             break;
         }
         let callee_param = extra.param(add(callee_fn.param_start, param_index));
-        let at = add(args, add(1, wrapping_mul(param_index, 4)));
+        let at = add(args, add(1, param_index *% 4));
         if wrapping_u8(program.op(at)) == TyPass::Inout {
             err_at(inout backend, R_CALL, s0, s1);
             txt(inout backend.message, "inout arguments are not supported");
@@ -3363,7 +3433,7 @@ fn call(
             if !ld(
                 inout backend,
                 in ctx,
-                wrapping_add(R2, wrapping_u8(arg_reg)),
+                R2 +% wrapping_u8(arg_reg),
                 pos32(in program, inc(at)),
                 0,
                 s0,
@@ -3393,17 +3463,17 @@ fn call(
     ok
 }
 
-fn key_ptr(inout backend: G, reg: u8) {
+fn key_ptr(inout backend.{asm.slots, key_slot}: G, reg: u8) {
     backend.asm.mov_reg(reg, R10);
     backend.asm.add_i(reg, widen_i32(slot_off(backend.key_slot)));
 }
 
-fn val_ptr(inout backend: G, reg: u8) {
+fn val_ptr(inout backend.{asm.slots, val_slot}: G, reg: u8) {
     backend.asm.mov_reg(reg, R10);
     backend.asm.add_i(reg, widen_i32(slot_off(backend.val_slot)));
 }
 
-fn update_with(inout backend: G, map: u64, flags: i32) {
+fn update_with(inout backend.{asm.relocs, asm.slots, key_slot, val_slot}: G, map: u64, flags: i32) {
     backend.asm.ld_map(R1, map);
     key_ptr(inout backend, R2);
     val_ptr(inout backend, R3);
@@ -3422,7 +3492,7 @@ fn value_size(scalar: u8) -> Size {
 }
 
 fn arg_value(in program: Program, inst: InstRow, k: u64) -> u32 {
-    pos32(in program, add(inc(inst.a), add(2, wrapping_mul(k, 4))))
+    pos32(in program, add(inc(inst.a), add(2, k *% 4)))
 }
 
 // `effect`: a recognised effect operation.
@@ -3586,7 +3656,7 @@ fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst:
     asm_err_bind(inout backend, done)
 }
 
-fn jump_to(inout backend: G, from: u64, to: u64) {
+fn jump_to(inout backend.{asm.fixes, asm.slots, block_labels}: G, from: u64, to: u64) {
     if to != inc(from) {
         backend.asm.ja(u64_at(in backend.block_labels, to));
     }

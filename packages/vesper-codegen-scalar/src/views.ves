@@ -15,7 +15,7 @@ use @vesper/place-ir::codes::{Op};
 // The set flag in `entry_views`' first answer word.
 const SET: u64 = 1;
 
-fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn at64(in s: Slice[u64], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => NONE64,
@@ -66,9 +66,9 @@ const VIEWS_WHY_AT: u64 = 1;
 // operation. Skip encoding and decoding the graph when none can exist.
 fn has_sequence(in p: Program, fi: u64) -> bool {
     let f = p.function(fi);
-    for bi in f.b0..wrapping_add(f.b0, f.bc) {
+    for bi in f.b0..(f.b0 +% f.bc) {
         let b = p.block(bi);
-        for i in b.i0..wrapping_add(b.i0, b.ic) {
+        for i in b.i0..(b.i0 +% b.ic) {
             if p.inst(i).op == Op::Seq {
                 return true;
             }
@@ -90,8 +90,8 @@ fn entry_views_kept(in p: Program, inout t: Types, in names: Names, fi: u64) -> 
     }
     let top = stage2_heap_mark();
     let high = copy_words(in rows);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+    let need = stage2_heap_mark() -% top;
+    if from == NO_HEAP_MARK || top < from || need > (top -% from) {
         return high;
     }
     stage2_heap_reset(from);
@@ -115,14 +115,19 @@ const NO_HEAP_MARK: u64 = 0;
 // its flags with its root's name symbol, then the same
 // words and its preheader block. `HOIST_NONE`, or why a header hoist is not such a
 // view (a bounds-hoist `HOIST_*` reason or `VIEW_UNMAPPED`).
-pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u64]) -> u64 {
+pub fn graph_views(
+    inout c.{names, types, world}: Ctx,
+    in p: Program,
+    fi: u64,
+    inout r#out: ChunkSeq[u64]
+) -> u64 {
     if !has_sequence(in p, fi) {
         r#out.push(0);
         return HOIST_NONE;
     }
     let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
-    if at64(in rows, 0) != SET {
-        return at64(in rows, VIEWS_WHY_AT);
+    if at64(in rows.as_slice(), 0) != SET {
+        return at64(in rows.as_slice(), VIEWS_WHY_AT);
     }
     let ids = value_ids(in p, fi);
     let count_at = r#out.len();
@@ -133,20 +138,20 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u
         if k >= rows.len() {
             break;
         }
-        let word = at64(in rows, k);
+        let word = at64(in rows.as_slice(), k);
         let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
         let word_at = r#out.len();
         r#out.push(word);
-        let nr = at64(in rows, wrapping_add(k, 1));
+        let nr = at64(in rows.as_slice(), k +% 1);
         r#out.push(nr);
-        k = wrapping_add(k, VIEW_ROW_HEADER_WORDS);
+        k = k +% VIEW_ROW_HEADER_WORDS;
         for _ in 0..nr {
-            let index = position(in ids, at64(in rows, k));
+            let index = position(in ids, at64(in rows.as_slice(), k));
             if index == NONE64 {
                 return VIEW_UNMAPPED;
             }
             r#out.push(index);
-            k = wrapping_add(k, 1);
+            k = k +% 1;
         }
         // A preheader view's root (#3132), named: its index among the
         // graph's locals, and its type for the fields below.
@@ -180,17 +185,17 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u
         }
         // A preheader view's block.
         if (word & PREHEADER_VIEW) != 0 {
-            r#out.push(at64(in rows, k));
-            k = wrapping_add(k, 1);
+            r#out.push(at64(in rows.as_slice(), k));
+            k = k +% 1;
         }
-        nviews = wrapping_add(nviews, 1);
+        nviews = nviews +% 1;
     }
     let ok = r#out.try_set(count_at, nviews);
     HOIST_NONE
 }
 
 // The byte offset and type of field `sym` of struct type `ty`, or NONE64.
-fn field_of(inout c: Ctx, ty: u32, sym: u32) -> (u64, u32) {
+fn field_of(inout c.{names, types, world}: Ctx, ty: u32, sym: u32) -> (u64, u32) {
     let mut ls = layouts_new();
     let d = default_type(inout c.types, ty);
     let l = layout_of(inout ls, inout c.types, inout c.names, in c.world, d);
@@ -199,7 +204,7 @@ fn field_of(inout c: Ctx, ty: u32, sym: u32) -> (u64, u32) {
     }
     let node = ls.node(l);
     for j in 0..widen_u64(node.n) {
-        let lf = ls.lfield(wrapping_add(widen_u64(node.a), j));
+        let lf = ls.lfield(widen_u64(node.a) +% j);
         if lf.name == sym {
             return (wrapping_u64(widen_i64(lf.offset)), lf.ty);
         }
@@ -215,13 +220,13 @@ fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
     if index >= np {
         return NONE32;
     }
-    i = wrapping_add(i, HEADER_PARAM_COUNT_WORDS);
+    i = i +% HEADER_PARAM_COUNT_WORDS;
     for k in 0..np {
-        let nproj = p.op(wrapping_add(i, HEADER_PARAM_PATH_COUNT_AT));
+        let nproj = p.op(i +% HEADER_PARAM_PATH_COUNT_AT);
         if k == index {
-            return wrapping_u32(p.op(wrapping_add(wrapping_add(i, HEADER_PARAM_TYPE_AT), nproj)));
+            return wrapping_u32(p.op((i +% HEADER_PARAM_TYPE_AT) +% nproj));
         }
-        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+        i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
     NONE32
 }
@@ -232,24 +237,24 @@ fn value_ids(in p: Program, fi: u64) -> ChunkSeq[u64] {
     let f = p.function(fi);
     let mut i = f.ha;
     let np = p.op(i);
-    i = wrapping_add(i, HEADER_PARAM_COUNT_WORDS);
+    i = i +% HEADER_PARAM_COUNT_WORDS;
     for _ in 0..np {
         // name, pass, path count and paths, type, span start and end
-        let nproj = p.op(wrapping_add(i, HEADER_PARAM_PATH_COUNT_AT));
-        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+        let nproj = p.op(i +% HEADER_PARAM_PATH_COUNT_AT);
+        i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
     // result and effects, then the bounds' pairs and the names
-    i = wrapping_add(i, HEADER_RESULT_WORDS);
+    i = i +% HEADER_RESULT_WORDS;
     let nb = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nb, BOUND_PAIR_WORDS));
+    i = (i +% 1) +% (nb *% BOUND_PAIR_WORDS);
     let nn = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), nn);
+    i = (i +% 1) +% nn;
     let nv = p.op(i);
-    i = wrapping_add(i, 1);
+    i = i +% 1;
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for _ in 0..nv {
         ids.push(p.op(i));
-        i = wrapping_add(i, VALUE_WORDS);
+        i = i +% VALUE_WORDS;
     }
     ids
 }
@@ -261,25 +266,25 @@ fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
     let f = p.function(fi);
     let mut i = f.ha;
     let np = p.op(i);
-    i = wrapping_add(i, HEADER_PARAM_COUNT_WORDS);
+    i = i +% HEADER_PARAM_COUNT_WORDS;
     for _ in 0..np {
-        let nproj = p.op(wrapping_add(i, HEADER_PARAM_PATH_COUNT_AT));
-        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+        let nproj = p.op(i +% HEADER_PARAM_PATH_COUNT_AT);
+        i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
-    i = wrapping_add(i, HEADER_RESULT_WORDS);
+    i = i +% HEADER_RESULT_WORDS;
     let nb = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nb, BOUND_PAIR_WORDS));
+    i = (i +% 1) +% (nb *% BOUND_PAIR_WORDS);
     let nn = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), nn);
+    i = (i +% 1) +% nn;
     let nv = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nv, VALUE_WORDS));
+    i = (i +% 1) +% (nv *% VALUE_WORDS);
     let nl = p.op(i);
-    i = wrapping_add(i, 1);
+    i = i +% 1;
     for k in 0..nl {
         if p.op(i) == widen_u64(sym) {
-            return (k, wrapping_u32(p.op(wrapping_add(i, 1))));
+            return (k, wrapping_u32(p.op(i +% 1)));
         }
-        i = wrapping_add(i, LOCAL_WORDS);
+        i = i +% LOCAL_WORDS;
     }
     (NONE64, NONE32)
 }
@@ -287,12 +292,12 @@ fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
 // A name in a view row at `k`, its byte count then its bytes; `k` moves
 // past it.
 fn row_name(in rows: ChunkSeq[u64], inout k: u64) -> ChunkSeq[u8] {
-    let n = at64(in rows, k);
-    k = wrapping_add(k, 1);
+    let n = at64(in rows.as_slice(), k);
+    k = k +% 1;
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for _ in 0..n {
-        name.push(wrapping_u8(at64(in rows, k)));
-        k = wrapping_add(k, 1);
+        name.push(wrapping_u8(at64(in rows.as_slice(), k)));
+        k = k +% 1;
     }
     name
 }
@@ -300,7 +305,7 @@ fn row_name(in rows: ChunkSeq[u64], inout k: u64) -> ChunkSeq[u8] {
 // The index of `x` in `ids`, or NONE64.
 fn position(in ids: ChunkSeq[u64], x: u64) -> u64 {
     for k in 0..ids.len() {
-        if at64(in ids, k) == x {
+        if at64(in ids.as_slice(), k) == x {
             return k;
         }
     }

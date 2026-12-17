@@ -4,7 +4,7 @@
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass, default_type, display};
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{take_vector, return_vector, add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
@@ -131,7 +131,7 @@ const STR_SUBSTR_MSG: Str = "Lean extraction does not model the string operation
 const FLOAT_REFUSAL_PREFIX: Str = "Lean extraction does not model the float intrinsic '";
 const FLOAT_REFUSAL_SUFFIX: Str = "' yet (vesper.float.ieee754/1: only + - * /, negation and comparisons of f32 and f64 are modeled)";
 
-fn intern_str(inout ctx: Ctx, in s: Str) -> u32 {
+fn intern_str(inout ctx.{names}: Ctx, in s: Str) -> u32 {
     ctx.names.intern(in s.as_bytes())
 }
 
@@ -149,9 +149,33 @@ fn sym_ends_with(in names: Names, sym: u32, in suffix: Slice[u8]) -> bool {
     if n < m {
         return false;
     }
-    let start = wrapping_sub(n, m);
+    let start = n -% m;
     for i in 0..m {
         if names.byte(sym, add(start, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+const METHOD_SEPARATOR: Str = "::";
+
+fn method_suffix(in names: Names, name: u32, method: u32) -> bool {
+    let n = names.size(name);
+    let len = names.size(method);
+    let sep = METHOD_SEPARATOR.as_bytes();
+    if n < add(len, sep.len()) {
+        return false;
+    }
+    let at = n -% len;
+    let start = at -% sep.len();
+    for i in 0..sep.len() {
+        if names.byte(name, add(start, i)) != sep.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    for i in 0..len {
+        if names.byte(name, add(at, i)) != names.byte(method, i) {
             return false;
         }
     }
@@ -200,7 +224,7 @@ fn row_holder(inout types: Types, effects_row: u32) -> u32 {
     )
 }
 
-fn expr_type_word(inout ctx: Ctx, s0: u64, s1: u64) -> u64 {
+fn expr_type_word(inout ctx.{types, world}: Ctx, s0: u64, s1: u64) -> u64 {
     let ty = ctx.world.expr_type(s0, s1);
     if ty == NONE32 {
         NONE
@@ -209,7 +233,7 @@ fn expr_type_word(inout ctx: Ctx, s0: u64, s1: u64) -> u64 {
     }
 }
 
-fn expr_type_id(inout ctx: Ctx, s0: u64, s1: u64) -> u32 {
+fn expr_type_id(inout ctx.{types, world}: Ctx, s0: u64, s1: u64) -> u32 {
     let ty = ctx.world.expr_type(s0, s1);
     if ty == NONE32 {
         NONE32
@@ -466,7 +490,7 @@ fn parse_decimal_after(in names: Names, sym: u32, start: u64) -> u64 {
     for i in start..n {
         let c = names.byte(sym, i);
         if c >= 48 && c <= 57 {
-            val = add(wrapping_mul(val, 10), widen_u64(wrapping_sub(c, 48)));
+            val = add(val *% 10, widen_u64(c -% 48));
         } else {
             break;
         }
@@ -673,7 +697,7 @@ fn wrapping_intrinsic_op(in names: Names, sym: u32) -> Str {
     ""
 }
 
-fn push_name_class(inout ctx: Ctx, sym: u32, inout r#out: ChunkSeq[u64]) {
+fn push_name_class(inout ctx.{names}: Ctx, sym: u32, inout r#out: ChunkSeq[u64]) {
     let float_word = if is_float_intrinsic(in ctx.names, sym) {
         let mut msg = ChunkSeq::new[u8]();
         push_bytes(in FLOAT_REFUSAL_PREFIX, inout msg);
@@ -725,7 +749,7 @@ fn is_open_type(in types: Types, ty: u32) -> bool {
     false
 }
 
-fn call_instance_key(inout ctx: Ctx, in lower: LowerAst, ex: Ex) -> u64 {
+fn call_instance_key(inout ctx.{names, types}: Ctx, in lower: LowerAst, ex: Ex) -> u64 {
     if ex.m == 0 {
         return NONE;
     }
@@ -783,6 +807,9 @@ fn call_instance_key(inout ctx: Ctx, in lower: LowerAst, ex: Ex) -> u64 {
     w(ctx.names.intern(in out_bytes.as_slice()))
 }
 
+// Each recorded name carries its symbol and the two span endpoints.
+const CLAUSE_NAME_WORDS: u64 = 3;
+
 fn push_clause_names_walk(in lower: LowerAst, expr_id: u64, inout r#out: ChunkSeq[u64]) {
     let ex = lower.ex(expr_id);
     let ek = widen_u64(ex.kind);
@@ -812,7 +839,7 @@ fn push_clause_names_walk(in lower: LowerAst, expr_id: u64, inout r#out: ChunkSe
         push_clause_names_walk(in lower, ex.c, inout r#out);
     } else if ek == X_BLOCK {
         for i in 0..ex.n {
-            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let base = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
             push_clause_names_walk(
                 in lower,
                 lower.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)),
@@ -833,7 +860,7 @@ fn push_clause_names_walk(in lower: LowerAst, expr_id: u64, inout r#out: ChunkSe
             push_clause_names_walk(in lower, ex.a, inout r#out);
         }
         for i in 0..ex.n {
-            let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+            let base = add(ex.b, i *% CALL_ARG_WORDS);
             push_clause_names_walk(
                 in lower,
                 lower.x(add(base, CALL_ARG_VALUE_OFFSET)),
@@ -878,7 +905,12 @@ fn push_clause_names_walk(in lower: LowerAst, expr_id: u64, inout r#out: ChunkSe
     }
 }
 
-fn push_clause(inout low: L, clause_id: u64, with_names: bool, inout r#out: ChunkSeq[u64]) {
+fn push_clause(
+    inout low.{ast, ctx.names, free_names}: L,
+    clause_id: u64,
+    with_names: bool,
+    inout r#out: ChunkSeq[u64]
+) {
     let cl = low.ast.clause(clause_id);
     r#out.push(w(cl.name));
     r#out.push(cl.pattern_count);
@@ -893,13 +925,11 @@ fn push_clause(inout low: L, clause_id: u64, with_names: bool, inout r#out: Chun
         r#out.push(w(u32_at(in free, i)));
     }
     if with_names {
-        let mut found = ChunkSeq::new[u64]();
-        push_clause_names_walk(in low.ast, cl.body, inout found);
-        let n = found.len() / 3;
-        r#out.push(n);
-        for i in 0..found.len() {
-            r#out.push(u64_at(in found, i));
-        }
+        let count_at = r#out.len();
+        r#out.push(0);
+        push_clause_names_walk(in low.ast, cl.body, inout r#out);
+        let count = (r#out.len() -% inc(count_at)) / CLAUSE_NAME_WORDS;
+        r#out.try_set(count_at, count);
     }
 }
 
@@ -960,7 +990,7 @@ fn collect_written_names(
         let ck = widen_u64(callee.kind);
         let arrow = ctx.world.expr_type(callee.s0, callee.s1);
         for k in 0..ex.n {
-            let arg_base = add(ex.b, wrapping_mul(k, CALL_ARG_WORDS));
+            let arg_base = add(ex.b, k *% CALL_ARG_WORDS);
             let arg_pass = lower.x(arg_base) & LOW_BYTE_MASK;
             let arg_ex = lower.x(add(arg_base, CALL_ARG_VALUE_OFFSET));
             let mut is_inout = arg_pass == widen_u64(TyPass::Inout);
@@ -1046,12 +1076,9 @@ fn collect_written_names(
                                 }
                             }
                         }
-                        let mut suffix_buf = ChunkSeq::new[u8]();
-                        push_bytes(in "::", inout suffix_buf);
-                        ctx.names.write(op, inout suffix_buf);
                         for i in 0..world_fn_count {
                             let f = lower.function(i);
-                            if sym_ends_with(in ctx.names, f.name, in suffix_buf.as_slice())
+                            if method_suffix(in ctx.names, f.name, op)
                                 && inc(k) < f.param_count
                                 && lower.param(add(f.param_start, inc(k))).pass == TyPass::Inout
                             {
@@ -1113,7 +1140,7 @@ fn collect_written_names(
         collect_written_names(in ctx, in lower, ex.c, world_fn_count, inout r#out);
     } else if ek == X_BLOCK {
         for i in 0..ex.n {
-            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let base = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
             collect_written_names(
                 in ctx,
                 in lower,
@@ -1159,13 +1186,12 @@ fn collect_lexical(in lower: LowerAst, expr_id: u64, inout lexical: ChunkSeq[u32
     if ek == X_HANDLE {
         let h = lower.handler(ex.a);
         if h.label != 0 {
-            push_unique_sym(inout lexical, n32(wrapping_sub(w(h.label), 1)));
+            push_unique_sym(inout lexical, n32(w(h.label) -% 1));
         }
         for i in 0..h.op_count {
             let cl = lower.clause(add(inc(h.return_clause), i));
             if cl.pattern_count > 0 {
-                let last_pat = lower
-                    .pt(lower.x(add(cl.pattern_start, wrapping_sub(cl.pattern_count, 1))));
+                let last_pat = lower.pt(lower.x(add(cl.pattern_start, cl.pattern_count -% 1)));
                 if last_pat.kind == Pat::Bind {
                     push_unique_sym(inout lexical, n32(last_pat.a));
                 }
@@ -1203,7 +1229,7 @@ fn collect_lexical(in lower: LowerAst, expr_id: u64, inout lexical: ChunkSeq[u32
         collect_lexical(in lower, ex.c, inout lexical);
     } else if ek == X_BLOCK {
         for i in 0..ex.n {
-            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let base = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
             collect_lexical(
                 in lower,
                 lower.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)),
@@ -1216,7 +1242,7 @@ fn collect_lexical(in lower: LowerAst, expr_id: u64, inout lexical: ChunkSeq[u32
     } else if ek == X_CALL {
         collect_lexical(in lower, ex.a, inout lexical);
         for i in 0..ex.n {
-            let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+            let base = add(ex.b, i *% CALL_ARG_WORDS);
             collect_lexical(in lower, lower.x(add(base, CALL_ARG_VALUE_OFFSET)), inout lexical);
         }
     } else if ek == X_IF {
@@ -1343,22 +1369,18 @@ fn collect_handle_routes(
             }
             if !skip {
                 let m = n32(callee.b);
-                let mut suffix_buf = ChunkSeq::new[u8]();
-                push_bytes(in "::", inout suffix_buf);
-                ctx.names.write(m, inout suffix_buf);
-                let mut matches = ChunkSeq::new[u32]();
-                for i in 0..world_fn_count {
-                    let f = lower.function(i);
-                    if sym_ends_with(in ctx.names, f.name, in suffix_buf.as_slice()) {
-                        matches.push(f.name);
-                    }
-                }
                 entries.push(HANDLE_ENTRY_METHOD);
                 entries.push(receiver_word);
-                entries.push(matches.len());
-                for i in 0..matches.len() {
-                    entries.push(w(u32_at(in matches, i)));
+                let count_at = entries.len();
+                entries.push(0);
+                for i in 0..world_fn_count {
+                    let f = lower.function(i);
+                    if method_suffix(in ctx.names, f.name, m) {
+                        entries.push(w(f.name));
+                    }
                 }
+                let count = entries.len() -% inc(count_at);
+                entries.try_set(count_at, count);
                 entry_count = inc(entry_count);
             }
         } else {
@@ -1378,8 +1400,7 @@ fn collect_handle_routes(
             inout entry_count
         );
         for i in 0..ex.n {
-            let arg_ex = lower
-                .x(add(ex.b, add(wrapping_mul(i, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET)));
+            let arg_ex = lower.x(add(ex.b, add(i *% CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET)));
             collect_handle_routes(
                 in ctx,
                 in lower,
@@ -1494,7 +1515,7 @@ fn collect_handle_routes(
         );
     } else if ek == X_BLOCK {
         for i in 0..ex.n {
-            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let base = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
             collect_handle_routes(
                 in ctx,
                 in lower,
@@ -1698,7 +1719,7 @@ fn collect_handle_routes(
 
 // The lowered-source input has no separate element-view table. Recover the
 // checked mutable loan from the same receiver, method and place as the checker.
-fn mutable_view_match(inout low: L, value: u64) -> bool {
+fn mutable_view_match(inout low.{ctx, ast}: L, value: u64) -> bool {
     let call = low.ast.ex(value);
     if widen_u64(call.kind) != X_CALL || call.n != 1 {
         return false;
@@ -1724,7 +1745,12 @@ fn is_interval_binary(in names: Names, ex: Ex) -> bool {
     widen_u64(ex.kind) == X_BINARY && spells(in names, n32(ex.a), in INTERVAL_OPERATOR)
 }
 
-fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u64]) {
+fn push_expr(
+    inout low.{ast, ctx, free_names}: L,
+    ex: Ex,
+    world_fn_count: u64,
+    inout r#out: ChunkSeq[u64]
+) {
     let raw_kind = widen_u64(ex.kind);
     let out_kind = if ex.kind == LOWER_X_FOR
         || ex.kind == LOWER_X_RANGE
@@ -1795,7 +1821,7 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
     } else if out_kind == X_BLOCK {
         r#out.push(ex.n);
         for i in 0..ex.n {
-            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let base = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
             let is_let = low.ast.x(base);
             if is_let == 0 {
                 r#out.push(STMT_EXPR);
@@ -1833,7 +1859,7 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
         r#out.push(ex.a);
         r#out.push(ex.n);
         for i in 0..ex.n {
-            let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+            let base = add(ex.b, i *% CALL_ARG_WORDS);
             r#out.push(low.ast.x(base) & LOW_BYTE_MASK);
             r#out.push(low.ast.x(add(base, CALL_ARG_VALUE_OFFSET)));
         }
@@ -1883,13 +1909,7 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
     } else if out_kind == X_HANDLE {
         let h = low.ast.handler(ex.a);
         r#out.push(w(h.eff_name));
-        r#out.push(
-            if h.label == 0 {
-                NONE
-            } else {
-                w(wrapping_sub(h.label, 1))
-            }
-        );
+        r#out.push(if h.label == 0 { NONE } else { w(h.label -% 1) });
         r#out.push(h.arg_ty_count);
         for i in 0..h.arg_ty_count {
             r#out.push(low.ast.x(add(h.arg_ty_start, i)));
@@ -1936,21 +1956,25 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
         for i in 0..h.op_count {
             push_clause(inout low, add(inc(h.return_clause), i), true, inout r#out);
         }
-        let mut written = ChunkSeq::new[u32]();
+        let mut written = take_vector[u32](inout low.ctx.types.work.ids);
         collect_written_names(in low.ctx, in low.ast, h.body, world_fn_count, inout written);
         r#out.push(written.len());
         for i in 0..written.len() {
             r#out.push(w(u32_at(in written, i)));
         }
-        let mut lexical = ChunkSeq::new[u32]();
+        let mut lexical = written;
+        lexical.clear();
         collect_lexical(in low.ast, h.body, inout lexical);
         let label_sym = if h.label == 0 {
             NONE32
         } else {
-            n32(wrapping_sub(w(h.label), 1))
+            n32(w(h.label) -% 1)
         };
         let mut has_closure = false;
-        let mut entries = ChunkSeq::new[u64]();
+        let closure_at = r#out.len();
+        r#out.push(0);
+        let entry_at = r#out.len();
+        r#out.push(0);
         let mut entry_count: u64 = 0;
         collect_handle_routes(
             in low.ctx,
@@ -1960,18 +1984,16 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
             label_sym,
             in lexical,
             inout has_closure,
-            inout entries,
+            inout r#out,
             inout entry_count
         );
-        r#out.push(if has_closure { 1 } else { 0 });
-        r#out.push(entry_count);
-        for i in 0..entries.len() {
-            r#out.push(u64_at(in entries, i));
-        }
+        return_vector[u32](inout low.ctx.types.work.ids, sink lexical);
+        r#out.try_set(closure_at, if has_closure { 1 } else { 0 });
+        r#out.try_set(entry_at, entry_count);
     }
 }
 
-pub fn ast_from_lowering(inout low: L, world_fn_count: u64) -> Ast {
+pub fn ast_from_lowering(inout low.{ast, ctx, free_names}: L, world_fn_count: u64) -> Ast {
     let mut ast = Ast {
         fip: low.ctx.world.box_active,
         direct: true,
@@ -2017,11 +2039,11 @@ pub fn ast_from_lowering(inout low: L, world_fn_count: u64) -> Ast {
         ast.fns.push(SrcFn {
             name: f.name,
             body: if f.has_body { f.body } else { NONE },
-            param_start: param_start,
+            param_start,
             param_count: f.param_count,
             result: f.result,
-            polymorphic: polymorphic,
-            row: row,
+            polymorphic,
+            row,
             req_result: f.result,
         });
         set_by_symbol(inout ast.fn_by_name, f.name, n32(inc(i)));
@@ -2061,7 +2083,7 @@ pub fn ast_from_lowering(inout low: L, world_fn_count: u64) -> Ast {
                 }
                 ast.eff_params.push(EffParam {
                     pass: widen_u64(pm.pass),
-                    proj_start: proj_start,
+                    proj_start,
                     proj_count: pm.proj_count,
                     ty: pm.ty,
                 });
@@ -2078,7 +2100,7 @@ pub fn ast_from_lowering(inout low: L, world_fn_count: u64) -> Ast {
             linear: ef.linear,
             ga: generic_start,
             gn: ef.generic_count,
-            op_start: op_start,
+            op_start,
             op_count: ef.op_count,
         });
         set_by_symbol(inout ast.eff_by_name, ef.name, n32(inc(i)));

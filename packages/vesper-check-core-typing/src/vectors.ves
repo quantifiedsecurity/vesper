@@ -4,6 +4,7 @@
 // by `vector::check_world`, which this port does not cover. The caller
 // tries these only when no world function matches.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, u32_at, u8_at, w};
 use @vesper/check-data::types::{default_type, TyKind};
 use @vesper/check-data::world::{
@@ -133,7 +134,7 @@ fn no_shape() -> Shape {
 }
 
 fn intr(family: u8, op: u8) -> Intr {
-    Intr { family: family, op: op }
+    Intr { family, op }
 }
 
 // Whether `text` from `from` is exactly `word`.
@@ -300,6 +301,17 @@ fn profile_prefix(in text: ChunkSeq[u8]) -> Str {
 fn lookup_intrinsic(in ck: Ck, name: u32) -> Intr {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
+    intrinsic_text(in text)
+}
+
+// The checked Place IR may retain a call instead of a Vector instruction
+// for a target-specific operation. Share the checker's intrinsic set.
+pub fn is_vector_operation(in text: ChunkSeq[u8]) -> bool {
+    let family = intrinsic_text(in text).family;
+    family != F_NONE && family != F_UNKNOWN && family != F_ISA_SUPPORTED
+}
+
+fn intrinsic_text(in text: ChunkSeq[u8]) -> Intr {
     if has_prefix(in text, VVEC_SPACE) {
         let at = text_len(VVEC_SPACE);
         if rest_is(in text, at, "lanes") {
@@ -532,9 +544,9 @@ fn lane_row(inout ck: Ck, reason: u8, ex: Ex) {
 
 // `Shape::new`.
 fn shape_new(in ck: Ck, elem: u32, lanes: u64) -> Shape {
-    let bits = wrapping_mul(w(ck.ctx.world.k.elem_bits(elem)), lanes);
+    let bits = w(ck.ctx.world.k.elem_bits(elem)) *% lanes;
     if bits == BITS_128 || bits == BITS_256 || bits == BITS_512 {
-        Shape { profile: NONE32, elem: elem, lanes: lanes }
+        Shape { profile: NONE32, elem, lanes }
     } else {
         no_shape()
     }
@@ -552,7 +564,7 @@ fn lane_count(in ck: Ck, sym: u32) -> u64 {
         if digit < DIGIT_0 || digit > DIGIT_9 {
             return w(NONE32);
         }
-        lanes = add(wrapping_mul(lanes, DECIMAL), widen_u64(wrapping_sub(digit, DIGIT_0)));
+        lanes = add(lanes *% DECIMAL, widen_u64(digit -% DIGIT_0));
         if lanes > MAX_LANES {
             return w(NONE32);
         }
@@ -602,7 +614,7 @@ fn shape_of(in ck: Ck, ty: u32, kind: u8) -> Shape {
     }
     let elem = ck.ctx.types.node(ck.ctx.types.arg(ty, 0)).name;
     let count = ck.ctx.types.node(ck.ctx.types.arg(ty, 1)).name;
-    Shape { profile: NONE32, elem: elem, lanes: lane_count(in ck, count) }
+    Shape { profile: NONE32, elem, lanes: lane_count(in ck, count) }
 }
 
 // The explicit `[T, N]` shape of the call, `lanes == 0` when the type
@@ -632,28 +644,26 @@ fn explicit_shape(inout ck: Ck, ex: Ex, inout spelled: bool) -> Shape {
     shape_new(in ck, elem.name, lanes)
 }
 
-fn shape_type(inout ck: Ck, shape: Shape, kind: u8) -> u32 {
+fn shape_type(inout ck.{ctx.names, ctx.types, ctx.world.k}: Ck, shape: Shape, kind: u8) -> u32 {
     if shape.profile != NONE32 {
-        let mut args = ChunkSeq::new[u32]();
-        args.push(named(inout ck, shape.profile));
-        args.push(named(inout ck, shape.elem));
+        let profile = named(inout ck, shape.profile);
+        let elem = named(inout ck, shape.elem);
         let spelling = if kind == KIND_VEC { "VVec" } else { "VMask" };
         let sym = ck.ctx.names.intern(in spelling.as_bytes());
-        return ck.ctx.types.named(sym, in args);
+        return ck.ctx.types.named2(sym, profile, elem);
     }
     let known = ck.ctx.world.k;
     let mut digits = ChunkSeq::new[u8]();
     put_decimal(inout digits, shape.lanes);
     let count_sym = ck.ctx.names.intern(in digits.as_slice());
-    let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    targs.push(named(inout ck, shape.elem));
-    targs.push(named(inout ck, count_sym));
+    let elem = named(inout ck, shape.elem);
+    let count = named(inout ck, count_sym);
     let name = if kind == KIND_VEC {
         known.vec
     } else {
         known.mask
     };
-    ck.ctx.types.named(name, in targs)
+    ck.ctx.types.named2(name, elem, count)
 }
 
 fn put_decimal(inout r#out: ChunkSeq[u8], value: u64) {
@@ -1001,7 +1011,7 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
     let bool_ty = named(inout ck, known.bool_);
     // The operand types (the first already typed when `rest == 1`) and the
     // result.
-    let mut operands: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut operands: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut result = vec;
     if family == F_SPLAT {
         operands.push(lane);
@@ -1025,10 +1035,8 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
             converted.profile = shape.profile;
         }
         if converted.lanes == 0 {
-            let target_bits = wrapping_mul(
-                w(ck.ctx.world.k.elem_bits(conv_target(in ck, it.op, shape.elem))),
-                shape.lanes
-            );
+            let target_bits = w(ck.ctx.world.k.elem_bits(conv_target(in ck, it.op, shape.elem)))
+                *% shape.lanes;
             fail(
                 inout ck,
                 "E1401 '$n' of $t would be a $d-bit vector; convert 128-, 256- or 512-bit halves",
@@ -1134,7 +1142,9 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
             }
         }
     }
-    result
+    let checked_result = result;
+    return_vector[u32](inout ck.work.ids, sink operands);
+    checked_result
 }
 
 // `Checker::vector_slice_io`: `Vec::load[T, N](in s, at)`,

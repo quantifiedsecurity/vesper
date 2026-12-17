@@ -157,7 +157,7 @@ fn lifecycle_stream_signal(
 ) -> Option[Point] {
     let stream = streams.try_get(widen_u64(stream))?;
     let binding = bindings.try_get(binding_for(in bindings, stream.graph, stream.queue))?;
-    Option::Some(Point { runtime: binding.runtime, index: binding.index, value: value })
+    Option::Some(Point { runtime: binding.runtime, index: binding.index, value })
 }
 
 fn submission_wait_stream(
@@ -213,7 +213,7 @@ fn lifecycle_queue_commands(
             },
             _ => return Option::None,
         };
-        commands.push(CmdRec { queue: command.stream, tag: tag, a: a, b: b });
+        commands.push(CmdRec { queue: command.stream, tag, a, b });
     }
     Option::Some(commands)
 }
@@ -228,10 +228,10 @@ copy enum FenceSum {
 }
 
 fn fence_add(base: u64, increment: u64) -> FenceSum {
-    if base > wrapping_sub(max_u64(), increment) {
+    if base > (max_u64() -% increment) {
         FenceSum::Overflow
     } else {
-        let v = wrapping_add(base, increment);
+        let v = base +% increment;
         if v > max_fence() {
             FenceSum::Overflow
         } else {
@@ -267,7 +267,7 @@ pub fn lifecycle_check_new(limits: Limits, in initial: Slice[u64]) -> LifeError 
     if !limits_valid(limits) {
         return LifeError::LimitInvalid;
     }
-    if initial.len() == 0 || initial.len() > limits.max_queues {
+    if initial.is_empty() || initial.len() > limits.max_queues {
         return LifeError::LimitQueues;
     }
     for i in 0..initial.len() {
@@ -290,8 +290,8 @@ pub fn lifecycle_new(
     in initial: Slice[u64]
 ) -> Lifecycle {
     let mut l = Lifecycle {
-        id: id,
-        limits: limits,
+        id,
+        limits,
         kinds: ChunkSeq::new[QueueKind](),
         reserved: ChunkSeq::new[u64](),
         observed: ChunkSeq::new[u64](),
@@ -305,10 +305,7 @@ pub fn lifecycle_new(
             Option::Some(k) => l.kinds.push(k),
             Option::None => (),
         }
-        let v = match initial.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let v = initial.try_get(i).unwrap_or(0);
         l.reserved.push(v);
         l.observed.push(v);
     }
@@ -331,7 +328,7 @@ pub fn lifecycle_owns(in l: Lifecycle, runtime: u64, index: u64) -> bool {
 // an observed value: original values stop at u64::MAX - 1).
 pub fn lifecycle_observed(in l: Lifecycle, runtime: u64, index: u64) -> u64 {
     if owns(in l, runtime, index) {
-        get64(in l.observed, index)
+        get64(in l.observed.as_slice(), index)
     } else {
         max_u64()
     }
@@ -430,7 +427,7 @@ pub fn lifecycle_validate(
                 if b.alloc_runtime != b.runtime || b.alloc_index != b.index {
                     return LifeError::AllocatorBinding;
                 }
-                count = wrapping_add(wrapping_add(count, stream.commands), stream.barriers);
+                count = (count +% stream.commands) +% stream.barriers;
             },
             Option::None => (),
         }
@@ -497,7 +494,7 @@ fn binding_for(in bindings: Slice[BindingRec], graph: u32, queue: u32) -> u64 {
 
 fn refuse(error: LifeError) -> Translation {
     Translation {
-        error: error,
+        error,
         ticket: 0,
         cmds: ChunkSeq::new[SubCmd](),
         terminal: ChunkSeq::new[Point]()
@@ -540,11 +537,11 @@ fn translate(
         },
     }
     let max = l.limits.max_commands;
-    let mut work = wrapping_add(streams.len(), scratch.len());
+    let mut work = streams.len() +% scratch.len();
     for i in 0..streams.len() {
         match streams.try_get(i) {
             Option::Some(s) => {
-                work = wrapping_add(wrapping_add(work, s.commands), s.barriers);
+                work = (work +% s.commands) +% s.barriers;
             },
             Option::None => (),
         }
@@ -554,7 +551,7 @@ fn translate(
     }
     let mut r#out = Translation {
         error: LifeError::None,
-        ticket: ticket,
+        ticket,
         cmds: ChunkSeq::new[SubCmd](),
         terminal: ChunkSeq::new[Point]()
     };
@@ -568,7 +565,7 @@ fn translate(
         };
         let s32 = wrapping_u32(si);
         let own = get_binding(in bindings, binding_for(in bindings, stream.graph, stream.queue));
-        let base = get64(in l.reserved, own.index);
+        let base = get64(in l.reserved.as_slice(), own.index);
         let mut high = base;
         let mut emitted: u64 = 0;
         for ci in 0..cmds.len() {
@@ -580,7 +577,7 @@ fn translate(
                                 in bindings,
                                 binding_for(in bindings, c.graph, c.index)
                             );
-                            let other_base = get64(in l.reserved, other.index);
+                            let other_base = get64(in l.reserved.as_slice(), other.index);
                             match fence_add(other_base, c.value) {
                                 FenceSum::Value(v) => {
                                     r#out.cmds.push(SubCmd {
@@ -594,7 +591,7 @@ fn translate(
                                         source: ci,
                                         initialize: false
                                     });
-                                    emitted = wrapping_add(emitted, 1);
+                                    emitted = emitted +% 1;
                                 },
                                 FenceSum::Overflow => {
                                     return refuse(LifeError::FenceOverflow);
@@ -618,14 +615,14 @@ fn translate(
                                         source: ci,
                                         initialize: false
                                     });
-                                    emitted = wrapping_add(emitted, 1);
+                                    emitted = emitted +% 1;
                                 },
                                 FenceSum::Overflow => {
                                     return refuse(LifeError::FenceOverflow);
                                 },
                             }
                         } else if c.tag == 1 {
-                            total = wrapping_add(total, c.barriers);
+                            total = total +% c.barriers;
                             r#out.cmds.push(SubCmd {
                                 stream: s32,
                                 tag: 1,
@@ -633,7 +630,7 @@ fn translate(
                                 source: ci,
                                 initialize: false
                             });
-                            emitted = wrapping_add(emitted, 1);
+                            emitted = emitted +% 1;
                         } else {
                             for x in 0..scratch.len() {
                                 match scratch.try_get(x) {
@@ -646,7 +643,7 @@ fn translate(
                                                 source: x,
                                                 initialize: sc.initialize
                                             });
-                                            emitted = wrapping_add(emitted, 1);
+                                            emitted = emitted +% 1;
                                         }
                                     },
                                     Option::None => (),
@@ -659,7 +656,7 @@ fn translate(
                                 source: ci,
                                 initialize: false
                             });
-                            emitted = wrapping_add(emitted, 1);
+                            emitted = emitted +% 1;
                         }
                     }
                 },
@@ -673,8 +670,8 @@ fn translate(
             },
         };
         r#out.cmds.push(SubCmd { stream: s32, tag: 4, point: last, source: 0, initialize: false });
-        emitted = wrapping_add(emitted, 1);
-        total = wrapping_add(total, emitted);
+        emitted = emitted +% 1;
+        total = total +% emitted;
         if total > max {
             return refuse(LifeError::LimitCommands);
         }
@@ -726,7 +723,7 @@ pub fn lifecycle_submit(
             Option::None => (),
         }
     }
-    l.next_frame = wrapping_add(l.next_frame, 1);
+    l.next_frame = l.next_frame +% 1;
     let first_cmd = l.cmds.len();
     for i in 0..t.cmds.len() {
         match t.cmds.try_get(i) {
@@ -755,13 +752,13 @@ pub fn lifecycle_submit(
             Option::None => (),
         }
     }
-    let cmd_count = wrapping_sub(l.cmds.len(), first_cmd);
+    let cmd_count = l.cmds.len() -% first_cmd;
     l.flights.push(Flight {
-        ticket: ticket,
+        ticket,
         uncertain: true,
-        first_cmd: first_cmd,
-        cmd_count: cmd_count,
-        first_term: first_term,
+        first_cmd,
+        cmd_count,
+        first_term,
         term_count: t.terminal.len()
     });
     t
@@ -770,12 +767,12 @@ pub fn lifecycle_submit(
 // The backend's answer for the newest flight: 0 rejected (the flight is
 // dropped; its fence reservation stays a legal gap), 1 uncertain, 2
 // accepted.
-pub fn lifecycle_settle(inout l: Lifecycle, outcome: u64) {
+pub fn lifecycle_settle(inout l.{cmds, flights, terms}: Lifecycle, outcome: u64) {
     let n = l.flights.len();
     if n == 0 {
         return;
     }
-    let last = wrapping_sub(n, 1);
+    let last = n -% 1;
     match l.flights.try_get(last) {
         Option::Some(f) => {
             if outcome == 0 {

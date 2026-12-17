@@ -13,7 +13,7 @@
 // then). Any other closure or handler marks the section (`Lw.foreign`),
 // and such a world is declined.
 
-use @vesper/check-data::util::{MATCH_INOUT_COUNT_BIT};
+use @vesper/check-data::util::{MATCH_INOUT_COUNT_BIT, take_vector, return_vector};
 use @vesper/ast::{
     ArgNode, Ast, ClauseNode, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FnNode,
     GenericNode, ImplNode, Lit, ParamNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
@@ -220,11 +220,11 @@ pub fn facts_new() -> Facts {
 
 // Pass two selects the conformance in scope at each call. Preserve that
 // selection before the section loses the checker and its model scopes.
-pub fn method_facts(inout f: Facts, in ck: Ck) {
+pub fn method_facts(inout f.{methods}: Facts, in ck: Ck) {
     for i in 0..(ck.answers.len() / ANSWER_WIDTH) {
-        let row = wrapping_mul(i, ANSWER_WIDTH);
-        let start = u64_or(in ck.answers, wrapping_add(row, ANSWER_START));
-        let end = u64_or(in ck.answers, wrapping_add(row, ANSWER_END));
+        let row = i *% ANSWER_WIDTH;
+        let start = u64_or(in ck.answers.as_slice(), row +% ANSWER_START);
+        let end = u64_or(in ck.answers.as_slice(), row +% ANSWER_END);
         let index = answered_function(in ck, start, end);
         if index != NONE32 {
             let sig = ck.fsig(index);
@@ -233,8 +233,7 @@ pub fn method_facts(inout f: Facts, in ck: Ck) {
             } else {
                 widen_u64(ck.param(widen_u64(sig.param_start)).pass)
             };
-            f.methods
-                .push(Method { start: start, end: end, name: widen_u64(sig.name), pass: pass });
+            f.methods.push(Method { start, end, name: widen_u64(sig.name), pass });
         }
     }
 }
@@ -255,7 +254,7 @@ fn method_at(in f: Facts, start: u64, end: u64) -> Option[Method] {
 
 // Adds the facts of the closure or handler at `start..end`.
 pub fn add_fact(
-    inout f: Facts,
+    inout f.{counts, ends, exact, firsts, known, names, rows, starts}: Facts,
     start: u64,
     end: u64,
     exact: bool,
@@ -273,8 +272,8 @@ pub fn add_fact(
 }
 
 // Marks the facts last added as a handler's exact moves.
-pub fn mark_known(inout f: Facts) {
-    let last = wrapping_sub(f.known.len(), 1);
+pub fn mark_known(inout f.{known}: Facts) {
+    let last = f.known.len() -% 1;
     let _ok = f.known.try_set(last, true);
 }
 
@@ -282,22 +281,22 @@ pub fn mark_known(inout f: Facts) {
 fn fact_at(in f: Facts, start: u64, end: u64) -> u64 {
     let n = f.starts.len();
     for k in 0..n {
-        let i = wrapping_sub(wrapping_sub(n, 1), k);
-        if u64_or(in f.starts, i) == start && u64_or(in f.ends, i) == end {
+        let i = (n -% 1) -% k;
+        if u64_or(in f.starts.as_slice(), i) == start && u64_or(in f.ends.as_slice(), i) == end {
             return i;
         }
     }
     NONE64
 }
 
-fn u64_or(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn u64_or(in s: Slice[u64], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
     }
 }
 
-fn u32_or(in s: ChunkSeq[u32], i: u64) -> u32 {
+fn u32_or(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => NONE32,
@@ -352,7 +351,7 @@ fn lw_new(sink facts: Facts) -> Lw {
         element_views: false,
         bodies: 0,
         regions: false,
-        facts: facts
+        facts
     }
 }
 
@@ -440,7 +439,7 @@ pub fn stmt_node(in a: Ast, i: u32) -> StmtNode {
 
 // Word `field` of record `i` of a list of `width`-word records.
 pub fn record_at(in a: Ast, list: u32, i: u64, width: u64, field: u64) -> u32 {
-    list_at(in a, list, wrapping_add(wrapping_mul(i, width), field))
+    list_at(in a, list, (i *% width) +% field)
 }
 
 pub fn clause_node(in a: Ast, i: u32) -> ClauseNode {
@@ -459,30 +458,37 @@ pub fn arg_node(in a: Ast, i: u32) -> ArgNode {
 
 // ---------------------------------------------------------------- names and types
 
-pub fn name_str(inout ctx: Ctx, in s: Str) -> u32 {
+pub fn name_str(inout ctx.{names}: Ctx, in s: Str) -> u32 {
     ctx.names.intern(in s.as_bytes())
 }
 
-fn sym(inout ctx: Ctx, in a: Ast, s: u32) -> u32 {
+fn sym(inout ctx.{names}: Ctx, in a: Ast, s: u32) -> u32 {
     let t = name_text(in a, s);
     name_str(inout ctx, in t.as_str())
 }
 
-pub fn name(inout ctx: Ctx, in a: Ast, s: u32) -> u64 {
+pub fn name(inout ctx.{names}: Ctx, in a: Ast, s: u32) -> u64 {
     widen_u64(sym(inout ctx, in a, s))
 }
 
 // An optional name as a row label or tail: symbol + 1, or 0.
-fn opt_sym(inout ctx: Ctx, in a: Ast, s: u32) -> u32 {
+fn opt_sym(inout ctx.{names}: Ctx, in a: Ast, s: u32) -> u32 {
     if s == none() {
         0
     } else {
-        wrapping_add(sym(inout ctx, in a, s), 1)
+        sym(inout ctx, in a, s) +% 1
     }
 }
 
 // The row id of an `Effects` node (`Enc::row`).
 pub fn row_of(inout ctx: Ctx, in a: Ast, effects: u32) -> u32 {
+    let mut these = take_vector[u32](inout ctx.types.work.ids);
+    let checked = row_of_with_buffers(inout ctx, in a, effects, inout these);
+    return_vector[u32](inout ctx.types.work.ids, sink these);
+    checked
+}
+
+fn row_of_with_buffers(inout ctx: Ctx, in a: Ast, effects: u32, inout these: ChunkSeq[u32]) -> u32 {
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if effects == none() {
@@ -493,14 +499,14 @@ pub fn row_of(inout ctx: Ctx, in a: Ast, effects: u32) -> u32 {
         let x = effect_node(in a, list_at(in a, n.instances, i));
         let start = wrapping_u32(args.len());
         let count = list_len(in a, x.args);
-        let mut these: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        these.clear();
         for j in 0..count {
             these.push(ty(inout ctx, in a, list_at(in a, x.args, j)));
         }
         args.extend(in these.as_slice());
         let label = opt_sym(inout ctx, in a, x.label);
         let eff_name = sym(inout ctx, in a, x.name);
-        effs.push(EffNode { label: label, name: eff_name, a: start, n: wrapping_u32(count) });
+        effs.push(EffNode { label, name: eff_name, a: start, n: wrapping_u32(count) });
     }
     let tail = opt_sym(inout ctx, in a, n.tail);
     ctx.types.mk_row(in effs, in args, tail)
@@ -508,13 +514,28 @@ pub fn row_of(inout ctx: Ctx, in a: Ast, effects: u32) -> u32 {
 
 // The type id of AST type `t` (`Enc::ty` over `World::collect`'s type).
 pub fn ty(inout ctx: Ctx, in a: Ast, t: u32) -> u32 {
+    let mut args = take_vector[u32](inout ctx.types.work.ids);
+    let mut passes = take_vector[u8](inout ctx.types.work.bytes);
+    let checked = ty_with_buffers(inout ctx, in a, t, inout args, inout passes);
+    return_vector[u32](inout ctx.types.work.ids, sink args);
+    return_vector[u8](inout ctx.types.work.bytes, sink passes);
+    checked
+}
+
+fn ty_with_buffers(
+    inout ctx: Ctx,
+    in a: Ast,
+    t: u32,
+    inout args: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8]
+) -> u32 {
     if t == none() {
         return ctx.types.infer;
     }
     let n = type_at(in a, t);
     if n.kind == T_NAMED {
         let count = list_len(in a, n.b);
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.clear();
         for i in 0..count {
             args.push(ty(inout ctx, in a, list_at(in a, n.b, i)));
         }
@@ -522,15 +543,15 @@ pub fn ty(inout ctx: Ctx, in a: Ast, t: u32) -> u32 {
         ctx.types.named(s, in args)
     } else if n.kind == T_TUPLE {
         let count = list_len(in a, n.a);
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.clear();
         for i in 0..count {
             args.push(ty(inout ctx, in a, list_at(in a, n.a, i)));
         }
         ctx.types.tuple(in args)
     } else if n.kind == T_FN {
         let pairs = list_len(in a, n.a) / FN_TYPE_PARAM_WIDTH;
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        args.clear();
+        passes.clear();
         for i in 0..pairs {
             passes.push(wrapping_u8(record_at(
                 in a,
@@ -562,6 +583,22 @@ pub fn ty(inout ctx: Ctx, in a: Ast, t: u32) -> u32 {
 // `Watermark[r]` and `TiledSeq[T, r]` naming one of the function's
 // `r: Region` labels becomes `eff [$fncap:<function>:<i>: Region]`.
 fn signature_ty(inout ctx: Ctx, in a: Ast, t: u32, in nm: Norm) -> u32 {
+    let mut args = take_vector[u32](inout ctx.types.work.ids);
+    let mut passes = take_vector[u8](inout ctx.types.work.bytes);
+    let checked = signature_ty_with_buffers(inout ctx, in a, t, in nm, inout args, inout passes);
+    return_vector[u32](inout ctx.types.work.ids, sink args);
+    return_vector[u8](inout ctx.types.work.bytes, sink passes);
+    checked
+}
+
+fn signature_ty_with_buffers(
+    inout ctx: Ctx,
+    in a: Ast,
+    t: u32,
+    in nm: Norm,
+    inout args: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8]
+) -> u32 {
     if !nm.active || t == none() {
         return ty(inout ctx, in a, t);
     }
@@ -575,7 +612,7 @@ fn signature_ty(inout ctx: Ctx, in a: Ast, t: u32, in nm: Norm) -> u32 {
         } else {
             count
         };
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.clear();
         for i in 0..count {
             let arg = list_at(in a, n.b, i);
             let index = if i == at {
@@ -593,15 +630,15 @@ fn signature_ty(inout ctx: Ctx, in a: Ast, t: u32, in nm: Norm) -> u32 {
         ctx.types.named(s, in args)
     } else if n.kind == T_TUPLE {
         let count = list_len(in a, n.a);
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.clear();
         for i in 0..count {
             args.push(signature_ty(inout ctx, in a, list_at(in a, n.a, i), in nm));
         }
         ctx.types.tuple(in args)
     } else if n.kind == T_FN {
         let pairs = list_len(in a, n.a) / FN_TYPE_PARAM_WIDTH;
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        args.clear();
+        passes.clear();
         for i in 0..pairs {
             passes.push(wrapping_u8(record_at(
                 in a,
@@ -626,17 +663,17 @@ fn signature_ty(inout ctx: Ctx, in a: Ast, t: u32, in nm: Norm) -> u32 {
 }
 
 // `regions::region_row(function_capability(key, index))` as a type id.
-fn capability_row(inout ctx: Ctx, in nm: Norm, index: u32) -> u32 {
+fn capability_row(inout ctx.{names, types}: Ctx, in nm: Norm, index: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     text.extend(in FNCAP_PREFIX.as_bytes());
     text.extend(in nm.key.as_bytes());
     text.push(COLON);
     put_decimal(inout text, widen_u64(index));
-    let label = wrapping_add(ctx.names.intern(in text.as_slice()), 1);
+    let label = ctx.names.intern(in text.as_slice()) +% 1;
     let region = name_str(inout ctx, in REGION_EFFECT);
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    effs.push(EffNode { label: label, name: region, a: 0, n: 0 });
+    effs.push(EffNode { label, name: region, a: 0, n: 0 });
     let row = ctx.types.mk_row(in effs, in args, 0);
     ctx.types.row_type(row)
 }
@@ -645,19 +682,25 @@ fn put_decimal(inout text: ChunkSeq[u8], v: u64) {
     if v >= DECIMAL {
         put_decimal(inout text, v / DECIMAL);
     }
-    text.push(wrapping_add(DIGIT_ZERO, wrapping_u8(v % DECIMAL)));
+    text.push(DIGIT_ZERO +% wrapping_u8(v % DECIMAL));
 }
 
 // ---------------------------------------------------------------- rows
 
-fn literal(inout lw: Lw, inout ctx: Ctx, in a: Ast, l: Lit, inout w: ChunkSeq[u64]) {
+fn literal(
+    inout lw.{floats}: Lw,
+    inout ctx.{names}: Ctx,
+    in a: Ast,
+    l: Lit,
+    inout w: ChunkSeq[u64]
+) {
     if l.kind == L_INT {
         w.push(LT_INT);
         if l.neg {
             // The i128's two's complement words.
             let borrow: u64 = if l.bits == 0 { 0 } else { 1 };
-            w.push(wrapping_sub(0, l.bits));
-            w.push(wrapping_sub(wrapping_sub(0, l.hi), borrow));
+            w.push(0 -% l.bits);
+            w.push((0 -% l.hi) -% borrow);
         } else {
             w.push(l.bits);
             w.push(l.hi);
@@ -688,18 +731,34 @@ fn literal(inout lw: Lw, inout ctx: Ctx, in a: Ast, l: Lit, inout w: ChunkSeq[u6
     }
 }
 
-fn add_pattern(inout lw: Lw, in w: ChunkSeq[u64]) -> u64 {
+fn add_pattern(inout lw.{pat_count, pats}: Lw, in w: ChunkSeq[u64]) -> u64 {
     lw.pats.extend(in w.as_slice());
-    lw.pat_count = wrapping_add(lw.pat_count, 1);
-    wrapping_sub(lw.pat_count, 1)
+    lw.pat_count = lw.pat_count +% 1;
+    (lw.pat_count -% 1)
 }
 
 // A pattern row, children first; its index (`Lw::pattern`).
 fn pattern(inout lw: Lw, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) -> u64 {
+    let mut w = take_vector[u64](inout ctx.types.work.words);
+    let mut kids = take_vector[u64](inout ctx.types.work.words);
+    let checked = pattern_with_buffers(inout lw, inout ctx, in a, p, shift, inout w, inout kids);
+    return_vector[u64](inout ctx.types.work.words, sink w);
+    return_vector[u64](inout ctx.types.work.words, sink kids);
+    checked
+}
+
+fn pattern_with_buffers(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    p: u32,
+    shift: u32,
+    inout w: ChunkSeq[u64],
+    inout kids: ChunkSeq[u64]
+) -> u64 {
     let n = pat_at(in a, p);
-    let s = widen_u64(wrapping_add(n.start, shift));
-    let t = widen_u64(wrapping_add(n.end, shift));
-    let mut w = ChunkSeq::new[u64]();
+    let s = widen_u64(n.start +% shift);
+    let t = widen_u64(n.end +% shift);
     if n.kind == AP_WILD {
         w.push(P_WILD);
         w.push(s);
@@ -724,7 +783,7 @@ fn pattern(inout lw: Lw, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) -> u64 {
         w.push(last);
     } else if n.kind == AP_TUPLE {
         let k = list_len(in a, n.a);
-        let mut kids = ChunkSeq::new[u64]();
+        kids.clear();
         for i in 0..k {
             kids.push(pattern(inout lw, inout ctx, in a, list_at(in a, n.a, i), shift));
         }
@@ -735,7 +794,7 @@ fn pattern(inout lw: Lw, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) -> u64 {
         w.extend(in kids.as_slice());
     } else {
         let k = list_len(in a, n.b) / CTOR_FIELD_WIDTH;
-        let mut kids = ChunkSeq::new[u64]();
+        kids.clear();
         for i in 0..k {
             let c = pattern(
                 inout lw,
@@ -789,8 +848,8 @@ fn element_view_scrutinee(in ctx: Ctx, in a: Ast, x: u32, shift: u32) -> bool {
         return false;
     }
     let base = expr_at(in a, callee.a);
-    let start = widen_u64(wrapping_add(base.start, shift));
-    let end = widen_u64(wrapping_add(base.end, shift));
+    let start = widen_u64(base.start +% shift);
+    let end = widen_u64(base.end +% shift);
     let ty = ctx.world.expr_type(start, end);
     let node = ctx.types.node(ty);
     let known = ctx.world.k;
@@ -843,10 +902,42 @@ fn starts_with_bytes(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
 
 // An expression row, children first; its index (`Lw::expr`).
 fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
+    let mut w = take_vector[u64](inout ctx.types.work.words);
+    let mut kids = take_vector[u64](inout ctx.types.work.words);
+    let mut ss = take_vector[u64](inout ctx.types.work.words);
+    let mut ts = take_vector[u64](inout ctx.types.work.words);
+    let checked = expr_with_buffers(
+        inout lw,
+        inout ctx,
+        in a,
+        x,
+        shift,
+        inout w,
+        inout kids,
+        inout ss,
+        inout ts
+    );
+    return_vector[u64](inout ctx.types.work.words, sink w);
+    return_vector[u64](inout ctx.types.work.words, sink kids);
+    return_vector[u64](inout ctx.types.work.words, sink ss);
+    return_vector[u64](inout ctx.types.work.words, sink ts);
+    checked
+}
+
+fn expr_with_buffers(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    x: u32,
+    shift: u32,
+    inout w: ChunkSeq[u64],
+    inout kids: ChunkSeq[u64],
+    inout ss: ChunkSeq[u64],
+    inout ts: ChunkSeq[u64]
+) -> u64 {
     let n = expr_at(in a, x);
-    let s = widen_u64(wrapping_add(n.start, shift));
-    let t = widen_u64(wrapping_add(n.end, shift));
-    let mut w = ChunkSeq::new[u64]();
+    let s = widen_u64(n.start +% shift);
+    let t = widen_u64(n.end +% shift);
     let mut kind = X_FOREIGN;
     if n.kind == A_LITERAL {
         literal(inout lw, inout ctx, in a, lit_at(in a, n.a), inout w);
@@ -863,7 +954,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         kind = X_TUPLE;
     } else if n.kind == A_STRUCT {
         let k = list_len(in a, n.b) / STRUCT_FIELD_WIDTH;
-        let mut kids = ChunkSeq::new[u64]();
+        kids.clear();
         for i in 0..k {
             let c = expr(
                 inout lw,
@@ -912,7 +1003,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         };
     } else if n.kind == A_BLOCK {
         let k = list_len(in a, n.a);
-        let mut ss = ChunkSeq::new[u64]();
+        ss.clear();
         for i in 0..k {
             let st = stmt_node(in a, list_at(in a, n.a, i));
             if st.kind == AST_LET {
@@ -934,21 +1025,21 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         kind = X_BLOCK;
     } else if n.kind == A_CALL {
         let callee = expr_at(in a, n.a);
-        let mut kids = ChunkSeq::new[u64]();
+        kids.clear();
         let mut count = list_len(in a, n.c);
         let c = match method_at(in lw.facts, s, t) {
             Option::Some(method) => {
                 let target = lw.expr_count;
                 lw.exprs.push(X_NAME);
-                lw.exprs.push(widen_u64(wrapping_add(callee.start, shift)));
-                lw.exprs.push(widen_u64(wrapping_add(callee.end, shift)));
+                lw.exprs.push(widen_u64(callee.start +% shift));
+                lw.exprs.push(widen_u64(callee.end +% shift));
                 lw.exprs.push(method.name);
-                lw.expr_count = wrapping_add(target, 1);
+                lw.expr_count = target +% 1;
                 if callee.kind == A_FIELD {
                     let receiver = unmarked_receiver(in a, callee.a);
                     kids.push(method.pass);
                     kids.push(expr(inout lw, inout ctx, in a, receiver, shift));
-                    count = wrapping_add(count, 1);
+                    count = count +% 1;
                 }
                 target
             },
@@ -967,7 +1058,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
             kids.push(expr(inout lw, inout ctx, in a, arg.expr, shift));
         }
         let k = list_len(in a, n.b);
-        let mut ts = ChunkSeq::new[u64]();
+        ts.clear();
         for i in 0..k {
             ts.push(widen_u64(ty(inout ctx, in a, list_at(in a, n.b, i))));
         }
@@ -995,7 +1086,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         }
         let v = expr(inout lw, inout ctx, in a, n.a, shift);
         let k = list_len(in a, n.b) / ARM_WIDTH;
-        let mut kids = ChunkSeq::new[u64]();
+        kids.clear();
         for i in 0..k {
             let p = pattern(
                 inout lw,
@@ -1060,16 +1151,16 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
     lw.exprs.push(s);
     lw.exprs.push(t);
     lw.exprs.extend(in w.as_slice());
-    lw.expr_count = wrapping_add(lw.expr_count, 1);
-    wrapping_sub(lw.expr_count, 1)
+    lw.expr_count = lw.expr_count +% 1;
+    (lw.expr_count -% 1)
 }
 
 // ---------------------------------------------------------------- closures and handlers
 
 // The next payload pool entry (`Lw::payload`).
-fn payload(inout lw: Lw) -> u64 {
-    lw.pool_count = wrapping_add(lw.pool_count, 1);
-    wrapping_sub(lw.pool_count, 1)
+fn payload(inout lw.{pool_count}: Lw) -> u64 {
+    lw.pool_count = lw.pool_count +% 1;
+    (lw.pool_count -% 1)
 }
 
 // A closure row's payload (`Lw::expr`): pool entry, n, n params, body,
@@ -1090,19 +1181,19 @@ fn closure(
         param(inout ctx, in a, param_node(in a, list_at(in a, n.a, i)), none(), shift, inout w);
     }
     w.push(body);
-    let start = widen_u64(wrapping_add(n.start, shift));
-    let end = widen_u64(wrapping_add(n.end, shift));
+    let start = widen_u64(n.start +% shift);
+    let end = widen_u64(n.end +% shift);
     let at = fact_at(in lw.facts, start, end);
     if at == NONE64 || !fact_exact(in lw.facts, at) {
         lw.foreign = true;
         w.push(0);
         return;
     }
-    let count = u64_or(in lw.facts.counts, at);
-    let first = u64_or(in lw.facts.firsts, at);
+    let count = u64_or(in lw.facts.counts.as_slice(), at);
+    let first = u64_or(in lw.facts.firsts.as_slice(), at);
     w.push(count);
     for i in 0..count {
-        w.push(widen_u64(u32_or(in lw.facts.names, wrapping_add(first, i))));
+        w.push(widen_u64(u32_or(in lw.facts.names.as_slice(), first +% i)));
         w.push(0);
     }
     let row = row_of(inout ctx, in a, n.d);
@@ -1124,7 +1215,22 @@ fn is_place(in a: Ast, x: u32) -> bool {
 // Whether expression `x` (or one inside it) is a name of
 // `names[first..first + count]` (context symbols): a use that may move an
 // outer binding.
-fn mentions(in lw: Lw, in ctx: Ctx, in a: Ast, x: u32, first: u64, count: u64) -> bool {
+fn mentions(in lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, first: u64, count: u64) -> bool {
+    let mut kids = take_vector[u32](inout ctx.types.work.ids);
+    let checked = mentions_with_buffers(in lw, inout ctx, in a, x, first, count, inout kids);
+    return_vector[u32](inout ctx.types.work.ids, sink kids);
+    checked
+}
+
+fn mentions_with_buffers(
+    in lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    x: u32,
+    first: u64,
+    count: u64,
+    inout kids: ChunkSeq[u32]
+) -> bool {
     if x == none() {
         return false;
     }
@@ -1133,13 +1239,12 @@ fn mentions(in lw: Lw, in ctx: Ctx, in a: Ast, x: u32, first: u64, count: u64) -
         let t = name_text(in a, n.a);
         let s = ctx.names.lookup(in t.as_bytes());
         for i in 0..count {
-            if u32_or(in lw.facts.names, wrapping_add(first, i)) == s {
+            if u32_or(in lw.facts.names.as_slice(), first +% i) == s {
                 return true;
             }
         }
         return false;
     }
-    let mut kids = ChunkSeq::new[u32]();
     if n.kind == A_TUPLE {
         for i in 0..list_len(in a, n.a) {
             kids.push(list_at(in a, n.a, i));
@@ -1207,7 +1312,7 @@ fn mentions(in lw: Lw, in ctx: Ctx, in a: Ast, x: u32, first: u64, count: u64) -
             Option::Some(v) => v,
             Option::None => none(),
         };
-        if mentions(in lw, in ctx, in a, kid, first, count) {
+        if mentions(in lw, inout ctx, in a, kid, first, count) {
             return true;
         }
     }
@@ -1227,6 +1332,23 @@ fn handler(
     shift: u32,
     inout w: ChunkSeq[u64]
 ) {
+    let mut clauses = take_vector[u64](inout ctx.types.work.words);
+    let mut pats = take_vector[u64](inout ctx.types.work.words);
+    handler_with_buffers(inout lw, inout ctx, in a, n, shift, inout w, inout clauses, inout pats);
+    return_vector[u64](inout ctx.types.work.words, sink clauses);
+    return_vector[u64](inout ctx.types.work.words, sink pats);
+}
+
+fn handler_with_buffers(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    n: ExprNode,
+    shift: u32,
+    inout w: ChunkSeq[u64],
+    inout clauses: ChunkSeq[u64],
+    inout pats: ChunkSeq[u64]
+) {
     let has_state = n.b != none();
     let mut state_pattern = NONE64;
     let mut state_expr = NONE64;
@@ -1236,11 +1358,10 @@ fn handler(
     }
     let body = expr(inout lw, inout ctx, in a, n.d, shift);
     let clause_count = list_len(in a, n.e);
-    let mut clauses = ChunkSeq::new[u64]();
     for i in 0..clause_count {
         let c = clause_node(in a, list_at(in a, n.e, i));
         let k = list_len(in a, c.pats);
-        let mut pats = ChunkSeq::new[u64]();
+        pats.clear();
         for j in 0..k {
             pats.push(pattern(inout lw, inout ctx, in a, list_at(in a, c.pats, j), shift));
         }
@@ -1264,15 +1385,15 @@ fn handler(
     w.push(state_expr);
     w.push(body);
     // The operation clauses follow the return clause.
-    w.push(wrapping_sub(clause_count, 1));
+    w.push(clause_count -% 1);
     w.extend(in clauses.as_slice());
-    let start = widen_u64(wrapping_add(n.start, shift));
-    let end = widen_u64(wrapping_add(n.end, shift));
+    let start = widen_u64(n.start +% shift);
+    let end = widen_u64(n.end +% shift);
     let at = fact_at(in lw.facts, start, end);
     let row = if at == NONE64 {
         NONE32
     } else {
-        u32_or(in lw.facts.rows, at)
+        u32_or(in lw.facts.rows.as_slice(), at)
     };
     if at == NONE64 || fact_exact(in lw.facts, at) || row == NONE32 {
         lw.foreign = true;
@@ -1280,21 +1401,21 @@ fn handler(
         w.push(0);
         return;
     }
-    let first = u64_or(in lw.facts.firsts, at);
-    let count = u64_or(in lw.facts.counts, at);
+    let first = u64_or(in lw.facts.firsts.as_slice(), at);
+    let count = u64_or(in lw.facts.counts.as_slice(), at);
     let outgoing = ctx.types.node(row).r2;
     w.push(widen_u64(ctx.types.row_type(outgoing)));
     if fact_known(in lw.facts, at) {
         // Each move is a whole binding (root, empty path), as a closure's.
         w.push(count);
         for i in 0..count {
-            w.push(widen_u64(u32_or(in lw.facts.names, wrapping_add(first, i))));
+            w.push(widen_u64(u32_or(in lw.facts.names.as_slice(), first +% i)));
             w.push(0);
         }
         return;
     }
-    if mentions(in lw, in ctx, in a, n.c, first, count)
-        || mentions(in lw, in ctx, in a, n.d, first, count)
+    if mentions(in lw, inout ctx, in a, n.c, first, count)
+        || mentions(in lw, inout ctx, in a, n.d, first, count)
     {
         lw.foreign = true;
     }
@@ -1346,11 +1467,11 @@ fn signature_param(
     } else {
         r#out.push(widen_u64(signature_ty(inout ctx, in a, p.ty, in nm)));
     }
-    r#out.push(widen_u64(wrapping_add(p.start, shift)));
-    r#out.push(widen_u64(wrapping_add(p.end, shift)));
+    r#out.push(widen_u64(p.start +% shift));
+    r#out.push(widen_u64(p.end +% shift));
 }
 
-fn generics(inout ctx: Ctx, in a: Ast, list: u32, inout r#out: ChunkSeq[u64]) {
+fn generics(inout ctx.{names}: Ctx, in a: Ast, list: u32, inout r#out: ChunkSeq[u64]) {
     for i in 0..list_len(in a, list) {
         let g = generic_node(in a, list_at(in a, list, i));
         r#out.push(name(inout ctx, in a, g.name));
@@ -1371,11 +1492,26 @@ fn fn_words(
     shift: u32,
     inout r#out: ChunkSeq[u64]
 ) {
+    let mut caps = take_vector[u64](inout ctx.types.work.words);
+    fn_words_with_buffers(inout lw, inout ctx, in a, x, in key, shift, inout r#out, inout caps);
+    return_vector[u64](inout ctx.types.work.words, sink caps);
+}
+
+fn fn_words_with_buffers(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    x: Entry,
+    in key: String,
+    shift: u32,
+    inout r#out: ChunkSeq[u64],
+    inout caps: ChunkSeq[u64]
+) {
     let n = fn_node(in a, x.node);
     let body = if n.body == none() {
         NONE64
     } else {
-        lw.bodies = wrapping_add(lw.bodies, 1);
+        lw.bodies = lw.bodies +% 1;
         expr(inout lw, inout ctx, in a, n.body, shift)
     };
     let key_sym = widen_u64(name_str(inout ctx, in key.as_str()));
@@ -1388,7 +1524,7 @@ fn fn_words(
     if x.imp != none() {
         let b = impl_node(in a, x.imp);
         self_ty = b.ty;
-        gcount = wrapping_add(gcount, list_len(in a, b.generics));
+        gcount = gcount +% list_len(in a, b.generics);
     }
     let nm = norm_of(in a, x.node, in key, lw.regions);
     let k = list_len(in a, n.params);
@@ -1412,7 +1548,6 @@ fn fn_words(
         generics(inout ctx, in a, impl_node(in a, x.imp).generics, inout r#out);
     }
     generics(inout ctx, in a, n.generics, inout r#out);
-    let mut caps = ChunkSeq::new[u64]();
     if n.effects != none() {
         let effs = effects_node(in a, n.effects);
         for i in 0..list_len(in a, effs.instances) {
@@ -1433,12 +1568,12 @@ fn effect_words(
     inout ctx: Ctx,
     in a: Ast,
     x: u32,
-    in key: String,
+    in key: Str,
     shift: u32,
     inout r#out: ChunkSeq[u64]
 ) {
     let n = effect_decl_node(in a, x);
-    r#out.push(widen_u64(name_str(inout ctx, in key.as_str())));
+    r#out.push(widen_u64(name_str(inout ctx, in key)));
     r#out.push(flag(n.linear));
     let g = list_len(in a, n.generics);
     r#out.push(g);
@@ -1538,10 +1673,24 @@ pub struct Section {
 }
 
 pub fn lowering_section(inout ctx: Ctx, in w: Collected, sink facts: Facts) -> Section {
+    let mut fns = take_vector[u64](inout ctx.types.work.words);
+    let mut effs = take_vector[u64](inout ctx.types.work.words);
+    let checked = lowering_section_with_buffers(inout ctx, in w, sink facts, inout fns, inout effs);
+    return_vector[u64](inout ctx.types.work.words, sink fns);
+    return_vector[u64](inout ctx.types.work.words, sink effs);
+    checked
+}
+
+fn lowering_section_with_buffers(
+    inout ctx: Ctx,
+    in w: Collected,
+    sink facts: Facts,
+    inout fns: ChunkSeq[u64],
+    inout effs: ChunkSeq[u64]
+) -> Section {
     let mut lw = lw_new(sink facts);
     lw.regions = region_active(in w.c, in w.s);
     let functions = sorted_keys(in w.c.functions);
-    let mut fns = ChunkSeq::new[u64]();
     fns.push(functions.len());
     for i in 0..functions.len() {
         let id = word32(in functions, i);
@@ -1549,7 +1698,6 @@ pub fn lowering_section(inout ctx: Ctx, in w: Collected, sink facts: Facts) -> S
         fn_entry(inout lw, inout ctx, in w, entry_at(in w.c.functions, id), in key, inout fns);
     }
     let effects = sorted_keys(in w.c.effects);
-    let mut effs = ChunkSeq::new[u64]();
     effs.push(effects.len());
     for i in 0..effects.len() {
         let id = word32(in effects, i);

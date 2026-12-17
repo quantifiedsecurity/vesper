@@ -107,19 +107,25 @@ fn open(in directory: Str) -> Connection eff [Ffi[StdProcess], Fail[InteropError
         return Fail::raise(InteropError::OpenTls);
     }
     match start_piped(sink spec) {
-        Result::Ok(child) => Connection { child: child, correlation: FIRST_CORRELATION_ID },
+        Result::Ok(child) => Connection { child, correlation: FIRST_CORRELATION_ID },
         Result::Err(_) => Fail::raise(InteropError::OpenTls),
     }
 }
 
-fn request_id(inout connection: Connection) -> i64 {
+fn request_id(inout connection.{correlation}: Connection) -> i64 {
     let id = connection.correlation;
-    connection.correlation = wrapping_add(id, 1);
+    connection.correlation = id +% 1;
     id
 }
 
 fn reply(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset
+        }: Connection,
     in request: Slice[u8],
     id: i64
 ) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
@@ -148,13 +154,20 @@ fn reply(
 }
 
 fn authenticate(
-    inout connection: Connection
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection
 ) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_api_versions(API_VERSIONS_VERSION, id, in CLIENT.as_bytes());
     let body = reply(inout connection, in request.as_slice(), id);
     let versions = kw_resp_api_versions(in body.as_slice());
-    if versions.len() == 0 {
+    if versions.is_empty() {
         return Fail::raise(InteropError::MissingApiVersions);
     }
     let id = request_id(inout connection);
@@ -184,7 +197,14 @@ fn authenticate(
 }
 
 fn create_topic(
-    inout connection: Connection
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection
 ) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_create_topic(
@@ -198,9 +218,7 @@ fn create_topic(
     kw_resp_create_topic(in body.as_slice())
 }
 
-fn initialize(
-    inout connection: Connection
-) -> Producer eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+fn initialize(inout connection: Connection) -> Producer eff [Ffi[StdProcess], Fail[InteropError]] {
     for _ in 0..INIT_RETRIES {
         let result: Result[ChunkSeq[i64], KwErr] = handle Fail[KwErr] in {
             let id = request_id(inout connection);
@@ -235,7 +253,7 @@ fn initialize(
                     identity.try_get(1)
                 ) {
                     if id >= 0 && epoch >= 0 {
-                        return Producer { id: id, epoch: epoch };
+                        return Producer { id, epoch };
                     }
                 }
                 return Fail::raise(InteropError::InvalidProducerIdentity);
@@ -246,11 +264,7 @@ fn initialize(
                     && code != NOT_COORDINATOR
                     && code != CONCURRENT_TRANSACTIONS
                 {
-                    return Fail::raise(InteropError::Kafka(KwErr::Code {
-                        code: code,
-                        at: at,
-                        len: len
-                    }));
+                    return Fail::raise(InteropError::Kafka(KwErr::Code { code, at, len }));
                 }
             },
             Result::Err(error) => return Fail::raise(InteropError::Kafka(error)),
@@ -263,7 +277,14 @@ fn initialize(
 }
 
 fn begin(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection,
     producer: Producer
 ) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
@@ -282,7 +303,14 @@ fn begin(
 }
 
 fn commit(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection,
     producer: Producer
 ) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
@@ -318,7 +346,14 @@ fn check_fenced(
 }
 
 fn append(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection,
     producer: Producer,
     in records: Slice[u8]
 ) -> i64 eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
@@ -347,7 +382,14 @@ fn append(
 }
 
 fn fetch(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection,
     offset: i64
 ) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
@@ -367,11 +409,18 @@ fn fetch(
 fn valid_fetch(in fields: ChunkSeq[i64]) -> bool {
     fields.len() > FetchWord::AbortedCount
         && word(in fields, FetchWord::Found) == 1
-        && word(in fields, wrapping_sub(fields.len(), 1)) == 0
+        && word(in fields, fields.len() -% 1) == 0
 }
 
 fn verify_open_transaction(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection,
     offset: i64
 ) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
     let response = fetch(inout connection, offset);
@@ -387,14 +436,21 @@ fn verify_open_transaction(
 }
 
 fn verify_committed(
-    inout connection: Connection,
+    inout connection
+        .{
+            child.child,
+            child.exit_status,
+            child.limits.capture_bytes_per_stream,
+            child.stdout_offset,
+            correlation
+        }: Connection,
     aborted_id: i64,
     aborted_offset: i64,
     committed_offset: i64,
     in aborted: Slice[u8],
     in committed: Slice[u8]
 ) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
-    let expected_stable = wrapping_add(committed_offset, wrapping_i64(RECORD_COUNT));
+    let expected_stable = committed_offset +% wrapping_i64(RECORD_COUNT);
     for _ in 0..INIT_RETRIES {
         let response = fetch(inout connection, aborted_offset);
         let fields = kw_resp_fetch(in response.as_slice(), PARTITION);
@@ -413,7 +469,7 @@ fn verify_committed(
                 return Fail::raise(InteropError::UnexpectedCommittedRecords);
             }
             let first = wrapping_u64(start);
-            let end = wrapping_add(first, wrapping_u64(length));
+            let end = first +% wrapping_u64(length);
             if end > response.len() {
                 return Fail::raise(InteropError::UnexpectedCommittedRecords);
             }
@@ -442,7 +498,7 @@ fn verify_committed(
                 return Fail::raise(InteropError::UnexpectedCommittedRecords);
             }
             let first = wrapping_u64(start);
-            let end = wrapping_add(first, wrapping_u64(length));
+            let end = first +% wrapping_u64(length);
             if end <= response.len() {
                 batches.extend(in response[first..end]);
                 if check_batches(

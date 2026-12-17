@@ -11,7 +11,7 @@
 // (packages/vesper-run/src/vector.ves). What Wasm cannot express exactly
 // is refused with a site `vector_refusal` words for `backend_refusal`.
 
-use @vesper/check-data::util::{add, inc, u32_at, u64_at};
+use @vesper/check-data::util::{add, inc, u64_at};
 use @vesper/place-ir::codes::{PoolKind};
 use @vesper/place-ir::vector::{LaneOp, SliceOp, elem_width, lane_op, slice_op};
 use self::enc::{Code, uleb, vt};
@@ -280,9 +280,13 @@ const REDUCE_MAX: u64 = 5;
 // The operands of `Select` (mask, then the lanes it picks between), of a
 // text operation (string, offset) and of a slice load or store (receiver,
 // index, then mask and value, or the value alone).
-const SELECT_MASK: u64 = 0;
-const SELECT_YES: u64 = 1;
-const SELECT_NO: u64 = 2;
+// All lane operations except FROM have at most three input values.
+copy struct LaneArgs {
+    first: u32,
+    second: u32,
+    third: u32,
+}
+
 const TEXT_OPERANDS: u64 = 2;
 const IO_INDEX: u64 = 1;
 const IO_MASK: u64 = 2;
@@ -312,69 +316,54 @@ pub fn vector_refusal(site: u64) -> Str {
 }
 
 impl Code {
-    // A SIMD128 instruction without immediates.
-    fn simd(inout self, sub: u64) {
+    // A SIMD128 opcode and sub-opcode. Append any immediates afterwards.
+    fn simd(inout self.{bytes, count}, sub: u64) {
         self.bytes.push(OP_PREFIX_FD);
         uleb(inout self.bytes, sub);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // A SIMD128 load or store on memory 0, `offset` past its address.
-    fn simd_mem(inout self, sub: u64, offset: u64) {
+    fn simd_mem(inout self.{bytes, count}, sub: u64, offset: u64) {
         self.bytes.push(OP_PREFIX_FD);
         uleb(inout self.bytes, sub);
         uleb(inout self.bytes, ALIGN_ANY);
         uleb(inout self.bytes, offset);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // A lane load or store: the memory immediate, then the lane.
-    fn simd_mem_lane(inout self, sub: u64, offset: u64, lane: u8) {
+    fn simd_mem_lane(inout self.{bytes, count}, sub: u64, offset: u64, lane: u8) {
         self.bytes.push(OP_PREFIX_FD);
         uleb(inout self.bytes, sub);
         uleb(inout self.bytes, ALIGN_ANY);
         uleb(inout self.bytes, offset);
         self.bytes.push(lane);
-        self.count = wrapping_add(self.count, 1);
-    }
-
-    // `v128.const` or `i8x16.shuffle`: the sub-opcode and 16 bytes.
-    fn simd_bytes(inout self, sub: u64, in immediate: ChunkSeq[u8]) {
-        self.bytes.push(OP_PREFIX_FD);
-        uleb(inout self.bytes, sub);
-        for i in 0..CHUNK_BYTES {
-            self.bytes.push(immediate.try_get(i).unwrap_or(0));
-        }
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // `f64.const 0`.
-    fn simd_f64_zero(inout self) {
+    fn simd_f64_zero(inout self.{bytes, count}) {
         self.bytes.push(OP_F64_CONST);
         for i in 0..WIDTH_64 {
             self.bytes.push(0);
         }
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    // `v128.const` of lanes `lanes` (each `width` bytes, little endian).
-    fn simd_const(inout self, width: u64, in lanes: ChunkSeq[u64]) {
-        let mut immediate = ChunkSeq::new[u8]();
-        for i in 0..CHUNK_BYTES {
-            let lane = u64_at(in lanes, lane_div(i, width));
-            let shift = wrapping_mul(lane_rem(i, width), BYTE_BITS);
-            immediate.push(wrapping_u8(wrapping_shr_u64(lane, wrapping_u32(shift))));
+    // Write one little-endian lane directly into a v128.const immediate.
+    fn simd_lane_bytes(inout self.{bytes}, width: u64, value: u64) {
+        for i in 0..width {
+            self.bytes.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% BYTE_BITS))));
         }
-        self.simd_bytes(V128_CONST, in immediate);
     }
 
     // `v128.const` with every `width`-byte lane `value`.
-    fn simd_splat_const(inout self, width: u64, value: u64) {
-        let mut lanes = ChunkSeq::new[u64]();
+    fn simd_splat_const(inout self.{bytes, count}, width: u64, value: u64) {
+        self.simd(V128_CONST);
         for i in 0..(lane_div(CHUNK_BYTES, width)) {
-            lanes.push(value);
+            self.simd_lane_bytes(width, value);
         }
-        self.simd_const(width, in lanes);
     }
 }
 
@@ -532,38 +521,38 @@ fn shift_op(op: u64, elem: u64) -> u64 {
 }
 
 impl L {
-    fn simd_refuse(inout self, site: u64) eff [Fail[WErr]] {
+    fn simd_refuse(in self, site: u64) eff [Fail[WErr]] {
         Fail::raise(werr_syms(K_UNSUPPORTED, U_OPERATION, site, self.cur_fn.inst.base, 0));
     }
 
     // Pushes `block`'s address for a memory instruction.
-    fn simd_at(inout self, block: u32) {
+    fn simd_at(inout self.{cur_fn.code}, block: u32) {
         self.cur_fn.code.get(block);
         self.cur_fn.code.addr();
     }
 
     // Pushes the 16 bytes at `offset` in `block`.
-    fn simd_load(inout self, block: u32, offset: u64) {
+    fn simd_load(inout self.{cur_fn.code}, block: u32, offset: u64) {
         self.simd_at(block);
         self.cur_fn.code.simd_mem(V128_LOAD, offset);
     }
 
     // Pushes the lane at `offset` in `block` as an i64.
-    fn simd_lane(inout self, block: u32, offset: u64, width: u64) {
+    fn simd_lane(inout self.{cur_fn.code}, block: u32, offset: u64, width: u64) {
         self.simd_at(block);
         self.cur_fn.code.mem(lane_load_op(width), ALIGN_ANY, offset);
     }
 
     // Pushes the 16 bytes at `offset` in `block` with each lane's sign bit
     // flipped: an unsigned order of u64 lanes is the signed order of these.
-    fn simd_flip(inout self, block: u32, offset: u64) {
+    fn simd_flip(inout self.{cur_fn.code}, block: u32, offset: u64) {
         self.simd_load(block, offset);
         self.cur_fn.code.simd_splat_const(WIDTH_64, SIGN_BIT_64);
         self.cur_fn.code.simd(V128_XOR);
     }
 
     // Pushes `a < b` (all-ones lanes) on 64-bit lanes at `offset`.
-    fn simd_less_64(inout self, elem: u64, a: u32, b: u32, offset: u64) {
+    fn simd_less_64(inout self.{cur_fn.code}, elem: u64, a: u32, b: u32, offset: u64) {
         if elem == ELEM_I64 {
             self.simd_load(a, offset);
             self.simd_load(b, offset);
@@ -606,17 +595,25 @@ impl L {
         let sub = op.intrinsic & INTRINSIC_OP_MASK;
         let elem = op.elem;
         let width = elem_width(elem);
-        let bytes = wrapping_mul(width, op.lanes);
+        let bytes = width *% op.lanes;
         if bytes == 0 || bytes % CHUNK_BYTES != 0 || op.lanes > MAX_LANES {
             self.simd_refuse(E_VECTOR_SHAPE);
             return;
         }
         let count = self.ctx.ir.word(add(operands, COUNT_AT));
-        let mut args = ChunkSeq::new[u32]();
+        // Validate every operand before emission, including wide FROMs.
+        let mut args = LaneArgs { first: 0, second: 0, third: 0 };
         for i in 0..count {
-            args.push(self.value(self.ctx.ir.word(add(add(operands, FIRST_VALUE), i))));
+            let value = self.value(self.ctx.ir.word(add(add(operands, FIRST_VALUE), i)));
+            if i == 0 {
+                args.first = value;
+            } else if i == 1 {
+                args.second = value;
+            } else if i == 2 {
+                args.third = value;
+            }
         }
-        let a = u32_at(in args, 0);
+        let a = args.first;
         let floats = is_float(elem);
         if family == MUL_ADD {
             if elem != ELEM_F32 {
@@ -669,7 +666,7 @@ impl L {
                 return;
             }
             let dest = self.dest(dest_val);
-            self.simd_lane(a, wrapping_mul(lane, width), width);
+            self.simd_lane(a, lane *% width, width);
             self.cur_fn.code.set(dest);
             return;
         }
@@ -685,8 +682,9 @@ impl L {
             let block = self.alloc_block(bytes);
             for i in 0..op.lanes {
                 self.simd_at(block);
-                self.cur_fn.code.get(u32_at(in args, i));
-                self.cur_fn.code.mem(lane_store_op(width), ALIGN_ANY, wrapping_mul(i, width));
+                let value = self.value(self.ctx.ir.word(add(add(operands, FIRST_VALUE), i)));
+                self.cur_fn.code.get(value);
+                self.cur_fn.code.mem(lane_store_op(width), ALIGN_ANY, i *% width);
             }
             block
         } else if family == REPLACE {
@@ -697,8 +695,8 @@ impl L {
             }
             let block = self.simd_copy(a, bytes);
             self.simd_at(block);
-            self.cur_fn.code.get(u32_at(in args, 1));
-            self.cur_fn.code.mem(lane_store_op(width), ALIGN_ANY, wrapping_mul(lane, width));
+            self.cur_fn.code.get(args.second);
+            self.cur_fn.code.mem(lane_store_op(width), ALIGN_ANY, lane *% width);
             block
         } else if family == SHUFFLE {
             self.simd_shuffle(in op.constants, width, op.lanes, a)
@@ -709,7 +707,7 @@ impl L {
             }
             let block = self.alloc_block(bytes);
             for chunk in 0..(bytes / CHUNK_BYTES) {
-                let offset = wrapping_mul(chunk, CHUNK_BYTES);
+                let offset = chunk *% CHUNK_BYTES;
                 self.simd_at(block);
                 self.simd_lanewise(family, sub, elem, in args, offset);
                 self.cur_fn.code.simd_mem(V128_STORE, offset);
@@ -752,15 +750,15 @@ impl L {
 
     // Pushes the 16 lane bytes at `offset` of the lanewise result.
     fn simd_lanewise(
-        inout self,
+        inout self.{cur_fn.code},
         family: u64,
         op: u64,
         elem: u64,
-        in args: ChunkSeq[u32],
+        in args: LaneArgs,
         offset: u64
     ) {
-        let a = u32_at(in args, 0);
-        let b = u32_at(in args, 1);
+        let a = args.first;
+        let b = args.second;
         if family == BIT_NOT || family == MASK_NOT {
             self.simd_load(a, offset);
             self.cur_fn.code.simd(V128_NOT);
@@ -786,9 +784,10 @@ impl L {
             self.cur_fn.code.op(OP_I32_WRAP_I64);
             self.cur_fn.code.simd(shift_op(op, elem));
         } else if family == SELECT {
-            self.simd_load(u32_at(in args, SELECT_YES), offset);
-            self.simd_load(u32_at(in args, SELECT_NO), offset);
-            self.simd_load(u32_at(in args, SELECT_MASK), offset);
+            // Source order is mask, yes, no. Wasm expects yes, no, mask.
+            self.simd_load(args.second, offset);
+            self.simd_load(args.third, offset);
+            self.simd_load(args.first, offset);
             self.cur_fn.code.simd(V128_BITSELECT);
         } else if family == COMPARE {
             if elem == ELEM_U64 && op != CMP_EQ && op != CMP_NE {
@@ -804,7 +803,7 @@ impl L {
         }
     }
 
-    fn simd_binary(inout self, op: u64, elem: u64, a: u32, b: u32, offset: u64) {
+    fn simd_binary(inout self.{cur_fn.code}, op: u64, elem: u64, a: u32, b: u32, offset: u64) {
         let single = binary_op(op, elem);
         if single != 0 {
             self.simd_load(a, offset);
@@ -883,7 +882,7 @@ impl L {
 
     // A float min or max that saw a NaN gives a NaN whose bits Wasm leaves
     // open; the evaluator gives the canonical quiet NaN.
-    fn simd_canonical_nan(inout self, elem: u64, block: u32, offset: u64) {
+    fn simd_canonical_nan(inout self.{cur_fn.code}, elem: u64, block: u32, offset: u64) {
         let f32 = elem == ELEM_F32;
         self.simd_at(block);
         if f32 {
@@ -900,19 +899,19 @@ impl L {
     }
 
     // Pushes the f64 whose bits are in `local`.
-    fn simd_f64(inout self, local: u32) {
+    fn simd_f64(inout self.{cur_fn.code.bytes, cur_fn.code.count}, local: u32) {
         self.cur_fn.code.get(local);
         self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
     }
 
     // Stores the f64 on the stack into `local` as its bits.
-    fn simd_set_f64(inout self, local: u32) {
+    fn simd_set_f64(inout self.{cur_fn.code.bytes, cur_fn.code.count}, local: u32) {
         self.cur_fn.code.op(OP_I64_REINTERPRET_F64);
         self.cur_fn.code.set(local);
     }
 
     // Sets `local` to the bits of the f32 lane at `offset` in `block`, as f64.
-    fn simd_promoted(inout self, block: u32, offset: u64, local: u32) {
+    fn simd_promoted(inout self.{cur_fn.code}, block: u32, offset: u64, local: u32) {
         self.simd_at(block);
         self.cur_fn.code.mem(OP_F32_LOAD, ALIGN_ANY, offset);
         self.cur_fn.code.op(OP_F64_PROMOTE_F32);
@@ -925,8 +924,12 @@ impl L {
     // nearest in f32 is the sum rounded once (Boldo and Melquiond, "When
     // double rounding is odd"). Round to odd: the sum rounded to nearest,
     // moved one ulp toward the rounding error when it is inexact and even.
-    fn simd_mul_add_f32(inout self, lanes: u64, in args: ChunkSeq[u32]) -> u32 {
-        let block = self.alloc_block(wrapping_mul(lanes, WIDTH_32));
+    fn simd_mul_add_f32(
+        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        lanes: u64,
+        in args: LaneArgs
+    ) -> u32 {
+        let block = self.alloc_block(lanes *% WIDTH_32);
         let pa = self.local();
         let pb = self.local();
         let pc = self.local();
@@ -934,10 +937,10 @@ impl L {
         let sum = self.local();
         let err = self.local();
         for i in 0..lanes {
-            let offset = wrapping_mul(i, WIDTH_32);
-            self.simd_promoted(u32_at(in args, 0), offset, pa);
-            self.simd_promoted(u32_at(in args, 1), offset, pb);
-            self.simd_promoted(u32_at(in args, 2), offset, pc);
+            let offset = i *% WIDTH_32;
+            self.simd_promoted(args.first, offset, pa);
+            self.simd_promoted(args.second, offset, pb);
+            self.simd_promoted(args.third, offset, pc);
             self.simd_f64(pa);
             self.simd_f64(pb);
             self.cur_fn.code.op(OP_F64_MUL);
@@ -1001,10 +1004,14 @@ impl L {
     }
 
     // A new block with the `bytes` bytes of `source`.
-    fn simd_copy(inout self, source: u32, bytes: u64) -> u32 {
+    fn simd_copy(
+        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        source: u32,
+        bytes: u64
+    ) -> u32 {
         let block = self.alloc_block(bytes);
         for chunk in 0..(bytes / CHUNK_BYTES) {
-            let offset = wrapping_mul(chunk, CHUNK_BYTES);
+            let offset = chunk *% CHUNK_BYTES;
             self.simd_at(block);
             self.simd_load(source, offset);
             self.cur_fn.code.simd_mem(V128_STORE, offset);
@@ -1012,7 +1019,12 @@ impl L {
         block
     }
 
-    fn simd_splat(inout self, width: u64, bytes: u64, value: u32) -> u32 {
+    fn simd_splat(
+        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        width: u64,
+        bytes: u64,
+        value: u32
+    ) -> u32 {
         let block = self.alloc_block(bytes);
         for chunk in 0..(bytes / CHUNK_BYTES) {
             self.simd_at(block);
@@ -1021,7 +1033,7 @@ impl L {
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
             }
             self.cur_fn.code.simd(splat_op(width));
-            self.cur_fn.code.simd_mem(V128_STORE, wrapping_mul(chunk, CHUNK_BYTES));
+            self.cur_fn.code.simd_mem(V128_STORE, chunk *% CHUNK_BYTES);
         }
         block
     }
@@ -1042,25 +1054,24 @@ impl L {
                 self.simd_refuse(E_VECTOR_SHAPE);
             }
         }
-        let bytes = wrapping_mul(width, lanes);
+        let bytes = width *% lanes;
         let block = self.alloc_block(bytes);
         if bytes == CHUNK_BYTES {
-            let mut picks = ChunkSeq::new[u8]();
-            for i in 0..CHUNK_BYTES {
-                let from = u64_at(in lanes_from, lane_div(i, width));
-                picks.push(wrapping_u8(add(wrapping_mul(from, width), lane_rem(i, width))));
-            }
             self.simd_at(block);
             self.simd_load(source, 0);
             self.simd_load(source, 0);
-            self.cur_fn.code.simd_bytes(I8X16_SHUFFLE, in picks);
+            self.cur_fn.code.simd(I8X16_SHUFFLE);
+            for i in 0..CHUNK_BYTES {
+                let from = u64_at(in lanes_from, lane_div(i, width));
+                self.cur_fn.code.bytes.push(wrapping_u8(add(from *% width, lane_rem(i, width))));
+            }
             self.cur_fn.code.simd_mem(V128_STORE, 0);
             return block;
         }
         for i in 0..lanes {
             self.simd_at(block);
-            self.simd_lane(source, wrapping_mul(u64_at(in lanes_from, i), width), width);
-            self.cur_fn.code.mem(lane_store_op(width), ALIGN_ANY, wrapping_mul(i, width));
+            self.simd_lane(source, u64_at(in lanes_from, i) *% width, width);
+            self.cur_fn.code.mem(lane_store_op(width), ALIGN_ANY, i *% width);
         }
         block
     }
@@ -1076,7 +1087,7 @@ impl L {
     ) eff [Fail[WErr]] {
         let widen = op == WIDEN && elem == ELEM_F32;
         let narrow = op == NARROW && elem == ELEM_F64;
-        let out_bytes = wrapping_mul(lanes, if widen { WIDTH_64 } else { WIDTH_32 });
+        let out_bytes = lanes *% (if widen { WIDTH_64 } else { WIDTH_32 });
         if !(widen || narrow) || out_bytes % CHUNK_BYTES != 0 {
             self.simd_refuse(E_VECTOR_SHAPE);
             return;
@@ -1088,14 +1099,14 @@ impl L {
             if widen {
                 self.simd_at(block);
                 self.simd_at(source);
-                self.cur_fn.code.simd_mem(V128_LOAD64_ZERO, wrapping_mul(pair, half));
+                self.cur_fn.code.simd_mem(V128_LOAD64_ZERO, pair *% half);
                 self.cur_fn.code.simd(F64X2_PROMOTE_LOW_F32X4);
-                self.cur_fn.code.simd_mem(V128_STORE, wrapping_mul(pair, CHUNK_BYTES));
+                self.cur_fn.code.simd_mem(V128_STORE, pair *% CHUNK_BYTES);
             } else {
                 self.simd_at(block);
-                self.simd_load(source, wrapping_mul(pair, CHUNK_BYTES));
+                self.simd_load(source, pair *% CHUNK_BYTES);
                 self.cur_fn.code.simd(F32X4_DEMOTE_F64X2_ZERO);
-                self.cur_fn.code.simd_mem_lane(V128_STORE64_LANE, wrapping_mul(pair, half), 0);
+                self.cur_fn.code.simd_mem_lane(V128_STORE64_LANE, pair *% half, 0);
             }
         }
         self.set_value(dest_val, block);
@@ -1103,17 +1114,24 @@ impl L {
 
     // `MaskCount`, `MaskBitmask`, `MaskAny` and `MaskAll` from the mask's
     // bitmask, a bit for each lane from lane 0.
-    fn simd_mask_scalar(inout self, family: u64, width: u64, lanes: u64, mask: u32, dest_val: u64) {
+    fn simd_mask_scalar(
+        inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count, cur_fn.values},
+        family: u64,
+        width: u64,
+        lanes: u64,
+        mask: u32,
+        dest_val: u64
+    ) {
         let per = lane_div(CHUNK_BYTES, width);
         let bits = self.local();
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.set(bits);
-        for chunk in 0..(wrapping_mul(lanes, width) / CHUNK_BYTES) {
+        for chunk in 0..((lanes *% width) / CHUNK_BYTES) {
             self.cur_fn.code.get(bits);
-            self.simd_load(mask, wrapping_mul(chunk, CHUNK_BYTES));
+            self.simd_load(mask, chunk *% CHUNK_BYTES);
             self.cur_fn.code.simd(bitmask_op(width));
             self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
-            self.cur_fn.code.u64_const(wrapping_mul(chunk, per));
+            self.cur_fn.code.u64_const(chunk *% per);
             self.cur_fn.code.op(OP_I64_SHL);
             self.cur_fn.code.op(OP_I64_OR);
             self.cur_fn.code.set(bits);
@@ -1131,7 +1149,7 @@ impl L {
             self.cur_fn.code.op(OP_I64_NE);
             self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
         } else {
-            let all = wrapping_shr_u64(ALL_BITS, wrapping_u32(wrapping_sub(MAX_LANES, lanes)));
+            let all = wrapping_shr_u64(ALL_BITS, wrapping_u32(MAX_LANES -% lanes));
             self.cur_fn.code.u64_const(all);
             self.cur_fn.code.op(OP_I64_EQ);
             self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
@@ -1168,7 +1186,7 @@ impl L {
             self.simd_lane(source, 0, width);
             self.cur_fn.code.set(dest);
             for i in 1..lanes {
-                self.simd_lane(source, wrapping_mul(i, width), width);
+                self.simd_lane(source, i *% width, width);
                 self.cur_fn.code.set(lane);
                 self.cur_fn.code.get(lane);
                 self.cur_fn.code.get(dest);
@@ -1196,7 +1214,7 @@ impl L {
         };
         self.simd_lane(source, 0, width);
         for i in 1..lanes {
-            self.simd_lane(source, wrapping_mul(i, width), width);
+            self.simd_lane(source, i *% width, width);
             self.cur_fn.code.op(combine);
         }
         if op == REDUCE_ADD && width != WIDTH_64 {
@@ -1207,7 +1225,14 @@ impl L {
         self.cur_fn.code.set(dest);
     }
 
-    fn simd_reduce_float(inout self, op: u64, elem: u64, lanes: u64, source: u32, dest_val: u64) {
+    fn simd_reduce_float(
+        inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count, cur_fn.values},
+        op: u64,
+        elem: u64,
+        lanes: u64,
+        source: u32,
+        dest_val: u64
+    ) {
         let f32 = elem == ELEM_F32;
         let width = elem_width(elem);
         let load = if f32 { OP_F32_LOAD } else { OP_F64_LOAD };
@@ -1223,7 +1248,7 @@ impl L {
         let dest = self.dest(dest_val);
         for i in 0..lanes {
             self.simd_at(source);
-            self.cur_fn.code.mem(load, ALIGN_ANY, wrapping_mul(i, width));
+            self.cur_fn.code.mem(load, ALIGN_ANY, i *% width);
             if i != 0 {
                 self.cur_fn.code.op(combine);
             }
@@ -1258,7 +1283,11 @@ impl L {
 
     // The lanes from `offset` that lie below `length`, without overflow:
     // `length - offset` when `offset < length`, else 0.
-    fn simd_available(inout self, offset: u32, length: u32) -> u32 {
+    fn simd_available(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
+        offset: u32,
+        length: u32
+    ) -> u32 {
         let available = self.local();
         self.cur_fn.code.get(length);
         self.cur_fn.code.get(offset);
@@ -1280,14 +1309,16 @@ impl L {
         operands: u64,
         width: u64,
         lanes: u64,
-        in args: ChunkSeq[u32]
+        in args: LaneArgs
     ) -> u32 eff [Fail[WErr]] {
         let text = family != ACTIVE;
-        if args.len() != TEXT_OPERANDS || (text && width != WIDTH_8) {
+        if self.ctx.ir.word(add(operands, COUNT_AT)) != TEXT_OPERANDS
+            || (text && width != WIDTH_8)
+        {
             self.simd_refuse(E_VECTOR_SHAPE);
         }
-        let first = u32_at(in args, 0);
-        let offset = u32_at(in args, 1);
+        let first = args.first;
+        let offset = args.second;
         let (base, length) = if text {
             let string_ty = self.vty(self.ctx.ir.word(add(operands, FIRST_VALUE)));
             self.parts(first, string_ty)
@@ -1297,13 +1328,13 @@ impl L {
         let start = if text { offset } else { first };
         let end = if text { length } else { offset };
         let available = self.simd_available(start, end);
-        let bytes = wrapping_mul(width, lanes);
+        let bytes = width *% lanes;
         let block = self.alloc_block(bytes);
         if family == TEXT_LOAD {
             for chunk in 0..(bytes / CHUNK_BYTES) {
                 self.simd_at(block);
                 self.cur_fn.code.simd_splat_const(WIDTH_8, 0);
-                self.cur_fn.code.simd_mem(V128_STORE, wrapping_mul(chunk, CHUNK_BYTES));
+                self.cur_fn.code.simd_mem(V128_STORE, chunk *% CHUNK_BYTES);
             }
             let from = self.local();
             self.cur_fn.code.get(base);
@@ -1333,19 +1364,18 @@ impl L {
         self.cur_fn.code.set(active);
         let per = lane_div(CHUNK_BYTES, width);
         for chunk in 0..(bytes / CHUNK_BYTES) {
-            let mut indices = ChunkSeq::new[u64]();
-            for i in 0..per {
-                indices.push(add(wrapping_mul(chunk, per), i));
-            }
             self.simd_at(block);
-            self.cur_fn.code.simd_const(width, in indices);
+            self.cur_fn.code.simd(V128_CONST);
+            for i in 0..per {
+                self.cur_fn.code.simd_lane_bytes(width, add(chunk *% per, i));
+            }
             self.cur_fn.code.get(active);
             if width != WIDTH_64 {
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
             }
             self.cur_fn.code.simd(splat_op(width));
             self.cur_fn.code.simd(lane_less_op(width));
-            self.cur_fn.code.simd_mem(V128_STORE, wrapping_mul(chunk, CHUNK_BYTES));
+            self.cur_fn.code.simd_mem(V128_STORE, chunk *% CHUNK_BYTES);
         }
         block
     }
@@ -1378,7 +1408,7 @@ impl L {
         let stride = self.stride(recv_ty);
         let width = elem_width(io.elem);
         let packed = width == stride;
-        let bytes = wrapping_mul(width, io.lanes);
+        let bytes = width *% io.lanes;
         if bytes == 0 || bytes % CHUNK_BYTES != 0 || io.lanes > MAX_LANES {
             self.simd_refuse(E_VECTOR_SHAPE);
             return;
@@ -1424,15 +1454,15 @@ impl L {
             self.cur_fn.code.op(OP_END);
             if packed {
                 for chunk in 0..(bytes / CHUNK_BYTES) {
-                    let offset = wrapping_mul(chunk, CHUNK_BYTES);
+                    let offset = chunk *% CHUNK_BYTES;
                     self.simd_at(if store { first } else { value });
                     self.simd_load(if store { value } else { first }, offset);
                     self.cur_fn.code.simd_mem(V128_STORE, offset);
                 }
             } else {
                 for i in 0..io.lanes {
-                    let lane_at = wrapping_mul(i, width);
-                    let slot_at = wrapping_mul(i, stride);
+                    let lane_at = i *% width;
+                    let slot_at = i *% stride;
                     if store {
                         self.simd_at(first);
                         self.simd_lane(value, lane_at, width);
@@ -1458,8 +1488,8 @@ impl L {
                 self.seq_val(args_at, IO_PREDICATED_VALUE)
             };
             for i in 0..io.lanes {
-                let offset = wrapping_mul(i, width);
-                let slot_at = wrapping_mul(i, stride);
+                let offset = i *% width;
+                let slot_at = i *% stride;
                 if !store {
                     self.simd_at(value);
                 }
@@ -1503,11 +1533,11 @@ fn lane_div(value: u64, width: u64) -> u64 {
     let mut w = width;
     while w > 1 {
         w = wrapping_shr_u64(w, 1);
-        shift = wrapping_add(shift, 1);
+        shift = shift +% 1;
     }
     wrapping_shr_u64(value, wrapping_u32(shift))
 }
 
 fn lane_rem(value: u64, width: u64) -> u64 {
-    value & wrapping_sub(width, 1)
+    value & (width -% 1)
 }

@@ -7,11 +7,11 @@ use @vesper/check-data::util::{add, n32, u32_at, u8_at, w};
 use self::decl::{Decls, read_decls, read_traits};
 use self::frontend::{Fe, declaration_pass, fe_new};
 use self::resolve::{put_bytes};
-use self::session_input::{put_str, read_q_names, read_q_types};
+use self::session_input::{put_str, query_maps};
 use self::tyops::{sy_new};
 
 fn padded_len(n: u64) -> u64 {
-    wrapping_mul(add(n, 7) / 8, 8)
+    (add(n, 7) / 8) *% 8
 }
 
 fn read_bytes_chunk(inout reader: Reader, in bytes: Slice[u8]) -> (u64, u64) {
@@ -98,6 +98,9 @@ pub fn deps_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
 
     let n_deps = reader.word(in bytes);
+    let mut maps = query_maps();
+    let mut dep_text = ChunkSeq::new[u8]();
+
     for dep_index in 0..n_deps {
         let (pkg_start, pkg_end) = read_bytes_chunk(inout reader, in bytes);
         let (id_start, id_end) = read_bytes_chunk(inout reader, in bytes);
@@ -126,10 +129,10 @@ pub fn deps_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         );
         let dep_syms = sy_new(inout dep_ctx.names);
         let mut dep_fe = fe_new(dep_syms);
-        let mut dep_out = ChunkSeq::new[u8]();
-        declaration_pass(inout dep_ctx, in dep_decls, inout dep_fe, inout dep_out);
-        if dep_out.len() > 0 {
-            prefix_dep_diags(in dep_out, in id_bytes, inout r#out);
+        dep_text.clear();
+        declaration_pass(inout dep_ctx, in dep_decls, inout dep_fe, inout dep_text);
+        if dep_text.len() > 0 {
+            prefix_dep_diags(in dep_text, in id_bytes, inout r#out);
             return pack_text(in r#out);
         }
 
@@ -138,9 +141,9 @@ pub fn deps_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         let mut adt_count: u64 = 0;
         for ai in 0..dep_ctx.world.adts.len() {
             let adt = dep_ctx.world.adt(n32(ai));
-            let mut name_bytes = ChunkSeq::new[u8]();
-            dep_ctx.names.write(adt.name, inout name_bytes);
-            let local_adt_sym = ctx.names.intern(in name_bytes.as_slice());
+            dep_text.clear();
+            dep_ctx.names.write(adt.name, inout dep_text);
+            let local_adt_sym = ctx.names.intern(in dep_text.as_slice());
             fe.dep_adt_names.push(local_adt_sym);
             adt_count = add(adt_count, 1);
         }
@@ -148,12 +151,15 @@ pub fn deps_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 
         let traits_bytes = bytes[traits_start..traits_end];
         let mut traits_reader = Reader { pos: 0 };
-        let mut dep_nmap = ChunkSeq::new[u32]();
-        read_q_names(inout traits_reader, in traits_bytes, inout ctx.names, inout dep_nmap);
-        let mut dep_tmap = ChunkSeq::new[u32]();
-        read_q_types(inout traits_reader, in traits_bytes, inout ctx, in dep_nmap, inout dep_tmap);
+        maps.read(inout traits_reader, in traits_bytes, inout ctx);
         let before_traits = decls.traits.len();
-        read_traits(inout traits_reader, in traits_bytes, inout decls, in dep_nmap, in dep_tmap);
+        read_traits(
+            inout traits_reader,
+            in traits_bytes,
+            inout decls,
+            in maps.names,
+            in maps.types
+        );
         let after_traits = decls.traits.len();
         for _ in before_traits..after_traits {
             fe.dep_trait_pkg.push(n32(dep_index));

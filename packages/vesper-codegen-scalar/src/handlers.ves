@@ -171,8 +171,8 @@ pub fn handler_facts_none() -> HandlerFacts {
 fn read_text(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -> u32 {
     let len = reader.word(in bytes);
     let start = reader.pos;
-    let name = names.intern(in bytes[start..wrapping_add(start, len)]);
-    reader.pos = wrapping_add(start, wrapping_mul(wrapping_add(len, 7) / 8, 8));
+    let name = names.intern(in bytes[start..(start +% len)]);
+    reader.pos = start +% (((len +% 7) / 8) *% 8);
     name
 }
 
@@ -238,7 +238,7 @@ fn pool_less(in pools: ChunkSeq[u64], in order: ChunkSeq[u64], a: u64, b: u64) -
 fn sift_pool_down(inout pools: ChunkSeq[u64], inout order: ChunkSeq[u64], root_in: u64, len: u64) {
     let mut root = root_in;
     loop {
-        let left = inc(wrapping_mul(root, 2));
+        let left = inc(root *% 2);
         if left >= len {
             break;
         }
@@ -265,11 +265,11 @@ fn sort_pool_index(inout pools: ChunkSeq[u64], inout order: ChunkSeq[u64]) {
     }
     let half = len / 2;
     for rev in 0..half {
-        let start = wrapping_sub(wrapping_sub(half, 1), rev);
+        let start = (half -% 1) -% rev;
         sift_pool_down(inout pools, inout order, start, len);
     }
-    for rev in 0..wrapping_sub(len, 1) {
-        let end = wrapping_sub(wrapping_sub(len, 1), rev);
+    for rev in 0..(len -% 1) {
+        let end = (len -% 1) -% rev;
         swap_pool_entry(inout pools, inout order, 0, end);
         sift_pool_down(inout pools, inout order, 0, end);
     }
@@ -280,7 +280,7 @@ fn find_pool_index(in pools: ChunkSeq[u64], in order: ChunkSeq[u64], pool: u64) 
     let mut hi = pools.len();
     let mut found = NONE64;
     while lo < hi {
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         let p = u64_at(in pools, mid);
         if p == pool {
             found = u64_at(in order, mid);
@@ -309,7 +309,7 @@ fn read_row(
     inout reader: Reader,
     in bytes: Slice[u8],
     inout names: Names,
-    inout facts: HandlerFacts,
+    inout facts.{names, ops, pats}: HandlerFacts,
     named: bool
 ) -> HandlerRow {
     let effect = read_text(inout reader, in bytes, inout names);
@@ -353,7 +353,7 @@ fn read_row(
             read_pattern(inout reader, in bytes, inout names, inout facts.pats);
         }
         let graph = read_graph(inout reader, in bytes, inout names, named);
-        facts.ops.push(HandlerOp { name: name, pat_a: pat_a, pat_n: pat_n, graph: graph });
+        facts.ops.push(HandlerOp { name, pat_a, pat_n, graph });
     }
     let free_a = facts.names.len();
     let free_n = reader.word(in bytes);
@@ -366,25 +366,25 @@ fn read_row(
         facts.names.push(read_text(inout reader, in bytes, inout names));
     }
     HandlerRow {
-        effect: effect,
-        nargs: nargs,
-        arg: arg,
-        labelled: labelled,
-        stateful: stateful,
-        region: region,
-        body: body,
-        ret_kind: ret_kind,
-        ret_name: ret_name,
-        ret_first_kind: ret_first_kind,
-        ret_state_kind: ret_state_kind,
-        ret_state_name: ret_state_name,
-        ret_graph: ret_graph,
-        op_a: op_a,
-        op_n: op_n,
-        free_a: free_a,
-        free_n: free_n,
-        used_a: used_a,
-        used_n: used_n
+        effect,
+        nargs,
+        arg,
+        labelled,
+        stateful,
+        region,
+        body,
+        ret_kind,
+        ret_name,
+        ret_first_kind,
+        ret_state_kind,
+        ret_state_name,
+        ret_graph,
+        op_a,
+        op_n,
+        free_a,
+        free_n,
+        used_a,
+        used_n
     }
 }
 
@@ -408,7 +408,8 @@ pub fn read_pool_handler_facts(
     inout reader: Reader,
     in bytes: Slice[u8],
     inout names: Names,
-    in program: Program
+    in program: Program,
+    inout free_words: ChunkSeq[ChunkSeq[u64]]
 ) -> HandlerFacts {
     let mut facts = handler_facts_none();
     let at = reader.pos;
@@ -428,21 +429,21 @@ pub fn read_pool_handler_facts(
     }
     sort_pool_index(inout pools, inout pool_order);
     // The graphs by their names' symbols.
-    let mut by_name: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Reuse the function counts buffer while resolving graph names.
     for fi in 0..program.fn_count() {
         let name = widen_u64(program.function(fi).name);
         loop {
-            if by_name.len() > name {
+            if facts.fn_n.len() > name {
                 break;
             }
-            by_name.push(NO_GRAPH);
+            facts.fn_n.push(NO_GRAPH);
         }
-        let ok = by_name.try_set(name, fi);
+        let ok = facts.fn_n.try_set(name, fi);
     }
     for k in 0..keyed.len() {
         let mut r = keyed.try_get(k).unwrap_or(handler_row_none());
-        r.body = graph_of(in by_name, r.body);
-        r.ret_graph = graph_of(in by_name, r.ret_graph);
+        r.body = graph_of(in facts.fn_n, r.body);
+        r.ret_graph = graph_of(in facts.fn_n, r.ret_graph);
         let ok = keyed.try_set(k, r);
     }
     for j in 0..facts.ops.len() {
@@ -450,9 +451,10 @@ pub fn read_pool_handler_facts(
             .ops
             .try_get(j)
             .unwrap_or(HandlerOp { name: 0, pat_a: 0, pat_n: 0, graph: NO_GRAPH });
-        op.graph = graph_of(in by_name, op.graph);
+        op.graph = graph_of(in facts.fn_n, op.graph);
         let ok = facts.ops.try_set(j, op);
     }
+    facts.fn_n.clear();
     for fi in 0..program.fn_count() {
         facts.fn_a.push(facts.rows.len());
         let f = program.function(fi);
@@ -477,6 +479,10 @@ pub fn read_pool_handler_facts(
         }
         facts.fn_n.push(count);
     }
+    pools.clear();
+    pool_order.clear();
+    free_words.push(sink pools);
+    free_words.push(sink pool_order);
     facts
 }
 
@@ -636,7 +642,7 @@ impl Gen {
     // of its own: a local that is no parameter, or a parameter of the header
     // `h` taken `sink` (`register_locals` and `in_param_registers` keep only
     // `in` parameters in registers, #6716).
-    fn function_home(inout self, in h: Header, name: u64, t: u32) -> bool {
+    fn function_home(inout self.{ctx.types}, in h: Header, name: u64, t: u32) -> bool {
         let def = default_type(inout self.ctx.types, t);
         if self.ctx.types.node(def).kind != TyKind::Fn {
             return false;
@@ -671,7 +677,7 @@ impl Gen {
             let closure = closure_graph_of(
                 in self.program,
                 in self.ctx.names,
-                wrapping_sub(target, inc(CLOSURE_TARGET))
+                target -% inc(CLOSURE_TARGET)
             );
             let captures = site_captures(
                 in self.program,
@@ -745,7 +751,7 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
-                let off = wrapping_sub(x, first);
+                let off = x -% first;
                 let op = self.program.inst(x).op;
                 if op == Op::Call && split {
                     grow_set(inout s.calls, off, c);
@@ -829,7 +835,7 @@ impl Gen {
                     }
                     let na = self.program.op(add(i.a, HANDLE_ALIASES));
                     for k in 0..na {
-                        let at = add(add(i.a, inc(HANDLE_ALIASES)), wrapping_mul(k, PAIR_WORDS));
+                        let at = add(add(i.a, inc(HANDLE_ALIASES)), k *% PAIR_WORDS);
                         homes.push(self.program.op(at));
                         homes.push(self.program.op(inc(at)));
                     }
@@ -842,7 +848,7 @@ impl Gen {
     // The handler in scope that takes a raise of type `t` (#2657): the
     // innermost whose `Fail` argument names it, as `HANDLER_BASE` plus its
     // depth; NONE64 when none does.
-    pub fn handled_raise(inout self, t: u32) -> u64 {
+    pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32) -> u64 {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
         if n.kind != TyKind::Named || n.n != 0 {
@@ -853,7 +859,7 @@ impl Gen {
             if k == 0 {
                 break;
             }
-            k = wrapping_sub(k, 1);
+            k = k -% 1;
             if widen_u64(n.name) == u64_at(in self.hstack, k) {
                 return add(HANDLER_BASE, k);
             }
@@ -862,7 +868,7 @@ impl Gen {
     }
 
     // The type a handler's `Fail` argument names, as a type id.
-    fn handled_type(inout self, h: HandlerRow) -> u32 {
+    fn handled_type(inout self.{ctx.types}, h: HandlerRow) -> u32 {
         self.ctx.types.named0(h.arg)
     }
 
@@ -901,7 +907,7 @@ impl Gen {
         swap(inout outer_tmc, inout self.tmc);
         let outer_tmc_flag = self.tmc_flag;
         self.tmc_flag = 0;
-        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut words = self.take_words();
         self.nested_depth = inc(self.nested_depth);
         // A graph that calls what the walk expands in its caller has function
         // values that are tags, as the top-level graph's (`body_plan`).
@@ -909,18 +915,18 @@ impl Gen {
         self.fn_lane = outer_lane || self.graph_inlines(self.program.function(fi));
         let ok = self.body_nested_words(fi, base, in top, inout builtin_calls, inout words);
         self.fn_lane = outer_lane;
-        self.nested_depth = wrapping_sub(self.nested_depth, 1);
+        self.nested_depth = self.nested_depth -% 1;
         swap(inout outer_tmc, inout self.tmc);
         self.tmc_flag = outer_tmc_flag;
         swap(inout outer_fused, inout self.fused);
         swap(inout outer, inout self.sp);
         self.fi = saved_fi;
-        if !ok {
-            return false;
+        if ok {
+            o.push(words.len());
+            o.extend(in words.as_slice());
         }
-        o.push(words.len());
-        o.extend(in words.as_slice());
-        true
+        self.recycle_words(sink words);
+        ok
     }
 
     fn body_nested_words(
@@ -1032,25 +1038,14 @@ impl Gen {
                 o.push(NODE_STR);
             } else if drop != 0 && self.body_seq_type(t) && self.body_seq_owns_elements(t) {
                 // A sequence whose elements need a drop: no storage of its own.
-                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 let seq_ty = default_type(inout self.ctx.types, t);
-                let _ = self.body_seq_slot_tree(seq_ty, inout tree);
                 o.push(kind | regs | drop | FIELDS_SLOT);
                 o.push(OWNED_SLOT_SIZE);
-                o.push(tree.len());
-                o.extend(in tree.as_slice());
+                self.emit_seq_slot_tree(seq_ty, inout o);
             } else if drop != 0 && !seq {
                 // A struct slot: its storage's size and drop tree.
-                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                let mut size: u64 = 0;
-                let _ = self.body_fields_tree(t, inout tree, inout size);
-                if self.body_is_param(in h, name) {
-                    size = OWNED_SLOT_SIZE;
-                }
                 o.push(kind | regs | drop | FIELDS_SLOT);
-                o.push(size);
-                o.push(tree.len());
-                o.extend(in tree.as_slice());
+                self.emit_fields_tree(t, self.body_is_param(in h, name), inout o);
             } else {
                 o.push(kind | regs | drop);
             }
@@ -1093,7 +1088,11 @@ impl Gen {
     // views are kept; a graph other than a handler's with an entry hoist
     // through a struct field, or any hoist `graph_views` refuses, stays with
     // the walk.
-    fn body_nested_views(inout self, fi: u64, inout o: ChunkSeq[u64]) -> bool {
+    fn body_nested_views(
+        inout self.{ctx.names, ctx.types, ctx.world, program},
+        fi: u64,
+        inout o: ChunkSeq[u64]
+    ) -> bool {
         let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let hoist = graph_views(inout self.ctx, in self.program, fi, inout rows);
         if hoist != HOIST_NONE {
@@ -1132,13 +1131,13 @@ impl Gen {
 
     fn handler_moves_at(in self, i: InstRow) -> u64 {
         let aliases = self.program.op(add(i.a, HANDLE_ALIASES));
-        add(add(i.a, inc(HANDLE_ALIASES)), wrapping_mul(aliases, PAIR_WORDS))
+        add(add(i.a, inc(HANDLE_ALIASES)), aliases *% PAIR_WORDS)
     }
 
     fn handler_moved_names(in self, i: InstRow, inout names: ChunkSeq[u64]) {
         let moves = self.handler_moves_at(i);
         for k in 0..self.program.op(moves) {
-            let at = add(inc(moves), wrapping_mul(k, PAIR_WORDS));
+            let at = add(inc(moves), k *% PAIR_WORDS);
             names.push(self.program.op(at));
         }
     }
@@ -1162,7 +1161,7 @@ impl Gen {
         if row == 0 {
             return self.handle_refused(HANDLE_NO_ROW);
         }
-        let r = self.handler(wrapping_sub(row, 1));
+        let r = self.handler(row -% 1);
         let ops_s = self.ops;
         let fail = r.effect == ops_s.fail_;
         let mut op = HandlerOp { name: 0, pat_a: 0, pat_n: 0, graph: NO_GRAPH };
@@ -1219,7 +1218,7 @@ impl Gen {
         let na = self.program.op(add(i.a, HANDLE_ALIASES));
         let moves = self.handler_moves_at(i);
         for k in 0..self.program.op(moves) {
-            let at = add(inc(moves), wrapping_mul(k, PAIR_WORDS));
+            let at = add(inc(moves), k *% PAIR_WORDS);
             let local = self.body_local(in h, self.program.op(at));
             if local == NONE64 || self.program.path(self.program.op(inc(at))).n != 0 {
                 return self.handle_refused(HANDLE_MOVE);
@@ -1233,11 +1232,10 @@ impl Gen {
         extra.push(self.body_kind(i.ty));
         // The aliases: each nested name and this graph's local it names.
         extra.push(na);
-        let mut alias_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut alias_locals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let alias_start = extra.len();
         let mut body_drops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..na {
-            let at = add(add(i.a, inc(HANDLE_ALIASES)), wrapping_mul(k, PAIR_WORDS));
+            let at = add(add(i.a, inc(HANDLE_ALIASES)), k *% PAIR_WORDS);
             let name = self.program.op(at);
             let outer_name = self.program.op(inc(at));
             let local = self.body_local(in h, outer_name);
@@ -1246,20 +1244,20 @@ impl Gen {
             }
             extra.push(name);
             extra.push(local);
-            alias_names.push(name);
-            alias_locals.push(local);
             if self.body_drop_bit(outer_name) != 0 {
                 body_drops.push(name);
             }
         }
         // The captures (`copy_bindings`): the clauses' free names in scope,
         // in name order. Each aggregate needs a fresh copy of its layout.
-        let mut captures: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let capture_count = extra.len();
+        extra.push(0);
         for k in r.free_a..add(r.free_a, r.free_n) {
             let name = widen_u64(u32_at(in self.handlers.names, k));
-            for j in 0..alias_names.len() {
-                if u64_at(in alias_names, j) == name {
-                    let t = self.body_local_type(in h, u64_at(in alias_locals, j));
+            for j in 0..na {
+                let alias = add(alias_start, j *% PAIR_WORDS);
+                if u64_at(in extra, alias) == name {
+                    let t = self.body_local_type(in h, u64_at(in extra, inc(alias)));
                     let l = self.body_lane(t);
                     if l == 0 {
                         return self.handle_refused(HANDLE_CAPTURE);
@@ -1272,13 +1270,13 @@ impl Gen {
                     if l == LANE_PRODUCT && size == 0 {
                         return self.handle_refused(HANDLE_CAPTURE);
                     }
-                    captures.push(name);
-                    captures.push(self.body_kind(t) | wrapping_shl_u64(size, CAPTURE_SIZE_SHIFT));
+                    extra.push(name);
+                    extra.push(self.body_kind(t) | wrapping_shl_u64(size, CAPTURE_SIZE_SHIFT));
                 }
             }
         }
-        extra.push(captures.len() / PAIR_WORDS);
-        extra.extend(in captures.as_slice());
+        let count = (extra.len() -% inc(capture_count)) / PAIR_WORDS;
+        let _ = extra.try_set(capture_count, count);
         if !fail {
             return self.handle_effect_graphs(
                 in h,
@@ -1368,10 +1366,7 @@ impl Gen {
                 return false;
             }
             for p in 0..op.pat_n {
-                let kind = u64_at(
-                    in self.handlers.pats,
-                    add(op.pat_a, wrapping_mul(p, PAIR_WORDS))
-                );
+                let kind = u64_at(in self.handlers.pats, add(op.pat_a, p *% PAIR_WORDS));
                 if kind != PATTERN_WILD && kind != PATTERN_BIND {
                     return false;
                 }
@@ -1382,7 +1377,7 @@ impl Gen {
 
     // The name pattern `p` of operation `op` binds, or NO_LOCAL for `_`.
     fn op_pattern_name(in self, op: HandlerOp, p: u64) -> u64 {
-        let at = add(op.pat_a, wrapping_mul(p, PAIR_WORDS));
+        let at = add(op.pat_a, p *% PAIR_WORDS);
         if u64_at(in self.handlers.pats, at) == PATTERN_BIND {
             u64_at(in self.handlers.pats, inc(at))
         } else {
@@ -1436,7 +1431,7 @@ impl Gen {
         let tail = if r.stateful { 2 } else { 1 };
         for j in 0..r.op_n {
             let op = self.handler_op(add(r.op_a, j));
-            let params = wrapping_sub(op.pat_n, tail);
+            let params = op.pat_n -% tail;
             extra.push(params);
             for p in 0..params {
                 extra.push(self.op_pattern_name(op, p));
@@ -1448,7 +1443,7 @@ impl Gen {
                     NO_LOCAL
                 }
             );
-            let cont_name = self.op_pattern_name(op, wrapping_sub(op.pat_n, 1));
+            let cont_name = self.op_pattern_name(op, op.pat_n -% 1);
             extra.push(cont_name);
             // A clause that holds a handler, or a loop, is the walk's alone.
             if self.graph_cyclic(op.graph) || self.graph_has_handle(op.graph) {
@@ -1471,7 +1466,7 @@ impl Gen {
         // The handled body, with this handler in scope.
         self.hstack.push(
             EFFECT_ENTRY
-                | wrapping_shl_u64(wrapping_sub(row, 1) & EFFECT_ROW_MASK, EFFECT_ROW_SHIFT)
+                | wrapping_shl_u64((row -% 1) & EFFECT_ROW_MASK, EFFECT_ROW_SHIFT)
                 | (widen_u64(r.effect) & EFFECT_NAME_MASK)
         );
         swap(inout body_drops, inout self.drops);
@@ -1491,7 +1486,7 @@ impl Gen {
     fn graph_cyclic(in self, fi: u64) -> bool {
         let f = self.program.function(fi);
         let l = layout(in self.program, f);
-        l.cyclic.len() != 0
+        !l.cyclic.is_empty()
     }
 
     // Whether graph `fi` holds a handler.
@@ -1510,7 +1505,7 @@ impl Gen {
 
     // Whether the callee `callee` of a call is operation `op` of `effect`
     // (`Effect::op`).
-    fn callee_is_op(inout self, callee: u32, effect: u32, op: u32) -> bool {
+    fn callee_is_op(in self, callee: u32, effect: u32, op: u32) -> bool {
         let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
         self.ctx.names.write(effect, inout want);
         want.extend(in EFFECT_SEPARATOR.as_bytes());
@@ -1552,14 +1547,14 @@ impl Gen {
         {
             return callee;
         }
-        let after = add(add(call.a, CALL_ARGS), wrapping_mul(count, CALL_ARG_WORDS));
+        let after = add(add(call.a, CALL_ARGS), count *% CALL_ARG_WORDS);
         if self.program.op(after) != 0 || self.program.op(inc(after)) != 0 {
             return callee;
         }
         let mut param = inc(f.ha);
         for k in 0..count {
             let read = self.program.inst(add(row.i0, k));
-            let arg = add(add(call.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let arg = add(add(call.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             if read.op != Op::Read
                 || self.program.op(inc(param)) != PASS_SINK
                 || self.program.op(add(param, HDR_PARAM_PROJECTIONS)) != 0
@@ -1582,7 +1577,7 @@ impl Gen {
     // effect, which must hold a clause for the operation): its depth on the
     // handler stack, then the operation's index in its clauses. NONE64 for
     // both when no handler of the effect is in scope.
-    pub fn effect_site(inout self, callee: u32) -> (u64, u64) {
+    pub fn effect_site(in self, callee: u32) -> (u64, u64) {
         let mut k = self.hstack.len();
         if k == 0 {
             return (NONE64, NONE64);
@@ -1592,7 +1587,7 @@ impl Gen {
             if k == 0 {
                 break;
             }
-            k = wrapping_sub(k, 1);
+            k = k -% 1;
             let entry = u64_at(in self.hstack, k);
             if (entry & EFFECT_ENTRY) == 0 {
                 continue;
@@ -1621,7 +1616,7 @@ impl Gen {
     }
 
     // The depth `effect_site` finds, NONE64 for none.
-    pub fn effect_depth(inout self, callee: u32) -> u64 {
+    pub fn effect_depth(in self, callee: u32) -> u64 {
         let (depth, index) = self.effect_site(callee);
         depth
     }
@@ -1642,7 +1637,7 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         let nargs = self.program.op(inc(i.a));
-        let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
         let ntypes = self.program.op(after);
         let cap = self.program.op(add(inc(after), ntypes));
         if ntypes != 0 || cap != 0 {
@@ -1652,11 +1647,11 @@ impl Gen {
         let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
         let op = self.handler_op(add(r.op_a, index));
         let tail = if r.stateful { 2 } else { 1 };
-        if nargs != wrapping_sub(op.pat_n, tail) || !effect_word(self.body_lane(i.ty)) {
+        if nargs != (op.pat_n -% tail) || !effect_word(self.body_lane(i.ty)) {
             return false;
         }
         for k in 0..nargs {
-            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             if self.program.op(at) != PASS_SINK || !self.body_operand(in h, inc(at), inout ops) {
                 return false;
             }
@@ -1674,7 +1669,7 @@ impl Gen {
     // Whether the handler row `row` (the `Handle` instruction's, 0 for none)
     // is one of an effect other than `Fail`.
     pub fn handle_effect_row(in self, row: u64) -> bool {
-        row != 0 && self.handler(wrapping_sub(row, 1)).effect != self.ops.fail_
+        row != 0 && self.handler(row -% 1).effect != self.ops.fail_
     }
 
     // Whether the callee of the indirect call `i` is a read of the
@@ -1711,7 +1706,7 @@ impl Gen {
         let mut found = NONE64;
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
-            if row.ic != 0 && add(row.i0, wrapping_sub(row.ic, 1)) == x {
+            if row.ic != 0 && add(row.i0, row.ic -% 1) == x {
                 found = bi;
             }
         }
@@ -1766,7 +1761,7 @@ impl Gen {
             return false;
         }
         for k in 0..nargs {
-            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             let pass = self.program.op(at);
             if (pass != PASS_SINK && pass != PASS_IN)
                 || !self.body_operand(in h, inc(at), inout ops)
@@ -1793,7 +1788,7 @@ impl Gen {
 
     // Refuses the `Handle` instruction for `detail` (a `HANDLE_*` reason)
     // unless a nested graph already named a more specific one: false.
-    fn handle_refused(inout self, detail: u64) -> bool {
+    fn handle_refused(inout self.{why}, detail: u64) -> bool {
         if self.why == WHY_NONE {
             self.why = why_of(WHY_HANDLE, detail);
         }
@@ -1853,15 +1848,15 @@ fn graph_binds(in program: Program, f: FnRow, name: u64) -> bool {
     }
     i = add(i, HDR_RESULT_WORDS);
     let nb = program.op(i);
-    i = add(inc(i), wrapping_mul(nb, HDR_PAIR_WORDS));
+    i = add(inc(i), nb *% HDR_PAIR_WORDS);
     let nc = program.op(i);
     i = add(inc(i), nc);
     let nv = program.op(i);
-    i = add(inc(i), wrapping_mul(nv, HDR_PAIR_WORDS));
+    i = add(inc(i), nv *% HDR_PAIR_WORDS);
     let nl = program.op(i);
     i = inc(i);
     for j in 0..nl {
-        if program.op(add(i, wrapping_mul(j, HDR_PAIR_WORDS))) == name {
+        if program.op(add(i, j *% HDR_PAIR_WORDS)) == name {
             return true;
         }
     }
@@ -1903,7 +1898,7 @@ fn function_named(in fns: ChunkSeq[u64], name: u64) -> u64 {
 // The function + 1 that `env` binds parameter `name` to, or 0.
 fn env_lookup(in env: ChunkSeq[u64], name: u64) -> u64 {
     for k in 0..env.len() / ENV_PAIR_WORDS {
-        let at = wrapping_mul(k, ENV_PAIR_WORDS);
+        let at = k *% ENV_PAIR_WORDS;
         if u64_at(in env, at) == name {
             return u64_at(in env, inc(at));
         }
@@ -2023,7 +2018,7 @@ pub fn static_function_in(
             }
             let target = function_named(in fns, root);
             if target == 0
-                || !graph_generic_free(in program, program.function(wrapping_sub(target, 1)))
+                || !graph_generic_free(in program, program.function(target -% 1))
                 || graph_binds(in program, f, root)
             {
                 return 0;
@@ -2149,14 +2144,14 @@ pub fn site_captures(
 
 // The decimal number in `text` from `at`, ending at the first other byte;
 // `at` is left there.
-fn decimal_at(in text: ChunkSeq[u8], inout at: u64) -> u64 {
+fn decimal_at(in text: Slice[u8], inout at: u64) -> u64 {
     let mut value: u64 = 0;
     loop {
         let c = text.try_get(at).unwrap_or(0);
         if c < ASCII_ZERO || c > ASCII_NINE {
             break;
         }
-        value = add(wrapping_mul(value, DECIMAL_BASE), widen_u64(wrapping_sub(c, ASCII_ZERO)));
+        value = add(value *% DECIMAL_BASE, widen_u64(c -% ASCII_ZERO));
         at = inc(at);
     }
     value
@@ -2181,9 +2176,9 @@ pub fn closure_graph_of(in program: Program, in names: Names, x: u64) -> u64 {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         names.write(name, inout text);
         let mut at = CLOSURE_GRAPH_PREFIX_LEN;
-        let start = decimal_at(in text, inout at);
+        let start = decimal_at(in text.as_slice(), inout at);
         at = inc(at);
-        let end = decimal_at(in text, inout at);
+        let end = decimal_at(in text.as_slice(), inout at);
         if end == close && start > open && start < nearest {
             found = fi;
             nearest = start;
@@ -2194,7 +2189,7 @@ pub fn closure_graph_of(in program: Program, in names: Names, x: u64) -> u64 {
 
 // The call's operands `a` argument `k`'s value.
 fn call_arg_value(in program: Program, a: u64, k: u64) -> u64 {
-    program.op(inc(add(add(a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS))))
+    program.op(inc(add(add(a, CALL_ARGS), k *% CALL_ARG_WORDS)))
 }
 
 // `native::CallSite::bound` of the call at instruction `x` of graph `fi`.
@@ -2344,7 +2339,7 @@ fn graph_call_insts(
                     let closure = closure_graph_of(
                         in program,
                         in names,
-                        wrapping_sub(target, inc(CLOSURE_TARGET))
+                        target -% inc(CLOSURE_TARGET)
                     );
                     let captures = site_captures(
                         in program,
@@ -2548,7 +2543,7 @@ pub fn nested_call_insts(
                     let closure = closure_graph_of(
                         in program,
                         in names,
-                        wrapping_sub(target, inc(CLOSURE_TARGET))
+                        target -% inc(CLOSURE_TARGET)
                     );
                     let captures = site_captures(
                         in program,

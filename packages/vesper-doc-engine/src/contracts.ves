@@ -6,6 +6,7 @@ use @vesper/ast::{
     TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, list_len, list_at, none, type_at
 };
 use @vesper/ast::merge::copy_function_into;
+use @vesper/check-data::names::{REGION_SEQ_NAME};
 use @vesper-std/arena::idx_from_raw;
 use @vesper/check-collect::{Collected, Norm, source_name, label_index, norm_of, name_text};
 use self::emit::{bytes_equal, put, put_number};
@@ -21,12 +22,9 @@ const REGION_BOX: Str = "RegionBox";
 const WATERMARK: Str = "Watermark";
 const FUNCTION_CAPABILITY: Str = "$fncap:";
 
-fn finish_list(inout a: Ast, pos: u64) -> u32 {
+fn finish_list(inout a.{lists, pool}: Ast, pos: u64) -> u32 {
     a.lists
-        .alloc(ListRef {
-            first: wrapping_u32(pos),
-            len: wrapping_u32(wrapping_sub(a.pool.len(), pos))
-        })
+        .alloc(ListRef { first: wrapping_u32(pos), len: wrapping_u32(a.pool.len() -% pos) })
         .raw()
 }
 
@@ -97,11 +95,10 @@ fn flatten(inout a: Ast) {
 }
 
 fn add_prelude(inout a: Ast, in w: Collected, in src: Ast, shift: u32) {
-    if src.m_items.len() == 0 {
+    if src.m_items.is_empty() {
         return;
     }
-    let mut scratch = String::new();
-    let mut source = ast_clone_in_heap(in src, inout scratch);
+    let mut source = ast_clone_in_heap(in src);
     flatten(inout source);
     for i in 0..source.m_items.len() {
         let item = item_node(in source, source.m_items.try_get(i).unwrap_or(none()));
@@ -129,8 +126,8 @@ fn add_prelude(inout a: Ast, in w: Collected, in src: Ast, shift: u32) {
         }
         let id = copy_function_into(inout a, in source, item.node);
         let mut f = fn_node(in a, id);
-        f.start = wrapping_add(f.start, shift);
-        f.end = wrapping_add(f.end, shift);
+        f.start = f.start +% shift;
+        f.end = f.end +% shift;
         let _ = a.fns.set(idx_from_raw[FnNode](id), f);
         let index = a.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: id }).raw();
         a.m_items.push(index);
@@ -139,12 +136,12 @@ fn add_prelude(inout a: Ast, in w: Collected, in src: Ast, shift: u32) {
 
 // Resolve a region capability's formal label to its stable checked identity
 // without changing the user-facing label on the function's own effect row.
-fn normalize_region(inout a: Ast, in nm: Norm, ty: u32) {
+fn normalize_region(inout a: Ast, in nm: Norm, ty: u32, inout key: ChunkSeq[u8]) {
     let n = type_at(in a, ty);
     if n.kind == TYPE_TUPLE {
         for j in 0..list_len(in a, n.a) {
             let child = list_at(in a, n.a, j);
-            normalize_region(inout a, in nm, child);
+            normalize_region(inout a, in nm, child, inout key);
         }
         return;
     }
@@ -156,13 +153,14 @@ fn normalize_region(inout a: Ast, in nm: Norm, ty: u32) {
         let child = list_at(in a, n.b, j);
         if j == 0
             && (bytes_equal(in name.as_bytes(), in REGION_BOX.as_bytes())
+                || bytes_equal(in name.as_bytes(), in REGION_SEQ_NAME.as_bytes())
                 || bytes_equal(in name.as_bytes(), in WATERMARK.as_bytes()))
         {
             let idx = label_index(in a, in nm, source_name(in a, child));
             if idx == none() {
                 continue;
             }
-            let mut key = ChunkSeq::new[u8]();
+            key.clear();
             put(inout key, in FUNCTION_CAPABILITY);
             key.extend(in nm.key.as_bytes());
             put(inout key, in ":");
@@ -174,7 +172,7 @@ fn normalize_region(inout a: Ast, in nm: Norm, ty: u32) {
             let label = a.names.intern(in label_text.as_str()).id();
             let region = a.names.intern(in REGION).id();
             let instance = a.effect_nodes
-                .alloc(EffectNode { name: region, label: label, args: none() })
+                .alloc(EffectNode { name: region, label, args: none() })
                 .raw();
             let pos = a.pool.len();
             a.pool.push(instance);
@@ -185,14 +183,13 @@ fn normalize_region(inout a: Ast, in nm: Norm, ty: u32) {
                 TypeNode { kind: TYPE_ROW, a: row, b: none(), c: none(), d: none() }
             );
         } else {
-            normalize_region(inout a, in nm, child);
+            normalize_region(inout a, in nm, child, inout key);
         }
     }
 }
 
-pub fn contracts(in original: Ast, in w: Collected) -> Ast {
-    let mut scratch = String::new();
-    let mut a = ast_clone_in_heap(in original, inout scratch);
+pub fn contracts(in original: Ast, in w: Collected, inout label: ChunkSeq[u8]) -> Ast {
+    let mut a = ast_clone_in_heap(in original);
     flatten(inout a);
     if w.c.region_prelude {
         for i in 0..a.m_items.len() {
@@ -203,10 +200,10 @@ pub fn contracts(in original: Ast, in w: Collected) -> Ast {
             let f = fn_node(in a, item.node);
             let key = name_text(in a, f.name);
             let nm = norm_of(in a, item.node, in key, true);
-            normalize_region(inout a, in nm, f.result);
+            normalize_region(inout a, in nm, f.result, inout label);
             for j in 0..list_len(in a, f.params) {
                 let p = param_node(in a, list_at(in a, f.params, j));
-                normalize_region(inout a, in nm, p.ty);
+                normalize_region(inout a, in nm, p.ty, inout label);
             }
         }
     }

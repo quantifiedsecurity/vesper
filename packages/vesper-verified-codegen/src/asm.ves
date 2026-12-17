@@ -107,20 +107,20 @@ pub fn asm() -> Asm {
     }
 }
 
-pub fn byte(inout a: Asm, b: u8) {
+pub fn byte(inout a.{code}: Asm, b: u8) {
     a.code.push(b);
 }
 
-pub fn put_u32(inout a: Asm, w: u32) {
+pub fn put_u32(inout a.{code}: Asm, w: u32) {
     let x = widen_u64(w);
     for i in 0..4 {
-        a.code.push(wrapping_u8(wrapping_shr_u64(x, wrapping_u32(wrapping_mul(i, 8))) & 255));
+        a.code.push(wrapping_u8(wrapping_shr_u64(x, wrapping_u32(i *% 8)) & 255));
     }
 }
 
-pub fn put_u64(inout a: Asm, x: u64) {
+pub fn put_u64(inout a.{code}: Asm, x: u64) {
     for i in 0..8 {
-        a.code.push(wrapping_u8(wrapping_shr_u64(x, wrapping_u32(wrapping_mul(i, 8))) & 255));
+        a.code.push(wrapping_u8(wrapping_shr_u64(x, wrapping_u32(i *% 8)) & 255));
     }
 }
 
@@ -140,15 +140,15 @@ pub fn trap_label(in a: Asm, k: u8) -> u64 {
 }
 
 // `set_scope`: the default labels clear it.
-pub fn set_scope(inout a: Asm, ovf: u64, div0: u64) {
+pub fn set_scope(inout a.{scope_div0, scope_ovf, scoped}: Asm, ovf: u64, div0: u64) {
     a.scoped = ovf != 0 || div0 != 1;
     a.scope_ovf = ovf;
     a.scope_div0 = div0;
 }
 
-pub fn bind_copy(inout a: Asm, l: u64) {
+pub fn bind_copy(inout a.{copies, code}: Asm, l: u64) {
     let at = a.code.len();
-    a.copies.push(Copy { label: l, at: at });
+    a.copies.push(Copy { label: l, at });
 }
 
 // Where the last copy of the abort exits was bound.
@@ -166,8 +166,8 @@ pub fn last_exits(in a: Asm) -> u64 {
     }
     for l in 0..4 {
         let p = label_at(in a, l);
-        if p != 0 && wrapping_sub(p, 1) > m {
-            m = wrapping_sub(p, 1);
+        if p != 0 && (p -% 1) > m {
+            m = p -% 1;
         }
     }
     m
@@ -178,7 +178,7 @@ fn label_at(in a: Asm, l: u64) -> u64 {
 }
 
 // Keep the first failure.
-fn fail(inout a: Asm, e: u8, why: u8, l: u64) {
+fn fail(inout a.{err, why, why_label}: Asm, e: u8, why: u8, l: u64) {
     if a.err == ERR_NONE {
         a.err = e;
         a.why = why;
@@ -197,12 +197,12 @@ pub fn bind(inout a: Asm, l: u64) {
         fail(inout a, ERR_INVALID, WHY_BOUND_TWICE, l);
         return;
     }
-    let at = wrapping_add(a.code.len(), 1);
+    let at = a.code.len() +% 1;
     let ok = a.labels.try_set(l, at);
 }
 
-pub fn fixup(inout a: Asm, at: u64, l: u64, kind: u8) {
-    a.fixups.push(Fixup { at: at, label: l, kind: kind });
+pub fn fixup(inout a.{fixups}: Asm, at: u64, l: u64, kind: u8) {
+    a.fixups.push(Fixup { at, label: l, kind });
 }
 
 fn read32(in a: Asm, at: u64) -> u32 {
@@ -216,16 +216,12 @@ fn or32(inout a: Asm, at: u64, field: u32) {
 
 // |x - y| on positions.
 fn dist(x: u64, y: u64) -> u64 {
-    if x >= y {
-        wrapping_sub(x, y)
-    } else {
-        wrapping_sub(y, x)
-    }
+    if x >= y { x -% y } else { y -% x }
 }
 
 // Whether the two's-complement `rel` lies in [-2^(bits-1), 2^(bits-1)).
 fn fits(rel: u64, bits: u32) -> bool {
-    wrapping_add(rel, wrapping_shl_u64(1, wrapping_sub(bits, 1))) < wrapping_shl_u64(1, bits)
+    (rel +% wrapping_shl_u64(1, bits -% 1)) < wrapping_shl_u64(1, bits)
 }
 
 // Resolve every label reference (`finish`).
@@ -240,7 +236,7 @@ pub fn finish(inout a: Asm) {
             fail(inout a, ERR_INVALID, WHY_UNBOUND, f.label);
             return;
         }
-        let mut target = wrapping_sub(bound, 1);
+        let mut target = bound -% 1;
         // The nearest copy of an abort exit.
         for j in 0..a.copies.len() {
             match a.copies.try_get(j) {
@@ -253,14 +249,14 @@ pub fn finish(inout a: Asm) {
             }
         }
         if f.kind == FIX_REL32 {
-            let rel = wrapping_sub(target, wrapping_add(f.at, 4));
+            let rel = target -% (f.at +% 4);
             if !fits(rel, 32) {
                 fail(inout a, ERR_LIMIT, WHY_X86_64_RANGE, 0);
                 return;
             }
             let ok = a.code.try_write_u32_le(f.at, wrapping_u32(rel));
         } else if f.kind == FIX_JAL {
-            let rel = wrapping_sub(target, f.at);
+            let rel = target -% f.at;
             if !fits(rel, 21) {
                 fail(inout a, ERR_LIMIT, WHY_RISCV_JUMP, 0);
                 return;
@@ -272,26 +268,26 @@ pub fn finish(inout a: Asm) {
                 | (wrapping_shr_u32(imm, 12) & 255) << 12;
             or32(inout a, f.at, field);
         } else if f.kind == FIX_AUIPC_JALR {
-            let rel = wrapping_sub(target, f.at);
+            let rel = target -% f.at;
             // hi = (rel + 0x800) >> 12 (arithmetic), lo = rel - (hi << 12).
-            let hi = wrapping_u64(wrapping_i64(wrapping_add(rel, 2048)) >> 12);
-            let lo = wrapping_sub(rel, wrapping_shl_u64(hi, 12));
+            let hi = wrapping_u64(wrapping_i64(rel +% 2048) >> 12);
+            let lo = rel -% wrapping_shl_u64(hi, 12);
             if !fits(hi, 20) {
                 fail(inout a, ERR_LIMIT, WHY_RISCV_CALL, 0);
                 return;
             }
             or32(inout a, f.at, (wrapping_u32(hi) & 1048575) << 12);
-            or32(inout a, wrapping_add(f.at, 4), (wrapping_u32(lo) & 4095) << 20);
+            or32(inout a, f.at +% 4, (wrapping_u32(lo) & 4095) << 20);
         } else {
             // Imm26 and Imm19: a word offset.
-            let words = wrapping_u64(wrapping_i64(wrapping_sub(target, f.at)) / 4);
+            let words = wrapping_u64(wrapping_i64(target -% f.at) / 4);
             let bits: u32 = if f.kind == FIX_IMM26 { 26 } else { 19 };
             let shift: u32 = if f.kind == FIX_IMM26 { 0 } else { 5 };
             if !fits(words, bits) {
                 fail(inout a, ERR_LIMIT, WHY_AARCH64_RANGE, 0);
                 return;
             }
-            let mask = wrapping_sub(wrapping_shl_u64(1, bits), 1);
+            let mask = wrapping_shl_u64(1, bits) -% 1;
             or32(inout a, f.at, wrapping_shl_u32(wrapping_u32(words & mask), shift));
         }
     }

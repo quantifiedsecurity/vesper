@@ -84,7 +84,7 @@ fn cursor(in l: L, f: FnRow, ins: InstRow) -> bool {
     let mut root = MISSING;
     let mut count = 0u64;
     for i in 0..l.program.op(inc(ins.a)) {
-        let field = add(ins.a, wrapping_mul(inc(i), FIELD_WORDS));
+        let field = add(ins.a, inc(i) *% FIELD_WORDS);
         let name = n32(l.program.op(field));
         if name == named(in l, in "index")
             || name == named(in l, in "token_pos")
@@ -115,7 +115,7 @@ fn non_eof(in l: L, f: FnRow, value: u64, eof: u64, fuel: u64) -> bool {
     if fuel == 0 {
         return false;
     }
-    let next = wrapping_sub(fuel, 1);
+    let next = fuel -% 1;
     if let Option::Some(ins) = definition(in l, f, value) {
         if ins.op == Op::Call && l.program.op(inc(ins.a)) == 0 {
             return match constant(in l, n32(l.program.op(ins.a))) {
@@ -150,10 +150,10 @@ fn non_eof(in l: L, f: FnRow, value: u64, eof: u64, fuel: u64) -> bool {
     }
     for bi in 0..f.bc {
         let b = l.program.block(add(f.b0, bi));
-        let start = add(HEADER_WORDS, wrapping_mul(l.program.op(inc(b.ha)), INCOMING_WORDS));
+        let start = add(HEADER_WORDS, l.program.op(inc(b.ha)) *% INCOMING_WORDS);
         for i in start..b.hn {
             if l.program.op(add(b.ha, i)) == value {
-                let offset = add(JUMP_VALUES, wrapping_sub(i, start));
+                let offset = add(JUMP_VALUES, i -% start);
                 let mut found = false;
                 for pred in 0..f.bc {
                     let a = l.program.block(add(f.b0, pred));
@@ -197,23 +197,33 @@ pub fn neutral(in l: L, sym: u32) -> bool {
     row.tail == 0
 }
 
-fn schedule(inout queue: ChunkSeq[u32], callee: u32) {
-    for sym in queue {
-        if sym == callee {
-            return;
-        }
-    }
-    queue.push(callee);
+struct Schedule {
+    names: ChunkSeq[u32],
+    count: u64
 }
 
-fn balanced(in l: L, f: FnRow, eof: u64, inout queue: ChunkSeq[u32]) -> Option[u64] {
+fn schedule(inout queue: Schedule, callee: u32) -> bool {
+    for i in 0..queue.count {
+        if queue.names.try_get(i) == Option::Some(callee) {
+            return true;
+        }
+    }
+    if !queue.names.try_set(queue.count, callee) {
+        return false;
+    }
+    queue.count = inc(queue.count);
+    true
+}
+
+fn balanced(in l: L, f: FnRow, eof: u64, inout queue: Schedule) -> Option[u64] {
     let mut heights = ChunkSeq::new[u64]();
     heights.resize(f.bc, MISSING);
     let mut todo = ChunkSeq::new[u64]();
-    todo.push(0);
+    todo.resize(f.bc, 0);
+    let mut tail = 1u64;
     let entered = heights.try_set(0, 0);
     let mut seen = 0u64;
-    while seen < todo.len() {
+    while seen < tail {
         let pc = todo.try_get(seen)?;
         seen = inc(seen);
         let mut height = heights.try_get(pc)?;
@@ -225,9 +235,7 @@ fn balanced(in l: L, f: FnRow, eof: u64, inout queue: ChunkSeq[u32]) -> Option[u
             if ins.op == Op::Call {
                 let callee = n32(l.program.op(at));
                 for arg in 0..l.program.op(inc(at)) {
-                    if l.program.op(add(add(at, CALL_ARGS), wrapping_mul(arg, ARG_WORDS)))
-                        != TyPass::In
-                    {
+                    if l.program.op(add(add(at, CALL_ARGS), arg *% ARG_WORDS)) != TyPass::In {
                         return Option::None;
                     }
                 }
@@ -258,7 +266,7 @@ fn balanced(in l: L, f: FnRow, eof: u64, inout queue: ChunkSeq[u32]) -> Option[u
                     if height == 0 {
                         return Option::None;
                     }
-                    height = wrapping_sub(height, 1);
+                    height = height -% 1;
                 } else if callee == named(in l, in "parse_bump")
                     || callee == named(in l, in "syntax_cell")
                 {
@@ -293,7 +301,9 @@ fn balanced(in l: L, f: FnRow, eof: u64, inout queue: ChunkSeq[u32]) -> Option[u
                 {
                     return Option::None;
                 } else if !neutral(in l, callee) {
-                    schedule(inout queue, callee);
+                    if !schedule(inout queue, callee) {
+                        return Option::None;
+                    }
                 }
             } else if ins.op == Op::Data {
                 if n32(l.program.op(at)) == named(in l, in "ParseCursor") && !cursor(in l, f, ins) {
@@ -343,7 +353,10 @@ fn balanced(in l: L, f: FnRow, eof: u64, inout queue: ChunkSeq[u32]) -> Option[u
                 let prior = heights.try_get(target)?;
                 if prior == MISSING {
                     let wrote = heights.try_set(target, height);
-                    todo.push(target);
+                    if !todo.try_set(tail, target) {
+                        return Option::None;
+                    }
+                    tail = inc(tail);
                 } else if prior != height {
                     return Option::None;
                 }
@@ -363,14 +376,18 @@ pub fn grammar(in source: Str) -> Option[bool] {
 }
 
 pub fn grammar_of(in l: L) -> Option[bool] {
-    let mut queue = ChunkSeq::new[u32]();
-    queue.push(named(in l, in "parse_item"));
-    queue.push(named(in l, in "syntax_issue"));
-    queue.push(named(in l, in "syntax_expected"));
+    let mut queue = Schedule { names: ChunkSeq::new[u32](), count: 0 };
+    queue.names.resize(l.program.fn_count(), 0);
+    if !schedule(inout queue, named(in l, in "parse_item"))
+        || !schedule(inout queue, named(in l, in "syntax_issue"))
+        || !schedule(inout queue, named(in l, in "syntax_expected"))
+    {
+        return Option::Some(false);
+    }
     let eof = constant(in l, named(in l, in "eof_kind"))?;
     let mut i = 0u64;
-    while i < queue.len() {
-        let name = queue.try_get(i)?;
+    while i < queue.count {
+        let name = queue.names.try_get(i)?;
         let f = match by_name(in l, name) {
             Option::Some(row) => row,
             Option::None => return Option::Some(false),

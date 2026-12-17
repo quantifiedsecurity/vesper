@@ -138,22 +138,21 @@ pub const ATOMIC_FENCE: u64 = 3;
 pub const HEAP_MEMORY: u8 = 0;
 pub const VIEW_LEN_SHIFT: i64 = 32;
 pub const WIDE_VIEW_LEN_SHIFT: i64 = 34;
+pub const BUILDER_VIEW_LEN_SHIFT: i64 = 35;
 pub const VIEW_ADDR_MASK: u64 = 4294967295;
 pub const WIDE_VIEW_ADDR_MASK: u64 = 17179869183;
+pub const BUILDER_VIEW_ADDR_MASK: u64 = 34359738367;
 // In memory64 the all-ones inline length is an escape. The low bits
 // then address two heap words, the original base and element count.
 // This also represents the escape length itself, without truncation.
 const EXTENDED_VIEW_LEN: u64 = 1073741823;
+const BUILDER_EXTENDED_VIEW_LEN: u64 = 536870911;
 const VIEW_BASE_OFFSET: u64 = 0;
 const VIEW_LEN_OFFSET: u64 = 8;
 const VIEW_DESCRIPTOR_BYTES: u64 = 16;
 pub const ABI_MEMORY: u8 = 1;
 // A MemArg with this flag has a memory index between alignment and offset.
 const MEMARG_HAS_MEMORY: u64 = 64;
-
-fn extended_view_tag() -> u64 {
-    wrapping_shl_u64(EXTENDED_VIEW_LEN, wrapping_u32(wrapping_u64(WIDE_VIEW_LEN_SHIFT)))
-}
 
 // Block types: empty, or one result.
 pub const BT_EMPTY: u8 = 64;
@@ -211,7 +210,7 @@ pub fn uleb_size(value: u64) -> u64 {
         if rest == 0 {
             break;
         }
-        n = wrapping_add(n, 1);
+        n = n +% 1;
         rest = rest >> 7;
     }
     n
@@ -225,11 +224,11 @@ pub copy struct ValTy {
 }
 
 pub fn vt(kind: u8) -> ValTy {
-    ValTy { kind: kind, index: 0 }
+    ValTy { kind, index: 0 }
 }
 
 pub fn vt_ref(nullable: bool, index: u32) -> ValTy {
-    ValTy { kind: if nullable { VT_REF_NULL } else { VT_REF }, index: index }
+    ValTy { kind: if nullable { VT_REF_NULL } else { VT_REF }, index }
 }
 
 pub fn put_valtype(inout r#out: ChunkSeq[u8], ty: ValTy) {
@@ -254,12 +253,12 @@ pub fn append(inout r#out: ChunkSeq[u8], in bytes: ChunkSeq[u8]) {
 }
 
 // One function body under construction: the instructions' bytes, how
-// many there are, and whether the heap is a 64-bit memory (`wide`), where
-// addresses stay i64.
+// many there are, and the address width used for packed views. Wider
+// than 32 bits implies memory64, including the executable builder.
 pub struct Code {
     bytes: ChunkSeq[u8],
     count: u64,
-    wide: bool,
+    address_bits: i64,
 }
 
 pub fn code_new() -> Code {
@@ -267,7 +266,15 @@ pub fn code_new() -> Code {
 }
 
 pub fn code_for(wide: bool) -> Code {
-    Code { bytes: ChunkSeq::new[u8](), count: 0, wide: wide }
+    Code {
+        bytes: ChunkSeq::new[u8](),
+        count: 0,
+        address_bits: if wide {
+            WIDE_VIEW_LEN_SHIFT
+        } else {
+            VIEW_LEN_SHIFT
+        }
+    }
 }
 
 impl Code {
@@ -275,44 +282,69 @@ impl Code {
         self.count
     }
 
-    pub fn is_wide(in self) -> bool {
-        self.wide
+    pub fn is_wide(in self.{address_bits}) -> bool {
+        self.address_bits > VIEW_LEN_SHIFT
+    }
+
+    pub fn is_builder_heap(in self.{address_bits}) -> bool {
+        self.address_bits == BUILDER_VIEW_LEN_SHIFT
+    }
+
+    pub fn configure_heap(inout self.{address_bits}, wide: bool, builder_heap: bool) {
+        self.address_bits = if builder_heap {
+            BUILDER_VIEW_LEN_SHIFT
+        } else if wide {
+            WIDE_VIEW_LEN_SHIFT
+        } else {
+            VIEW_LEN_SHIFT
+        };
     }
 
     // Narrows the i64 on the stack to a memory instruction's address or
     // byte count: `i32.wrap_i64` for a 32-bit heap, nothing for a wide one.
     pub fn addr(inout self) {
-        if !self.wide {
+        if !self.is_wide() {
             self.op(OP_I32_WRAP_I64);
         }
     }
 
     // A slice view packs its address and length into one i64:
     // `addr | len << view_shift()`. A wide heap gives the address 34 bits
-    // (16 GiB) and the inline length 30 (see EXTENDED_VIEW_LEN).
+    // (16 GiB) and the inline length 30. Only the private 32 GiB executable
+    // builder uses a 35-bit address and a 29-bit inline length.
     pub fn view_shift(in self) -> i64 {
-        if self.wide {
-            WIDE_VIEW_LEN_SHIFT
-        } else {
-            VIEW_LEN_SHIFT
-        }
+        self.address_bits
     }
 
     pub fn view_addr_mask(in self) -> u64 {
-        if self.wide {
+        if self.is_builder_heap() {
+            BUILDER_VIEW_ADDR_MASK
+        } else if self.is_wide() {
             WIDE_VIEW_ADDR_MASK
         } else {
             VIEW_ADDR_MASK
         }
     }
 
+    fn extended_view_len(in self) -> u64 {
+        if self.is_builder_heap() {
+            BUILDER_EXTENDED_VIEW_LEN
+        } else {
+            EXTENDED_VIEW_LEN
+        }
+    }
+
+    fn extended_view_tag(in self) -> u64 {
+        wrapping_shl_u64(self.extended_view_len(), wrapping_u32(wrapping_u64(self.view_shift())))
+    }
+
     // The same packed i64 crosses calls, globals and sequence slots. Only
     // an extended view needs storage. Keep its descriptor in the same
     // ordinary heap as the viewed bytes, never in the transient ABI window.
     pub fn pack_view(inout self, base: u32, n: u32, alloc: u32, dest: u32) {
-        if self.wide {
+        if self.is_wide() {
             self.get(n);
-            self.u64_const(EXTENDED_VIEW_LEN);
+            self.u64_const(self.extended_view_len());
             self.op(OP_I64_GE_U);
             self.open(OP_IF);
             self.u64_const(VIEW_DESCRIPTOR_BYTES);
@@ -325,7 +357,7 @@ impl Code {
             self.get(n);
             self.store(VIEW_LEN_OFFSET);
             self.get(dest);
-            self.u64_const(extended_view_tag());
+            self.u64_const(self.extended_view_tag());
             self.op(OP_I64_OR);
             self.set(dest);
             self.op(OP_ELSE);
@@ -336,19 +368,19 @@ impl Code {
         self.op(OP_I64_SHL);
         self.op(OP_I64_OR);
         self.set(dest);
-        if self.wide {
+        if self.is_wide() {
             self.op(OP_END);
         }
     }
 
     fn view_word(inout self, view: u32, offset: u64) {
-        if self.wide {
+        if self.is_wide() {
             self.get(view);
-            self.u64_const(extended_view_tag());
+            self.u64_const(self.extended_view_tag());
             self.op(OP_I64_GE_U);
             self.open_result(OP_IF, vt(VT_I64));
             self.get(view);
-            self.u64_const(WIDE_VIEW_ADDR_MASK);
+            self.u64_const(self.view_addr_mask());
             self.op(OP_I64_AND);
             self.load(offset);
             self.op(OP_ELSE);
@@ -361,7 +393,7 @@ impl Code {
             self.i64_const(self.view_shift());
             self.op(OP_I64_SHR_U);
         }
-        if self.wide {
+        if self.is_wide() {
             self.op(OP_END);
         }
     }
@@ -376,84 +408,84 @@ impl Code {
 
     // Widens an address that `addr` narrowed back to an i64 value.
     pub fn addr_value(inout self) {
-        if !self.wide {
+        if !self.is_wide() {
             self.op(OP_I64_EXTEND_I32_U);
         }
     }
 
     // An instruction without immediates.
-    pub fn op(inout self, op: u8) {
+    pub fn op(inout self.{bytes, count}, op: u8) {
         self.bytes.push(op);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // An instruction with one unsigned immediate (locals, globals,
     // functions, branch depths).
-    pub fn op_u(inout self, op: u8, imm: u64) {
+    pub fn op_u(inout self.{bytes, count}, op: u8, imm: u64) {
         self.bytes.push(op);
         uleb(inout self.bytes, imm);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    pub fn get(inout self, local_index: u32) {
+    pub fn get(inout self.{bytes, count}, local_index: u32) {
         self.op_u(OP_LOCAL_GET, widen_u64(local_index));
     }
 
-    pub fn set(inout self, local_index: u32) {
+    pub fn set(inout self.{bytes, count}, local_index: u32) {
         self.op_u(OP_LOCAL_SET, widen_u64(local_index));
     }
 
-    pub fn tee(inout self, local_index: u32) {
+    pub fn tee(inout self.{bytes, count}, local_index: u32) {
         self.op_u(OP_LOCAL_TEE, widen_u64(local_index));
     }
 
-    pub fn global_get(inout self, global_index: u32) {
+    pub fn global_get(inout self.{bytes, count}, global_index: u32) {
         self.op_u(OP_GLOBAL_GET, widen_u64(global_index));
     }
 
-    pub fn global_set(inout self, global_index: u32) {
+    pub fn global_set(inout self.{bytes, count}, global_index: u32) {
         self.op_u(OP_GLOBAL_SET, widen_u64(global_index));
     }
 
-    pub fn call(inout self, func: u32) {
+    pub fn call(inout self.{bytes, count}, func: u32) {
         self.op_u(OP_CALL, widen_u64(func));
     }
 
-    pub fn return_call(inout self, func: u32) {
+    pub fn return_call(inout self.{bytes, count}, func: u32) {
         self.op_u(OP_RETURN_CALL, widen_u64(func));
     }
 
-    pub fn br(inout self, depth: u32) {
+    pub fn br(inout self.{bytes, count}, depth: u32) {
         self.op_u(OP_BR, widen_u64(depth));
     }
 
-    pub fn br_if(inout self, depth: u32) {
+    pub fn br_if(inout self.{bytes, count}, depth: u32) {
         self.op_u(OP_BR_IF, widen_u64(depth));
     }
 
-    pub fn ref_func(inout self, func: u32) {
+    pub fn ref_func(inout self.{bytes, count}, func: u32) {
         self.op_u(OP_REF_FUNC, widen_u64(func));
     }
 
-    pub fn cont_new(inout self, cont_ty: u32) {
+    pub fn cont_new(inout self.{bytes, count}, cont_ty: u32) {
         self.op_u(OP_CONT_NEW, widen_u64(cont_ty));
     }
 
-    pub fn get_continuation(inout self) {
+    pub fn get_continuation(inout self.{bytes, count}) {
         self.op_u(OP_TABLE_GET, CONTINUATIONS);
     }
 
-    pub fn set_continuation(inout self) {
+    pub fn set_continuation(inout self.{bytes, count}) {
         self.op_u(OP_TABLE_SET, CONTINUATIONS);
     }
 
-    pub fn clear_continuation(inout self, ct: u32) {
+    pub fn clear_continuation(inout self.{bytes, count}, ct: u32) {
         self.op(OP_REF_NULL);
         sleb(inout self.bytes, wrapping_i64(widen_u64(ct)));
         self.set_continuation();
     }
 
-    pub fn reserve_continuation(inout self, ct: u32, depth: u32) {
+    pub fn reserve_continuation(inout self.{bytes, count}, ct: u32, depth: u32) {
         self.global_get(depth);
         self.op(OP_I32_WRAP_I64);
         self.op_u(OP_PREFIX_FC, TABLE_SIZE);
@@ -470,49 +502,48 @@ impl Code {
         self.op(OP_END);
     }
 
-    pub fn suspend(inout self, tag: u32) {
+    pub fn suspend(inout self.{bytes, count}, tag: u32) {
         self.op_u(OP_SUSPEND, widen_u64(tag));
     }
 
-    pub fn i64_const(inout self, value: i64) {
+    pub fn i64_const(inout self.{bytes, count}, value: i64) {
         self.bytes.push(OP_I64_CONST);
         sleb(inout self.bytes, value);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    pub fn u64_const(inout self, value: u64) {
+    pub fn u64_const(inout self.{bytes, count}, value: u64) {
         self.i64_const(wrapping_i64(value));
     }
 
-    pub fn i32_const(inout self, value: i64) {
+    pub fn i32_const(inout self.{bytes, count}, value: i64) {
         self.bytes.push(OP_I32_CONST);
         sleb(inout self.bytes, value);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // `f64.const` with the IEEE bits `bits`.
-    pub fn f64_const(inout self, bits: u64) {
+    pub fn f64_const(inout self.{bytes, count}, bits: u64) {
         self.bytes.push(OP_F64_CONST);
         for byte_index in 0..8 {
-            self.bytes.push(wrapping_u8(
-                wrapping_shr_u64(bits, wrapping_u32(wrapping_mul(byte_index, 8))) & 255
-            ));
+            self.bytes
+                .push(wrapping_u8(wrapping_shr_u64(bits, wrapping_u32(byte_index *% 8)) & 255));
         }
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // A load or store with `MemArg { offset, align, memory_index: 0 }`.
-    pub fn mem(inout self, op: u8, align: u64, offset: u64) {
+    pub fn mem(inout self.{bytes, count}, op: u8, align: u64, offset: u64) {
         self.bytes.push(op);
         uleb(inout self.bytes, align);
         uleb(inout self.bytes, offset);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // Component records always use i32 addresses. On a wide heap they
     // live in a separate memory from Vesper's i64-addressed objects.
     pub fn cabi_mem(inout self, op: u8, align: u64, offset: u64) {
-        if !self.wide {
+        if !self.is_wide() {
             self.mem(op, align, offset);
             return;
         }
@@ -520,41 +551,41 @@ impl Code {
         uleb(inout self.bytes, MEMARG_HAS_MEMORY | align);
         self.bytes.push(ABI_MEMORY);
         uleb(inout self.bytes, offset);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // `i64.load` / `i64.store` of an 8-byte slot (`mem(offset)` of
     // lower.rs: align 3).
-    pub fn load(inout self, offset: u64) {
+    pub fn load(inout self.{bytes, count}, offset: u64) {
         self.mem(OP_I64_LOAD, 3, offset);
     }
 
-    pub fn store(inout self, offset: u64) {
+    pub fn store(inout self.{bytes, count}, offset: u64) {
         self.mem(OP_I64_STORE, 3, offset);
     }
 
     // `block`, `loop` or `if` with an empty block type.
-    pub fn open(inout self, op: u8) {
+    pub fn open(inout self.{bytes, count}, op: u8) {
         self.bytes.push(op);
         self.bytes.push(BT_EMPTY);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // `block`, `loop` or `if` with one result of value type `result_ty`.
-    pub fn open_result(inout self, op: u8, result_ty: ValTy) {
+    pub fn open_result(inout self.{bytes, count}, op: u8, result_ty: ValTy) {
         self.bytes.push(op);
         put_valtype(inout self.bytes, result_ty);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    pub fn open_type(inout self, op: u8, type_index: u32) {
+    pub fn open_type(inout self.{bytes, count}, op: u8, type_index: u32) {
         self.bytes.push(op);
         sleb(inout self.bytes, widen_i64(type_index));
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // Resume with one `on tag label` entry.
-    pub fn resume_on_label(inout self, ct: u32, tag: u32, label: u64) {
+    pub fn resume_on_label(inout self.{bytes, count}, ct: u32, tag: u32, label: u64) {
         self.op_u(OP_RESUME, widen_u64(ct));
         uleb(inout self.bytes, 1);
         self.bytes.push(RESUME_ON_LABEL);
@@ -562,77 +593,77 @@ impl Code {
         uleb(inout self.bytes, label);
     }
 
-    pub fn call_indirect(inout self, type_index: u32) {
+    pub fn call_indirect(inout self.{bytes, count}, type_index: u32) {
         self.bytes.push(OP_CALL_INDIRECT);
         uleb(inout self.bytes, widen_u64(type_index));
         uleb(inout self.bytes, 0);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    pub fn memory_size(inout self) {
+    pub fn memory_size(inout self.{bytes, count}) {
         self.memory_size_at(HEAP_MEMORY);
     }
 
-    pub fn memory_size_at(inout self, memory: u8) {
+    pub fn memory_size_at(inout self.{bytes, count}, memory: u8) {
         self.bytes.push(OP_MEMORY_SIZE);
         uleb(inout self.bytes, widen_u64(memory));
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    pub fn memory_grow(inout self) {
+    pub fn memory_grow(inout self.{bytes, count}) {
         self.memory_grow_at(HEAP_MEMORY);
     }
 
-    pub fn memory_grow_at(inout self, memory: u8) {
+    pub fn memory_grow_at(inout self.{bytes, count}, memory: u8) {
         self.bytes.push(OP_MEMORY_GROW);
         uleb(inout self.bytes, widen_u64(memory));
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
-    pub fn memory_copy(inout self) {
+    pub fn memory_copy(inout self.{bytes, count}) {
         self.memory_copy_between(HEAP_MEMORY, HEAP_MEMORY);
     }
 
     // `memory.copy dst src`: on a wide heap, memory 1 (`ABI_MEMORY`) is the
     // canonical ABI's 32-bit memory and memory 0 the heap.
-    pub fn memory_copy_between(inout self, dst: u8, src: u8) {
+    pub fn memory_copy_between(inout self.{bytes, count}, dst: u8, src: u8) {
         self.bytes.push(OP_PREFIX_FC);
         uleb(inout self.bytes, FC_MEMORY_COPY);
         self.bytes.push(dst);
         self.bytes.push(src);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // An atomic instruction (`0xFE sub`) with a `MemArg` on memory 0. The
     // alignment must be the access width's natural one.
-    pub fn atomic(inout self, sub: u64, align: u64, offset: u64) {
+    pub fn atomic(inout self.{bytes, count}, sub: u64, align: u64, offset: u64) {
         self.bytes.push(OP_PREFIX_FE);
         uleb(inout self.bytes, sub);
         uleb(inout self.bytes, align);
         uleb(inout self.bytes, offset);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // `atomic.fence`: the proposal's reserved byte follows the sub-opcode.
-    pub fn atomic_fence(inout self) {
+    pub fn atomic_fence(inout self.{bytes, count}) {
         self.bytes.push(OP_PREFIX_FE);
         uleb(inout self.bytes, ATOMIC_FENCE);
         self.bytes.push(0);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // `memory.init data_index` on memory 0 (data count section required).
-    pub fn memory_init(inout self, data_index: u64) {
+    pub fn memory_init(inout self.{bytes, count}, data_index: u64) {
         self.bytes.push(OP_PREFIX_FC);
         uleb(inout self.bytes, FC_MEMORY_INIT);
         uleb(inout self.bytes, data_index);
         self.bytes.push(HEAP_MEMORY);
-        self.count = wrapping_add(self.count, 1);
+        self.count = self.count +% 1;
     }
 
     // A static address as a memory instruction's address operand.
     pub fn addr_const(inout self, addr: u64) {
-        if self.wide {
+        if self.is_wide() {
             self.u64_const(addr);
         } else {
             self.i32_const(wrapping_i64(addr));
@@ -640,9 +671,9 @@ impl Code {
     }
 
     // Every instruction of `other` after this code's.
-    pub fn extend(inout self, in other: Code) {
+    pub fn extend(inout self.{bytes, count}, in other: Code) {
         append(inout self.bytes, in other.bytes);
-        self.count = wrapping_add(self.count, other.count);
+        self.count = self.count +% other.count;
     }
 }
 
@@ -654,7 +685,7 @@ pub fn function_bytes(
     in code: Code
 ) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
-    r#out.reserve(wrapping_add(wrapping_mul(locals.len(), 4), wrapping_add(code.bytes.len(), 16)));
+    r#out.reserve((locals.len() *% 4) +% (code.bytes.len() +% 16));
     uleb(inout r#out, locals.len());
     for i in 0..locals.len() {
         match locals.try_get(i) {
@@ -668,4 +699,21 @@ pub fn function_bytes(
     }
     append(inout r#out, in code.bytes);
     r#out
+}
+
+test {
+    fn test_private_builder_view_preserves_the_high_address_bit() -> bool {
+        let mut builder = code_for(true);
+        builder.configure_heap(true, true);
+        let regular = code_for(true);
+        let address = WIDE_VIEW_ADDR_MASK +% 1;
+        let sidecar_bytes: u64 = 734003200;
+        let tag = builder.extended_view_tag();
+        let packed = tag | address;
+        (packed & builder.view_addr_mask()) == address
+            && (packed & tag) == tag
+            && builder.extended_view_len() < sidecar_bytes
+            && regular.extended_view_len() > sidecar_bytes
+            && regular.view_addr_mask() == WIDE_VIEW_ADDR_MASK
+    }
 }

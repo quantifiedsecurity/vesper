@@ -101,7 +101,7 @@ pub fn raise_io[T](os: u64) -> T eff [Fail[IoError]] {
 
 pub fn raise_kind[T](kind: u32) -> T eff [Fail[IoError]] {
     Fail::raise(IoError {
-        kind: kind,
+        kind,
         os: 0,
     })
 }
@@ -133,12 +133,11 @@ pub fn kind_other() -> u32 {
 }
 
 fn u8_at(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
 const PATH_PREFIX_THRESHOLD: u64 = 240;
 const PATH_SEPARATOR: u16 = 92;
 const ALTERNATE_PATH_SEPARATOR: u16 = 47;
@@ -166,18 +165,18 @@ fn encode_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
         }
         if b0 < 128 {
             r#out.push(wrapping_u16(b0));
-            i = wrapping_add(i, 1);
-        } else if b0 >= 194 && b0 <= 223 && wrapping_add(i, 1) < n {
-            let b1 = widen_u32(u8_at(in src, wrapping_add(i, 1)));
+            i = i +% 1;
+        } else if b0 >= 194 && b0 <= 223 && (i +% 1) < n {
+            let b1 = widen_u32(u8_at(in src, i +% 1));
             if (b1 & 192) != 128 {
                 return raise_kind(invalid_input());
             }
             let cp = wrapping_shl_u32(b0 & 31, 6) | (b1 & 63);
             r#out.push(wrapping_u16(cp));
-            i = wrapping_add(i, 2);
-        } else if b0 >= 224 && b0 <= 239 && wrapping_add(i, 2) < n {
-            let b1 = widen_u32(u8_at(in src, wrapping_add(i, 1)));
-            let b2 = widen_u32(u8_at(in src, wrapping_add(i, 2)));
+            i = i +% 2;
+        } else if b0 >= 224 && b0 <= 239 && (i +% 2) < n {
+            let b1 = widen_u32(u8_at(in src, i +% 1));
+            let b2 = widen_u32(u8_at(in src, i +% 2));
             if (b1 & 192) != 128 || (b2 & 192) != 128 {
                 return raise_kind(invalid_input());
             }
@@ -186,11 +185,11 @@ fn encode_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
                 return raise_kind(invalid_input());
             }
             r#out.push(wrapping_u16(cp));
-            i = wrapping_add(i, 3);
-        } else if b0 >= 240 && b0 <= 244 && wrapping_add(i, 3) < n {
-            let b1 = widen_u32(u8_at(in src, wrapping_add(i, 1)));
-            let b2 = widen_u32(u8_at(in src, wrapping_add(i, 2)));
-            let b3 = widen_u32(u8_at(in src, wrapping_add(i, 3)));
+            i = i +% 3;
+        } else if b0 >= 240 && b0 <= 244 && (i +% 3) < n {
+            let b1 = widen_u32(u8_at(in src, i +% 1));
+            let b2 = widen_u32(u8_at(in src, i +% 2));
+            let b3 = widen_u32(u8_at(in src, i +% 3));
             if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
                 return raise_kind(invalid_input());
             }
@@ -201,10 +200,10 @@ fn encode_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
             if cp < MIN_FOUR_BYTE_CODEPOINT || cp > MAX_UNICODE_CODEPOINT {
                 return raise_kind(invalid_input());
             }
-            let adj = wrapping_sub(cp, MIN_FOUR_BYTE_CODEPOINT);
-            r#out.push(wrapping_u16(wrapping_add(55296, wrapping_shr_u32(adj, 10))));
-            r#out.push(wrapping_u16(wrapping_add(56320, adj & 1023)));
-            i = wrapping_add(i, 4);
+            let adj = cp -% MIN_FOUR_BYTE_CODEPOINT;
+            r#out.push(wrapping_u16(55296 +% wrapping_shr_u32(adj, 10)));
+            r#out.push(wrapping_u16(56320 +% (adj & 1023)));
+            i = i +% 4;
         } else {
             return raise_kind(invalid_input());
         }
@@ -235,7 +234,7 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
         && second == DRIVE_SEPARATOR
         && (wide.len() == 2 || is_path_separator(third));
     let unc = is_path_separator(first) && is_path_separator(second);
-    if wide.len() == 0
+    if wide.is_empty()
         || compiler_verbatim(in wide.as_slice())
         || (wide.len() < 247 && (absolute_drive || unc))
     {
@@ -245,10 +244,7 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
     // pointer here followed by a nullable pointer, so use a Win32 buffer.
     let mut capacity: u32 = 260;
     loop {
-        let (buffer, alloc_error) = StdFs::LocalAlloc(
-            0,
-            wrapping_mul(widen_u64(capacity), UTF16_UNIT_BYTES)
-        );
+        let (buffer, alloc_error) = StdFs::LocalAlloc(0, widen_u64(capacity) *% UTF16_UNIT_BYTES);
         if buffer == 0 {
             return raise_io(widen_u64(alloc_error));
         }
@@ -270,7 +266,7 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
         }
         let size = widen_u64(units);
         let mut bytes = ChunkSeq::new[u8]();
-        bytes.resize(wrapping_mul(size, UTF16_UNIT_BYTES), 0);
+        bytes.resize(size *% UTF16_UNIT_BYTES, 0);
         // -1 is the current process pseudo-handle. The slice supplies the
         // destination byte count, and the optional byte-count output is null.
         let (copied, copy_error) = StdFs::ReadProcessMemory(
@@ -285,9 +281,9 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
         }
         let mut absolute = ChunkSeq::with_capacity[u16](size);
         for i in 0..size {
-            let offset = wrapping_mul(i, UTF16_UNIT_BYTES);
+            let offset = i *% UTF16_UNIT_BYTES;
             let lo = widen_u32(bytes.try_get(offset).unwrap_or(0));
-            let hi = widen_u32(bytes.try_get(wrapping_add(offset, 1)).unwrap_or(0));
+            let hi = widen_u32(bytes.try_get(offset +% 1).unwrap_or(0));
             absolute.push(wrapping_u16(lo | wrapping_shl_u32(hi, BITS_PER_BYTE)));
         }
         return compiler_prefix_absolute(sink absolute);
@@ -351,7 +347,7 @@ fn skip_path_separators(in path: Slice[u16], start: u64) -> u64 {
         if at >= path.len() || !is_path_separator(path_unit(in path, at)) {
             return at;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     at
 }
@@ -362,7 +358,7 @@ fn path_component_end(in path: Slice[u16], start: u64) -> u64 {
         if at >= path.len() || is_path_separator(path_unit(in path, at)) {
             return at;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     at
 }
@@ -411,11 +407,11 @@ fn extended_path(in path: Slice[u16]) -> Option[ChunkSeq[u16]] {
             break;
         }
         let end = path_component_end(in path, at);
-        let length = wrapping_sub(end, at);
+        let length = end -% at;
         let dot = path_unit(in path, at) == PATH_DOT;
-        if dot && length == 2 && path_unit(in path, wrapping_add(at, 1)) == PATH_DOT {
+        if dot && length == 2 && path_unit(in path, at +% 1) == PATH_DOT {
             if starts.len() > 0 {
-                let last = wrapping_sub(starts.len(), 1);
+                let last = starts.len() -% 1;
                 r#out.truncate(starts.try_get(last).unwrap_or(r#out.len()));
                 starts.truncate(last);
             }
@@ -428,7 +424,7 @@ fn extended_path(in path: Slice[u16]) -> Option[ChunkSeq[u16]] {
         }
         at = end;
     }
-    let last = wrapping_sub(path.len(), 1);
+    let last = path.len() -% 1;
     if starts.len() > 0 && is_path_separator(path_unit(in path, last)) {
         r#out.push(PATH_SEPARATOR);
     }
@@ -501,8 +497,8 @@ fn write_all_handle(h: u64, in data: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
             break;
         }
         let mut wrote: u32 = 0;
-        let chunk_end = if wrapping_sub(total, off) > 1073741824 {
-            wrapping_add(off, 1073741824)
+        let chunk_end = if (total -% off) > 1073741824 {
+            off +% 1073741824
         } else {
             total
         };
@@ -513,7 +509,7 @@ fn write_all_handle(h: u64, in data: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
         if wrote == 0 {
             return 29;
         }
-        off = wrapping_add(off, widen_u64(wrote));
+        off = off +% widen_u64(wrote);
     }
     0
 }
@@ -575,7 +571,7 @@ pub fn read_path_limit(
     let mut fsize: i64 = 0;
     let (sok, _) = StdFs::GetFileSizeEx(h, inout fsize);
     let wanted: u64 = if sok != 0 && fsize > 0 {
-        wrapping_add(wrapping_u64(fsize), 1)
+        wrapping_u64(fsize) +% 1
     } else {
         4096
     };
@@ -590,11 +586,7 @@ pub fn read_path_limit(
         }
         let cap = buf.len();
         if total == cap {
-            let grown = if cap < 4096 {
-                4096
-            } else {
-                wrapping_mul(cap, 2)
-            };
+            let grown = if cap < 4096 { 4096 } else { cap *% 2 };
             let next_cap = if grown < limit { grown } else { limit };
             buf.resize(next_cap, 0);
         }
@@ -611,7 +603,7 @@ pub fn read_path_limit(
         if got == 0 {
             break;
         }
-        total = wrapping_add(total, widen_u64(got));
+        total = total +% widen_u64(got);
     }
     let _ = StdFs::CloseHandle(h);
     if err != 0 {
@@ -662,7 +654,7 @@ pub fn read_chunk(
         if got == 0 {
             break;
         }
-        total = wrapping_add(total, widen_u64(got));
+        total = total +% widen_u64(got);
     }
     buf.truncate(total);
     if err != 0 {
@@ -734,14 +726,14 @@ fn push_hex(inout r#out: ChunkSeq[u8], n: u64) {
     loop {
         let d = wrapping_u8(wrapping_shr_u64(n, wrapping_u32(shift)) & 15);
         if d < 10 {
-            r#out.push(wrapping_add(d, 48));
+            r#out.push(d +% 48);
         } else {
-            r#out.push(wrapping_add(d, 87));
+            r#out.push(d +% 87);
         }
         if shift == 0 {
             break;
         }
-        shift = wrapping_sub(shift, 4);
+        shift = shift -% 4;
     }
 }
 
@@ -751,10 +743,10 @@ fn parent_len(in path: Slice[u8]) -> u64 {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let b = u8_at(in path, i);
         if b == 47 || b == 92 {
-            return wrapping_add(i, 1);
+            return i +% 1;
         }
     }
     0
@@ -778,7 +770,7 @@ pub fn replace_compiler_output(
     staged = false;
     // No staging name (the tool-kit asks for none on Windows): replace the
     // file the default way instead of creating a file named "".
-    if temporary.len() == 0 {
+    if temporary.is_empty() {
         replace_default_output(in path, in data, inout staged);
         return;
     }
@@ -863,24 +855,23 @@ fn rename_compiler_output(in old: Slice[u16], in new: Slice[u16]) eff [Ffi[StdFs
         return raise_io(widen_u64(err));
     }
     // UTF-16 name after flags, the root handle and the byte length.
-    let name_bytes = wrapping_mul(new.len(), UTF16_UNIT_BYTES);
-    let size = wrapping_add(RENAME_NAME_OFFSET, wrapping_add(name_bytes, UTF16_UNIT_BYTES));
+    let name_bytes = new.len() *% UTF16_UNIT_BYTES;
+    let size = RENAME_NAME_OFFSET +% (name_bytes +% UTF16_UNIT_BYTES);
     let mut record = ChunkSeq::new[u8]();
     record.resize(size, 0);
     let _ = record.try_set(0, RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS);
     for i in 0..RENAME_NAME_LENGTH_BYTES {
-        let shift = wrapping_u32(wrapping_mul(i, widen_u64(BITS_PER_BYTE)));
+        let shift = wrapping_u32(i *% widen_u64(BITS_PER_BYTE));
         let _ = record.try_set(
-            wrapping_add(RENAME_NAME_LENGTH_OFFSET, i),
+            RENAME_NAME_LENGTH_OFFSET +% i,
             wrapping_u8(wrapping_shr_u64(name_bytes, shift))
         );
     }
     for i in 0..new.len() {
-        let offset = wrapping_add(RENAME_NAME_OFFSET, wrapping_mul(i, UTF16_UNIT_BYTES));
+        let offset = RENAME_NAME_OFFSET +% (i *% UTF16_UNIT_BYTES);
         let unit = widen_u32(path_unit(in new, i));
         let _ = record.try_set(offset, wrapping_u8(unit));
-        let _ = record
-            .try_set(wrapping_add(offset, 1), wrapping_u8(wrapping_shr_u32(unit, BITS_PER_BYTE)));
+        let _ = record.try_set(offset +% 1, wrapping_u8(wrapping_shr_u32(unit, BITS_PER_BYTE)));
     }
     let (ok, retry) = StdFs::SetFileInformationByHandle(
         h,
@@ -941,7 +932,7 @@ fn replace_default_output(
                     break;
                 }
                 if (err == 80 || err == 183) && attempt < 1024 {
-                    attempt = wrapping_add(attempt, 1);
+                    attempt = attempt +% 1;
                     continue;
                 }
                 return raise_io(widen_u64(err));
@@ -1077,9 +1068,9 @@ pub fn read_nofollow_limit(
             if total >= limit {
                 break;
             }
-            let room = wrapping_sub(limit, total);
+            let room = limit -% total;
             let step: u64 = if room < 65536 { room } else { 65536 };
-            buf.resize(wrapping_add(total, step), 0);
+            buf.resize(total +% step, 0);
             let end = buf.len();
             let mut got: u32 = 0;
             let (ok, rerr) = StdFs::ReadFile(h, inout buf[total..end], inout got, 0);
@@ -1092,7 +1083,7 @@ pub fn read_nofollow_limit(
             if got == 0 {
                 break;
             }
-            total = wrapping_add(total, widen_u64(got));
+            total = total +% widen_u64(got);
         }
     }
     let _ = StdFs::CloseHandle(h);
@@ -1102,7 +1093,7 @@ pub fn read_nofollow_limit(
     buf.truncate(total);
     Opened {
         bytes: buf,
-        id: id,
+        id,
     }
 }
 
@@ -1224,9 +1215,9 @@ pub fn remove_dir(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
 
 fn find_data_u32(in buf: Slice[u8], off: u64) -> u32 {
     let b0 = widen_u32(u8_at(in buf, off));
-    let b1 = widen_u32(u8_at(in buf, wrapping_add(off, 1)));
-    let b2 = widen_u32(u8_at(in buf, wrapping_add(off, 2)));
-    let b3 = widen_u32(u8_at(in buf, wrapping_add(off, 3)));
+    let b1 = widen_u32(u8_at(in buf, off +% 1));
+    let b2 = widen_u32(u8_at(in buf, off +% 2));
+    let b3 = widen_u32(u8_at(in buf, off +% 3));
     b0 | wrapping_shl_u32(b1, 8) | wrapping_shl_u32(b2, 16) | wrapping_shl_u32(b3, 24)
 }
 
@@ -1237,33 +1228,27 @@ fn find_data_name(in buf: Slice[u8], inout r#out: ChunkSeq[u16]) {
         if i >= 260 {
             break;
         }
-        let off = wrapping_add(44, wrapping_mul(i, 2));
+        let off = 44 +% (i *% 2);
         let lo = widen_u16(u8_at(in buf, off));
-        let hi = widen_u16(u8_at(in buf, wrapping_add(off, 1)));
+        let hi = widen_u16(u8_at(in buf, off +% 1));
         let cu = lo | wrapping_shl_u16(hi, 8);
         if cu == 0 {
             break;
         }
         r#out.push(cu);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
 fn is_dot_u16(in name: Slice[u16]) -> bool {
     let n = name.len();
-    let c0 = match name.try_get(0) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let c1 = match name.try_get(1) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let c0 = name.try_get(0).unwrap_or(0);
+    let c1 = name.try_get(1).unwrap_or(0);
     (n == 1 && c0 == 46) || (n == 2 && c0 == 46 && c1 == 46)
 }
 
 fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
-    let mut pattern: ChunkSeq[u16] = ChunkSeq::with_capacity[u16](wrapping_add(wpath.len(), 2));
+    let mut pattern: ChunkSeq[u16] = ChunkSeq::with_capacity[u16](wpath.len() +% 2);
     pattern.extend(in wpath);
     pattern.push(92);
     pattern.push(42);
@@ -1448,15 +1433,15 @@ const VERBATIM_DRIVE_PREFIX_UNITS: u64 = 6;
 fn skip_verbatim_prefix(in path: Slice[u16]) -> u64 {
     let start = VERBATIM_PREFIX_UNITS;
     let unc = path_unit(in path, start) == UNC_U
-        && path_unit(in path, wrapping_add(start, 1)) == UNC_N
-        && path_unit(in path, wrapping_add(start, 2)) == UNC_C
-        && is_path_separator(path_unit(in path, wrapping_add(start, 3)));
+        && path_unit(in path, start +% 1) == UNC_N
+        && path_unit(in path, start +% 2) == UNC_C
+        && is_path_separator(path_unit(in path, start +% 3));
     if unc {
-        let server = wrapping_add(start, 4);
+        let server = start +% 4;
         let share = skip_path_separators(in path, path_component_end(in path, server));
         return path_component_end(in path, share);
     }
-    if path_unit(in path, wrapping_add(start, 1)) == DRIVE_SEPARATOR {
+    if path_unit(in path, start +% 1) == DRIVE_SEPARATOR {
         return VERBATIM_DRIVE_PREFIX_UNITS;
     }
     start
@@ -1471,10 +1456,7 @@ pub fn create_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut i: u64 = 0;
     // Skip drive prefix like `C:\` or `C:/` so we don't try to CreateDirectory("C:").
     if n >= 2 {
-        let c1 = match wp.try_get(1) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let c1 = wp.try_get(1).unwrap_or(0);
         if c1 == 58 {
             i = 2;
         }
@@ -1493,14 +1475,11 @@ pub fn create_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
             if i >= n {
                 break;
             }
-            let c = match wp.try_get(i) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+            let c = wp.try_get(i).unwrap_or(0);
             if c != 47 && c != 92 {
                 break;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         if i >= n {
             break;
@@ -1509,14 +1488,11 @@ pub fn create_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
             if i >= n {
                 break;
             }
-            let c = match wp.try_get(i) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+            let c = wp.try_get(i).unwrap_or(0);
             if c == 47 || c == 92 {
                 break;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         ensure_one_dir(in wp[0..i]);
     }
@@ -1528,7 +1504,7 @@ fn filetime_to_unix(lo: u32, hi: u32) -> (i64, u32) {
     if ticks < epoch {
         return (0, 0);
     }
-    let rel = wrapping_sub(ticks, epoch);
+    let rel = ticks -% epoch;
     handle Fail[RuntimeError] in {
         let sec = rel / 10000000;
         let rem = rel % 10000000;
@@ -1575,11 +1551,11 @@ fn meta_path(in path: Slice[u8], follow: bool) -> Metadata eff [Ffi[StdFs], Fail
                 438
             };
             Metadata {
-                size: size,
+                size,
                 mtime_s: ms,
                 mtime_ns: mns,
-                kind: kind,
-                mode: mode,
+                kind,
+                mode,
             }
         }
         Result::Err(_) => raise_kind(invalid_input()),
@@ -1644,7 +1620,7 @@ pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fa
             units = nu;
             break;
         }
-        buf.resize(wrapping_add(nu, 1), 0);
+        buf.resize(nu +% 1, 0);
     }
     let _ = StdFs::CloseHandle(h);
     if fail != 0 {
@@ -1663,13 +1639,13 @@ fn packed_utf16_to_utf8(in buf: Slice[u32], units: u64) -> ChunkSeq[u8] {
             break;
         }
         let w1 = packed_unit(in buf, i);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if w1 >= 55296 && w1 <= 56319 && i < units {
             let w2 = packed_unit(in buf, i);
             if w2 >= 56320 && w2 <= 57343 {
-                i = wrapping_add(i, 1);
-                let hi = wrapping_shl_u32(wrapping_sub(w1, 55296), 10);
-                push_cp(inout r#out, wrapping_add(65536, hi | wrapping_sub(w2, 56320)));
+                i = i +% 1;
+                let hi = wrapping_shl_u32(w1 -% 55296, 10);
+                push_cp(inout r#out, 65536 +% (hi | (w2 -% 56320)));
                 continue;
             }
         }
@@ -1683,10 +1659,7 @@ fn packed_utf16_to_utf8(in buf: Slice[u32], units: u64) -> ChunkSeq[u8] {
 }
 
 fn packed_unit(in buf: Slice[u32], i: u64) -> u32 {
-    let w = match buf.try_get(wrapping_shr_u64(i, 1)) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let w = buf.try_get(wrapping_shr_u64(i, 1)).unwrap_or(0);
     if (i & 1) == 0 {
         w & 65535
     } else {
@@ -1775,29 +1748,17 @@ pub fn error_text(e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 }
 
 fn write_decimal(inout r#out: ChunkSeq[u8], v: u64) {
-    let mut n = v;
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    loop {
-        digits.push(wrapping_u8(wrapping_add(48, n % 10)));
-        n = n / 10;
-        if n == 0 {
-            break;
-        }
+    if v >= DECIMAL_RADIX {
+        write_decimal(inout r#out, v / DECIMAL_RADIX);
     }
-    let len = digits.len();
-    for i in 0..len {
-        match digits.try_get(wrapping_sub(wrapping_sub(len, 1), i)) {
-            Option::Some(d) => r#out.push(d),
-            Option::None => (),
-        }
-    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(v % DECIMAL_RADIX));
 }
 
 // An OS error number as Rust's `i32`.
 fn write_os_number(inout r#out: ChunkSeq[u8], os: u32) {
     if os >= 2147483648 {
         r#out.push(45);
-        write_decimal(inout r#out, wrapping_sub(4294967296, widen_u64(os)));
+        write_decimal(inout r#out, 4294967296 -% widen_u64(os));
     } else {
         write_decimal(inout r#out, widen_u64(os));
     }
@@ -1885,9 +1846,9 @@ fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
     let mut buffer: u64 = 0;
     let (units, fm_err) = StdFs::FormatMessageW(
         flags
-            | FORMAT_MESSAGE_FROM_SYSTEM
-            | FORMAT_MESSAGE_IGNORE_INSERTS
-            | FORMAT_MESSAGE_ALLOCATE_BUFFER,
+            | (FORMAT_MESSAGE_FROM_SYSTEM
+                | FORMAT_MESSAGE_IGNORE_INSERTS
+                | FORMAT_MESSAGE_ALLOCATE_BUFFER),
         module,
         errnum,
         0,
@@ -1912,7 +1873,7 @@ fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
     }
     // At most 3 UTF-8 bytes a UTF-16 unit.
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    text.resize(wrapping_mul(widen_u64(units), 3), 0);
+    text.resize(widen_u64(units) *% 3, 0);
     let n = StdFs::WideCharToMultiByte(
         CP_UTF8,
         WC_ERR_INVALID_CHARS,
@@ -1932,7 +1893,7 @@ fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
         if end == 0 {
             break;
         }
-        match text.try_get(wrapping_sub(end, 1)) {
+        match text.try_get(end -% 1) {
             Option::Some(b) => {
                 if !ascii_space(b) {
                     break;
@@ -1940,7 +1901,7 @@ fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
             },
             Option::None => break,
         }
-        end = wrapping_sub(end, 1);
+        end = end -% 1;
     }
     r#out.extend(in text[0..end]);
 }

@@ -13,15 +13,15 @@ copy struct Seg {
 // or destination is out of range. In range, one block copy.
 fn copy_into(in src: Slice[u8], from: u64, inout dst: Slice[u8], at: u64, n: u64) {
     if n <= src.len()
-        && from <= wrapping_sub(src.len(), n)
-        && dst.try_copy_from(at, in src[from..wrapping_add(from, n)])
+        && from <= (src.len() -% n)
+        && dst.try_copy_from(at, in src[from..(from +% n)])
     {
         return;
     }
     for k in 0..n {
-        match src.try_get(wrapping_add(from, k)) {
+        match src.try_get(from +% k) {
             Option::Some(b) => {
-                dst.try_set(wrapping_add(at, k), b);
+                dst.try_set(at +% k, b);
             },
             Option::None => (),
         }
@@ -67,7 +67,7 @@ pub fn tcb_on_segment(
             return Result::Err(TcpFail::NotForThisConnection);
         }
     }
-    let seg = Seg { h: h, pay_off: h.header_len, pay_len: wrapping_sub(bytes.len(), h.header_len) };
+    let seg = Seg { h, pay_off: h.header_len, pay_len: (bytes.len() -% h.header_len) };
     if t.st == State::Closed {
         if !has(h.flags, rst_bit()) {
             queue_rst_reply(inout t, ips, h, segment_seq_len(h.flags, seg.pay_len));
@@ -164,10 +164,7 @@ fn on_syn_sent(
     t.snd_wl1 = seg.h.seq;
     t.snd_wl2 = seg.h.ack;
     if acceptable_ack {
-        let ack_abs = match seqmap_abs(t.snd_isn, t.snd_una, seg.h.ack) {
-            Option::Some(a) => a,
-            Option::None => 1,
-        };
+        let ack_abs = seqmap_abs(t.snd_isn, t.snd_una, seg.h.ack).unwrap_or(1);
         advance_una(inout t, now, ack_abs);
         enter_established(inout t);
         t.ack_now = true;
@@ -184,12 +181,12 @@ fn on_syn_sent(
     }
 }
 
-fn rst_to_peer(inout t: Tcb, seq: u32) {
+fn rst_to_peer(inout t.{pending_rst, cfg.local_port, ips, remote_port}: Tcb, seq: u32) {
     t.pending_rst = Option::Some(RstSpec {
         ips: some_ips(t.ips),
         src_port: t.cfg.local_port,
         dst_port: t.remote_port,
-        seq: seq,
+        seq,
         ack: Option::None
     });
 }
@@ -209,12 +206,12 @@ fn on_synchronized(
     if t.ts_ok && !is_rst {
         match seg.h.options.timestamps {
             Option::None => {
-                t.stats.paws_dropped = wrapping_add(t.stats.paws_dropped, 1);
+                t.stats.paws_dropped = t.stats.paws_dropped +% 1;
                 return no_recv();
             },
             Option::Some(ts) => {
                 if t.ts_recent_valid && sn_lt(ts.val, t.ts_recent) {
-                    t.stats.paws_dropped = wrapping_add(t.stats.paws_dropped, 1);
+                    t.stats.paws_dropped = t.stats.paws_dropped +% 1;
                     t.ack_now = true;
                     return no_recv();
                 }
@@ -247,8 +244,7 @@ fn on_synchronized(
     } else if rcv_wnd == 0 {
         false
     } else {
-        sn_in_window(seg.h.seq, nxt, hi)
-            || sn_in_window(sn_add(seg.h.seq, wrapping_sub(seg_len, 1)), nxt, hi)
+        sn_in_window(seg.h.seq, nxt, hi) || sn_in_window(sn_add(seg.h.seq, seg_len -% 1), nxt, hi)
     };
     if !acceptable {
         if is_rst {
@@ -329,7 +325,7 @@ fn on_synchronized(
         return no_recv();
     }
     let zero: u32 = 0;
-    if sn_lt(seg.h.ack, sn_add(una, wrapping_sub(zero, t.max_snd_wnd))) {
+    if sn_lt(seg.h.ack, sn_add(una, zero -% t.max_snd_wnd)) {
         challenge_ack(inout t, now);
         return no_recv();
     }
@@ -426,17 +422,18 @@ fn advance_una(inout t: Tcb, now: u64, ack_abs: u64) {
             if !front.sacked {
                 report_acked(inout t, now, front, seg_bytes(front));
             }
-        } else if front.start < ack_abs {
+        } else {
+            if front.start >= ack_abs {
+                break;
+            }
             // Partial acknowledgment of a segment.
-            let part = wrapping_u32(wrapping_sub(ack_abs, front.start));
+            let part = wrapping_u32(ack_abs -% front.start);
             let mut cut = front;
             cut.start = ack_abs;
             sq_set(inout t, 0, cut);
             if !front.sacked {
                 report_acked(inout t, now, front, part);
             }
-            break;
-        } else {
             break;
         }
     }
@@ -477,13 +474,9 @@ fn advance_una(inout t: Tcb, now: u64, ack_abs: u64) {
 }
 
 fn report_acked(inout t: Tcb, now: u64, s: SentSeg, bytes: u32) {
-    let packet = AckedPacket { pn: s.pn, sent_ns: s.sent_ns, bytes: bytes };
+    let packet = AckedPacket { pn: s.pn, sent_ns: s.sent_ns, bytes };
     let bytes_in_flight = pipe(in t);
-    cc_event(
-        inout t,
-        CongestionEvent::Acked { packet: packet, bytes_in_flight: bytes_in_flight },
-        now
-    );
+    cc_event(inout t, CongestionEvent::Acked { packet, bytes_in_flight }, now);
 }
 
 fn mark_lost(inout t: Tcb, now: u64, i: u64) {
@@ -496,17 +489,13 @@ fn mark_lost(inout t: Tcb, now: u64, i: u64) {
     e.lost = true;
     sq_set(inout t, i, e);
     let packet = LostPacket { pn: s.pn, sent_ns: s.sent_ns, bytes: seg_bytes(s) };
-    cc_event(
-        inout t,
-        CongestionEvent::Lost { packet: packet, bytes_in_flight: bytes_in_flight },
-        now
-    );
+    cc_event(inout t, CongestionEvent::Lost { packet, bytes_in_flight }, now);
 }
 
-fn enter_recovery(inout t: Tcb) {
+fn enter_recovery(inout t.{force_retx, recovery_point, stats.recoveries, snd_nxt}: Tcb) {
     if !is_some(t.recovery_point) {
         t.recovery_point = Option::Some(t.snd_nxt);
-        t.stats.recoveries = wrapping_add(t.stats.recoveries, 1);
+        t.stats.recoveries = t.stats.recoveries +% 1;
         t.force_retx = true;
     }
 }

@@ -189,7 +189,7 @@ pub fn connection_core_new(
 
 // `receive`: how many of `len` offered bytes the decoder queue takes.
 pub fn connection_core_intake(
-    inout c: ConnectionCore,
+    inout c.{discarded_input, input_ended, stop_issuing}: ConnectionCore,
     buffered: u64,
     max_buffered: u64,
     len: u64
@@ -209,11 +209,13 @@ pub fn connection_core_intake(
     }
 }
 
-pub fn connection_core_end_input(inout c: ConnectionCore) {
+pub fn connection_core_end_input(inout c.{input_ended}: ConnectionCore) {
     c.input_ended = true;
 }
 
-pub fn connection_core_poll(inout c: ConnectionCore) -> Gate {
+pub fn connection_core_poll(
+    inout c.{failure_reported, has_failure, max_in_flight, slots, stop_issuing}: ConnectionCore
+) -> Gate {
     if c.has_failure && !c.failure_reported {
         c.failure_reported = true;
         return Gate::Failed;
@@ -228,7 +230,11 @@ pub fn connection_core_poll(inout c: ConnectionCore) -> Gate {
 }
 
 // A request was decoded: issue its sequence.
-pub fn connection_core_issue(inout c: ConnectionCore, head: bool, close: bool) -> u64 {
+pub fn connection_core_issue(
+    inout c.{close_after, has_close_after, next_sequence, slots, stop_issuing}: ConnectionCore,
+    head: bool,
+    close: bool
+) -> u64 {
     let sequence = c.next_sequence;
     c.next_sequence = sequence +% 1;
     c.slots.push(Slot { id: true, head, request_close: close, phase: 0, len: 0 });
@@ -241,7 +247,16 @@ pub fn connection_core_issue(inout c: ConnectionCore, head: bool, close: bool) -
 }
 
 // The decoder has no complete request: true when no more will come.
-pub fn connection_core_idle(inout c: ConnectionCore) -> bool {
+pub fn connection_core_idle(
+    inout c.{
+        close_after,
+        has_close_after,
+        stop_issuing,
+        input_ended,
+        next_sequence,
+        slots
+    }: ConnectionCore
+) -> bool {
     if !c.input_ended {
         return false;
     }
@@ -255,7 +270,9 @@ pub fn connection_core_idle(inout c: ConnectionCore) -> bool {
 
 // The decoder failed: stop issuing and reserve the failure's sequence. The
 // wrapper encodes the response for `decoder_error_status` (decoder.ves).
-pub fn connection_core_fail(inout c: ConnectionCore) -> u64 {
+pub fn connection_core_fail(
+    inout c.{failure_reported, has_failure, next_sequence, stop_issuing}: ConnectionCore
+) -> u64 {
     c.stop_issuing = true;
     c.has_failure = true;
     c.failure_reported = true;
@@ -267,7 +284,7 @@ pub fn connection_core_fail(inout c: ConnectionCore) -> u64 {
 // Move completed responses at the front, in order, to the wire queue.
 fn promote(inout c: ConnectionCore, inout plan: ChunkSeq[Action]) {
     loop {
-        if c.close_promoted || c.slots.len() == 0 {
+        if c.close_promoted || c.slots.is_empty() {
             return;
         }
         let front = slot_at(in c, 0);
@@ -448,7 +465,7 @@ pub fn connection_core_advance(inout c: ConnectionCore, written: u64) -> Advance
 pub fn connection_core_state(in c: ConnectionCore) -> ConnectionState {
     if !c.stop_issuing {
         ConnectionState::Open
-    } else if c.slots.len() == 0 && outbound_len(in c) == 0 {
+    } else if c.slots.is_empty() && outbound_len(in c) == 0 {
         ConnectionState::Closed
     } else {
         ConnectionState::Closing

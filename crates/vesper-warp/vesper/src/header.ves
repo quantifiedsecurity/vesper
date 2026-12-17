@@ -61,17 +61,13 @@ pub fn no_span() -> Sp {
 }
 
 fn truncated(needed: u64, available: u64) eff [Fail[HdrErr]] {
-    Fail::raise(HdrErr::Truncated { needed: needed, available: available });
+    Fail::raise(HdrErr::Truncated { needed, available });
 }
 
 // `Reader::varint` at `at` of `buf`, mapped through `From<VarIntError>`:
 // the lengths of a truncation are relative to the remaining bytes.
 fn hdr_varint(in buf: Slice[u8], at: u64) -> (u64, u64) eff [Fail[HdrErr]] {
-    let rest = if at < buf.len() {
-        wrapping_sub(buf.len(), at)
-    } else {
-        0
-    };
+    let rest = if at < buf.len() { buf.len() -% at } else { 0 };
     if rest == 0 {
         truncated(1, 0);
     }
@@ -79,7 +75,7 @@ fn hdr_varint(in buf: Slice[u8], at: u64) -> (u64, u64) eff [Fail[HdrErr]] {
     if rest < len {
         truncated(len, rest);
     }
-    (vi_value_at(in buf, at, len), wrapping_add(at, len))
+    (vi_value_at(in buf, at, len), at +% len)
 }
 
 // `take`: `len` bytes at `at`, or a truncation against the datagram.
@@ -88,18 +84,18 @@ fn take(in buf: Slice[u8], at: u64, len: u64) -> Sp eff [Fail[HdrErr]] {
     if end > buf.len() {
         truncated(end, buf.len());
     }
-    Sp { start: at, len: len }
+    Sp { start: at, len }
 }
 
 fn check_sample(pn_offset: u64, end: u64) eff [Fail[HdrErr]] {
-    let needed = wrapping_add(pn_offset, SAMPLE_END);
+    let needed = pn_offset +% SAMPLE_END;
     if end < needed {
-        Fail::raise(HdrErr::TooShortForSample { needed: needed, available: end });
+        Fail::raise(HdrErr::TooShortForSample { needed, available: end });
     }
 }
 
 pub fn hdr_parse(in datagram: Slice[u8], dcid_len: u64) -> Parsed eff [Fail[HdrErr]] {
-    if datagram.len() == 0 {
+    if datagram.is_empty() {
         truncated(1, 0);
     }
     let first = wrapping_u8(b8(in datagram, 0));
@@ -112,14 +108,14 @@ pub fn hdr_parse(in datagram: Slice[u8], dcid_len: u64) -> Parsed eff [Fail[HdrE
 
 fn parse_short(in datagram: Slice[u8], first: u8, dcid_len: u64) -> Parsed eff [Fail[HdrErr]] {
     // The `QuicShortHdrWire` view: first byte, DCID, 4-byte window.
-    let size = wrapping_add(dcid_len, 5);
+    let size = dcid_len +% 5;
     if datagram.len() < size {
         truncated(size, datagram.len());
     }
     if (first & fixed_bit()) == 0 {
         Fail::raise(HdrErr::FixedBitClear);
     }
-    let pn_offset = wrapping_add(dcid_len, 1);
+    let pn_offset = dcid_len +% 1;
     check_sample(pn_offset, datagram.len());
     Parsed::Protected {
         h: Prot {
@@ -131,7 +127,7 @@ fn parse_short(in datagram: Slice[u8], first: u8, dcid_len: u64) -> Parsed eff [
             dcid: Sp { start: 1, len: dcid_len },
             scid: no_span(),
             token: no_span(),
-            pn_offset: pn_offset,
+            pn_offset,
             packet_end: datagram.len()
         }
     }
@@ -143,60 +139,53 @@ fn parse_long(in datagram: Slice[u8], first: u8) -> Parsed eff [Fail[HdrErr]] {
     if n < 6 {
         truncated(6, n);
     }
-    let version = match datagram.try_read_u32_be(1) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let version = datagram.try_read_u32_be(1).unwrap_or(0);
     let dcid_len = b8(in datagram, 5);
     if version != 0 {
         if (first & fixed_bit()) == 0 {
             Fail::raise(HdrErr::FixedBitClear);
         }
         if version != quic_v1() {
-            Fail::raise(HdrErr::UnsupportedVersion { version: version });
+            Fail::raise(HdrErr::UnsupportedVersion { version });
         }
         if dcid_len > max_cid_len() {
             Fail::raise(HdrErr::CidTooLong { len: dcid_len });
         }
     }
     let dcid = take(in datagram, 6, dcid_len);
-    let mut at = wrapping_add(6, dcid_len);
+    let mut at = 6 +% dcid_len;
     if at >= n {
-        truncated(wrapping_add(at, 1), n);
+        truncated(at +% 1, n);
     }
     let scid_len = b8(in datagram, at);
-    at = wrapping_add(at, 1);
+    at = at +% 1;
     if version != 0 && scid_len > max_cid_len() {
         Fail::raise(HdrErr::CidTooLong { len: scid_len });
     }
     let scid = take(in datagram, at, scid_len);
-    at = wrapping_add(at, scid_len);
-    let rest = wrapping_sub(n, at);
+    at = at +% scid_len;
+    let rest = n -% at;
     if version == 0 {
         if rest == 0 || rest % 4 != 0 {
             Fail::raise(HdrErr::BadVersionList);
         }
-        return Parsed::VersionNegotiation {
-            dcid: dcid,
-            scid: scid,
-            versions: Sp { start: at, len: rest }
-        };
+        return Parsed::VersionNegotiation { dcid, scid, versions: Sp { start: at, len: rest } };
     }
     let ty = first >> LONG_TYPE_SHIFT & LONG_TYPE_MASK;
     if ty == LT_RETRY {
         if rest < retry_tag_len() {
-            truncated(wrapping_add(at, retry_tag_len()), n);
+            truncated(at +% retry_tag_len(), n);
         }
-        let token_len = wrapping_sub(rest, retry_tag_len());
+        let token_len = rest -% retry_tag_len();
         if token_len == 0 {
             Fail::raise(HdrErr::EmptyRetryToken);
         }
         return Parsed::Retry {
-            version: version,
-            dcid: dcid,
-            scid: scid,
+            version,
+            dcid,
+            scid,
             token: Sp { start: at, len: token_len },
-            tag: wrapping_add(at, token_len)
+            tag: at +% token_len
         };
     }
     let packet_type = if ty == LT_INITIAL {
@@ -210,27 +199,27 @@ fn parse_long(in datagram: Slice[u8], first: u8) -> Parsed eff [Fail[HdrErr]] {
     if ty == LT_INITIAL {
         let (token_len, next) = hdr_varint(in datagram, at);
         token = take(in datagram, next, token_len);
-        at = wrapping_add(next, token_len);
+        at = next +% token_len;
     }
     let (length, pn_offset) = hdr_varint(in datagram, at);
-    let available = wrapping_sub(n, pn_offset);
+    let available = n -% pn_offset;
     if length > available {
-        Fail::raise(HdrErr::LengthExceedsDatagram { length: length, available: available });
+        Fail::raise(HdrErr::LengthExceedsDatagram { length, available });
     }
-    let packet_end = wrapping_add(pn_offset, length);
+    let packet_end = pn_offset +% length;
     check_sample(pn_offset, packet_end);
     Parsed::Protected {
         h: Prot {
-            packet_type: packet_type,
+            packet_type,
             has_version: true,
-            version: version,
+            version,
             has_spin: false,
             spin: false,
-            dcid: dcid,
-            scid: scid,
-            token: token,
-            pn_offset: pn_offset,
-            packet_end: packet_end
+            dcid,
+            scid,
+            token,
+            pn_offset,
+            packet_end
         }
     }
 }
@@ -242,27 +231,24 @@ pub fn hdr_pn_field(h: Prot, in packet: Slice[u8]) -> Unprot eff [Fail[HdrErr]] 
     } else {
         h.packet_end
     };
-    if packet.len() == 0 {
+    if packet.is_empty() {
         truncated(1, available);
     }
     let first = wrapping_u8(b8(in packet, 0));
-    let len = wrapping_add(widen_u64(first & 3), 1);
-    let header_len = wrapping_add(h.pn_offset, len);
+    let len = widen_u64(first & 3) +% 1;
+    let header_len = h.pn_offset +% len;
     if header_len > available {
         truncated(header_len, available);
     }
-    let pn = match pn_read_at(len, in packet, h.pn_offset) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let pn = pn_read_at(len, in packet, h.pn_offset).unwrap_or(0);
     Unprot {
         first_byte: first,
         pn_len: len,
-        pn: pn,
+        pn,
         has_key_phase: !h.has_version,
         key_phase: (first & key_phase_bit()) != 0,
-        header_len: header_len,
-        payload: Sp { start: header_len, len: wrapping_sub(h.packet_end, header_len) }
+        header_len,
+        payload: Sp { start: header_len, len: h.packet_end -% header_len }
     }
 }
 
@@ -286,7 +272,7 @@ pub fn hdr_first_byte_mask(long: bool) -> u8 {
 }
 
 fn short_first(spin: bool, key_phase: bool, pn_len: u64) -> u8 {
-    let mut b = fixed_bit() | wrapping_u8(wrapping_sub(pn_len, 1));
+    let mut b = fixed_bit() | wrapping_u8(pn_len -% 1);
     if spin {
         b = b | spin_bit();
     }
@@ -308,7 +294,7 @@ pub fn hdr_write_short(
     if dcid.len() != dcid_len {
         Fail::raise(HdrErr::BadConfiguredCidLen { len: dcid.len() });
     }
-    let size = wrapping_add(dcid_len, 5);
+    let size = dcid_len +% 5;
     if r#out.len() < size {
         truncated(size, r#out.len());
     }
@@ -324,10 +310,10 @@ fn put_short(
     pn_len: u64
 ) -> u64 {
     r#out.try_set(0, short_first(spin, key_phase, pn_len));
-    let pn_offset = wrapping_add(dcid.len(), 1);
+    let pn_offset = dcid.len() +% 1;
     let _c = r#out.try_copy_from(1, in dcid);
     let _p = pn_put(full_pn, pn_len, inout r#out, pn_offset);
-    wrapping_add(pn_offset, pn_len)
+    (pn_offset +% pn_len)
 }
 
 pub fn hdr_write_short_to_peer(
@@ -345,7 +331,7 @@ pub fn hdr_write_short_to_peer(
     if dcid.len() > max_cid_len() {
         Fail::raise(HdrErr::CidTooLong { len: dcid.len() });
     }
-    let needed = wrapping_add(dcid.len(), 5);
+    let needed = dcid.len() +% 5;
     if r#out.len() < needed {
         truncated(needed, r#out.len());
     }
@@ -355,12 +341,9 @@ pub fn hdr_write_short_to_peer(
 // `Writer::bytes` at `at`: the error names the bytes asked for and the
 // room left.
 fn w_bytes(inout r#out: Slice[u8], at: u64, in bytes: Slice[u8]) -> u64 eff [Fail[HdrErr]] {
-    let end = wrapping_add(at, bytes.len());
+    let end = at +% bytes.len();
     if end > r#out.len() {
-        Fail::raise(HdrErr::BufferTooSmall {
-            needed: bytes.len(),
-            available: wrapping_sub(r#out.len(), at)
-        });
+        Fail::raise(HdrErr::BufferTooSmall { needed: bytes.len(), available: r#out.len() -% at });
     }
     let _c = r#out.try_copy_from(at, in bytes);
     end
@@ -368,32 +351,32 @@ fn w_bytes(inout r#out: Slice[u8], at: u64, in bytes: Slice[u8]) -> u64 eff [Fai
 
 fn w_u8(inout r#out: Slice[u8], at: u64, b: u8) -> u64 eff [Fail[HdrErr]] {
     if at >= r#out.len() {
-        Fail::raise(HdrErr::BufferTooSmall { needed: 1, available: wrapping_sub(r#out.len(), at) });
+        Fail::raise(HdrErr::BufferTooSmall { needed: 1, available: r#out.len() -% at });
     }
     r#out.try_set(at, b);
-    wrapping_add(at, 1)
+    (at +% 1)
 }
 
 fn w_u32(inout r#out: Slice[u8], at: u64, v: u32) -> u64 eff [Fail[HdrErr]] {
-    if wrapping_add(at, 4) > r#out.len() {
-        Fail::raise(HdrErr::BufferTooSmall { needed: 4, available: wrapping_sub(r#out.len(), at) });
+    if (at +% 4) > r#out.len() {
+        Fail::raise(HdrErr::BufferTooSmall { needed: 4, available: r#out.len() -% at });
     }
     let _w = r#out.try_write_u32_be(at, v);
-    wrapping_add(at, 4)
+    (at +% 4)
 }
 
 // `Writer::varint` at `at`.
 fn w_varint(inout r#out: Slice[u8], at: u64, value: u64) -> u64 eff [Fail[HdrErr]] {
     let len = vi_len_or_zero(value);
     if len == 0 {
-        Fail::raise(HdrErr::VarInt { e: VarIntErr::TooLarge { value: value } });
+        Fail::raise(HdrErr::VarInt { e: VarIntErr::TooLarge { value } });
     }
-    let room = wrapping_sub(r#out.len(), at);
+    let room = r#out.len() -% at;
     if room < len {
         Fail::raise(HdrErr::BufferTooSmall { needed: len, available: room });
     }
     vi_put(value, len, inout r#out, at);
-    wrapping_add(at, len)
+    (at +% len)
 }
 
 fn cid_len(in cid: Slice[u8]) -> u8 eff [Fail[HdrErr]] {
@@ -418,13 +401,10 @@ pub fn hdr_write_long(
     if ty == LT_RETRY {
         Fail::raise(HdrErr::WrongForm);
     }
-    if ty != LT_INITIAL && token.len() != 0 {
+    if ty != LT_INITIAL && !token.is_empty() {
         Fail::raise(HdrErr::FieldOverflow);
     }
-    let first = header_form()
-        | fixed_bit()
-        | ty << LONG_TYPE_SHIFT
-        | wrapping_u8(wrapping_sub(pn_len, 1));
+    let first = header_form() | fixed_bit() | ty << LONG_TYPE_SHIFT | wrapping_u8(pn_len -% 1);
     let mut at = w_u8(inout r#out, 0, first);
     at = w_u32(inout r#out, at, quic_v1());
     at = w_u8(inout r#out, at, cid_len(in dcid));
@@ -441,19 +421,12 @@ pub fn hdr_write_long(
     }
     at = w_varint(inout r#out, at, length);
     let pn_offset = at;
-    if wrapping_add(at, pn_len) > r#out.len() {
-        Fail::raise(HdrErr::BufferTooSmall {
-            needed: pn_len,
-            available: wrapping_sub(r#out.len(), at)
-        });
+    if (at +% pn_len) > r#out.len() {
+        Fail::raise(HdrErr::BufferTooSmall { needed: pn_len, available: r#out.len() -% at });
     }
     let _p = pn_put(full_pn, pn_len, inout r#out, at);
-    let header_len = wrapping_add(at, pn_len);
-    WrittenLong {
-        pn_offset: pn_offset,
-        header_len: header_len,
-        packet_len: wrapping_add(header_len, payload_len)
-    }
+    let header_len = at +% pn_len;
+    WrittenLong { pn_offset, header_len, packet_len: header_len +% payload_len }
 }
 
 pub fn hdr_write_retry(
@@ -463,7 +436,7 @@ pub fn hdr_write_retry(
     in token: Slice[u8],
     in tag: Slice[u8]
 ) -> u64 eff [Fail[HdrErr]] {
-    if token.len() == 0 {
+    if token.is_empty() {
         Fail::raise(HdrErr::EmptyRetryToken);
     }
     let mut at = w_u8(inout r#out, 0, header_form() | fixed_bit() | LT_RETRY << LONG_TYPE_SHIFT);
@@ -490,7 +463,7 @@ pub fn hdr_write_version_negotiation(
     in scid: Slice[u8],
     in versions: Slice[u32]
 ) -> u64 eff [Fail[HdrErr]] {
-    if versions.len() == 0 {
+    if versions.is_empty() {
         Fail::raise(HdrErr::BadVersionList);
     }
     let mut at = w_u8(inout r#out, 0, header_form() | unused & ~header_form());
@@ -500,10 +473,7 @@ pub fn hdr_write_version_negotiation(
     at = w_u8(inout r#out, at, vn_cid_len(in scid));
     at = w_bytes(inout r#out, at, in scid);
     for i in 0..versions.len() {
-        let v = match versions.try_get(i) {
-            Option::Some(x) => x,
-            Option::None => 0,
-        };
+        let v = versions.try_get(i).unwrap_or(0);
         at = w_u32(inout r#out, at, v);
     }
     at
@@ -511,8 +481,5 @@ pub fn hdr_write_version_negotiation(
 
 // The `i`-th version of a Version Negotiation list at `versions`.
 pub fn hdr_vn_version(in datagram: Slice[u8], at: u64) -> u32 {
-    match datagram.try_read_u32_be(at) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    datagram.try_read_u32_be(at).unwrap_or(0)
 }

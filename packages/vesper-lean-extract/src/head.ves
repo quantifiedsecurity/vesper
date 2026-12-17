@@ -40,23 +40,41 @@ fn excluded(in builder: B, in world: World, adt: Adt) -> bool {
         || (world.box_active && spells(in builder, adt.name, in "Box"))
 }
 
-// `dependencies`/`deps`: the named types of `ty`, in preorder.
-fn deps(in types: Types, ty: u32, inout r#out: ChunkSeq[u32]) {
+// Add each named dependency once, in preorder.
+fn deps(
+    in types: Types,
+    in world: World,
+    ty: u32,
+    start: u64,
+    inout graph.{node_of, targets}: Graph
+) {
     let node = types.node(ty);
     if node.kind == TyKind::Named {
-        r#out.push(node.name);
-        for i in 0..w(node.n) {
-            deps(in types, types.arg(ty, i), inout r#out);
+        let dep_index = world.lookup(node.name);
+        if dep_index != NONE32 {
+            let target = u32_at(in graph.node_of, w(dep_index));
+            if target != 0 {
+                let to = target -% 1;
+                let mut seen = false;
+                for edge in start..graph.targets.len() {
+                    if u32_at(in graph.targets, edge) == to {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    graph.targets.push(to);
+                }
+            }
         }
-    } else if node.kind == TyKind::Tuple {
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
         for i in 0..w(node.n) {
-            deps(in types, types.arg(ty, i), inout r#out);
+            deps(in types, in world, types.arg(ty, i), start, inout graph);
         }
-    } else if node.kind == TyKind::Fn {
-        for i in 0..w(node.n) {
-            deps(in types, types.arg(ty, i), inout r#out);
-        }
-        deps(in types, node.r, inout r#out);
+    }
+    if node.kind == TyKind::Fn {
+        deps(in types, in world, node.r, start, inout graph);
     }
 }
 
@@ -74,10 +92,9 @@ pub fn graph(in builder: B, in types: Types, in world: World) -> Graph {
         if !excluded(in builder, in world, adt) {
             let node = adt_graph.adts.len();
             adt_graph.adts.push(wrapping_u32(i));
-            let ok = adt_graph.node_of.try_set(i, wrapping_u32(wrapping_add(node, 1)));
+            let ok = adt_graph.node_of.try_set(i, wrapping_u32(node +% 1));
         }
     }
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for node in 0..adt_graph.adts.len() {
         let start = adt_graph.targets.len();
         adt_graph.starts.push(start);
@@ -86,26 +103,7 @@ pub fn graph(in builder: B, in types: Types, in world: World) -> Graph {
             let variant = world.variant(add(w(adt.va), variant_index));
             for field_index in 0..w(variant.fc) {
                 let field = world.field(add(w(variant.fa), field_index));
-                names.clear();
-                deps(in types, field.ty, inout names);
-                for k in 0..names.len() {
-                    let dep_index = world.lookup(u32_at(in names, k));
-                    if dep_index != NONE32 {
-                        let target = u32_at(in adt_graph.node_of, w(dep_index));
-                        if target != 0 {
-                            let to = wrapping_sub(target, 1);
-                            let mut seen = false;
-                            for edge in start..adt_graph.targets.len() {
-                                if u32_at(in adt_graph.targets, edge) == to {
-                                    seen = true;
-                                }
-                            }
-                            if !seen {
-                                adt_graph.targets.push(to);
-                            }
-                        }
-                    }
-                }
+                deps(in types, in world, field.ty, start, inout adt_graph);
             }
         }
     }
@@ -142,14 +140,14 @@ fn root_of(in tarjan: Tarjan, node: u32) -> u64 {
     u64_at(in tarjan.root, w(node))
 }
 
-fn set_root(inout tarjan: Tarjan, node: u32, root: u64) {
+fn set_root(inout tarjan.{root}: Tarjan, node: u32, root: u64) {
     let ok = tarjan.root.try_set(w(node), root);
 }
 
 fn visit(in adt_graph: Graph, inout tarjan: Tarjan, node: u32) {
     let mut local_root = true;
     set_root(inout tarjan, node, tarjan.index);
-    tarjan.index = wrapping_add(tarjan.index, 1);
+    tarjan.index = tarjan.index +% 1;
     let edge_start = u64_at(in adt_graph.starts, w(node));
     let edge_end = u64_at(in adt_graph.starts, add(w(node), 1));
     for edge in edge_start..edge_end {
@@ -173,14 +171,14 @@ fn visit(in adt_graph: Graph, inout tarjan: Tarjan, node: u32) {
             if i == 0 {
                 break;
             }
-            let target = u32_at(in tarjan.stack, wrapping_sub(i, 1));
+            let target = u32_at(in tarjan.stack, i -% 1);
             if node_root > root_of(in tarjan, target) {
                 start = i;
                 break;
             }
             set_root(inout tarjan, target, component);
-            adjustment = wrapping_add(adjustment, 1);
-            i = wrapping_sub(i, 1);
+            adjustment = adjustment +% 1;
+            i = i -% 1;
         }
         set_root(inout tarjan, node, component);
         tarjan.stack.push(node);
@@ -191,8 +189,8 @@ fn visit(in adt_graph: Graph, inout tarjan: Tarjan, node: u32) {
         let end = tarjan.r#out.len();
         tarjan.ends.push(end);
         tarjan.stack.truncate(start);
-        tarjan.index = wrapping_sub(tarjan.index, adjustment);
-        tarjan.count = wrapping_sub(tarjan.count, 1);
+        tarjan.index = tarjan.index -% adjustment;
+        tarjan.count = tarjan.count -% 1;
     } else {
         tarjan.stack.push(node);
     }
@@ -226,7 +224,7 @@ fn recursive(in adt_graph: Graph, in tarjan: Tarjan, in world: World) -> ChunkSe
     for component in 0..tarjan.ends.len() {
         let comp_end = u64_at(in tarjan.ends, component);
         let first = u32_at(in tarjan.r#out, comp_start);
-        let cycle = wrapping_sub(comp_end, comp_start) > 1 || adt_graph.has_edge(first, first);
+        let cycle = (comp_end -% comp_start) > 1 || adt_graph.has_edge(first, first);
         if cycle {
             for k in comp_start..comp_end {
                 let node = u32_at(in tarjan.r#out, k);
@@ -240,7 +238,7 @@ fn recursive(in adt_graph: Graph, in tarjan: Tarjan, in world: World) -> ChunkSe
     rec
 }
 
-fn is_rec(in rec: ChunkSeq[bool], node: u32) -> bool {
+fn is_rec(in rec: Slice[bool], node: u32) -> bool {
     rec.try_get(w(node)).unwrap_or(false)
 }
 
@@ -249,7 +247,7 @@ fn generic_count(in world: World, adt: Adt) -> u64 {
     let mut count: u64 = 0;
     for i in 0..w(adt.gn) {
         if !world.generic(add(w(adt.ga), i)).row {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     count
@@ -405,17 +403,17 @@ pub fn instance_needs(
     needs
 }
 
-fn deriving(inout builder: B, adt: Adt, flags: u32) {
+fn deriving(inout builder.{names, words}: B, adt: Adt, flags: u32) {
     let value = adt.tile != 0 || ((flags & NEED_VALUE) != 0 && adt.vn != 0);
     let equality = (flags & NEED_EQUALITY) != 0;
     let count = builder.hole();
     let mut n: u64 = 0;
     if value {
-        n = wrapping_add(n, 1);
+        n = n +% 1;
         builder.name_fixed(in "Inhabited");
     }
     if equality {
-        n = wrapping_add(n, 1);
+        n = n +% 1;
         builder.name_fixed(in "BEq");
     }
     builder.fill(count, n);
@@ -484,7 +482,7 @@ fn getters(inout builder: B, in types: Types, in world: World, adt: Adt) -> u64 
         builder.w(D_DEF);
         builder.w(K_DEF);
         builder.name2(adt.name, field.name);
-        builder.w(wrapping_add(params, 1));
+        builder.w(params +% 1);
         generic_binders(inout builder, in world, adt, B_IMPLICIT);
         builder.w(B_EXPLICIT);
         builder.w(1);
@@ -540,10 +538,10 @@ pub fn adt_groups(
         for k in comp_start..comp_end {
             let node = u32_at(in tarjan.r#out, k);
             let adt = world.adt(u32_at(in adt_graph.adts, w(node)));
-            check_adt(inout builder, in types, in world, adt, is_rec(in rec, node));
+            check_adt(inout builder, in types, in world, adt, is_rec(in rec.as_slice(), node));
         }
         builder.w(D_MUTUAL_TYPES);
-        builder.w(wrapping_sub(comp_end, comp_start));
+        builder.w(comp_end -% comp_start);
         for k in comp_start..comp_end {
             let node = u32_at(in tarjan.r#out, k);
             let adt = world.adt(u32_at(in adt_graph.adts, w(node)));
@@ -552,17 +550,17 @@ pub fn adt_groups(
                 in types,
                 in world,
                 adt,
-                is_rec(in rec, node),
+                is_rec(in rec.as_slice(), node),
                 u32_at(in needs, w(adt.name))
             );
         }
-        count = wrapping_add(count, 1);
+        count = count +% 1;
         for k in comp_start..comp_end {
             let node = u32_at(in tarjan.r#out, k);
-            if is_rec(in rec, node) {
+            if is_rec(in rec.as_slice(), node) {
                 let adt = world.adt(u32_at(in adt_graph.adts, w(node)));
                 let getter_count = getters(inout builder, in types, in world, adt);
-                count = wrapping_add(count, getter_count);
+                count = count +% getter_count;
             }
         }
         comp_start = comp_end;
@@ -572,7 +570,7 @@ pub fn adt_groups(
 
 // `Effect_E α.. m` applied to the caller's last argument (written after).
 fn effect_app(inout builder: B, in effects: Effects, decl: Effect, class_sym: u32) {
-    let mark = builder.app(wrapping_add(w(decl.gn), 1));
+    let mark = builder.app(w(decl.gn) +% 1);
     builder.sref(class_sym);
     builder.args(mark);
     for i in 0..w(decl.gn) {
@@ -615,7 +613,7 @@ pub fn effect_classes(
         builder.w(TD_CLASS);
         let class_sym = builder.joined(in "Effect_", decl.name, in "");
         builder.name(class_sym);
-        builder.w(wrapping_add(w(decl.gn), 1));
+        builder.w(w(decl.gn) +% 1);
         for generic_index in 0..w(decl.gn) {
             builder.w(B_EXPLICIT);
             builder.w(1);
@@ -644,7 +642,7 @@ pub fn effect_classes(
             let mut results: u64 = 1;
             for param_index in 0..w(op.param_count) {
                 if effects.param(op, param_index).pass == TyPass::Inout {
-                    results = wrapping_add(results, 1);
+                    results = results +% 1;
                 }
             }
             if results > 1 {
@@ -703,7 +701,7 @@ pub fn effect_lifts(inout builder: B, in effects: Effects) -> u64 {
         builder.w(D_DEF);
         builder.w(K_ABBREV);
         builder.name(lift);
-        builder.w(wrapping_add(w(decl.gn), 5));
+        builder.w(w(decl.gn) +% 5);
         lift_binders(inout builder, in effects, decl);
         builder.binder(B_EXPLICIT, in "evidence");
         effect_app(inout builder, in effects, decl, class_sym);
@@ -716,7 +714,7 @@ pub fn effect_lifts(inout builder: B, in effects: Effects) -> u64 {
             builder.ident(op.name);
             // fun $arg0 .. k s => do let result ← Effect_E.op (self :=
             // evidence) $arg0 ..; k result s
-            builder.lambda(wrapping_add(w(op.param_count), 2));
+            builder.lambda(w(op.param_count) +% 2);
             for param_index in 0..w(op.param_count) {
                 let arg = builder.numbered(in "$arg", param_index);
                 builder.lambda_sym(arg);
@@ -728,7 +726,7 @@ pub fn effect_lifts(inout builder: B, in effects: Effects) -> u64 {
             builder.w(S_BIND);
             builder.w(P_BIND);
             builder.text(in "result");
-            let mark = builder.app(wrapping_add(w(op.param_count), 1));
+            let mark = builder.app(w(op.param_count) +% 1);
             builder.w(1);
             builder.name2(class_sym, op.name);
             builder.args(mark);
@@ -753,7 +751,7 @@ pub fn effect_lifts(inout builder: B, in effects: Effects) -> u64 {
         // instance [evidence : Effect_E α.. m] : Effect_E α.. (HandlerCPS S O m)
         builder.w(D_INSTANCE);
         builder.w(0);
-        builder.w(wrapping_add(w(decl.gn), 5));
+        builder.w(w(decl.gn) +% 5);
         lift_binders(inout builder, in effects, decl);
         builder.w(2);
         builder.w(1);
@@ -767,7 +765,7 @@ pub fn effect_lifts(inout builder: B, in effects: Effects) -> u64 {
         builder.arg();
         builder.named(in "evidence");
     }
-    wrapping_mul(effect_count, 2)
+    (effect_count *% 2)
 }
 
 // Whether `world.effects["Fail"]` is `Fail[E]` with the one op `raise`.
@@ -792,7 +790,7 @@ pub fn recursive_structs(in builder: B, in types: Types, in world: World) -> Chu
     let mut r#out: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](world.adts.len());
     r#out.resize(world.adts.len(), false);
     for node in 0..adt_graph.adts.len() {
-        if is_rec(in rec, n32(node)) {
+        if is_rec(in rec.as_slice(), n32(node)) {
             let ok = r#out.try_set(w(u32_at(in adt_graph.adts, node)), true);
         }
     }

@@ -6,6 +6,19 @@ _UNUSED = "effect E { fn e() -> i64; }\nfn pure() -> i64 eff [E] { 1 }\n"
 _SIMPLE = "fn main() -> i64 { 1 }\n"
 _BROKEN = "fn broken( {\n"
 _POLICY = "[lints.vesper]\nunused_effect_capability = \"%s\"\n"
+_WIRE_FUNCTION_LIMIT = 256
+_WIRE_STRUCT_FIELDS = 128
+_MODULE_PROBES = """
+copy struct Pair { left: u64, right: u64 }
+fn make(left: u64, right: u64) -> Pair { Pair { left: left, right: right } }
+fn read(inout p: Pair) -> u64 { p.left }
+fn update(inout p: Pair) { p.left = 1; }
+fn pure() -> u64 eff [Fail[u64]] { 1 }
+fn propagate(e: u64) -> u64 eff [Fail[u64]] {
+    let value: Result[u64, u64] = Err(e);
+    value?
+}
+"""
 _GENERATORS = [
     "failing_generator",
     "generator_division",
@@ -22,6 +35,214 @@ def _run(ctx, cli, cwd, args, code):
         fail("lint %s: expected exit %d, got %d: %s%s" % (args, code, exit_code(result.status), result.stdout, result.stderr))
     return json.decode(result.stdout) if "--json" in args else result.stdout
 
+def _effect_spans(ctx, cli, work, package):
+    # Package assembly visits lib before alpha. Source offsets put alpha
+    # first. Both searches for failing operations must use the latter order.
+    fs = ctx.std.fs
+    folder = work + "/failure-ops"
+    fs.create_dir_all(folder + "/src")
+    fs.create_dir_all(folder + "/stage2-override")
+    fs.write(folder + "/Loom.toml", package)
+    expected = {}
+    for name in ["alpha", "lib"]:
+        source = """pub fn read_%s(in x: Slice[u8], n: u64) -> u32 eff [Fail[RuntimeError]] { x.read_u32_le(n) }
+pub fn add_%s(x: u32) -> u32 eff [Fail[ArithOverflow]] { x + 1 }
+pub fn rem_%s(x: u32, y: u32) -> u32 eff [Fail[RuntimeError]] { x %% y }
+pub fn idle_%s(x: u32) -> u32 eff [Fail[ArithOverflow]] { x }
+""" % (name, name, name, name)
+        file = name + ".ves"
+        fs.write(folder + "/src/" + file, source)
+        expected[file] = source.rindex("Fail[ArithOverflow]")
+    report = _run(ctx, cli, work, ["failure-ops", "--json"], 0)
+    for entry in report["files"]:
+        name = entry["path"].rpartition("/")[2]
+        result = entry["report"]
+        unused = [d["span"]["start"] for d in result["diagnostics"] if d["code"] == "L0102"]
+        if result["status"] != "checked" or result["skipped"] or unused != [expected.pop(name)]:
+            fail("checked operations lost their failure effects in %s: %s" % (name, unused))
+    if expected:
+        fail("missing failure-effect reports for " + str(expected.keys()))
+
+def _public_view_parameters(ctx, cli, work, package):
+    # Both declarations have the same spelling in the two modules.
+    # The assembler renames them and the lint AST must retain visibility
+    # by the renamed symbol. Only the private parameter is actionable.
+    fs = ctx.std.fs
+    folder = work + "/visibility"
+    fs.create_dir_all(folder + "/src")
+    fs.write(folder + "/Loom.toml", package)
+    first = "fn first(in a: ChunkSeq[u8]) -> u64 { a.len() }\n"
+    second = "fn second(in b: ChunkSeq[u8]) -> u64 { b.len() }\n"
+    root = "pub " + first + second
+    other = first + "pub " + second
+    fs.write(folder + "/src/lib.ves", root)
+    fs.write(folder + "/src/other.ves", other)
+    report = _run(ctx, cli, work, ["visibility", "--json"], 0)
+    expected = {"lib.ves": root.index("in b:"), "other.ves": other.index("in a:")}
+    if report["status"] != "passed":
+        fail("visibility fixture failed checking: " + str(report))
+    for entry in report["files"]:
+        name = entry["path"].rpartition("/")[2]
+        spans = [item["span"]["start"] for item in entry["report"]["diagnostics"] if item["code"] == "L0613"]
+        if spans != [expected.pop(name)]:
+            fail("private view parameter lost its declaration visibility in %s: %s" % (name, spans))
+    if expected:
+        fail("visibility fixture missing reports for " + str(expected.keys()))
+
+def _foreign_continuation(ctx, cli, work, package):
+    fs = ctx.std.fs
+    folder = work + "/clock"
+    fs.create_dir_all(folder + "/src")
+    fs.copy(ctx.std.env.aspect_root_dir() + "/tests/ffi/callbacks/sys/host.vsys", folder + "/host.vsys")
+    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[Host]", "Fail"]\nvsys = ["host.vsys"]\n')
+    path = folder + "/src/lib.ves"
+    source = """
+linear effect Clock { fn now() -> u64; }
+fn read() -> u64 eff [Ffi[Host]] { Host::bumped() }
+pub fn sample() -> u64 eff [Ffi[Host]] {
+    handle Clock in {
+        Clock::now()
+    } with {
+        return value => value,
+        now(k) => k(read()),
+    }
+}
+"""
+    fs.write(path, source)
+    report = _run(ctx, cli, work, ["clock", "--json"], 0)
+    if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
+        fail("linear foreign operation in a helper lost typed coverage")
+    # An unused bounded function has no specialized body. The generic pass
+    # must still resolve the descriptor and analyze this read-only parameter.
+    bounded = """
+pub trait ClockSource {
+    fn read(in self) -> u64 eff [Ffi[Host]];
+}
+pub fn read_key[K: ClockSource](in source: K, inout extra: u64) -> u64 eff [Ffi[Host]] {
+    let _counter = Host::bumped();
+    let _n = extra;
+    source.read()
+}
+"""
+    fs.write(path, source + bounded)
+    report = _run(ctx, cli, work, ["clock", "--json"], 0)
+    file = report["files"][0]["report"]
+    spans = [d["span"]["start"] for d in file["diagnostics"] if d["code"] == "L0103"]
+    if file["status"] != "checked" or file["skipped"] or spans != [(source + bounded).index("inout extra")]:
+        fail("generic foreign call lost typed coverage: %s" % file)
+    # A helper with a second, abortive effect must still be rejected.
+    fs.write(path, source.replace("[Ffi[Host]]", "[Ffi[Host], Fail[ArithOverflow]]").replace("Host::bumped()", "Host::bumped() + 1"))
+    error = _run(ctx, cli, work, ["clock", "--json"], 1)
+    if error.get("status") != "invalid" or not any([reason in error.get("error", "") for reason in ["E0301", "type check declined or reported errors"]]):
+        fail("unchecked continuation in a foreign helper: %s" % error)
+
+def _wasi_module(ctx, cli, work, package):
+    fs = ctx.std.fs
+    folder = work + "/component"
+    fs.create_dir_all(folder + "/src-wasip2")
+    fs.create_dir_all(folder + "/src")
+    fs.write(folder + "/src/lib.ves", _BROKEN)
+    fs.copy(ctx.std.env.aspect_root_dir() + "/packages/vesper-run-host/run-host-wasip2-wasm32.vsys", folder + "/run-host-wasip2-wasm32.vsys")
+    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[RunHost]"]\nvsys = ["run-host-@OS@-@ARCH@.vsys"]\n')
+    fs.write(folder + "/src-wasip2/lib.ves", "pub fn value() -> u64 eff [Ffi[RunHost]] { RunHost::RTLD_DEFAULT }\n")
+    report = _run(ctx, cli, work, ["component", "--target", "wasm32-wasip2", "--json"], 0)
+    if report["status"] != "passed" or len(report["files"]) != 1 or not report["files"][0]["path"].endswith("/src-wasip2/lib.ves") or report["files"][0]["report"]["skipped"]:
+        fail("WASI module or descriptor was not resolved: %s" % report)
+
+def _retained_callbacks(ctx, cli, work, package):
+    fs = ctx.std.fs
+    folder = work + "/callbacks"
+    fs.create_dir_all(folder + "/src")
+    fs.copy(ctx.std.env.aspect_root_dir() + "/tests/ffi/callbacks/sys/host.vsys", folder + "/host.vsys")
+    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[Host]"]\nvsys = ["host.vsys"]\n')
+    path = folder + "/src/lib.ves"
+    entry = "pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(handler) }\n"
+    fs.write(path, "fn handler(sig: i32) { }\n" + entry)
+    report = _run(ctx, cli, work, ["callbacks", "--json"], 0)
+    if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
+        fail("retained scalar callback lost typed coverage")
+    # Even a call one edge away may access thread-affine state.
+    helper = "fn helper(sig: i32) { let b = Box::new(sig); }\n"
+    fs.write(path, helper + "fn handler(sig: i32) { helper(sig); }\n" + entry)
+    if _run(ctx, cli, work, ["callbacks", "--json"], 1)["status"] != "invalid":
+        fail("accepted a retained callback with a thread-affine callee")
+
+def _checked_calls(ctx, cli, work, package):
+    # The bound method uses Fail[u64]. The guard supplies Isa, while
+    # RuntimeError, the generic effect and the worker's Ffi must survive.
+    cases = [
+        ("methods", "", "", """
+trait Render {
+    fn render(in self) -> u64 eff [Fail[u64]];
+}
+fn use_bound[T: Render](in item: T) -> u64 eff [Fail[u64], Fail[ArithOverflow]] {
+    item.render()
+}
+linear effect Feed[T] { fn offer(sink value: T) -> (); }
+fn forward(value: u64) eff [Feed[u64]] { Feed::offer(sink value); }
+fn guarded(in data: Slice[f32]) eff [Fail[RuntimeError]] {
+    if Isa::supported[Avx2]() {
+        load(in data);
+    }
+}
+fn load(in data: Slice[f32]) eff [Isa[Avx2], Fail[RuntimeError]] {
+    let v = Vec::load[f32, 8](in data, 0);
+    let _twice = Vec::mul_add(v, v, v);
+}
+fn first(in s: Slice[u64]) -> u64 { s.try_get(0).unwrap_or(0) }
+"""),
+        ("workers", "Host", "tests/ffi/callbacks/sys/host.vsys", """
+fn worker(in data: u64, index: u64) eff [Ffi[Host]] {
+    let _x = Host::bumped();
+}
+fn schedule(in data: u64) eff [Ffi[Host]] {
+    parallel_for(in data, data, worker);
+}
+"""),
+        ("mapping", "SnapshotMem", "packages/vesper-anvil/snapshot/snapshot-linux.vsys", """
+fn inspect(in mapping: CloneMemory) -> Option[u8] {
+    mapping.data.as_slice().try_get(0)
+}
+"""),
+    ]
+    fs = ctx.std.fs
+    for name, library, descriptor, source in cases:
+        folder = work + "/" + name
+        fs.create_dir_all(folder + "/src")
+        manifest = package
+        if descriptor:
+            fs.copy(ctx.std.env.aspect_root_dir() + "/" + descriptor, folder + "/lib.vsys")
+            manifest += 'capability_ceiling = ["Ffi[%s]"]\nvsys = ["lib.vsys"]\n' % library
+        fs.write(folder + "/Loom.toml", manifest)
+        fs.write(folder + "/src/lib.ves", source)
+        batch = _run(ctx, cli, work, [name, "--json"], 0)
+        if batch["status"] != "passed" or len(batch["files"]) != 1:
+            fail("missing checked call graph for " + name)
+        report = batch["files"][0]["report"]
+        if report["status"] != "checked" or report["skipped"]:
+            fail("skipped calls in %s: %s" % (name, report["skipped"]))
+        unused = [(d["function"], d["detail"]["effect_index"]) for d in report["diagnostics"] if d["code"] == "L0102"]
+        if unused != ([("use_bound", 1)] if name == "methods" else []):
+            fail("incorrect residual effects in %s: %s" % (name, unused))
+
+def _allocation_coverage(ctx, cli, work):
+    # Each proof scans its function, including unrelated allocations.
+    # Together these functions exhaust the old file-wide million-step limit.
+    functions = 24
+    buffers = 64
+    statements = []
+    for i in range(buffers):
+        statements.append("let mut a%d = ChunkSeq::new[u64](); a%d.push(1u64);" % (i, i))
+    body = "\n".join(statements) + "\na0.len()"
+    source = "\n".join(["fn batch%d() -> u64 { %s }" % (n, body) for n in range(functions)])
+    path = "batches.ves"
+    ctx.std.fs.write(work + "/" + path, source)
+    report = _run(ctx, cli, work, [path, "--json"], 0)
+    findings = [d for d in report["diagnostics"] if d["code"] == "L0204"]
+    if report["status"] != "checked" or report["skipped"] or len(findings) != functions * buffers:
+        fail("allocation coverage dropped to %d of %d sites" % (len(findings), functions * buffers))
+    ctx.std.fs.remove_file(work + "/" + path)
+
 def _test(ctx):
     args = ctx.args.tool_args
     if len(args) != 1:
@@ -32,6 +253,7 @@ def _test(ctx):
     if compiler.endswith(".cwasm"):
         cli = [ctx.std.env.var("WASMTIME_BIN") or "wasmtime", "run", "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", compiler]
     fs = ctx.std.fs
+    _allocation_coverage(ctx, cli, work)
     for directory in ["src", "target", ".hidden", "bazel-out", "src/nested"]:
         fs.create_dir_all(work + "/" + directory)
     for directory in ["target", ".hidden", "bazel-out", "src/nested"]:
@@ -49,6 +271,15 @@ def _test(ctx):
     source = report["files"][0]["report"]
     if source["outcome"]["remaining_denied"] != 1 or source["policy"]["provenance"]["kind"] != "discovered":
         fail("missing policy evidence")
+    package = '[package]\nname = "@test/lint"\nversion = "0.1.0"\nedition = "2026"\n'
+    fs.write(work + "/Loom.toml", package + _POLICY % "deny")
+    isolated = _run(ctx, cli, work, ["a.ves", "--isolated", "--json"], 1)
+    if isolated["outcome"]["remaining_denied"] != 1 or isolated["diagnostics"][0]["code"] != "L0102":
+        fail("isolated lint lost the enclosing policy")
+    for incompatible in [["src"], ["a.ves", "--fix"], ["a.ves", "--target", "wasm32-wasip2"]]:
+        if _run(ctx, cli, work, incompatible + ["--isolated", "--json"], 1)["status"] != "invalid":
+            fail("isolated lint accepted incompatible options")
+    fs.write(work + "/Loom.toml", _POLICY % "deny")
     fs.write(work + "/config.toml", _POLICY % "allow")
     args = ["--config", "config.toml", "--json"]
     report = _run(ctx, cli, work, args, 0)
@@ -74,17 +305,82 @@ def _test(ctx):
     files = {entry["path"]: entry["report"] for entry in report["files"]}
     if report["status"] != "passed" or any([name + ".ves" not in files for name in _GENERATORS]):
         fail("generator analysis did not cover the whole package")
-    findings = files["generator_division.ves"]["diagnostics"]
-    if len(findings) != 1 or findings[0]["code"] != "L0101" or findings[0]["function"] != "_generator_frame_values::next":
-        fail("missing frame projection diagnostic")
-    if findings[0]["detail"]["read_paths"] != [["dividend"], ["divisor"], ["remainder"]]:
-        fail("wrong captures reported for the generator frame")
-    unsupported = "generator_captured_callback.ves"
-    fs.copy(fixtures + unsupported, work + "/" + unsupported)
+    generator = files["generator_division.ves"]
+    frame = {"function": "_generator_frame_values::next", "reason": "compiler-generated generator frame method"}
+    if generator["status"] != "checked" or generator["skipped"] != [frame]:
+        fail("expected full authored-body coverage and only the generated frame skip")
+    findings = sorted([(d["function"], d["code"]) for d in generator["diagnostics"]])
+    if findings != [("main", "L0623")] * 3 + [("probe", "L0623")] * 2:
+        fail("unexpected generator diagnostics: %s" % findings)
+    fs.write(work + "/region.ves", """fn inspect(in work: RegionSeq[r, u32]) -> u64 eff [r: Region, spare: Region] {
+    work.len()
+}
+fn append(inout work: RegionSeq[r, u32]) -> bool eff [r: Region] {
+    work.push(42u32);
+    true
+}
+fn main() -> u64 { 0u64 }
+""")
+    callback = "generator_captured_callback.ves"
+    fs.copy(fixtures + callback, work + "/" + callback)
+    report = _run(ctx, cli, work, ["--json"], 0)
+    files = {entry["path"]: entry["report"] for entry in report["files"]}
+    if files[callback]["status"] != "checked":
+        fail("missing captured callback analysis")
+    region = files["region.ves"]
+    if region["status"] != "checked" or region["skipped"] or len(region["diagnostics"]) != 1:
+        fail("region sequence operations must use their own capability: %s" % region)
+    unused = region["diagnostics"][0]
+    if unused["code"] != "L0102" or unused["detail"]["effect"]["label"] != "spare":
+        fail("incorrect unused region capability: %s" % unused)
+    unsupported = "invalid_generator.ves"
+    fs.write(work + "/" + unsupported, "gen fn invalid() -> u64 { yield true; }\n")
     report = _run(ctx, cli, work, ["--json"], 1)
     errors = [entry["path"] for entry in report["files"] if entry.get("error")]
     if report["status"] != "failed" or errors != [unsupported]:
         fail("unsupported generator was skipped or unrelated sources failed")
+    # Exercise the compiler path with a graph and a single module over
+    # the wire limit. Both the first and last modules need typed analysis.
+    large = work + "/large"
+    fs.create_dir_all(large + "/src")
+    fs.write(large + "/Loom.toml", package)
+    # Keep a finding on each side of multiple wire-sized function groups.
+    padding = "".join(["fn padding%d() -> u64 { 1 }\n" % i for i in range(_WIRE_FUNCTION_LIMIT * 2 + 1)])
+    fields = ", ".join(["f%d: u64" % i for i in range(_WIRE_STRUCT_FIELDS + 1)])
+    wide = "copy struct Wide { " + fields + " }\nfn set(inout p: Wide) { p.f0 = 1; }\n"
+    fs.write(large + "/src/lib.ves", wide + padding + _MODULE_PROBES)
+    # The checker assigns compact bases while the compiler masks sugar
+    # declarations in place. Include a later file to exercise the overlap.
+    sugar = "pub sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } } }\n"
+    fs.write(large + "/src/second.ves", sugar + _MODULE_PROBES)
+    # No call instantiates this bounded method. Lint must still inspect
+    # its generic body and detect the read-only parameter.
+    bounded = """
+struct Holder[K] { key: K }
+impl [K: mod copy + Eq] Holder[K] {
+    fn value(in self, inout extra: u64) -> K { let _n = extra; self.key }
+}
+"""
+    fs.write(large + "/src/third.ves", bounded + _MODULE_PROBES)
+    report = _run(ctx, cli, work, ["large", "--json"], 0)
+    if len(report["files"]) != 3:
+        fail("large lint graph lost a module")
+    for entry in report["files"]:
+        source = entry["report"]
+        codes = [d["code"] for d in source["diagnostics"]]
+        expected = ["L0101", "L0102", "L0103", "L0104", "L0104"]
+        if entry["path"].endswith("lib.ves"):
+            expected.append("L0101")
+        if entry["path"].endswith("third.ves"):
+            expected.append("L0103")
+        if source["status"] != "checked" or source["skipped"] or sorted(codes) != sorted(expected):
+            fail("incomplete typed analysis for %s: %s %s" % (entry["path"], codes, source["skipped"]))
+    _public_view_parameters(ctx, cli, work, package)
+    _effect_spans(ctx, cli, work, package)
+    _foreign_continuation(ctx, cli, work, package)
+    _wasi_module(ctx, cli, work, package)
+    _retained_callbacks(ctx, cli, work, package)
+    _checked_calls(ctx, cli, work, package)
     return 0
 
 test_package_lint = task(

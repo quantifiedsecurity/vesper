@@ -186,12 +186,12 @@ fn node_preview(
     index: u64,
     inout preview: Preview
 ) {
-    let base = wrapping_mul(index, RECORD_WORDS);
-    let kind = at(in recs, wrapping_add(base, R_KIND));
-    let start = at(in recs, wrapping_add(base, R_START));
-    let content_at = at(in recs, wrapping_add(base, R_CONTENT));
-    let end = at(in recs, wrapping_add(base, R_END));
-    let next = at(in recs, wrapping_add(base, R_NEXT));
+    let base = index *% RECORD_WORDS;
+    let kind = at(in recs, base +% R_KIND);
+    let start = at(in recs, base +% R_START);
+    let content_at = at(in recs, base +% R_CONTENT);
+    let end = at(in recs, base +% R_END);
+    let next = at(in recs, base +% R_NEXT);
     let content = input[content_at..end];
     if kind == K_INTEGER
         || kind == K_OCTET_STRING
@@ -203,84 +203,85 @@ fn node_preview(
         if content.len() > BYTES_PREVIEW {
             preview.truncated = true;
         }
-    } else if kind == K_BIT_STRING {
-        if content.len() > BIT_STRING_PREVIEW {
-            preview.truncated = true;
-        }
+    } else if (kind == K_BIT_STRING) && (content.len() > BIT_STRING_PREVIEW) {
+        preview.truncated = true;
     }
-    let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    object_start(inout r#out);
+    key(inout r#out, in "encoded_bytes", true);
+    unsigned(inout r#out, end -% start);
+    key(inout r#out, in "kind", false);
+    text(inout r#out, in kind_name(kind).as_bytes());
+    key(inout r#out, in "value", false);
     if kind == K_BOOLEAN {
-        object_start(inout value);
-        key(inout value, in "value", true);
-        boolean(inout value, byte_at(in content, 0) == DER_TRUE);
-        object_end(inout value);
+        object_start(inout r#out);
+        key(inout r#out, in "value", true);
+        boolean(inout r#out, byte_at(in content, 0) == DER_TRUE);
+        object_end(inout r#out);
     } else if kind == K_INTEGER {
-        object_start(inout value);
-        key(inout value, in "twos_complement", true);
-        bytes_preview(inout value, in content);
-        key(inout value, in "value_i64", false);
+        object_start(inout r#out);
+        key(inout r#out, in "twos_complement", true);
+        bytes_preview(inout r#out, in content);
+        key(inout r#out, in "value_i64", false);
         let mut bits: u64 = 0;
         if integer_bits(in content, inout bits) {
-            signed_text(inout value, bits);
+            signed_text(inout r#out, bits);
         } else {
-            null(inout value);
+            null(inout r#out);
         }
-        object_end(inout value);
+        object_end(inout r#out);
     } else if kind == K_BIT_STRING {
-        object_start(inout value);
-        key(inout value, in "payload", true);
-        bytes_preview(inout value, in content[1..content.len()]);
-        key(inout value, in "unused_bits", false);
-        unsigned(inout value, widen_u64(byte_at(in content, 0)));
-        object_end(inout value);
+        object_start(inout r#out);
+        key(inout r#out, in "payload", true);
+        bytes_preview(inout r#out, in content[1..content.len()]);
+        key(inout r#out, in "unused_bits", false);
+        unsigned(inout r#out, widen_u64(byte_at(in content, 0)));
+        object_end(inout r#out);
     } else if kind == K_NULL {
-        null(inout value);
+        null(inout r#out);
     } else if kind == K_SEQUENCE || kind == K_SET_OF {
-        let mut children: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut count: u64 = 0;
         let mut shown: u64 = 0;
-        let mut child = wrapping_add(index, 1);
+        let mut child = index +% 1;
+        while child < next {
+            count = count +% 1;
+            child = at(in recs, (child *% RECORD_WORDS) +% R_NEXT);
+        }
+        object_start(inout r#out);
+        key(inout r#out, in "child_count", true);
+        unsigned(inout r#out, count);
+        key(inout r#out, in "children", false);
+        array_start(inout r#out);
+        child = index +% 1;
         let mut stopped = false;
         loop {
             if child >= next {
                 break;
             }
-            count = wrapping_add(count, 1);
+
             if !stopped && shown < PREVIEW_ITEMS {
                 if preview_take(inout preview) {
-                    separator(inout children, shown == 0);
-                    node_preview(inout children, in recs, in input, child, inout preview);
-                    shown = wrapping_add(shown, 1);
+                    separator(inout r#out, shown == 0);
+                    node_preview(inout r#out, in recs, in input, child, inout preview);
+                    shown = shown +% 1;
                 } else {
                     stopped = true;
                 }
             }
-            child = at(in recs, wrapping_add(wrapping_mul(child, RECORD_WORDS), R_NEXT));
+            child = at(in recs, (child *% RECORD_WORDS) +% R_NEXT);
         }
         let truncated = shown != count;
         if truncated {
             preview.truncated = true;
         }
-        object_start(inout value);
-        key(inout value, in "child_count", true);
-        unsigned(inout value, count);
-        key(inout value, in "children", false);
-        array_start(inout value);
-        value.extend(in children.as_slice());
-        array_end(inout value);
-        key(inout value, in "truncated", false);
-        boolean(inout value, truncated);
-        object_end(inout value);
+
+        array_end(inout r#out);
+        key(inout r#out, in "truncated", false);
+        boolean(inout r#out, truncated);
+        object_end(inout r#out);
     } else {
-        bytes_preview(inout value, in content);
+        bytes_preview(inout r#out, in content);
     }
-    object_start(inout r#out);
-    key(inout r#out, in "encoded_bytes", true);
-    unsigned(inout r#out, wrapping_sub(end, start));
-    key(inout r#out, in "kind", false);
-    text(inout r#out, in kind_name(kind).as_bytes());
-    key(inout r#out, in "value", false);
-    r#out.extend(in value.as_slice());
+
     object_end(inout r#out);
 }
 
@@ -314,7 +315,7 @@ pub fn der_summary(
         },
         Option::None => (),
     }
-    let used = wrapping_sub(words.len(), 1);
+    let used = words.len() -% 1;
     let consumed = at(in words.as_slice(), used);
     if consumed != input.len() {
         let mut text_out = plain(TRAILING_BYTES);
@@ -351,15 +352,14 @@ pub fn der_summary(
     }
     let nodes = used / RECORD_WORDS;
     let mut preview = preview_new();
-    let mut projection: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    node_preview(inout projection, in all[0..used], in input, 0, inout preview);
+
     object_start(inout r#out);
     key(inout r#out, in "nodes", true);
     unsigned(inout r#out, nodes);
     key(inout r#out, in "profile", false);
     text(inout r#out, in PROFILE.as_bytes());
     key(inout r#out, in "projection", false);
-    r#out.extend(in projection.as_slice());
+    node_preview(inout r#out, in all[0..used], in input, 0, inout preview);
     key(inout r#out, in "projection_truncated", false);
     boolean(inout r#out, preview.truncated);
     key(inout r#out, in "root_set_of", false);

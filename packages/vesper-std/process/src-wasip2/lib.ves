@@ -94,10 +94,7 @@ pub linear struct ProcChild {
 // Small helpers.
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn has_byte(in s: Slice[u8], b: u8) -> bool {
@@ -111,7 +108,7 @@ fn has_byte(in s: Slice[u8], b: u8) -> bool {
 
 fn io_kind(kind: u32) -> IoError {
     IoError {
-        kind: kind,
+        kind,
         os: 0,
     }
 }
@@ -126,7 +123,7 @@ pub fn command(in program: Str) -> ProcCommand eff [Ffi[StdProcess]] {
     command_path(in program.as_bytes())
 }
 
-pub fn command_path(in program: Slice[u8]) -> ProcCommand eff [Ffi[StdProcess]] {
+pub fn command_path(in program: Slice[u8]) -> ProcCommand {
     let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
     p.extend(in program);
     let mut a: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -152,10 +149,7 @@ pub fn command_path(in program: Slice[u8]) -> ProcCommand eff [Ffi[StdProcess]] 
 
 // `command_path` whose child sees `arg0` as its program name (`argv[0]`,
 // Unix `CommandExt::arg0`; the other targets keep the program path).
-pub fn command_arg0(
-    in program: Slice[u8],
-    in arg0: Slice[u8]
-) -> ProcCommand eff [Ffi[StdProcess]] {
+pub fn command_arg0(in program: Slice[u8], in arg0: Slice[u8]) -> ProcCommand {
     let mut c = command_path(in program);
     let mut a: ChunkSeq[u8] = ChunkSeq::new[u8]();
     a.extend(in arg0);
@@ -167,11 +161,11 @@ pub fn command_arg0(
     c
 }
 
-pub fn arg(inout c: ProcCommand, in a: Str) eff [Ffi[StdProcess]] {
+pub fn arg(inout c.{args, nul}: ProcCommand, in a: Str) {
     arg_bytes(inout c, in a.as_bytes());
 }
 
-pub fn arg_bytes(inout c: ProcCommand, in a: Slice[u8]) eff [Ffi[StdProcess]] {
+pub fn arg_bytes(inout c.{args, nul}: ProcCommand, in a: Slice[u8]) {
     if has_byte(in a, 0) {
         c.nul = true;
     }
@@ -179,7 +173,12 @@ pub fn arg_bytes(inout c: ProcCommand, in a: Slice[u8]) eff [Ffi[StdProcess]] {
     c.args.push(0);
 }
 
-fn edit(inout c: ProcCommand, in key: Slice[u8], in value: Slice[u8], op: u8) {
+fn edit(
+    inout c.{key_ends, keys, nul, ops, value_ends, values}: ProcCommand,
+    in key: Slice[u8],
+    in value: Slice[u8],
+    op: u8
+) {
     if has_byte(in key, 0) || has_byte(in value, 0) {
         c.nul = true;
     }
@@ -191,23 +190,34 @@ fn edit(inout c: ProcCommand, in key: Slice[u8], in value: Slice[u8], op: u8) {
 }
 
 // Set `key` to `value` in the child's environment.
-pub fn env(inout c: ProcCommand, in key: Str, in value: Str) eff [Ffi[StdProcess]] {
+pub fn env(
+    inout c.{key_ends, keys, nul, ops, value_ends, values}: ProcCommand,
+    in key: Str,
+    in value: Str
+) {
     edit(inout c, in key.as_bytes(), in value.as_bytes(), 1);
 }
 
 // `env` with a value that need not be UTF-8 (a path the host gave).
-pub fn env_bytes(inout c: ProcCommand, in key: Str, in value: Slice[u8]) eff [Ffi[StdProcess]] {
+pub fn env_bytes(
+    inout c.{key_ends, keys, nul, ops, value_ends, values}: ProcCommand,
+    in key: Str,
+    in value: Slice[u8]
+) {
     edit(inout c, in key.as_bytes(), in value, 1);
 }
 
 // Leave `key` out of the child's environment.
-pub fn env_remove(inout c: ProcCommand, in key: Str) eff [Ffi[StdProcess]] {
+pub fn env_remove(
+    inout c.{key_ends, keys, nul, ops, value_ends, values}: ProcCommand,
+    in key: Str
+) {
     edit(inout c, in key.as_bytes(), in "".as_bytes(), 0);
 }
 
 // Start the child from an empty environment; `env` calls after this one
 // still apply.
-pub fn env_clear(inout c: ProcCommand) eff [Ffi[StdProcess]] {
+pub fn env_clear(inout c.{clear, key_ends, keys, ops, value_ends, values}: ProcCommand) {
     c.clear = true;
     c.keys.truncate(0);
     c.key_ends.truncate(0);
@@ -217,7 +227,7 @@ pub fn env_clear(inout c: ProcCommand) eff [Ffi[StdProcess]] {
 }
 
 // Run the child in directory `dir`.
-pub fn cwd(inout c: ProcCommand, in dir: Str) eff [Ffi[StdProcess]] {
+pub fn cwd(inout c.{dir, has_dir, nul}: ProcCommand, in dir: Str) {
     let d = dir.as_bytes();
     if has_byte(in d, 0) {
         c.nul = true;
@@ -230,7 +240,7 @@ pub fn cwd(inout c: ProcCommand, in dir: Str) eff [Ffi[StdProcess]] {
 // Set standard stream `stream` (`stdin_stream()` and friends) to `mode`
 // (`inherit()`, `capture()` or `null()`; stdin cannot be captured and is
 // then `null()`).
-pub fn stdio(inout c: ProcCommand, stream: u32, mode: u32) eff [Ffi[StdProcess]] {
+pub fn stdio(inout c.{stderr, stdin, stdout}: ProcCommand, stream: u32, mode: u32) {
     if stream == 0 {
         c.stdin = mode;
     } else if stream == 1 {
@@ -242,22 +252,18 @@ pub fn stdio(inout c: ProcCommand, stream: u32, mode: u32) eff [Ffi[StdProcess]]
 
 // A process group of its own for the child: nothing to set on WASI,
 // where no child starts.
-pub fn process_group(inout c: ProcCommand) eff [Ffi[StdProcess]] {
-    let _ = c.nul;
-}
+pub fn process_group(in c: ProcCommand) {}
 
 // A child without a console window: a Windows notion, nothing to set on WASI.
-pub fn hide_window(inout c: ProcCommand) eff [Ffi[StdProcess]] {
-    let _ = c.nul;
-}
+pub fn hide_window(in c: ProcCommand) {}
 
 // A cap on each captured stream: nothing to set on WASI.
-pub fn capture_limit(inout c: ProcCommand, bytes: u64) eff [Ffi[StdProcess]] {
+pub fn capture_limit(in c: ProcCommand, bytes: u64) {
     let _ = bytes;
 }
 
 // Throw a command away without running it.
-pub fn discard(sink c: ProcCommand) eff [Ffi[StdProcess]] {
+pub fn discard(sink c: ProcCommand) {
     let ProcCommand {
         program,
         args,
@@ -294,7 +300,7 @@ pub enum PipelineError {
 pub fn pipeline(sink first: ProcCommand) -> Pipeline {
     let mut stages = ChunkSeq::new[ProcCommand]();
     stages.push(sink first);
-    Pipeline { stages: stages }
+    Pipeline { stages }
 }
 
 pub fn pipe_append(inout pipeline: Pipeline, sink next: ProcCommand) {
@@ -312,7 +318,7 @@ fn pipe_command(sink previous: Pipeline, sink next: ProcCommand) -> Pipeline {
     previous
 }
 
-pub fn discard_pipeline(sink pipeline: Pipeline) eff [Ffi[StdProcess]] {
+pub fn discard_pipeline(sink pipeline: Pipeline) {
     let Pipeline { stages } = pipeline;
     let mut stages = stages;
     loop {
@@ -332,17 +338,17 @@ pub fn discard_pipeline(sink pipeline: Pipeline) eff [Ffi[StdProcess]] {
 pub fn run_checked_timeout(
     sink pipeline: Pipeline,
     timeout: Option[u64]
-) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+) -> Result[Output, PipelineError] {
     let _ = timeout;
     discard_pipeline(sink pipeline);
     Result::Err(PipelineError::PipelineSpawnFailed(0, io_kind(unsupported())))
 }
 
-pub fn run_checked(sink pipeline: Pipeline) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+pub fn run_checked(sink pipeline: Pipeline) -> Result[Output, PipelineError] {
     run_checked_timeout(sink pipeline, Option::None)
 }
 
-pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
+pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] {
     let kind = if c.nul {
         invalid_input()
     } else {
@@ -352,17 +358,14 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     Result::Err(io_kind(kind))
 }
 
-pub fn wait(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+pub fn wait(in ch: ProcChild) -> Result[ExitStatus, IoError] {
     if ch.pid <= 0 {
         return Result::Err(io_kind(invalid_input()));
     }
     Result::Err(io_kind(unsupported()))
 }
 
-pub fn wait_timeout(
-    inout ch: ProcChild,
-    millis: u64
-) -> Result[Option[ExitStatus], IoError] eff [Ffi[StdProcess]] {
+pub fn wait_timeout(in ch: ProcChild, millis: u64) -> Result[Option[ExitStatus], IoError] {
     let _ = millis;
     if ch.pid <= 0 {
         return Result::Err(io_kind(invalid_input()));
@@ -370,7 +373,7 @@ pub fn wait_timeout(
     Result::Err(io_kind(unsupported()))
 }
 
-pub fn kill_tree(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+pub fn kill_tree(in ch: ProcChild) -> Result[ExitStatus, IoError] {
     if ch.pid <= 0 {
         return Result::Err(io_kind(invalid_input()));
     }
@@ -378,20 +381,20 @@ pub fn kill_tree(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[St
 }
 
 // Whether a captured stream went past the `capture_limit`: never here.
-pub fn truncated(in ch: ProcChild) -> bool eff [Ffi[StdProcess]] {
+pub fn truncated(in ch: ProcChild) -> bool {
     let _ = ch.pid;
     false
 }
 
 // What a waited child wrote to a captured stdout (empty before `wait`, or
 // when stdout was not captured).
-pub fn stdout(in ch: ProcChild) -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
+pub fn stdout(in ch: ProcChild) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in ch.r#out.as_slice());
     r#out
 }
 
-pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
+pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in ch.err.as_slice());
     r#out
@@ -400,12 +403,12 @@ pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
 // The read end of a captured standard output while the child runs, for
 // `read_wait`, which WASI does not support (the same descriptor word as on
 // other targets).
-pub fn output_stream(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
+pub fn output_stream(in ch: ProcChild) -> u64 {
     widen_u64(wrapping_u32(ch.out_fd))
 }
 
 // The child's process id (0 once it has been waited for).
-pub fn child_id(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
+pub fn child_id(in ch: ProcChild) -> u64 {
     if ch.pid > 0 {
         widen_u64(wrapping_u32(ch.pid))
     } else {
@@ -414,7 +417,7 @@ pub fn child_id(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
 }
 
 // Release a child.
-pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
+pub fn release(sink ch: ProcChild) {
     let ProcChild {
         pid,
         out_fd,
@@ -426,7 +429,7 @@ pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
 
 // Run the command to completion: on WASI, raises Unsupported (or
 // InvalidInput for a NUL byte).
-pub fn output(sink c: ProcCommand) -> Output eff [Ffi[StdProcess], Fail[IoError]] {
+pub fn output(sink c: ProcCommand) -> Output eff [Fail[IoError]] {
     match spawn(sink c) {
         Result::Ok(ch) => {
             release(sink ch);
@@ -437,12 +440,12 @@ pub fn output(sink c: ProcCommand) -> Output eff [Ffi[StdProcess], Fail[IoError]
 }
 
 // This process's id: 0 on WASI.
-pub fn id() -> u64 eff [Ffi[StdProcess]] {
+pub fn id() -> u64 {
     0
 }
 
 // This process's standard input, for `read_wait`.
-pub fn stdin_handle() -> u64 eff [Ffi[StdProcess]] {
+pub fn stdin_handle() -> u64 {
     0
 }
 
@@ -470,29 +473,67 @@ pub fn read_wait(
 const STDOUT_HANDLE: u64 = 1;
 
 // This process's standard output, for `write_all`.
-pub fn stdout_handle() -> u64 eff [Ffi[StdProcess]] {
+pub fn stdout_handle() -> u64 {
     STDOUT_HANDLE
 }
 
 // Writing a stream by handle is not supported on WASI yet.
-pub fn write_all(_stream: u64, in _data: Slice[u8]) -> Result[u64, IoError] eff [Ffi[StdProcess]] {
+pub fn write_all(_stream: u64, in _data: Slice[u8]) -> Result[u64, IoError] {
     Result::Err(io_kind(unsupported()))
 }
 
 // This target has no writable child input stream.
-pub fn pipe_input(inout _: ProcCommand) -> bool eff [Ffi[StdProcess]] {
+pub fn pipe_input(in _: ProcCommand) -> bool {
     false
 }
 
-pub fn send_input(
-    inout _: ProcChild,
-    in _: Slice[u8],
-    _: u64
-) -> Result[u64, IoError] eff [Ffi[StdProcess]] {
+// Method calls infer the receiver borrow for this target.
+impl ProcCommand {
+    pub fn process_group(in self) {
+        process_group(in self)
+    }
+
+    pub fn hide_window(in self) {
+        hide_window(in self)
+    }
+
+    pub fn capture_limit(in self, bytes: u64) {
+        capture_limit(in self, bytes)
+    }
+
+    pub fn pipe_input(in self) -> bool {
+        pipe_input(in self)
+    }
+}
+
+pub fn send_input(in _: ProcChild, in _: Slice[u8], _: u64) -> Result[u64, IoError] {
     Result::Err(io_kind(unsupported()))
 }
 
-pub fn close_input(inout _: ProcChild) eff [Ffi[StdProcess]] {}
+pub fn close_input(in _: ProcChild) {}
+
+// Method calls infer the receiver borrow for this target.
+impl ProcChild {
+    pub fn wait(in self) -> Result[ExitStatus, IoError] {
+        wait(in self)
+    }
+
+    pub fn wait_timeout(in self, millis: u64) -> Result[Option[ExitStatus], IoError] {
+        wait_timeout(in self, millis)
+    }
+
+    pub fn kill_tree(in self) -> Result[ExitStatus, IoError] {
+        kill_tree(in self)
+    }
+
+    pub fn send_input(in self, in bytes: Slice[u8], millis: u64) -> Result[u64, IoError] {
+        send_input(in self, in bytes, millis)
+    }
+
+    pub fn close_input(in self) {
+        close_input(in self)
+    }
+}
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1000000;
 
@@ -502,7 +543,7 @@ pub fn command_status(code: u64) -> u64 eff [Ffi[StdProcess]] {
 }
 
 /// Closed streams already produce an I/O error on WASI.
-pub fn block_command_sigpipe() eff [Ffi[StdProcess], Fail[IoError]] {}
+pub fn block_command_sigpipe() {}
 
 /// Check a receipt with the kernel linked into the component, when available.
 pub fn component_receipt_verdict(
@@ -515,7 +556,7 @@ pub fn component_receipt_verdict(
 
 /// Whole seconds since the Unix epoch from the wall clock. This target does
 /// not read it yet: `None`.
-pub fn unix_seconds() -> Option[u64] eff [Ffi[StdProcess]] {
+pub fn unix_seconds() -> Option[u64] {
     Option::None
 }
 

@@ -54,7 +54,7 @@ const ITEM_EFFECT: u8 = 3;
 const ITEM_IMPL: u8 = 4;
 const ITEM_TRAIT: u8 = 5;
 
-fn u64_at(in column: ChunkSeq[u64], i: u64) -> u64 {
+fn u64_at(in column: Slice[u64], i: u64) -> u64 {
     column.try_get(i).unwrap_or(0)
 }
 
@@ -125,15 +125,19 @@ pub struct WordReader {
 
 pub fn read_word(in bytes: Slice[u8], inout reader: WordReader) -> u64 {
     let value = bytes.try_read_u64_le(reader.pos).unwrap_or(0);
-    reader.pos = wrapping_add(reader.pos, 8);
+    reader.pos = reader.pos +% 8;
     value
 }
 
-fn read_text(in bytes: Slice[u8], inout reader: WordReader, inout facts: DocFacts) -> (u64, u64) {
+fn read_text(
+    in bytes: Slice[u8],
+    inout reader: WordReader,
+    inout facts.{pool}: DocFacts
+) -> (u64, u64) {
     let text_len = read_word(in bytes, inout reader);
     let text_at = facts.pool.len();
-    facts.pool.extend(in bytes[reader.pos..wrapping_add(reader.pos, text_len)]);
-    reader.pos = wrapping_add(reader.pos, wrapping_mul(wrapping_add(text_len, 7) / 8, 8));
+    facts.pool.extend(in bytes[reader.pos..(reader.pos +% text_len)]);
+    reader.pos = reader.pos +% (((text_len +% 7) / 8) *% 8);
     (text_at, text_len)
 }
 
@@ -197,7 +201,7 @@ fn pool_eq(in facts: DocFacts, text_at: u64, text_len: u64, in name: ChunkSeq[u8
         return false;
     }
     for i in 0..text_len {
-        if u8_at(in facts.pool, wrapping_add(text_at, i)) != u8_at(in name, i) {
+        if u8_at(in facts.pool, text_at +% i) != u8_at(in name, i) {
             return false;
         }
     }
@@ -213,7 +217,12 @@ fn find(
     in name: ChunkSeq[u8]
 ) -> u64 {
     for i in 0..offsets.len() {
-        if pool_eq(in facts, u64_at(in offsets, i), u64_at(in lengths, i), in name) {
+        if pool_eq(
+            in facts,
+            u64_at(in offsets.as_slice(), i),
+            u64_at(in lengths.as_slice(), i),
+            in name
+        ) {
             return i;
         }
     }
@@ -239,37 +248,43 @@ struct Inv {
     spans_cap: u64
 }
 
-fn inv_fail(inout inventory: Inv, code: u64) -> bool {
+fn inv_fail(inout inventory.{err}: Inv, code: u64) -> bool {
     if inventory.err == ERR_NONE {
         inventory.err = code;
     }
     false
 }
 
-fn inv_work(inout inventory: Inv, n: u64) -> bool {
+fn inv_work(inout inventory.{err, work}: Inv, n: u64) -> bool {
     if n > inventory.work {
         return inv_fail(inout inventory, ERR_DOC_INVENTORY);
     }
-    inventory.work = wrapping_sub(inventory.work, n);
+    inventory.work = inventory.work -% n;
     true
 }
 
-fn inv_metadata(inout inventory: Inv, n: u64) -> bool {
+fn inv_metadata(inout inventory.{err, metadata, work}: Inv, n: u64) -> bool {
     if n > inventory.metadata {
         return inv_fail(inout inventory, ERR_DOC_INVENTORY);
     }
-    inventory.metadata = wrapping_sub(inventory.metadata, n);
+    inventory.metadata = inventory.metadata -% n;
     inv_work(inout inventory, n)
 }
 
 // `Budget::lookup`: `(entries + 1) * (key_bytes + 1)` work.
-fn inv_lookup(inout inventory: Inv, entries: u64, key: u64) -> bool {
-    inv_work(inout inventory, wrapping_mul(wrapping_add(entries, 1), wrapping_add(key, 1)))
+fn inv_lookup(inout inventory.{err, work}: Inv, entries: u64, key: u64) -> bool {
+    inv_work(inout inventory, (entries +% 1) *% (key +% 1))
 }
 
 // `Budget::reserve` of a vector of `len` values of `size` bytes whose
 // capacity is `cap`; returns the new capacity, or NOT_FOUND on failure.
-fn inv_reserve(inout inventory: Inv, len: u64, cap: u64, size: u64, limit: u64) -> u64 {
+fn inv_reserve(
+    inout inventory.{err, metadata, work}: Inv,
+    len: u64,
+    cap: u64,
+    size: u64,
+    limit: u64
+) -> u64 {
     if len >= limit {
         inv_fail(inout inventory, ERR_DOC_INVENTORY);
         return NOT_FOUND;
@@ -278,21 +293,21 @@ fn inv_reserve(inout inventory: Inv, len: u64, cap: u64, size: u64, limit: u64) 
         return cap;
     }
     let base = if cap < 2 { 2 } else { cap };
-    let mut next = wrapping_mul(base, 2);
+    let mut next = base *% 2;
     if next > limit {
         next = limit;
     }
-    if !inv_metadata(inout inventory, wrapping_mul(next, size)) {
+    if !inv_metadata(inout inventory, next *% size) {
         return NOT_FOUND;
     }
-    if !inv_work(inout inventory, wrapping_mul(len, size)) {
+    if !inv_work(inout inventory, len *% size) {
         return NOT_FOUND;
     }
     next
 }
 
 fn identifier(in name: ChunkSeq[u8]) -> bool {
-    if name.len() == 0 || !ident_start(u8_at(in name, 0)) {
+    if name.is_empty() || !ident_start(u8_at(in name, 0)) {
         return false;
     }
     for i in 1..name.len() {
@@ -312,8 +327,8 @@ fn is_self(in name: ChunkSeq[u8]) -> bool {
 }
 
 // `Inventory::local_name`.
-fn local_name(inout inventory: Inv, in name: ChunkSeq[u8], inout ok: bool) -> bool {
-    if !inv_work(inout inventory, wrapping_add(name.len(), 1)) {
+fn local_name(inout inventory.{err, work}: Inv, in name: ChunkSeq[u8], inout ok: bool) -> bool {
+    if !inv_work(inout inventory, name.len() +% 1) {
         return false;
     }
     ok = !is_self(in name) && identifier(in name);
@@ -328,21 +343,21 @@ fn name_text(in index: Ix, sym: u32) -> ChunkSeq[u8] {
 
 // `Inventory::path`: `owner::name` (or `name`) into `out`.
 fn inv_path(
-    inout inventory: Inv,
+    inout inventory.{err, metadata, work}: Inv,
     in owner: ChunkSeq[u8],
     has_owner: bool,
     in name: ChunkSeq[u8],
     inout r#out: ChunkSeq[u8]
 ) -> bool {
-    if !inv_work(inout inventory, wrapping_add(name.len(), 1)) {
+    if !inv_work(inout inventory, name.len() +% 1) {
         return false;
     }
     let mut bytes = name.len();
     if has_owner {
-        if !inv_work(inout inventory, wrapping_add(owner.len(), 1)) {
+        if !inv_work(inout inventory, owner.len() +% 1) {
             return false;
         }
-        bytes = wrapping_add(wrapping_add(owner.len(), 2), name.len());
+        bytes = (owner.len() +% 2) +% name.len();
     }
     if bytes > L_MAX_PATH_BYTES {
         return inv_fail(inout inventory, ERR_DOC_INVENTORY);
@@ -363,7 +378,7 @@ fn inv_path(
 // `Inventory::selection`: the first identifier token inside `s..e`
 // spelling `name`.
 fn selection(
-    inout inventory: Inv,
+    inout inventory.{err, work}: Inv,
     in index: Ix,
     s: u64,
     e: u64,
@@ -378,7 +393,7 @@ fn selection(
         return inv_fail(inout inventory, ERR_INVALID_SPAN);
     }
     let token_count = index.tokens.kind.len();
-    if !inv_work(inout inventory, wrapping_mul(token_count, 2)) {
+    if !inv_work(inout inventory, token_count *% 2) {
         return false;
     }
     let begin = first_from(in index, s);
@@ -396,16 +411,13 @@ fn selection(
         if kind == TK_LOWER || kind == TK_UPPER || kind == TK_SELF {
             let tok_start = token_start(in index, i);
             let tok_end = token_end(in index.tokens, i);
-            if !inv_work(
-                inout inventory,
-                wrapping_add(wrapping_sub(tok_end, tok_start), name.len())
-            ) {
+            if !inv_work(inout inventory, (tok_end -% tok_start) +% name.len()) {
                 return false;
             }
-            if wrapping_sub(tok_end, tok_start) == name.len() {
+            if (tok_end -% tok_start) == name.len() {
                 let mut same = true;
                 for j in 0..name.len() {
-                    if byte(in bytes, wrapping_add(tok_start, j)) != u8_at(in name, j) {
+                    if byte(in bytes, tok_start +% j) != u8_at(in name, j) {
                         same = false;
                         break;
                     }
@@ -417,7 +429,7 @@ fn selection(
                 }
             }
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     inv_fail(inout inventory, ERR_INVALID_SPAN)
 }
@@ -429,9 +441,9 @@ fn first_from(in index: Ix, at: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if token_start(in index, mid) < at {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -446,9 +458,9 @@ fn ending_by(in index: Ix, at: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if token_end(in index.tokens, mid) <= at {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -534,7 +546,9 @@ fn inv_function(
     if i == NOT_FOUND {
         return inv_fail(inout inventory, ERR_INVALID_SPAN);
     }
-    if u64_at(in facts.fn_start, i) != w(node.start) || u64_at(in facts.fn_end, i) != w(node.end) {
+    if u64_at(in facts.fn_start.as_slice(), i) != w(node.start)
+        || u64_at(in facts.fn_end.as_slice(), i) != w(node.end)
+    {
         return inv_fail(inout inventory, ERR_INVALID_SPAN);
     }
     if !inv_lookup(inout inventory, facts.gen_name_at.len(), path.len()) {
@@ -588,8 +602,8 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
             }
             let i = find(in facts, in facts.adt_name_at, in facts.adt_name_len, in name);
             if i == NOT_FOUND
-                || u64_at(in facts.adt_start, i) != w(adt.start)
-                || u64_at(in facts.adt_end, i) != w(adt.end)
+                || u64_at(in facts.adt_start.as_slice(), i) != w(adt.start)
+                || u64_at(in facts.adt_end.as_slice(), i) != w(adt.end)
             {
                 return inv_fail(inout inventory, ERR_INVALID_SPAN);
             }
@@ -625,8 +639,8 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
             if i == NOT_FOUND {
                 return inv_fail(inout inventory, ERR_INVALID_SPAN);
             }
-            if u64_at(in facts.eff_start, i) != w(eff_decl.start)
-                || u64_at(in facts.eff_end, i) != w(eff_decl.end)
+            if u64_at(in facts.eff_start.as_slice(), i) != w(eff_decl.start)
+                || u64_at(in facts.eff_end.as_slice(), i) != w(eff_decl.end)
             {
                 return inv_fail(inout inventory, ERR_INVALID_SPAN);
             }
@@ -645,8 +659,8 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
             ) {
                 return false;
             }
-            let op_start = u64_at(in facts.eff_op_start, i);
-            let op_count = u64_at(in facts.eff_op_count, i);
+            let op_start = u64_at(in facts.eff_op_start.as_slice(), i);
+            let op_count = u64_at(in facts.eff_op_count.as_slice(), i);
             for j in 0..list_len(in index.ast, eff_decl.ops) {
                 if !inv_work(inout inventory, 1) {
                     return false;
@@ -661,22 +675,19 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
                 }
                 let mut matched = false;
                 for op_index in 0..op_count {
-                    let op_row = wrapping_add(op_start, op_index);
-                    let op_name_len = u64_at(in facts.op_name_len, op_row);
-                    if !inv_work(
-                        inout inventory,
-                        wrapping_add(wrapping_add(op_name_len, op_name.len()), 1)
-                    ) {
+                    let op_row = op_start +% op_index;
+                    let op_name_len = u64_at(in facts.op_name_len.as_slice(), op_row);
+                    if !inv_work(inout inventory, (op_name_len +% op_name.len()) +% 1) {
                         return false;
                     }
                     if pool_eq(
                         in facts,
-                        u64_at(in facts.op_name_at, op_row),
+                        u64_at(in facts.op_name_at.as_slice(), op_row),
                         op_name_len,
                         in op_name
                     )
-                        && u64_at(in facts.op_start, op_row) == w(op.start)
-                        && u64_at(in facts.op_end, op_row) == w(op.end)
+                        && u64_at(in facts.op_start.as_slice(), op_row) == w(op.start)
+                        && u64_at(in facts.op_end.as_slice(), op_row) == w(op.end)
                     {
                         matched = true;
                     }
@@ -706,7 +717,7 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
             let ty = type_node(in index, impl_node.ty);
             if ty.kind == TYPE_NAMED {
                 let owner = name_text(in index, ty.a);
-                if owner.len() != 0 {
+                if !owner.is_empty() {
                     for j in 0..list_len(in index.ast, impl_node.methods) {
                         if !inv_work(inout inventory, 1) {
                             return false;
@@ -736,14 +747,16 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
             }
             let mut known = false;
             for j in 0..facts.trait_name_at.len() {
-                let trait_name_len = u64_at(in facts.trait_name_len, j);
-                if !inv_work(
-                    inout inventory,
-                    wrapping_add(wrapping_add(trait_name_len, name.len()), 1)
-                ) {
+                let trait_name_len = u64_at(in facts.trait_name_len.as_slice(), j);
+                if !inv_work(inout inventory, (trait_name_len +% name.len()) +% 1) {
                     return false;
                 }
-                if pool_eq(in facts, u64_at(in facts.trait_name_at, j), trait_name_len, in name) {
+                if pool_eq(
+                    in facts,
+                    u64_at(in facts.trait_name_at.as_slice(), j),
+                    trait_name_len,
+                    in name
+                ) {
                     known = true;
                 }
             }
@@ -772,7 +785,7 @@ fn collect(inout inventory: Inv, in index: Ix, in facts: DocFacts) -> bool {
 
 // ------------------------------------------------------------ source facts
 
-fn facts_text(inout facts: DocFacts, in name: ChunkSeq[u8]) -> (u64, u64) {
+fn facts_text(inout facts.{pool}: DocFacts, in name: ChunkSeq[u8]) -> (u64, u64) {
     let at = facts.pool.len();
     facts.pool.extend(in name.as_slice());
     (at, name.len())
@@ -780,7 +793,7 @@ fn facts_text(inout facts: DocFacts, in name: ChunkSeq[u8]) -> (u64, u64) {
 
 // A function of the world under its path (`name`, or `Owner::name`).
 fn facts_function(
-    inout facts: DocFacts,
+    inout facts.{fn_end, fn_name_at, fn_name_len, fn_start, pool}: DocFacts,
     in name: ChunkSeq[u8],
     in owner: ChunkSeq[u8],
     has_owner: bool,
@@ -849,7 +862,7 @@ pub fn facts_from_source(in index: Ix) -> DocFacts {
             let ty = type_node(in index, impl_node.ty);
             if ty.kind == TYPE_NAMED {
                 let owner = name_text(in index, ty.a);
-                if owner.len() != 0 {
+                if !owner.is_empty() {
                     for j in 0..list_len(in index.ast, impl_node.methods) {
                         let node = fn_at(in index.ast, list_at(in index.ast, impl_node.methods, j));
                         let name = name_text(in index, node.name);
@@ -909,13 +922,13 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
         return 0;
     }
     let bytes = index.src.as_bytes();
-    let comment_len = wrapping_sub(tok_end, tok_start);
+    let comment_len = tok_end -% tok_start;
     let is_doc = comment_len >= 3
         && byte(in bytes, tok_start) == 47
-        && byte(in bytes, wrapping_add(tok_start, 1)) == 47
-        && (byte(in bytes, wrapping_add(tok_start, 2)) == 33
-            || (byte(in bytes, wrapping_add(tok_start, 2)) == 47
-                && !(comment_len >= 4 && byte(in bytes, wrapping_add(tok_start, 3)) == 47)));
+        && byte(in bytes, tok_start +% 1) == 47
+        && (byte(in bytes, tok_start +% 2) == 33
+            || (byte(in bytes, tok_start +% 2) == 47
+                && !(comment_len >= 4 && byte(in bytes, tok_start +% 3) == 47)));
     if !is_doc {
         return 0;
     }
@@ -947,7 +960,9 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
     }
     let mut ref_index = NOT_FOUND;
     for j in 0..link.ref_start.len() {
-        if u64_at(in link.ref_start, j) <= at && at < u64_at(in link.ref_end, j) {
+        if u64_at(in link.ref_start.as_slice(), j) <= at
+            && at < u64_at(in link.ref_end.as_slice(), j)
+        {
             ref_index = j;
             break;
         }
@@ -955,23 +970,23 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
     if ref_index == NOT_FOUND {
         return 0;
     }
-    let target = u64_at(in link.ref_target, ref_index);
-    let target_at = u64_at(in link.path_at, target);
-    let target_len = u64_at(in link.path_len, target);
+    let target = u64_at(in link.ref_target.as_slice(), ref_index);
+    let target_at = u64_at(in link.path_at.as_slice(), target);
+    let target_len = u64_at(in link.path_len.as_slice(), target);
     let target_kind = u8_at(in link.target_kind, target);
     let mut selected: u64 = 0;
     for j in 0..inventory.path_at.len() {
-        let entry_len = u64_at(in inventory.path_len, j);
-        if !inv_work(inout inventory, wrapping_add(wrapping_add(entry_len, target_len), 1)) {
+        let entry_len = u64_at(in inventory.path_len.as_slice(), j);
+        if !inv_work(inout inventory, (entry_len +% target_len) +% 1) {
             err = inventory.err;
             return NOT_FOUND;
         }
         if entry_len == target_len && u8_at(in inventory.target_kind, j) == target_kind {
-            let entry_at = u64_at(in inventory.path_at, j);
+            let entry_at = u64_at(in inventory.path_at.as_slice(), j);
             let mut same = true;
             for offset in 0..target_len {
-                if u8_at(in inventory.paths, wrapping_add(entry_at, offset))
-                    != u8_at(in link.paths, wrapping_add(target_at, offset))
+                if u8_at(in inventory.paths, entry_at +% offset)
+                    != u8_at(in link.paths, target_at +% offset)
                 {
                     same = false;
                     break;
@@ -982,11 +997,12 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
                     err = ERR_INVALID_SPAN;
                     return NOT_FOUND;
                 }
-                selected = wrapping_add(
-                    wrapping_shl_u64(u64_at(in inventory.target_sel_start, j), 32)
-                        | u64_at(in inventory.target_sel_end, j),
-                    1
-                );
+                selected = (wrapping_shl_u64(
+                    u64_at(in inventory.target_sel_start.as_slice(), j),
+                    32
+                )
+                    | u64_at(in inventory.target_sel_end.as_slice(), j))
+                    +% 1;
             }
         }
     }

@@ -38,7 +38,7 @@ pub copy struct Place {
 }
 
 pub fn root_place(param: u32) -> Place {
-    Place { param: param, copied: false, start: 0, end: 0 }
+    Place { param, copied: false, start: 0, end: 0 }
 }
 
 pub fn no_place() -> Place {
@@ -81,40 +81,51 @@ pub fn empty_flow() -> Flow {
     }
 }
 
-pub fn project(inout g: Flow, p: Place, in suffix: Slice[u8]) -> Place {
-    if p.param == none() || suffix.len() == 0 {
+pub fn project(
+    inout g.{failed, paths, projected_copy}: Flow,
+    p: Place,
+    in suffix: Slice[u8]
+) -> Place {
+    if p.param == none() || suffix.is_empty() {
         return p;
     }
     if p.copied {
         g.projected_copy = true;
     }
     let start = g.paths.len();
-    let mut joined = ChunkSeq::new[u8]();
-    if p.start != p.end {
-        joined.extend(in g.paths[p.start..p.end]);
-        joined.push(DOT);
-    }
-    joined.extend(in suffix);
-    if joined.len() > MAX_PATH_BYTES || start > MAX_FLOW_WORK {
+    let prefix = if p.start == p.end {
+        0
+    } else {
+        p.end -% p.start +% 1
+    };
+    if prefix +% suffix.len() > MAX_PATH_BYTES || start > MAX_FLOW_WORK {
         g.failed = true;
         return no_place();
     }
-    g.paths.extend(in joined.as_slice());
-    Place { param: p.param, copied: p.copied, start: start, end: g.paths.len() }
+    if prefix != 0 {
+        for i in p.start..p.end {
+            let byte = g.paths.try_get(i).unwrap_or(0);
+            g.paths.push(byte);
+        }
+        g.paths.push(DOT);
+    }
+    g.paths.extend(in suffix);
+
+    Place { param: p.param, copied: p.copied, start, end: g.paths.len() }
 }
 
-pub fn edge(inout g: Flow, formal: u32, actual: Place) {
-    g.edges.push(Edge { formal: formal, actual: actual });
+pub fn edge(inout g.{edges}: Flow, formal: u32, actual: Place) {
+    g.edges.push(Edge { formal, actual });
 }
 
-pub fn record(inout g: Flow, p: Place, access: u8) {
+pub fn record(inout g.{facts, failed, pending, work, paths}: Flow, p: Place, access: u8) {
     if p.param == none() || g.failed {
         return;
     }
     // Mutating the local copy does not write the original parameter.
     let use_kind = if p.copied { ACCESS_READ } else { access };
     let f = Fact { place: p, access: use_kind };
-    g.work = wrapping_add(g.work, g.facts.len());
+    g.work = g.work +% g.facts.len();
     if g.work > MAX_FLOW_WORK || g.facts.len() >= MAX_FACTS {
         g.failed = true;
         return;
@@ -135,10 +146,10 @@ pub fn record(inout g: Flow, p: Place, access: u8) {
     g.pending.push(f);
 }
 
-pub fn solve(inout g: Flow) -> bool {
-    while g.pending.len() != 0 && !g.failed {
+pub fn solve(inout g.{facts, failed, paths, pending, projected_copy, work, edges}: Flow) -> bool {
+    while(!g.pending.is_empty()) && !g.failed {
         let fact = g.pending.pop().unwrap_or(Fact { place: no_place(), access: ACCESS_NONE });
-        g.work = wrapping_add(g.work, g.edges.len());
+        g.work = g.work +% g.edges.len();
         if g.work > MAX_FLOW_WORK {
             return false;
         }
@@ -156,7 +167,7 @@ pub fn solve(inout g: Flow) -> bool {
 }
 
 fn prefix(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    x.len() == 0
+    x.is_empty()
         || (x.len() <= y.len()
             && (x.len() == y.len() || y.try_get(x.len()).unwrap_or(0) == DOT)
             && bytes_equal(in x, in y[0..x.len()]))
@@ -228,7 +239,7 @@ pub fn put_uses(inout o: ChunkSeq[u8], in g: Flow, in a: Ast, param: u32, projec
         let mut at = ordered.len();
         ordered.push(f);
         while at > 0 {
-            let prev = ordered.try_get(wrapping_sub(at, 1)).unwrap_or(empty);
+            let prev = ordered.try_get(at -% 1).unwrap_or(empty);
             if !bytes_less(
                 in g.paths[f.place.start..f.place.end],
                 in g.paths[prev.place.start..prev.place.end]
@@ -236,7 +247,7 @@ pub fn put_uses(inout o: ChunkSeq[u8], in g: Flow, in a: Ast, param: u32, projec
                 break;
             }
             let _ = ordered.try_set(at, prev);
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
         }
         let _ = ordered.try_set(at, f);
     }

@@ -16,6 +16,7 @@ const NONE32: u32 = 4294967295;
 // (`module::DATA_START`).
 pub const DATA_START: u64 = 16;
 const DATA_ALIGN: u64 = 8;
+const STATIC_WORD_BYTES: u64 = 8;
 pub const PAGE_BYTES: u64 = 65536;
 // The cell stack: static memory between the data and the heap that holds the
 // cells of `inout` call arguments. Each call pushes its cells and pops them
@@ -78,14 +79,14 @@ const WORKER_SLABS_SHARE_BITS: u32 = 2;
 const PAGE_SHIFT: u32 = 16;
 
 pub fn worker_slab_bytes(max_pages: u64, workers: u64) -> u64 {
-    let mut share = wrapping_shr_u64(wrapping_mul(max_pages, PAGE_BYTES), WORKER_SLABS_SHARE_BITS);
+    let mut share = wrapping_shr_u64(max_pages *% PAGE_BYTES, WORKER_SLABS_SHARE_BITS);
     // Divide by the workers, rounded up to a power of two.
     let mut k: u64 = 1;
     loop {
         if k >= workers {
             break;
         }
-        k = wrapping_mul(k, 2);
+        k = k *% 2;
         share = wrapping_shr_u64(share, 1);
     }
     let bytes = if share < WORKER_SLAB_MIN_BYTES {
@@ -240,7 +241,7 @@ pub fn builder_new() -> Builder {
     }
 }
 
-fn val_at(in vals: ChunkSeq[ValTy], i: u64) -> ValTy {
+fn val_at(in vals: Slice[ValTy], i: u64) -> ValTy {
     match vals.try_get(i) {
         Option::Some(val) => val,
         Option::None => vt(0),
@@ -259,7 +260,7 @@ fn copy_range(inout r#out: ChunkSeq[u8], in src: ChunkSeq[u8], start: u64, n: u6
         r#out.extend(in src.as_slice());
         return;
     }
-    r#out.extend(in src[start..wrapping_add(start, n)]);
+    r#out.extend(in src[start..(start +% n)]);
 }
 
 // Header of an active data segment of memory 0. Keep it separate so the
@@ -307,8 +308,8 @@ impl Builder {
                 let mut same = true;
                 for j in 0..def.pn {
                     if !same_val(
-                        val_at(in self.vals, wrapping_add(def.p0, j)),
-                        val_at(in params, j)
+                        val_at(in self.vals.as_slice(), def.p0 +% j),
+                        val_at(in params.as_slice(), j)
                     ) {
                         same = false;
                         break;
@@ -316,8 +317,11 @@ impl Builder {
                 }
                 if same {
                     for j in 0..def.result_count {
-                        let val_index = wrapping_add(wrapping_add(def.p0, def.pn), j);
-                        if !same_val(val_at(in self.vals, val_index), val_at(in results, j)) {
+                        let val_index = (def.p0 +% def.pn) +% j;
+                        if !same_val(
+                            val_at(in self.vals.as_slice(), val_index),
+                            val_at(in results.as_slice(), j)
+                        ) {
                             same = false;
                             break;
                         }
@@ -330,10 +334,10 @@ impl Builder {
         }
         let first_val = self.vals.len();
         for j in 0..params.len() {
-            self.vals.push(val_at(in params, j));
+            self.vals.push(val_at(in params.as_slice(), j));
         }
         for j in 0..results.len() {
-            self.vals.push(val_at(in results, j));
+            self.vals.push(val_at(in results.as_slice(), j));
         }
         let i = self.types.len();
         self.types.push(TypeDef {
@@ -373,13 +377,13 @@ impl Builder {
             }
         }
         let i = self.types.len();
-        self.types.push(TypeDef { kind: TD_CONT, p0: 0, pn: 0, result_count: 0, func: func });
+        self.types.push(TypeDef { kind: TD_CONT, p0: 0, pn: 0, result_count: 0, func });
         wrapping_u32(i)
     }
 
-    pub fn declare_typed(inout self, ty: u32) -> u32 {
-        self.funcs.push(FuncRow { ty: ty, body_start: 0, body_len: 0, defined: false });
-        wrapping_u32(wrapping_sub(wrapping_add(self.imports.len(), self.funcs.len()), 1))
+    pub fn declare_typed(inout self.{funcs, imports}, ty: u32) -> u32 {
+        self.funcs.push(FuncRow { ty, body_start: 0, body_len: 0, defined: false });
+        wrapping_u32((self.imports.len() +% self.funcs.len()) -% 1)
     }
 
     pub fn declare(inout self, in params: ChunkSeq[ValTy], in results: ChunkSeq[ValTy]) -> u32 {
@@ -393,7 +397,7 @@ impl Builder {
         self.declare_typed(ty)
     }
 
-    fn put_text(inout self, in bytes: Slice[u8]) -> u64 {
+    fn put_text(inout self.{text}, in bytes: Slice[u8]) -> u64 {
         let start = self.text.len();
         self.text.extend(in bytes);
         start
@@ -407,7 +411,7 @@ impl Builder {
         in params: ChunkSeq[ValTy],
         in results: ChunkSeq[ValTy]
     ) -> u32 eff [Fail[WErr]] {
-        if self.funcs.len() != 0 {
+        if !self.funcs.is_empty() {
             Fail::raise(werr(K_INVALID, 0, 1));
         }
         let ty = self.func_type(in params, in results);
@@ -418,9 +422,9 @@ impl Builder {
             module_len: module.len(),
             name_start: name_at,
             name_len: name.len(),
-            ty: ty
+            ty
         });
-        wrapping_u32(wrapping_sub(self.imports.len(), 1))
+        wrapping_u32(self.imports.len() -% 1)
     }
 
     pub fn import_count(in self) -> u64 {
@@ -428,7 +432,7 @@ impl Builder {
     }
 
     pub fn define(inout self, index: u32, in body: ChunkSeq[u8]) {
-        let i = wrapping_sub(widen_u64(index), self.imports.len());
+        let i = widen_u64(index) -% self.imports.len();
         let old_row = self.func_row(i);
         let body_at = self.bodies.len();
         // Stage 2 defines functions in its bounded permanent arena.
@@ -445,38 +449,59 @@ impl Builder {
     }
 
     pub fn function_count(in self) -> u64 {
-        wrapping_add(self.imports.len(), self.funcs.len())
+        self.imports.len() +% self.funcs.len()
     }
 
     // Append 8-byte-aligned static bytes; returns their address.
-    pub fn data(inout self, in bytes: ChunkSeq[u8]) -> u64 {
+    pub fn data(inout self.{data, data_start, gap}, in bytes: ChunkSeq[u8]) -> u64 {
         self.align_data();
         let addr = self.packed_data(in bytes);
         self.align_data();
         addr
     }
 
+    // Reserve a zero-initialized aggregate in final storage. Return its
+    // address and the backing byte offset (which excludes the heap gap).
+    pub fn data_words(inout self.{data, data_start, gap}, count: u64) -> (u64, u64) {
+        if count == 0 {
+            return (0, 0);
+        }
+        self.align_data();
+        let addr = self.packed_data_address();
+        let start = self.data.len();
+        self.data.resize(start +% count *% STATIC_WORD_BYTES, 0);
+        (addr, start)
+    }
+
+    pub fn set_data_word(inout self.{data}, start: u64, index: u64, value: u64) {
+        let _ = self.data.try_write_u64_le(start +% index *% STATIC_WORD_BYTES, value);
+    }
+
+    pub fn packed_data_address(in self.{data, data_start, gap}) -> u64 {
+        (self.data_start +% self.data.len()) +% self.gap
+    }
+
     // Append static string bytes. Wasm's ordinary loads allow unaligned addresses.
-    pub fn packed_data(inout self, in bytes: ChunkSeq[u8]) -> u64 {
-        let addr = wrapping_add(wrapping_add(self.data_start, self.data.len()), self.gap);
+    pub fn packed_data(inout self.{data, data_start, gap}, in bytes: ChunkSeq[u8]) -> u64 {
+        let addr = self.packed_data_address();
         append(inout self.data, in bytes);
         addr
     }
 
-    fn align_data(inout self) {
+    fn align_data(inout self.{data}) {
         let end = aligned_data_len(self.data.len());
         for _ in self.data.len()..end {
             self.data.push(0);
         }
     }
 
-    pub fn set_heap_global(inout self, heap_global: u32) {
+    pub fn set_heap_global(inout self.{heap_global}, heap_global: u32) {
         self.heap_global = heap_global;
     }
 
     // The end of the data and the gap: the cell stack's base.
     fn data_end(in self) -> u64 {
-        wrapping_add(wrapping_add(self.data_start, aligned_data_len(self.data.len())), self.gap)
+        (self.data_start +% aligned_data_len(self.data.len())) +% self.gap
     }
 
     // Makes the module a threaded one with `workers` worker threads.
@@ -496,7 +521,7 @@ impl Builder {
     // Whether `finish` adds the start function that copies the passive data
     // in (a threaded module with static data).
     fn has_start(in self) -> bool {
-        self.is_threaded() && self.data.len() != 0
+        self.is_threaded() && !self.data.is_empty()
     }
 
     // The type of the start function: the first `() -> ()`.
@@ -517,7 +542,7 @@ impl Builder {
 
     // The address of the first worker slab.
     pub fn slab_base(in self, max_pages: u64) -> u64 {
-        wrapping_add(self.data_end(), self.cell_stack_bytes(max_pages))
+        self.data_end() +% self.cell_stack_bytes(max_pages)
     }
 
     // The data segments `finish` writes: the bytes before the gap and,
@@ -551,9 +576,9 @@ impl Builder {
         code.i32_const(wrapping_i64(first_len));
         code.memory_init(0);
         if self.gap != 0 {
-            code.addr_const(wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap));
+            code.addr_const((self.data_start +% self.gap_at) +% self.gap);
             code.i32_const(0);
-            code.i32_const(wrapping_i64(wrapping_sub(self.data.len(), first_len)));
+            code.i32_const(wrapping_i64(self.data.len() -% first_len));
             code.memory_init(1);
         }
         code.addr_const(wrapping_u64(CTL_INIT_STATE));
@@ -589,15 +614,14 @@ impl Builder {
     // The memory's initial pages: those the data, cell stack, slabs and
     // the start of the heap need, at least one.
     fn min_pages(in self, max_pages: u64) -> u64 {
-        let pages = wrapping_add(self.heap_start(max_pages), wrapping_sub(PAGE_BYTES, 1))
-            / PAGE_BYTES;
+        let pages = (self.heap_start(max_pages) +% (PAGE_BYTES -% 1)) / PAGE_BYTES;
         if pages == 0 { 1 } else { pages }
     }
 
     // The cell stack's bytes under a memory of `max_pages` pages: all of
     // `CELL_STACK_BYTES` unless that is over a sixteenth of it.
     fn cell_stack_bytes(in self, max_pages: u64) -> u64 {
-        let share = wrapping_shr_u64(wrapping_mul(max_pages, PAGE_BYTES), CELL_STACK_SHARE_BITS);
+        let share = wrapping_shr_u64(max_pages *% PAGE_BYTES, CELL_STACK_SHARE_BITS);
         let bytes = if share < CELL_STACK_BYTES {
             share
         } else {
@@ -610,10 +634,7 @@ impl Builder {
         if self.heap_global == NONE32 {
             return self.data_end();
         }
-        wrapping_add(
-            self.slab_base(max_pages),
-            wrapping_mul(self.workers, worker_slab_bytes(max_pages, self.workers))
-        )
+        (self.slab_base(max_pages) +% (self.workers *% worker_slab_bytes(max_pages, self.workers)))
     }
 
     // Reserve `bytes` (a multiple of 8) of zeroed static memory after the
@@ -628,25 +649,25 @@ impl Builder {
     }
 
     // A mutable `i64` global with the given initial value.
-    pub fn global(inout self, init: i64) -> u32 {
-        self.globals.push(Global { ty: VT_I64, init: init });
-        wrapping_u32(wrapping_sub(self.globals.len(), 1))
+    pub fn global(inout self.{globals}, init: i64) -> u32 {
+        self.globals.push(Global { ty: VT_I64, init });
+        wrapping_u32(self.globals.len() -% 1)
     }
 
     // An internal address uses the heap's native pointer width.
-    pub fn address_global(inout self, wide: bool) -> u32 {
+    pub fn address_global(inout self.{globals}, wide: bool) -> u32 {
         self.globals.push(Global { ty: if wide { VT_I64 } else { VT_I32 }, init: 0 });
-        wrapping_u32(wrapping_sub(self.globals.len(), 1))
+        wrapping_u32(self.globals.len() -% 1)
     }
 
     // Place `func` in the function table and return its slot.
-    pub fn table_slot(inout self, func: u32) -> u32 {
+    pub fn table_slot(inout self.{table}, func: u32) -> u32 {
         self.table.push(func);
-        wrapping_u32(wrapping_sub(self.table.len(), 1))
+        wrapping_u32(self.table.len() -% 1)
     }
 
     // Declare `func` as a `ref.func` target.
-    pub fn declare_ref(inout self, func: u32) {
+    pub fn declare_ref(inout self.{declared}, func: u32) {
         for i in 0..self.declared.len() {
             match self.declared.try_get(i) {
                 Option::Some(entry) => {
@@ -660,12 +681,12 @@ impl Builder {
         self.declared.push(func);
     }
 
-    pub fn tag(inout self, func_type: u32) -> u32 {
+    pub fn tag(inout self.{tags}, func_type: u32) -> u32 {
         self.tags.push(func_type);
-        wrapping_u32(wrapping_sub(self.tags.len(), 1))
+        wrapping_u32(self.tags.len() -% 1)
     }
 
-    pub fn export_func(inout self, in name: Slice[u8], func: u32) {
+    pub fn export_func(inout self.{exports, text}, in name: Slice[u8], func: u32) {
         let name_at = self.put_text(in name);
         self.exports.push(ExportRow {
             name_start: name_at,
@@ -676,7 +697,11 @@ impl Builder {
     }
 
     // The module's bytes (`Builder::finish`).
-    pub fn finish(in self, max_pages: u64) -> ChunkSeq[u8] eff [Fail[WErr]] {
+    pub fn finish(
+        in self,
+        max_pages: u64,
+        inout body: ChunkSeq[u8]
+    ) -> ChunkSeq[u8] eff [Fail[WErr]] {
         let wide = wide_heap(max_pages);
         let mut r#out = ChunkSeq::new[u8]();
         // "\0asm", version 1
@@ -688,7 +713,7 @@ impl Builder {
         r#out.push(0);
         r#out.push(0);
         r#out.push(0);
-        let mut body = ChunkSeq::new[u8]();
+        body.clear();
         uleb(inout body, self.types.len());
         for i in 0..self.types.len() {
             let def = self.type_def(i);
@@ -696,13 +721,13 @@ impl Builder {
                 body.push(TYPE_FUNC);
                 uleb(inout body, def.pn);
                 for j in 0..def.pn {
-                    put_valtype(inout body, val_at(in self.vals, wrapping_add(def.p0, j)));
+                    put_valtype(inout body, val_at(in self.vals.as_slice(), def.p0 +% j));
                 }
                 uleb(inout body, def.result_count);
                 for j in 0..def.result_count {
                     put_valtype(
                         inout body,
-                        val_at(in self.vals, wrapping_add(wrapping_add(def.p0, def.pn), j))
+                        val_at(in self.vals.as_slice(), (def.p0 +% def.pn) +% j)
                     );
                 }
             } else {
@@ -712,10 +737,10 @@ impl Builder {
             }
         }
         section(inout r#out, S_TYPE, in body);
-        if self.imports.len() != 0 || self.is_threaded() {
+        if !self.imports.is_empty() || self.is_threaded() {
             body.clear();
             let memory_imports: u64 = if self.is_threaded() { 1 } else { 0 };
-            uleb(inout body, wrapping_add(self.imports.len(), memory_imports));
+            uleb(inout body, self.imports.len() +% memory_imports);
             for i in 0..self.imports.len() {
                 match self.imports.try_get(i) {
                     Option::Some(import_row) => {
@@ -762,7 +787,7 @@ impl Builder {
         uleb(
             inout body,
             if starts {
-                wrapping_add(self.funcs.len(), 1)
+                self.funcs.len() +% 1
             } else {
                 self.funcs.len()
             }
@@ -816,8 +841,8 @@ impl Builder {
         if wide {
             // Memory 1 is private even when memory 0 is shared. Include the
             // fixed return records and grow each instance independently.
-            let window_end = wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap);
-            let mut abi_pages = wrapping_add(window_end, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
+            let window_end = (self.data_start +% self.gap_at) +% self.gap;
+            let mut abi_pages = (window_end +% (PAGE_BYTES -% 1)) / PAGE_BYTES;
             if abi_pages == 0 {
                 abi_pages = 1;
             }
@@ -832,7 +857,7 @@ impl Builder {
         if !self.is_threaded() || wide {
             section(inout r#out, S_MEMORY, in body);
         }
-        if self.tags.len() != 0 {
+        if !self.tags.is_empty() {
             body.clear();
             uleb(inout body, self.tags.len());
             for i in 0..self.tags.len() {
@@ -854,11 +879,11 @@ impl Builder {
             let init = if wrapping_u32(i) == self.heap_global {
                 wrapping_i64(heap_start)
             } else if self.heap_global != NONE32
-                && wrapping_u32(i) == wrapping_add(self.heap_global, CELL_SP_AFTER_HEAP)
+                && wrapping_u32(i) == (self.heap_global +% CELL_SP_AFTER_HEAP)
             {
                 wrapping_i64(self.data_end())
             } else if self.heap_global != NONE32
-                && wrapping_u32(i) == wrapping_add(self.heap_global, CELL_LIMIT_AFTER_HEAP)
+                && wrapping_u32(i) == (self.heap_global +% CELL_LIMIT_AFTER_HEAP)
             {
                 if self.is_threaded() {
                     wrapping_i64(self.slab_base(max_pages))
@@ -866,11 +891,11 @@ impl Builder {
                     wrapping_i64(heap_start)
                 }
             } else if self.is_threaded()
-                && wrapping_u32(i) == wrapping_add(self.heap_global, HEAP_LIMIT_AFTER_HEAP)
+                && wrapping_u32(i) == (self.heap_global +% HEAP_LIMIT_AFTER_HEAP)
             {
-                wrapping_i64(wrapping_mul(max_pages, PAGE_BYTES))
+                wrapping_i64(max_pages *% PAGE_BYTES)
             } else if self.is_threaded()
-                && wrapping_u32(i) == wrapping_add(self.heap_global, SLAB_BASE_AFTER_HEAP)
+                && wrapping_u32(i) == (self.heap_global +% SLAB_BASE_AFTER_HEAP)
             {
                 wrapping_i64(self.slab_base(max_pages))
             } else {
@@ -890,7 +915,7 @@ impl Builder {
         }
         section(inout r#out, S_GLOBAL, in body);
         body.clear();
-        uleb(inout body, wrapping_add(self.exports.len(), 1));
+        uleb(inout body, self.exports.len() +% 1);
         put_bytes(inout body, in "memory".as_bytes());
         body.push(EXPORT_MEMORY);
         uleb(inout body, if wide { widen_u64(ABI_MEMORY) } else { 0 });
@@ -916,13 +941,19 @@ impl Builder {
         // data segments in and the others wait for it.
         if starts {
             body.clear();
-            uleb(inout body, wrapping_add(self.imports.len(), self.funcs.len()));
+            uleb(inout body, self.imports.len() +% self.funcs.len());
             section(inout r#out, S_START, in body);
         }
         let mut segments: u64 = 0;
+        if !self.table.is_empty() {
+            segments = segments +% 1;
+        }
+        if !self.declared.is_empty() {
+            segments = segments +% 1;
+        }
         body.clear();
-        if self.table.len() != 0 {
-            segments = wrapping_add(segments, 1);
+        uleb(inout body, segments);
+        if !self.table.is_empty() {
             // Active segment with table index, offset expression and element kind.
             body.push(ELEM_ACTIVE_EXPLICIT_TABLE);
             uleb(inout body, 0);
@@ -938,8 +969,7 @@ impl Builder {
                 }
             }
         }
-        if self.declared.len() != 0 {
-            segments = wrapping_add(segments, 1);
+        if !self.declared.is_empty() {
             body.push(ELEM_DECLARATIVE);
             body.push(ELEM_KIND_FUNCREF);
             uleb(inout body, self.declared.len());
@@ -951,10 +981,7 @@ impl Builder {
             }
         }
         if segments != 0 {
-            let mut elem_body = ChunkSeq::new[u8]();
-            uleb(inout elem_body, segments);
-            append(inout elem_body, in body);
-            section(inout r#out, S_ELEMENT, in elem_body);
+            section(inout r#out, S_ELEMENT, in body);
         }
         if starts {
             body.clear();
@@ -970,23 +997,20 @@ impl Builder {
             ChunkSeq::new[u8]()
         };
         let code_count = if starts {
-            wrapping_add(self.funcs.len(), 1)
+            self.funcs.len() +% 1
         } else {
             self.funcs.len()
         };
         let mut code_len = uleb_size(code_count);
         if starts {
-            code_len = wrapping_add(
-                code_len,
-                wrapping_add(uleb_size(init_body.len()), init_body.len())
-            );
+            code_len = code_len +% (uleb_size(init_body.len()) +% init_body.len());
         }
         for i in 0..self.funcs.len() {
             let row = self.func_row(i);
             if !row.defined {
                 Fail::raise(werr(K_INVALID, 0, 3));
             }
-            code_len = wrapping_add(code_len, wrapping_add(uleb_size(row.body_len), row.body_len));
+            code_len = code_len +% (uleb_size(row.body_len) +% row.body_len);
         }
         r#out.push(S_CODE);
         uleb(inout r#out, code_len);
@@ -1000,7 +1024,7 @@ impl Builder {
             uleb(inout r#out, init_body.len());
             append(inout r#out, in init_body);
         }
-        if self.data.len() != 0 {
+        if !self.data.is_empty() {
             let first_len = if self.gap == 0 {
                 self.data.len()
             } else {
@@ -1015,26 +1039,24 @@ impl Builder {
                 }
             );
             data_segment_header(inout body, wide, self.is_threaded(), self.data_start, first_len);
-            let mut second = ChunkSeq::new[u8]();
-            let rest = wrapping_sub(self.data.len(), first_len);
+            let first_header_len = body.len();
+            let rest = self.data.len() -% first_len;
             if self.gap != 0 {
-                let after = wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap);
-                data_segment_header(inout second, wide, self.is_threaded(), after, rest);
+                let after = (self.data_start +% self.gap_at) +% self.gap;
+                data_segment_header(inout body, wide, self.is_threaded(), after, rest);
             }
             r#out.push(S_DATA);
-            uleb(
-                inout r#out,
-                wrapping_add(self.data.len(), wrapping_add(body.len(), second.len()))
-            );
-            append(inout r#out, in body);
+            uleb(inout r#out, self.data.len() +% body.len());
+            copy_range(inout r#out, in body, 0, first_header_len);
             copy_range(inout r#out, in self.data, 0, first_len);
-            append(inout r#out, in second);
+            copy_range(inout r#out, in body, first_header_len, body.len() -% first_header_len);
             copy_range(inout r#out, in self.data, first_len, rest);
         }
+        body.clear();
         r#out
     }
 }
 
 fn aligned_data_len(len: u64) -> u64 {
-    wrapping_add(len, wrapping_sub(DATA_ALIGN, 1)) & wrapping_sub(0, DATA_ALIGN)
+    (len +% (DATA_ALIGN -% 1)) & (0 -% DATA_ALIGN)
 }

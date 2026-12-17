@@ -6,7 +6,7 @@ use @vesper/cli-commands::doc_json::{parse, field, fields, elements, text, value
 use @vesper/cli-commands::doc_store::bounded;
 use @vesper/serde::{Doc, Kind};
 use @vesper/serde::index::tok;
-use @vesper/proof-audit::strs::{count, push, same_str};
+use @vesper/proof-audit::strs::{count, same_str};
 use @vesper-std/bytes::ascii::{
     DOT, LOWER_A, LOWER_Z, UPPER_A, UPPER_Z, DIGIT_ZERO, DIGIT_NINE, UNDERSCORE
 };
@@ -14,10 +14,10 @@ use self::query::{
     Parameter, Query, MAX_ARGUMENTS, MAX_PATHS, UNIT, TUPLE, begin, finish, render, fail_query
 };
 use self::report::{mode_text, pass_text, MODE_LINEAR, PASS_SINK, unsupported_contract};
-use self::search::EXACT_SCORE;
+use self::report::Candidate;
 use self::walk::fn_node;
 use self::sets::set_add;
-use self::emit::{JSON_COMMA, put, put_number, put_json_string};
+use self::emit::{put};
 use self::matcher::candidate;
 
 const MAX_BYTES: u64 = 32768;
@@ -39,7 +39,7 @@ const ROW_FIELDS: u64 = 2;
 const INSTANCE_FIELDS: u64 = 3;
 
 fn valid(in s: Slice[u8]) -> bool {
-    if s.len() == 0 || s.len() > MAX_NAME {
+    if s.is_empty() || s.len() > MAX_NAME {
         return false;
     }
     for i in 0..s.len() {
@@ -56,7 +56,7 @@ fn valid(in s: Slice[u8]) -> bool {
 }
 
 fn mode(in s: Slice[u8]) -> Option[u8] {
-    for i in 0..wrapping_add(widen_u64(MODE_LINEAR), 1) {
+    for i in 0..(widen_u64(MODE_LINEAR) +% 1) {
         if same_str(in s, in mode_text(wrapping_u8(i))) {
             return Option::Some(wrapping_u8(i));
         }
@@ -65,7 +65,7 @@ fn mode(in s: Slice[u8]) -> Option[u8] {
 }
 
 fn pass(in s: Slice[u8]) -> Option[u8] {
-    for i in 0..wrapping_add(widen_u64(PASS_SINK), 1) {
+    for i in 0..(widen_u64(PASS_SINK) +% 1) {
         if same_str(in s, in pass_text(wrapping_u8(i))) {
             return Option::Some(wrapping_u8(i));
         }
@@ -92,7 +92,7 @@ fn ty(inout q: Query, in d: Doc, in b: Slice[u8], i: u64, depth: u64) -> Option[
         children = pair.try_get(1)?;
     }
     let args = elements(in d, children)?;
-    let unit = args.len() == 0 && same_str(in name.as_slice(), in UNIT);
+    let unit = args.is_empty() && same_str(in name.as_slice(), in UNIT);
     let id = if unit || named == MISSING {
         begin(inout q, in TUPLE.as_bytes())
     } else {
@@ -100,13 +100,13 @@ fn ty(inout q: Query, in d: Doc, in b: Slice[u8], i: u64, depth: u64) -> Option[
     };
     for j in 0..args.len() {
         let child = args.try_get(j)?;
-        let _ = ty(inout q, in d, in b, child, wrapping_add(depth, 1))?;
+        let _ = ty(inout q, in d, in b, child, depth +% 1)?;
     }
     finish(inout q, id);
     Option::Some(id)
 }
 
-fn paths(inout q: Query, in d: Doc, in b: Slice[u8], i: u64) -> Option[bool] {
+fn paths(inout q.{paths}: Query, in d: Doc, in b: Slice[u8], i: u64) -> Option[bool] {
     let tag = value(in d, in b, i, in "kind");
     if same_str(in tag.as_slice(), in ALL) && fields(in d, i) == 1 {
         return Option::Some(true);
@@ -115,26 +115,27 @@ fn paths(inout q: Query, in d: Doc, in b: Slice[u8], i: u64) -> Option[bool] {
         return Option::None;
     }
     let ids = elements(in d, field(in d, in b, i, in "paths"))?;
-    if ids.len() == 0 || ids.len() > MAX_PATHS {
+    if ids.is_empty() || ids.len() > MAX_PATHS {
         return Option::None;
     }
     for j in 0..ids.len() {
         let parts = elements(in d, ids.try_get(j)?)?;
-        if parts.len() == 0 || parts.len() > MAX_SEGMENTS {
+        if parts.is_empty() || parts.len() > MAX_SEGMENTS {
             return Option::None;
         }
-        let mut path = ChunkSeq::new[u8]();
+        let start = q.paths.bytes.len();
         for k in 0..parts.len() {
             let name = text(in d, in b, parts.try_get(k)?);
             if !valid(in name.as_slice()) {
+                q.paths.bytes.truncate(start);
                 return Option::None;
             }
             if k != 0 {
-                path.push(DOT);
+                q.paths.bytes.push(DOT);
             }
-            path.extend(in name.as_slice());
+            q.paths.bytes.extend(in name.as_slice());
         }
-        push(inout q.paths, in path.as_slice());
+        q.paths.ends.push(q.paths.bytes.len());
     }
     Option::Some(true)
 }
@@ -160,8 +161,7 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
         let id = ty(inout q, in d, in b, field(in d, in b, i, in "ty"), 0)?;
         let from = count(in q.paths);
         let _ = paths(inout q, in d, in b, field(in d, in b, i, in "selector"))?;
-        q.params
-            .push(Parameter { pass: passing, mode: m, ty: id, from: from, to: count(in q.paths) });
+        q.params.push(Parameter { pass: passing, mode: m, ty: id, from, to: count(in q.paths) });
     }
     let result = ty(inout q, in d, in b, field(in d, in b, 0, in "result"), 0)?;
     q.result = result;
@@ -172,7 +172,7 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
     if fields(in d, row)
         != (
             if tail == MISSING {
-                wrapping_sub(ROW_FIELDS, 1)
+                ROW_FIELDS -% 1
             } else {
                 ROW_FIELDS
             }
@@ -195,7 +195,7 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
         if fields(in d, i)
             != (
                 if label == MISSING {
-                    wrapping_sub(INSTANCE_FIELDS, 1)
+                    INSTANCE_FIELDS -% 1
                 } else {
                     INSTANCE_FIELDS
                 }
@@ -207,16 +207,18 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
         if !valid(in name.as_slice()) {
             return Option::None;
         }
-        let mut instance = ChunkSeq::new[u8]();
-        if label != MISSING && tok(in d.tokens, label).kind != Kind::Null {
-            let key = text(in d, in b, label);
+        let mut instance = if label != MISSING && tok(in d.tokens, label).kind != Kind::Null {
+            let mut key = text(in d, in b, label);
             if !valid(in key.as_slice()) {
                 return Option::None;
             }
-            instance.extend(in key.as_slice());
-            put(inout instance, in ":");
-        }
-        instance.extend(in name.as_slice());
+            put(inout key, in ":");
+            key.extend(in name.as_slice());
+            key
+        } else {
+            name
+        };
+
         let args = elements(in d, field(in d, in b, i, in "args"))?;
         if args.len() > MAX_EFFECT_ARGS {
             return Option::None;
@@ -227,7 +229,7 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
             let arg = ty(inout q, in d, in b, child, 0)?;
             render(inout instance, in q, in filled, arg);
         }
-        if args.len() != 0 {
+        if !args.is_empty() {
             put(inout instance, in "]");
         }
         set_add(inout q.effects, in instance.as_slice());
@@ -261,48 +263,30 @@ pub fn results(
         put(inout o, in "null");
         return;
     }
-    let mut exact = ChunkSeq::new[u8]();
-    let mut other = ChunkSeq::new[u8]();
-    let mut unsupported = ChunkSeq::new[u8]();
+    let mut classes = ChunkSeq::new[Candidate]();
+    classes.resize(order.len(), Candidate::SearchDifferent);
     for k in 0..order.len() {
         let id = order.try_get(k).unwrap_or(none());
-        let name = name_text(in a, fn_node(in a, id).name);
         if unsupported_contract(in a, id) {
-            if unsupported.len() != 0 {
-                unsupported.push(JSON_COMMA);
-            }
-            put_json_string(inout unsupported, in name.as_bytes());
+            let _ = classes.try_set(k, Candidate::SearchUnsupported);
             continue;
         }
         let hit = candidate(in q, in world, in a, id, none(), true);
-        if !hit.matched {
-            continue;
-        }
-        let mut item = ChunkSeq::new[u8]();
-        put(inout item, in "{\"function\":");
-        put_json_string(inout item, in name.as_bytes());
-        put(inout item, in ",\"score\":");
-        put_number(inout item, if hit.exact { EXACT_SCORE } else { 0 });
-        put(inout item, in "}");
-        if hit.exact {
-            if exact.len() != 0 {
-                exact.push(JSON_COMMA);
-            }
-            exact.extend(in item.as_slice());
-        } else {
-            if other.len() != 0 {
-                other.push(JSON_COMMA);
-            }
-            other.extend(in item.as_slice());
+        if hit.matched {
+            let class = if hit.exact {
+                Candidate::SearchExact
+            } else {
+                Candidate::SearchCompatible
+            };
+            let _ = classes.try_set(k, class);
         }
     }
-    put(inout o, in "{\"matches\":[");
-    o.extend(in exact.as_slice());
-    if exact.len() != 0 && other.len() != 0 {
-        o.push(JSON_COMMA);
-    }
-    o.extend(in other.as_slice());
-    put(inout o, in "],\"unsupported_functions\":[");
-    o.extend(in unsupported.as_slice());
-    put(inout o, in "]}");
+    self::report::write_matches(
+        inout o,
+        in world,
+        in a,
+        in order.as_slice(),
+        in classes.as_slice(),
+        true
+    );
 }

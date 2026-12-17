@@ -224,6 +224,7 @@ enum Ch: _ {
     ByteOrderMark = 0xfeff
 }
 
+const DECIMAL_RADIX: u64 = 10;
 const MAX_U64: u64 = 18446744073709551615;
 // A text is two words: its offset and length in the pool; so is a scope
 // entry.
@@ -240,20 +241,17 @@ struct P {
 }
 
 fn w(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // Read the next word and advance.
 fn take(in s: Slice[u64], inout at: u64) -> u64 {
     let x = w(in s, at);
-    at = wrapping_add(at, 1);
+    at = at +% 1;
     x
 }
 
-fn fail(inout p: P, code: u64) {
+fn fail(inout p.{err}: P, code: u64) {
     if p.err == 0 {
         p.err = code;
     }
@@ -261,28 +259,10 @@ fn fail(inout p: P, code: u64) {
 
 // Decimal digits of `x`.
 fn put_u64(inout r#out: String, x: u64) {
-    if x < 10 {
-        let ok = r#out.push_char(wrapping_add(wrapping_u32(x), Ch::Zero));
-        return;
+    if x >= DECIMAL_RADIX {
+        put_u64(inout r#out, x / DECIMAL_RADIX);
     }
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
-    let mut v = x;
-    loop {
-        if v == 0 {
-            break;
-        }
-        let q = v / 10;
-        digits.push(wrapping_u8(wrapping_sub(v, wrapping_mul(q, 10))));
-        v = q;
-    }
-    let n = digits.len();
-    for i in 0..n {
-        let d = match digits.try_get(wrapping_sub(wrapping_sub(n, 1), i)) {
-            Option::Some(d) => d,
-            Option::None => 0,
-        };
-        let ok = r#out.push_char(wrapping_add(widen_u32(d), Ch::Zero));
-    }
+    let _ = r#out.push_char(wrapping_u32(x % DECIMAL_RADIX) +% Ch::Zero);
 }
 
 // The decimal form of the i128 whose two's-complement words are (lo, hi).
@@ -292,12 +272,8 @@ fn put_i128(inout r#out: String, lo: u64, hi: u64) {
     if (hi >> 63) == 1 {
         r#out.push_str("-");
         // The magnitude: two's complement negation (right for i128::MIN).
-        l = wrapping_sub(0, lo);
-        h = if lo == 0 {
-            wrapping_sub(0, hi)
-        } else {
-            wrapping_sub(MAX_U64, hi)
-        };
+        l = 0 -% lo;
+        h = if lo == 0 { 0 -% hi } else { MAX_U64 -% hi };
     }
     if h == 0 {
         put_u64(inout r#out, l);
@@ -310,34 +286,31 @@ fn put_i128(inout r#out: String, lo: u64, hi: u64) {
         }
         // (h, l) / 10 by 32-bit limbs.
         let qh = h / 10;
-        let r = wrapping_sub(h, wrapping_mul(qh, 10));
+        let r = h -% (qh *% 10);
         let x = (r << 32) | (l >> 32);
         let q1 = x / 10;
-        let r1 = wrapping_sub(x, wrapping_mul(q1, 10));
+        let r1 = x -% (q1 *% 10);
         let y = (r1 << 32) | (l & 4294967295);
         let q0 = y / 10;
-        let r0 = wrapping_sub(y, wrapping_mul(q0, 10));
+        let r0 = y -% (q0 *% 10);
         digits.push(wrapping_u8(r0));
         h = qh;
         l = (q1 << 32) | q0;
     }
     let n = digits.len();
     for i in 0..n {
-        let d = match digits.try_get(wrapping_sub(wrapping_sub(n, 1), i)) {
-            Option::Some(d) => d,
-            Option::None => 0,
-        };
-        let ok = r#out.push_char(wrapping_add(widen_u32(d), Ch::Zero));
+        let d = digits.try_get((n -% 1) -% i).unwrap_or(0);
+        let ok = r#out.push_char(widen_u32(d) +% Ch::Zero);
     }
 }
 
 // Pool text `off .. off + len`.
-fn text(inout p: P, in pool: Str, off: u64, len: u64) {
-    p.r#out.push_str(pool[off..wrapping_add(off, len)]);
+fn text(inout p.{r#out}: P, in pool: Str, off: u64, len: u64) {
+    p.r#out.push_str(pool[off..(off +% len)]);
 }
 
 // `Printer::ident`: «name».
-fn ident(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+fn ident(inout p.{r#out}: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     let off = take(in s, inout at);
     let len = take(in s, inout at);
     p.r#out.push_str("«");
@@ -346,7 +319,7 @@ fn ident(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
 }
 
 // `Printer::name`: rooted flag, component count, components.
-fn name(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+fn name(inout p.{r#out}: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     let rooted = take(in s, inout at);
     let n = take(in s, inout at);
     if rooted == 1 {
@@ -366,16 +339,16 @@ fn is_control(c: u32) -> bool {
 
 fn hex_digit(d: u32) -> u32 {
     if d < 10 {
-        wrapping_add(d, Ch::Zero)
+        d +% Ch::Zero
     } else {
-        wrapping_add(d, Ch::LowerHexBase)
+        d +% Ch::LowerHexBase
     }
 }
 
 // `Printer::quoted`: the pool text between `delimiter`s, escaped.
-fn quoted(inout p: P, in pool: Str, off: u64, len: u64, delimiter: u32) {
+fn quoted(inout p.{r#out}: P, in pool: Str, off: u64, len: u64, delimiter: u32) {
     let ok = p.r#out.push_char(delimiter);
-    let end = wrapping_add(off, len);
+    let end = off +% len;
     let mut i = off;
     // The start of the run of chars copied unchanged.
     let mut run = off;
@@ -426,19 +399,19 @@ fn quoted(inout p: P, in pool: Str, off: u64, len: u64, delimiter: u32) {
 }
 
 // A text node: offset and length.
-fn quoted_at(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, delimiter: u32) {
+fn quoted_at(inout p.{r#out}: P, in s: Slice[u64], in pool: Str, inout at: u64, delimiter: u32) {
     let off = take(in s, inout at);
     let len = take(in s, inout at);
     quoted(inout p, in pool, off, len, delimiter);
 }
 
-fn literal(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+fn literal(inout p.{r#out}: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     let off = take(in s, inout at);
     let len = take(in s, inout at);
     text(inout p, in pool, off, len);
 }
 
-fn bool_text(inout p: P, b: u64) {
+fn bool_text(inout p.{r#out}: P, b: u64) {
     if b == 1 {
         p.r#out.push_str("true");
     } else {
@@ -500,7 +473,7 @@ fn pattern(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
         let start = at;
         let rooted = take(in s, inout at);
         let comps = take(in s, inout at);
-        at = wrapping_add(at, wrapping_mul(comps, TEXT_WORDS));
+        at = at +% (comps *% TEXT_WORDS);
         let n = take(in s, inout at);
         let after = at;
         if n > 0 {
@@ -614,7 +587,7 @@ fn terms(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, n: u64, in s
     }
 }
 
-fn binary_op(inout p: P, op: u64) {
+fn binary_op(inout p.{r#out}: P, op: u64) {
     if op == BinOp::Add {
         p.r#out.push_str("+");
     } else if op == BinOp::Sub {
@@ -901,7 +874,7 @@ fn app(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     let function = at;
     term(inout p, in s, in pool, inout at);
     if p.err != 0 {
-        at = wrapping_add(function, size);
+        at = function +% size;
         let mut scratch = P { r#out: String::new(), err: 0 };
         args(inout scratch, in s, in pool, inout at, n);
         if scratch.err != 0 {
@@ -937,7 +910,7 @@ fn args(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, n: u64) {
 fn do_action(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     let tag = w(in s, at);
     if tag == Term::If {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         p.r#out.push_str("if ");
         term(inout p, in s, in pool, inout at);
         if p.err != 0 {
@@ -951,7 +924,7 @@ fn do_action(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
         p.r#out.push_str(" else ");
         do_branch(inout p, in s, in pool, inout at);
     } else if tag == Term::Match {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         let n = take(in s, inout at);
         if n == 0 {
             fail(inout p, Code::EmptyMatch);
@@ -979,7 +952,7 @@ fn do_action(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
             }
         }
     } else if tag == Term::Do {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         p.r#out.push_str("do ");
         do_body(inout p, in s, in pool, inout at);
     } else {
@@ -989,7 +962,7 @@ fn do_action(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
 
 fn do_branch(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     if w(in s, at) == Term::Do {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         do_body(inout p, in s, in pool, inout at);
     } else {
         p.r#out.push_str("{ ");
@@ -1139,13 +1112,13 @@ fn do_statement(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
 
 // Declarations.
 
-fn indent(inout p: P, n: u64) {
+fn indent(inout p.{r#out}: P, n: u64) {
     for i in 0..n {
         p.r#out.push_str(" ");
     }
 }
 
-fn end_line(inout p: P) {
+fn end_line(inout p.{r#out}: P) {
     p.r#out.push_str("\n");
 }
 
@@ -1239,7 +1212,7 @@ fn field_lines(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u
 }
 
 // Count, names joined by ", ".
-fn deriving(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u64) {
+fn deriving(inout p.{r#out}: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u64) {
     let n = take(in s, inout at);
     if n == 0 {
         return;
@@ -1287,7 +1260,7 @@ fn type_declaration(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, i
         // Constructors: count, (name, binders, has result, [result]).
         let n = take(in s, inout at);
         for i in 0..n {
-            indent(inout p, wrapping_add(ind, INDENT));
+            indent(inout p, ind +% INDENT);
             p.r#out.push_str("| ");
             ident(inout p, in s, in pool, inout at);
             p.r#out.push_str(" ");
@@ -1306,13 +1279,13 @@ fn type_declaration(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, i
             end_line(inout p);
         }
     } else {
-        field_lines(inout p, in s, in pool, inout at, wrapping_add(ind, INDENT));
+        field_lines(inout p, in s, in pool, inout at, ind +% INDENT);
         if p.err != 0 {
             return;
         }
     }
     if tag != TypeKind::Class {
-        deriving(inout p, in s, in pool, inout at, wrapping_add(ind, INDENT));
+        deriving(inout p, in s, in pool, inout at, ind +% INDENT);
     }
 }
 
@@ -1381,9 +1354,9 @@ fn declaration(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u
         p.r#out.push_str("mutual\n");
         for i in 0..n {
             if tag == Decl::MutualDefinitions {
-                definition(inout p, in s, in pool, inout at, wrapping_add(ind, INDENT));
+                definition(inout p, in s, in pool, inout at, ind +% INDENT);
             } else {
-                type_declaration(inout p, in s, in pool, inout at, wrapping_add(ind, INDENT));
+                type_declaration(inout p, in s, in pool, inout at, ind +% INDENT);
             }
             if p.err != 0 {
                 return;
@@ -1484,10 +1457,7 @@ fn code_error(code: u64) -> LeanError {
 
 // `Term::render`.
 pub fn render_term(in s: Slice[u64], in pool: Str) -> String eff [Fail[LeanError]] {
-    let mut p = P {
-        r#out: String::with_capacity(wrapping_mul(pool.len(), OUT_PER_POOL_BYTE)),
-        err: 0
-    };
+    let mut p = P { r#out: String::with_capacity(pool.len() *% OUT_PER_POOL_BYTE), err: 0 };
     let mut at: u64 = 0;
     term(inout p, in s, in pool, inout at);
     if p.err != 0 {
@@ -1499,10 +1469,7 @@ pub fn render_term(in s: Slice[u64], in pool: Str) -> String eff [Fail[LeanError
 // `Module::render`: import count, imports (component count, components),
 // declaration count, declarations.
 pub fn render_module(in s: Slice[u64], in pool: Str) -> String eff [Fail[LeanError]] {
-    let mut p = P {
-        r#out: String::with_capacity(wrapping_mul(pool.len(), OUT_PER_POOL_BYTE)),
-        err: 0
-    };
+    let mut p = P { r#out: String::with_capacity(pool.len() *% OUT_PER_POOL_BYTE), err: 0 };
     let mut at: u64 = 0;
     let imports = take(in s, inout at);
     for i in 0..imports {
@@ -1572,10 +1539,7 @@ fn is_alpha(b: u8) -> bool {
 }
 
 fn byte(in v: Str, i: u64) -> u8 {
-    match v.try_byte_at(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    v.try_byte_at(i).unwrap_or(0)
 }
 
 // `NatLiteral::decimal`: canonical nonnegative decimal digits.
@@ -1636,14 +1600,8 @@ fn same_text(in pool: Str, a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bo
     }
     let bytes = pool.as_bytes();
     for i in 0..a_len {
-        let x = match bytes.try_get(wrapping_add(a_off, i)) {
-            Option::Some(b) => b,
-            Option::None => 0,
-        };
-        let y = match bytes.try_get(wrapping_add(b_off, i)) {
-            Option::Some(b) => b,
-            Option::None => 0,
-        };
+        let x = bytes.try_get(a_off +% i).unwrap_or(0);
+        let y = bytes.try_get(b_off +% i).unwrap_or(0);
         if x != y {
             return false;
         }
@@ -1651,18 +1609,12 @@ fn same_text(in pool: Str, a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bo
     true
 }
 
-fn in_scope(inout r: R, in pool: Str, off: u64, len: u64) -> bool {
+fn in_scope(in r: R, in pool: Str, off: u64, len: u64) -> bool {
     let n = r.scope.len() / TEXT_WORDS;
     for i in 0..n {
-        let k = wrapping_mul(i, TEXT_WORDS);
-        let o = match r.scope.try_get(k) {
-            Option::Some(x) => x,
-            Option::None => 0,
-        };
-        let l = match r.scope.try_get(wrapping_add(k, 1)) {
-            Option::Some(x) => x,
-            Option::None => 0,
-        };
+        let k = i *% TEXT_WORDS;
+        let o = r.scope.try_get(k).unwrap_or(0);
+        let l = r.scope.try_get(k +% 1).unwrap_or(0);
         if same_text(in pool, o, l, off, len) {
             return true;
         }
@@ -1670,7 +1622,7 @@ fn in_scope(inout r: R, in pool: Str, off: u64, len: u64) -> bool {
     false
 }
 
-fn bind(inout r: R, in s: Slice[u64], inout at: u64) {
+fn bind(inout r.{all, scope}: R, in s: Slice[u64], inout at: u64) {
     let off = take(in s, inout at);
     let len = take(in s, inout at);
     if !r.all {
@@ -1680,16 +1632,16 @@ fn bind(inout r: R, in s: Slice[u64], inout at: u64) {
 }
 
 fn skip_ident(inout at: u64) {
-    at = wrapping_add(at, TEXT_WORDS);
+    at = at +% TEXT_WORDS;
 }
 
 fn skip_name(in s: Slice[u64], inout at: u64) {
     let rooted = take(in s, inout at);
     let n = take(in s, inout at);
-    at = wrapping_add(at, wrapping_mul(n, TEXT_WORDS));
+    at = at +% (n *% TEXT_WORDS);
 }
 
-fn truncate_scope(inout r: R, depth: u64) {
+fn truncate_scope(inout r.{scope}: R, depth: u64) {
     loop {
         if r.scope.len() <= depth {
             break;
@@ -1715,9 +1667,9 @@ fn ref_pattern(inout r: R, in s: Slice[u64], inout at: u64) {
             ref_pattern(inout r, in s, inout at);
         }
     } else if tag == Pat::Nat || tag == Pat::String || tag == Pat::Char || tag == Pat::Int {
-        at = wrapping_add(at, 2);
+        at = at +% 2;
     } else if tag == Pat::Bool {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     } else if tag == Pat::Record {
         let n = take(in s, inout at);
         for i in 0..n {
@@ -1735,7 +1687,7 @@ fn ref_binders(inout r: R, in s: Slice[u64], in pool: Str, inout at: u64) {
         let named = take(in s, inout at);
         let mut name_at = at;
         if named == 1 {
-            at = wrapping_add(at, TEXT_WORDS);
+            at = at +% TEXT_WORDS;
         }
         ref_term(inout r, in s, in pool, inout at);
         if named == 1 {
@@ -1757,16 +1709,16 @@ fn ref_term(inout r: R, in s: Slice[u64], in pool: Str, inout at: u64) {
         let rooted = take(in s, inout at);
         let n = take(in s, inout at);
         let off = w(in s, at);
-        let len = w(in s, wrapping_add(at, 1));
-        at = wrapping_add(at, wrapping_mul(n, TEXT_WORDS));
-        let local = !r.all && n == 1 && rooted == 0 && in_scope(inout r, in pool, off, len);
+        let len = w(in s, at +% 1);
+        at = at +% (n *% TEXT_WORDS);
+        let local = !r.all && n == 1 && rooted == 0 && in_scope(in r, in pool, off, len);
         if !local {
             r.found.push(start);
         }
     } else if tag == Term::Type || tag == Term::Bool {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     } else if tag == Term::Nat || tag == Term::String || tag == Term::Char {
-        at = wrapping_add(at, TEXT_WORDS);
+        at = at +% TEXT_WORDS;
     } else if tag == Term::App {
         let n = take(in s, inout at);
         let size = take(in s, inout at);
@@ -1829,13 +1781,13 @@ fn ref_term_rest(inout r: R, in s: Slice[u64], in pool: Str, inout at: u64, tag:
         if kind == Proj::Field {
             skip_ident(inout at);
         } else {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
     } else if tag == Term::Unary {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         ref_term(inout r, in s, in pool, inout at);
     } else if tag == Term::Binary {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         ref_term(inout r, in s, in pool, inout at);
         ref_term(inout r, in s, in pool, inout at);
     } else if tag == Term::Record {
@@ -1867,7 +1819,7 @@ fn ref_statements(inout r: R, in s: Slice[u64], in pool: Str, inout at: u64) {
     for i in 0..n {
         let tag = take(in s, inout at);
         if tag == Stmt::Let {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
             // binding: pattern, has type, [type], value; the pattern binds
             // after the type and value.
             let pattern_at = at;
@@ -1907,7 +1859,7 @@ fn ref_statements(inout r: R, in s: Slice[u64], in pool: Str, inout at: u64) {
             let named = take(in s, inout at);
             let mut name_at = at;
             if named == 1 {
-                at = wrapping_add(at, TEXT_WORDS);
+                at = at +% TEXT_WORDS;
             }
             ref_term(inout r, in s, in pool, inout at);
             ref_term(inout r, in s, in pool, inout at);

@@ -1,0 +1,264 @@
+"""Exercise integer formatting and test-plan encoding without temporary buffers."""
+
+load("./lib/process.axl", "capture", "root_path", "scratch_dir")
+
+_WORD_BITS = 64
+_MODULUS = 1 << _WORD_BITS
+_WORD_MASK = _MODULUS - 1
+_UNSIGNED_LIMIT = _MODULUS * _MODULUS
+_SIGN_BIT = _UNSIGNED_LIMIT // 2
+_VALUES = [0, 1, 9, 10, 11, 100, 1000, _WORD_MASK]
+_WIDE_VALUES = _VALUES + [_MODULUS, _MODULUS + 1, _SIGN_BIT - 1, _SIGN_BIT, _SIGN_BIT + 1, _UNSIGNED_LIMIT - 1]
+_DECIMAL_CONSTANTS = [
+    "DECIMAL_RADIX",
+    "DECIMAL_LIMB_BITS",
+    "DECIMAL_LIMB_COUNT",
+    "DECIMAL_LIMB_MASK",
+    "ASCII_ZERO",
+    "ASCII_MINUS",
+    "SIGN_SHIFT",
+]
+
+def _source(ctx, path):
+    return ctx.std.fs.read_to_string(ctx.std.env.current_dir() + "/packages/vesper-" + path + ".ves")
+
+def _function(source, name):
+    start = source.index("fn " + name + "(")
+    end = source.index("\n}", start)
+    return source[start:end] + "\n}\n"
+
+def _constants(source, names):
+    return "\n".join([line for line in source.replace("pub const ", "const ").split("\n") if line.startswith("const ") and line.split(":")[0][len("const "):] in names]) + "\n"
+
+def _compare(ctx, cli, work, code, vectors):
+    lines = [code, "fn main() -> u64 {", "    let mut output = ChunkSeq::new[u8]();"]
+    for i, (call, expected) in enumerate(vectors):
+        lines.extend([
+            "    output.clear();",
+            "    output.push(33);",
+            "    " + call + ";",
+            '    if !output.as_slice().eq(in "!%s".as_bytes()) { return %du64; }' % (expected, i + 1),
+        ])
+    lines.append("    0u64\n}")
+    path = work + "/format.ves"
+    ctx.std.fs.write(path, "\n".join(lines) + "\n")
+    result = capture(ctx, cli, ["run", path], work).strip()
+    if result != "0":
+        fail("formatter mismatch on vector %s: %s" % (result, vectors[int(result) - 1]))
+
+def _wide(ctx, cli, work):
+    source = _source(ctx, "check-data/src/util")
+    core = _constants(source, _DECIMAL_CONSTANTS)
+    for name in ["push_decimal", "append_limbs", "push_u128_decimal", "push_i128_decimal"]:
+        core += _function(source, name)
+    for name in ["push_u128_decimal", "push_i128_decimal"]:
+        ctx.std.io.stdout.write("Checking " + name + "\n")
+        vectors = []
+        for value in _WIDE_VALUES:
+            high = value >> _WORD_BITS
+            low = value & _WORD_MASK
+            expected = value - _UNSIGNED_LIMIT if "i128" in name and value >= _SIGN_BIT else value
+            vectors.append(("%s(inout output, %du64, %du64)" % (name, high, low), str(expected)))
+        _compare(ctx, cli, work, core, vectors)
+
+def _narrow(ctx, cli, work):
+    for path, name in [
+        ("test-cli/src/lib", "append_decimal"),
+        ("verify/src/format", "append_decimal"),
+        ("lsp-server/src/lib", "push_u64"),
+        ("cli/stage2-override/@vesper/driver-engines/lint_package", "append_magnitude"),
+        ("native-backend/src/coff", "append_decimal_offset"),
+        ("doc/src/visual", "put_u64"),
+    ]:
+        ctx.std.io.stdout.write("Checking " + path + "\n")
+        source = _source(ctx, path)
+        code = _constants(source, ["DECIMAL_ZERO", "DECIMAL_RADIX", "DIGIT_ZERO", "DECIMAL_BASE", "ASCII_ZERO", "ASCII_ZERO_U64"])
+        if path == "verify/src/format":
+            code += _constants(_source(ctx, "verify/src/codes"), ["DIGIT_ZERO", "DECIMAL_RADIX"])
+        if path == "doc/src/visual":
+            code += _function(source, "safe_div") + _function(source, "safe_mod")
+        code += _function(source, name)
+        vectors = [("%s(inout output, %du64)" % (name, value), str(value)) for value in _VALUES]
+        _compare(ctx, cli, work, code, vectors)
+
+def _signed_magnitude(ctx, cli, work):
+    source = _source(ctx, "test-runner/src/big")
+    ctx.std.io.stdout.write("Checking test-runner/src/big\n")
+    code = _constants(_source(ctx, "std/bytes/src/ascii"), ["DIGIT_ZERO", "HYPHEN"])
+    code += _constants(_source(ctx, "test-runner/src/util"), ["U32_MASK"])
+    code += _constants(source, ["LIMBS", "LIMB_BITS", "DECIMAL_RADIX"])
+    start = source.index("pub copy struct Big {")
+    code += source[start:source.index("\n}", start)] + "\n}\n"
+    code += _function(source, "append_limbs") + _function(source, "push_big")
+    vectors = []
+    for value in [-_SIGN_BIT, -_MODULUS, -1, 0, 1, _MODULUS, _SIGN_BIT - 1]:
+        magnitude = -value if value < 0 else value
+        big = "Big { ok: true, neg: %s, hi: %du64, lo: %du64 }" % ("true" if value < 0 else "false", magnitude >> _WORD_BITS, magnitude & _WORD_MASK)
+        vectors.append(("push_big(inout output, " + big + ")", str(value)))
+    _compare(ctx, cli, work, code, vectors)
+
+def _wire(ctx, cli, work):
+    ctx.std.io.stdout.write("Checking encoded digits and returned lengths\n")
+    source = ctx.std.fs.read_to_string(ctx.std.env.current_dir() + "/crates/vesper-prism-h3/vesper/src/core.ves")
+    code = _constants(source, ["DECIMAL_RADIX", "ASCII_ZERO"]) + _function(source, "push_u64_ascii")
+    vectors = [("if push_u64_ascii(inout output, %du64) != %d { return 1; }" % (value, len(str(value))), str(value)) for value in _VALUES]
+    _compare(ctx, cli, work, code, vectors)
+
+    source = _source(ctx, "cas-store/src/report")
+    code = _constants(source, ["HEX_RADIX", "DIGIT_ZERO", "DECIMAL_BASE", "LETTER_A_LESS_TEN"]) + _function(source, "push_hex")
+    hex_values = [(0, "0"), (9, "9"), (10, "a"), (16, "10"), (0xdecaf, "decaf"), (_WORD_MASK, "ffffffffffffffff")]
+    _compare(ctx, cli, work, code, [("push_hex(inout output, %du64)" % n, expected) for n, expected in hex_values])
+
+    source = _source(ctx, "tool-shot/src/card")
+    code = _constants(source, ["MIN_CODE_POINT_DIGITS", "HEX_BASE", "DECIMAL_BASE", "ZERO_CHAR", "UPPER_A_OFFSET"]) + _function(source, "push_code_point")
+    points = [(0, "0000"), (10, "000A"), (0xffff, "FFFF"), (0x10000, "10000"), (0x10ffff, "10FFFF"), (_WORD_MASK, "FFFFFFFFFFFFFFFF")]
+    _compare(ctx, cli, work, code, [("push_code_point(inout output, %du64)" % n, expected) for n, expected in points])
+
+    source = _source(ctx, "std/fs/src-wasip2/lib")
+    code = _constants(source, ["DECIMAL_RADIX", "DECIMAL_ZERO"]) + _function(source, "append_error_number") + _function(source, "os_error_suffix")
+    os_codes = [(0, 0), (0x7fffffff, 2147483647), (0x80000000, -2147483648), (0xffffffff, -1)]
+    _compare(ctx, cli, work, code, [("os_error_suffix(inout output, %du32)" % raw, " (os error %d)" % n) for raw, n in os_codes])
+
+def _padded(ctx, cli, work):
+    for path in ["loom-calculus/src/lock_json", "serde-typed/src/lib"]:
+        ctx.std.io.stdout.write("Checking " + path + "\n")
+        source = _source(ctx, path)
+        start = source.index("enum Ch:")
+        code = source[start:source.index("\n}", start)] + "\n}\n"
+        code += _constants(source, ["DECIMAL_BASE"]) + _function(source, "digits_of")
+        vectors = []
+        for value, width in [(0, 0), (0, 1), (123, 2), (123, 4), (_WORD_MASK, 20), (_WORD_MASK, 25)]:
+            raw = "0" * width + str(value)
+            vectors.append(("let digits%d = digits_of(%du64, %du64); output.extend(in digits%d.as_slice())" % (width, value, width, width), raw[len(raw) - width:]))
+        _compare(ctx, cli, work, code, vectors)
+
+def _plan(ctx, cli, work):
+    ctx.std.io.stdout.write("Checking expect_error spec field order and padding\n")
+    source = _source(ctx, "test-engine/src/tests")
+    code = _source(ctx, "test-runner/src/words")
+    code += _function(source, "next_flagged_text") + _function(source, "put_flagged_text")
+    # Use the actual plan reader's field order, with a sentinel after every record.
+    start = source.index("        let code = next_text(inout c);")
+    end = source.index("\n    }", start)
+    code += "\nfn write_spec(inout c: Cursor, inout specs: ChunkSeq[u8]) {\n" + source[start:end] + "\n}\n"
+    lines = [code]
+    main = ["fn main() -> u64 {"]
+    fields = ["primary", "", "a message"]
+    for mask in range(1 << len(fields)):
+        lines += ["fn check%d() -> bool {" % mask, "        let mut words = ChunkSeq::new[u64]();"]
+        for i, field in enumerate(["E0001"] + fields):
+            if i > 0:
+                present = (mask >> (i - 1)) & 1
+                lines.append("        words.push(%d);" % present)
+                if not present:
+                    continue
+            lines.append("        words.push(%d);" % len(field))
+            for start in range(0, len(field), 8):
+                word = 0
+                for offset, ch in enumerate(field[start:start + 8].elems()):
+                    word += ord(ch) << (offset * 8)
+                lines.append("        words.push(%du64);" % word)
+        lines += [
+            "        words.push(42);",
+            "        let mut c = cursor_new(sink words);",
+            "        let mut specs = ChunkSeq::new[u8]();",
+            "        write_spec(inout c, inout specs);",
+            "        let mut expected = ChunkSeq::new[u8]();",
+            '        put_text(inout expected, in "E0001".as_bytes());',
+        ]
+        for i in [2, 0, 1]:
+            present = (mask >> i) & 1
+            lines.append("        put_word(inout expected, %d);" % present)
+            if present:
+                lines.append('        put_text(inout expected, in "%s".as_bytes());' % fields[i])
+        lines += [
+            "        expected.as_slice().eq(in specs.as_slice()) && next_word(inout c) == 42",
+            "}",
+        ]
+        main.append("    if !check%d() { return %d; }" % (mask, mask + 1))
+    lines += main
+    lines.append("    0u64\n}")
+    path = work + "/spec.ves"
+    ctx.std.fs.write(path, "\n".join(lines) + "\n")
+    result = capture(ctx, cli, ["run", path], work).strip()
+    if result != "0":
+        fail("test plan encoding mismatch for mask %d" % (int(result) - 1))
+
+def _sets(ctx, cli, work):
+    ctx.std.io.stdout.write("Checking certificate set merges and origin compaction\n")
+    source = _source(ctx, "verified-codegen/src/certificate")
+    code = _constants(source, ["ORIGIN_WORDS", "LOW32"])
+    code += _constants(_source(ctx, "verified-codegen/src/machine"), ["L_IN", "L_OUT", "L_SLOT"])
+    for name in [
+        "at", "move_words", "set_union_into", "seq_eq", "origin_lower", "origin_upper", "origins_set",
+        "loc", "loc_tag", "is_in", "is_out", "fact", "fact_key", "retain_in", "retain_not_out",
+        "set_lower", "set_contains", "retain_set", "retain_tag",
+    ]:
+        code += _function(source, name)
+
+    lines = [code, "fn main() -> u64 {"]
+    for name in ["a", "b", "expected"]:
+        lines.append("    let mut %s = ChunkSeq::new[u64]();" % name)
+    values = [0, 1, _WORD_MASK]
+    masks = range(1 << len(values))
+    for left in masks:
+        for right in masks:
+            for name, mask in [("a", left), ("b", right), ("expected", left | right)]:
+                lines.append("    %s.clear();" % name)
+                for i, value in enumerate(values):
+                    if (mask >> i) & 1:
+                        lines.append("    %s.push(%du64);" % (name, value))
+            lines.append("    set_union_into(inout a, in b);")
+            lines.append("    if !seq_eq(in a, in expected) { return %d; }" % (1 + left * len(masks) + right))
+    lines += [
+        "    a.clear(); b.clear(); expected.clear();",
+        "    let slot = loc(L_SLOT, 0); let arg = loc(L_IN, 1); let ret = loc(L_OUT, 2);",
+        "    b.push(1); origins_set(inout a, slot, in b);",
+        "    b.push(2); origins_set(inout a, arg, in b);",
+        "    origins_set(inout a, ret, in b);",
+        "    b.truncate(1); origins_set(inout a, ret, in b);",
+        "    expected.push(slot); expected.push(1); expected.push(ret); expected.push(1);",
+        "    expected.push(arg); expected.push(1); expected.push(arg); expected.push(2);",
+        "    if !seq_eq(in a, in expected) { return 101; }",
+        "    let mut facts = ChunkSeq::new[u64]();",
+        "    facts.push(fact(slot, 1)); facts.push(fact(ret, 1)); facts.push(fact(arg, 1));",
+        "    retain_tag(inout facts, inout a, 1);",
+        "    if facts.len() != 2 || a.len() != 6 { return 102; }",
+        "    b.clear(); b.push(arg); retain_set(inout facts, inout a, in b);",
+        "    retain_tag(inout facts, inout a, 0);",
+        "    if facts.len() != 1 || at(in facts.as_slice(), 0) != fact(arg, 1) { return 103; }",
+        "    expected.clear(); expected.push(arg); expected.push(1); expected.push(arg); expected.push(2);",
+        "    if !seq_eq(in a, in expected) { return 104; }",
+        "    b.clear(); origins_set(inout a, arg, in b);",
+        "    if !a.is_empty() { return 105; }",
+        "    0u64",
+        "}",
+    ]
+    path = work + "/sets.ves"
+    ctx.std.fs.write(path, "\n".join(lines) + "\n")
+    result = capture(ctx, cli, ["run", path], work).strip()
+    if result != "0":
+        fail("certificate set mismatch at case " + result)
+
+def _run(ctx):
+    args = ctx.args.tool_args
+    if len(args) != 1:
+        fail("pass the native vesper executable")
+    cli = root_path(ctx.std.env.current_dir(), args[0])
+    work = scratch_dir(ctx, "allocation-formatting-")
+    _wide(ctx, cli, work)
+    _narrow(ctx, cli, work)
+    _signed_magnitude(ctx, cli, work)
+    _wire(ctx, cli, work)
+    _padded(ctx, cli, work)
+    _plan(ctx, cli, work)
+    _sets(ctx, cli, work)
+    return 0
+
+test_allocation_repairs = task(
+    kind = "test-allocation-repairs",
+    group = ["ci"],
+    summary = "Compare integer formatters with host text and verify test plan encoding",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Native vesper executable")},
+)

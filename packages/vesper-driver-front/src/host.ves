@@ -1,9 +1,8 @@
 // The driver's host seam (#2919). Every pass this package does not run in
 // Vesper yet is one function here, over a `HostSession` the driver lends
-// it. This module is the hybrid compiler's host: each function is one
-// `HybridDriver` call into the Rust session (crates/vesper-hybrid/src/
-// driver.rs `host`), which keeps its own state, so the session here stays
-// empty. @vesper/cli's Stage 2 build replaces this module with one of the
+// it. This module is the hybrid compiler's host. The compiler owns the
+// pass state. The driver keeps failure text while it reports the error.
+// @vesper/cli's Stage 2 build replaces this module with one of the
 // same items in Vesper, which keeps its state in the session and answers a
 // pass it cannot run yet as a failure with its message. Keep only those
 // items here.
@@ -12,41 +11,32 @@
 // native backend inlines every function that performs a handled effect
 // into its handler; over the whole driver that does not fit in memory.
 
+use super::{fail_code};
+
 // `hd_session`'s answer for a session it opened.
 const SESSION_OPEN: u32 = 1;
 // The first buffer `dh_text` lends `hd_text`.
 const TEXT_START_BYTES: u64 = 256;
 
-// The host's state between passes, for the host to use as it needs: a
-// pass's text, the source it read, the words and expansion of a parse, and
-// a count.
+// The error from the last failed operation belongs to that session.
 pub struct HostSession {
     text: ChunkSeq[u8],
-    source: ChunkSeq[u8],
-    words: ChunkSeq[u64],
-    expansion: ChunkSeq[u64],
-    count: u64,
     // The loaded package carries `.vsys` libraries (`LoadPackage`'s answer).
     vsys: bool
 }
 
 // The hybrid driver selects its own Bridge target from the session record.
-pub fn dh_set_vsys_target(inout _s: HostSession, _selected: u64) {}
+impl HostSession {
+    pub fn set_vsys_target(in self, _selected: u64) {}
+}
 
 // An empty session.
 pub fn host_session_new() -> HostSession {
-    HostSession {
-        text: ChunkSeq::new[u8](),
-        source: ChunkSeq::new[u8](),
-        words: ChunkSeq::new[u64](),
-        expansion: ChunkSeq::new[u64](),
-        count: 0,
-        vsys: false
-    }
+    HostSession { text: ChunkSeq::new[u8](), vsys: false }
 }
 
 // Record that the loaded package carries `.vsys` libraries.
-pub fn dh_set_vsys(inout s: HostSession) {
+pub fn dh_set_vsys(inout s.{vsys}: HostSession) {
     s.vsys = true;
 }
 
@@ -72,25 +62,38 @@ pub fn dh_commands_answered() eff [Ffi[HybridDriver]] {
 
 // Open the session over @vesper/driver's options record; false when the
 // host cannot decode it.
-pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[HybridDriver]] {
-    HybridDriver::hd_session(in record) == SESSION_OPEN
+impl HostSession {
+    pub fn open(inout self.{text}, in record: Slice[u8]) -> bool eff [Ffi[HybridDriver]] {
+        self.text.clear();
+        HybridDriver::hd_session(in record) == SESSION_OPEN
+    }
 }
 
 // The end of the session.
-pub fn dh_close(inout s: HostSession) eff [Ffi[HybridDriver]] {
+pub fn dh_close(in s: HostSession) eff [Ffi[HybridDriver]] {
     HybridDriver::hd_free();
 }
 
 // Pass `which` with its argument: its count or 0, -1 when its error message
 // is the session's text, or -2 when it panicked.
-pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
-    HybridDriver::hd_step(which, in arg)
+impl HostSession {
+    pub fn step(inout self.{text}, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+        finish(inout self.text, HybridDriver::hd_step(which, in arg))
+    }
 }
 
-// The session's text: a pass's error message or result, grown until it
-// fits.
-pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+// Preserve a failed call's message before any other host call can
+// replace it. Successful passes can return large results, read on demand.
+fn finish(inout text: ChunkSeq[u8], status: i64) -> i64 eff [Ffi[HybridDriver]] {
+    if status == fail_code() {
+        read_text(inout text);
+    } else {
+        text.clear();
+    }
+    status
+}
+
+fn read_text(inout buf: ChunkSeq[u8]) eff [Ffi[HybridDriver]] {
     buf.resize(TEXT_START_BYTES, 0);
     loop {
         let n = HybridDriver::hd_text(inout buf.as_slice_mut());
@@ -106,38 +109,53 @@ pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
         }
         break;
     }
+}
+
+pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if s.text.is_empty() {
+        read_text(inout buf);
+    } else {
+        buf.extend(in s.text.as_slice());
+    }
     buf
 }
 
 // The session's parse from the words of a parse the driver ran itself, over
 // the source it read (UTF-8, which the driver checked).
-pub fn dh_parsed(
-    inout s: HostSession,
-    in words: Slice[u64],
-    in source: Slice[u8]
-) -> i64 eff [Ffi[HybridDriver]] {
-    HybridDriver::hd_parsed(in words, in source)
+impl HostSession {
+    pub fn parsed(
+        inout self.{text},
+        in words: Slice[u64],
+        in source: Slice[u8]
+    ) -> i64 eff [Ffi[HybridDriver]] {
+        finish(inout self.text, HybridDriver::hd_parsed(in words, in source))
+    }
 }
 
 // The session's parse of a sugar expansion the driver ran itself, over the
 // source it read (UTF-8, which the driver checked).
-pub fn dh_parsed_sugar(
-    inout s: HostSession,
-    in words: Slice[u64],
-    in expansion: Slice[u64],
-    in source: Slice[u8]
-) -> i64 eff [Ffi[HybridDriver]] {
-    HybridDriver::hd_parsed_sugar(in words, in expansion, in source)
+impl HostSession {
+    pub fn parsed_sugar(
+        inout self.{text},
+        in words: Slice[u64],
+        in expansion: Slice[u64],
+        in source: Slice[u8]
+    ) -> i64 eff [Ffi[HybridDriver]] {
+        finish(inout self.text, HybridDriver::hd_parsed_sugar(in words, in expansion, in source))
+    }
 }
 
 // The package graph the driver assembled itself, with the graph's own bytes
 // (`graph_arg`); no bytes when the host read the graph (`LoadPackage`).
-pub fn dh_assembled(
-    inout s: HostSession,
-    in words: Slice[u64],
-    in graph: Slice[u8]
-) -> i64 eff [Ffi[HybridDriver]] {
-    HybridDriver::hd_assembled(in words, in graph)
+impl HostSession {
+    pub fn assembled(
+        inout self.{text},
+        in words: Slice[u64],
+        in graph: Slice[u8]
+    ) -> i64 eff [Ffi[HybridDriver]] {
+        finish(inout self.text, HybridDriver::hd_assembled(in words, in graph))
+    }
 }
 
 // 1 when the driver parses a standalone source itself, else 0.
@@ -147,6 +165,8 @@ pub fn dh_front_begin() -> u32 eff [Ffi[HybridDriver]] {
 
 // `text` on stdout as the command's output: 0, or -1 with the write error
 // as the session's text.
-pub fn dh_write(inout s: HostSession, in text: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
-    HybridDriver::hd_write(in text)
+impl HostSession {
+    pub fn write(inout self.{text}, in text: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+        finish(inout self.text, HybridDriver::hd_write(in text))
+    }
 }

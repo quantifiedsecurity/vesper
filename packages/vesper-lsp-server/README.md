@@ -8,7 +8,7 @@ functions of its `HybridCommands` import):
 
 - `lsp_engine_frame(body)` runs one body and reports continue, clean
   exit, unclean exit or failure.
-- `lsp_engine_take(buf)` copies the answer frames out.
+- `lsp_engine_take(inout buf, n)` appends the next `n` bytes of answer frames to `buf`.
 - `lsp_engine_exit()` and `lsp_engine_error(buf)` report the outcome.
 - `lsp_engine_deadline()` and `lsp_engine_tick()` run the debounce timers
   and background proof runs while the loop waits for the client.

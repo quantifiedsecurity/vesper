@@ -34,7 +34,7 @@ copy enum Match {
     Exhausted
 }
 
-fn at(in items: ChunkSeq[u64], index: u64) -> u64 {
+fn at(in items: Slice[u64], index: u64) -> u64 {
     items.try_get(index).unwrap_or(0)
 }
 
@@ -42,7 +42,7 @@ fn spend(inout budget: u64, cost: u64) -> bool {
     if cost > budget {
         return false;
     }
-    budget = wrapping_sub(budget, cost);
+    budget = budget -% cost;
     true
 }
 
@@ -52,13 +52,13 @@ fn mark_children(
     inout budget: u64,
     inout marked: ChunkSeq[bool]
 ) -> bool {
-    let start = at(in schema.offsets, term);
-    let end = at(in schema.offsets, wrapping_add(term, 1));
-    if !spend(inout budget, wrapping_sub(end, start)) {
+    let start = at(in schema.offsets.as_slice(), term);
+    let end = at(in schema.offsets.as_slice(), term +% 1);
+    if !spend(inout budget, end -% start) {
         return false;
     }
     for edge in start..end {
-        let ok = marked.try_set(at(in schema.children, edge), true);
+        let ok = marked.try_set(at(in schema.children.as_slice(), edge), true);
     }
     true
 }
@@ -70,12 +70,12 @@ fn collect_emissions(in schema: Schema, inout budget: u64, inout emissions: Chun
     }
     let mut reachable = ChunkSeq::new[bool]();
     reachable.resize(terms, false);
-    let goal = wrapping_sub(schema.left.len(), 1);
-    let left = reachable.try_set(at(in schema.left, goal), true);
-    let right = reachable.try_set(at(in schema.right, goal), true);
+    let goal = schema.left.len() -% 1;
+    let left = reachable.try_set(at(in schema.left.as_slice(), goal), true);
+    let right = reachable.try_set(at(in schema.right.as_slice(), goal), true);
     let mut term = terms;
     while term > schema.variables {
-        term = wrapping_sub(term, 1);
+        term = term -% 1;
         if !reachable.try_get(term).unwrap_or(false) {
             continue;
         }
@@ -95,7 +95,7 @@ fn match_image(
     inout image: ChunkSeq[u64]
 ) -> Match {
     let missing = source.sorts.len();
-    let count = wrapping_add(target.trigger, 1);
+    let count = target.trigger +% 1;
     if !spend(inout budget, count) {
         return Match::Exhausted;
     }
@@ -103,38 +103,38 @@ fn match_image(
     let root = image.try_set(target.trigger, term);
     let mut node = count;
     while node > 0 {
-        node = wrapping_sub(node, 1);
-        let mapped = at(in image, node);
+        node = node -% 1;
+        let mapped = at(in image.as_slice(), node);
         if mapped == missing {
             if node < target.variables {
                 return Match::Incompatible;
             }
             continue;
         }
-        if at(in source.sorts, mapped) != at(in target.sorts, node) {
+        if at(in source.sorts.as_slice(), mapped) != at(in target.sorts.as_slice(), node) {
             return Match::Incompatible;
         }
         if node < target.variables {
             continue;
         }
         if mapped < source.variables
-            || at(in source.symbols, mapped) != at(in target.symbols, node)
+            || at(in source.symbols.as_slice(), mapped) != at(in target.symbols.as_slice(), node)
         {
             return Match::Incompatible;
         }
-        let start = at(in target.offsets, node);
-        let arity = wrapping_sub(at(in target.offsets, wrapping_add(node, 1)), start);
-        let mapped_start = at(in source.offsets, mapped);
-        if arity != wrapping_sub(at(in source.offsets, wrapping_add(mapped, 1)), mapped_start) {
+        let start = at(in target.offsets.as_slice(), node);
+        let arity = at(in target.offsets.as_slice(), node +% 1) -% start;
+        let mapped_start = at(in source.offsets.as_slice(), mapped);
+        if arity != (at(in source.offsets.as_slice(), mapped +% 1) -% mapped_start) {
             return Match::Incompatible;
         }
         if !spend(inout budget, arity) {
             return Match::Exhausted;
         }
         for offset in 0..arity {
-            let child = at(in target.children, wrapping_add(start, offset));
-            let mapped_child = at(in source.children, wrapping_add(mapped_start, offset));
-            let previous = at(in image, child);
+            let child = at(in target.children.as_slice(), start +% offset);
+            let mapped_child = at(in source.children.as_slice(), mapped_start +% offset);
+            let previous = at(in image.as_slice(), child);
             if previous != missing && previous != mapped_child {
                 return Match::Incompatible;
             }
@@ -162,13 +162,13 @@ fn classify(in source: Schema, term: u64, in target: Schema, inout budget: u64) 
     retained.resize(source.sorts.len(), false);
     let mut grows = false;
     for variable in 0..target.variables {
-        let mapped = at(in image, variable);
+        let mapped = at(in image.as_slice(), variable);
         let ok = retained.try_set(mapped, true);
         grows = grows || mapped >= source.variables;
     }
     let mut node = retained.len();
     while node > source.variables {
-        node = wrapping_sub(node, 1);
+        node = node -% 1;
         if retained.try_get(node).unwrap_or(false)
             && !mark_children(in source, node, inout budget, inout retained)
         {
@@ -200,18 +200,19 @@ fn emission(
         if !spend(inout budget, 1) {
             return false;
         }
-        let term = at(in emissions, i);
-        if at(in source.sorts, term) != at(in target.sorts, target.trigger)
-            || at(in source.symbols, term) != at(in target.symbols, target.trigger)
+        let term = at(in emissions.as_slice(), i);
+        if at(in source.sorts.as_slice(), term) != at(in target.sorts.as_slice(), target.trigger)
+            || at(in source.symbols.as_slice(), term)
+                != at(in target.symbols.as_slice(), target.trigger)
         {
             continue;
         }
         match classify(in source, term, in target, inout budget) {
             Match::Growing => {
-                found = Option::Some(Emission { term: term, grows: true });
+                found = Option::Some(Emission { term, grows: true });
                 break;
             },
-            Match::Stationary => found = Option::Some(Emission { term: term, grows: false }),
+            Match::Stationary => found = Option::Some(Emission { term, grows: false }),
             Match::Exhausted => return false,
             Match::Incompatible => {},
         }
@@ -277,9 +278,9 @@ pub fn analyze(in schemas: ChunkSeq[Schema], budget: u64) -> TriggerGrowth {
             if !collect_emissions(in schema, inout remaining, inout emissions) {
                 return TriggerGrowth::TriggerAnalysisBudgetExceeded;
             }
-            summaries.push(TriggerSummary { axiom: axiom, first: first, after: emissions.len() });
+            summaries.push(TriggerSummary { axiom, first, after: emissions.len() });
         }
-        axiom = wrapping_add(axiom, 1);
+        axiom = axiom +% 1;
     }
     for i in 0..summaries.len() {
         let first = match summaries.try_get(i) {

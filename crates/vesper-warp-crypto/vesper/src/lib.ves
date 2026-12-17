@@ -143,18 +143,18 @@ fn cipher_hash(c: Cipher) -> u32 {
 
 fn check_pn(pn: u64) eff [Fail[WcErr]] {
     if pn >= PN_LIMIT {
-        Fail::raise(WcErr::PacketNumberOutOfRange { pn: pn });
+        Fail::raise(WcErr::PacketNumberOutOfRange { pn });
     }
 }
 
 fn too_short(needed: u64, available: u64) eff [Fail[WcErr]] {
-    Fail::raise(WcErr::BufferTooShort { needed: needed, available: available });
+    Fail::raise(WcErr::BufferTooShort { needed, available });
 }
 
 // `start + len`, raising `BufferTooShort` past `available` (or on
 // overflow, with `needed` saturated).
 fn checked_end(start: u64, len: u64, available: u64) -> u64 eff [Fail[WcErr]] {
-    let end = wrapping_add(start, len);
+    let end = start +% len;
     if end < start {
         too_short(U64_MAX, available);
     }
@@ -165,10 +165,7 @@ fn checked_end(start: u64, len: u64, available: u64) -> u64 eff [Fail[WcErr]] {
 }
 
 fn byte(in buf: Slice[u8], at: u64) -> u8 {
-    match buf.try_get(at) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    buf.try_get(at).unwrap_or(0)
 }
 
 fn put(inout buf: Slice[u8], at: u64, v: u8) {
@@ -188,14 +185,14 @@ fn expand_label(
     inout scratch: Slice[u8]
 ) eff [Ffi[Crypto], Fail[CryptoError]] {
     let n = r#out.len();
-    let full = wrapping_add(6, label.len());
+    let full = 6 +% label.len();
     put(inout scratch, 0, wrapping_u8(n >> 8));
     put(inout scratch, 1, wrapping_u8(n));
     put(inout scratch, 2, wrapping_u8(full));
     let _a = scratch.try_copy_from(3, in "tls13 ".as_bytes());
     let _b = scratch.try_copy_from(9, in label);
-    let info_len = wrapping_add(full, 4);
-    put(inout scratch, wrapping_sub(info_len, 1), 0);
+    let info_len = full +% 4;
+    put(inout scratch, info_len -% 1, 0);
     hkdf_expand(cipher_hash(c), in secret, in scratch[0..info_len], inout r#out);
     wipe(inout scratch[0..info_len]);
 }
@@ -204,7 +201,7 @@ fn expand_label(
 pub fn secret_check(c: Cipher, len: u64) eff [Fail[WcErr]] {
     let expected = cipher_secret_len(c);
     if len != expected {
-        Fail::raise(WcErr::SecretLength { expected: expected, actual: len });
+        Fail::raise(WcErr::SecretLength { expected, actual: len });
     }
 }
 
@@ -235,7 +232,7 @@ pub fn key_material(
 
 fn check_cid(len: u64) eff [Fail[WcErr]] {
     if len > MAX_CID_LEN {
-        Fail::raise(WcErr::ConnectionIdTooLong { len: len });
+        Fail::raise(WcErr::ConnectionIdTooLong { len });
     }
 }
 
@@ -247,20 +244,16 @@ fn initial_salt(inout r#out: Slice[u8]) {
         if i >= 20 {
             break;
         }
-        let hi = nibble(byte(in salt, wrapping_mul(i, 2)));
-        let lo = nibble(byte(in salt, wrapping_add(wrapping_mul(i, 2), 1)));
-        put(inout r#out, i, wrapping_u8(wrapping_add(wrapping_mul(hi, 16), lo)));
-        i = wrapping_add(i, 1);
+        let hi = nibble(byte(in salt, i *% 2));
+        let lo = nibble(byte(in salt, (i *% 2) +% 1));
+        put(inout r#out, i, wrapping_u8((hi *% 16) +% lo));
+        i = i +% 1;
     }
 }
 
 fn nibble(c: u8) -> u64 {
     let v = widen_u64(c);
-    if v >= 97 {
-        wrapping_sub(v, 87)
-    } else {
-        wrapping_sub(v, 48)
-    }
+    if v >= 97 { v -% 87 } else { v -% 48 }
 }
 
 // `out = HKDF-Extract(initial_salt, client_dcid)`, the common Initial
@@ -305,10 +298,10 @@ fn nonce_into(in iv: Slice[u8], pn: u64, inout scratch: Slice[u8]) {
         let m = if i < 4 {
             0
         } else {
-            wrapping_u8(wrapping_shr_u64(pn, wrapping_u32(wrapping_mul(wrapping_sub(11, i), 8))))
+            wrapping_u8(wrapping_shr_u64(pn, wrapping_u32((11 -% i) *% 8)))
         };
         put(inout scratch, i, b ^ m);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -363,7 +356,7 @@ pub fn packet_open(
     if !open_in_place(in a, in iv, pn, inout buf, header_len, inout scratch) {
         Fail::raise(WcErr::AuthenticationFailed);
     }
-    wrapping_sub(buf.len(), min)
+    (buf.len() -% min)
 }
 
 // The AEAD step of an open, after the bounds checks: false when the tag
@@ -405,8 +398,8 @@ fn sample_start(len: u64, pn_offset: u64) -> u64 eff [Fail[WcErr]] {
     if pn_offset == 0 {
         Fail::raise(WcErr::InvalidPacketNumberOffset);
     }
-    let start = wrapping_add(pn_offset, 4);
-    let end = wrapping_add(start, SAMPLE_LEN);
+    let start = pn_offset +% 4;
+    let end = start +% SAMPLE_LEN;
     if start < pn_offset || end < start {
         Fail::raise(WcErr::SampleOutOfBounds { sample_end: U64_MAX, packet_len: len });
     }
@@ -425,7 +418,7 @@ fn pack5(in b: Slice[u8]) -> u64 {
 }
 
 fn mask_byte(mask: u64, i: u64) -> u8 {
-    wrapping_u8(wrapping_shr_u64(mask, wrapping_u32(wrapping_mul(wrapping_sub(4, i), 8))))
+    wrapping_u8(wrapping_shr_u64(mask, wrapping_u32((4 -% i) *% 8)))
 }
 
 // The AES header-protection mask (RFC 9001 §5.4.3) of the sample of `buf`
@@ -437,7 +430,7 @@ pub fn hp_mask_aes(
     inout scratch: Slice[u8]
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr]] {
     let start = sample_start(buf.len(), pn_offset);
-    let _c = scratch.try_copy_from(0, in buf[start..wrapping_add(start, SAMPLE_LEN)]);
+    let _c = scratch.try_copy_from(0, in buf[start..(start +% SAMPLE_LEN)]);
     let ok = handle Fail[CryptoError] in {
         aes_encrypt_block(in hp, inout scratch[0..SAMPLE_LEN]);
         true
@@ -472,8 +465,8 @@ pub fn hp_mask_chacha(
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
-        counter = wrapping_shl_u32(counter, 8) | widen_u32(byte(in buf, wrapping_add(start, i)));
+        i = i -% 1;
+        counter = wrapping_shl_u32(counter, 8) | widen_u32(byte(in buf, start +% i));
     }
     let ok = handle Fail[CryptoError] in {
         chacha20_block(
@@ -506,7 +499,7 @@ fn first_byte_mask(first: u8) -> u8 {
 
 // The top `pn_len` bytes of a 32-bit word.
 fn field_keep(pn_len: u64) -> u32 {
-    wrapping_shl_u32(4294967295, wrapping_u32(wrapping_mul(wrapping_sub(4, pn_len), 8)))
+    wrapping_shl_u32(4294967295, wrapping_u32((4 -% pn_len) *% 8))
 }
 
 fn apply_mask(inout buf: Slice[u8], pn_offset: u64, pn_len: u64, mask: u64) {
@@ -528,9 +521,9 @@ fn apply_mask(inout buf: Slice[u8], pn_offset: u64, pn_len: u64, mask: u64) {
                 if i >= pn_len {
                     break;
                 }
-                let at = wrapping_add(pn_offset, i);
-                put(inout buf, at, byte(in buf, at) ^ mask_byte(mask, wrapping_add(i, 1)));
-                i = wrapping_add(i, 1);
+                let at = pn_offset +% i;
+                put(inout buf, at, byte(in buf, at) ^ mask_byte(mask, i +% 1));
+                i = i +% 1;
             }
         },
     }
@@ -541,7 +534,7 @@ fn apply_mask(inout buf: Slice[u8], pn_offset: u64, pn_len: u64, mask: u64) {
 // give the packet-number length.
 pub fn hp_apply(inout buf: Slice[u8], pn_offset: u64, mask: u64) eff [Fail[WcErr]] {
     let _s = sample_start(buf.len(), pn_offset);
-    let pn_len = wrapping_add(widen_u64(byte(in buf, 0) & 3), 1);
+    let pn_len = widen_u64(byte(in buf, 0) & 3) +% 1;
     apply_mask(inout buf, pn_offset, pn_len, mask);
 }
 
@@ -552,23 +545,14 @@ pub fn hp_remove(inout buf: Slice[u8], pn_offset: u64, mask: u64) -> Unprot eff 
     let _s = sample_start(buf.len(), pn_offset);
     let protected = byte(in buf, 0);
     let first = protected ^ (mask_byte(mask, 0) & first_byte_mask(protected));
-    let pn_len = wrapping_add(widen_u64(first & 3), 1);
+    let pn_len = widen_u64(first & 3) +% 1;
     // pn_offset + 4 <= the sample start < buf.len(): the field is in bounds.
     apply_mask(inout buf, pn_offset, pn_len, mask);
     let truncated = match buf.try_read_u32_be(pn_offset) {
-        Option::Some(field) => widen_u64(wrapping_shr_u32(
-            field,
-            wrapping_u32(wrapping_mul(wrapping_sub(4, pn_len), 8))
-        )),
+        Option::Some(field) => widen_u64(wrapping_shr_u32(field, wrapping_u32((4 -% pn_len) *% 8))),
         Option::None => 0,
     };
-    Unprot {
-        pn_offset: pn_offset,
-        pn_len: pn_len,
-        truncated_pn: truncated,
-        first_byte: first,
-        mask: mask
-    }
+    Unprot { pn_offset, pn_len, truncated_pn: truncated, first_byte: first, mask }
 }
 
 // `hp_apply` with the AES mask of the sealed packet: one call per packet.
@@ -622,18 +606,18 @@ pub fn hp_reapply(inout buf: Slice[u8], in h: Unprot) {
 
 // Whether `full_pn`'s low `pn_len` bytes equal the truncated value.
 pub fn unprot_encodes(in h: Unprot, full_pn: u64) -> bool {
-    let bits = wrapping_mul(h.pn_len, 8);
+    let bits = h.pn_len *% 8;
     let low = if bits >= 64 {
         full_pn
     } else {
-        full_pn & wrapping_sub(wrapping_shl_u64(1, wrapping_u32(bits)), 1)
+        full_pn & (wrapping_shl_u64(1, wrapping_u32(bits)) -% 1)
     };
     low == h.truncated_pn
 }
 
 // Whether the packet-number field of `buf` encodes the low bytes of `pn`.
 pub fn truncated_matches(in buf: Slice[u8], pn_offset: u64, pn_len: u64, pn: u64) -> bool {
-    let end = wrapping_add(pn_offset, pn_len);
+    let end = pn_offset +% pn_len;
     if end < pn_offset || end > buf.len() || pn_len > 8 {
         return false;
     }
@@ -642,11 +626,11 @@ pub fn truncated_matches(in buf: Slice[u8], pn_offset: u64, pn_len: u64, pn: u64
         if i >= pn_len {
             break;
         }
-        let shift = wrapping_u32(wrapping_mul(wrapping_sub(wrapping_sub(pn_len, 1), i), 8));
-        if byte(in buf, wrapping_add(pn_offset, i)) != wrapping_u8(wrapping_shr_u64(pn, shift)) {
+        let shift = wrapping_u32(((pn_len -% 1) -% i) *% 8);
+        if byte(in buf, pn_offset +% i) != wrapping_u8(wrapping_shr_u64(pn, shift)) {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     true
 }
@@ -670,7 +654,7 @@ pub copy struct SealerSt {
 
 pub fn sealer_new(id: u64, c: Cipher, key_phase: u8) -> SealerSt {
     SealerSt {
-        id: id,
+        id,
         generation: 0,
         next_pn: 0,
         issued_this_key: 0,
@@ -678,12 +662,12 @@ pub fn sealer_new(id: u64, c: Cipher, key_phase: u8) -> SealerSt {
         issued: 0,
         sealed: 0,
         abandoned: 0,
-        key_phase: key_phase
+        key_phase
     }
 }
 
 // Lowers (never raises) the per-key confidentiality limit.
-pub fn sealer_lower_limit(inout s: SealerSt, limit: u64) {
+pub fn sealer_lower_limit(inout s.{confidentiality_limit}: SealerSt, limit: u64) {
     if limit < s.confidentiality_limit {
         s.confidentiality_limit = limit;
     }
@@ -694,9 +678,9 @@ pub fn sealer_remaining(in s: SealerSt) -> u64 {
     let by_limit = if s.issued_this_key >= s.confidentiality_limit {
         0
     } else {
-        wrapping_sub(s.confidentiality_limit, s.issued_this_key)
+        s.confidentiality_limit -% s.issued_this_key
     };
-    let by_space = wrapping_sub(PN_LIMIT, s.next_pn);
+    let by_space = PN_LIMIT -% s.next_pn;
     if by_limit < by_space {
         by_limit
     } else {
@@ -706,24 +690,29 @@ pub fn sealer_remaining(in s: SealerSt) -> u64 {
 
 // Issues the ticket for `pn`, which must exceed every packet number issued
 // so far and be below 2^62.
-pub fn sealer_ticket(inout s: SealerSt, pn: u64) eff [Fail[WcErr]] {
+pub fn sealer_ticket(
+    inout s.{issued, issued_this_key, next_pn, confidentiality_limit}: SealerSt,
+    pn: u64
+) eff [Fail[WcErr]] {
     check_pn(pn);
     if pn < s.next_pn {
-        if wrapping_add(pn, 1) == s.next_pn {
-            Fail::raise(WcErr::PacketNumberReused { pn: pn });
+        if (pn +% 1) == s.next_pn {
+            Fail::raise(WcErr::PacketNumberReused { pn });
         }
         Fail::raise(WcErr::PacketNumberRegression { requested: pn, next_allowed: s.next_pn });
     }
     if s.issued_this_key >= s.confidentiality_limit {
         Fail::raise(WcErr::ConfidentialityLimitReached);
     }
-    s.next_pn = wrapping_add(pn, 1);
-    s.issued_this_key = wrapping_add(s.issued_this_key, 1);
-    s.issued = wrapping_add(s.issued, 1);
+    s.next_pn = pn +% 1;
+    s.issued_this_key = s.issued_this_key +% 1;
+    s.issued = s.issued +% 1;
 }
 
 // Issues the ticket for the next packet number and returns it.
-pub fn sealer_next_ticket(inout s: SealerSt) -> u64 eff [Fail[WcErr]] {
+pub fn sealer_next_ticket(
+    inout s.{confidentiality_limit, issued, issued_this_key, next_pn}: SealerSt
+) -> u64 eff [Fail[WcErr]] {
     if s.next_pn >= PN_LIMIT {
         Fail::raise(WcErr::PacketNumbersExhausted);
     }
@@ -749,7 +738,7 @@ fn check_seal(
     if pn_offset == 0 {
         Fail::raise(WcErr::InvalidPacketNumberOffset);
     }
-    if buf.len() == 0 {
+    if buf.is_empty() {
         too_short(1, 0);
     }
     let first = byte(in buf, 0);
@@ -761,13 +750,13 @@ fn check_seal(
             Fail::raise(WcErr::KeyPhaseMismatch);
         }
     }
-    let pn_len = wrapping_add(widen_u64(first & 3), 1);
-    let header_len = wrapping_add(pn_offset, pn_len);
+    let pn_len = widen_u64(first & 3) +% 1;
+    let header_len = pn_offset +% pn_len;
     if header_len < pn_offset {
         too_short(U64_MAX, buf.len());
     }
-    let with_payload = wrapping_add(header_len, payload_len);
-    let total = wrapping_add(with_payload, TAG_LEN);
+    let with_payload = header_len +% payload_len;
+    let total = with_payload +% TAG_LEN;
     if with_payload < header_len || total < with_payload {
         too_short(U64_MAX, buf.len());
     }
@@ -775,9 +764,9 @@ fn check_seal(
         too_short(total, buf.len());
     }
     // pn_offset < total, so this cannot overflow.
-    let sample_end = wrapping_add(wrapping_add(pn_offset, 4), SAMPLE_LEN);
+    let sample_end = (pn_offset +% 4) +% SAMPLE_LEN;
     if sample_end > total {
-        Fail::raise(WcErr::SampleOutOfBounds { sample_end: sample_end, packet_len: total });
+        Fail::raise(WcErr::SampleOutOfBounds { sample_end, packet_len: total });
     }
     if !truncated_matches(in buf, pn_offset, pn_len, pn) {
         Fail::raise(WcErr::PacketNumberMismatch);
@@ -803,23 +792,23 @@ pub fn sealer_seal(
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr]] {
     let header_len = check_seal(in s, t_sealer, t_generation, pn, in buf, pn_offset, payload_len);
     let len = packet_seal(in a, in iv, pn, inout buf, header_len, payload_len, inout scratch);
-    s.sealed = wrapping_add(s.sealed, 1);
+    s.sealed = s.sealed +% 1;
     len
 }
 
 // Counts an abandoned ticket; false for another sealer's ticket.
-pub fn sealer_abandon(inout s: SealerSt, t_sealer: u64) -> bool {
+pub fn sealer_abandon(inout s.{abandoned, id}: SealerSt, t_sealer: u64) -> bool {
     if t_sealer != s.id {
         return false;
     }
-    s.abandoned = wrapping_add(s.abandoned, 1);
+    s.abandoned = s.abandoned +% 1;
     true
 }
 
 // Moves to the next key phase (the caller installs the next packet key;
 // the header key is unchanged, RFC 9001 §6). Outstanding tickets go stale.
-pub fn sealer_rekey(inout s: SealerSt) {
-    s.generation = wrapping_add(s.generation, 1);
+pub fn sealer_rekey(inout s.{generation, issued_this_key, key_phase}: SealerSt) {
+    s.generation = s.generation +% 1;
     s.issued_this_key = 0;
     if s.key_phase == 1 {
         s.key_phase = 2;
@@ -856,7 +845,7 @@ pub fn opener_new(c: Cipher) -> OpenerSt {
     }
 }
 
-pub fn opener_lower_limit(inout o: OpenerSt, limit: u64) {
+pub fn opener_lower_limit(inout o.{integrity_limit}: OpenerSt, limit: u64) {
     if limit < o.integrity_limit {
         o.integrity_limit = limit;
     }
@@ -885,23 +874,18 @@ pub fn opener_open(
     if !unprot_encodes(in h, full_pn) {
         Fail::raise(WcErr::PacketNumberMismatch);
     }
-    let header_len = wrapping_add(h.pn_offset, h.pn_len);
+    let header_len = h.pn_offset +% h.pn_len;
     let min = checked_end(header_len, TAG_LEN, buf.len());
     if !open_in_place(in a, in iv, full_pn, inout buf, header_len, inout scratch) {
-        o.failures = wrapping_add(o.failures, 1);
+        o.failures = o.failures +% 1;
         Fail::raise(WcErr::AuthenticationFailed);
     }
-    let payload_len = wrapping_sub(buf.len(), min);
+    let payload_len = buf.len() -% min;
     if !o.has_largest || full_pn > o.largest {
         o.largest = full_pn;
     }
     o.has_largest = true;
-    Opened {
-        packet_number: full_pn,
-        header_len: header_len,
-        payload_len: payload_len,
-        first_byte: h.first_byte
-    }
+    Opened { packet_number: full_pn, header_len, payload_len, first_byte: h.first_byte }
 }
 
 // ---------------------------------------------------------------------------
@@ -958,11 +942,11 @@ pub fn onertt_new(c: Cipher, retire_window_ns: u64) -> OneRttSt {
         previous_deadline: 0,
         failures: 0,
         integrity_limit: cipher_integrity_limit(c),
-        retire_window_ns: retire_window_ns
+        retire_window_ns
     }
 }
 
-pub fn onertt_lower_limit(inout k: OneRttSt, limit: u64) {
+pub fn onertt_lower_limit(inout k.{integrity_limit}: OneRttSt, limit: u64) {
     if limit < k.integrity_limit {
         k.integrity_limit = limit;
     }
@@ -970,7 +954,11 @@ pub fn onertt_lower_limit(inout k: OneRttSt, limit: u64) {
 
 // An acknowledgement of a packet sent under the current send keys permits
 // the next key update.
-pub fn onertt_on_acked(inout k: OneRttSt, in s: SealerSt, pn: u64) {
+pub fn onertt_on_acked(
+    inout k.{send_phase_acked, send_phase_first_pn}: OneRttSt,
+    in s: SealerSt,
+    pn: u64
+) {
     if pn >= k.send_phase_first_pn && pn < s.next_pn {
         k.send_phase_acked = true;
     }
@@ -984,7 +972,10 @@ pub fn onertt_update_permitted(in k: OneRttSt, in s: SealerSt) -> bool {
 
 // The send side's move to the next phase, after the caller installed the
 // next packet key.
-pub fn onertt_rotated_send(inout k: OneRttSt, inout s: SealerSt) {
+pub fn onertt_rotated_send(
+    inout k.{send_phase_acked, send_phase_first_pn}: OneRttSt,
+    inout s.{generation, issued_this_key, key_phase, next_pn}: SealerSt
+) {
     sealer_rekey(inout s);
     k.send_phase_first_pn = s.next_pn;
     k.send_phase_acked = false;
@@ -1000,7 +991,10 @@ pub fn onertt_check_update(in k: OneRttSt, in s: SealerSt) eff [Fail[WcErr]] {
 
 // Whether the previous receive key's window has passed (the caller drops
 // it).
-pub fn onertt_discard_expired(inout k: OneRttSt, now_ns: u64) -> bool {
+pub fn onertt_discard_expired(
+    inout k.{has_previous, previous_deadline}: OneRttSt,
+    now_ns: u64
+) -> bool {
     if k.has_previous && now_ns >= k.previous_deadline {
         k.has_previous = false;
         return true;
@@ -1049,7 +1043,16 @@ pub fn onertt_choose(in k: OneRttSt, in h: Unprot, pn: u64) -> Choice eff [Fail[
 // the phase state. On error the payload is unchanged and only an
 // authentication failure is counted.
 pub fn onertt_open(
-    inout k: OneRttSt,
+    inout k.{
+        failures,
+        has_previous,
+        previous_deadline,
+        previous_generation,
+        recv_first_pn,
+        recv_generation,
+        recv_has_first,
+        retire_window_ns
+    }: OneRttSt,
     in s: SealerSt,
     choice: Choice,
     in a: Aead,
@@ -1060,14 +1063,14 @@ pub fn onertt_open(
     now_ns: u64,
     inout scratch: Slice[u8]
 ) -> OneRttOpened eff [Ffi[Crypto], Fail[WcErr]] {
-    let header_len = wrapping_add(h.pn_offset, h.pn_len);
+    let header_len = h.pn_offset +% h.pn_len;
     check_pn(pn);
     let min = checked_end(header_len, TAG_LEN, buf.len());
     if !open_in_place(in a, in iv, pn, inout buf, header_len, inout scratch) {
-        k.failures = wrapping_add(k.failures, 1);
+        k.failures = k.failures +% 1;
         Fail::raise(WcErr::AuthenticationFailed);
     }
-    let payload_len = wrapping_sub(buf.len(), min);
+    let payload_len = buf.len() -% min;
     let mut generation = k.recv_generation;
     let mut promoted = false;
     let mut rotate_send = false;
@@ -1082,11 +1085,11 @@ pub fn onertt_open(
             generation = k.previous_generation;
         },
         Choice::Next => {
-            generation = wrapping_add(k.recv_generation, 1);
+            generation = k.recv_generation +% 1;
             promoted = true;
             k.has_previous = true;
             k.previous_generation = k.recv_generation;
-            let deadline = wrapping_add(now_ns, k.retire_window_ns);
+            let deadline = now_ns +% k.retire_window_ns;
             k.previous_deadline = if deadline < now_ns { U64_MAX } else { deadline };
             k.recv_generation = generation;
             k.recv_has_first = true;
@@ -1097,12 +1100,12 @@ pub fn onertt_open(
     }
     OneRttOpened {
         packet_number: pn,
-        header_len: header_len,
-        payload_len: payload_len,
+        header_len,
+        payload_len,
         first_byte: h.first_byte,
-        generation: generation,
-        promoted: promoted,
-        rotate_send: rotate_send
+        generation,
+        promoted,
+        rotate_send
     }
 }
 
@@ -1121,23 +1124,20 @@ fn retry_nonce(inout r#out: ChunkSeq[u8]) {
 fn hex_into(in h: Slice[u8], inout r#out: ChunkSeq[u8]) {
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= h.len() {
+        if (i +% 1) >= h.len() {
             break;
         }
         let hi = nibble(byte(in h, i));
-        let lo = nibble(byte(in h, wrapping_add(i, 1)));
-        r#out.push(wrapping_u8(wrapping_add(wrapping_mul(hi, 16), lo)));
-        i = wrapping_add(i, 2);
+        let lo = nibble(byte(in h, i +% 1));
+        r#out.push(wrapping_u8((hi *% 16) +% lo));
+        i = i +% 2;
     }
 }
 
 // `odcid_len || odcid || retry_without_tag`, then 16 bytes for the tag.
 fn pseudo_packet(in odcid: Slice[u8], in body: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WcErr]] {
     check_cid(odcid.len());
-    let mut p: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(
-        wrapping_add(odcid.len(), body.len()),
-        17
-    ));
+    let mut p: ChunkSeq[u8] = ChunkSeq::with_capacity[u8]((odcid.len() +% body.len()) +% 17);
     p.push(wrapping_u8(odcid.len()));
     p.extend(in odcid);
     p.extend(in body);
@@ -1179,11 +1179,11 @@ pub fn retry_integrity_tag(
 ) eff [Ffi[Crypto], Fail[WcErr]] {
     let mut p = pseudo_packet(in odcid, in retry_without_tag);
     let aad_len = p.len();
-    p.resize(wrapping_add(aad_len, TAG_LEN), 0);
+    p.resize(aad_len +% TAG_LEN, 0);
     if !retry_aead(inout p, aad_len, false) {
         Fail::raise(WcErr::AuthenticationFailed);
     }
-    let _c = tag.try_copy_from(0, in p[aad_len..wrapping_add(aad_len, TAG_LEN)]);
+    let _c = tag.try_copy_from(0, in p[aad_len..(aad_len +% TAG_LEN)]);
 }
 
 // Verifies a received Retry packet, tag included, against the original
@@ -1195,7 +1195,7 @@ pub fn verify_retry_integrity(
     if retry_packet.len() < TAG_LEN {
         too_short(TAG_LEN, retry_packet.len());
     }
-    let body_len = wrapping_sub(retry_packet.len(), TAG_LEN);
+    let body_len = retry_packet.len() -% TAG_LEN;
     let mut p = pseudo_packet(in odcid, in retry_packet[0..body_len]);
     let aad_len = p.len();
     p.extend(in retry_packet[body_len..retry_packet.len()]);

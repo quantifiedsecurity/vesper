@@ -5,6 +5,7 @@
 // named `const$NAME` (a package renames it `{scope}__{package}__{module}__
 // const$NAME`).
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{Ast, ExprNode, expr_at, list_at, list_len, none, pat_at};
 use @vesper/check-collect::{
     Collected, Entry, entry_at, key_text, name_text, shift_of, sorted_keys, untyped_member_findings,
@@ -67,11 +68,11 @@ fn nothing() -> Found {
 }
 
 fn at_span(start: u64, end: u64) -> Found {
-    Found { some: true, start: start, end: end }
+    Found { some: true, start, end }
 }
 
 fn at_node(n: ExprNode, shift: u32) -> Found {
-    at_span(widen_u64(wrapping_add(n.start, shift)), widen_u64(wrapping_add(n.end, shift)))
+    at_span(widen_u64(n.start +% shift), widen_u64(n.end +% shift))
 }
 
 // The constants' graph while the functions are visited, indexed by the
@@ -109,7 +110,7 @@ fn cs_new() -> Cs {
     }
 }
 
-fn flag_at(in s: ChunkSeq[bool], i: u64) -> bool {
+fn flag_at(in s: Slice[bool], i: u64) -> bool {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => false,
@@ -123,7 +124,7 @@ pub fn word_or(in s: ChunkSeq[u64], i: u64) -> u64 {
     }
 }
 
-fn id_or(in s: ChunkSeq[u32], i: u64) -> u32 {
+fn id_or(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => NONE_ID,
@@ -162,11 +163,11 @@ fn byte_at(in b: Slice[u8], i: u64) -> u8 {
 // Whether `b[at..]` starts with `pat`.
 fn starts_at(in b: Slice[u8], at: u64, in pat: Str) -> bool {
     let n = pat.len();
-    if wrapping_add(at, n) > b.len() {
+    if (at +% n) > b.len() {
         return false;
     }
     for i in 0..n {
-        if byte_at(in b, wrapping_add(at, i)) != byte_at(in pat.as_bytes(), i) {
+        if byte_at(in b, at +% i) != byte_at(in pat.as_bytes(), i) {
             return false;
         }
     }
@@ -176,7 +177,7 @@ fn starts_at(in b: Slice[u8], at: u64, in pat: Str) -> bool {
 // The index of the first (`last` false) or last occurrence of `pat` in
 // `b`, or `b.len() + 1` when there is none.
 fn find(in b: Slice[u8], in pat: Str, last: bool) -> u64 {
-    let none_at = wrapping_add(b.len(), 1);
+    let none_at = b.len() +% 1;
     let mut found = none_at;
     for i in 0..b.len() {
         if starts_at(in b, i, pat) {
@@ -199,7 +200,7 @@ fn const_name_from(in name: Slice[u8]) -> u64 {
     if at > name.len() {
         0
     } else {
-        wrapping_add(at, CONST_PREFIX_LEN)
+        at +% CONST_PREFIX_LEN
     }
 }
 
@@ -207,14 +208,14 @@ fn count_separators(in b: Slice[u8]) -> u64 {
     let mut n: u64 = 0;
     for i in 0..b.len() {
         if starts_at(in b, i, PATH_SEPARATOR) {
-            n = wrapping_add(n, 1);
+            n = n +% 1;
         }
     }
     n
 }
 
 // `World::constructor(name)`.
-fn is_constructor(inout ctx: Ctx, in name: Slice[u8]) -> bool {
+fn is_constructor(inout ctx.{names, world}: Ctx, in name: Slice[u8]) -> bool {
     let n = count_separators(in name);
     if n > 1 {
         return false;
@@ -224,13 +225,16 @@ fn is_constructor(inout ctx: Ctx, in name: Slice[u8]) -> bool {
     if n == 1 {
         let at = find(in name, PATH_SEPARATOR, false);
         qual = ctx.names.intern(in name[0..at]);
-        short_from = wrapping_add(at, PATH_SEPARATOR_LEN);
+        short_from = at +% PATH_SEPARATOR_LEN;
     }
     let short = ctx.names.intern(in name[short_from..name.len()]);
     constructor(in ctx.world, qual, short) != NO_CONSTRUCTOR
 }
 
-fn has_type_or_effect(inout ctx: Ctx, in name: Slice[u8]) -> bool {
+fn has_type_or_effect(
+    inout ctx.{names, world.by_name, world.effect_by_name}: Ctx,
+    in name: Slice[u8]
+) -> bool {
     let sym = ctx.names.intern(in name);
     u32_or(in ctx.world.by_name, widen_u64(sym)) != 0
         || u32_or(in ctx.world.effect_by_name, widen_u64(sym)) != 0
@@ -262,7 +266,7 @@ fn sub(in b: ChunkSeq[u8], from: u64, to: u64) -> ChunkSeq[u8] {
 
 fn bound_has(in bound: ChunkSeq[u32], sym: u32) -> bool {
     for i in 0..bound.len() {
-        if id_or(in bound, i) == sym {
+        if id_or(in bound.as_slice(), i) == sym {
             return true;
         }
     }
@@ -390,10 +394,7 @@ fn non_constant(
                 let text = name_text(in a, p.a);
                 bound.push(name_str(inout ctx, in text.as_str()));
             } else {
-                return at_span(
-                    widen_u64(wrapping_add(p.start, shift)),
-                    widen_u64(wrapping_add(p.end, shift))
-                );
+                return at_span(widen_u64(p.start +% shift), widen_u64(p.end +% shift));
             }
         }
         if n.b == none() {
@@ -412,8 +413,8 @@ fn non_constant(
                     Option::None => NONE_ID,
                 };
                 deps.push(widen_u64(id));
-                deps.push(widen_u64(wrapping_add(n.start, shift)));
-                deps.push(widen_u64(wrapping_add(n.end, shift)));
+                deps.push(widen_u64(n.start +% shift));
+                deps.push(widen_u64(n.end +% shift));
                 return nothing();
             }
             if is_constructor(inout ctx, in bytes.as_slice()) {
@@ -459,17 +460,49 @@ fn const_fn(
     in w: Collected,
     x: Entry,
     id: u32,
-    in key: String,
+    in key: Str,
     shift: u32,
     inout cs: Cs,
     inout post: Post
 ) {
+    let mut bound = take_vector[u32](inout ctx.types.work.ids);
+    let mut deps = take_vector[u64](inout ctx.types.work.words);
+    const_fn_with_buffers(
+        inout ctx,
+        in a,
+        in w,
+        x,
+        id,
+        in key,
+        shift,
+        inout cs,
+        inout post,
+        inout bound,
+        inout deps
+    );
+    return_vector[u32](inout ctx.types.work.ids, sink bound);
+    return_vector[u64](inout ctx.types.work.words, sink deps);
+}
+
+fn const_fn_with_buffers(
+    inout ctx: Ctx,
+    in a: Ast,
+    in w: Collected,
+    x: Entry,
+    id: u32,
+    in key: Str,
+    shift: u32,
+    inout cs: Cs,
+    inout post: Post,
+    inout bound: ChunkSeq[u32],
+    inout deps: ChunkSeq[u64]
+) {
     let f = fn_node(in a, x.node);
-    let start = widen_u64(wrapping_add(f.start, shift));
-    let end = widen_u64(wrapping_add(f.end, shift));
+    let start = widen_u64(f.start +% shift);
+    let end = widen_u64(f.end +% shift);
     set_word(inout cs.starts, widen_u64(id), start);
     set_word(inout cs.ends, widen_u64(id), end);
-    let bytes = bytes_of(in key.as_str());
+    let bytes = bytes_of(in key);
     let source_from = const_name_from(in bytes.as_slice());
     let source = sub(in bytes, source_from, bytes.len());
     if starts_at(in bytes.as_slice(), 0, CONST_PREFIX)
@@ -487,7 +520,7 @@ fn const_fn(
     // of its module.
     let at = find(in bytes.as_slice(), CONST_PREFIX, true);
     if at <= bytes.len() {
-        let member = sub(in bytes, wrapping_add(at, CONST_PREFIX_LEN), bytes.len());
+        let member = sub(in bytes, at +% CONST_PREFIX_LEN, bytes.len());
         let sep = find(in member.as_slice(), PATH_SEPARATOR, false);
         if sep <= member.len() {
             let group = sub(in member, 0, sep);
@@ -506,8 +539,6 @@ fn const_fn(
     if f.body == none() {
         return;
     }
-    let mut bound = ChunkSeq::new[u32]();
-    let mut deps = ChunkSeq::new[u64]();
     let r = non_constant(inout ctx, in a, in w, f.body, shift, inout bound, inout cs, inout deps);
     if r.some {
         let m = message(
@@ -522,10 +553,10 @@ fn const_fn(
         set_word(inout cs.dep_first, widen_u64(id), cs.dep_ids.len());
         set_word(inout cs.dep_count, widen_u64(id), deps.len() / DEP_WIDTH);
         for i in 0..deps.len() / DEP_WIDTH {
-            let row = wrapping_mul(i, DEP_WIDTH);
+            let row = i *% DEP_WIDTH;
             cs.dep_ids.push(wrapping_u32(word_or(in deps, row)));
-            cs.dep_starts.push(word_or(in deps, wrapping_add(row, DEP_START)));
-            cs.dep_ends.push(word_or(in deps, wrapping_add(row, DEP_END)));
+            cs.dep_starts.push(word_or(in deps, row +% DEP_START));
+            cs.dep_ends.push(word_or(in deps, row +% DEP_END));
         }
     }
 }
@@ -578,15 +609,17 @@ fn visit(inout cs: Cs, node: u32) -> Cycle {
     let first = word_or(in cs.dep_first, widen_u64(node));
     let count = word_or(in cs.dep_count, widen_u64(node));
     for i in 0..count {
-        let at = wrapping_add(first, i);
-        let dep = id_or(in cs.dep_ids, at);
+        let at = first +% i;
+        let dep = id_or(in cs.dep_ids.as_slice(), at);
         if dep == NONE_ID {
             continue;
         }
-        if flag_at(in cs.active, widen_u64(dep)) {
-            return Cycle { node: node, dep: at };
+        if flag_at(in cs.active.as_slice(), widen_u64(dep)) {
+            return Cycle { node, dep: at };
         }
-        if flag_at(in cs.in_graph, widen_u64(dep)) && !flag_at(in cs.visited, widen_u64(dep)) {
+        if flag_at(in cs.in_graph.as_slice(), widen_u64(dep))
+            && !flag_at(in cs.visited.as_slice(), widen_u64(dep))
+        {
             set_flag(inout cs.visited, widen_u64(dep), true);
             let found = visit(inout cs, dep);
             if found.node != NONE_ID {
@@ -620,14 +653,14 @@ pub fn const_diagnostics(inout ctx: Ctx, in w: Collected, inout post: Post) {
         }
     }
     for i in 0..cs.nodes.len() {
-        let root = id_or(in cs.nodes, i);
-        if flag_at(in cs.visited, widen_u64(root)) {
+        let root = id_or(in cs.nodes.as_slice(), i);
+        if flag_at(in cs.visited.as_slice(), widen_u64(root)) {
             continue;
         }
         set_flag(inout cs.visited, widen_u64(root), true);
         let found = visit(inout cs, root);
         if found.node != NONE_ID {
-            let dep = id_or(in cs.dep_ids, found.dep);
+            let dep = id_or(in cs.dep_ids.as_slice(), found.dep);
             let node_key = key_text(in w.c.functions, found.node);
             let dep_key = key_text(in w.c.functions, dep);
             let node_bytes = bytes_of(in node_key.as_str());

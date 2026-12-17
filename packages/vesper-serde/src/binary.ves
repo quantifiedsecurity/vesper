@@ -62,7 +62,7 @@ const META_WORDS: u64 = 2;
 const U32_MAX: u64 = 0xffffffff;
 
 fn raise(kind: BinErrorKind, offset: u64) -> Unit eff [Fail[BinError]] {
-    Fail::raise(BinError { kind: kind, offset: offset })
+    Fail::raise(BinError { kind, offset })
 }
 
 fn max64() -> u64 {
@@ -70,10 +70,10 @@ fn max64() -> u64 {
 }
 
 fn add(a: u64, b: u64) -> u64 eff [Fail[BinError]] {
-    if b > wrapping_sub(max64(), a) {
+    if b > (max64() -% a) {
         raise(BinErrorKind::BOverflow, 0);
     }
-    wrapping_add(a, b)
+    (a +% b)
 }
 
 fn mul(a: u64, b: u64) -> u64 eff [Fail[BinError]] {
@@ -94,7 +94,7 @@ fn work(inout remaining: u64, units: u64) -> Unit eff [Fail[BinError]] {
     if units > remaining {
         raise(BinErrorKind::BWorkLimit, 0);
     }
-    remaining = wrapping_sub(remaining, units);
+    remaining = remaining -% units;
 }
 
 fn byte(in s: Slice[u8], i: u64) -> u64 {
@@ -114,7 +114,7 @@ fn controls(count: u64) -> u64 {
     } else {
         0
     };
-    wrapping_add(wrapping_shr_u64(count, VALUES_PER_CONTROL_SHIFT), tail)
+    (wrapping_shr_u64(count, VALUES_PER_CONTROL_SHIFT) +% tail)
 }
 
 fn width(v: u32) -> u64 {
@@ -149,7 +149,7 @@ pub fn vbyte_size(in values: Slice[u32], lim: VbyteLimits) -> u64 eff [Fail[BinE
     work(inout remaining, add(control, mul(n, 2)));
     for i in 0..n {
         let w = width(value_at(in values, i));
-        work(inout remaining, wrapping_mul(w, DECODE_WORK_PER_BYTE));
+        work(inout remaining, w *% DECODE_WORK_PER_BYTE);
         size = add(size, w);
         bound(size, lim.max_bytes, BinErrorKind::BByteLimit);
     }
@@ -177,26 +177,21 @@ pub fn vbyte_encode(
         let w = width(value_at(in values, i));
         let c = wrapping_shr_u64(i, VALUES_PER_CONTROL_SHIFT);
         let shift = wrapping_shl_u64(i & VALUES_PER_CONTROL_MASK, 1);
-        let tag = bit_shl(wrapping_sub(w, 1), shift);
+        let tag = bit_shl(w -% 1, shift);
         let old = byte(in r#out, c);
         r#out.try_set(c, wrapping_u8(old | tag));
         for k in 0..w {
-            r#out.try_set(
-                wrapping_add(pos, k),
-                wrapping_u8(bit_shr(v, wrapping_mul(k, 8)) & BYTE_MASK)
-            );
+            r#out.try_set(pos +% k, wrapping_u8(bit_shr(v, k *% 8) & BYTE_MASK));
         }
-        pos = wrapping_add(pos, w);
+        pos = pos +% w;
     }
     size
 }
 
 fn tag_width(in input: Slice[u8], i: u64) -> u64 {
     let shift = wrapping_shl_u64(i & VALUES_PER_CONTROL_MASK, 1);
-    wrapping_add(
-        bit_shr(byte(in input, wrapping_shr_u64(i, VALUES_PER_CONTROL_SHIFT)), shift) & TAG_MASK,
-        1
-    )
+    ((bit_shr(byte(in input, wrapping_shr_u64(i, VALUES_PER_CONTROL_SHIFT)), shift) & TAG_MASK)
+        +% 1)
 }
 
 pub fn vbyte_decode(
@@ -220,7 +215,7 @@ pub fn vbyte_decode(
     let mut end = control;
     for i in 0..count {
         let w = tag_width(in input, i);
-        work(inout remaining, wrapping_mul(w, DECODE_WORK_PER_BYTE));
+        work(inout remaining, w *% DECODE_WORK_PER_BYTE);
         end = add(end, w);
         if end > len {
             raise(BinErrorKind::BTruncated, len);
@@ -234,10 +229,10 @@ pub fn vbyte_decode(
         let w = tag_width(in input, i);
         let mut v: u64 = 0;
         for k in 0..w {
-            v = v | bit_shl(byte(in input, wrapping_add(pos, k)), wrapping_mul(k, 8));
+            v = v | bit_shl(byte(in input, pos +% k), k *% 8);
         }
         r#out.try_set(i, wrapping_u32(v));
-        pos = wrapping_add(pos, w);
+        pos = pos +% w;
     }
     count
 }
@@ -274,7 +269,7 @@ pub fn archive_validation_bytes(count: u64) -> u64 eff [Fail[BinError]] {
 }
 
 fn is_power_of_two(n: u64) -> bool {
-    n != 0 && (n & wrapping_sub(n, 1)) == 0
+    n != 0 && (n & (n -% 1)) == 0
 }
 
 fn field(offset: u64, size: u64, len: u64) -> Unit eff [Fail[BinError]] {
@@ -304,26 +299,26 @@ pub fn relptr_resolve(
     alignment_valid(alignment);
     let o = widen_i64(offset);
     let target = if o < 0 {
-        let magnitude = wrapping_u64(wrapping_sub(0, o));
+        let magnitude = wrapping_u64(0 -% o);
         if magnitude > field_offset {
             raise(BinErrorKind::BOffset, field_offset);
         }
-        wrapping_sub(field_offset, magnitude)
+        (field_offset -% magnitude)
     } else {
         let magnitude = wrapping_u64(o);
-        if magnitude > wrapping_sub(max64(), field_offset) {
+        if magnitude > (max64() -% field_offset) {
             raise(BinErrorKind::BOffset, field_offset);
         }
-        wrapping_add(field_offset, magnitude)
+        (field_offset +% magnitude)
     };
-    if (target & wrapping_sub(alignment, 1)) != 0 {
+    if (target & (alignment -% 1)) != 0 {
         raise(BinErrorKind::BAlignment, field_offset);
     }
     let end = add(target, size);
     if end > archive_len {
         raise(BinErrorKind::BOffset, field_offset);
     }
-    Span { start: target, end: end }
+    Span { start: target, end }
 }
 
 // `RelSlice32::resolve`.
@@ -352,22 +347,22 @@ pub fn relslice_resolve(
 // `RelPtr32::between`.
 pub fn relptr_between(field_offset: u64, target_offset: u64) -> i32 eff [Fail[BinError]] {
     if target_offset >= field_offset {
-        let d = wrapping_sub(target_offset, field_offset);
+        let d = target_offset -% field_offset;
         if d > i32_max() {
             raise(BinErrorKind::BOverflow, field_offset);
         }
         wrapping_i32(d)
     } else {
-        let magnitude = wrapping_sub(field_offset, target_offset);
-        if magnitude > wrapping_add(i32_max(), 1) {
+        let magnitude = field_offset -% target_offset;
+        if magnitude > (i32_max() +% 1) {
             raise(BinErrorKind::BOverflow, field_offset);
         }
-        wrapping_i32(wrapping_sub(0, magnitude))
+        wrapping_i32(0 -% magnitude)
     }
 }
 
 fn aligned(n: u64) -> u64 eff [Fail[BinError]] {
-    add(n, wrapping_sub(REL_BYTES, 1)) & ALIGN_MASK
+    add(n, REL_BYTES -% 1) & ALIGN_MASK
 }
 
 fn node_offset(index: u64) -> u64 eff [Fail[BinError]] {
@@ -397,7 +392,7 @@ copy struct Check {
     count: u64
 }
 
-fn meta_get(in meta: ChunkSeq[u64], i: u64) -> u64 {
+fn meta_get(in meta: Slice[u64], i: u64) -> u64 {
     match meta.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -420,16 +415,19 @@ fn check_new(
     let mut remaining = lim.max_work;
     work(inout remaining, count);
     // Two words per node: parents, depth.
-    meta = ChunkSeq::with_capacity(wrapping_mul(count, META_WORDS));
+    meta = ChunkSeq::with_capacity(count *% META_WORDS);
     for _i in 0..count {
         meta.push(0);
         meta.push(0);
     }
     meta.try_set(1, 1);
-    Check { lim: lim, remaining: remaining, edges: 0, labels: 0, count: count }
+    Check { lim, remaining, edges: 0, labels: 0, count }
 }
 
-fn check_label(inout c: Check, len: u64) -> Unit eff [Fail[BinError]] {
+fn check_label(
+    inout c.{labels, remaining, lim.max_label_bytes, lim.max_total_label_bytes}: Check,
+    len: u64
+) -> Unit eff [Fail[BinError]] {
     bound(len, c.lim.max_label_bytes, BinErrorKind::BStringLimit);
     c.labels = add(c.labels, len);
     bound(c.labels, c.lim.max_total_label_bytes, BinErrorKind::BStringLimit);
@@ -437,13 +435,13 @@ fn check_label(inout c: Check, len: u64) -> Unit eff [Fail[BinError]] {
 }
 
 fn check_node(
-    inout c: Check,
+    inout c.{edges, remaining, lim.max_children_per_node, lim.max_edges}: Check,
     in meta: ChunkSeq[u64],
     index: u64,
     children: u64
 ) -> Unit eff [Fail[BinError]] {
     work(inout c.remaining, node_len());
-    if meta_get(in meta, wrapping_add(wrapping_mul(index, 2), 1)) == 0 {
+    if meta_get(in meta.as_slice(), (index *% 2) +% 1) == 0 {
         raise(BinErrorKind::BTree, node_offset(index));
     }
     bound(children, c.lim.max_children_per_node, BinErrorKind::BCountLimit);
@@ -452,7 +450,7 @@ fn check_node(
 }
 
 fn check_edge(
-    inout c: Check,
+    inout c.{remaining, count, lim.max_depth}: Check,
     inout meta: ChunkSeq[u64],
     parent: u64,
     child: u64
@@ -461,13 +459,13 @@ fn check_edge(
     if child <= parent || child >= c.count {
         raise(BinErrorKind::BTree, node_offset(parent));
     }
-    if meta_get(in meta, wrapping_mul(child, 2)) != 0 {
+    if meta_get(in meta.as_slice(), child *% 2) != 0 {
         raise(BinErrorKind::BTree, node_offset(child));
     }
-    let depth = add(meta_get(in meta, wrapping_add(wrapping_mul(parent, 2), 1)), 1);
+    let depth = add(meta_get(in meta.as_slice(), (parent *% 2) +% 1), 1);
     bound(depth, c.lim.max_depth, BinErrorKind::BDepthLimit);
-    meta.try_set(wrapping_mul(child, 2), 1);
-    meta.try_set(wrapping_add(wrapping_mul(child, 2), 1), depth);
+    meta.try_set(child *% 2, 1);
+    meta.try_set((child *% 2) +% 1, depth);
 }
 
 fn check_size(in c: Check, bytes: u64) -> Unit eff [Fail[BinError]] {
@@ -497,17 +495,17 @@ pub fn archive_size(
     let mut cursor = node_offset(count);
     check_size(in c, cursor);
     for i in 0..count {
-        let base = wrapping_mul(i, NODE_WORDS);
-        let label_len = w_at(in nodes, wrapping_add(base, NODE_LABEL_LEN_WORD));
-        let child_off = w_at(in nodes, wrapping_add(base, NODE_CHILD_OFF_WORD));
-        let child_count = w_at(in nodes, wrapping_add(base, NODE_CHILD_COUNT_WORD));
+        let base = i *% NODE_WORDS;
+        let label_len = w_at(in nodes, base +% NODE_LABEL_LEN_WORD);
+        let child_off = w_at(in nodes, base +% NODE_CHILD_OFF_WORD);
+        let child_count = w_at(in nodes, base +% NODE_CHILD_COUNT_WORD);
         check_node(inout c, in meta, i, child_count);
         check_label(inout c, label_len);
         cursor = aligned(add(cursor, label_len));
         cursor = add(cursor, mul(child_count, REL_BYTES));
         check_size(in c, cursor);
         for k in 0..child_count {
-            let child = match children.try_get(wrapping_add(child_off, k)) {
+            let child = match children.try_get(child_off +% k) {
                 Option::Some(v) => widen_u64(v),
                 Option::None => 0,
             };
@@ -524,7 +522,7 @@ fn put_u32(inout r#out: Slice[u8], offset: u64, v: u64) {
 }
 
 fn put_relative(inout r#out: Slice[u8], field_offset: u64, target: u64) {
-    let rel = wrapping_sub(target, field_offset);
+    let rel = target -% field_offset;
     r#out.try_write_u32_le(field_offset, wrapping_u32(rel));
 }
 
@@ -555,41 +553,34 @@ pub fn archive_encode(
     put_u32(inout r#out, HDR_ROOT, ROOT_RELATIVE);
     put_u32(inout r#out, HDR_NODES, NODES_RELATIVE);
     put_u32(inout r#out, HDR_NODES_COUNT, count);
-    let mut cursor = wrapping_add(header_len(), wrapping_mul(count, node_len()));
+    let mut cursor = header_len() +% (count *% node_len());
     for i in 0..count {
-        let base = wrapping_mul(i, NODE_WORDS);
-        let offset = wrapping_add(header_len(), wrapping_mul(i, node_len()));
+        let base = i *% NODE_WORDS;
+        let offset = header_len() +% (i *% node_len());
         put_u32(inout r#out, offset, w_at(in nodes, base));
-        let label_off = w_at(in nodes, wrapping_add(base, NODE_LABEL_OFF_WORD));
-        let label_len = w_at(in nodes, wrapping_add(base, NODE_LABEL_LEN_WORD));
-        let child_off = w_at(in nodes, wrapping_add(base, NODE_CHILD_OFF_WORD));
-        let child_count = w_at(in nodes, wrapping_add(base, NODE_CHILD_COUNT_WORD));
+        let label_off = w_at(in nodes, base +% NODE_LABEL_OFF_WORD);
+        let label_len = w_at(in nodes, base +% NODE_LABEL_LEN_WORD);
+        let child_off = w_at(in nodes, base +% NODE_CHILD_OFF_WORD);
+        let child_count = w_at(in nodes, base +% NODE_CHILD_COUNT_WORD);
         if label_len != 0 {
-            put_relative(inout r#out, wrapping_add(offset, NODE_LABEL), cursor);
-            put_u32(inout r#out, wrapping_add(offset, NODE_LABEL_COUNT), label_len);
+            put_relative(inout r#out, offset +% NODE_LABEL, cursor);
+            put_u32(inout r#out, offset +% NODE_LABEL_COUNT, label_len);
             for k in 0..label_len {
-                r#out.try_set(
-                    wrapping_add(cursor, k),
-                    wrapping_u8(byte(in labels, wrapping_add(label_off, k)))
-                );
+                r#out.try_set(cursor +% k, wrapping_u8(byte(in labels, label_off +% k)));
             }
-            cursor = wrapping_add(cursor, label_len);
+            cursor = cursor +% label_len;
         }
-        cursor = wrapping_add(cursor, wrapping_sub(REL_BYTES, 1)) & ALIGN_MASK;
+        cursor = (cursor +% (REL_BYTES -% 1)) & ALIGN_MASK;
         if child_count != 0 {
-            put_relative(inout r#out, wrapping_add(offset, NODE_CHILDREN), cursor);
-            put_u32(inout r#out, wrapping_add(offset, NODE_CHILD_COUNT), child_count);
+            put_relative(inout r#out, offset +% NODE_CHILDREN, cursor);
+            put_u32(inout r#out, offset +% NODE_CHILD_COUNT, child_count);
             for k in 0..child_count {
-                let child = match children.try_get(wrapping_add(child_off, k)) {
+                let child = match children.try_get(child_off +% k) {
                     Option::Some(v) => widen_u64(v),
                     Option::None => 0,
                 };
-                put_relative(
-                    inout r#out,
-                    cursor,
-                    wrapping_add(header_len(), wrapping_mul(child, node_len()))
-                );
-                cursor = wrapping_add(cursor, REL_BYTES);
+                put_relative(inout r#out, cursor, header_len() +% (child *% node_len()));
+                cursor = cursor +% REL_BYTES;
             }
         }
     }
@@ -611,12 +602,10 @@ pub fn archive_validate(in bytes: Slice[u8], lim: ArchiveLimits) -> u64 eff [Fai
     {
         raise(BinErrorKind::BMagic, 0);
     }
-    if byte(in bytes, HDR_VERSION) != VERSION || byte(in bytes, wrapping_add(HDR_VERSION, 1)) != 0 {
+    if byte(in bytes, HDR_VERSION) != VERSION || byte(in bytes, HDR_VERSION +% 1) != 0 {
         raise(BinErrorKind::BVersion, HDR_VERSION);
     }
-    if byte(in bytes, HDR_SCHEMA) != TREE_SCHEMA
-        || byte(in bytes, wrapping_add(HDR_SCHEMA, 1)) != 0
-    {
+    if byte(in bytes, HDR_SCHEMA) != TREE_SCHEMA || byte(in bytes, HDR_SCHEMA +% 1) != 0 {
         raise(BinErrorKind::BSchema, HDR_SCHEMA);
     }
     let total = get_u32(in bytes, HDR_TOTAL_LEN);
@@ -665,28 +654,28 @@ pub fn archive_validate(in bytes: Slice[u8], lim: ArchiveLimits) -> u64 eff [Fai
             if r > NODE_RESERVED_LAST {
                 break;
             }
-            if get_u32(in bytes, wrapping_add(offset, r)) != 0 {
-                raise(BinErrorKind::BLayout, wrapping_add(offset, r));
+            if get_u32(in bytes, offset +% r) != 0 {
+                raise(BinErrorKind::BLayout, offset +% r);
             }
-            r = wrapping_add(r, REL_BYTES);
+            r = r +% REL_BYTES;
         }
-        let label_offset = get_i32(in bytes, wrapping_add(offset, NODE_LABEL));
-        let label_count = get_u32(in bytes, wrapping_add(offset, NODE_LABEL_COUNT));
-        let child_offset = get_i32(in bytes, wrapping_add(offset, NODE_CHILDREN));
-        let child_count = get_u32(in bytes, wrapping_add(offset, NODE_CHILD_COUNT));
+        let label_offset = get_i32(in bytes, offset +% NODE_LABEL);
+        let label_count = get_u32(in bytes, offset +% NODE_LABEL_COUNT);
+        let child_offset = get_i32(in bytes, offset +% NODE_CHILDREN);
+        let child_count = get_u32(in bytes, offset +% NODE_CHILD_COUNT);
         check_node(inout c, in meta, i, child_count);
         check_label(inout c, label_count);
         let label = relslice_resolve(
             label_offset,
             wrapping_u32(label_count),
-            wrapping_add(offset, NODE_LABEL),
+            offset +% NODE_LABEL,
             1,
             1,
             len
         );
         if label_count != 0 {
             if label.start != cursor {
-                raise(BinErrorKind::BLayout, wrapping_add(offset, NODE_LABEL));
+                raise(BinErrorKind::BLayout, offset +% NODE_LABEL);
             }
             let valid = utf8_valid_up_to(in bytes, label.start, label.end);
             if valid != label.end {
@@ -707,14 +696,14 @@ pub fn archive_validate(in bytes: Slice[u8], lim: ArchiveLimits) -> u64 eff [Fai
         let kids = relslice_resolve(
             child_offset,
             wrapping_u32(child_count),
-            wrapping_add(offset, NODE_CHILDREN),
+            offset +% NODE_CHILDREN,
             REL_BYTES,
             REL_BYTES,
             len
         );
         if child_count != 0 {
             if kids.start != cursor {
-                raise(BinErrorKind::BLayout, wrapping_add(offset, NODE_CHILDREN));
+                raise(BinErrorKind::BLayout, offset +% NODE_CHILDREN);
             }
             let mut entry = kids.start;
             loop {
@@ -730,7 +719,7 @@ pub fn archive_validate(in bytes: Slice[u8], lim: ArchiveLimits) -> u64 eff [Fai
                 );
                 if target.start < header_len()
                     || target.start >= range.end
-                    || (wrapping_sub(target.start, header_len()) & NODE_BYTES_MASK) != 0
+                    || ((target.start -% header_len()) & NODE_BYTES_MASK) != 0
                 {
                     raise(BinErrorKind::BTree, entry);
                 }
@@ -738,9 +727,9 @@ pub fn archive_validate(in bytes: Slice[u8], lim: ArchiveLimits) -> u64 eff [Fai
                     inout c,
                     inout meta,
                     i,
-                    wrapping_shr_u64(wrapping_sub(target.start, header_len()), NODE_BYTES_SHIFT)
+                    wrapping_shr_u64(target.start -% header_len(), NODE_BYTES_SHIFT)
                 );
-                entry = wrapping_add(entry, REL_BYTES);
+                entry = entry +% REL_BYTES;
             }
             cursor = kids.end;
         }

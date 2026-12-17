@@ -56,17 +56,17 @@ pub fn unsupported() -> u32 {
 
 fn raise[T](kind: u32, detail: u32, code: i64) -> T eff [Fail[GpuErr]] {
     Fail::raise(GpuErr {
-        kind: kind,
-        detail: detail,
-        code: code,
+        kind,
+        detail,
+        code,
     })
 }
 
 fn fail(kind: u32, detail: u32, code: i64) eff [Fail[GpuErr]] {
     Fail::raise(GpuErr {
-        kind: kind,
-        detail: detail,
-        code: code,
+        kind,
+        detail,
+        code,
     })
 }
 
@@ -1191,7 +1191,7 @@ fn scratch(bytes: u64) -> Scratch eff [Ffi[LibC]] {
     image.resize(bytes, 0);
     Scratch {
         base: LibC::calloc(bytes, 1),
-        image: image,
+        image,
     }
 }
 
@@ -1206,13 +1206,17 @@ fn put32(inout s.{image}: Scratch, at: u64, v: u32) eff [Fail[RuntimeError], Fai
     s.image.set(at + 3, narrow_u8(v >> 24));
 }
 
-fn put64(inout s: Scratch, at: u64, v: u64) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+fn put64(inout s.{image}: Scratch, at: u64, v: u64) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     put32(inout s, at, narrow_u32(v & LOW_WORD));
     put32(inout s, at + 4, narrow_u32(v >> 32));
 }
 
 // A sType and a zero pNext at `at`.
-fn header(inout s: Scratch, at: u64, s_type: u32) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+fn header(
+    inout s.{image}: Scratch,
+    at: u64,
+    s_type: u32
+) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     put32(inout s, at, s_type);
 }
 
@@ -1226,11 +1230,8 @@ fn put_bytes(
     }
 }
 
-fn get32(in s: Scratch, at: u64) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
-    widen_u32(s.image[at])
-        | (widen_u32(s.image[at + 1]) << 8)
-        | (widen_u32(s.image[at + 2]) << 16)
-        | (widen_u32(s.image[at + 3]) << 24)
+fn get32(in s: Scratch, at: u64) -> u32 eff [Fail[RuntimeError]] {
+    s.image.read_u32_le(at)
 }
 
 fn get64(in s: Scratch, at: u64) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
@@ -1602,11 +1603,11 @@ fn open_on(
             match compute_family(library, physical, uses_surface(profile)) {
                 Option::Some(family) => {
                     chosen = Option::Some(Dev {
-                        instance: instance,
-                        physical: physical,
+                        instance,
+                        physical,
                         device: 0,
                         queue: 0,
-                        family: family,
+                        family,
                         timeline: 0,
                         api_version: widen_u64(api),
                         device_type: widen_u64(get32(in p, Properties2::DeviceType)),
@@ -1615,7 +1616,7 @@ fn open_on(
                             Properties2::MaxComputeWorkGroupInvocations
                         )),
                         max_range: widen_u64(get32(in p, Properties2::MaxStorageBufferRange)),
-                        library: library,
+                        library,
                     });
                 }
                 Option::None => {}
@@ -1825,7 +1826,7 @@ fn wait_status(
     in d: Dev,
     value: u64,
     timeout_ns: u64
-) -> i32 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+) -> i32 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     // The semaphore at 0, the value at 8, VkSemaphoreWaitInfo at 16.
     let mut s = scratch(WaitBlock::Bytes);
     put64(inout s, WaitBlock::Semaphore, d.timeline);
@@ -1961,10 +1962,10 @@ pub fn buffer_new(
     }
     LibC::memset(ptr, 0, len);
     Buf {
-        buffer: buffer,
-        memory: memory,
-        ptr: ptr,
-        len: len,
+        buffer,
+        memory,
+        ptr,
+        len,
     }
 }
 
@@ -2128,6 +2129,7 @@ enum SpirvHeader: u64 {
 const SPIRV_WORD_BYTES: u64 = 4;
 const SPIRV_WORD_COUNT_SHIFT: u32 = 16;
 const SPIRV_OPCODE_MASK: u32 = 0xffff;
+const SPIRV_VARIABLE_MIN_WORDS: u64 = 4;
 const UNSET: u32 = 4294967295;
 
 // A kernel module's binding interface: how many storage buffers it binds
@@ -2185,8 +2187,8 @@ fn struct_bytes(
     at: u64,
     ty: u64,
     bound: u64,
-    in sizes: ChunkSeq[u32],
-    in offsets: ChunkSeq[u64]
+    in sizes: Slice[u32],
+    in offsets: Slice[u64]
 ) -> u64 eff [Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let members = widen_u64(word_at(in spirv, at) >> SPIRV_WORD_COUNT_SHIFT) - 2;
     let mut end: u64 = 0;
@@ -2267,7 +2269,6 @@ fn reflect(
     let mut image_types = id_table(bound, 0);
     let mut set_of = id_table(bound, UNSET);
     let mut binding_of = id_table(bound, UNSET);
-    let mut vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut found = false;
     let mut at = SpirvHeader::Words;
@@ -2313,14 +2314,19 @@ fn reflect(
         } else if op == Spv::TypeStruct && count >= 2 {
             let id = id_at(in spirv, at + 1, bound);
             is_struct.set(id, 1);
-            let bytes = struct_bytes(in spirv, at, id, bound, in sizes, in offsets);
+            let bytes = struct_bytes(
+                in spirv,
+                at,
+                id,
+                bound,
+                in sizes.as_slice(),
+                in offsets.as_slice()
+            );
             if bytes <= Max::ImmediateBytes {
                 sizes.set(id, narrow_u32(bytes));
             }
         } else if op == Spv::TypePointer && count >= 4 {
             pointee.set(id_at(in spirv, at + 1, bound), narrow_u32(id_at(in spirv, at + 3, bound)));
-        } else if op == Spv::Variable && count >= 4 {
-            vars.push(at);
         } else if op == Spv::Decorate && count >= 4 {
             let id = id_at(in spirv, at + 1, bound);
             let decoration = word_at(in spirv, at + 2);
@@ -2344,8 +2350,20 @@ fn reflect(
     let mut mask: u64 = 0;
     let mut bindings: u64 = 0;
     let mut immediate_bytes: u64 = 0;
-    for v in 0..vars.len() {
-        let w = vars[v];
+    // The first pass checked every instruction length. Read variables in
+    // declaration order now that all their decorations are available.
+    at = SpirvHeader::Words;
+    loop {
+        if at >= words {
+            break;
+        }
+        let w = at;
+        let head = word_at(in spirv, w);
+        let count = widen_u64(head >> SPIRV_WORD_COUNT_SHIFT);
+        at = at + count;
+        if (head & SPIRV_OPCODE_MASK) != Spv::Variable || count < SPIRV_VARIABLE_MIN_WORDS {
+            continue;
+        }
         let ty = id_at(in spirv, w + 1, bound);
         let id = id_at(in spirv, w + 2, bound);
         let class = word_at(in spirv, w + 3);
@@ -2386,8 +2404,8 @@ fn reflect(
         return raise(Kind::Shader, BadSpirv::Layout, 0);
     }
     SpirvInterface {
-        bindings: bindings,
-        immediate_bytes: immediate_bytes,
+        bindings,
+        immediate_bytes,
     }
 }
 
@@ -2622,11 +2640,11 @@ fn kernel_build(
         return raise(Kind::Vulkan, Call::CreateComputePipelines, widen_i64(rc));
     }
     Kern {
-        set_layout: set_layout,
-        layout: layout,
-        pipeline: pipeline,
-        bindings: bindings,
-        imm: imm,
+        set_layout,
+        layout,
+        pipeline,
+        bindings,
+        imm,
     }
 }
 
@@ -2717,8 +2735,8 @@ fn recording(
         return raise(Kind::Vulkan, Call::BeginCommandBuffer, widen_i64(rc));
     }
     Rec {
-        pool: pool,
-        cmd: cmd,
+        pool,
+        cmd,
         sets_left: 0,
         pools: ChunkSeq::new[u64](),
         reusable,
@@ -2797,7 +2815,7 @@ fn descriptor_set(
 // barrier. Arguments are checked before anything is recorded.
 pub fn rec_dispatch(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in k: Kern,
     in buffers: Slice[u64],
     in immediates: Slice[u8],
@@ -2825,7 +2843,7 @@ pub fn rec_dispatch(
 // Keep the byte interface above for callers that already pack their layout.
 pub fn rec_dispatch_words(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in k: Kern,
     in buffers: Slice[u64],
     in words: Slice[u32],
@@ -2850,7 +2868,7 @@ pub fn rec_dispatch_words(
 
 pub fn rec_dispatch_image(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in k: ImageKernel,
     in handles: Slice[u64],
     gx: u32,
@@ -2875,7 +2893,7 @@ pub fn rec_dispatch_image(
 
 fn record_dispatch(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in k: Kern,
     in buffers: Slice[u64],
     in immediates: Slice[u8],
@@ -3178,10 +3196,7 @@ const F32_SIGN: u32 = 2147483648;
 
 fn word_at(in words: Slice[u8], i: u64) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let at = i * GPU_WORD_BYTES;
-    widen_u32(words[at])
-        | (widen_u32(words[at + 1]) << 8)
-        | (widen_u32(words[at + 2]) << 16)
-        | (widen_u32(words[at + 3]) << 24)
+    words.read_u32_le(at)
 }
 
 // The order-preserving encoding of a finite f32's bits (-0 as +0), the one
@@ -3257,7 +3272,7 @@ fn next_power_of_two(n: u64) -> u64 eff [Fail[ArithOverflow]] {
 // sweep, the scan and the writing sweep. Leaves the recording to the caller.
 fn bp_record(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in k: BpKernels,
     in b: BpBuffers,
     n: u64,
@@ -3384,7 +3399,7 @@ pub fn bp_run(
     let value = submitted.value;
     let waited = handle Fail[GpuErr] in {
         wait_value(in d, value);
-        Outcome { failed: false, value: value, err: no_error() }
+        Outcome { failed: false, value, err: no_error() }
     } with {
         return v => v,
         raise(e, k3) => Outcome { failed: true, value: 0, err: e },
@@ -3394,14 +3409,14 @@ pub fn bp_run(
         // error, so the crate still advances its timeline past it.
         wait_idle(in d);
         rec_free(in d, in r);
-        return BpRun { value: value, total: 0, err: waited.err };
+        return BpRun { value, total: 0, err: waited.err };
     }
     rec_free(in d, in r);
     let mut total: ChunkSeq[u8] = ChunkSeq::new[u8]();
     total.resize(4, 0);
     buffer_read(in b.offsets, n * 4, inout total.as_slice_mut());
     BpRun {
-        value: value,
+        value,
         total: widen_u64(word_at(in total.as_slice(), 0)),
         err: no_error(),
     }
@@ -3482,7 +3497,7 @@ const MAX_HEAD_DIM: u64 = 1024;
 const U32_MAX: u64 = 4294967295;
 
 // `a * b`, or `Kind::Limit` `what` when it overflows.
-fn mul_or(a: u64, b: u64, what: u32) -> u64 eff [Fail[GpuErr], Fail[ArithOverflow]] {
+fn mul_or(a: u64, b: u64, what: u32) -> u64 eff [Fail[GpuErr]] {
     let r = handle Fail[ArithOverflow] in {
         Outcome { failed: false, value: a * b, err: no_error() }
     } with {
@@ -3504,7 +3519,7 @@ fn u32_of(v: u64, what: u32) -> u32 eff [Fail[GpuErr], Fail[ArithOverflow]] {
 }
 
 // `buffer` holds `floats` (more than zero) f32s, or `Kind::Shape` `what`.
-fn need(in b: Buf, floats: u64, what: u32) eff [Fail[GpuErr], Fail[ArithOverflow]] {
+fn need(in b: Buf, floats: u64, what: u32) eff [Fail[GpuErr]] {
     let bytes = mul_or(floats, 4, TensorLimit::OperandSize);
     if floats == 0 || bytes > b.len {
         fail(Kind::Shape, what, 0);
@@ -3520,7 +3535,7 @@ fn groups_for(n: u64, per: u64) -> u32 eff [Fail[GpuErr], Fail[RuntimeError], Fa
 // nothing, so a caller can report a shape error before an ownership one.
 fn dispatch(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in k: Kern,
     in buffers: Slice[u64],
     in imm: Slice[u32],
@@ -3563,7 +3578,7 @@ fn handles5(in a: Buf, in b: Buf, in c: Buf, in e: Buf, in f: Buf) -> ChunkSeq[u
 // `accumulate` the sum is added to `out`.
 pub fn tk_matmul(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in kern: Kern,
     in a: Buf,
     in w: Buf,
@@ -3592,7 +3607,7 @@ pub fn tk_matmul(
 // and must be finite and above zero.
 pub fn tk_rms_norm(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in kern: Kern,
     in x: Buf,
     in weight: Buf,
@@ -3621,7 +3636,7 @@ pub fn tk_rms_norm(
 // `head_dim / 2` frequencies in `freqs`.
 pub fn tk_rope(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in kern: Kern,
     in x: Buf,
     in freqs: Buf,
@@ -3648,7 +3663,7 @@ pub fn tk_rope(
 // `gate[i] = silu(gate[i]) * up[i]` for `n` elements.
 pub fn tk_swiglu(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in kern: Kern,
     in gate: Buf,
     in up: Buf,
@@ -3668,7 +3683,7 @@ pub fn tk_swiglu(
 // sequence whose page table is `table`.
 pub fn tk_kv_write(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in kern: Kern,
     in k: Buf,
     in v: Buf,
@@ -3700,7 +3715,7 @@ pub fn tk_kv_write(
 // (`vesper_tensor::shape::gqa_ratio`, whose error type the crate keeps).
 pub fn tk_attention(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in kern: Kern,
     in q: Buf,
     in keys: Buf,
@@ -3796,7 +3811,7 @@ fn layer_buf(
 // feed-forward; then the final RMSNorm and the classifier into `logits`.
 pub fn tk_step(
     in d: Dev,
-    inout r: Rec,
+    inout r.{cmd, last_value, pools, sets_left}: Rec,
     in ks: TensorKs,
     in c: StepShape,
     in s: StepSession,

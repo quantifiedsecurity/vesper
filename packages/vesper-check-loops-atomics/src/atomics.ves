@@ -98,15 +98,15 @@ pub fn syms_new(inout names: Names) -> Syms {
         parallel_for: intern(inout names, "parallel_for"),
         cell: intern(inout names, "cell"),
         bool_: intern(inout names, "bool"),
-        ops: ops,
-        int_kinds: int_kinds,
+        ops,
+        int_kinds,
         new_: intern(inout names, "new"),
         into_inner: intern(inout names, "into_inner"),
-        orders: orders
+        orders
     }
 }
 
-fn contains(in seq: ChunkSeq[u32], symbol: u32) -> bool {
+fn contains(in seq: Slice[u32], symbol: u32) -> bool {
     for i in 0..seq.len() {
         let entry = seq.try_get(i).unwrap_or(NONE32);
         if entry == symbol {
@@ -117,7 +117,7 @@ fn contains(in seq: ChunkSeq[u32], symbol: u32) -> bool {
 }
 
 // The position of `name` in `seq`, NONE32 when absent.
-fn of_symbol(in seq: ChunkSeq[u32], name: u32) -> u32 {
+fn of_symbol(in seq: Slice[u32], name: u32) -> u32 {
     for i in 0..seq.len() {
         let entry = seq.try_get(i).unwrap_or(NONE32);
         if entry == name {
@@ -129,7 +129,7 @@ fn of_symbol(in seq: ChunkSeq[u32], name: u32) -> u32 {
 
 // The operation of method `name` (`AtomicOp::of_method`).
 fn of_method(in syms: Syms, name: u32) -> u32 {
-    of_symbol(in syms.ops, name)
+    of_symbol(in syms.ops.as_slice(), name)
 }
 
 // Arguments after the receiver that are values, before the orders.
@@ -183,7 +183,7 @@ fn cell_kind(inout types: Types, in syms: Syms, ty: u32) -> u8 {
         return 1;
     }
     if node.kind == TyKind::Lit
-        || (node.kind == TyKind::Named && contains(in syms.int_kinds, node.name))
+        || (node.kind == TyKind::Named && contains(in syms.int_kinds.as_slice(), node.name))
     {
         return 2;
     }
@@ -219,7 +219,7 @@ fn order_name(in syms: Syms, in exprs: Exprs, expr: u32) -> u32 {
     if row.kind != E_NAME {
         return NONE32;
     }
-    of_symbol(in syms.orders, row.name)
+    of_symbol(in syms.orders.as_slice(), row.name)
 }
 
 fn order_text(order: u32) -> Str {
@@ -282,7 +282,7 @@ fn check_expr(
     }
     let callee = exprs.kid(expr, 0);
     let callee_row = exprs.row(callee);
-    let arg_count = wrapping_sub(exprs.kid_count(expr), 1);
+    let arg_count = exprs.kid_count(expr) -% 1;
     let mut method = NONE32;
     let mut receiver = NONE32;
     // The first argument of `rest`, as a child index of `expr`.
@@ -349,8 +349,7 @@ fn check_expr(
                     "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`"
                 );
             } else {
-                let loads = op == OP_LOAD
-                    || (op == OP_CAS && arg_index == wrapping_add(value_count, 1));
+                let loads = op == OP_LOAD || (op == OP_CAS && arg_index == (value_count +% 1));
                 let refused = (loads && (order == ORDER_RELEASE || order == ORDER_ACQREL))
                     || (op == OP_STORE && (order == ORDER_ACQUIRE || order == ORDER_ACQREL));
                 if refused {
@@ -369,7 +368,7 @@ fn check_expr(
                 }
             }
         }
-        arg_index = wrapping_add(arg_index, 1);
+        arg_index = arg_index +% 1;
     }
 }
 
@@ -517,7 +516,7 @@ pub fn check_world(
 }
 
 pub fn atomics_new(sink syms: Syms, atomic: bool, workers: bool) -> Atomics {
-    Atomics { syms: syms, atomic: atomic, workers: workers }
+    Atomics { syms, atomic, workers }
 }
 
 // ------------------------------------------------------------ preludes
@@ -544,7 +543,7 @@ pub fn any_atomic_name(in names: Names, in syms: Syms, limit: u64) -> bool {
         {
             return true;
         }
-        sym = wrapping_add(sym, 1);
+        sym = sym +% 1;
     }
     false
 }
@@ -698,7 +697,7 @@ pub struct Items {
     exprs: Exprs,
 }
 
-fn at32(in seq: ChunkSeq[u32], i: u64) -> u32 {
+fn at32(in seq: Slice[u32], i: u64) -> u32 {
     seq.try_get(i).unwrap_or(NONE32)
 }
 
@@ -712,16 +711,12 @@ pub fn read_items(
     in tmap: ChunkSeq[u32],
     sink exprs: Exprs
 ) -> Items {
-    let mut items = Items {
-        rows: ChunkSeq::new[ItemRow](),
-        tys: ChunkSeq::new[u32](),
-        exprs: exprs
-    };
+    let mut items = Items { rows: ChunkSeq::new[ItemRow](), tys: ChunkSeq::new[u32](), exprs };
     let n = reader.word(in bytes);
     for i in 0..n {
         let tag = wrapping_u8(reader.word(in bytes));
         let mut row = ItemRow {
-            tag: tag,
+            tag,
             name: NONE32,
             ty: NONE32,
             ty_start: 0,
@@ -731,18 +726,18 @@ pub fn read_items(
         };
         let mut count: u64 = 0;
         if tag == I_ADT {
-            row.name = at32(in nmap, reader.word(in bytes));
+            row.name = at32(in nmap.as_slice(), reader.word(in bytes));
             let field_count = reader.word(in bytes);
             row.ty_start = wrapping_u32(items.tys.len());
             row.ty_count = wrapping_u32(field_count);
             for j in 0..field_count {
-                items.tys.push(at32(in tmap, reader.word(in bytes)));
+                items.tys.push(at32(in tmap.as_slice(), reader.word(in bytes)));
             }
         } else if tag == I_FUNCTION {
             count = 1;
         } else {
             if tag == I_IMPL {
-                row.ty = at32(in tmap, reader.word(in bytes));
+                row.ty = at32(in tmap.as_slice(), reader.word(in bytes));
             }
             count = reader.word(in bytes);
         }
@@ -782,7 +777,7 @@ fn item_functions_mention(
     row: ItemRow
 ) -> bool {
     for j in 0..widen_u64(row.fn_count) {
-        let func = items.exprs.function(wrapping_add(widen_u64(row.fn_start), j));
+        let func = items.exprs.function(widen_u64(row.fn_start) +% j);
         if function_mentions(in names, in types, in items.exprs, in syms, func) {
             return true;
         }
@@ -806,7 +801,7 @@ pub fn needs_prelude(in names: Names, in types: Types, in items: Items, in syms:
                 if type_mentions(
                     in types,
                     in syms,
-                    at32(in items.tys, wrapping_add(widen_u64(row.ty_start), j))
+                    at32(in items.tys.as_slice(), widen_u64(row.ty_start) +% j)
                 ) {
                     return true;
                 }
@@ -835,7 +830,7 @@ pub fn needs_workers(in items: Items, in syms: Syms) -> bool {
         let row = item(in items, i);
         if row.tag == I_FUNCTION || row.tag == I_IMPL || row.tag == I_CONFORMANCE {
             for j in 0..widen_u64(row.fn_count) {
-                let func = items.exprs.function(wrapping_add(widen_u64(row.fn_start), j));
+                let func = items.exprs.function(widen_u64(row.fn_start) +% j);
                 if func.body != NONE32 && calls_workers(in items.exprs, in syms, func.body) {
                     return true;
                 }
@@ -888,7 +883,7 @@ pub struct Ir {
 fn read_typed(
     inout reader: Reader,
     in bytes: Slice[u8],
-    inout ir: Ir,
+    inout ir.{typed}: Ir,
     in nmap: ChunkSeq[u32],
     in tmap: ChunkSeq[u32],
     names_key: bool
@@ -897,11 +892,11 @@ fn read_typed(
     for i in 0..n {
         let raw_key = reader.word(in bytes);
         let key = if names_key {
-            at32(in nmap, raw_key)
+            at32(in nmap.as_slice(), raw_key)
         } else {
             wrapping_u32(raw_key)
         };
-        ir.typed.push(Typed { key: key, ty: at32(in tmap, reader.word(in bytes)) });
+        ir.typed.push(Typed { key, ty: at32(in tmap.as_slice(), reader.word(in bytes)) });
     }
     wrapping_u32(n)
 }
@@ -920,7 +915,7 @@ pub fn read_ir(
     let n = reader.word(in bytes);
     ir.fns.reserve(n);
     for i in 0..n {
-        let name = at32(in nmap, reader.word(in bytes));
+        let name = at32(in nmap.as_slice(), reader.word(in bytes));
         let local_start = wrapping_u32(ir.typed.len());
         let local_count = read_typed(inout reader, in bytes, inout ir, in nmap, in tmap, true);
         let param_start = wrapping_u32(ir.typed.len());
@@ -934,37 +929,30 @@ pub fn read_ir(
             let tag = wrapping_u8(reader.word(in bytes));
             let start = reader.word(in bytes);
             let end = reader.word(in bytes);
-            let mut inst = IrInst {
-                tag: tag,
-                name: NONE32,
-                segment: NONE32,
-                value: 0,
-                start: start,
-                end: end
-            };
+            let mut inst = IrInst { tag, name: NONE32, segment: NONE32, value: 0, start, end };
             if tag == 0 {
-                inst.name = at32(in nmap, reader.word(in bytes));
+                inst.name = at32(in nmap.as_slice(), reader.word(in bytes));
                 let raw_segment = reader.word(in bytes);
                 if raw_segment != 0 {
-                    inst.segment = at32(in nmap, wrapping_sub(raw_segment, 1));
+                    inst.segment = at32(in nmap.as_slice(), raw_segment -% 1);
                 }
             } else if tag == 1 {
-                inst.name = at32(in nmap, reader.word(in bytes));
+                inst.name = at32(in nmap.as_slice(), reader.word(in bytes));
             } else {
                 inst.value = wrapping_u32(reader.word(in bytes));
-                inst.segment = at32(in nmap, reader.word(in bytes));
+                inst.segment = at32(in nmap.as_slice(), reader.word(in bytes));
             }
             ir.insts.push(inst);
         }
         ir.fns.push(IrFn {
-            name: name,
-            local_start: local_start,
-            local_count: local_count,
-            param_start: param_start,
-            param_count: param_count,
-            value_start: value_start,
-            value_count: value_count,
-            inst_start: inst_start,
+            name,
+            local_start,
+            local_count,
+            param_start,
+            param_count,
+            value_start,
+            value_count,
+            inst_start,
             inst_count: wrapping_u32(inst_count)
         });
     }
@@ -984,13 +972,13 @@ fn root_type(in ir: Ir, func: IrFn, root: u32) -> u32 {
         return NONE32;
     }
     for i in 0..widen_u64(func.local_count) {
-        let entry = typed_at(in ir, wrapping_add(widen_u64(func.local_start), i));
+        let entry = typed_at(in ir, widen_u64(func.local_start) +% i);
         if entry.key == root {
             return entry.ty;
         }
     }
     for i in 0..widen_u64(func.param_count) {
-        let entry = typed_at(in ir, wrapping_add(widen_u64(func.param_start), i));
+        let entry = typed_at(in ir, widen_u64(func.param_start) +% i);
         if entry.key == root {
             return entry.ty;
         }
@@ -1006,13 +994,13 @@ fn value_type(in ir: Ir, func: IrFn, value: u32) -> u32 {
         if lo >= hi {
             return NONE32;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
-        let entry = typed_at(in ir, wrapping_add(widen_u64(func.value_start), mid));
+        let mid = lo +% ((hi -% lo) / 2);
+        let entry = typed_at(in ir, widen_u64(func.value_start) +% mid);
         if entry.key == value {
             return entry.ty;
         }
         if entry.key < value {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -1041,19 +1029,19 @@ fn writes_cell(
         return false;
     }
     let mut end = len;
-    for i in wrapping_add(dot, 1)..len {
+    for i in (dot +% 1)..len {
         if names.byte(place, i) == 46 {
             end = i;
             break;
         }
     }
     let cell_bytes = "cell".as_bytes();
-    if wrapping_sub(end, wrapping_add(dot, 1)) != cell_bytes.len() {
+    if (end -% (dot +% 1)) != cell_bytes.len() {
         return false;
     }
     for i in 0..cell_bytes.len() {
         let cell_byte = cell_bytes.try_get(i).unwrap_or(0);
-        if names.byte(place, wrapping_add(wrapping_add(dot, 1), i)) != cell_byte {
+        if names.byte(place, (dot +% 1) +% i) != cell_byte {
             return false;
         }
     }
@@ -1102,7 +1090,7 @@ pub fn check_program(
             continue;
         }
         for j in 0..widen_u64(func.inst_count) {
-            let inst = match ir.insts.try_get(wrapping_add(widen_u64(func.inst_start), j)) {
+            let inst = match ir.insts.try_get(widen_u64(func.inst_start) +% j) {
                 Option::Some(x) => x,
                 Option::None =>
                     IrInst { tag: 255, name: NONE32, segment: NONE32, value: 0, start: 0, end: 0 },

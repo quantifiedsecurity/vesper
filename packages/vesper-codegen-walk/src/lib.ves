@@ -131,7 +131,7 @@ fn sig_at(in s: Sigs, i: u64) -> Sig {
 // The signature index of `name`, or NONE64.
 fn sig_of(in s: Sigs, name: u32) -> u64 {
     let k = u64_at(in s.by_name, w(name));
-    if k == 0 { NONE64 } else { wrapping_sub(k, 1) }
+    if k == 0 { NONE64 } else { k -% 1 }
 }
 
 fn name_word(inout r: Reader, in b: Slice[u8], in c: Ctx) -> u32 {
@@ -164,14 +164,7 @@ fn read_sigs(inout r: Reader, in b: Slice[u8], in c: Ctx) -> Sigs {
             s.ppass.push(r.word(in b));
             s.pty.push(type_word(inout r, in b, in c));
         }
-        s.rows.push(Sig {
-            name: name,
-            generics: generics,
-            result: result,
-            row: row,
-            pa: pa,
-            pn: np
-        });
+        s.rows.push(Sig { name, generics, result, row, pa, pn: np });
         if w(name) >= s.by_name.len() {
             s.by_name.resize(inc(w(name)), 0);
         }
@@ -181,6 +174,7 @@ fn read_sigs(inout r: Reader, in b: Slice[u8], in c: Ctx) -> Sigs {
 }
 
 struct Gen {
+    dfs: WalkStack,
     c: Ctx,
     p: Program,
     s: Sigs,
@@ -192,7 +186,10 @@ struct Gen {
 
 impl Gen {
     // `specialized_function` via `@vesper/codegen-calls`.
-    fn is_specialized(inout self, si: u64) -> bool {
+    fn is_specialized(
+        inout self.{c.types, spec_cache, c.names, c.world, s, syms},
+        si: u64
+    ) -> bool {
         let cached = u8_at(in self.spec_cache, si);
         if cached != 0 {
             return cached == 2;
@@ -207,7 +204,7 @@ impl Gen {
                 ty: u32_at(in self.s.pty, k)
             });
         }
-        let conc = Conc { func_index: 0, params: params, result: g.result, row: g.row };
+        let conc = Conc { func_index: 0, params, result: g.result, row: g.row };
         let res = specialized(
             inout self.c.types,
             in self.c.names,
@@ -222,7 +219,7 @@ impl Gen {
 
     // The callee facts `register_locals` reads: whether a call of it is
     // pure (an empty row) and whether it is specialized into its callers.
-    fn signature_line(inout self, i: u64) {
+    fn signature_line(inout self.{c.names, c.types, c.world, o, s, spec_cache, syms}, i: u64) {
         let g = sig_at(in self.s, i);
         put(inout self.o, in "sig ");
         self.c.names.write(g.name, inout self.o);
@@ -264,7 +261,7 @@ fn param_at(in g: Graph, i: u64) -> Param {
 
 // The header words of `f` (place-ir `header`): parameters, result,
 // effects, bounds, captures, values, locals.
-fn read_header(in p: Program, f: FnRow, inout g: Graph) {
+fn read_header(in p: Program, f: FnRow, inout g.{lname, lty, params}: Graph) {
     let mut i = f.ha;
     let np = p.op(i);
     i = inc(i);
@@ -276,16 +273,16 @@ fn read_header(in p: Program, f: FnRow, inout g: Graph) {
         let ty = n32(p.op(i));
         // type, span start, span end
         i = add(i, 3);
-        g.params.push(Param { name: name, pass: pass, ty: ty });
+        g.params.push(Param { name, pass, ty });
     }
     // result, effects
     i = add(i, 2);
     let nb = p.op(i);
-    i = add(inc(i), wrapping_mul(nb, 2));
+    i = add(inc(i), nb *% 2);
     let nc = p.op(i);
     i = add(inc(i), nc);
     let nv = p.op(i);
-    i = add(inc(i), wrapping_mul(nv, 2));
+    i = add(inc(i), nv *% 2);
     let nl = p.op(i);
     i = inc(i);
     for k in 0..nl {
@@ -295,38 +292,40 @@ fn read_header(in p: Program, f: FnRow, inout g: Graph) {
     }
 }
 
+// Reused across functions in the same walk.
+struct WalkStack {
+    components: ChunkSeq[u64],
+    nodes: ChunkSeq[u64],
+    edges: ChunkSeq[u64],
+}
+
+fn walk_stack() -> WalkStack {
+    WalkStack {
+        components: ChunkSeq::new[u64](),
+        nodes: ChunkSeq::new[u64](),
+        edges: ChunkSeq::new[u64]()
+    }
+}
+
 // `aggregates::cyclic_blocks`: the blocks on a cycle of the terminators'
 // edges (petgraph's `tarjan_scc`, components of more than one block or
 // with a self edge), by an iterative Tarjan.
-fn cyclic_blocks(in p: Program, f: FnRow) -> ChunkSeq[u8] {
+fn cyclic_blocks(
+    in p: Program,
+    f: FnRow,
+    inout stack: ChunkSeq[u64],
+    inout dn: ChunkSeq[u64],
+    inout de: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
     let n = f.bc;
     let mut r#out = zeros8(n);
-    // edges of block b: to[at[b]..at[b + 1]]
-    let mut at = zeros64(inc(n));
-    let mut to: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for b in 0..n {
-        set64(inout at, b, to.len());
-        let row = p.block(add(f.b0, b));
-        for i in row.ta..add(row.ta, row.tn) {
-            if p.tag(i) == Tag::Block {
-                let x = p.op(i);
-                if x < n {
-                    to.push(x);
-                    if x == b {
-                        set8(inout r#out, b, 1);
-                    }
-                }
-            }
-        }
-    }
-    set64(inout at, n, to.len());
     let mut index = zeros64(n);
     let mut low = zeros64(n);
     let mut on = zeros8(n);
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // the DFS: (node, next edge)
-    let mut dn: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut de: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Each DFS frame holds the node and its next terminator operand.
+    stack.clear();
+    dn.clear();
+    de.clear();
     // index + 1; 0 = unvisited
     let mut next: u64 = 1;
     for root in 0..n {
@@ -339,17 +338,27 @@ fn cyclic_blocks(in p: Program, f: FnRow) -> ChunkSeq[u8] {
         stack.push(root);
         set8(inout on, root, 1);
         dn.push(root);
-        de.push(u64_at(in at, root));
+        de.push(p.block(add(f.b0, root)).ta);
         loop {
             let depth = dn.len();
             if depth == 0 {
                 break;
             }
-            let v = u64_at(in dn, wrapping_sub(depth, 1));
-            let e = u64_at(in de, wrapping_sub(depth, 1));
-            if e < u64_at(in at, inc(v)) {
-                set64(inout de, wrapping_sub(depth, 1), inc(e));
-                let x = u64_at(in to, e);
+            let v = u64_at(in dn, depth -% 1);
+            let e = u64_at(in de, depth -% 1);
+            let row = p.block(add(f.b0, v));
+            if e < add(row.ta, row.tn) {
+                set64(inout de, depth -% 1, inc(e));
+                if p.tag(e) != Tag::Block {
+                    continue;
+                }
+                let x = p.op(e);
+                if x >= n {
+                    continue;
+                }
+                if x == v {
+                    set8(inout r#out, v, 1);
+                }
                 if u64_at(in index, x) == 0 {
                     set64(inout index, x, next);
                     set64(inout low, x, next);
@@ -357,7 +366,7 @@ fn cyclic_blocks(in p: Program, f: FnRow) -> ChunkSeq[u8] {
                     stack.push(x);
                     set8(inout on, x, 1);
                     dn.push(x);
-                    de.push(u64_at(in at, x));
+                    de.push(p.block(add(f.b0, x)).ta);
                 } else if u8_at(in on, x) != 0 {
                     let lx = u64_at(in index, x);
                     if lx < u64_at(in low, v) {
@@ -367,10 +376,10 @@ fn cyclic_blocks(in p: Program, f: FnRow) -> ChunkSeq[u8] {
                 continue;
             }
             // v is finished
-            dn.truncate(wrapping_sub(depth, 1));
-            de.truncate(wrapping_sub(depth, 1));
+            dn.truncate(depth -% 1);
+            de.truncate(depth -% 1);
             if depth > 1 {
-                let parent = u64_at(in dn, wrapping_sub(depth, 2));
+                let parent = u64_at(in dn, depth -% 2);
                 let lv = u64_at(in low, v);
                 if lv < u64_at(in low, parent) {
                     set64(inout low, parent, lv);
@@ -382,7 +391,7 @@ fn cyclic_blocks(in p: Program, f: FnRow) -> ChunkSeq[u8] {
                 let top = stack.len();
                 let mut k = top;
                 loop {
-                    k = wrapping_sub(k, 1);
+                    k = k -% 1;
                     size = inc(size);
                     if u64_at(in stack, k) == v {
                         break;
@@ -448,12 +457,12 @@ fn place_root(inout names: Names, place: u32) -> u32 {
 // An argument list at `i` is n, then n x (pass, value, root, path); the
 // pass of argument k:
 fn arg_pass(in p: Program, i: u64, k: u64) -> u64 {
-    p.op(add(inc(i), wrapping_mul(k, 4)))
+    p.op(add(inc(i), k *% 4))
 }
 
 // The place root of argument k, as symbol + 1 (0 when it has no place).
 fn arg_root(in p: Program, i: u64, k: u64) -> u64 {
-    p.op(add(add(inc(i), wrapping_mul(k, 4)), 2))
+    p.op(add(add(inc(i), k *% 4), 2))
 }
 
 // The argument list of instruction `inst` that the register plans read
@@ -490,15 +499,15 @@ fn mark_capture(in p: Program, inst: InstRow, in g: Graph, inout r#out: ChunkSeq
             mark(inout r#out, u32_at(in g.handles, k));
         }
         for k in 0..na {
-            let at = add(inc(al), wrapping_mul(k, 2));
+            let at = add(inc(al), k *% 2);
             mark(inout r#out, n32(p.op(at)));
             mark(inout r#out, n32(p.op(inc(at))));
         }
     }
-    let ml = add(inc(al), wrapping_mul(na, 2));
+    let ml = add(inc(al), na *% 2);
     let nm = p.op(ml);
     for k in 0..nm {
-        mark(inout r#out, n32(p.op(add(inc(ml), wrapping_mul(k, 2)))));
+        mark(inout r#out, n32(p.op(add(inc(ml), k *% 2))));
     }
 }
 
@@ -551,20 +560,20 @@ fn keeps_in_home(others: u64, loans: u64) -> bool {
     loans >= LOOP_WEIGHT && others > 0
 }
 
-fn read_graph(in p: Program, f: FnRow, sink handles: ChunkSeq[u32]) -> Graph {
+fn read_graph(in p: Program, f: FnRow, sink handles: ChunkSeq[u32], inout dfs: WalkStack) -> Graph {
     let mut g = Graph {
         params: ChunkSeq::new[Param](),
         lname: ChunkSeq::new[u32](),
         lty: ChunkSeq::new[u32](),
-        cyclic: cyclic_blocks(in p, f),
-        handles: handles
+        cyclic: cyclic_blocks(in p, f, inout dfs.components, inout dfs.nodes, inout dfs.edges),
+        handles
     };
     read_header(in p, f, inout g);
     g
 }
 
 impl Gen {
-    fn is_register_scalar(inout self, t: u32, in vars: Vars) -> bool {
+    fn is_register_scalar(inout self.{c.types, c.world.k}, t: u32, in vars: Vars) -> bool {
         let s = substitute(inout self.c.types, t, in vars);
         let d = default_type(inout self.c.types, s);
         let n = self.c.types.node(d);
@@ -577,7 +586,7 @@ impl Gen {
 
     // `in_param_registers`: marks the parameters in `out`.
     fn in_param_registers(
-        inout self,
+        inout self.{c.names, c.types, ls, c.world, p},
         f: FnRow,
         in g: Graph,
         nested: bool,
@@ -613,7 +622,7 @@ impl Gen {
                         for k in 0..self.p.op(a) {
                             let root = arg_root(in self.p, a, k);
                             if root != 0 && arg_pass(in self.p, a, k) != TyPass::In {
-                                mark(inout kept, n32(wrapping_sub(root, 1)));
+                                mark(inout kept, n32(root -% 1));
                             }
                         }
                     }
@@ -651,7 +660,7 @@ impl Gen {
     }
 
     // Whether `name` is a function-typed parameter (a lent callback).
-    fn callback(inout self, in g: Graph, name: u32, in vars: Vars) -> bool {
+    fn callback(inout self.{c.types}, in g: Graph, name: u32, in vars: Vars) -> bool {
         for i in 0..g.params.len() {
             let pr = param_at(in g, i);
             if pr.name == name {
@@ -667,7 +676,7 @@ impl Gen {
 
     // `register_locals`: marks the locals kept in registers in `out`.
     fn register_locals(
-        inout self,
+        inout self.{c.names, c.types, c.world, ls, p, s, spec_cache, syms},
         f: FnRow,
         in g: Graph,
         nested: bool,
@@ -709,7 +718,7 @@ impl Gen {
                             if root == 0 {
                                 continue;
                             }
-                            let sym = n32(wrapping_sub(root, 1));
+                            let sym = n32(root -% 1);
                             if arg_pass(in self.p, a, k) != TyPass::In {
                                 mark(inout memory, sym);
                             } else if !inlined {
@@ -722,7 +731,7 @@ impl Gen {
                     for k in 0..self.p.op(a) {
                         let root = arg_root(in self.p, a, k);
                         if root != 0 {
-                            mark(inout memory, n32(wrapping_sub(root, 1)));
+                            mark(inout memory, n32(root -% 1));
                         }
                     }
                 } else if inst.op == Op::Closure || inst.op == Op::Handle {
@@ -736,7 +745,7 @@ impl Gen {
                 continue;
             }
             let t = u64_at(in touched, s);
-            let others = if t > loans { wrapping_sub(t, loans) } else { 0 };
+            let others = if t > loans { t -% loans } else { 0 };
             if keeps_in_home(others, loans) {
                 mark(inout memory, n32(s));
             }
@@ -751,7 +760,7 @@ impl Gen {
     }
 
     fn registers_line(
-        inout self,
+        inout self.{c.names, c.types, c.world, ls, o, p, s, spec_cache, syms},
         in label: Str,
         f: FnRow,
         in g: Graph,
@@ -771,9 +780,13 @@ impl Gen {
         self.o.push(10);
     }
 
-    fn function(inout self, fi: u64, sink handles: ChunkSeq[u32]) {
+    fn function(
+        inout self.{c.names, c.types, c.world, dfs, ls, o, p, s, spec_cache, syms},
+        fi: u64,
+        sink handles: ChunkSeq[u32]
+    ) {
         let f = self.p.function(fi);
-        let g = read_graph(in self.p, f, sink handles);
+        let g = read_graph(in self.p, f, sink handles, inout self.dfs);
         put(inout self.o, in "fn ");
         self.c.names.write(f.name, inout self.o);
         self.o.push(10);
@@ -801,11 +814,12 @@ pub fn native_walk_decisions(in input: Str) -> ChunkSeq[u64] {
     let syms = syms_new(inout c.names);
     let cache = zeros8(s.rows.len());
     let mut g = Gen {
-        c: c,
-        p: p,
-        s: s,
+        c,
+        p,
+        s,
+        dfs: walk_stack(),
         ls: layouts_new(),
-        syms: syms,
+        syms,
         spec_cache: cache,
         o: ChunkSeq::new[u8]()
     };
@@ -848,16 +862,17 @@ pub fn native_walk_register_locals_bytes(in b: Slice[u8]) -> ChunkSeq[u64] {
     let syms = syms_new(inout c.names);
     let cache = zeros8(s.rows.len());
     let mut g = Gen {
-        c: c,
-        p: p,
-        s: s,
+        c,
+        p,
+        s,
+        dfs: walk_stack(),
         ls: layouts_new(),
-        syms: syms,
+        syms,
         spec_cache: cache,
         o: ChunkSeq::new[u8]()
     };
     let f = g.p.function(0);
-    let gr = read_graph(in g.p, f, sink handles);
+    let gr = read_graph(in g.p, f, sink handles, inout g.dfs);
     let mut regs: ChunkSeq[u8] = ChunkSeq::new[u8]();
     g.register_locals(f, in gr, nested, in vars, inout regs);
     for k in 0..gr.lname.len() {

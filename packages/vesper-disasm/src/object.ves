@@ -112,8 +112,8 @@ fn read(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
     let mut value: u64 = 0;
     let mut k = count;
     while k > 0 {
-        k = wrapping_sub(k, 1);
-        let b = widen_u64(bytes.try_get(wrapping_add(at, k)).unwrap_or(0));
+        k = k -% 1;
+        let b = widen_u64(bytes.try_get(at +% k).unwrap_or(0));
         value = (value << BYTE_BITS) | b;
     }
     value
@@ -123,7 +123,7 @@ fn read(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
 fn name_end(in bytes: Slice[u8], start: u64, limit: u64) -> u64 {
     let mut at = start;
     while at < limit && bytes.try_get(at).unwrap_or(0) != 0 {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     at
 }
@@ -160,7 +160,7 @@ pub fn object_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
 
 // The word in `column` of function `row`.
 pub fn object_field(in rows: Slice[u64], row: u64, column: u64) -> u64 {
-    rows.try_get(wrapping_add(wrapping_mul(row, OBJECT_FIELDS), column)).unwrap_or(0)
+    rows.try_get((row *% OBJECT_FIELDS) +% column).unwrap_or(0)
 }
 
 fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
@@ -186,53 +186,39 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let entry = read(in object, ELF_SECTION_SIZE, 2);
     let count = read(in object, ELF_SECTION_COUNT, 2);
     for s in 0..count {
-        let header = wrapping_add(sections, wrapping_mul(s, entry));
-        if read(in object, wrapping_add(header, ELF_SH_TYPE), 4) != ELF_SYMTAB {
+        let header = sections +% (s *% entry);
+        if read(in object, header +% ELF_SH_TYPE, 4) != ELF_SYMTAB {
             continue;
         }
-        let table = read(in object, wrapping_add(header, ELF_SH_OFFSET), 8);
-        let table_size = read(in object, wrapping_add(header, ELF_SH_SIZE), 8);
-        let symbol_bytes = read(in object, wrapping_add(header, ELF_SH_ENTSIZE), 8);
-        let strings_header = wrapping_add(
-            sections,
-            wrapping_mul(read(in object, wrapping_add(header, ELF_SH_LINK), 4), entry)
-        );
-        let strings = read(in object, wrapping_add(strings_header, ELF_SH_OFFSET), 8);
-        let strings_end = wrapping_add(
-            strings,
-            read(in object, wrapping_add(strings_header, ELF_SH_SIZE), 8)
-        );
+        let table = read(in object, header +% ELF_SH_OFFSET, 8);
+        let table_size = read(in object, header +% ELF_SH_SIZE, 8);
+        let symbol_bytes = read(in object, header +% ELF_SH_ENTSIZE, 8);
+        let strings_header = sections +% (read(in object, header +% ELF_SH_LINK, 4) *% entry);
+        let strings = read(in object, strings_header +% ELF_SH_OFFSET, 8);
+        let strings_end = strings +% read(in object, strings_header +% ELF_SH_SIZE, 8);
         if symbol_bytes == 0 {
             continue;
         }
         let symbols = table_size / symbol_bytes;
         for k in 0..symbols {
-            let symbol = wrapping_add(table, wrapping_mul(k, symbol_bytes));
-            if (read(in object, wrapping_add(symbol, ELF_ST_INFO), 1) & ELF_TYPE_MASK)
-                != ELF_TYPE_FUNC
-            {
+            let symbol = table +% (k *% symbol_bytes);
+            if (read(in object, symbol +% ELF_ST_INFO, 1) & ELF_TYPE_MASK) != ELF_TYPE_FUNC {
                 continue;
             }
-            let index = read(in object, wrapping_add(symbol, ELF_ST_SHNDX), 2);
+            let index = read(in object, symbol +% ELF_ST_SHNDX, 2);
             if index == 0 || index >= ELF_RESERVED_SECTIONS || index >= count {
                 continue;
             }
-            let home = wrapping_add(sections, wrapping_mul(index, entry));
-            let home_start = read(in object, wrapping_add(home, ELF_SH_OFFSET), 8);
-            let home_end = wrapping_add(
-                home_start,
-                read(in object, wrapping_add(home, ELF_SH_SIZE), 8)
-            );
-            let value = read(in object, wrapping_add(symbol, ELF_ST_VALUE), 8);
-            let start = wrapping_add(home_start, value);
-            let mut end = wrapping_add(
-                start,
-                read(in object, wrapping_add(symbol, ELF_ST_SIZE), 8)
-            );
+            let home = sections +% (index *% entry);
+            let home_start = read(in object, home +% ELF_SH_OFFSET, 8);
+            let home_end = home_start +% read(in object, home +% ELF_SH_SIZE, 8);
+            let value = read(in object, symbol +% ELF_ST_VALUE, 8);
+            let start = home_start +% value;
+            let mut end = start +% read(in object, symbol +% ELF_ST_SIZE, 8);
             if end == start || end > home_end {
                 end = home_end;
             }
-            let name = wrapping_add(strings, read(in object, wrapping_add(symbol, ELF_ST_NAME), 4));
+            let name = strings +% read(in object, symbol +% ELF_ST_NAME, 4);
             if start > end || end > size || name >= strings_end {
                 continue;
             }
@@ -265,53 +251,49 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let commands = read(in object, MACHO_COMMAND_COUNT, 4);
     for _c in 0..commands {
         let kind = read(in object, command, 4);
-        let command_size = read(in object, wrapping_add(command, MACHO_COMMAND_SIZE), 4);
+        let command_size = read(in object, command +% MACHO_COMMAND_SIZE, 4);
         if kind == MACHO_SEGMENT_64 {
-            let count = read(in object, wrapping_add(command, MACHO_SEGMENT_SECTION_COUNT), 4);
+            let count = read(in object, command +% MACHO_SEGMENT_SECTION_COUNT, 4);
             for k in 0..count {
                 if headers.len() < MACHO_MAX_SECTIONS {
-                    headers.push(wrapping_add(
-                        wrapping_add(command, MACHO_SEGMENT_HEADER_BYTES),
-                        wrapping_mul(k, MACHO_SECTION_BYTES)
-                    ));
+                    headers.push(
+                        (command +% MACHO_SEGMENT_HEADER_BYTES) +% (k *% MACHO_SECTION_BYTES)
+                    );
                 }
             }
         } else if kind == MACHO_SYMTAB {
-            symbol_table = read(in object, wrapping_add(command, MACHO_SYMBOL_OFFSET), 4);
-            symbol_count = read(in object, wrapping_add(command, MACHO_SYMBOL_COUNT), 4);
-            strings = read(in object, wrapping_add(command, MACHO_STRING_OFFSET), 4);
+            symbol_table = read(in object, command +% MACHO_SYMBOL_OFFSET, 4);
+            symbol_count = read(in object, command +% MACHO_SYMBOL_COUNT, 4);
+            strings = read(in object, command +% MACHO_STRING_OFFSET, 4);
         }
         if command_size == 0 {
             break;
         }
-        command = wrapping_add(command, command_size);
+        command = command +% command_size;
     }
     for k in 0..symbol_count {
-        let symbol = wrapping_add(symbol_table, wrapping_mul(k, MACHO_NLIST_BYTES));
-        let kind = read(in object, wrapping_add(symbol, MACHO_N_TYPE), 1);
+        let symbol = symbol_table +% (k *% MACHO_NLIST_BYTES);
+        let kind = read(in object, symbol +% MACHO_N_TYPE, 1);
         if (kind & MACHO_STAB_MASK) != 0 || (kind & MACHO_TYPE_MASK) != MACHO_TYPE_SECTION {
             continue;
         }
-        let number = read(in object, wrapping_add(symbol, MACHO_N_SECT), 1);
+        let number = read(in object, symbol +% MACHO_N_SECT, 1);
         if number == 0 || number > headers.len() {
             continue;
         }
-        let header = headers.try_get(wrapping_sub(number, 1)).unwrap_or(0);
-        if (read(in object, wrapping_add(header, MACHO_SECTION_FLAGS), 4) & MACHO_CODE_FLAGS) == 0 {
+        let header = headers.try_get(number -% 1).unwrap_or(0);
+        if (read(in object, header +% MACHO_SECTION_FLAGS, 4) & MACHO_CODE_FLAGS) == 0 {
             continue;
         }
-        let address = read(in object, wrapping_add(header, MACHO_SECTION_ADDRESS), 8);
-        let section_end = wrapping_add(
-            address,
-            read(in object, wrapping_add(header, MACHO_SECTION_SIZE), 8)
-        );
-        let value = read(in object, wrapping_add(symbol, MACHO_N_VALUE), 8);
+        let address = read(in object, header +% MACHO_SECTION_ADDRESS, 8);
+        let section_end = address +% read(in object, header +% MACHO_SECTION_SIZE, 8);
+        let value = read(in object, symbol +% MACHO_N_VALUE, 8);
         // The code runs to the next symbol in the section.
         let mut next = section_end;
         for j in 0..symbol_count {
-            let other = wrapping_add(symbol_table, wrapping_mul(j, MACHO_NLIST_BYTES));
-            let other_value = read(in object, wrapping_add(other, MACHO_N_VALUE), 8);
-            if read(in object, wrapping_add(other, MACHO_N_SECT), 1) == number
+            let other = symbol_table +% (j *% MACHO_NLIST_BYTES);
+            let other_value = read(in object, other +% MACHO_N_VALUE, 8);
+            if read(in object, other +% MACHO_N_SECT, 1) == number
                 && other_value > value
                 && other_value < next
             {
@@ -321,10 +303,10 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         if value < address || value > next {
             continue;
         }
-        let offset = read(in object, wrapping_add(header, MACHO_SECTION_OFFSET), 4);
-        let start = wrapping_add(offset, wrapping_sub(value, address));
-        let end = wrapping_add(offset, wrapping_sub(next, address));
-        let name = wrapping_add(strings, read(in object, symbol, 4));
+        let offset = read(in object, header +% MACHO_SECTION_OFFSET, 4);
+        let start = offset +% (value -% address);
+        let end = offset +% (next -% address);
+        let name = strings +% read(in object, symbol, 4);
         if end > size || name >= size {
             continue;
         }
@@ -342,58 +324,48 @@ fn coff_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         ARCH_AARCH64
     };
     let section_count = read(in object, COFF_SECTION_COUNT, 2);
-    let sections = wrapping_add(COFF_HEADER_BYTES, read(in object, COFF_OPTIONAL_SIZE, 2));
+    let sections = COFF_HEADER_BYTES +% read(in object, COFF_OPTIONAL_SIZE, 2);
     let table = read(in object, COFF_SYMBOL_TABLE, 4);
     let count = read(in object, COFF_SYMBOL_COUNT, 4);
-    let strings = wrapping_add(table, wrapping_mul(count, COFF_SYMBOL_BYTES));
+    let strings = table +% (count *% COFF_SYMBOL_BYTES);
     let mut k: u64 = 0;
     while k < count {
-        let symbol = wrapping_add(table, wrapping_mul(k, COFF_SYMBOL_BYTES));
-        let aux = read(in object, wrapping_add(symbol, COFF_SYMBOL_AUX), 1);
-        let number = read(in object, wrapping_add(symbol, COFF_SYMBOL_SECTION), 2);
-        let function = read(in object, wrapping_add(symbol, COFF_SYMBOL_TYPE), 2)
-            == COFF_TYPE_FUNCTION;
+        let symbol = table +% (k *% COFF_SYMBOL_BYTES);
+        let aux = read(in object, symbol +% COFF_SYMBOL_AUX, 1);
+        let number = read(in object, symbol +% COFF_SYMBOL_SECTION, 2);
+        let function = read(in object, symbol +% COFF_SYMBOL_TYPE, 2) == COFF_TYPE_FUNCTION;
         if function && number != 0 && number <= section_count {
-            let header = wrapping_add(
-                sections,
-                wrapping_mul(wrapping_sub(number, 1), COFF_SECTION_BYTES)
-            );
-            if (read(in object, wrapping_add(header, COFF_SECTION_FLAGS), 4) & COFF_CODE) != 0 {
-                let raw = read(in object, wrapping_add(header, COFF_SECTION_RAW_OFFSET), 4);
-                let raw_size = read(in object, wrapping_add(header, COFF_SECTION_RAW_SIZE), 4);
-                let value = read(in object, wrapping_add(symbol, COFF_SYMBOL_VALUE), 4);
+            let header = sections +% ((number -% 1) *% COFF_SECTION_BYTES);
+            if (read(in object, header +% COFF_SECTION_FLAGS, 4) & COFF_CODE) != 0 {
+                let raw = read(in object, header +% COFF_SECTION_RAW_OFFSET, 4);
+                let raw_size = read(in object, header +% COFF_SECTION_RAW_SIZE, 4);
+                let value = read(in object, symbol +% COFF_SYMBOL_VALUE, 4);
                 // The code runs to the next symbol in the section.
                 let mut next = raw_size;
                 for j in 0..count {
-                    let other = wrapping_add(table, wrapping_mul(j, COFF_SYMBOL_BYTES));
-                    let other_value = read(in object, wrapping_add(other, COFF_SYMBOL_VALUE), 4);
-                    if read(in object, wrapping_add(other, COFF_SYMBOL_SECTION), 2) == number
+                    let other = table +% (j *% COFF_SYMBOL_BYTES);
+                    let other_value = read(in object, other +% COFF_SYMBOL_VALUE, 4);
+                    if read(in object, other +% COFF_SYMBOL_SECTION, 2) == number
                         && other_value > value
                         && other_value < next
                     {
                         next = other_value;
                     }
                 }
-                let start = wrapping_add(raw, value);
-                let end = wrapping_add(raw, next);
+                let start = raw +% value;
+                let end = raw +% next;
                 let (name, stop): (u64, u64) = if read(in object, symbol, COFF_LONG_NAME) == 0 {
-                    let at = wrapping_add(
-                        strings,
-                        read(in object, wrapping_add(symbol, COFF_LONG_NAME), 4)
-                    );
+                    let at = strings +% read(in object, symbol +% COFF_LONG_NAME, 4);
                     (at, name_end(in object, at, size))
                 } else {
-                    (
-                        symbol,
-                        name_end(in object, symbol, wrapping_add(symbol, COFF_SHORT_NAME_BYTES))
-                    )
+                    (symbol, name_end(in object, symbol, symbol +% COFF_SHORT_NAME_BYTES))
                 };
                 if value <= next && end <= size && stop <= size {
                     push_row(inout rows, arch, name, stop, start, end);
                 }
             }
         }
-        k = wrapping_add(k, wrapping_add(1, aux));
+        k = k +% (1 +% aux);
     }
     rows
 }

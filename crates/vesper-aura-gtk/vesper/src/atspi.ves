@@ -73,7 +73,6 @@ const ROLE_TEXT_BOX: Str = "text box";
 const ROLE_ENTRY: Str = "entry";
 const ROLE_CHECK_BOX: Str = "check box";
 
-
 // Failures talking to AT-SPI.
 pub copy enum AtspiFault {
     // No session bus, or no `org.a11y.Bus` (at-spi2-core not installed).
@@ -117,10 +116,7 @@ fn async_done(source: u64, result: u64, queue: u64) eff [Ffi[AuraGlib], Ffi[Aura
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
-    match w.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    w.try_get(i).unwrap_or(0)
 }
 
 fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -133,11 +129,6 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
         }
     }
     true
-}
-
-// The slice `[start, start + len)` of `text`.
-fn part(in text: Slice[u8], start: u64, len: u64) -> Slice[u8] {
-    text[start..wrapping_add(start, len)]
 }
 
 // Release the abandoned calls whose callback has delivered since: the late
@@ -276,7 +267,7 @@ fn name_params() -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     };
     let items = AuraLibc::calloc(PROPERTY_ARGUMENTS, WORD_BYTES);
     AuraGlib::g_atomic_pointer_set(items, first);
-    AuraGlib::g_atomic_pointer_set(wrapping_add(items, WORD_BYTES), second);
+    AuraGlib::g_atomic_pointer_set(items +% WORD_BYTES, second);
     let tuple = AuraGlib::g_variant_new_tuple(items, PROPERTY_ARGUMENTS);
     AuraLibc::free(items);
     tuple
@@ -316,7 +307,12 @@ fn read_name(
 // `timeout_ms` for its reply.
 pub fn atspi_connect(
     timeout_ms: u64
-) -> Result[AtspiClient, AtspiFault] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+) -> Result[AtspiClient, AtspiFault] eff [
+    Ffi[AuraGio],
+    Ffi[AuraGlib],
+    Ffi[AuraGobject],
+    Ffi[AuraLibc]
+] {
     let mut error: u64 = NULL;
     let session = AuraGio::g_bus_get_sync(BUS_SESSION, NULL, inout error);
     if error != NULL {
@@ -325,7 +321,10 @@ pub fn atspi_connect(
     if session == NULL {
         return Result::Err(AtspiFault::Unavailable);
     }
-    let mut client = AtspiClient { session: session, bus: NULL, rounds: timeout_ms,
+    let mut client = AtspiClient {
+        session,
+        bus: NULL,
+        rounds: timeout_ms,
         abandoned: AuraGlib::g_async_queue_new()
     };
     let reply = dbus_call(
@@ -339,7 +338,7 @@ pub fn atspi_connect(
         in STRING_REPLY.as_bytes()
     );
     if reply == NULL {
-        atspi_release(client);
+        atspi_close(client);
         return Result::Err(AtspiFault::Unavailable);
     }
     let field = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
@@ -348,7 +347,7 @@ pub fn atspi_connect(
     AuraGlib::g_variant_unref(field);
     AuraGlib::g_variant_unref(reply);
     if !found {
-        atspi_release(client);
+        atspi_close(client);
         return Result::Err(AtspiFault::Malformed);
     }
     let mut connect_error: u64 = NULL;
@@ -366,14 +365,15 @@ pub fn atspi_connect(
         AuraGlib::g_error_free(connect_error);
     }
     if bus == NULL {
-        atspi_release(client);
+        atspi_close(client);
         return Result::Err(AtspiFault::Unavailable);
     }
     client.bus = bus;
     Result::Ok(client)
 }
 
-fn atspi_release(client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+// Consume the connection and release the session, bus and pending queues.
+pub fn atspi_close(client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     if client.bus != NULL {
         AuraGobject::g_object_unref(client.bus);
     }
@@ -393,9 +393,19 @@ fn atspi_release(client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     }
 }
 
-// Close the connection.
-pub fn atspi_close(sink client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
-    atspi_release(client);
+copy struct PendingNode {
+    bus: u64,
+    path: u64,
+    end: u64,
+    parent: u64,
+    depth: u64,
+}
+
+// A node's bus and path are adjacent in text. Children are appended last
+// first so popping a node also releases its suffix of the text buffer.
+struct Traversal {
+    text: ChunkSeq[u8],
+    nodes: ChunkSeq[PendingNode],
 }
 
 // Append the children of `(dest, path)` as (bus, path) pairs to the stack,
@@ -406,13 +416,7 @@ fn push_children(
     in path: Slice[u8],
     parent: u64,
     depth: u64,
-    inout stack_text: ChunkSeq[u8],
-    inout s_bus_start: ChunkSeq[u64],
-    inout s_bus_len: ChunkSeq[u64],
-    inout s_path_start: ChunkSeq[u64],
-    inout s_path_len: ChunkSeq[u64],
-    inout s_parent: ChunkSeq[u64],
-    inout s_depth: ChunkSeq[u64]
+    inout stack: Traversal
 ) -> bool eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     let reply = accessible_call(in client, in dest, in path, GET_CHILDREN, NULL, CHILDREN_REPLY);
     if reply == NULL {
@@ -421,20 +425,21 @@ fn push_children(
     let array = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
     let mut at = AuraGlib::g_variant_n_children(array);
     while at > 0 {
-        at = wrapping_sub(at, 1);
+        at = at -% 1;
         let item = AuraGlib::g_variant_get_child_value(array, at);
         let bus = AuraGlib::g_variant_get_child_value(item, OBJECT_REF_BUS);
         let object = AuraGlib::g_variant_get_child_value(item, OBJECT_REF_PATH);
-        let bus_start = stack_text.len();
-        let _ = append_string(bus, inout stack_text);
-        let path_start = stack_text.len();
-        let _ = append_string(object, inout stack_text);
-        s_bus_start.push(bus_start);
-        s_bus_len.push(wrapping_sub(path_start, bus_start));
-        s_path_start.push(path_start);
-        s_path_len.push(wrapping_sub(stack_text.len(), path_start));
-        s_parent.push(parent);
-        s_depth.push(depth);
+        let bus_start = stack.text.len();
+        let _ = append_string(bus, inout stack.text);
+        let path_start = stack.text.len();
+        let _ = append_string(object, inout stack.text);
+        stack.nodes.push(PendingNode {
+            bus: bus_start,
+            path: path_start,
+            end: stack.text.len(),
+            parent,
+            depth,
+        });
         AuraGlib::g_variant_unref(object);
         AuraGlib::g_variant_unref(bus);
         AuraGlib::g_variant_unref(item);
@@ -463,7 +468,7 @@ fn read_states(
             let one = AuraGlib::g_variant_get_child_value(words, i);
             let value = widen_u64(AuraGlib::g_variant_get_uint32(one));
             AuraGlib::g_variant_unref(one);
-            gathered = gathered | wrapping_shl_u64(value, wrapping_u32(wrapping_mul(i, STATE_WORD_BITS)));
+            gathered = gathered | wrapping_shl_u64(value, wrapping_u32(i *% STATE_WORD_BITS));
         }
     }
     AuraGlib::g_variant_unref(words);
@@ -487,7 +492,7 @@ fn read_node(
     let field = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
     let role_start = tree.text.len();
     let _ = append_string(field, inout tree.text);
-    let role_len = wrapping_sub(tree.text.len(), role_start);
+    let role_len = (tree.text.len()) -% role_start;
     AuraGlib::g_variant_unref(field);
     AuraGlib::g_variant_unref(reply);
     let mut bits: u64 = 0;
@@ -501,7 +506,7 @@ fn read_node(
     tree.role_start.push(role_start);
     tree.role_len.push(role_len);
     tree.name_start.push(name_start);
-    tree.name_len.push(wrapping_sub(tree.text.len(), name_start));
+    tree.name_len.push((tree.text.len()) -% name_start);
     tree.states.push(bits);
     tree.parent.push(parent);
     true
@@ -513,58 +518,47 @@ pub fn atspi_application(
     in name: Slice[u8],
     max_nodes: u64,
     max_depth: u64
-) -> Result[AtspiTree, AtspiFault] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
-    let mut stack_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut s_bus_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut s_bus_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut s_path_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut s_path_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut s_parent: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut s_depth: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // The registry's children are the applications.
+) -> Result[AtspiTree, AtspiFault] eff [
+    Ffi[AuraGio],
+    Ffi[AuraGlib],
+    Ffi[AuraGobject],
+    Ffi[AuraLibc]
+] {
+    let mut stack = Traversal {
+        text: ChunkSeq::new[u8](),
+        nodes: ChunkSeq::new[PendingNode](),
+    };
     if !push_children(
         in client,
         in REGISTRY.as_bytes(),
         in ROOT.as_bytes(),
         NO_PARENT,
         0,
-        inout stack_text,
-        inout s_bus_start,
-        inout s_bus_len,
-        inout s_path_start,
-        inout s_path_len,
-        inout s_parent,
-        inout s_depth
+        inout stack
     ) {
         return Result::Err(AtspiFault::Call);
     }
-    // Find the application by its name: pop candidates until one is named `name`.
-    let mut app_bus: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut app_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut found = false;
-    while !found && s_bus_start.len() > 0 {
-        let bs = s_bus_start.pop().unwrap_or(0);
-        let bl = s_bus_len.pop().unwrap_or(0);
-        let ps = s_path_start.pop().unwrap_or(0);
-        let pl = s_path_len.pop().unwrap_or(0);
-        let _ = s_parent.pop();
-        let _ = s_depth.pop();
-        let mut bus: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        bus.extend(in part(in stack_text.as_slice(), bs, bl));
-        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        path.extend(in part(in stack_text.as_slice(), ps, pl));
-        let mut app_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_name(in client, in bus.as_slice(), in path.as_slice(), inout app_name) {
+    // Keep the matching application on the stack and discard its siblings.
+    let mut app_name = ChunkSeq::new[u8]();
+    loop {
+        let node = match stack.nodes.pop() {
+            Option::Some(n) => n,
+            Option::None => return Result::Err(AtspiFault::NoSuchApplication),
+        };
+        app_name.clear();
+        if !read_name(
+            in client,
+            in stack.text[node.bus..node.path],
+            in stack.text[node.path..node.end],
+            inout app_name
+        ) {
             return Result::Err(AtspiFault::Call);
         }
         if same(in app_name.as_slice(), in name) {
-            app_bus = bus;
-            app_path = path;
-            found = true;
+            stack.nodes.clear();
+            stack.nodes.push(node);
+            break;
         }
-    }
-    if !found {
-        return Result::Err(AtspiFault::NoSuchApplication);
     }
     let mut tree = AtspiTree {
         text: ChunkSeq::new[u8](),
@@ -575,40 +569,25 @@ pub fn atspi_application(
         states: ChunkSeq::new[u64](),
         parent: ChunkSeq::new[u64]()
     };
-    // A fresh stack for the walk, holding the application's root.
-    stack_text.clear();
-    s_bus_start.clear();
-    s_bus_len.clear();
-    s_path_start.clear();
-    s_path_len.clear();
-    s_parent.clear();
-    s_depth.clear();
-    stack_text.extend(in app_bus.as_slice());
-    stack_text.extend(in app_path.as_slice());
-    s_bus_start.push(0);
-    s_bus_len.push(app_bus.len());
-    s_path_start.push(app_bus.len());
-    s_path_len.push(app_path.len());
-    s_parent.push(NO_PARENT);
-    s_depth.push(0);
+    let mut bus = ChunkSeq::new[u8]();
+    let mut path = ChunkSeq::new[u8]();
     let mut budget = max_nodes;
-    while s_bus_start.len() > 0 {
-        let bs = s_bus_start.pop().unwrap_or(0);
-        let bl = s_bus_len.pop().unwrap_or(0);
-        let ps = s_path_start.pop().unwrap_or(0);
-        let pl = s_path_len.pop().unwrap_or(0);
-        let parent = s_parent.pop().unwrap_or(NO_PARENT);
-        let depth = s_depth.pop().unwrap_or(0);
-        if budget == 0 || depth > max_depth {
+    loop {
+        let node = match stack.nodes.pop() {
+            Option::Some(n) => n,
+            Option::None => break,
+        };
+        if budget == 0 || node.depth > max_depth {
             return Result::Err(AtspiFault::TooLarge);
         }
-        budget = wrapping_sub(budget, 1);
-        let mut bus: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        bus.extend(in part(in stack_text.as_slice(), bs, bl));
-        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        path.extend(in part(in stack_text.as_slice(), ps, pl));
+        budget = budget -% 1;
+        bus.clear();
+        path.clear();
+        bus.extend(in stack.text[node.bus..node.path]);
+        path.extend(in stack.text[node.path..node.end]);
+        stack.text.resize(node.bus, 0);
         let index = tree.states.len();
-        if !read_node(in client, in bus.as_slice(), in path.as_slice(), parent, inout tree) {
+        if !read_node(in client, in bus.as_slice(), in path.as_slice(), node.parent, inout tree) {
             return Result::Err(AtspiFault::Call);
         }
         if !push_children(
@@ -616,14 +595,8 @@ pub fn atspi_application(
             in bus.as_slice(),
             in path.as_slice(),
             index,
-            wrapping_add(depth, 1),
-            inout stack_text,
-            inout s_bus_start,
-            inout s_bus_len,
-            inout s_path_start,
-            inout s_path_len,
-            inout s_parent,
-            inout s_depth
+            node.depth +% 1,
+            inout stack
         ) {
             return Result::Err(AtspiFault::Call);
         }
@@ -638,26 +611,29 @@ pub fn atspi_len(in tree: AtspiTree) -> u64 {
     tree.states.len()
 }
 
-fn role_of(in tree: AtspiTree, i: u64) -> Slice[u8] {
-    part(
-        in tree.text.as_slice(),
-        word(in tree.role_start.as_slice(), i),
-        word(in tree.role_len.as_slice(), i)
-    )
+copy struct TextSpan {
+    start: u64,
+    end: u64
 }
 
-fn name_of(in tree: AtspiTree, i: u64) -> Slice[u8] {
-    part(
-        in tree.text.as_slice(),
-        word(in tree.name_start.as_slice(), i),
-        word(in tree.name_len.as_slice(), i)
-    )
+fn role_span(in tree: AtspiTree, i: u64) -> TextSpan {
+    let start = word(in tree.role_start.as_slice(), i);
+    TextSpan { start, end: start +% word(in tree.role_len.as_slice(), i) }
+}
+
+fn name_span(in tree: AtspiTree, i: u64) -> TextSpan {
+    let start = word(in tree.name_start.as_slice(), i);
+    TextSpan { start, end: start +% word(in tree.name_len.as_slice(), i) }
 }
 
 // The depth-first first node with `role` and `name`.
 pub fn atspi_find(in tree: AtspiTree, in role: Slice[u8], in name: Slice[u8]) -> Option[u64] {
     for i in 0..tree.states.len() {
-        if same(in role_of(in tree, i), in role) && same(in name_of(in tree, i), in name) {
+        let r = role_span(in tree, i);
+        let nspan = name_span(in tree, i);
+        if same(in tree.text[r.start..r.end], in role)
+            && same(in tree.text[nspan.start..nspan.end], in name)
+        {
             return Option::Some(i);
         }
     }
@@ -668,8 +644,9 @@ pub fn atspi_find(in tree: AtspiTree, in role: Slice[u8], in name: Slice[u8]) ->
 pub fn atspi_count(in tree: AtspiTree, in role: Slice[u8]) -> u64 {
     let mut n: u64 = 0;
     for i in 0..tree.states.len() {
-        if same(in role_of(in tree, i), in role) {
-            n = wrapping_add(n, 1);
+        let r = role_span(in tree, i);
+        if same(in tree.text[r.start..r.end], in role) {
+            n = n +% 1;
         }
     }
     n
@@ -678,13 +655,17 @@ pub fn atspi_count(in tree: AtspiTree, in role: Slice[u8]) -> u64 {
 // Whether node `i` has the AT-SPI state bit `state`.
 pub fn atspi_has(in tree: AtspiTree, i: u64, state: u64) -> bool {
     let bits = word(in tree.states.as_slice(), i);
-    wrapping_shr_u64(bits, wrapping_u32(state)) & 1 == 1
+    (wrapping_shr_u64(bits, wrapping_u32(state)) & 1) == 1
 }
 
 // The index of node `i`'s parent, `None` for the root.
 pub fn atspi_parent(in tree: AtspiTree, i: u64) -> Option[u64] {
     let p = word(in tree.parent.as_slice(), i);
-    if p == NO_PARENT { Option::None } else { Option::Some(p) }
+    if p == NO_PARENT {
+        Option::None
+    } else {
+        Option::Some(p)
+    }
 }
 
 // Unicode White_Space, the set `str::trim` removes.
@@ -778,13 +759,13 @@ pub fn atspi_text_blank(in text: Slice[u8]) -> bool {
     while at < text.len() {
         let lead = byte_value(in text, at);
         let length = lead_length(lead);
-        if length == 0 || wrapping_add(at, length) > text.len() {
+        if length == 0 || (at +% length) > text.len() {
             return false;
         }
         let mut cp = lead_bits(lead, length);
         for k in 1..length {
-            let next = byte_value(in text, wrapping_add(at, k));
-            if next & CONTINUATION_TEST != CONTINUATION_MARK {
+            let next = byte_value(in text, at +% k);
+            if (next & CONTINUATION_TEST) != CONTINUATION_MARK {
                 return false;
             }
             cp = wrapping_shl_u64(cp, CONTINUATION_BITS) | (next & CONTINUATION_MASK);
@@ -792,7 +773,7 @@ pub fn atspi_text_blank(in text: Slice[u8]) -> bool {
         if !is_white_space(cp) {
             return false;
         }
-        at = wrapping_add(at, length);
+        at = at +% length;
     }
     true
 }
@@ -811,13 +792,15 @@ fn interactive(in role: Slice[u8]) -> bool {
 pub fn atspi_audit(in tree: AtspiTree, inout roles: ChunkSeq[u8]) -> u64 {
     let mut issues: u64 = 0;
     for i in 0..tree.states.len() {
-        if interactive(in role_of(in tree, i))
+        let r = role_span(in tree, i);
+        let nspan = name_span(in tree, i);
+        if interactive(in tree.text[r.start..r.end])
             && atspi_has(in tree, i, ATSPI_STATE_SHOWING)
-            && atspi_text_blank(in name_of(in tree, i))
+            && atspi_text_blank(in tree.text[nspan.start..nspan.end])
         {
-            roles.extend(in role_of(in tree, i));
+            roles.extend(in tree.text[r.start..r.end]);
             roles.push(0);
-            issues = wrapping_add(issues, 1);
+            issues = issues +% 1;
         }
     }
     issues

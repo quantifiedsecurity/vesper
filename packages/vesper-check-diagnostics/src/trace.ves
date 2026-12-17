@@ -179,6 +179,8 @@ copy struct Row {
 }
 
 struct Walk {
+    pending: ChunkSeq[u32],
+    local: ChunkSeq[u32],
     b: Beacon,
     rows: ChunkSeq[Row],
     // A span is held somewhere in the module (the capture and place rules
@@ -188,7 +190,7 @@ struct Walk {
     declined: bool
 }
 
-fn row_at(in rows: ChunkSeq[Row], i: u64) -> Row {
+fn row_at(in rows: Slice[Row], i: u64) -> Row {
     match rows.try_get(i) {
         Option::Some(r) => r,
         Option::None => Row { start: 0, end: 0, code: 0, kind: 0, a: 0, b: 0 },
@@ -196,8 +198,8 @@ fn row_at(in rows: ChunkSeq[Row], i: u64) -> Row {
 }
 
 impl Walk {
-    fn add(inout self, start: u64, end: u64, code: u8, kind: u8, a: u32, b: u32) {
-        self.rows.push(Row { start: start, end: end, code: code, kind: kind, a: a, b: b });
+    fn add(inout self.{rows}, start: u64, end: u64, code: u8, kind: u8, a: u32, b: u32) {
+        self.rows.push(Row { start, end, code, kind, a, b });
     }
 }
 
@@ -215,9 +217,9 @@ fn mentions(in ck: Ck, ty: u32, name: u32, depth: u64) -> bool {
         for i in 0..widen_u64(node.n) {
             if mentions(
                 in ck,
-                u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), i)),
+                u32_at(in ck.ctx.types.items, widen_u64(node.a) +% i),
                 name,
-                wrapping_add(depth, 1)
+                depth +% 1
             ) {
                 return true;
             }
@@ -260,11 +262,11 @@ fn contains(in names: ChunkSeq[u32], name: u32) -> bool {
 }
 
 fn kid_of(in ck: Ck, parent: u32, i: u64) -> u32 {
-    ck.pats.kid(wrapping_add(widen_u64(parent), i))
+    ck.pats.kid(widen_u64(parent) +% i)
 }
 
 // `uses_name`: whether `name` is read anywhere in the expression `e`.
-fn uses_name(in ck: Ck, e: u32, name: u32) -> bool {
+fn uses_name(in ck: Ck, inout pending: ChunkSeq[u32], e: u32, name: u32) -> bool {
     if e == NONE32 {
         return false;
     }
@@ -272,13 +274,17 @@ fn uses_name(in ck: Ck, e: u32, name: u32) -> bool {
     if ex.kind == E_NAME && ex.x == name {
         return true;
     }
-    let mut kids = ChunkSeq::new[u32]();
-    children(in ck, ex, inout kids);
-    for i in 0..kids.len() {
-        if uses_name(in ck, u32_at(in kids, i), name) {
+    let mark = pending.len();
+    children(in ck, ex, inout pending);
+    let end = pending.len();
+    for i in mark..end {
+        let child = u32_at(in pending, i);
+        if uses_name(in ck, inout pending, child, name) {
+            pending.truncate(mark);
             return true;
         }
     }
+    pending.truncate(mark);
     false
 }
 
@@ -292,13 +298,13 @@ fn pattern_names(in ck: Ck, pat: u32, inout r#out: ChunkSeq[u32]) {
         }
     } else if p.kind == P_TUPLE || p.kind == P_CTOR {
         for j in 0..widen_u64(p.kid_count) {
-            pattern_names(in ck, ck.pats.kid(wrapping_add(widen_u64(p.kid_start), j)), inout r#out);
+            pattern_names(in ck, ck.pats.kid(widen_u64(p.kid_start) +% j), inout r#out);
         }
     }
 }
 
 fn clause_pattern(in ck: Ck, cl: ClauseRef, i: u64) -> u32 {
-    u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i))
+    u32_at(in ck.clause_pats, widen_u64(cl.pat_start) +% i)
 }
 
 // A handler clause as the walk reads it.
@@ -310,7 +316,7 @@ copy struct ClauseRef {
 }
 
 fn clause_of(in ck: Ck, handle: Ex, c: u64) -> ClauseRef {
-    match ck.clauses.try_get(wrapping_add(widen_u64(handle.a), c)) {
+    match ck.clauses.try_get(widen_u64(handle.a) +% c) {
         Option::Some(x) => ClauseRef {
             name: x.name,
             pat_start: x.pat_start,
@@ -322,14 +328,14 @@ fn clause_of(in ck: Ck, handle: Ex, c: u64) -> ClauseRef {
 }
 
 // `local_bindings`: the names bound anywhere inside `e`.
-fn local_names(in ck: Ck, e: u32, inout r#out: ChunkSeq[u32]) {
+fn local_names(in ck: Ck, inout pending: ChunkSeq[u32], e: u32, inout r#out: ChunkSeq[u32]) {
     if e == NONE32 {
         return;
     }
     let ex = ck.ex(e);
     if ex.kind == E_BLOCK {
         for i in 0..widen_u64(ex.n) {
-            match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            match ck.stmts.try_get(widen_u64(ex.a) +% i) {
                 Option::Some(s) => {
                     if s.is_let {
                         pattern_names(in ck, s.pat, inout r#out);
@@ -340,7 +346,7 @@ fn local_names(in ck: Ck, e: u32, inout r#out: ChunkSeq[u32]) {
         }
     } else if ex.kind == E_MATCH {
         for i in 0..widen_u64(ex.n) {
-            match ck.arms.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            match ck.arms.try_get(widen_u64(ex.a) +% i) {
                 Option::Some(arm) => pattern_names(in ck, arm.pat, inout r#out),
                 Option::None => {},
             }
@@ -348,7 +354,7 @@ fn local_names(in ck: Ck, e: u32, inout r#out: ChunkSeq[u32]) {
     } else if ex.kind == E_CLOSURE {
         let sig = ck.fsig(ex.a);
         for j in 0..widen_u64(sig.param_count) {
-            r#out.push(ck.param(wrapping_add(widen_u64(sig.param_start), j)).name);
+            r#out.push(ck.param(widen_u64(sig.param_start) +% j).name);
         }
     } else if ex.kind == E_HANDLE {
         for c in 0..widen_u64(ex.n) {
@@ -363,16 +369,19 @@ fn local_names(in ck: Ck, e: u32, inout r#out: ChunkSeq[u32]) {
     } else if ex.kind == E_FOR {
         pattern_names(in ck, ex.y, inout r#out);
     }
-    let mut kids = ChunkSeq::new[u32]();
-    children(in ck, ex, inout kids);
-    for i in 0..kids.len() {
-        local_names(in ck, u32_at(in kids, i), inout r#out);
+    let mark = pending.len();
+    children(in ck, ex, inout pending);
+    let end = pending.len();
+    for i in mark..end {
+        let child = u32_at(in pending, i);
+        local_names(in ck, inout pending, child, inout r#out);
     }
+    pending.truncate(mark);
 }
 
 // `Walker::propagates` over `e`: a `Trace` operation is performed, or a
 // context bound outside the handler is read.
-fn propagates_in(in ck: Ck, in w: Walk, e: u32, in local: ChunkSeq[u32]) -> bool {
+fn propagates_in(in ck: Ck, inout w: Walk, e: u32) -> bool {
     if e == NONE32 {
         return false;
     }
@@ -384,34 +393,38 @@ fn propagates_in(in ck: Ck, in w: Walk, e: u32, in local: ChunkSeq[u32]) -> bool
         }
     }
     if ex.kind == E_NAME
-        && !contains(in local, ex.x)
+        && !contains(in w.local, ex.x)
         && is_exactly(in ck, ex_type(in ck, e), w.b.context)
     {
         return true;
     }
-    let mut kids = ChunkSeq::new[u32]();
-    children(in ck, ex, inout kids);
-    for i in 0..kids.len() {
-        if propagates_in(in ck, in w, u32_at(in kids, i), in local) {
+    let mark = w.pending.len();
+    children(in ck, ex, inout w.pending);
+    let end = w.pending.len();
+    for i in mark..end {
+        let child = u32_at(in w.pending, i);
+        if propagates_in(in ck, inout w, child) {
+            w.pending.truncate(mark);
             return true;
         }
     }
+    w.pending.truncate(mark);
     false
 }
 
-fn propagates(in ck: Ck, in w: Walk, handle: Ex, cl: ClauseRef) -> bool {
-    let mut local = ChunkSeq::new[u32]();
+fn propagates(in ck: Ck, inout w: Walk, handle: Ex, cl: ClauseRef) -> bool {
+    w.local.clear();
     for j in 0..widen_u64(cl.pat_count) {
-        pattern_names(in ck, clause_pattern(in ck, cl, j), inout local);
+        pattern_names(in ck, clause_pattern(in ck, cl, j), inout w.local);
     }
-    local_names(in ck, cl.body, inout local);
-    propagates_in(in ck, in w, cl.body, in local)
+    local_names(in ck, inout w.pending, cl.body, inout w.local);
+    propagates_in(in ck, inout w, cl.body)
 }
 
 fn row_has_trace(in ck: Ck, in b: Beacon, sig: u32) -> bool {
     let s = ck.fsig(sig);
     for i in 0..widen_u64(s.inst_count) {
-        if ck.inst(wrapping_add(widen_u64(s.inst_start), i)).name == b.trace {
+        if ck.inst(widen_u64(s.inst_start) +% i).name == b.trace {
             return true;
         }
     }
@@ -436,7 +449,7 @@ fn walk_pattern(in ck: Ck, inout w: Walk, pat: u32, clause: bool) {
 
 // `dropped_context` for the binding pattern `pat` of a context: a name that
 // `used` does not read, or a wildcard.
-fn context_pattern(in ck: Ck, inout w: Walk, pat: u32, used: bool, wild_kind: u8) {
+fn context_pattern(in ck: Ck, inout w.{rows}: Walk, pat: u32, used: bool, wild_kind: u8) {
     let p = ck.pats.pat(pat);
     let x = match ck.pat_extras.try_get(widen_u64(pat)) {
         Option::Some(x) => x,
@@ -452,7 +465,7 @@ fn context_pattern(in ck: Ck, inout w: Walk, pat: u32, used: bool, wild_kind: u8
 // `Walker::block`.
 fn walk_block(in ck: Ck, inout w: Walk, ex: Ex, trace: bool, clause: bool) {
     for i in 0..widen_u64(ex.n) {
-        let s = match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), i)) {
+        let s = match ck.stmts.try_get(widen_u64(ex.a) +% i) {
             Option::Some(s) => s,
             Option::None => continue,
         };
@@ -472,11 +485,16 @@ fn walk_block(in ck: Ck, inout w: Walk, ex: Ex, trace: bool, clause: bool) {
         if declared || value_is_context {
             let p = ck.pats.pat(s.pat);
             if p.kind == P_BIND {
-                let mut used = uses_name(in ck, ex.x, ctx_name(in ck, s.pat));
-                for j in wrapping_add(i, 1)..widen_u64(ex.n) {
-                    match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), j)) {
+                let mut used = uses_name(in ck, inout w.pending, ex.x, ctx_name(in ck, s.pat));
+                for j in (i +% 1)..widen_u64(ex.n) {
+                    match ck.stmts.try_get(widen_u64(ex.a) +% j) {
                         Option::Some(later) => {
-                            if uses_name(in ck, later.value, ctx_name(in ck, s.pat)) {
+                            if uses_name(
+                                in ck,
+                                inout w.pending,
+                                later.value,
+                                ctx_name(in ck, s.pat)
+                            ) {
                                 used = true;
                             }
                         },
@@ -512,13 +530,13 @@ fn trace_handler(in ck: Ck, inout w: Walk, handle: Ex, nested: bool) {
         }
         if ck.ctx.names.spells(cl.name, in OP_START_CHILD.as_bytes()) && cl.pat_count != 0 {
             let pat = clause_pattern(in ck, cl, PARENT_PARAM);
-            let used = uses_name(in ck, cl.body, ctx_name(in ck, pat));
+            let used = uses_name(in ck, inout w.pending, cl.body, ctx_name(in ck, pat));
             context_pattern(in ck, inout w, pat, used, K_DROPPED);
         }
         if nested
             && (ck.ctx.names.spells(cl.name, in OP_CURRENT_CTX.as_bytes())
                 || ck.ctx.names.spells(cl.name, in OP_START_SPAN.as_bytes()))
-            && !propagates(in ck, in w, handle, cl)
+            && !propagates(in ck, inout w, handle, cl)
         {
             w.add(handle.start, handle.end, C_HANDLER_DROPS, K_HANDLER, cl.name, 0);
         }
@@ -567,7 +585,7 @@ fn walk(in ck: Ck, inout w: Walk, e: u32, trace: bool, clause: bool) {
     }
     if ex.kind == E_MATCH {
         for i in 0..widen_u64(ex.n) {
-            match ck.arms.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            match ck.arms.try_get(widen_u64(ex.a) +% i) {
                 Option::Some(arm) => walk_pattern(in ck, inout w, arm.pat, clause),
                 Option::None => {},
             }
@@ -581,11 +599,14 @@ fn walk(in ck: Ck, inout w: Walk, e: u32, trace: bool, clause: bool) {
         walk_handle(in ck, inout w, ex, trace, clause);
         return;
     }
-    let mut kids = ChunkSeq::new[u32]();
-    children(in ck, ex, inout kids);
-    for i in 0..kids.len() {
-        walk(in ck, inout w, u32_at(in kids, i), trace, clause);
+    let mark = w.pending.len();
+    children(in ck, ex, inout w.pending);
+    let end = w.pending.len();
+    for i in mark..end {
+        let child = u32_at(in w.pending, i);
+        walk(in ck, inout w, child, trace, clause);
     }
+    w.pending.truncate(mark);
 }
 
 // A closure: its context parameters must be read; its body is a scope of
@@ -597,8 +618,10 @@ fn walk_closure(in ck: Ck, inout w: Walk, ex: Ex) {
     }
     let sig = ck.fsig(ex.a);
     for j in 0..widen_u64(sig.param_count) {
-        let p = ck.param(wrapping_add(widen_u64(sig.param_start), j));
-        if is_exactly(in ck, p.ty, w.b.context) && !uses_name(in ck, ex.x, p.name) {
+        let p = ck.param(widen_u64(sig.param_start) +% j);
+        if is_exactly(in ck, p.ty, w.b.context)
+            && !uses_name(in ck, inout w.pending, ex.x, p.name)
+        {
             w.add(p.start, p.end, C_CONTEXT_DROPPED, K_DROPPED, p.name, 0);
         }
     }
@@ -679,7 +702,7 @@ fn help_text(kind: u8) -> Str {
     }
 }
 
-fn put_name(in ck: Ck, inout d: Diags, sym: u32) {
+fn put_name(in ck: Ck, inout d.{text}: Diags, sym: u32) {
     if sym == NONE32 {
         d.text.extend(in WILD_NAME.as_bytes());
     } else {
@@ -687,7 +710,7 @@ fn put_name(in ck: Ck, inout d: Diags, sym: u32) {
     }
 }
 
-fn put_message(in ck: Ck, inout d: Diags, r: Row) {
+fn put_message(in ck: Ck, inout d.{text}: Diags, r: Row) {
     if r.kind == K_FIELD {
         d.text.extend(in MSG_FIELD_HEAD.as_bytes());
         put_name(in ck, inout d, r.a);
@@ -742,8 +765,8 @@ fn same(a: Row, b: Row) -> bool {
 // Whether row `i` sorts before row `j`: (start, end, code), then insertion
 // order.
 fn before(in rows: ChunkSeq[Row], i: u64, j: u64) -> bool {
-    let a = row_at(in rows, i);
-    let b = row_at(in rows, j);
+    let a = row_at(in rows.as_slice(), i);
+    let b = row_at(in rows.as_slice(), j);
     if a.start != b.start {
         return a.start < b.start;
     }
@@ -774,7 +797,7 @@ fn render(in ck: Ck, in rows: ChunkSeq[Row]) -> Diags {
             break;
         }
         prev_index = best;
-        let r = row_at(in rows, best);
+        let r = row_at(in rows.as_slice(), best);
         if previous.kind != NO_KIND && same(previous, r) {
             continue;
         }
@@ -868,9 +891,9 @@ pub fn trace_rows(in ck: Ck, in a: Ast, in user: ChunkSeq[u8]) -> Option[Diags] 
         }
         let mut found = NONE32;
         for v in 0..widen_u64(adt.vn) {
-            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            let variant = ck.ctx.world.variant(widen_u64(adt.va) +% v);
             for f in 0..widen_u64(variant.fc) {
-                let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f));
+                let field = ck.ctx.world.field(widen_u64(variant.fa) +% f);
                 if found == NONE32 && mentions(in ck, field.ty, b.span, 0) {
                     found = field.name;
                 }
@@ -903,7 +926,14 @@ pub fn trace_rows(in ck: Ck, in a: Ast, in user: ChunkSeq[u8]) -> Option[Diags] 
             has_span = true;
         }
     }
-    let mut w = Walk { b: b, rows: field_rows, has_span: has_span, declined: false };
+    let mut w = Walk {
+        pending: ChunkSeq::new[u32](),
+        local: ChunkSeq::new[u32](),
+        b,
+        rows: field_rows,
+        has_span,
+        declined: false
+    };
     for i in 0..ck.checked_functions.len() {
         let f = match ck.checked_functions.try_get(i) {
             Option::Some(f) => f,
@@ -914,7 +944,7 @@ pub fn trace_rows(in ck: Ck, in a: Ast, in user: ChunkSeq[u8]) -> Option[Diags] 
             w.add(f.start, f.end, C_SPAN_LEAVES, K_RESULT, sig.name, 0);
         }
         for j in 0..widen_u64(sig.param_count) {
-            let at = wrapping_add(widen_u64(sig.param_start), j);
+            let at = widen_u64(sig.param_start) +% j;
             if at >= user.len() || u8_at(in user, at) == 0 {
                 continue;
             }
@@ -927,12 +957,14 @@ pub fn trace_rows(in ck: Ck, in a: Ast, in user: ChunkSeq[u8]) -> Option[Diags] 
             continue;
         }
         for j in 0..widen_u64(sig.param_count) {
-            let at = wrapping_add(widen_u64(sig.param_start), j);
+            let at = widen_u64(sig.param_start) +% j;
             if at >= user.len() || u8_at(in user, at) == 0 {
                 continue;
             }
             let p = ck.param(at);
-            if is_exactly(in ck, p.ty, w.b.context) && !uses_name(in ck, f.body, p.name) {
+            if is_exactly(in ck, p.ty, w.b.context)
+                && !uses_name(in ck, inout w.pending, f.body, p.name)
+            {
                 w.add(p.start, p.end, C_CONTEXT_DROPPED, K_DROPPED, p.name, 0);
             }
         }
@@ -978,26 +1010,26 @@ fn copy_diag(inout merged: Diags, in src: Diags, row: DiagRow) {
     let msg_b = merged.text.len();
     let ra = n32(merged.rel.len());
     for j in 0..widen_u64(row.rn) {
-        let rel = match src.rel.try_get(wrapping_add(widen_u64(row.ra), j)) {
+        let rel = match src.rel.try_get(widen_u64(row.ra) +% j) {
             Option::Some(r) => r,
             Option::None => continue,
         };
         let a = merged.text.len();
         merged.text.extend(in t[rel.a..rel.b]);
         let b = merged.text.len();
-        merged.rel.push(RelRow { a: a, b: b, start: rel.start, stop: rel.stop });
+        merged.rel.push(RelRow { a, b, start: rel.start, stop: rel.stop });
     }
     let help_a = merged.text.len();
     merged.text.extend(in t[row.help_a..row.end]);
     merged.rows.push(DiagRow {
-        code_a: code_a,
-        msg_a: msg_a,
-        msg_b: msg_b,
-        help_a: help_a,
+        code_a,
+        msg_a,
+        msg_b,
+        help_a,
         end: merged.text.len(),
         start: row.start,
         stop: row.stop,
-        ra: ra,
+        ra,
         rn: row.rn
     });
 }
@@ -1019,10 +1051,10 @@ pub fn merge_diags(in x: Diags, in y: Diags) -> Diags {
         };
         if take_x {
             copy_diag(inout merged, in x, x.row(i));
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         } else {
             copy_diag(inout merged, in y, y.row(j));
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
     }
     merged

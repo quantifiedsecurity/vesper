@@ -49,8 +49,8 @@ pub fn pointwise_indices(
     if a <= origin || b <= origin {
         return Option::None;
     }
-    match reads.try_get(wrapping_sub(wrapping_sub(a, origin), 1)) {
-        Option::Some(left) => match reads.try_get(wrapping_sub(wrapping_sub(b, origin), 1)) {
+    match reads.try_get((a -% origin) -% 1) {
+        Option::Some(left) => match reads.try_get((b -% origin) -% 1) {
             Option::Some(right) => {
                 let pair = (left.receiver == first && right.receiver == second)
                     || (left.receiver == second && right.receiver == first);
@@ -82,7 +82,7 @@ pub fn observe(
     sink index: Endpoint,
     word: bool
 ) -> Option[u64] {
-    let base = wrapping_add(origin, 1);
+    let base = origin +% 1;
     for i in 0..reads.len() {
         match reads.try_get(i) {
             Option::Some(r) =>
@@ -90,16 +90,16 @@ pub fn observe(
                     && r.index.column == index.column
                     && compare(in r.index.offset, in index.offset) == 0
             {
-                return Option::Some(wrapping_add(base, i));
+                return Option::Some(base +% i);
             },
             Option::None => return Option::None,
         }
     }
-    let column = wrapping_add(base, reads.len());
+    let column = base +% reads.len();
     if column >= MAX_COLUMNS {
         return Option::None;
     }
-    reads.push(Read { receiver: receiver, index: index, word: word });
+    reads.push(Read { receiver, index, word });
     Option::Some(column)
 }
 
@@ -114,17 +114,30 @@ pub fn less(in left: Endpoint, in right: Endpoint) -> Edge {
 }
 
 pub fn element_bounds(in reads: ChunkSeq[Read], origin: u64, inout required: ChunkSeq[Edge]) {
-    let mut column = wrapping_add(origin, 1);
+    let mut column = origin +% 1;
     for r in reads {
         if r.word {
             required.push(Edge { lhs: origin, rhs: column, bound: zero() });
             required.push(Edge { lhs: column, rhs: origin, bound: from_u64(U64_MAX) });
         }
-        column = wrapping_add(column, 1);
+        column = column +% 1;
     }
 }
 
-fn add_integer_atom(inout query: Query, a: u64, b: u64, bound: i64) -> u64 {
+fn add_integer_atom(
+    inout query
+        .{
+            atoms.bounds,
+            atoms.coefficients,
+            kinds,
+            terms.atom_left,
+            terms.atom_right,
+            atoms.columns
+        }: Query,
+    a: u64,
+    b: u64,
+    bound: i64
+) -> u64 {
     let atom = query.kinds.len();
     query.kinds.push(INTEGER_ATOM);
     query.terms.atom_left.push(a);
@@ -147,9 +160,9 @@ fn add_integer_atom(inout query: Query, a: u64, b: u64, bound: i64) -> u64 {
 
 fn mixed_query(
     base: u64,
-    in reads: ChunkSeq[Read],
-    in aliases: ChunkSeq[u64],
-    in rows: ChunkSeq[Edge]
+    in reads: Slice[Read],
+    in aliases: Slice[u64],
+    in rows: Slice[Edge]
 ) -> Option[Query] {
     let columns = checked_add_u64(base, reads.len())?;
     if reads.len() < 2
@@ -170,11 +183,7 @@ fn mixed_query(
             atom_left: ChunkSeq::new[u64](),
             atom_right: ChunkSeq::new[u64]()
         },
-        atoms: Atoms {
-            columns: columns,
-            coefficients: ChunkSeq::new[i64](),
-            bounds: ChunkSeq::new[i64]()
-        },
+        atoms: Atoms { columns, coefficients: ChunkSeq::new[i64](), bounds: ChunkSeq::new[i64]() },
         term_columns: ChunkSeq::new[Option[u64]]()
     };
     query.offsets.push(0);
@@ -197,7 +206,7 @@ fn mixed_query(
         query.terms.children.push(r.index.column);
         query.terms.offsets.push(query.terms.children.len());
         query.term_columns.push(Option::Some(col));
-        col = wrapping_add(col, 1);
+        col = col +% 1;
     }
     for row in rows {
         if row.lhs >= columns || row.rhs >= columns {
@@ -205,7 +214,7 @@ fn mixed_query(
         }
         let bound = to_i64(in row.bound)?;
         let atom = add_integer_atom(inout query, row.lhs, row.rhs, bound);
-        query.literals.push(wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX));
+        query.literals.push((atom +% 1) *% LITERAL_RADIX);
         query.offsets.push(query.literals.len());
     }
     Option::Some(query)
@@ -220,7 +229,12 @@ pub fn prove_mixed_reads(
     budget: u64,
     inout receipts: Receipts
 ) -> bool {
-    let query = match mixed_query(wrapping_add(origin, 1), in reads, in aliases, in rows) {
+    let query = match mixed_query(
+        origin +% 1,
+        in reads.as_slice(),
+        in aliases.as_slice(),
+        in rows.as_slice()
+    ) {
         Option::Some(v) => v,
         Option::None => return false,
     };
@@ -235,7 +249,7 @@ pub fn prove_mixed_reads(
         == PROVED
 }
 
-fn potential(in values: ChunkSeq[Int], column: u64) -> Int {
+fn potential(in values: Slice[Int], column: u64) -> Int {
     match values.try_get(column) {
         Option::Some(v) => copy_int(in v),
         Option::None => zero(),
@@ -244,8 +258,8 @@ fn potential(in values: ChunkSeq[Int], column: u64) -> Int {
 
 // Each branch supplies one way to restore the interpretation of a read.
 fn collision(
-    in reads: ChunkSeq[Read],
-    in ordered: ChunkSeq[bool],
+    in reads: Slice[Read],
+    in ordered: Slice[bool],
     base: u64,
     in values: ChunkSeq[Int]
 ) -> Option[ChunkSeq[Edge]] {
@@ -253,16 +267,20 @@ fn collision(
     for a in reads {
         let mut j: u64 = 0;
         for b in reads {
-            let x = wrapping_add(base, i);
-            let y = wrapping_add(base, j);
+            let x = base +% i;
+            let y = base +% j;
             if a.receiver == b.receiver
                 && i != j
-                && compare(in potential(in values, x), in potential(in values, y)) > 0
+                && compare(
+                    in potential(in values.as_slice(), x),
+                    in potential(in values.as_slice(), y)
+                )
+                    > 0
             {
                 let sorted = ordered.try_get(a.receiver).unwrap_or(false);
                 let indices = compare(
-                    in add(in potential(in values, a.index.column), in a.index.offset),
-                    in add(in potential(in values, b.index.column), in b.index.offset)
+                    in add(in potential(in values.as_slice(), a.index.column), in a.index.offset),
+                    in add(in potential(in values.as_slice(), b.index.column), in b.index.offset)
                 );
                 if indices == 0 || (sorted && indices < 0) {
                     let mut alternatives = ChunkSeq::new[Edge]();
@@ -274,9 +292,9 @@ fn collision(
                     return Option::Some(alternatives);
                 }
             }
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     Option::None
 }
@@ -292,11 +310,13 @@ fn search(
     if remaining == 0 {
         return Status::ProductUnknown;
     }
-    remaining = wrapping_sub(remaining, 1);
-    let alternatives = match solve(wrapping_add(base, reads.len()), in rows, budget) {
+    remaining = remaining -% 1;
+    let alternatives = match solve(base +% reads.len(), in rows, budget) {
         Answer::Unresolved => return Status::ProductUnknown,
         Answer::Inconsistent(_) => return Status::ProductConflict,
-        Answer::Feasible(values) => match collision(in reads, in ordered, base, in values) {
+        Answer::Feasible(values) =>
+            match collision(in reads.as_slice(), in ordered.as_slice(), base, in values)
+        {
             Option::Some(c) => c,
             Option::None => return Status::ProductModel,
         },
@@ -329,10 +349,10 @@ pub fn decide(
     inout rows: ChunkSeq[Edge],
     budget: u64
 ) -> Status {
-    if reads.len() == 0 {
+    if reads.is_empty() {
         return classify(params, in products, in rows, budget);
     }
-    if products.len() != 0 {
+    if !products.is_empty() {
         return Status::ProductUnknown;
     }
     let mut remaining = MAX_ARRANGEMENTS;
@@ -351,5 +371,5 @@ pub fn decide(
             word: r.word
         });
     }
-    search(in canonical, in sorted, wrapping_add(params, 1), inout rows, budget, inout remaining)
+    search(in canonical, in sorted, params +% 1, inout rows, budget, inout remaining)
 }

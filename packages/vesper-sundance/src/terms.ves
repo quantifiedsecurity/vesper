@@ -77,7 +77,7 @@ pub fn context(inputs: u64) -> Option[Context] {
     let mut g = new(inputs)?;
     let first = input_bit(0);
     let falsity = conjunction(inout g, first, opposite(first))?;
-    Option::Some(Context { g: g, next: 0, falsity: falsity, assumed: opposite(falsity) })
+    Option::Some(Context { g, next: 0, falsity, assumed: opposite(falsity) })
 }
 
 pub fn truth(in ctx: Context) -> u64 {
@@ -85,7 +85,7 @@ pub fn truth(in ctx: Context) -> u64 {
 }
 
 fn make(kind: u64, sink bits: ChunkSeq[u64], defined: u64) -> Term {
-    Term { kind: kind, bits: bits, defined: defined }
+    Term { kind, bits, defined }
 }
 
 // A term over wires the caller already holds, such as a stored value.
@@ -93,15 +93,15 @@ pub fn term(kind: u64, sink bits: ChunkSeq[u64], defined: u64) -> Term {
     make(kind, sink bits, defined)
 }
 
-pub fn lit_and(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+pub fn lit_and(inout ctx.{g}: Context, a: u64, b: u64) -> Option[u64] {
     both(inout ctx, a, b)
 }
 
-pub fn lit_or(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+pub fn lit_or(inout ctx.{g}: Context, a: u64, b: u64) -> Option[u64] {
     either(inout ctx, a, b)
 }
 
-pub fn lit_implies(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+pub fn lit_implies(inout ctx.{g}: Context, a: u64, b: u64) -> Option[u64] {
     either(inout ctx, opposite(a), b)
 }
 
@@ -113,15 +113,15 @@ fn lit(in ctx: Context, value: bool) -> u64 {
     }
 }
 
-fn both(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+fn both(inout ctx.{g}: Context, a: u64, b: u64) -> Option[u64] {
     conjunction(inout ctx.g, a, b)
 }
 
-fn either(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+fn either(inout ctx.{g}: Context, a: u64, b: u64) -> Option[u64] {
     Option::Some(opposite(conjunction(inout ctx.g, opposite(a), opposite(b))?))
 }
 
-fn same(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+fn same(inout ctx.{g}: Context, a: u64, b: u64) -> Option[u64] {
     let yes = both(inout ctx, a, b)?;
     let no = both(inout ctx, opposite(a), opposite(b))?;
     either(inout ctx, yes, no)
@@ -146,7 +146,7 @@ pub fn constant(in ctx: Context, kind: u64, width: u64, value: u64) -> Option[Te
     }
     let mut bits = ChunkSeq::new[u64]();
     for i in 0..width {
-        bits.push(lit(in ctx, wrapping_shr_u64(value, wrapping_u32(i)) & 1 == 1));
+        bits.push(lit(in ctx, (wrapping_shr_u64(value, wrapping_u32(i)) & 1) == 1));
     }
     Option::Some(make(kind, sink bits, truth(in ctx)))
 }
@@ -156,16 +156,16 @@ pub fn fresh(inout ctx: Context, kind: u64, width: u64) -> Option[Term] {
     if wires == 0
         || wires > MAX_TERM_WIDTH
         || (kind == KIND_BOOL && width != 1)
-        || wrapping_add(ctx.next, wires) > ctx.g.inputs
-        || wrapping_add(ctx.next, wires) < ctx.next
+        || (ctx.next +% wires) > ctx.g.inputs
+        || (ctx.next +% wires) < ctx.next
     {
         return Option::None;
     }
     let mut bits = ChunkSeq::new[u64]();
     for i in 0..wires {
-        bits.push(input_bit(wrapping_add(ctx.next, i)));
+        bits.push(input_bit(ctx.next +% i));
     }
-    ctx.next = wrapping_add(ctx.next, wires);
+    ctx.next = ctx.next +% wires;
     Option::Some(make(kind, sink bits, truth(in ctx)))
 }
 
@@ -176,10 +176,10 @@ fn zeros(in ctx: Context, width: u64) -> ChunkSeq[u64] {
 }
 
 fn top(in a: Term) -> u64 {
-    a.bits.try_get(wrapping_sub(a.bits.len(), 1)).unwrap_or(0)
+    a.bits.try_get(a.bits.len() -% 1).unwrap_or(0)
 }
 
-fn complement(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
+fn complement(in bits: Slice[u64]) -> ChunkSeq[u64] {
     let mut flipped = ChunkSeq::new[u64]();
     for wire in bits {
         flipped.push(opposite(wire));
@@ -219,7 +219,7 @@ pub fn bit_not(in a: Term) -> Option[Term] {
     if a.kind == KIND_BOOL {
         return Option::None;
     }
-    let flipped = complement(in a.bits);
+    let flipped = complement(in a.bits.as_slice());
     Option::Some(make(a.kind, sink flipped, a.defined))
 }
 
@@ -229,7 +229,13 @@ pub fn negate(inout ctx: Context, in a: Term) -> Option[Term] {
     binary(inout ctx, Op::TermSub, in zero, in a)
 }
 
-fn word_op(inout ctx: Context, in a: Term, in b: Term, op: Operator, defined: u64) -> Option[Term] {
+fn word_op(
+    inout ctx.{g}: Context,
+    in a: Term,
+    in b: Term,
+    op: Operator,
+    defined: u64
+) -> Option[Term] {
     let bits = combine(inout ctx.g, in a.bits, in b.bits, op)?;
     Option::Some(make(a.kind, sink bits, defined))
 }
@@ -279,7 +285,7 @@ fn division(inout ctx: Context, in a: Term, in b: Term, remainder: bool) -> Opti
         // MIN / -1 does not fit.
         let width = a.bits.len();
         let mut minimum = zeros(in ctx, width);
-        let marked = minimum.try_set(wrapping_sub(width, 1), opposite(ctx.falsity));
+        let marked = minimum.try_set(width -% 1, opposite(ctx.falsity));
         let mut all_ones = ChunkSeq::new[u64]();
         all_ones.resize(width, opposite(ctx.falsity));
         let is_min = predicate(inout ctx.g, in a.bits, in minimum, false)?;
@@ -317,7 +323,7 @@ fn no_overflow(
     }
     let sign_a = top(in a);
     let sign_b = top(in b);
-    let sign_r = result.try_get(wrapping_sub(result.len(), 1)).unwrap_or(0);
+    let sign_r = result.try_get(result.len() -% 1).unwrap_or(0);
     let operands = same(inout ctx, sign_a, sign_b)?;
     let flipped = opposite(same(inout ctx, sign_r, sign_a)?);
     let risky = if op == Op::TermAdd {
@@ -336,7 +342,7 @@ fn no_product_overflow(
 ) -> Option[u64] {
     let width = a.bits.len();
     if width <= MAX_WIDENED_FACTOR {
-        let wide = wrapping_mul(width, 2);
+        let wide = width *% 2;
         let x = extend(in ctx, in a, wide);
         let y = extend(in ctx, in b, wide);
         let exact = combine(inout ctx.g, in x, in y, Operator::WordMultiply)?;
@@ -389,7 +395,7 @@ fn boolean_binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[
 }
 
 pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term] {
-    if a.kind != b.kind || a.bits.len() != b.bits.len() || a.bits.len() == 0 {
+    if a.kind != b.kind || a.bits.len() != b.bits.len() || a.bits.is_empty() {
         return Option::None;
     }
     if a.kind == KIND_BOOL {
@@ -438,7 +444,7 @@ pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term
 }
 
 // Choose between two terms of one sort under a guard literal.
-pub fn ite(inout ctx: Context, guard: u64, in yes: Term, in no: Term) -> Option[Term] {
+pub fn ite(inout ctx.{g}: Context, guard: u64, in yes: Term, in no: Term) -> Option[Term] {
     if yes.kind != no.kind || yes.bits.len() != no.bits.len() {
         return Option::None;
     }
@@ -450,7 +456,7 @@ pub fn ite(inout ctx: Context, guard: u64, in yes: Term, in no: Term) -> Option[
 }
 
 // A Boolean term holds only where it is defined.
-pub fn holds(inout ctx: Context, in t: Term) -> Option[u64] {
+pub fn holds(inout ctx.{g}: Context, in t: Term) -> Option[u64] {
     if t.kind != KIND_BOOL {
         return Option::None;
     }
@@ -458,7 +464,7 @@ pub fn holds(inout ctx: Context, in t: Term) -> Option[u64] {
     both(inout ctx, t.defined, value)
 }
 
-pub fn assume(inout ctx: Context, in t: Term) -> bool {
+pub fn assume(inout ctx.{assumed, g}: Context, in t: Term) -> bool {
     match holds(inout ctx, in t) {
         Option::Some(wire) => match both(inout ctx, ctx.assumed, wire) {
             Option::Some(joined) => {
@@ -473,7 +479,7 @@ pub fn assume(inout ctx: Context, in t: Term) -> bool {
 
 // The assumptions can be extended with a literal that is not a term, such as
 // a branch guard or a case selector.
-pub fn assume_literal(inout ctx: Context, wire: u64) -> bool {
+pub fn assume_literal(inout ctx.{assumed, g}: Context, wire: u64) -> bool {
     match both(inout ctx, ctx.assumed, wire) {
         Option::Some(joined) => {
             ctx.assumed = joined;
@@ -509,21 +515,26 @@ pub fn prove_under_within(
 }
 
 // Add a fact that holds only on the paths where `reach` holds.
-pub fn assume_under(inout ctx: Context, reach: u64, wire: u64) -> bool {
+pub fn assume_under(inout ctx.{assumed, g}: Context, reach: u64, wire: u64) -> bool {
     match lit_implies(inout ctx, reach, wire) {
         Option::Some(guarded) => assume_literal(inout ctx, guarded),
         Option::None => false,
     }
 }
 
-pub fn prove(inout ctx: Context, in goal: Term) -> u64 {
+pub fn prove(inout ctx.{g, assumed}: Context, in goal: Term) -> u64 {
     prove_within(inout ctx, in goal, MAX_QUERY_GATES, PROOF_BUDGET)
 }
 
 // `prove` under explicit work limits: a query past `max_gates` gates answers
 // TOO_LARGE, and a search that spends `proof_budget` without a verdict
 // answers UNPROVED. Neither is ever a proof.
-pub fn prove_within(inout ctx: Context, in goal: Term, max_gates: u64, proof_budget: u64) -> u64 {
+pub fn prove_within(
+    inout ctx.{g, assumed}: Context,
+    in goal: Term,
+    max_gates: u64,
+    proof_budget: u64
+) -> u64 {
     if ctx.g.left.len() > max_gates {
         return TOO_LARGE;
     }

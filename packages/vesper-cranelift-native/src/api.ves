@@ -1,6 +1,7 @@
 // Typed API of the hosted source-to-object path. Module, Builder, Data and
 // Object are owned values. Entity numbers refer to the same tables used by
 // the CLIF optimizer and the machine lowering.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{push_decimal, stage2_heap_mark, stage2_heap_reset};
 use self::clif_print::{function_text};
 use self::builder::{
@@ -257,7 +258,7 @@ pub fn trap_integer_division_by_zero() -> u32 {
 
 // `TrapCode::user(n)`.
 pub fn trap_user(n: u32) -> u32 {
-    wrapping_add(Trap::UserBase, n)
+    Trap::UserBase +% n
 }
 
 pub fn ext_none() -> u32 {
@@ -453,8 +454,8 @@ fn snapshot(in m: Module) -> Module {
 pub fn compact_module(in m: Module, checkpoint: u64) -> Module {
     let top = stage2_heap_mark();
     let high = snapshot(in m);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if checkpoint == 0 || top < checkpoint || need > wrapping_sub(top, checkpoint) {
+    let need = stage2_heap_mark() -% top;
+    if checkpoint == 0 || top < checkpoint || need > (top -% checkpoint) {
         return high;
     }
     stage2_heap_reset(checkpoint);
@@ -470,7 +471,7 @@ pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8])
         Option::Some(c) => c,
         Option::None => return Option::None,
     };
-    let built = if name.len() == 0 {
+    let built = if name.is_empty() {
         module_new_target(in DEFAULT_NAME.as_bytes(), cfg.bits, cfg.format, cfg.bare)
     } else {
         module_new_target(in name, cfg.bits, cfg.format, cfg.bare)
@@ -481,7 +482,7 @@ pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8])
             raw.split = cfg.split;
             raw.emit_dwarf = cfg.unwind;
             Option::Some(Module {
-                raw: raw,
+                raw,
                 config: cfg,
                 trampolines: ChunkSeq::new[Trampoline](),
                 keep_clif: false,
@@ -513,7 +514,10 @@ pub fn new_error_len() -> u64 {
     NEW_ERROR.len()
 }
 
-pub fn module_free(sink m: Module) {}
+pub fn module_free(sink m: Module) {
+    let _ = m;
+}
+
 pub fn module_error_len(in m: Module) -> u64 {
     m.raw.error.len()
 }
@@ -524,7 +528,7 @@ pub fn module_error_text(in m: Module) -> ChunkSeq[u8] {
 
 // Toggling retention affects future definitions only. Callers record a
 // byte offset before issuing a definition and collect its suffix afterward.
-pub fn module_keep_clif(inout m: Module, keep: bool) {
+pub fn module_keep_clif(inout m.{keep_clif}: Module, keep: bool) {
     m.keep_clif = keep;
 }
 
@@ -644,7 +648,7 @@ pub fn isa_profile_enabled(in m: Module, profile: u32) -> bool {
     }
 }
 
-pub fn sig_new(inout m: Module, call_conv: u32) -> SigId {
+pub fn sig_new(inout m.{raw.signatures, config.cc}: Module, call_conv: u32) -> SigId {
     let cc = if call_conv == CallConv::Default {
         m.config.cc
     } else {
@@ -653,35 +657,89 @@ pub fn sig_new(inout m: Module, call_conv: u32) -> SigId {
     SigId { id: m.raw.sig_new(cc) }
 }
 
-pub fn sig_param_ext(inout m: Module, sig: SigId, ty: Ty, ext: u32) {
-    let _ = m.raw.sig_append(sig.id, AbiParam { ty: ty.code, ext: ext }, false);
+pub fn sig_param_ext(
+    inout m.{raw.error, raw.signatures, raw.sigs}: Module,
+    sig: SigId,
+    ty: Ty,
+    ext: u32
+) {
+    let _ = m.raw.sig_append(sig.id, AbiParam { ty: ty.code, ext }, false);
 }
 
-pub fn sig_return_ext(inout m: Module, sig: SigId, ty: Ty, ext: u32) {
-    let _ = m.raw.sig_append(sig.id, AbiParam { ty: ty.code, ext: ext }, true);
+pub fn sig_return_ext(
+    inout m.{raw.error, raw.signatures, raw.sigs}: Module,
+    sig: SigId,
+    ty: Ty,
+    ext: u32
+) {
+    let _ = m.raw.sig_append(sig.id, AbiParam { ty: ty.code, ext }, true);
 }
 
-pub fn sig_param(inout m: Module, sig: SigId, ty: Ty) {
+pub fn sig_param(inout m.{raw.error, raw.signatures, raw.sigs}: Module, sig: SigId, ty: Ty) {
     sig_param_ext(inout m, sig, ty, Ext::Unextended);
 }
 
-pub fn sig_return(inout m: Module, sig: SigId, ty: Ty) {
+pub fn sig_return(inout m.{raw.error, raw.signatures, raw.sigs}: Module, sig: SigId, ty: Ty) {
     sig_return_ext(inout m, sig, ty, Ext::Unextended);
 }
 
-pub fn declare_function(inout m: Module, in name: Slice[u8], linkage: u32, sig: SigId) -> FuncId {
+pub fn declare_function(
+    inout m.{raw}: Module,
+    in name: Slice[u8],
+    linkage: u32,
+    sig: SigId
+) -> FuncId {
     FuncId { id: m.raw.declare_function(in name, linkage, sig.id) }
 }
 
-pub fn declare_data(inout m: Module, in name: Slice[u8], linkage: u32, writable: bool) -> DataId {
+pub fn declare_data(
+    inout m.{
+        raw.datas,
+        raw.decls.data_local,
+        raw.error,
+        raw.names,
+        raw.symbols,
+        raw.format
+    }: Module,
+    in name: Slice[u8],
+    linkage: u32,
+    writable: bool
+) -> DataId {
     DataId { id: m.raw.declare_data(in name, linkage, writable, false) }
 }
 
-pub fn declare_anonymous_data(inout m: Module, writable: bool, tls: bool) -> DataId {
+pub fn declare_anonymous_data(
+    inout m.{
+        raw.datas,
+        raw.decls.data_local,
+        raw.error,
+        raw.names,
+        raw.symbols,
+        raw.format,
+        raw.work.bytes
+    }: Module,
+    writable: bool,
+    tls: bool
+) -> DataId {
     DataId { id: m.raw.declare_anonymous_data(writable, tls) }
 }
 
-pub fn intern_readonly_data(inout m: Module, in bytes: Slice[u8], align: u64) -> DataId {
+pub fn intern_readonly_data(
+    inout m.{
+        raw.data_bytes,
+        raw.data_relocs,
+        raw.datas,
+        raw.decls.data_local,
+        raw.error,
+        raw.format,
+        raw.literals,
+        raw.names,
+        raw.symbols,
+        raw.work.bytes
+    }: Module,
+    in bytes: Slice[u8],
+    align: u64
+) -> DataId {
     DataId { id: m.raw.intern_readonly_data(in bytes, align) }
 }
 
@@ -689,7 +747,7 @@ pub fn module_function_count(in m: Module) -> u32 {
     m.raw.next_function_index()
 }
 
-pub fn module_function_at(inout m: Module, i: u32) -> Option[FuncId] {
+pub fn module_function_at(in m: Module, i: u32) -> Option[FuncId] {
     if i < module_function_count(in m) {
         Option::Some(FuncId { id: i })
     } else {
@@ -697,20 +755,20 @@ pub fn module_function_at(inout m: Module, i: u32) -> Option[FuncId] {
     }
 }
 
-pub fn module_get_function(inout m: Module, in name: Slice[u8]) -> Option[FuncId] {
+pub fn module_get_function(in m: Module, in name: Slice[u8]) -> Option[FuncId] {
     let id = m.raw.find(in name, true);
-    module_function_at(inout m, id)
+    m.function_at(id)
 }
 
 pub fn module_function_name(in m: Module, func: FuncId) -> ChunkSeq[u8] {
     m.raw.symbol_name(func.id, true)
 }
 
-pub fn module_function_linkage(inout m: Module, func: FuncId) -> u32 {
+pub fn module_function_linkage(in m: Module, func: FuncId) -> u32 {
     m.raw.function_linkage(func.id)
 }
 
-pub fn module_function_signature(inout m: Module, func: FuncId) -> SigId {
+pub fn module_function_signature(in m: Module, func: FuncId) -> SigId {
     SigId { id: m.raw.function_signature(func.id) }
 }
 
@@ -718,7 +776,7 @@ pub fn module_data_count(in m: Module) -> u32 {
     m.raw.next_data_index()
 }
 
-pub fn module_data_at(inout m: Module, i: u32) -> Option[DataId] {
+pub fn module_data_at(in m: Module, i: u32) -> Option[DataId] {
     if i < module_data_count(in m) {
         Option::Some(DataId { id: i })
     } else {
@@ -726,16 +784,16 @@ pub fn module_data_at(inout m: Module, i: u32) -> Option[DataId] {
     }
 }
 
-pub fn module_get_data(inout m: Module, in name: Slice[u8]) -> Option[DataId] {
+pub fn module_get_data(in m: Module, in name: Slice[u8]) -> Option[DataId] {
     let id = m.raw.find(in name, false);
-    module_data_at(inout m, id)
+    m.data_at(id)
 }
 
 pub fn module_data_name(in m: Module, data: DataId) -> ChunkSeq[u8] {
     m.raw.symbol_name(data.id, false)
 }
 
-pub fn module_data_linkage(inout m: Module, data: DataId) -> u32 {
+pub fn module_data_linkage(in m: Module, data: DataId) -> u32 {
     m.raw.data_linkage(data.id)
 }
 
@@ -743,28 +801,41 @@ pub fn data_new() -> Option[Data] {
     Option::Some(self::module::data_new())
 }
 
-pub fn data_free(sink d: Data) {}
-pub fn data_define(inout d: Data, in bytes: Slice[u8]) {
+pub fn data_free(sink d: Data) {
+    let _ = d;
+}
+
+pub fn data_define(inout d.{bytes, size, zero}: Data, in bytes: Slice[u8]) {
     d.define(in bytes);
 }
 
-pub fn data_zeroinit(inout d: Data, size: u64) {
+pub fn data_zeroinit(inout d.{bytes, size, zero}: Data, size: u64) {
     d.zeroinit(size);
 }
 
-pub fn data_align(inout d: Data, align: u64) {
+pub fn data_align(inout d.{align}: Data, align: u64) {
     d.set_align(align);
 }
 
-pub fn data_func_addr(inout d: Data, in m: Module, offset: u32, func: FuncId) {
+pub fn data_func_addr(inout d.{relocs}: Data, in m: Module, offset: u32, func: FuncId) {
     d.func_addr(w(offset), func.id);
 }
 
-pub fn data_data_addr(inout d: Data, in m: Module, offset: u32, data: DataId, addend: i64) {
+pub fn data_data_addr(
+    inout d.{relocs}: Data,
+    in m: Module,
+    offset: u32,
+    data: DataId,
+    addend: i64
+) {
     d.data_addr(w(offset), data.id, wrapping_u64(addend));
 }
 
-pub fn define_data(inout m: Module, data: DataId, sink d: Data) -> bool {
+pub fn define_data(
+    inout m.{raw.data_bytes, raw.data_relocs, raw.datas, raw.error}: Module,
+    data: DataId,
+    sink d: Data
+) -> bool {
     m.raw.define_data(data.id, sink d)
 }
 
@@ -773,10 +844,10 @@ pub fn module_finish(sink m: Module) -> Option[Object] {
         return Option::None;
     }
     let bytes = m.raw.finish();
-    if bytes.len() == 0 {
+    if bytes.is_empty() {
         return Option::None;
     }
-    Option::Some(Object { bytes: bytes })
+    Option::Some(Object { bytes })
 }
 
 pub fn object_len(in o: Object) -> u64 {
@@ -787,13 +858,15 @@ pub fn object_bytes(sink o: Object) -> ChunkSeq[u8] {
     o.bytes
 }
 
-pub fn object_free(sink o: Object) {}
+pub fn object_free(sink o: Object) {
+    let _ = o;
+}
 
 // Builders and imports.
 
 pub fn builder_new(in m: Module, sig: SigId) -> Option[Builder] {
     match m.raw.builder_for(sig.id) {
-        Option::Some(raw) => Option::Some(Builder { raw: raw, helpers: ChunkSeq::new[Func]() }),
+        Option::Some(raw) => Option::Some(Builder { raw, helpers: ChunkSeq::new[Func]() }),
         Option::None => Option::None,
     }
 }
@@ -802,28 +875,72 @@ pub fn builder_error_len(in b: Builder) -> u64 {
     b.raw.error.len()
 }
 
-pub fn import_function(inout b: Builder, inout m: Module, func: FuncId) -> FuncRef {
+pub fn import_function(inout b.{raw}: Builder, in m: Module, func: FuncId) -> FuncRef {
     let id = m.raw.import_function(inout b.raw, func.id);
     if id == NONE {
         b.raw.fail("unknown function import");
     }
-    FuncRef { id: id }
+    FuncRef { id }
 }
 
 pub fn import_function_colocated(
-    inout b: Builder,
-    inout m: Module,
+    inout b.{raw}: Builder,
+    in m: Module,
     func: FuncId,
     colocated: bool
 ) -> FuncRef {
-    let reference = import_function(inout b, inout m, func);
+    let reference = m.import_function(inout b, func);
     if reference.id != NONE {
         b.raw.set_import_colocated(reference.id, colocated);
     }
     reference
 }
 
-pub fn import_signature(inout b: Builder, in m: Module, sig: SigId) -> SigRef {
+// Method calls infer the receiver borrow for this target.
+impl Module {
+    pub fn function_at(in self, i: u32) -> Option[FuncId] {
+        module_function_at(in self, i)
+    }
+
+    pub fn get_function(in self, in name: Slice[u8]) -> Option[FuncId] {
+        module_get_function(in self, in name)
+    }
+
+    pub fn function_linkage(in self, func: FuncId) -> u32 {
+        module_function_linkage(in self, func)
+    }
+
+    pub fn function_signature(in self, func: FuncId) -> SigId {
+        module_function_signature(in self, func)
+    }
+
+    pub fn data_at(in self, i: u32) -> Option[DataId] {
+        module_data_at(in self, i)
+    }
+
+    pub fn get_data(in self, in name: Slice[u8]) -> Option[DataId] {
+        module_get_data(in self, in name)
+    }
+
+    pub fn data_linkage(in self, data: DataId) -> u32 {
+        module_data_linkage(in self, data)
+    }
+
+    pub fn import_function(in self, inout b.{raw}: Builder, func: FuncId) -> FuncRef {
+        import_function(inout b, in self, func)
+    }
+
+    pub fn import_function_colocated(
+        in self,
+        inout b.{raw}: Builder,
+        func: FuncId,
+        colocated: bool
+    ) -> FuncRef {
+        import_function_colocated(inout b, in self, func, colocated)
+    }
+}
+
+pub fn import_signature(inout b.{raw}: Builder, in m: Module, sig: SigId) -> SigRef {
     let (data, abi) = m.raw.abi_of(sig.id);
     if data.cc == NONE {
         b.raw.fail("unknown signature import");
@@ -836,7 +953,7 @@ pub fn import_signature(inout b: Builder, in m: Module, sig: SigId) -> SigRef {
 }
 
 pub fn import_data_colocated(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     in m: Module,
     data: DataId,
     colocated: bool
@@ -848,286 +965,286 @@ pub fn import_data_colocated(
     GlobalValue { id: b.raw.import_data(data.id, colocated, false) }
 }
 
-pub fn import_data(inout b: Builder, in m: Module, data: DataId) -> GlobalValue {
+pub fn import_data(inout b.{raw}: Builder, in m: Module, data: DataId) -> GlobalValue {
     let colocated = binds_locally(m.raw.data_linkage(data.id));
     import_data_colocated(inout b, in m, data, colocated)
 }
 
-pub fn create_block(inout b: Builder) -> Block {
+pub fn create_block(inout b.{raw}: Builder) -> Block {
     Block { id: b.raw.create_block() }
 }
 
-pub fn append_block_param(inout b: Builder, blk: Block, ty: Ty) -> Value {
+pub fn append_block_param(inout b.{raw}: Builder, blk: Block, ty: Ty) -> Value {
     Value { id: b.raw.append_block_param(blk.id, ty.code) }
 }
 
-pub fn append_block_params_for_function_params(inout b: Builder, blk: Block) -> u32 {
+pub fn append_block_params_for_function_params(inout b.{raw}: Builder, blk: Block) -> u32 {
     b.raw.append_block_params_for_function_params(blk.id)
 }
 
-pub fn block_param(inout b: Builder, blk: Block, i: u32) -> Value {
+pub fn block_param(inout b.{raw}: Builder, blk: Block, i: u32) -> Value {
     Value { id: b.raw.block_param(blk.id, i) }
 }
 
-pub fn switch_to_block(inout b: Builder, blk: Block) {
+pub fn switch_to_block(inout b.{raw}: Builder, blk: Block) {
     b.raw.switch_to_block(blk.id);
 }
 
-pub fn seal_block(inout b: Builder, blk: Block) {
+pub fn seal_block(inout b.{raw}: Builder, blk: Block) {
     b.raw.seal_block(blk.id);
 }
 
-pub fn seal_all_blocks(inout b: Builder) {
+pub fn seal_all_blocks(inout b.{raw}: Builder) {
     b.raw.seal_all_blocks();
 }
 
-pub fn declare_var(inout b: Builder, ty: Ty) -> Var {
+pub fn declare_var(inout b.{raw}: Builder, ty: Ty) -> Var {
     Var { id: b.raw.declare_var(ty.code) }
 }
 
-pub fn def_var(inout b: Builder, var: Var, v: Value) {
+pub fn def_var(inout b.{raw}: Builder, var: Var, v: Value) {
     b.raw.def_var(var.id, v.id);
 }
 
-pub fn use_var(inout b: Builder, var: Var) -> Value {
+pub fn use_var(inout b.{raw}: Builder, var: Var) -> Value {
     Value { id: b.raw.use_var(var.id) }
 }
 
-pub fn create_stack_slot(inout b: Builder, size: u32, align_shift: u32) -> Slot {
+pub fn create_stack_slot(inout b.{raw}: Builder, size: u32, align_shift: u32) -> Slot {
     Slot { id: b.raw.stack_slot(size, align_shift) }
 }
 
 // Result `i` of the last instruction emitted (the overflow flag of
 // `ins_uadd_overflow` is result 1).
-pub fn inst_result(inout b: Builder, i: u32) -> Value {
+pub fn inst_result(inout b.{raw}: Builder, i: u32) -> Value {
     Value { id: b.raw.inst_result(i) }
 }
 
-pub fn value_type(inout b: Builder, v: Value) -> Ty {
+pub fn value_type(inout b.{raw}: Builder, v: Value) -> Ty {
     Ty { code: b.raw.value_type(v.id) }
 }
 
-pub fn ins_binary(inout b: Builder, op: u32, x: Value, y: Value) -> Value {
+pub fn ins_binary(inout b.{raw}: Builder, op: u32, x: Value, y: Value) -> Value {
     Value { id: b.raw.binary(op, x.id, y.id) }
 }
 
-pub fn ins_binary_imm(inout b: Builder, op: u32, x: Value, imm: i64) -> Value {
+pub fn ins_binary_imm(inout b.{raw}: Builder, op: u32, x: Value, imm: i64) -> Value {
     Value { id: b.raw.binary_imm(op, x.id, wrapping_u64(imm)) }
 }
 
-pub fn ins_unary(inout b: Builder, op: u32, x: Value) -> Value {
+pub fn ins_unary(inout b.{raw}: Builder, op: u32, x: Value) -> Value {
     Value { id: b.raw.unary(op, x.id) }
 }
 
-pub fn ins_convert(inout b: Builder, op: u32, ty: Ty, x: Value) -> Value {
+pub fn ins_convert(inout b.{raw}: Builder, op: u32, ty: Ty, x: Value) -> Value {
     Value { id: b.raw.convert(op, ty.code, x.id) }
 }
 
-pub fn ins_overflow(inout b: Builder, op: u32, x: Value, y: Value) -> Value {
+pub fn ins_overflow(inout b.{raw}: Builder, op: u32, x: Value, y: Value) -> Value {
     Value { id: b.raw.overflow(op, x.id, y.id) }
 }
 
-pub fn ins_iconst(inout b: Builder, ty: Ty, imm: i64) -> Value {
+pub fn ins_iconst(inout b.{raw}: Builder, ty: Ty, imm: i64) -> Value {
     Value { id: b.raw.iconst(ty.code, wrapping_u64(imm)) }
 }
 
-pub fn ins_f32const(inout b: Builder, bits: u32) -> Value {
+pub fn ins_f32const(inout b.{raw}: Builder, bits: u32) -> Value {
     Value { id: b.raw.f32const(bits) }
 }
 
-pub fn ins_f64const(inout b: Builder, bits: u64) -> Value {
+pub fn ins_f64const(inout b.{raw}: Builder, bits: u64) -> Value {
     Value { id: b.raw.f64const(bits) }
 }
 
-pub fn ins_iadd(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_iadd(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Iadd, x, y)
 }
 
-pub fn ins_isub(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_isub(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Isub, x, y)
 }
 
-pub fn ins_imul(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_imul(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Imul, x, y)
 }
 
-pub fn ins_udiv(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_udiv(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Udiv, x, y)
 }
 
-pub fn ins_sdiv(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_sdiv(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Sdiv, x, y)
 }
 
-pub fn ins_urem(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_urem(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Urem, x, y)
 }
 
-pub fn ins_srem(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_srem(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Srem, x, y)
 }
 
-pub fn ins_umulhi(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_umulhi(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Umulhi, x, y)
 }
 
-pub fn ins_smulhi(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_smulhi(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Smulhi, x, y)
 }
 
-pub fn ins_band(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_band(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Band, x, y)
 }
 
-pub fn ins_bor(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_bor(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Bor, x, y)
 }
 
-pub fn ins_bxor(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_bxor(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Bxor, x, y)
 }
 
-pub fn ins_band_not(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_band_not(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::BandNot, x, y)
 }
 
-pub fn ins_ishl(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_ishl(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Ishl, x, y)
 }
 
-pub fn ins_ushr(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_ushr(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Ushr, x, y)
 }
 
-pub fn ins_sshr(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_sshr(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Sshr, x, y)
 }
 
-pub fn ins_rotl(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_rotl(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Rotl, x, y)
 }
 
-pub fn ins_rotr(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_rotr(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Rotr, x, y)
 }
 
-pub fn ins_umin(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_umin(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Umin, x, y)
 }
 
-pub fn ins_umax(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_umax(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Umax, x, y)
 }
 
-pub fn ins_smin(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_smin(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Smin, x, y)
 }
 
-pub fn ins_smax(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_smax(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Smax, x, y)
 }
 
-pub fn ins_fadd(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_fadd(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Fadd, x, y)
 }
 
-pub fn ins_fsub(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_fsub(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Fsub, x, y)
 }
 
-pub fn ins_fmul(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_fmul(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Fmul, x, y)
 }
 
-pub fn ins_fdiv(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_fdiv(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Fdiv, x, y)
 }
 
-pub fn ins_iadd_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_iadd_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::IaddImm, x, imm)
 }
 
-pub fn ins_imul_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_imul_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::ImulImm, x, imm)
 }
 
-pub fn ins_band_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_band_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::BandImm, x, imm)
 }
 
-pub fn ins_bor_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_bor_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::BorImm, x, imm)
 }
 
-pub fn ins_bxor_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_bxor_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::BxorImm, x, imm)
 }
 
-pub fn ins_ishl_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_ishl_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::IshlImm, x, imm)
 }
 
-pub fn ins_ushr_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_ushr_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::UshrImm, x, imm)
 }
 
-pub fn ins_sshr_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+pub fn ins_sshr_imm(inout b.{raw}: Builder, x: Value, imm: i64) -> Value {
     ins_binary_imm(inout b, BinImm::SshrImm, x, imm)
 }
 
-pub fn ins_ineg(inout b: Builder, x: Value) -> Value {
+pub fn ins_ineg(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Ineg, x)
 }
 
-pub fn ins_bnot(inout b: Builder, x: Value) -> Value {
+pub fn ins_bnot(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Bnot, x)
 }
 
-pub fn ins_clz(inout b: Builder, x: Value) -> Value {
+pub fn ins_clz(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Clz, x)
 }
 
-pub fn ins_ctz(inout b: Builder, x: Value) -> Value {
+pub fn ins_ctz(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Ctz, x)
 }
 
-pub fn ins_popcnt(inout b: Builder, x: Value) -> Value {
+pub fn ins_popcnt(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Popcnt, x)
 }
 
-pub fn ins_bswap(inout b: Builder, x: Value) -> Value {
+pub fn ins_bswap(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Bswap, x)
 }
 
-pub fn ins_fneg(inout b: Builder, x: Value) -> Value {
+pub fn ins_fneg(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Fneg, x)
 }
 
-pub fn ins_fabs(inout b: Builder, x: Value) -> Value {
+pub fn ins_fabs(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Fabs, x)
 }
 
-pub fn ins_uextend(inout b: Builder, ty: Ty, x: Value) -> Value {
+pub fn ins_uextend(inout b.{raw}: Builder, ty: Ty, x: Value) -> Value {
     ins_convert(inout b, Cv::Uextend, ty, x)
 }
 
-pub fn ins_sextend(inout b: Builder, ty: Ty, x: Value) -> Value {
+pub fn ins_sextend(inout b.{raw}: Builder, ty: Ty, x: Value) -> Value {
     ins_convert(inout b, Cv::Sextend, ty, x)
 }
 
-pub fn ins_ireduce(inout b: Builder, ty: Ty, x: Value) -> Value {
+pub fn ins_ireduce(inout b.{raw}: Builder, ty: Ty, x: Value) -> Value {
     ins_convert(inout b, Cv::Ireduce, ty, x)
 }
 
-pub fn ins_bitcast(inout b: Builder, ty: Ty, x: Value) -> Value {
+pub fn ins_bitcast(inout b.{raw}: Builder, ty: Ty, x: Value) -> Value {
     ins_convert(inout b, Cv::Bitcast, ty, x)
 }
 
-pub fn ins_uadd_overflow(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_uadd_overflow(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_overflow(inout b, Overflow::UaddOverflow, x, y)
 }
 
-pub fn ins_umul_overflow(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_umul_overflow(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_overflow(inout b, Overflow::UmulOverflow, x, y)
 }
 
@@ -1135,7 +1252,12 @@ pub fn ins_umul_overflow(inout b: Builder, x: Value, y: Value) -> Value {
 // (`native::umul_overflow`). Cranelift's RISC-V backend has no lowering for
 // `umul_overflow`, so there the product and its high word are taken apart;
 // every other target keeps the one instruction.
-pub fn unsigned_product(inout b: Builder, in m: Module, x: Value, y: Value) -> (Value, Value) {
+pub fn unsigned_product(
+    inout b.{raw}: Builder,
+    in m: Module,
+    x: Value,
+    y: Value
+) -> (Value, Value) {
     if isa_triple_arch(in m) == arch_riscv64() {
         let product = ins_imul(inout b, x, y);
         let high = ins_umulhi(inout b, x, y);
@@ -1147,137 +1269,137 @@ pub fn unsigned_product(inout b: Builder, in m: Module, x: Value, y: Value) -> (
     }
 }
 
-pub fn ins_swizzle(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_swizzle(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_binary(inout b, Bin::Swizzle, x, y)
 }
 
-pub fn ins_vany_true(inout b: Builder, x: Value) -> Value {
+pub fn ins_vany_true(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::VanyTrue, x)
 }
 
-pub fn ins_vall_true(inout b: Builder, x: Value) -> Value {
+pub fn ins_vall_true(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::VallTrue, x)
 }
 
-pub fn ins_vhigh_bits(inout b: Builder, ty: Ty, x: Value) -> Value {
+pub fn ins_vhigh_bits(inout b.{raw}: Builder, ty: Ty, x: Value) -> Value {
     ins_convert(inout b, Cv::VhighBits, ty, x)
 }
 
-pub fn ins_smul_overflow(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn ins_smul_overflow(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     ins_overflow(inout b, Overflow::SmulOverflow, x, y)
 }
 
-pub fn ins_icmp(inout b: Builder, cc: u32, x: Value, y: Value) -> Value {
+pub fn ins_icmp(inout b.{raw}: Builder, cc: u32, x: Value, y: Value) -> Value {
     Value { id: b.raw.icmp(cc, x.id, y.id) }
 }
 
-pub fn ins_icmp_imm(inout b: Builder, cc: u32, x: Value, imm: i64) -> Value {
+pub fn ins_icmp_imm(inout b.{raw}: Builder, cc: u32, x: Value, imm: i64) -> Value {
     Value { id: b.raw.icmp_imm(cc, x.id, wrapping_u64(imm)) }
 }
 
-pub fn ins_fcmp(inout b: Builder, cc: u32, x: Value, y: Value) -> Value {
+pub fn ins_fcmp(inout b.{raw}: Builder, cc: u32, x: Value, y: Value) -> Value {
     Value { id: b.raw.fcmp(cc, x.id, y.id) }
 }
 
-pub fn ins_select(inout b: Builder, c: Value, x: Value, y: Value) -> Value {
+pub fn ins_select(inout b.{raw}: Builder, c: Value, x: Value, y: Value) -> Value {
     Value { id: b.raw.ternary(Ternary::Select, c.id, x.id, y.id) }
 }
 
-pub fn ins_fma(inout b: Builder, x: Value, y: Value, z: Value) -> Value {
+pub fn ins_fma(inout b.{raw}: Builder, x: Value, y: Value, z: Value) -> Value {
     Value { id: b.raw.ternary(Ternary::Fma, x.id, y.id, z.id) }
 }
 
-pub fn ins_bitselect(inout b: Builder, c: Value, x: Value, y: Value) -> Value {
+pub fn ins_bitselect(inout b.{raw}: Builder, c: Value, x: Value, y: Value) -> Value {
     Value { id: b.raw.ternary(Ternary::Bitselect, c.id, x.id, y.id) }
 }
 
 // Memory. `op` 1 is `load`; 2-7 are uload8, sload8, uload16, sload16,
 // uload32, sload32. Stores: 1 store, 2 istore8, 3 istore16, 4 istore32.
 
-pub fn ins_load(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_load(inout b.{raw}: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
     Value { id: b.raw.load(Load::Load, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_uload8(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_uload8(inout b.{raw}: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
     Value { id: b.raw.load(Load::Uload8, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_sload8(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_sload8(inout b.{raw}: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
     Value { id: b.raw.load(Load::Sload8, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_uload16(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_uload16(inout b.{raw}: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
     Value {
         id: b.raw.load(Load::Uload16, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset)))
     }
 }
 
-pub fn ins_sload16(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_sload16(inout b.{raw}: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
     Value {
         id: b.raw.load(Load::Sload16, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset)))
     }
 }
 
-pub fn ins_uload32(inout b: Builder, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_uload32(inout b.{raw}: Builder, flags: u32, addr: Value, offset: i32) -> Value {
     Value { id: b.raw.load(Load::Uload32, TY_I64, flags, addr.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_sload32(inout b: Builder, flags: u32, addr: Value, offset: i32) -> Value {
+pub fn ins_sload32(inout b.{raw}: Builder, flags: u32, addr: Value, offset: i32) -> Value {
     Value { id: b.raw.load(Load::Sload32, TY_I64, flags, addr.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_store(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+pub fn ins_store(inout b.{raw}: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
     b.raw.store(Store::Store, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
 }
 
-pub fn ins_istore8(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+pub fn ins_istore8(inout b.{raw}: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
     b.raw.store(Store::Istore8, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
 }
 
-pub fn ins_istore16(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+pub fn ins_istore16(inout b.{raw}: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
     b.raw.store(Store::Istore16, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
 }
 
-pub fn ins_istore32(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+pub fn ins_istore32(inout b.{raw}: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
     b.raw.store(Store::Istore32, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
 }
 
-pub fn ins_stack_addr(inout b: Builder, ty: Ty, slot: Slot, offset: i32) -> Value {
+pub fn ins_stack_addr(inout b.{raw}: Builder, ty: Ty, slot: Slot, offset: i32) -> Value {
     Value { id: b.raw.stack_addr(ty.code, slot.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_stack_load(inout b: Builder, ty: Ty, slot: Slot, offset: i32) -> Value {
+pub fn ins_stack_load(inout b.{raw}: Builder, ty: Ty, slot: Slot, offset: i32) -> Value {
     Value { id: b.raw.stack_load(ty.code, slot.id, wrapping_u64(widen_i64(offset))) }
 }
 
-pub fn ins_stack_store(inout b: Builder, x: Value, slot: Slot, offset: i32) {
+pub fn ins_stack_store(inout b.{raw}: Builder, x: Value, slot: Slot, offset: i32) {
     b.raw.stack_store(x.id, slot.id, wrapping_u64(widen_i64(offset)));
 }
 
-pub fn ins_extractlane(inout b: Builder, x: Value, lane: u32) -> Value {
+pub fn ins_extractlane(inout b.{raw}: Builder, x: Value, lane: u32) -> Value {
     Value { id: b.raw.extractlane(x.id, lane) }
 }
 
-pub fn ins_insertlane(inout b: Builder, x: Value, y: Value, lane: u32) -> Value {
+pub fn ins_insertlane(inout b.{raw}: Builder, x: Value, y: Value, lane: u32) -> Value {
     Value { id: b.raw.insertlane(x.id, y.id, lane) }
 }
 
-pub fn ins_splat(inout b: Builder, ty: Ty, x: Value) -> Value {
+pub fn ins_splat(inout b.{raw}: Builder, ty: Ty, x: Value) -> Value {
     ins_convert(inout b, Cv::Splat, ty, x)
 }
 
-pub fn ins_vconst(inout b: Builder, ty: Ty, in bytes: Slice[u8]) -> Value {
+pub fn ins_vconst(inout b.{raw}: Builder, ty: Ty, in bytes: Slice[u8]) -> Value {
     Value { id: b.raw.vconst(ty.code, in bytes) }
 }
 
-pub fn ins_shuffle(inout b: Builder, x: Value, y: Value, in mask: Slice[u8]) -> Value {
+pub fn ins_shuffle(inout b.{raw}: Builder, x: Value, y: Value, in mask: Slice[u8]) -> Value {
     Value { id: b.raw.shuffle(x.id, y.id, in mask) }
 }
 
 // `op` 1 add, 2 sub, 3 and, 4 nand, 5 or, 6 xor, 7 xchg, 8 umin, 9 umax,
 // 10 smin, 11 smax.
 pub fn ins_atomic_rmw(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     op: u32,
     ty: Ty,
     flags: u32,
@@ -1287,16 +1409,16 @@ pub fn ins_atomic_rmw(
     Value { id: b.raw.atomic_rmw(op, ty.code, flags, addr.id, x.id) }
 }
 
-pub fn ins_atomic_load(inout b: Builder, ty: Ty, flags: u32, addr: Value) -> Value {
+pub fn ins_atomic_load(inout b.{raw}: Builder, ty: Ty, flags: u32, addr: Value) -> Value {
     Value { id: b.raw.atomic_load(ty.code, flags, addr.id) }
 }
 
-pub fn ins_atomic_store(inout b: Builder, flags: u32, x: Value, addr: Value) {
+pub fn ins_atomic_store(inout b.{raw}: Builder, flags: u32, x: Value, addr: Value) {
     b.raw.atomic_store(flags, x.id, addr.id);
 }
 
 pub fn ins_atomic_cas(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     flags: u32,
     addr: Value,
     expected: Value,
@@ -1306,23 +1428,23 @@ pub fn ins_atomic_cas(
 }
 
 // Returns `lo`; read `hi` with `inst_result(inout b, 1)`.
-pub fn ins_isplit(inout b: Builder, x: Value) -> Value {
+pub fn ins_isplit(inout b.{raw}: Builder, x: Value) -> Value {
     Value { id: b.raw.isplit(x.id) }
 }
 
-pub fn ins_iconcat(inout b: Builder, lo: Value, hi: Value) -> Value {
+pub fn ins_iconcat(inout b.{raw}: Builder, lo: Value, hi: Value) -> Value {
     Value { id: b.raw.iconcat(lo.id, hi.id) }
 }
 
-pub fn ins_func_addr(inout b: Builder, ty: Ty, f: FuncRef) -> Value {
+pub fn ins_func_addr(inout b.{raw}: Builder, ty: Ty, f: FuncRef) -> Value {
     Value { id: b.raw.func_addr(ty.code, f.id) }
 }
 
-pub fn ins_symbol_value(inout b: Builder, ty: Ty, gv: GlobalValue) -> Value {
+pub fn ins_symbol_value(inout b.{raw}: Builder, ty: Ty, gv: GlobalValue) -> Value {
     Value { id: b.raw.symbol_value(ty.code, gv.id) }
 }
 
-pub fn ins_global_value(inout b: Builder, ty: Ty, gv: GlobalValue) -> Value {
+pub fn ins_global_value(inout b.{raw}: Builder, ty: Ty, gv: GlobalValue) -> Value {
     Value { id: b.raw.global_value(ty.code, gv.id) }
 }
 
@@ -1349,31 +1471,36 @@ pub fn vals3(a: Value, c: Value, d: Value) -> ChunkSeq[u32] {
     s
 }
 
-pub fn ins_call(inout b: Builder, f: FuncRef, in args: Slice[u32]) -> u32 {
+pub fn ins_call(inout b.{raw}: Builder, f: FuncRef, in args: Slice[u32]) -> u32 {
     b.raw.call(f.id, in args)
 }
 
 // A call with one result.
-pub fn ins_call1(inout b: Builder, f: FuncRef, in args: Slice[u32]) -> Value {
+pub fn ins_call1(inout b.{raw}: Builder, f: FuncRef, in args: Slice[u32]) -> Value {
     b.raw.call(f.id, in args);
     inst_result(inout b, 0)
 }
 
-pub fn ins_call_indirect(inout b: Builder, sig: SigRef, callee: Value, in args: Slice[u32]) -> u32 {
+pub fn ins_call_indirect(
+    inout b.{raw}: Builder,
+    sig: SigRef,
+    callee: Value,
+    in args: Slice[u32]
+) -> u32 {
     b.raw.call_indirect(sig.id, callee.id, in args)
 }
 
-pub fn ins_jump(inout b: Builder, blk: Block, in args: Slice[u32]) {
+pub fn ins_jump(inout b.{raw}: Builder, blk: Block, in args: Slice[u32]) {
     b.raw.jump(blk.id, in args);
 }
 
-pub fn ins_jump0(inout b: Builder, blk: Block) {
+pub fn ins_jump0(inout b.{raw}: Builder, blk: Block) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     b.raw.jump(blk.id, in none.as_slice());
 }
 
 pub fn ins_brif(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     c: Value,
     yes: Block,
     in yes_args: Slice[u32],
@@ -1383,34 +1510,34 @@ pub fn ins_brif(
     b.raw.brif(c.id, yes.id, in yes_args, no.id, in no_args);
 }
 
-pub fn ins_brif0(inout b: Builder, c: Value, yes: Block, no: Block) {
+pub fn ins_brif0(inout b.{raw}: Builder, c: Value, yes: Block, no: Block) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     b.raw.brif(c.id, yes.id, in none.as_slice(), no.id, in none.as_slice());
 }
 
-pub fn ins_return(inout b: Builder, in vals: Slice[u32]) {
+pub fn ins_return(inout b.{raw}: Builder, in vals: Slice[u32]) {
     b.raw.return_(in vals);
 }
 
-pub fn ins_return1(inout b: Builder, v: Value) {
+pub fn ins_return1(inout b.{raw}: Builder, v: Value) {
     let vs = vals1(v);
     b.raw.return_(in vs.as_slice());
 }
 
-pub fn ins_trap(inout b: Builder, code: u32) {
+pub fn ins_trap(inout b.{raw}: Builder, code: u32) {
     b.raw.trap(code);
 }
 
-pub fn ins_trapnz(inout b: Builder, c: Value, code: u32) {
+pub fn ins_trapnz(inout b.{raw}: Builder, c: Value, code: u32) {
     b.raw.trap_if(c.id, true, code);
 }
 
-pub fn ins_trapz(inout b: Builder, c: Value, code: u32) {
+pub fn ins_trapz(inout b.{raw}: Builder, c: Value, code: u32) {
     b.raw.trap_if(c.id, false, code);
 }
 
-pub fn unsigned_low_words(inout b: Builder, lhs: Value, rhs: Value) -> (Value, Value) {
-    let mut query = ChunkSeq::new[u64]();
+pub fn unsigned_low_words(inout b.{raw}: Builder, lhs: Value, rhs: Value) -> (Value, Value) {
+    let mut query = take_vector[u64](inout b.raw.f.work.words);
     query.push(BATCH_UNSIGNED_LOW_WORD);
     query.push(batch_value(lhs));
     query.push(BATCH_UNSIGNED_LOW_WORD);
@@ -1419,6 +1546,7 @@ pub fn unsigned_low_words(inout b: Builder, lhs: Value, rhs: Value) -> (Value, V
     answers.push(invalid());
     answers.push(invalid());
     let _ = emit(inout b, in query.as_slice(), inout answers.as_slice_mut());
+    return_vector(inout b.raw.f.work.words, sink query);
     (
         Value { id: answers.try_get(0).unwrap_or(invalid()) },
         Value { id: answers.try_get(1).unwrap_or(invalid()) }
@@ -1500,8 +1628,9 @@ pub fn batch_store(inout code: ChunkSeq[u64], flags: u32, x: u64, addr: u64, off
 
 // Emit `code`; `out` gets one value number per instruction. Returns how
 // many were emitted, or `invalid()`.
-pub fn emit(inout b: Builder, in code: Slice[u64], inout r#out: Slice[u32]) -> u32 {
-    let mut results = ChunkSeq::with_capacity[u32](r#out.len());
+pub fn emit(inout b.{raw}: Builder, in code: Slice[u64], inout r#out: Slice[u32]) -> u32 {
+    let mut results = take_vector[u32](inout b.raw.f.work.ids);
+    results.reserve(r#out.len());
     let count = b.raw.emit(in code, inout results);
     if results.len() > r#out.len() {
         b.raw.fail("batch result buffer is too small");
@@ -1510,20 +1639,29 @@ pub fn emit(inout b: Builder, in code: Slice[u64], inout r#out: Slice[u32]) -> u
     for i in 0..results.len() {
         let _ = r#out.try_set(i, results.try_get(i).unwrap_or(NONE));
     }
-    count
+    let result_value = count;
+    return_vector(inout b.raw.f.work.ids, sink results);
+    result_value
 }
 
-pub fn set_srcloc(inout b: Builder, loc: u32) {
+pub fn set_srcloc(inout b.{raw}: Builder, loc: u32) {
     b.raw.set_srcloc(loc);
 }
 
-pub fn set_cold_block(inout b: Builder, blk: Block) {
+pub fn set_cold_block(inout b.{raw}: Builder, blk: Block) {
     b.raw.set_cold_block(blk.id);
 }
 
 // The block being emitted into (`is_invalid_block` if none).
-pub fn current_block(inout b: Builder) -> Block {
+pub fn current_block(in b: Builder) -> Block {
     Block { id: b.raw.current_block() }
+}
+
+// Method calls infer the receiver borrow for this target.
+impl Builder {
+    pub fn current_block(in self) -> Block {
+        current_block(in self)
+    }
 }
 
 pub fn is_invalid_block(blk: Block) -> bool {
@@ -1531,12 +1669,12 @@ pub fn is_invalid_block(blk: Block) -> bool {
 }
 
 // `UserFuncName::user(ns, index)`.
-pub fn set_func_name(inout b: Builder, ns: u32, index: u32) {
+pub fn set_func_name(inout b.{raw}: Builder, ns: u32, index: u32) {
     b.raw.set_func_name(ns, index);
 }
 
 pub fn ins_switch(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     x: Value,
     otherwise: Block,
     in indices: Slice[u64],
@@ -1545,19 +1683,19 @@ pub fn ins_switch(
     b.raw.switch(x.id, otherwise.id, in indices, in blocks);
 }
 
-pub fn ins_fvpromote_low(inout b: Builder, x: Value) -> Value {
+pub fn ins_fvpromote_low(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::FvpromoteLow, x)
 }
 
-pub fn ins_fvdemote(inout b: Builder, x: Value) -> Value {
+pub fn ins_fvdemote(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Fvdemote, x)
 }
 
-pub fn call_memset(inout b: Builder, in m: Module, dst: Value, val: Value, count: Value) {
+pub fn call_memset(inout b.{raw}: Builder, in m: Module, dst: Value, val: Value, count: Value) {
     b.raw.call_memset(TY_I64, m.config.cc, dst.id, val.id, count.id);
 }
 
-pub fn call_memmove(inout b: Builder, in m: Module, dst: Value, src: Value, count: Value) {
+pub fn call_memmove(inout b.{raw}: Builder, in m: Module, dst: Value, src: Value, count: Value) {
     b.raw.call_memmove(TY_I64, m.config.cc, dst.id, src.id, count.id);
 }
 
@@ -1621,7 +1759,7 @@ pub fn apply_edits(inout b: Builder, in edits: Slice[u64]) -> bool {
 // The table outliner assigns each helper the next consecutive function ID.
 // Declare them in that order, retaining the definitions until their parent
 // has been emitted. Each pop must yield the next helper to be defined.
-fn declare_helper(inout m: Module, in f: Func) -> bool {
+fn declare_helper(inout m.{raw}: Module, in f: Func) -> bool {
     let sig = m.raw.sig_new(f.sig.cc);
     for i in 0..w(f.sig.pn) {
         let _ = m.raw.sig_append(sig, f.param_abi(n32(i)), false);
@@ -1641,8 +1779,8 @@ fn drained(sink functions: ChunkSeq[Func]) {
     }
 }
 
-pub fn outline_cold(inout b: Builder, inout m: Module, in edits: Slice[u64]) -> u32 {
-    if !ready(inout b) || b.helpers.len() != 0 {
+pub fn outline_cold(inout b: Builder, inout m.{raw}: Module, in edits: Slice[u64]) -> u32 {
+    if !ready(inout b) || !b.helpers.is_empty() {
         b.raw.fail("outline_cold requires a finalized function with no pending helpers");
         return NONE;
     }
@@ -1690,7 +1828,7 @@ pub fn outline_cold(inout b: Builder, inout m: Module, in edits: Slice[u64]) -> 
     n32(b.helpers.len())
 }
 
-pub fn take_cold_helper(inout b: Builder) -> Option[Builder] {
+pub fn take_cold_helper(inout b.{helpers}: Builder) -> Option[Builder] {
     let f = match b.helpers.pop() {
         Option::Some(cold) => cold,
         Option::None => return Option::None,
@@ -1698,7 +1836,7 @@ pub fn take_cold_helper(inout b: Builder) -> Option[Builder] {
     let mut raw = self::builder::new_builder(f.sig, in f.abi.as_slice());
     raw.f = f;
     raw.finalized = true;
-    Option::Some(Builder { raw: raw, helpers: ChunkSeq::new[Func]() })
+    Option::Some(Builder { raw, helpers: ChunkSeq::new[Func]() })
 }
 
 pub fn cold_helper_func(in b: Builder) -> FuncId {
@@ -1719,7 +1857,13 @@ pub fn builder_free(sink b: Builder) {
 const CLIF_NEWLINE: u8 = 10;
 const COLD_HEADER: Str = "; outlined::cold#";
 
-fn emit_definition(inout m: Module, id: u32, in f: Func, separated: bool, cold: bool) -> bool {
+fn emit_definition(
+    inout m.{clif, raw, keep_clif}: Module,
+    id: u32,
+    in f: Func,
+    separated: bool,
+    cold: bool
+) -> bool {
     if m.keep_clif {
         let text = match function_text(in f) {
             Option::Some(bytes) => bytes,
@@ -1741,7 +1885,12 @@ fn emit_definition(inout m: Module, id: u32, in f: Func, separated: bool, cold: 
     m.raw.define_function_func(id, in f)
 }
 
-fn emit_builder(inout m: Module, func: FuncId, sink b: Builder, separated: bool) -> bool {
+fn emit_builder(
+    inout m.{clif, keep_clif, raw}: Module,
+    func: FuncId,
+    sink b: Builder,
+    separated: bool
+) -> bool {
     let mut owned = b;
     if !builder_finalize(inout owned) {
         m.raw.fail("defining a function failed to finalize its builder");
@@ -1749,6 +1898,7 @@ fn emit_builder(inout m: Module, func: FuncId, sink b: Builder, separated: bool)
         return false;
     }
     let mut ok = emit_definition(inout m, func.id, in owned.raw.f, separated, false);
+    m.raw.keep_workspace(inout owned.raw.f.work);
     loop {
         match owned.helpers.pop() {
             Option::Some(f) => {
@@ -1763,12 +1913,20 @@ fn emit_builder(inout m: Module, func: FuncId, sink b: Builder, separated: bool)
     ok
 }
 
-pub fn define_with_cold_helpers(inout m: Module, func: FuncId, sink b: Builder) -> bool {
+pub fn define_with_cold_helpers(
+    inout m.{clif, keep_clif, raw}: Module,
+    func: FuncId,
+    sink b: Builder
+) -> bool {
     emit_builder(inout m, func, sink b, true)
 }
 
-pub fn define_function(inout m: Module, func: FuncId, sink b: Builder) -> bool {
-    if b.helpers.len() != 0 {
+pub fn define_function(
+    inout m.{clif, keep_clif, raw}: Module,
+    func: FuncId,
+    sink b: Builder
+) -> bool {
+    if !b.helpers.is_empty() {
         m.raw.fail("define_function requires all cold helpers to be taken");
         builder_free(sink b);
         return false;
@@ -1777,7 +1935,7 @@ pub fn define_function(inout m: Module, func: FuncId, sink b: Builder) -> bool {
 }
 
 pub fn define_function_bytes(
-    inout m: Module,
+    inout m.{raw}: Module,
     func: FuncId,
     align: u64,
     in bytes: Slice[u8],
@@ -1786,7 +1944,7 @@ pub fn define_function_bytes(
     m.raw.define_bytes(func.id, align, in bytes, in relocs)
 }
 
-fn convert_word(inout b: Builder, value: Value, ty: Ty, signed: bool) -> Value {
+fn convert_word(inout b.{raw}: Builder, value: Value, ty: Ty, signed: bool) -> Value {
     let from = value_type(inout b, value);
     if from.code == ty.code {
         value
@@ -1824,8 +1982,9 @@ pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) 
     let block = create_block(inout b);
     append_block_params_for_function_params(inout b, block);
     switch_to_block(inout b, block);
-    let callee = import_function(inout b, inout m, target);
-    let mut args = ChunkSeq::with_capacity[u32](w(c.pn));
+    let callee = m.import_function(inout b, target);
+    let mut args = take_vector[u32](inout b.raw.f.work.ids);
+    args.reserve(w(c.pn));
     let missing = AbiParam { ty: NONE, ext: NONE };
     for i in 0..w(c.pn) {
         let arg = block_param(inout b, block, n32(i));
@@ -1834,6 +1993,7 @@ pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) 
         args.push(convert_word(inout b, arg, ty, signed).id);
     }
     let _ = ins_call(inout b, callee, in args.as_slice());
+    return_vector(inout b.raw.f.work.ids, sink args);
     if c.rn == 0 {
         let empty = ChunkSeq::new[u32]();
         ins_return(inout b, in empty.as_slice());
@@ -1844,11 +2004,11 @@ pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) 
         ins_return1(inout b, value);
     }
     seal_all_blocks(inout b);
-    let trampoline = FuncId { id: id };
+    let trampoline = FuncId { id };
     if !define_function(inout m, trampoline, sink b) {
         return Option::None;
     }
-    m.trampolines.push(Trampoline { target: target.id, key: key, function: id });
+    m.trampolines.push(Trampoline { target: target.id, key, function: id });
     Option::Some(trampoline)
 }
 
@@ -1986,7 +2146,7 @@ test {
         let func = declare_function(inout m, in "add5".as_bytes(), linkage_export(), sig);
         if imported.id != func.id
             || module_function_count(in m) != 1
-            || module_function_linkage(inout m, func) != linkage_export()
+            || m.function_linkage(func) != linkage_export()
         {
             return false;
         }
@@ -2193,7 +2353,7 @@ test {
         let two = ins_f64const(inout body, 0x4000000000000000);
         let mut args = vals3(a, one, c);
         args.push(two.id);
-        let f = import_function_colocated(inout body, inout m, fold, true);
+        let f = m.import_function_colocated(inout body, fold, true);
         let first = ins_call1(inout body, f, in args.as_slice());
         let (low, high) = if mixed {
             let status = inst_result(inout body, 1);
@@ -2561,7 +2721,7 @@ test {
         let last = block_param(inout b, entry, wrapping_sub(count, 1));
         let slot = create_stack_slot(inout b, 4096, 3);
         ins_stack_store(inout b, last, slot, 4088);
-        let f = import_function(inout b, inout m, callee);
+        let f = m.import_function(inout b, callee);
         if indirect {
             let addr = ins_func_addr(inout b, ty_i64(), f);
             let body_sig = import_signature(inout b, in m, sig);
@@ -2621,7 +2781,7 @@ test {
         };
         let entry = create_block(inout b);
         switch_to_block(inout b, entry);
-        let f = import_function(inout b, inout m, callee);
+        let f = m.import_function(inout b, callee);
         let args = ChunkSeq::new[u32]();
         let _ = ins_call(inout b, f, in args.as_slice());
         let first = inst_result(inout b, 0);
@@ -2667,7 +2827,7 @@ test {
         };
         let entry = create_block(inout b);
         switch_to_block(inout b, entry);
-        let f = import_function(inout b, inout m, callee);
+        let f = m.import_function(inout b, callee);
         let address = ins_func_addr(inout b, ty_i64(), f);
         ins_return1(inout b, address);
         seal_all_blocks(inout b);
@@ -2742,7 +2902,7 @@ test {
         append_block_params_for_function_params(inout b, entry);
         switch_to_block(inout b, entry);
         let ctx = block_param(inout b, entry, 0);
-        let park = import_function(inout b, inout m, park_id);
+        let park = m.import_function(inout b, park_id);
         let loaded = ins_load(inout b, ty_i64(), mem_trusted(), ctx, 8);
         let empty_args = ChunkSeq::new[u32]();
         let _ = ins_call(inout b, park, in empty_args.as_slice());

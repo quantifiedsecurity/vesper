@@ -31,6 +31,9 @@ pub copy struct Usage {
     shared: bool,
     takes: bool,
     measures: bool,
+    // A callee touching the raw region header requires the packed
+    // shared-frame ABI. Descriptor-only helpers do not inspect that header.
+    shared_header: bool,
 }
 
 pub fn region_only(in low: L, effects: u32) -> bool {
@@ -58,8 +61,8 @@ pub fn only_region_effects(in low: L, effects: u32) -> bool {
 
 fn declares_label(in low: L, f: FnR, label: u32) -> bool {
     for i in 0..f.cap_count {
-        let cap = add(f.cap_start, wrapping_mul(i, CAPABILITY_WORDS));
-        if low.ast.cap(cap) == wrapping_sub(label, 1)
+        let cap = add(f.cap_start, i *% CAPABILITY_WORDS);
+        if low.ast.cap(cap) == (label -% 1)
             && low.ast.cap(add(cap, CAPABILITY_EFFECT)) == low.ctx.world.k.region
         {
             return true;
@@ -86,7 +89,7 @@ pub fn requested_regions(in low: L, f: FnR, error_ty: u32) -> RegionScope {
             && requested.find_loan(effect.label) == NO_VALUE
         {
             let brand = brand_symbol(function_region_lookup(in low.ctx.names, f.name, i));
-            requested.loans.push(RegionBinding { label: effect.label, brand: brand });
+            requested.loans.push(RegionBinding { label: effect.label, brand });
         } else if error_ty == 0 || effect.label != 0 || !exact_fail(in low, effect, error_ty) {
             return region_scope_binding(0, 0);
         }
@@ -157,7 +160,7 @@ fn branded_layout(
     {
         return actual == formal;
     }
-    let next = wrapping_sub(depth, 1);
+    let next = depth -% 1;
     if left.kind == TyKind::Named && low.ctx.world.k.region_handle(left.name) {
         let owner = box_brand(in low, actual);
         if !opaque {
@@ -218,7 +221,7 @@ pub fn region_call_layout(
     if actual == formal {
         return true;
     }
-    if requested.loans.len() != 0 {
+    if !requested.loans.is_empty() {
         return branded_layout(
             in low,
             actual,
@@ -252,7 +255,8 @@ fn empty_usage() -> Usage {
         accessed: false,
         shared: false,
         takes: false,
-        measures: false
+        measures: false,
+        shared_header: false
     }
 }
 
@@ -263,6 +267,7 @@ fn nested_region(
     target: u32,
     in rows: ChunkSeq[u32],
     depth: u64,
+    inout control: ChunkSeq[u64],
     inout remaining: u64
 ) -> Option[Usage] {
     let pool = low.program.op(add(inst.a, HANDLE_POOL));
@@ -292,8 +297,17 @@ fn nested_region(
         if number == 0 {
             return Option::None;
         }
-        let row = low.program.function(wrapping_sub(w(number), 1));
-        let use = match summarize(in low, row, in inner, outer, in rows, depth, inout remaining) {
+        let row = low.program.function(w(number) -% 1);
+        let use = match summarize(
+            in low,
+            row,
+            in inner,
+            outer,
+            in rows,
+            depth,
+            inout control,
+            inout remaining
+        ) {
             Option::Some(usage) => usage,
             Option::None => return Option::None,
         };
@@ -303,7 +317,8 @@ fn nested_region(
             accessed: use.accessed,
             shared: use.accessed,
             takes: use.takes,
-            measures: use.measures
+            measures: use.measures,
+            shared_header: use.accessed
         });
     }
     Option::None
@@ -316,6 +331,7 @@ fn call_usage(
     target: u32,
     in rows: ChunkSeq[u32],
     depth: u64,
+    inout control: ChunkSeq[u64],
     inout remaining: u64
 ) -> Option[Usage] {
     if call_arity(in low, inst) == NO_VALUE {
@@ -330,7 +346,7 @@ fn call_usage(
     }
     let f = low.ast.function(index);
     let requested = requested_regions(in low, f, scope.fail_ty);
-    if requested.loans.len() == 0 {
+    if requested.loans.is_empty() {
         return if f.effects == low.ctx.types.empty_row
             || fail_only(in low, f.effects, scope.fail_ty, true)
         {
@@ -353,7 +369,7 @@ fn call_usage(
     if number == 0 {
         return Option::None;
     }
-    let body = low.program.function(wrapping_sub(w(number), 1));
+    let body = low.program.function(w(number) -% 1);
     let usage = match summarize(
         in low,
         body,
@@ -361,6 +377,7 @@ fn call_usage(
         target,
         in rows,
         depth,
+        inout control,
         inout remaining
     ) {
         Option::Some(usage) => usage,
@@ -373,7 +390,8 @@ fn call_usage(
         accessed: true,
         shared: true,
         takes: usage.takes,
-        measures: usage.measures
+        measures: usage.measures,
+        shared_header: usage.accessed
     })
 }
 
@@ -384,13 +402,15 @@ fn summarize(
     target: u32,
     in rows: ChunkSeq[u32],
     depth: u64,
+    inout control: ChunkSeq[u64],
     inout remaining: u64
 ) -> Option[Usage] {
     if row.bc == 0 || depth == 0 || target == 0 {
         return Option::None;
     }
-    let next = wrapping_sub(depth, 1);
+    let next = depth -% 1;
     let mut total = empty_usage();
+    let mut recursive = false;
     // Sum each site once. A back edge that can revisit a charge requires
     // reserving the entire bound and checking each advance at runtime.
     for index in 0..row.bc {
@@ -400,13 +420,33 @@ fn summarize(
             if remaining == 0 {
                 return Option::None;
             }
-            remaining = wrapping_sub(remaining, 1);
+            remaining = remaining -% 1;
             let inst = low.program.inst(i);
             let op = region_call(in low, inst, in scope);
+            // A direct recursive borrow can forward the same descriptor.
+            // Its fixed point is empty only when the rest of the body
+            // never inspects or advances the raw region header.
+            if op == RegionOp::Other
+                && inst.op == Op::Call
+                && n32(low.program.op(inst.a)) == row.name
+                && scope.find_loan(target) != NO_VALUE
+                && call_arity(in low, inst) != NO_VALUE
+            {
+                recursive = true;
+                continue;
+            }
             let usage = if op == RegionOp::Other {
                 let ordinary = match inst.op {
-                    Op::Call =>
-                        call_usage(in low, inst, in scope, target, in rows, next, inout remaining),
+                    Op::Call => call_usage(
+                        in low,
+                        inst,
+                        in scope,
+                        target,
+                        in rows,
+                        next,
+                        inout control,
+                        inout remaining
+                    ),
                     Op::Handle => nested_region(
                         in low,
                         inst,
@@ -414,6 +454,7 @@ fn summarize(
                         target,
                         in rows,
                         next,
+                        inout control,
                         inout remaining
                     ),
                     // Pure closures have no region access. A closure with
@@ -439,6 +480,13 @@ fn summarize(
                     Option::None => return Option::None,
                 }
             } else if op == RegionOp::Box
+                || op == RegionOp::Sequence
+                || (depth == MAX_CALL_DEPTH
+                    && target == scope.capability
+                    && (op == RegionOp::Checkpoint
+                        || op == RegionOp::Rewind
+                        || op == RegionOp::Commit)
+                    && contains_sequence(in low, row, in scope))
                 || indexed_operation(op)
                 || op == RegionOp::Take
                 || op == RegionOp::Get
@@ -457,12 +505,13 @@ fn summarize(
                     return Option::None;
                 }
                 Usage {
-                    bytes: bytes,
+                    bytes,
                     repeated: false,
                     accessed: true,
                     shared: false,
                     takes: op == RegionOp::Take,
-                    measures: op == RegionOp::Used
+                    measures: op == RegionOp::Used,
+                    shared_header: false
                 }
             } else {
                 return Option::None;
@@ -471,6 +520,7 @@ fn summarize(
             total.repeated = total.repeated || usage.repeated;
             total.accessed = total.accessed || usage.accessed;
             total.shared = total.shared || usage.shared;
+            total.shared_header = total.shared_header || usage.shared_header;
             total.takes = total.takes || usage.takes;
             total.measures = total.measures || usage.measures;
             // A shared frame reserves every allocation, including retired
@@ -482,19 +532,34 @@ fn summarize(
                 return Option::None;
             }
         }
-        if total.bytes != before && !single_execution(in low, row, index) {
+        if total.bytes != before && !single_execution(in low, row, index, inout control) {
             total.repeated = true;
         }
     }
     // A consuming take can reclaim a suffix. A monotone cursor could
     // otherwise fault on a later iteration that should fit.
-    if total.repeated && total.takes {
+    if (recursive && total.accessed) || (total.repeated && total.takes) {
         return Option::None;
     }
     Option::Some(total)
 }
 
+// Ordinary checkpoints still require the static timeline proof. A sequence
+// activation snapshots its own dynamic cursor and record count instead.
+fn contains_sequence(in low: L, row: FnRow, in scope: RegionScope) -> bool {
+    for b in 0..row.bc {
+        let block = low.program.block(add(row.b0, b));
+        for i in block.i0..add(block.i0, block.ic) {
+            if region_call(in low, low.program.inst(i), in scope) == RegionOp::Sequence {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn region_usage(
+    inout control: ChunkSeq[u64],
     in low: L,
     row: FnRow,
     in scope: RegionScope,
@@ -502,5 +567,14 @@ pub fn region_usage(
     in rows: ChunkSeq[u32]
 ) -> Option[Usage] {
     let mut remaining = MAX_PROOF_INSTRUCTIONS;
-    summarize(in low, row, in scope, target, in rows, MAX_CALL_DEPTH, inout remaining)
+    summarize(
+        in low,
+        row,
+        in scope,
+        target,
+        in rows,
+        MAX_CALL_DEPTH,
+        inout control,
+        inout remaining
+    )
 }

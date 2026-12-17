@@ -388,14 +388,14 @@ pub fn ge_log(in pool: ChunkSeq[RaftEntry], i: u64) -> RaftEntry {
     }
 }
 
-fn sb(in q: ChunkSeq[bool], i: u64) -> bool {
+fn sb(in q: Slice[bool], i: u64) -> bool {
     match q.try_get(i) {
         Option::Some(v) => v,
         Option::None => false,
     }
 }
 
-fn su8(in q: ChunkSeq[u8], i: u64) -> u8 {
+fn su8(in q: Slice[u8], i: u64) -> u8 {
     match q.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -445,13 +445,13 @@ fn member(mask: u64, id: u64) -> bool {
 fn local_to_virtual_denom(d: u64, denom: u64) -> u64 {
     let mul: u64 = 1000000;
     if d <= MAX_U64 / mul {
-        return div_u(wrapping_mul(d, mul), denom);
+        return div_u(d *% mul, denom);
     }
     let d_hi = d >> 32;
     let d_lo = d & 4294967295;
-    let p_lo = wrapping_mul(d_lo, mul);
-    let p_mid = wrapping_add(wrapping_mul(d_hi, mul), p_lo >> 32);
-    let lo = (p_lo & 4294967295) | ((p_mid & 4294967295) << 32);
+    let p_lo = d_lo *% mul;
+    let p_mid = (d_hi *% mul) +% (p_lo >> 32);
+    let lo = (p_lo & 4294967295) | (p_mid << 32);
     let hi = p_mid >> 32;
     if hi >= denom {
         return MAX_U64;
@@ -465,7 +465,7 @@ fn local_to_virtual_denom(d: u64, denom: u64) -> u64 {
         x = x << 1;
         q = q << 1;
         if top_rem != 0 || rem >= denom {
-            rem = wrapping_sub(rem, denom);
+            rem = rem -% denom;
             q = q | 1;
         }
     }
@@ -489,72 +489,79 @@ fn node_log_len(in rc: RaftCluster, i: u64) -> u64 {
 }
 
 fn node_log_get(in rc: RaftCluster, i: u64, idx: u64) -> RaftEntry {
-    ge_log(in rc.log_pool, wrapping_add(sw(in rc.nd_log_off, i), idx))
+    ge_log(in rc.log_pool, sw(in rc.nd_log_off, i) +% idx)
 }
 
-fn node_log_push(inout rc: RaftCluster, i: u64, e: RaftEntry) {
+fn node_log_push(
+    inout rc.{log_pool, nd_log_cap, nd_log_len, nd_log_off}: RaftCluster,
+    i: u64,
+    e: RaftEntry
+) {
     let off = sw(in rc.nd_log_off, i);
     let len = sw(in rc.nd_log_len, i);
     let cap = sw(in rc.nd_log_cap, i);
     if len == cap {
-        let new_cap = if cap == 0 {
-            INIT_LOG_CAP
-        } else {
-            wrapping_mul(cap, 2)
-        };
+        let new_cap = if cap == 0 { INIT_LOG_CAP } else { cap *% 2 };
         let new_off = rc.log_pool.len();
-        rc.log_pool.resize(wrapping_add(new_off, new_cap), RaftEntry { term: 0, cmd: 0 });
+        rc.log_pool.resize(new_off +% new_cap, RaftEntry { term: 0, cmd: 0 });
         for k in 0..len {
-            let cur_e = ge_log(in rc.log_pool, wrapping_add(off, k));
-            let _ = rc.log_pool.try_set(wrapping_add(new_off, k), cur_e);
+            let cur_e = ge_log(in rc.log_pool, off +% k);
+            let _ = rc.log_pool.try_set(new_off +% k, cur_e);
         }
         setw(inout rc.nd_log_off, i, new_off);
         setw(inout rc.nd_log_cap, i, new_cap);
-        let _ = rc.log_pool.try_set(wrapping_add(new_off, len), e);
+        let _ = rc.log_pool.try_set(new_off +% len, e);
         setw(inout rc.nd_log_len, i, inc(len));
     } else {
-        let _ = rc.log_pool.try_set(wrapping_add(off, len), e);
+        let _ = rc.log_pool.try_set(off +% len, e);
         setw(inout rc.nd_log_len, i, inc(len));
     }
 }
 
-fn node_log_truncate(inout rc: RaftCluster, i: u64, new_len: u64) {
+fn node_log_truncate(inout rc.{nd_log_len}: RaftCluster, i: u64, new_len: u64) {
     if new_len < sw(in rc.nd_log_len, i) {
         setw(inout rc.nd_log_len, i, new_len);
     }
 }
 
-fn node_log_replace_from_tmp(inout rc: RaftCluster, i: u64) {
+fn node_log_replace_from_tmp(
+    inout rc.{log_pool, nd_log_cap, nd_log_len, nd_log_off, tmp_entries}: RaftCluster,
+    i: u64
+) {
     let need = rc.tmp_entries.len();
     let off = sw(in rc.nd_log_off, i);
     let cap = sw(in rc.nd_log_cap, i);
     let target_off = if need <= cap {
         off
     } else {
-        let new_cap = wrapping_mul(need, 2);
+        let new_cap = need *% 2;
         let new_off = rc.log_pool.len();
-        rc.log_pool.resize(wrapping_add(new_off, new_cap), RaftEntry { term: 0, cmd: 0 });
+        rc.log_pool.resize(new_off +% new_cap, RaftEntry { term: 0, cmd: 0 });
         setw(inout rc.nd_log_off, i, new_off);
         setw(inout rc.nd_log_cap, i, new_cap);
         new_off
     };
     for k in 0..need {
         let e = ge_log(in rc.tmp_entries, k);
-        let _ = rc.log_pool.try_set(wrapping_add(target_off, k), e);
+        let _ = rc.log_pool.try_set(target_off +% k, e);
     }
     setw(inout rc.nd_log_len, i, need);
 }
 
-fn node_log_replace_from_slice(inout rc: RaftCluster, i: u64, in s: Slice[RaftEntry]) {
+fn node_log_replace_from_slice(
+    inout rc.{log_pool, nd_log_cap, nd_log_len, nd_log_off}: RaftCluster,
+    i: u64,
+    in s: Slice[RaftEntry]
+) {
     let need = s.len();
     let off = sw(in rc.nd_log_off, i);
     let cap = sw(in rc.nd_log_cap, i);
     let target_off = if need <= cap {
         off
     } else {
-        let new_cap = wrapping_mul(need, 2);
+        let new_cap = need *% 2;
         let new_off = rc.log_pool.len();
-        rc.log_pool.resize(wrapping_add(new_off, new_cap), RaftEntry { term: 0, cmd: 0 });
+        rc.log_pool.resize(new_off +% new_cap, RaftEntry { term: 0, cmd: 0 });
         setw(inout rc.nd_log_off, i, new_off);
         setw(inout rc.nd_log_cap, i, new_cap);
         new_off
@@ -564,41 +571,50 @@ fn node_log_replace_from_slice(inout rc: RaftCluster, i: u64, in s: Slice[RaftEn
             Option::Some(v) => v,
             Option::None => RaftEntry { term: 0, cmd: 0 },
         };
-        let _ = rc.log_pool.try_set(wrapping_add(target_off, k), e);
+        let _ = rc.log_pool.try_set(target_off +% k, e);
     }
     setw(inout rc.nd_log_len, i, need);
 }
 
-fn sy_log_set_from_arena(inout rc: RaftCluster, i: u64, src_off: u64, need: u64) {
+fn sy_log_set_from_arena(
+    inout rc.{sy_log_cap, sy_log_len, sy_log_off, sy_pool, log_pool}: RaftCluster,
+    i: u64,
+    src_off: u64,
+    need: u64
+) {
     let off = sw(in rc.sy_log_off, i);
     let cap = sw(in rc.sy_log_cap, i);
     let target_off = if need <= cap {
         off
     } else {
-        let new_cap = wrapping_mul(need, 2);
+        let new_cap = need *% 2;
         let new_off = rc.sy_pool.len();
-        rc.sy_pool.resize(wrapping_add(new_off, new_cap), RaftEntry { term: 0, cmd: 0 });
+        rc.sy_pool.resize(new_off +% new_cap, RaftEntry { term: 0, cmd: 0 });
         setw(inout rc.sy_log_off, i, new_off);
         setw(inout rc.sy_log_cap, i, new_cap);
         new_off
     };
     for k in 0..need {
-        let e = ge_log(in rc.log_pool, wrapping_add(src_off, k));
-        let _ = rc.sy_pool.try_set(wrapping_add(target_off, k), e);
+        let e = ge_log(in rc.log_pool, src_off +% k);
+        let _ = rc.sy_pool.try_set(target_off +% k, e);
     }
     setw(inout rc.sy_log_len, i, need);
 }
 
-fn sy_log_set_from_slice(inout rc: RaftCluster, i: u64, in s: Slice[RaftEntry]) {
+fn sy_log_set_from_slice(
+    inout rc.{sy_log_cap, sy_log_len, sy_log_off, sy_pool}: RaftCluster,
+    i: u64,
+    in s: Slice[RaftEntry]
+) {
     let need = s.len();
     let off = sw(in rc.sy_log_off, i);
     let cap = sw(in rc.sy_log_cap, i);
     let target_off = if need <= cap {
         off
     } else {
-        let new_cap = wrapping_mul(need, 2);
+        let new_cap = need *% 2;
         let new_off = rc.sy_pool.len();
-        rc.sy_pool.resize(wrapping_add(new_off, new_cap), RaftEntry { term: 0, cmd: 0 });
+        rc.sy_pool.resize(new_off +% new_cap, RaftEntry { term: 0, cmd: 0 });
         setw(inout rc.sy_log_off, i, new_off);
         setw(inout rc.sy_log_cap, i, new_cap);
         new_off
@@ -608,7 +624,7 @@ fn sy_log_set_from_slice(inout rc: RaftCluster, i: u64, in s: Slice[RaftEntry]) 
             Option::Some(v) => v,
             Option::None => RaftEntry { term: 0, cmd: 0 },
         };
-        let _ = rc.sy_pool.try_set(wrapping_add(target_off, k), e);
+        let _ = rc.sy_pool.try_set(target_off +% k, e);
     }
     setw(inout rc.sy_log_len, i, need);
 }
@@ -622,18 +638,22 @@ fn node_last_term(in rc: RaftCluster, i: u64) -> u64 {
     if n == 0 {
         0
     } else {
-        node_log_get(in rc, i, wrapping_sub(n, 1)).term
+        node_log_get(in rc, i, n -% 1).term
     }
 }
 
-fn node_new_channel(inout rc: RaftCluster, i: u64) -> u64 {
+fn node_new_channel(inout rc.{nd_next_channel, nd_incarnation}: RaftCluster, i: u64) -> u64 {
     let nc = inc(sw(in rc.nd_next_channel, i));
     setw(inout rc.nd_next_channel, i, nc);
     let incn = sw(in rc.nd_incarnation, i);
     (inc(i) << 48) | ((incn & 65535) << 32) | (nc & 4294967295)
 }
 
-fn node_become_follower(inout rc: RaftCluster, i: u64, term: u64) {
+fn node_become_follower(
+    inout rc.{nd_role, nd_term, nd_voted_for, nd_votes_mask}: RaftCluster,
+    i: u64,
+    term: u64
+) {
     if term > sw(in rc.nd_term, i) {
         setw(inout rc.nd_term, i, term);
         setw(inout rc.nd_voted_for, i, none());
@@ -663,7 +683,7 @@ fn node_replication_targets(in rc: RaftCluster, i: u64) -> u64 {
             | raft_config_of_arena(
                 in rc.log_pool.as_slice(),
                 sw(in rc.nd_log_off, i),
-                wrapping_sub(at, 1),
+                at -% 1,
                 rc.nd_initial_members
             );
     }
@@ -677,7 +697,7 @@ fn node_heard_from_leader(in rc: RaftCluster, i: u64, now: u64) -> bool {
     if sw(in rc.nd_role, i) == RaftRole::Leader {
         return true;
     }
-    if sb(in rc.nd_has_contact, i) {
+    if sb(in rc.nd_has_contact.as_slice(), i) {
         let t = sw(in rc.nd_last_contact, i);
         return now < sat_add(t, rc.cfg.election_min_ns);
     }
@@ -690,7 +710,19 @@ fn node_quorum(in rc: RaftCluster, i: u64) -> u64 {
     quorum_size(rc.cfg.quorum, cnt)
 }
 
-fn alloc_out_slot(inout rc: RaftCluster) -> u64 {
+fn alloc_out_slot(
+    inout rc.{
+        out_chan,
+        out_deadline,
+        out_free,
+        out_kind,
+        out_last,
+        out_mon,
+        out_next,
+        out_peer,
+        out_term
+    }: RaftCluster
+) -> u64 {
     match rc.out_free.pop() {
         Option::Some(s) => s,
         Option::None => {
@@ -709,7 +741,19 @@ fn alloc_out_slot(inout rc: RaftCluster) -> u64 {
 }
 
 fn push_out_slot(
-    inout rc: RaftCluster,
+    inout rc.{
+        nd_out_head,
+        nd_out_tail,
+        out_chan,
+        out_deadline,
+        out_free,
+        out_kind,
+        out_last,
+        out_mon,
+        out_next,
+        out_peer,
+        out_term
+    }: RaftCluster,
     i: u64,
     chan: u64,
     mon: u64,
@@ -737,7 +781,10 @@ fn push_out_slot(
     setw(inout rc.nd_out_tail, i, s);
 }
 
-fn clear_node_outstanding_fault(inout rc: RaftCluster, i: u64) {
+fn clear_node_outstanding_fault(
+    inout rc.{audit_faulted, nd_out_head, nd_out_tail, out_free, out_next}: RaftCluster,
+    i: u64
+) {
     let mut cur = sw(in rc.nd_out_head, i);
     setw(inout rc.nd_out_head, i, none());
     setw(inout rc.nd_out_tail, i, none());
@@ -753,7 +800,21 @@ fn clear_node_outstanding_fault(inout rc: RaftCluster, i: u64) {
     }
 }
 
-fn alloc_pkt_slot(inout rc: RaftCluster) -> u64 {
+fn alloc_pkt_slot(
+    inout rc.{
+        pkt_blen,
+        pkt_boff,
+        pkt_chan,
+        pkt_dst,
+        pkt_free,
+        pkt_from_role,
+        pkt_label,
+        pkt_next,
+        pkt_pty,
+        pkt_request,
+        pkt_src
+    }: RaftCluster
+) -> u64 {
     match rc.pkt_free.pop() {
         Option::Some(s) => s,
         Option::None => {
@@ -773,14 +834,14 @@ fn alloc_pkt_slot(inout rc: RaftCluster) -> u64 {
     }
 }
 
-fn free_pkt_slot(inout rc: RaftCluster, p: u64) {
+fn free_pkt_slot(inout rc.{pkt_blen, pkt_free, pkt_next}: RaftCluster, p: u64) {
     setw(inout rc.pkt_next, p, none());
     setw(inout rc.pkt_blen, p, 0);
     rc.pkt_free.push(p);
 }
 
 // Compact between steps, when every live payload has a packet slot.
-fn compact_pkt_bytes(inout rc: RaftCluster) {
+fn compact_pkt_bytes(inout rc.{pkt_boff, pkt_bytes, pkt_compact_at, pkt_blen}: RaftCluster) {
     if rc.pkt_bytes.len() < rc.pkt_compact_at {
         return;
     }
@@ -791,15 +852,30 @@ fn compact_pkt_bytes(inout rc: RaftCluster) {
             let off = sw(in rc.pkt_boff, p);
             setw(inout rc.pkt_boff, p, bytes.len());
             for i in 0..len {
-                bytes.push(su8(in rc.pkt_bytes, wrapping_add(off, i)));
+                bytes.push(su8(in rc.pkt_bytes.as_slice(), off +% i));
             }
         }
     }
-    rc.pkt_compact_at = wrapping_add(65536, wrapping_mul(2, bytes.len()));
+    rc.pkt_compact_at = 65536 +% (2 *% bytes.len());
     rc.pkt_bytes = bytes;
 }
 
-fn clone_pkt_slot(inout rc: RaftCluster, p: u64) -> u64 {
+fn clone_pkt_slot(
+    inout rc.{
+        pkt_blen,
+        pkt_boff,
+        pkt_chan,
+        pkt_dst,
+        pkt_free,
+        pkt_from_role,
+        pkt_label,
+        pkt_next,
+        pkt_pty,
+        pkt_request,
+        pkt_src
+    }: RaftCluster,
+    p: u64
+) -> u64 {
     let q = alloc_pkt_slot(inout rc);
     let src = sw(in rc.pkt_src, p);
     let dst = sw(in rc.pkt_dst, p);
@@ -807,7 +883,7 @@ fn clone_pkt_slot(inout rc: RaftCluster, p: u64) -> u64 {
     let fr = sw(in rc.pkt_from_role, p);
     let lbl = sw(in rc.pkt_label, p);
     let pty = sw(in rc.pkt_pty, p);
-    let req = sb(in rc.pkt_request, p);
+    let req = sb(in rc.pkt_request.as_slice(), p);
     let boff = sw(in rc.pkt_boff, p);
     let blen = sw(in rc.pkt_blen, p);
     setw(inout rc.pkt_src, q, src);
@@ -824,7 +900,20 @@ fn clone_pkt_slot(inout rc: RaftCluster, p: u64) -> u64 {
 }
 
 fn push_step_packet(
-    inout rc: RaftCluster,
+    inout rc.{
+        pkt_blen,
+        pkt_boff,
+        pkt_chan,
+        pkt_dst,
+        pkt_free,
+        pkt_from_role,
+        pkt_label,
+        pkt_next,
+        pkt_pty,
+        pkt_request,
+        pkt_src,
+        step_out
+    }: RaftCluster,
     src: u64,
     dst: u64,
     chan: u64,
@@ -849,7 +938,10 @@ fn push_step_packet(
     rc.step_out.push(p);
 }
 
-fn clear_node_inbox(inout rc: RaftCluster, i: u64) {
+fn clear_node_inbox(
+    inout rc.{nd_inbox_head, nd_inbox_tail, pkt_blen, pkt_free, pkt_next}: RaftCluster,
+    i: u64
+) {
     let mut cur = sw(in rc.nd_inbox_head, i);
     setw(inout rc.nd_inbox_head, i, none());
     setw(inout rc.nd_inbox_tail, i, none());
@@ -863,7 +955,11 @@ fn clear_node_inbox(inout rc: RaftCluster, i: u64) {
     }
 }
 
-fn push_node_inbox(inout rc: RaftCluster, dst: u64, p: u64) {
+fn push_node_inbox(
+    inout rc.{nd_inbox_head, nd_inbox_tail, pkt_next}: RaftCluster,
+    dst: u64,
+    p: u64
+) {
     setw(inout rc.pkt_next, p, none());
     let tail = sw(in rc.nd_inbox_tail, dst);
     if tail == none() {
@@ -874,12 +970,32 @@ fn push_node_inbox(inout rc: RaftCluster, dst: u64, p: u64) {
     setw(inout rc.nd_inbox_tail, dst, p);
 }
 
-fn push_ev(inout rc: RaftCluster, kind: u64, val: u64) {
+fn push_ev(inout rc.{step_ev_kind, step_ev_val}: RaftCluster, kind: u64, val: u64) {
     rc.step_ev_kind.push(kind);
     rc.step_ev_val.push(val);
 }
 
-fn node_crash(inout rc: RaftCluster, i: u64) {
+fn node_crash(
+    inout rc.{
+        audit_faulted,
+        nd_commit,
+        nd_has_contact,
+        nd_inbox_head,
+        nd_inbox_tail,
+        nd_out_head,
+        nd_out_tail,
+        nd_role,
+        nd_up,
+        nd_votes_mask,
+        out_free,
+        out_next,
+        pkt_blen,
+        pkt_free,
+        pkt_next,
+        nd_snap_index
+    }: RaftCluster,
+    i: u64
+) {
     let _ = rc.nd_up.try_set(i, false);
     setw(inout rc.nd_role, i, RaftRole::Follower);
     let si = sw(in rc.nd_snap_index, i);
@@ -907,10 +1023,10 @@ fn node_maybe_win(inout rc: RaftCluster, i: u64, now: u64) {
         setw(inout rc.nd_role, i, RaftRole::Leader);
         rc.leaders_elected = inc(rc.leaders_elected);
         let next = inc(node_log_len(in rc, i));
-        let base = wrapping_mul(i, rc.n);
+        let base = i *% rc.n;
         for p in 0..rc.n {
-            setw(inout rc.nd_next_index, wrapping_add(base, p), next);
-            setw(inout rc.nd_match_index, wrapping_add(base, p), 0);
+            setw(inout rc.nd_next_index, base +% p, next);
+            setw(inout rc.nd_match_index, base +% p, 0);
         }
         setw(inout rc.nd_heartbeat_deadline, i, now);
         push_ev(inout rc, NodeEv::Leader, sw(in rc.nd_term, i));
@@ -943,14 +1059,14 @@ fn node_start_election(inout rc: RaftCluster, i: u64, now: u64) {
         let pvr = rc.sym_vote_req;
         let mon1 = c_mon_step(inout rc.c, mon0, true, PROTO_VOTER, lrv, pvr);
         let req = WireVoteReq {
-            term: term,
+            term,
             candidate: wrapping_u32(i),
             last_log_index: li,
             last_log_term: lt
         };
         let boff = rc.pkt_bytes.len();
         votereq_encode_seq(in req, inout rc.pkt_bytes);
-        let blen = wrapping_sub(rc.pkt_bytes.len(), boff);
+        let blen = rc.pkt_bytes.len() -% boff;
         let lrv2 = rc.sym_req_vote;
         let pvr2 = rc.sym_vote_req;
         push_step_packet(inout rc, i, p, ch, PROTO_CANDIDATE, lrv2, pvr2, boff, blen, true);
@@ -966,20 +1082,17 @@ fn node_advance_commit(inout rc: RaftCluster, i: u64) {
     let term = sw(in rc.nd_term, i);
     let commit = sw(in rc.nd_commit, i);
     let log_len = node_log_len(in rc, i);
-    let base = wrapping_mul(i, rc.n);
+    let base = i *% rc.n;
     let self_cnt: u64 = if member(members, i) { 1 } else { 0 };
     let mut idx = log_len;
     loop {
         if idx <= commit {
             break;
         }
-        if node_log_get(in rc, i, wrapping_sub(idx, 1)).term == term {
+        if node_log_get(in rc, i, idx -% 1).term == term {
             let mut count = self_cnt;
             for p in 0..rc.n {
-                if p != i
-                    && member(members, p)
-                    && sw(in rc.nd_match_index, wrapping_add(base, p)) >= idx
-                {
+                if p != i && member(members, p) && sw(in rc.nd_match_index, base +% p) >= idx {
                     count = inc(count);
                 }
             }
@@ -989,7 +1102,7 @@ fn node_advance_commit(inout rc: RaftCluster, i: u64) {
                 break;
             }
         }
-        idx = wrapping_sub(idx, 1);
+        idx = idx -% 1;
     }
     let cur_commit = sw(in rc.nd_commit, i);
     if sw(in rc.nd_role, i) == RaftRole::Leader
@@ -1015,7 +1128,7 @@ fn node_maybe_change_membership(inout rc: RaftCluster, i: u64) {
         return;
     }
     let term = sw(in rc.nd_term, i);
-    if node_log_get(in rc, i, wrapping_sub(commit, 1)).term != term {
+    if node_log_get(in rc, i, commit -% 1).term != term {
         return;
     }
     if node_config_index(in rc, i) > commit {
@@ -1025,7 +1138,7 @@ fn node_maybe_change_membership(inout rc: RaftCluster, i: u64) {
         return;
     }
     let members = node_members(in rc, i);
-    let r = sm_range(inout rc.rng, 0, wrapping_sub(rc.n, 1));
+    let r = sm_range(inout rc.rng, 0, rc.n -% 1);
     let next = if member(members, r) {
         if widen_u64(count_ones_u64(members)) <= rc.cfg.min_members {
             return;
@@ -1034,23 +1147,68 @@ fn node_maybe_change_membership(inout rc: RaftCluster, i: u64) {
     } else {
         members | bit_at(r)
     };
-    node_log_push(inout rc, i, RaftEntry { term: term, cmd: CONFIG_FLAG | next });
+    node_log_push(inout rc, i, RaftEntry { term, cmd: CONFIG_FLAG | next });
     rc.config_changes = inc(rc.config_changes);
     push_ev(inout rc, NodeEv::LogChanged, 0);
     if member(next, r) {
-        let base = wrapping_mul(i, rc.n);
-        setw(inout rc.nd_next_index, wrapping_add(base, r), 1);
-        setw(inout rc.nd_match_index, wrapping_add(base, r), 0);
+        let base = i *% rc.n;
+        setw(inout rc.nd_next_index, base +% r, 1);
+        setw(inout rc.nd_match_index, base +% r, 0);
     }
     node_advance_commit(inout rc, i);
 }
 
-fn node_send_snapshot(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
+fn node_send_snapshot(
+    inout rc.{
+        audit_opened,
+        c,
+        nd_incarnation,
+        nd_next_channel,
+        nd_out_head,
+        nd_out_tail,
+        out_chan,
+        out_deadline,
+        out_free,
+        out_kind,
+        out_last,
+        out_mon,
+        out_next,
+        out_peer,
+        out_term,
+        pkt_blen,
+        pkt_boff,
+        pkt_bytes,
+        pkt_chan,
+        pkt_dst,
+        pkt_free,
+        pkt_from_role,
+        pkt_label,
+        pkt_next,
+        pkt_pty,
+        pkt_request,
+        pkt_src,
+        snapshots_sent,
+        step_out,
+        cfg.rpc_timeout_ns,
+        log_pool,
+        nd_commit,
+        nd_log_off,
+        nd_snap_index,
+        nd_snap_term,
+        nd_term,
+        snap_ldr,
+        sym_inst_snap,
+        sym_snap_img
+    }: RaftCluster,
+    i: u64,
+    p: u64,
+    now: u64
+) {
     let si = sw(in rc.nd_snap_index, i);
     let st = sw(in rc.nd_snap_term, i);
     let term = sw(in rc.nd_term, i);
     let h = WireHeader {
-        term: term,
+        term,
         leader_id: wrapping_u32(i),
         follower_slot: wrapping_u32(p),
         prev_log_index: si,
@@ -1060,7 +1218,7 @@ fn node_send_snapshot(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     let boff = rc.pkt_bytes.len();
     let log_off = sw(in rc.nd_log_off, i);
     batch_encode_arena_seq(in h, in rc.log_pool.as_slice(), log_off, si, inout rc.pkt_bytes);
-    let blen = wrapping_sub(rc.pkt_bytes.len(), boff);
+    let blen = rc.pkt_bytes.len() -% boff;
     let ch = node_new_channel(inout rc, i);
     rc.audit_opened = inc(rc.audit_opened);
     let mon0 = rc.snap_ldr;
@@ -1081,7 +1239,7 @@ fn node_send_appends(inout rc: RaftCluster, i: u64, now: u64) {
         let cmd = inc(rc.next_cmd);
         rc.next_cmd = cmd;
         let term = sw(in rc.nd_term, i);
-        node_log_push(inout rc, i, RaftEntry { term: term, cmd: cmd });
+        node_log_push(inout rc, i, RaftEntry { term, cmd });
         rc.proposals = inc(rc.proposals);
         push_ev(inout rc, NodeEv::LogChanged, 0);
         node_advance_commit(inout rc, i);
@@ -1093,13 +1251,13 @@ fn node_send_appends(inout rc: RaftCluster, i: u64, now: u64) {
     let targets = node_replication_targets(in rc, i);
     let n = rc.n;
     let max_batch = rc.cfg.max_batch;
-    let base = wrapping_mul(i, n);
+    let base = i *% n;
     for p in 0..n {
         if p == i || !member(targets, p) {
             continue;
         }
         let log_len = node_log_len(in rc, i);
-        let raw_next = sw(in rc.nd_next_index, wrapping_add(base, p));
+        let raw_next = sw(in rc.nd_next_index, base +% p);
         let next = if raw_next < 1 {
             1
         } else if raw_next > inc(log_len) {
@@ -1107,7 +1265,7 @@ fn node_send_appends(inout rc: RaftCluster, i: u64, now: u64) {
         } else {
             raw_next
         };
-        let prev = wrapping_sub(next, 1);
+        let prev = next -% 1;
         let si = sw(in rc.nd_snap_index, i);
         if prev < si {
             node_send_snapshot(inout rc, i, p, now);
@@ -1116,13 +1274,13 @@ fn node_send_appends(inout rc: RaftCluster, i: u64, now: u64) {
         let prev_term = if prev == 0 {
             0
         } else {
-            node_log_get(in rc, i, wrapping_sub(prev, 1)).term
+            node_log_get(in rc, i, prev -% 1).term
         };
-        let avail = wrapping_sub(log_len, prev);
+        let avail = log_len -% prev;
         let count = if avail < max_batch { avail } else { max_batch };
         let term = sw(in rc.nd_term, i);
         let h = WireHeader {
-            term: term,
+            term,
             leader_id: wrapping_u32(i),
             follower_slot: wrapping_u32(p),
             prev_log_index: prev,
@@ -1134,18 +1292,18 @@ fn node_send_appends(inout rc: RaftCluster, i: u64, now: u64) {
         batch_encode_arena_seq(
             in h,
             in rc.log_pool.as_slice(),
-            wrapping_add(log_off, prev),
+            log_off +% prev,
             count,
             inout rc.pkt_bytes
         );
-        let blen = wrapping_sub(rc.pkt_bytes.len(), boff);
+        let blen = rc.pkt_bytes.len() -% boff;
         let ch = node_new_channel(inout rc, i);
         rc.audit_opened = inc(rc.audit_opened);
         let mon0 = rc.append_ldr;
         let lae = rc.sym_app_ent;
         let pab = rc.sym_app_batch;
         let mon1 = c_mon_step(inout rc.c, mon0, true, PROTO_FOLLOWER, lae, pab);
-        let sent_last = wrapping_add(prev, count);
+        let sent_last = prev +% count;
         let lae2 = rc.sym_app_ent;
         let pab2 = rc.sym_app_batch;
         push_step_packet(inout rc, i, p, ch, PROTO_LEADER, lae2, pab2, boff, blen, true);
@@ -1163,14 +1321,18 @@ fn node_maybe_compact(inout rc: RaftCluster, i: u64) {
         let si = sw(in rc.nd_snap_index, i);
         if commit >= sat_add(si, t) {
             setw(inout rc.nd_snap_index, i, commit);
-            let st = node_log_get(in rc, i, wrapping_sub(commit, 1)).term;
+            let st = node_log_get(in rc, i, commit -% 1).term;
             setw(inout rc.nd_snap_term, i, st);
             rc.compactions = inc(rc.compactions);
         }
     }
 }
 
-fn node_guard_compacted(inout rc: RaftCluster, i: u64, idx: u64) {
+fn node_guard_compacted(
+    inout rc.{step_ev_kind, step_ev_val, nd_snap_index}: RaftCluster,
+    i: u64,
+    idx: u64
+) {
     if idx < sw(in rc.nd_snap_index, i) {
         push_ev(inout rc, NodeEv::CompactedChanged, idx);
     }
@@ -1234,7 +1396,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
         let mon2 = c_mon_step(inout rc.c, mon1, true, PROTO_CANDIDATE, rlbl, rpty);
         let rboff = rc.pkt_bytes.len();
         term_encode_seq(after_term, inout rc.pkt_bytes);
-        let rblen = wrapping_sub(rc.pkt_bytes.len(), rboff);
+        let rblen = rc.pkt_bytes.len() -% rboff;
         push_step_packet(inout rc, i, src, chan, PROTO_VOTER, rlbl, rpty, rboff, rblen, false);
         if mon2 != none() && ltag(in rc.c, mon2) == LTag::End {
             rc.audit_closed = inc(rc.audit_closed);
@@ -1284,14 +1446,13 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
             let prev = h.prev_log_index;
             let cur_len = node_log_len(in rc, i);
             let prev_ok = prev == 0
-                || (prev <= cur_len
-                    && node_log_get(in rc, i, wrapping_sub(prev, 1)).term == h.prev_log_term);
+                || (prev <= cur_len && node_log_get(in rc, i, prev -% 1).term == h.prev_log_term);
             if prev_ok {
                 let mut changed = false;
                 let ec = rc.tmp_entries.len();
                 for k in 0..ec {
                     let e = ge_log(in rc.tmp_entries, k);
-                    let idx = wrapping_add(prev, k);
+                    let idx = prev +% k;
                     let ll = node_log_len(in rc, i);
                     if idx < ll {
                         if node_log_get(in rc, i, idx).term != e.term {
@@ -1308,7 +1469,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
                 if changed {
                     push_ev(inout rc, NodeEv::LogChanged, 0);
                 }
-                match_index = wrapping_add(prev, ec);
+                match_index = prev +% ec;
                 let new_commit = if h.leader_commit < match_index {
                     h.leader_commit
                 } else {
@@ -1333,12 +1494,12 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
         let ack = WireAck {
             follower_id: wrapping_u32(i),
             term: sw(in rc.nd_term, i),
-            match_index: match_index,
-            accepted: accepted
+            match_index,
+            accepted
         };
         let rboff = rc.pkt_bytes.len();
         ack_encode_seq(in ack, inout rc.pkt_bytes);
-        let rblen = wrapping_sub(rc.pkt_bytes.len(), rboff);
+        let rblen = rc.pkt_bytes.len() -% rboff;
         push_step_packet(inout rc, i, src, chan, PROTO_FOLLOWER, rlbl, rpty, rboff, rblen, false);
         if mon3 != none() && ltag(in rc.c, mon3) == LTag::End {
             rc.audit_closed = inc(rc.audit_closed);
@@ -1383,7 +1544,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
                 let iterm = if ilen == 0 {
                     0
                 } else {
-                    ge_log(in rc.tmp_entries, wrapping_sub(ilen, 1)).term
+                    ge_log(in rc.tmp_entries, ilen -% 1).term
                 };
                 if ilen == h.prev_log_index && iterm == h.prev_log_term {
                     valid_snap = true;
@@ -1410,8 +1571,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
             if last > sw(in rc.nd_commit, i) {
                 let cur_len = node_log_len(in rc, i);
                 let have = last <= cur_len
-                    && (last == 0
-                        || node_log_get(in rc, i, wrapping_sub(last, 1)).term == h.prev_log_term);
+                    && (last == 0 || node_log_get(in rc, i, last -% 1).term == h.prev_log_term);
                 if !have {
                     let ilen = rc.tmp_entries.len();
                     let mn = if cur_len < ilen { cur_len } else { ilen };
@@ -1448,11 +1608,11 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
             follower_id: wrapping_u32(i),
             term: sw(in rc.nd_term, i),
             match_index: if accepted { last } else { 0 },
-            accepted: accepted
+            accepted
         };
         let rboff = rc.pkt_bytes.len();
         ack_encode_seq(in ack, inout rc.pkt_bytes);
-        let rblen = wrapping_sub(rc.pkt_bytes.len(), rboff);
+        let rblen = rc.pkt_bytes.len() -% rboff;
         push_step_packet(inout rc, i, src, chan, PROTO_FOLLOWER, rlbl, rpty, rboff, rblen, false);
         if mon3 != none() && ltag(in rc.c, mon3) == LTag::End {
             rc.audit_closed = inc(rc.audit_closed);
@@ -1464,7 +1624,11 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     rc.rejected_frames = inc(rc.rejected_frames);
 }
 
-fn take_outstanding(inout rc: RaftCluster, i: u64, chan: u64) -> u64 {
+fn take_outstanding(
+    inout rc.{nd_out_head, nd_out_tail, out_next, out_chan}: RaftCluster,
+    i: u64,
+    chan: u64
+) -> u64 {
     let mut prev = none();
     let mut cur = sw(in rc.nd_out_head, i);
     loop {
@@ -1572,7 +1736,7 @@ fn handle_response(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     {
         return;
     }
-    let idx_slot = wrapping_add(wrapping_mul(i, rc.n), o_peer);
+    let idx_slot = (i *% rc.n) +% o_peer;
     if kind == RpcKind::Append {
         if ack.accepted && ack.match_index <= o_last {
             if ack.match_index > sw(in rc.nd_match_index, idx_slot) {
@@ -1587,7 +1751,7 @@ fn handle_response(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
             node_advance_commit(inout rc, i);
         } else if !ack.accepted {
             let ni = sw(in rc.nd_next_index, idx_slot);
-            let dec_ni = if ni <= 1 { 1 } else { wrapping_sub(ni, 1) };
+            let dec_ni = if ni <= 1 { 1 } else { ni -% 1 };
             setw(inout rc.nd_next_index, idx_slot, dec_ni);
         }
     } else if ack.accepted && ack.match_index == o_last {
@@ -1605,20 +1769,20 @@ fn handle_response(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
 }
 
 fn seen_hash(hi: u64, chan: u64) -> u64 {
-    let h1 = wrapping_mul(FNV_OFFSET ^ hi, FNV_PRIME);
-    let h2 = wrapping_mul(h1 ^ chan, FNV_PRIME);
+    let h1 = (FNV_OFFSET ^ hi) *% FNV_PRIME;
+    let h2 = (h1 ^ chan) *% FNV_PRIME;
     h2 ^ (h2 >> 29)
 }
 
-fn seen_grow(inout rc: RaftCluster) {
+fn seen_grow(inout rc.{seen_ht, seen_mask, seen_chan, seen_hi}: RaftCluster) {
     let cap = if rc.seen_mask == 0 {
         MIN_SEEN_HT
     } else {
-        wrapping_mul(inc(rc.seen_mask), 2)
+        inc(rc.seen_mask) *% 2
     };
     rc.seen_ht.resize(cap, 0);
     rc.seen_ht.fill(0);
-    rc.seen_mask = wrapping_sub(cap, 1);
+    rc.seen_mask = cap -% 1;
     let len = rc.seen_hi.len();
     for j in 0..len {
         let mut at = seen_hash(sw(in rc.seen_hi, j), sw(in rc.seen_chan, j)) & rc.seen_mask;
@@ -1632,9 +1796,14 @@ fn seen_grow(inout rc: RaftCluster) {
     }
 }
 
-fn seen_insert(inout rc: RaftCluster, dst: u64, src: u64, chan: u64) -> bool {
+fn seen_insert(
+    inout rc.{seen_chan, seen_hi, seen_ht, seen_mask}: RaftCluster,
+    dst: u64,
+    src: u64,
+    chan: u64
+) -> bool {
     let hi = (dst << 32) | src;
-    if wrapping_mul(inc(rc.seen_hi.len()), 2) > rc.seen_mask {
+    if (inc(rc.seen_hi.len()) *% 2) > rc.seen_mask {
         seen_grow(inout rc);
     }
     let mut at = seen_hash(hi, chan) & rc.seen_mask;
@@ -1643,7 +1812,7 @@ fn seen_insert(inout rc: RaftCluster, dst: u64, src: u64, chan: u64) -> bool {
         if e == 0 {
             break;
         }
-        let j = wrapping_sub(e, 1);
+        let j = e -% 1;
         if sw(in rc.seen_hi, j) == hi && sw(in rc.seen_chan, j) == chan {
             return false;
         }
@@ -1656,7 +1825,19 @@ fn seen_insert(inout rc: RaftCluster, dst: u64, src: u64, chan: u64) -> bool {
     true
 }
 
-fn expire_outstanding(inout rc: RaftCluster, i: u64, now: u64) {
+fn expire_outstanding(
+    inout rc.{
+        audit_faulted,
+        nd_out_head,
+        nd_out_tail,
+        out_free,
+        out_next,
+        timeouts,
+        out_deadline
+    }: RaftCluster,
+    i: u64,
+    now: u64
+) {
     let mut prev = none();
     let mut cur = sw(in rc.nd_out_head, i);
     loop {
@@ -1685,7 +1866,7 @@ fn expire_outstanding(inout rc: RaftCluster, i: u64, now: u64) {
 }
 
 fn node_step(inout rc: RaftCluster, i: u64, now: u64) {
-    if !sb(in rc.nd_up, i) {
+    if !sb(in rc.nd_up.as_slice(), i) {
         clear_node_inbox(inout rc, i);
         return;
     }
@@ -1698,7 +1879,7 @@ fn node_step(inout rc: RaftCluster, i: u64, now: u64) {
         }
         let nxt = sw(in rc.pkt_next, pk);
         setw(inout rc.pkt_next, pk, none());
-        if sb(in rc.pkt_request, pk) {
+        if sb(in rc.pkt_request.as_slice(), pk) {
             let src = sw(in rc.pkt_src, pk);
             let chan = sw(in rc.pkt_chan, pk);
             if !seen_insert(inout rc, i, src, chan) {
@@ -1763,8 +1944,8 @@ fn node_persistent_differs(in rc: RaftCluster, i: u64) -> bool {
     let n_off = sw(in rc.nd_log_off, i);
     let s_off = sw(in rc.sy_log_off, i);
     for k in 0..len {
-        let a = ge_log(in rc.log_pool, wrapping_add(n_off, k));
-        let b = ge_log(in rc.sy_pool, wrapping_add(s_off, k));
+        let a = ge_log(in rc.log_pool, n_off +% k);
+        let b = ge_log(in rc.sy_pool, s_off +% k);
         if a.term != b.term || a.cmd != b.cmd {
             return true;
         }
@@ -1772,7 +1953,26 @@ fn node_persistent_differs(in rc: RaftCluster, i: u64) -> bool {
     false
 }
 
-fn sy_copy_from_node(inout rc: RaftCluster, i: u64) {
+fn sy_copy_from_node(
+    inout rc.{
+        log_pool,
+        sy_log_cap,
+        sy_log_len,
+        sy_log_off,
+        sy_pool,
+        sy_snap_index,
+        sy_snap_term,
+        sy_term,
+        sy_voted_for,
+        nd_log_len,
+        nd_log_off,
+        nd_snap_index,
+        nd_snap_term,
+        nd_term,
+        nd_voted_for
+    }: RaftCluster,
+    i: u64
+) {
     let term = sw(in rc.nd_term, i);
     let vf = sw(in rc.nd_voted_for, i);
     let si = sw(in rc.nd_snap_index, i);
@@ -1787,7 +1987,16 @@ fn sy_copy_from_node(inout rc: RaftCluster, i: u64) {
 }
 
 fn sy_copy_from_recovered(
-    inout rc: RaftCluster,
+    inout rc.{
+        sy_log_cap,
+        sy_log_len,
+        sy_log_off,
+        sy_pool,
+        sy_snap_index,
+        sy_snap_term,
+        sy_term,
+        sy_voted_for
+    }: RaftCluster,
     i: u64,
     term: u64,
     voted_for: u64,
@@ -1803,7 +2012,17 @@ fn sy_copy_from_recovered(
 }
 
 fn node_restore_from_slice(
-    inout rc: RaftCluster,
+    inout rc.{
+        log_pool,
+        nd_commit,
+        nd_log_cap,
+        nd_log_len,
+        nd_log_off,
+        nd_snap_index,
+        nd_snap_term,
+        nd_term,
+        nd_voted_for
+    }: RaftCluster,
     i: u64,
     term: u64,
     voted_for: u64,
@@ -1819,7 +2038,19 @@ fn node_restore_from_slice(
     setw(inout rc.nd_commit, i, snap_index);
 }
 
-fn flush_step_events(inout rc: RaftCluster, i: u64, now: u64) {
+fn flush_step_events(
+    inout rc.{
+        checker,
+        step_ev_kind,
+        step_ev_val,
+        log_pool,
+        nd_commit,
+        nd_log_len,
+        nd_log_off
+    }: RaftCluster,
+    i: u64,
+    now: u64
+) {
     let m = rc.step_ev_kind.len();
     for k in 0..m {
         let kind = sw(in rc.step_ev_kind, k);
@@ -1858,12 +2089,12 @@ fn flush_step_events(inout rc: RaftCluster, i: u64, now: u64) {
 
 fn plan_blocked(in rc: RaftCluster, src: u64, dst: u64, now: u64) -> bool {
     let np = rc.part_start.len();
-    let idx_in_w = wrapping_add(wrapping_mul(src, rc.n), dst);
+    let idx_in_w = (src *% rc.n) +% dst;
     for wi in 0..np {
         let st = sw(in rc.part_start, wi);
         if st <= now && now < sw(in rc.part_end, wi) {
-            let pos = wrapping_add(wrapping_mul(wi, rc.part_stride), idx_in_w);
-            if su8(in rc.part_bits, pos) != 0 {
+            let pos = (wi *% rc.part_stride) +% idx_in_w;
+            if su8(in rc.part_bits.as_slice(), pos) != 0 {
                 return true;
             }
         }
@@ -1877,7 +2108,7 @@ fn heap_less(in rc: RaftCluster, a: u64, b: u64) -> bool {
     ta < tb || (ta == tb && sw(in rc.h_pid, a) < sw(in rc.h_pid, b))
 }
 
-fn heap_swap(inout rc: RaftCluster, a: u64, b: u64) {
+fn heap_swap(inout rc.{h_at, h_pid, h_pkt}: RaftCluster, a: u64, b: u64) {
     let ta = sw(in rc.h_at, a);
     let pa = sw(in rc.h_pid, a);
     let ka = sw(in rc.h_pkt, a);
@@ -1901,7 +2132,7 @@ fn heap_push(inout rc: RaftCluster, at: u64, pid: u64, pkt: u64) {
         if i == 0 {
             break;
         }
-        let p = wrapping_sub(i, 1) / 2;
+        let p = (i -% 1) / 2;
         if heap_less(in rc, i, p) {
             heap_swap(inout rc, i, p);
             i = p;
@@ -1913,7 +2144,7 @@ fn heap_push(inout rc: RaftCluster, at: u64, pid: u64, pkt: u64) {
 
 fn heap_pop_pkt(inout rc: RaftCluster) -> u64 {
     let pkt = sw(in rc.h_pkt, 0);
-    let last = wrapping_sub(rc.h_at.len(), 1);
+    let last = rc.h_at.len() -% 1;
     if last == 0 {
         rc.h_at.clear();
         rc.h_pid.clear();
@@ -1931,7 +2162,7 @@ fn heap_pop_pkt(inout rc: RaftCluster) -> u64 {
     rc.h_pkt.truncate(last);
     let mut i: u64 = 0;
     loop {
-        let l = wrapping_add(wrapping_mul(i, 2), 1);
+        let l = (i *% 2) +% 1;
         if l >= last {
             break;
         }
@@ -1996,7 +2227,7 @@ fn route_step_out(inout rc: RaftCluster, now: u64) -> (bool, u64) {
     (has_earliest, earliest)
 }
 
-fn sort_chaos_events(inout rc: RaftCluster) {
+fn sort_chaos_events(inout rc.{ev_kind, ev_node, ev_time}: RaftCluster) {
     let m = rc.ev_time.len();
     for i in 1..m {
         let tk = sw(in rc.ev_time, i);
@@ -2007,7 +2238,7 @@ fn sort_chaos_events(inout rc: RaftCluster) {
             if j == 0 {
                 break;
             }
-            let prev = wrapping_sub(j, 1);
+            let prev = j -% 1;
             let tp = sw(in rc.ev_time, prev);
             let kp = sw(in rc.ev_kind, prev);
             let np = sw(in rc.ev_node, prev);
@@ -2126,22 +2357,22 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
     let initial_members = if cfg.initial_members >= 64 {
         MAX_U64
     } else {
-        wrapping_sub(bit_at(cfg.initial_members), 1)
+        bit_at(cfg.initial_members) -% 1
     };
     let n = cfg.nodes;
     let mut rc = RaftCluster {
-        cfg: cfg,
-        n: n,
+        cfg,
+        n,
         rng: seed ^ SEED_RAFT_XOR,
         next_cmd: 0,
         packet_id: 0,
-        c: c,
-        vote_cand: vote_cand,
-        vote_voter: vote_voter,
-        append_ldr: append_ldr,
-        append_flw: append_flw,
-        snap_ldr: snap_ldr,
-        snap_flw: snap_flw,
+        c,
+        vote_cand,
+        vote_voter,
+        append_ldr,
+        append_flw,
+        snap_ldr,
+        snap_flw,
         sym_req_vote: s_rv,
         sym_vote_req: s_vr,
         sym_grant: s_gr,
@@ -2187,7 +2418,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         part_start: ChunkSeq::new[u64](),
         part_end: ChunkSeq::new[u64](),
         part_bits: ChunkSeq::new[u8](),
-        part_stride: wrapping_mul(n, n),
+        part_stride: n *% n,
         nd_up: ChunkSeq::new[bool](),
         nd_done: ChunkSeq::new[bool](),
         nd_incarnation: ChunkSeq::new[u64](),
@@ -2260,11 +2491,11 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
     };
 
     // ChaosPlan::generate
-    let four_fifths = wrapping_mul(cfg.duration_ns, 4) / 5;
+    let four_fifths = (cfg.duration_ns *% 4) / 5;
     if cfg.crashes {
         let num_c = sm_range(inout rc.rng, 1, 3);
         for _ in 0..num_c {
-            let node = sm_range(inout rc.rng, 0, wrapping_sub(n, 1));
+            let node = sm_range(inout rc.rng, 0, n -% 1);
             let at = sm_range(inout rc.rng, 0, four_fifths);
             let down = sm_range(inout rc.rng, 50000000, 600000000);
             rc.ev_time.push(at);
@@ -2281,7 +2512,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         for _ in 0..num_p {
             let start = sm_range(inout rc.rng, 0, four_fifths);
             let len = sm_range(inout rc.rng, 100000000, 800000000);
-            let p = wrapping_mul(sm_range(inout rc.rng, 15, 60), 10);
+            let p = sm_range(inout rc.rng, 15, 60) *% 10;
             rc.part_start.push(start);
             rc.part_end.push(sat_add(start, len));
             for s in 0..n {
@@ -2298,19 +2529,15 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
     }
     let skew = cfg.max_skew_ppm;
     for _ in 0..n {
-        let drawn = sm_range(inout rc.rng, 0, wrapping_mul(2, skew));
-        let pos_num = wrapping_add(1000000, drawn);
-        let denom = if pos_num > skew {
-            wrapping_sub(pos_num, skew)
-        } else {
-            1
-        };
+        let drawn = sm_range(inout rc.rng, 0, 2 *% skew);
+        let pos_num = 1000000 +% drawn;
+        let denom = if pos_num > skew { pos_num -% skew } else { 1 };
         rc.nd_denom.push(denom);
     }
 
     // Node storage + initial election timers
-    rc.nd_next_index.resize(wrapping_mul(n, n), 0);
-    rc.nd_match_index.resize(wrapping_mul(n, n), 0);
+    rc.nd_next_index.resize(n *% n, 0);
+    rc.nd_match_index.resize(n *% n, 0);
     let init_cap = if cfg.max_log == 0 {
         INIT_LOG_CAP
     } else if cfg.max_log < INIT_LOG_CAP {
@@ -2318,9 +2545,9 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
     } else {
         INIT_LOG_CAP
     };
-    rc.log_pool.resize(wrapping_mul(n, init_cap), RaftEntry { term: 0, cmd: 0 });
+    rc.log_pool.resize(n *% init_cap, RaftEntry { term: 0, cmd: 0 });
     if cfg.durable {
-        rc.sy_pool.resize(wrapping_mul(n, init_cap), RaftEntry { term: 0, cmd: 0 });
+        rc.sy_pool.resize(n *% init_cap, RaftEntry { term: 0, cmd: 0 });
     }
     for i in 0..n {
         rc.nd_up.push(true);
@@ -2340,7 +2567,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         rc.nd_inbox_tail.push(none());
         rc.nd_out_head.push(none());
         rc.nd_out_tail.push(none());
-        rc.nd_log_off.push(wrapping_mul(i, init_cap));
+        rc.nd_log_off.push(i *% init_cap);
         rc.nd_log_len.push(0);
         rc.nd_log_cap.push(init_cap);
         let local = sm_range(inout rc.rng, cfg.election_min_ns, cfg.election_max_ns);
@@ -2352,7 +2579,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
             rc.sy_voted_for.push(none());
             rc.sy_snap_index.push(0);
             rc.sy_snap_term.push(0);
-            rc.sy_log_off.push(wrapping_mul(i, init_cap));
+            rc.sy_log_off.push(i *% init_cap);
             rc.sy_log_len.push(0);
             rc.sy_log_cap.push(init_cap);
         }
@@ -2361,7 +2588,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
 }
 
 fn net_wake_info(in rc: RaftCluster) -> (bool, u64) {
-    if rc.h_at.len() == 0 {
+    if rc.h_at.is_empty() {
         (false, 0)
     } else {
         (true, sw(in rc.h_at, 0))
@@ -2372,7 +2599,7 @@ pub fn raft_step_network(inout rc: RaftCluster, now: u64) -> RaftStepOut {
     rc.woken.clear();
     let mut woken_mask: u64 = 0;
     loop {
-        if rc.h_at.len() == 0 {
+        if rc.h_at.is_empty() {
             break;
         }
         if sw(in rc.h_at, 0) > now {
@@ -2380,7 +2607,7 @@ pub fn raft_step_network(inout rc: RaftCluster, now: u64) -> RaftStepOut {
         }
         let pk = heap_pop_pkt(inout rc);
         let dst = sw(in rc.pkt_dst, pk);
-        if sb(in rc.nd_up, dst) && !sb(in rc.nd_done, dst) {
+        if sb(in rc.nd_up.as_slice(), dst) && !sb(in rc.nd_done.as_slice(), dst) {
             push_node_inbox(inout rc, dst, pk);
             woken_mask = woken_mask | bit_at(dst);
         } else {
@@ -2394,7 +2621,7 @@ pub fn raft_step_network(inout rc: RaftCluster, now: u64) -> RaftStepOut {
     }
     let mut all_done = true;
     for d in 0..rc.n {
-        if !sb(in rc.nd_done, d) {
+        if !sb(in rc.nd_done.as_slice(), d) {
             all_done = false;
             break;
         }
@@ -2415,18 +2642,14 @@ pub fn raft_step_network(inout rc: RaftCluster, now: u64) -> RaftStepOut {
         code: RaftStepCode::Continue,
         arg: 0,
         has_wake: has_due,
-        wake_delay: if has_due {
-            wrapping_sub(earliest, now)
-        } else {
-            0
-        },
+        wake_delay: if has_due { earliest -% now } else { 0 },
         net_wake_has_due: has_due,
         net_wake_earliest: earliest,
         has_violation: rc.checker.has_violation
     }
 }
 
-fn finish_chaos_out(inout rc: RaftCluster, now: u64) -> RaftStepOut {
+fn finish_chaos_out(in rc: RaftCluster, now: u64) -> RaftStepOut {
     let end = rc.cfg.duration_ns;
     let m = rc.ev_time.len();
     if rc.chaos_next < m {
@@ -2436,7 +2659,7 @@ fn finish_chaos_out(inout rc: RaftCluster, now: u64) -> RaftStepOut {
                 code: RaftStepCode::Continue,
                 arg: 0,
                 has_wake: true,
-                wake_delay: wrapping_sub(t, now),
+                wake_delay: t -% now,
                 net_wake_has_due: false,
                 net_wake_earliest: 0,
                 has_violation: rc.checker.has_violation
@@ -2466,11 +2689,11 @@ pub fn raft_step_chaos(inout rc: RaftCluster, now: u64) -> RaftStepOut {
         let node = sw(in rc.ev_node, idx);
         rc.chaos_next = inc(idx);
         if kind == 0 {
-            if sb(in rc.nd_up, node) {
+            if sb(in rc.nd_up.as_slice(), node) {
                 rc.crashes = inc(rc.crashes);
                 node_crash(inout rc, node);
             }
-        } else if !sb(in rc.nd_up, node) {
+        } else if !sb(in rc.nd_up.as_slice(), node) {
             if rc.cfg.durable {
                 rc.chaos_pending_node = node;
                 return RaftStepOut {
@@ -2487,7 +2710,7 @@ pub fn raft_step_chaos(inout rc: RaftCluster, now: u64) -> RaftStepOut {
             rc.woken.push(node);
         }
     }
-    finish_chaos_out(inout rc, now)
+    finish_chaos_out(in rc, now)
 }
 
 pub fn raft_chaos_finish_restart(
@@ -2526,11 +2749,11 @@ pub fn raft_chaos_finish_restart(
         let nd = sw(in rc.ev_node, idx);
         rc.chaos_next = inc(idx);
         if kind == 0 {
-            if sb(in rc.nd_up, nd) {
+            if sb(in rc.nd_up.as_slice(), nd) {
                 rc.crashes = inc(rc.crashes);
                 node_crash(inout rc, nd);
             }
-        } else if !sb(in rc.nd_up, nd) {
+        } else if !sb(in rc.nd_up.as_slice(), nd) {
             if rc.cfg.durable {
                 rc.chaos_pending_node = nd;
                 return RaftStepOut {
@@ -2547,7 +2770,7 @@ pub fn raft_chaos_finish_restart(
             rc.woken.push(nd);
         }
     }
-    finish_chaos_out(inout rc, now)
+    finish_chaos_out(in rc, now)
 }
 
 fn logs_slice_eq_sy(in rc: RaftCluster, i: u64, in s: Slice[RaftEntry]) -> bool {
@@ -2558,7 +2781,7 @@ fn logs_slice_eq_sy(in rc: RaftCluster, i: u64, in s: Slice[RaftEntry]) -> bool 
             Option::Some(v) => v,
             Option::None => RaftEntry { term: 0, cmd: 0 },
         };
-        let b = ge_log(in rc.sy_pool, wrapping_add(off, k));
+        let b = ge_log(in rc.sy_pool, off +% k);
         if a.term != b.term || a.cmd != b.cmd {
             return false;
         }
@@ -2568,7 +2791,7 @@ fn logs_slice_eq_sy(in rc: RaftCluster, i: u64, in s: Slice[RaftEntry]) -> bool 
 
 fn finish_node_step(inout rc: RaftCluster, i: u64, now: u64) -> RaftStepOut {
     let end = rc.cfg.duration_ns;
-    let wake_delay = if sb(in rc.nd_up, i) {
+    let wake_delay = if sb(in rc.nd_up.as_slice(), i) {
         let raw = node_next_wake(in rc, i);
         let clamped = if raw < now {
             now
@@ -2577,9 +2800,9 @@ fn finish_node_step(inout rc: RaftCluster, i: u64, now: u64) -> RaftStepOut {
         } else {
             raw
         };
-        wrapping_sub(clamped, now)
+        (clamped -% now)
     } else {
-        wrapping_sub(end, now)
+        end -% now
     };
     flush_step_events(inout rc, i, now);
     let (net_has, net_earliest) = route_step_out(inout rc, now);
@@ -2588,7 +2811,7 @@ fn finish_node_step(inout rc: RaftCluster, i: u64, now: u64) -> RaftStepOut {
         code: RaftStepCode::Continue,
         arg: 0,
         has_wake: true,
-        wake_delay: wake_delay,
+        wake_delay,
         net_wake_has_due: net_has,
         net_wake_earliest: net_earliest,
         has_violation: rc.checker.has_violation
@@ -2609,7 +2832,7 @@ pub fn raft_step_node(inout rc: RaftCluster, i: u64, now: u64) -> RaftStepOut {
         };
     }
     node_step(inout rc, i, now);
-    if rc.cfg.durable && sb(in rc.nd_up, i) && node_persistent_differs(in rc, i) {
+    if rc.cfg.durable && sb(in rc.nd_up.as_slice(), i) && node_persistent_differs(in rc, i) {
         return RaftStepOut {
             code: RaftStepCode::NeedPersist,
             arg: i,
@@ -2687,13 +2910,35 @@ pub fn mix_fnv(h: u64, v: u64) -> u64 {
     let mut x = h;
     let mut val = v;
     for _ in 0..8 {
-        x = wrapping_mul(x ^ (val & 255), FNV_PRIME);
+        x = (x ^ (val & 255)) *% FNV_PRIME;
         val = val >> 8;
     }
     x
 }
 
-pub fn raft_shutdown_and_digest(inout rc: RaftCluster) -> u64 {
+pub fn raft_shutdown_and_digest(
+    inout rc.{
+        audit_faulted,
+        nd_out_head,
+        nd_out_tail,
+        out_free,
+        out_next,
+        dropped,
+        duplicated,
+        elections,
+        log_pool,
+        n,
+        nd_commit,
+        nd_log_len,
+        nd_log_off,
+        nd_snap_index,
+        nd_term,
+        nd_voted_for,
+        sent,
+        stale_responses,
+        timeouts
+    }: RaftCluster
+) -> u64 {
     for i in 0..rc.n {
         clear_node_outstanding_fault(inout rc, i);
     }
@@ -2707,7 +2952,7 @@ pub fn raft_shutdown_and_digest(inout rc: RaftCluster) -> u64 {
         let off = sw(in rc.nd_log_off, i);
         let len = sw(in rc.nd_log_len, i);
         for k in 0..len {
-            let e = ge_log(in rc.log_pool, wrapping_add(off, k));
+            let e = ge_log(in rc.log_pool, off +% k);
             digest = mix_fnv(digest, e.term);
             digest = mix_fnv(digest, e.cmd);
         }
@@ -2750,9 +2995,9 @@ pub fn raft_node_members(in rc: RaftCluster, i: u64) -> u64 {
 }
 
 pub fn raft_open_sessions(in rc: RaftCluster) -> u64 {
-    let closed = wrapping_add(rc.audit_closed, rc.audit_faulted);
+    let closed = rc.audit_closed +% rc.audit_faulted;
     if rc.audit_opened >= closed {
-        wrapping_sub(rc.audit_opened, closed)
+        rc.audit_opened -% closed
     } else {
         0
     }

@@ -2,38 +2,40 @@
 use @vesper/check-data::util::{add, inc, u64_at};
 use @vesper/place-ir::codes::{Term};
 use self::ir::{Ir, pattern_end};
+use self::lower::{WorkBuffers, checkout, recycle};
 
 const NO_BLOCK: u64 = 18446744073709551615;
 
 // Reachable blocks from 0 in a topological order (`topological`), or in
 // reverse postorder when the graph is cyclic; the second result is false
 // then.
-pub fn topological(in ir: Ir, fn_index: u64) -> (ChunkSeq[u64], bool) {
+pub fn topological(
+    in ir: Ir,
+    fn_index: u64,
+    inout work.{bytes, words}: WorkBuffers
+) -> (ChunkSeq[u64], bool) {
     let row = ir.program.function(fn_index);
     let n = row.bc;
-    let mut state = ChunkSeq::new[u8]();
-    state.reserve(n);
-    for i in 0..n {
-        state.push(0);
-    }
     let mut post = ChunkSeq::new[u64]();
-    post.reserve(n);
-    let mut acyclic = true;
-    let mut stack_blocks = ChunkSeq::new[u64]();
-    stack_blocks.reserve(n);
-    let mut stack_succ = ChunkSeq::new[u64]();
-    stack_succ.reserve(n);
     if n == 0 {
         return (post, false);
     }
+    post.reserve(n);
+    let mut state = checkout(inout work.bytes);
+    state.resize(n, 0);
+    let mut acyclic = true;
+    let mut stack_blocks = checkout(inout work.words);
+    stack_blocks.reserve(n);
+    let mut stack_succ = checkout(inout work.words);
+    stack_succ.reserve(n);
     stack_blocks.push(0);
     stack_succ.push(0);
     let ok = state.try_set(0, 1);
     loop {
-        if stack_blocks.len() == 0 {
+        if stack_blocks.is_empty() {
             break;
         }
-        let top = wrapping_sub(stack_blocks.len(), 1);
+        let top = stack_blocks.len() -% 1;
         let block = u64_at(in stack_blocks, top);
         let i = u64_at(in stack_succ, top);
         stack_blocks.truncate(top);
@@ -63,17 +65,17 @@ pub fn topological(in ir: Ir, fn_index: u64) -> (ChunkSeq[u64], bool) {
             post.push(block);
         }
     }
-    let mut order = ChunkSeq::new[u64]();
-    order.reserve(post.len());
-    let mut remaining = post.len();
-    loop {
-        if remaining == 0 {
-            break;
-        }
-        remaining = wrapping_sub(remaining, 1);
-        order.push(u64_at(in post, remaining));
+    recycle(inout work.bytes, sink state);
+    recycle(inout work.words, sink stack_succ);
+    recycle(inout work.words, sink stack_blocks);
+    for left in 0..(post.len() / 2) {
+        let right = post.len() -% inc(left);
+        let earlier = u64_at(in post, left);
+        let later = u64_at(in post, right);
+        let _ = post.try_set(left, later);
+        let _ = post.try_set(right, earlier);
     }
-    (order, acyclic)
+    (post, acyclic)
 }
 
 // The reachable block graph of a cyclic body: reverse postorder, immediate
@@ -90,12 +92,13 @@ pub struct Cfg {
 pub fn cfg_of(
     in ir: Ir,
     fn_index: u64,
-    in order: ChunkSeq[u64],
-    in resume_targets: ChunkSeq[u64]
+    sink order: ChunkSeq[u64],
+    in resume_targets: ChunkSeq[u64],
+    inout work.{words}: WorkBuffers
 ) -> Cfg {
     let row = ir.program.function(fn_index);
     let n = row.bc;
-    let mut pos = ChunkSeq::new[u64]();
+    let mut pos = checkout(inout work.words);
     pos.reserve(n);
     let mut idom = ChunkSeq::new[u64]();
     idom.reserve(n);
@@ -109,9 +112,9 @@ pub fn cfg_of(
     for rank in 0..order.len() {
         let ok = pos.try_set(u64_at(in order, rank), rank);
     }
-    let mut edge_src = ChunkSeq::new[u64]();
+    let mut edge_src = checkout(inout work.words);
     edge_src.reserve(n);
-    let mut edge_dst = ChunkSeq::new[u64]();
+    let mut edge_dst = checkout(inout work.words);
     edge_dst.reserve(n);
     for rank in 0..order.len() {
         let block = u64_at(in order, rank);
@@ -164,7 +167,10 @@ pub fn cfg_of(
             }
         }
     }
-    Cfg { order: copy_u64s(in order), idom: idom, header: header }
+    recycle(inout work.words, sink edge_dst);
+    recycle(inout work.words, sink edge_src);
+    recycle(inout work.words, sink pos);
+    Cfg { order, idom, header }
 }
 
 // Reverse reachability for handler loops. An exit that resumes the
@@ -181,7 +187,7 @@ pub fn reaches_header(in ir: Ir, fn_index: u64, in cfg: Cfg, header: u64) -> Chu
         }
         changed = false;
         for i in 0..cfg.order.len() {
-            let block = u64_at(in cfg.order, wrapping_sub(cfg.order.len(), inc(i)));
+            let block = u64_at(in cfg.order, cfg.order.len() -% inc(i));
             if reaches.try_get(block).unwrap_or(0) != 0 {
                 continue;
             }
@@ -234,15 +240,6 @@ fn intersect(in idom: ChunkSeq[u64], in pos: ChunkSeq[u64], lhs: u64, rhs: u64) 
         }
     }
     finger_a
-}
-
-fn copy_u64s(in src: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let mut r#out = ChunkSeq::new[u64]();
-    r#out.reserve(src.len());
-    for i in 0..src.len() {
-        r#out.push(u64_at(in src, i));
-    }
-    r#out
 }
 
 // The successor count of block `block_index` (and its first operand index).

@@ -10,26 +10,41 @@ pub struct Encoder {
 pub fn new_encoder(limit: u64) -> Encoder {
     Encoder {
         r#out: ChunkSeq::new[u8](),
-        limit: limit,
+        limit,
     }
 }
 
-pub fn put_bytes(inout encoder: Encoder, in data: Slice[u8]) eff [Fail[VsysError]] {
-    let n = data.len();
+const LENGTH_BYTES: u64 = 4;
+const BYTE_BITS: u32 = 8;
+const U16_BYTES: u64 = 2;
+const COUNT_BYTES: u64 = 8;
+const U128_BYTES: u64 = 16;
+const DECIMAL_RADIX: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_MINUS: u8 = 45;
+
+fn put_length(inout encoder.{r#out, limit}: Encoder, n: u64) eff [Fail[VsysError]] {
     let max_u32: u64 = 4294967295;
     if n > max_u32 {
         return fail_vsys(err_limit(), 0, 0, E_CANONICAL_FIELD);
     }
-    let out_len = encoder.r#out.len();
-    let needed = wrapping_add(4, n);
-    if wrapping_add(out_len, needed) > encoder.limit {
+    let needed = LENGTH_BYTES +% n;
+    if encoder.r#out.len() +% needed > encoder.limit {
         return fail_vsys(err_limit(), 0, 0, E_CANONICAL_BUDGET);
     }
-    let len32 = wrapping_u32(n);
-    encoder.r#out.push(wrapping_u8(len32 & 255));
-    encoder.r#out.push(wrapping_u8(wrapping_shr_u32(len32, 8) & 255));
-    encoder.r#out.push(wrapping_u8(wrapping_shr_u32(len32, 16) & 255));
-    encoder.r#out.push(wrapping_u8(wrapping_shr_u32(len32, 24) & 255));
+    put_little_endian(inout encoder, n, LENGTH_BYTES);
+}
+
+fn put_little_endian(inout encoder.{r#out}: Encoder, value: u64, width: u64) {
+    let mut rest = value;
+    for _ in 0..width {
+        encoder.r#out.push(wrapping_u8(rest));
+        rest = wrapping_shr_u64(rest, BYTE_BITS);
+    }
+}
+
+pub fn put_bytes(inout encoder: Encoder, in data: Slice[u8]) eff [Fail[VsysError]] {
+    put_length(inout encoder, data.len());
     encoder.r#out.extend(in data);
 }
 
@@ -38,33 +53,18 @@ pub fn put_str(inout encoder: Encoder, in text: Str) eff [Fail[VsysError]] {
 }
 
 pub fn put_u16(inout encoder: Encoder, value: u16) eff [Fail[VsysError]] {
-    let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](2);
-    buf.push(wrapping_u8(value & 255));
-    buf.push(wrapping_u8(wrapping_shr_u16(value, 8) & 255));
-    put_bytes(inout encoder, in buf.as_slice());
+    put_length(inout encoder, U16_BYTES);
+    put_little_endian(inout encoder, widen_u64(value), U16_BYTES);
 }
 
 pub fn put_count(inout encoder: Encoder, count: u64) eff [Fail[VsysError]] {
-    let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](8);
-    let mut rest = count;
-    for i in 0..8 {
-        buf.push(wrapping_u8(rest & 255));
-        rest = wrapping_shr_u64(rest, 8);
-    }
-    put_bytes(inout encoder, in buf.as_slice());
+    put_length(inout encoder, COUNT_BYTES);
+    put_little_endian(inout encoder, count, COUNT_BYTES);
 }
 
 pub fn put_u128_u64(inout encoder: Encoder, value: u64) eff [Fail[VsysError]] {
-    let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
-    let mut rest = value;
-    for i in 0..8 {
-        buf.push(wrapping_u8(rest & 255));
-        rest = wrapping_shr_u64(rest, 8);
-    }
-    for i in 0..8 {
-        buf.push(0);
-    }
-    put_bytes(inout encoder, in buf.as_slice());
+    put_length(inout encoder, U128_BYTES);
+    put_little_endian(inout encoder, value, U128_BYTES);
 }
 
 pub fn put_decimal_const(
@@ -72,32 +72,21 @@ pub fn put_decimal_const(
     negative: bool,
     magnitude: u64
 ) eff [Fail[VsysError]] {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if magnitude == 0 {
-        text.push(48);
-        return put_bytes(inout encoder, in text.as_slice());
+    // Count first so the limit is checked before writing any digits.
+    let mut divisor: u64 = 1;
+    let mut digits: u64 = 1;
+    while divisor <= magnitude / DECIMAL_RADIX {
+        divisor = divisor *% DECIMAL_RADIX;
+        digits = digits +% 1;
     }
-    let mut rest = magnitude;
-    let mut reversed: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    loop {
-        if rest == 0 {
-            break;
-        }
-        let digit = rest % 10;
-        reversed.push(wrapping_add(wrapping_u8(digit), 48));
-        rest = rest / 10;
+    let signed = negative && magnitude != 0;
+    put_length(inout encoder, if signed { digits +% 1 } else { digits });
+    if signed {
+        encoder.r#out.push(ASCII_MINUS);
     }
-    if negative {
-        text.push(45);
+    while divisor != 0 {
+        let digit = magnitude / divisor % DECIMAL_RADIX;
+        encoder.r#out.push(ASCII_ZERO +% wrapping_u8(digit));
+        divisor = divisor / DECIMAL_RADIX;
     }
-    let mut pos = reversed.len();
-    loop {
-        if pos == 0 {
-            break;
-        }
-        pos = wrapping_sub(pos, 1);
-        let digit_char = reversed.try_get(pos).unwrap_or(48);
-        text.push(digit_char);
-    }
-    put_bytes(inout encoder, in text.as_slice());
 }

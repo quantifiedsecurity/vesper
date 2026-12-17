@@ -25,11 +25,16 @@ pub fn refuted_status(status: u64) -> bool {
 }
 
 pub fn located_failure(status: u64) -> bool {
-    refuted_status(status) || status == WEAK_CALLEE || status == WEAK_INVARIANT
+    refuted_status(status)
+        || status == WEAK_CALLEE
+        || status == WEAK_INVARIANT
+        || status == UNSUPPORTED_REGION_SEQUENCE
 }
 
 pub fn diagnostic_code(status: u64) -> Str {
-    if status == INVARIANT_REFUTED {
+    if status == UNSUPPORTED_REGION_SEQUENCE {
+        "E0719"
+    } else if status == INVARIANT_REFUTED {
         "E0702"
     } else if status == DECREASES_REFUTED {
         "E0703"
@@ -39,7 +44,9 @@ pub fn diagnostic_code(status: u64) -> Str {
 }
 
 pub fn diagnostic_message(status: u64) -> Str {
-    if status == WEAK_CALLEE {
+    if status == UNSUPPORTED_REGION_SEQUENCE {
+        "RegionSeq storage and capacity faults require a storage proof"
+    } else if status == WEAK_CALLEE {
         "callee contract admits a result that violates the caller postcondition"
     } else if status == WEAK_INVARIANT {
         "loop invariant admits a result that violates the postcondition"
@@ -58,9 +65,12 @@ pub const WEAK_INVARIANT: u64 = 9;
 pub const UNCERTIFIED: u64 = 10;
 // An internal result for checked logic definitions that created no obligations.
 pub const DEFINITIONS_ONLY: u64 = 11;
+pub const UNSUPPORTED_REGION_SEQUENCE: u64 = 12;
 
 pub fn status_label(status: u64) -> Str {
-    if status == VERIFIED {
+    if status == UNSUPPORTED_REGION_SEQUENCE {
+        "unsupported"
+    } else if status == VERIFIED {
         "verified"
     } else if status == UNCERTIFIED || status == DEFINITIONS_ONLY {
         "uncertified"
@@ -90,12 +100,12 @@ fn copy(in xs: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // Prune the validated graph to the two dependency cones of a split goal.
 // Repeated atoms keep one ID even when they occur in both cones.
 fn conjunct_goal(
-    in tags: ChunkSeq[u64],
-    in a: ChunkSeq[u64],
-    in b: ChunkSeq[u64],
+    in tags: Slice[u64],
+    in a: Slice[u64],
+    in b: Slice[u64],
     pre: u64,
     conjunct: u64,
-    in guards: ChunkSeq[u64]
+    in guards: Slice[u64]
 ) -> Formula {
     let mut used = ChunkSeq::new[bool]();
     used.resize(tags.len(), false);
@@ -106,7 +116,7 @@ fn conjunct_goal(
     }
     let mut node = tags.len();
     while node > 0 {
-        node = wrapping_sub(node, 1);
+        node = node -% 1;
         if !used.try_get(node).unwrap_or(false) {
             continue;
         }
@@ -166,9 +176,9 @@ struct Split {
 // Descend only through the consequent of an implication. Each antecedent
 // becomes a premise of both child obligations.
 fn split_at(
-    in tags: ChunkSeq[u64],
-    in a: ChunkSeq[u64],
-    in b: ChunkSeq[u64],
+    in tags: Slice[u64],
+    in a: Slice[u64],
+    in b: Slice[u64],
     correctness: u64
 ) -> Option[Split] {
     let mut guards = ChunkSeq::new[u64]();
@@ -183,7 +193,7 @@ fn split_at(
     Option::Some(Split {
         left: a.try_get(node).unwrap_or(0),
         right: b.try_get(node).unwrap_or(0),
-        guards: guards
+        guards
     })
 }
 
@@ -201,9 +211,9 @@ fn resolve_goal(
 ) -> u64 {
     let split = if depth > 0
         && budget >= CONJUNCT_COUNT
-        && tags.len() <= wrapping_add(MAX_SPLIT_NODES, CONTRACT_WRAPPER_NODES)
+        && tags.len() <= (MAX_SPLIT_NODES +% CONTRACT_WRAPPER_NODES)
     {
-        split_at(in tags, in a, in b, b.try_get(root).unwrap_or(0))
+        split_at(in tags.as_slice(), in a.as_slice(), in b.as_slice(), b.try_get(root).unwrap_or(0))
     } else {
         Option::None
     };
@@ -225,9 +235,16 @@ fn resolve_goal(
     }
     let pre = a.try_get(root).unwrap_or(0);
     let child_budget = budget / CONJUNCT_COUNT;
-    let child_depth = wrapping_sub(depth, 1);
-    let first = conjunct_goal(in tags, in a, in b, pre, plan.left, in plan.guards);
-    let first_root = wrapping_sub(first.tags.len(), 1);
+    let child_depth = depth -% 1;
+    let first = conjunct_goal(
+        in tags.as_slice(),
+        in a.as_slice(),
+        in b.as_slice(),
+        pre,
+        plan.left,
+        in plan.guards.as_slice()
+    );
+    let first_root = first.tags.len() -% 1;
     let first_status = resolve_goal(
         in first.tags,
         in first.a,
@@ -240,8 +257,15 @@ fn resolve_goal(
     if first_status == COUNTEREXAMPLE {
         return COUNTEREXAMPLE;
     }
-    let second = conjunct_goal(in tags, in a, in b, pre, plan.right, in plan.guards);
-    let second_root = wrapping_sub(second.tags.len(), 1);
+    let second = conjunct_goal(
+        in tags.as_slice(),
+        in a.as_slice(),
+        in b.as_slice(),
+        pre,
+        plan.right,
+        in plan.guards.as_slice()
+    );
+    let second_root = second.tags.len() -% 1;
     let second_status = resolve_goal(
         in second.tags,
         in second.a,

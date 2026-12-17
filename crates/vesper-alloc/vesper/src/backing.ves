@@ -13,14 +13,14 @@ pub fn chunk_at(in b: Book, i: u64) -> Chunk {
     }
 }
 
-fn set_chunk(inout b: Book, i: u64, c: Chunk) {
+fn set_chunk(inout b.{chunks}: Book, i: u64, c: Chunk) {
     cset(inout b, i, ChunkWord::Base, c.base);
     cset(inout b, i, ChunkWord::Cap, c.cap);
     cset(inout b, i, ChunkWord::Align, c.align);
     cset(inout b, i, ChunkWord::Cursor, c.cursor);
 }
 
-pub fn push_chunk(inout b: Book, c: Chunk) {
+pub fn push_chunk(inout b.{chunks, nchunks}: Book, c: Chunk) {
     b.chunks.push(c.base);
     b.chunks.push(c.cap);
     b.chunks.push(c.align);
@@ -28,8 +28,8 @@ pub fn push_chunk(inout b: Book, c: Chunk) {
     b.nchunks = inc(b.nchunks);
 }
 
-fn truncate_chunks(inout b: Book, n: u64) {
-    b.chunks.truncate(wrapping_mul(n, CHUNK_WORDS));
+fn truncate_chunks(inout b.{chunks, nchunks}: Book, n: u64) {
+    b.chunks.truncate(n *% CHUNK_WORDS);
     b.nchunks = n;
 }
 
@@ -37,7 +37,7 @@ pub fn cursor_of(in b: Book, i: u64) -> u64 {
     cget(in b, i, ChunkWord::Cursor)
 }
 
-pub fn set_cursor(inout b: Book, i: u64, cursor: u64) {
+pub fn set_cursor(inout b.{chunks, nchunks}: Book, i: u64, cursor: u64) {
     if i < b.nchunks {
         cset(inout b, i, ChunkWord::Cursor, cursor);
     }
@@ -66,7 +66,7 @@ pub fn slot_at(in b: Book, i: u64) -> Slot {
     }
 }
 
-pub fn set_slot(inout b: Book, i: u64, s: Slot) {
+pub fn set_slot(inout b.{finalize_end, slots}: Book, i: u64, s: Slot) {
     if s.edrop != 0 {
         b.finalize_end = max(b.finalize_end, inc(i));
     }
@@ -85,7 +85,7 @@ pub fn set_slot(inout b: Book, i: u64, s: Slot) {
     sset(inout b, i, SlotWord::Edrop, s.edrop);
 }
 
-pub fn truncate_slots(inout b: Book, n: u64) {
+pub fn truncate_slots(inout b.{finalize_end, nslots}: Book, n: u64) {
     // Slot words hold no owned values. push_slot reinitializes a reused
     // record before advancing nslots, the bound for every handle lookup.
     b.nslots = n;
@@ -103,7 +103,7 @@ pub fn check_align(in b: Book, align: u64) -> Option[Fault] {
         return Option::Some(Fault::InvalidAlignment(align));
     }
     if align > b.cfg.max_align {
-        return Option::Some(Fault::AlignmentTooLarge { align: align, max: b.cfg.max_align });
+        return Option::Some(Fault::AlignmentTooLarge { align, max: b.cfg.max_align });
     }
     Option::None
 }
@@ -114,17 +114,17 @@ pub fn fit(c: Chunk, size: u64, align: u64) -> u64 {
     if add_overflows(c.base, c.cursor) {
         return MAX_U64;
     }
-    let at = wrapping_add(c.base, c.cursor);
+    let at = c.base +% c.cursor;
     if add_overflows(at, dec(align)) {
         return MAX_U64;
     }
-    let bumped = wrapping_add(at, dec(align));
+    let bumped = at +% dec(align);
     let aligned = bumped & ~dec(align);
-    let start = wrapping_sub(aligned, c.base);
+    let start = aligned -% c.base;
     if add_overflows(start, size) {
         return MAX_U64;
     }
-    if wrapping_add(start, size) <= c.cap {
+    if (start +% size) <= c.cap {
         start
     } else {
         MAX_U64
@@ -133,12 +133,12 @@ pub fn fit(c: Chunk, size: u64, align: u64) -> u64 {
 
 pub fn commit_placement(inout b: Book, chunk: u64, start: u64, size: u64) -> Place {
     let prior = cursor_of(in b, chunk);
-    set_cursor(inout b, chunk, wrapping_add(start, size));
-    Place::At { chunk: chunk, prior: prior, start: start }
+    set_cursor(inout b, chunk, start +% size);
+    Place::At { chunk, prior, start }
 }
 
-pub fn queue_release(inout b: Book, c: Chunk) {
-    b.reserved = wrapping_sub(b.reserved, c.cap);
+pub fn queue_release(inout b.{pending, reserved}: Book, c: Chunk) {
+    b.reserved = b.reserved -% c.cap;
     b.pending.push(Action::Release { base: c.base, cap: c.cap, align: c.align });
 }
 
@@ -152,10 +152,10 @@ pub fn release_chunks(inout b: Book, from: u64, to: u64) {
         queue_release(inout b, c);
     }
     let n = b.nchunks;
-    let gap = wrapping_sub(to, from);
+    let gap = to -% from;
     for i in to..n {
         let c = chunk_at(in b, i);
-        set_chunk(inout b, wrapping_sub(i, gap), c);
+        set_chunk(inout b, i -% gap, c);
     }
-    truncate_chunks(inout b, wrapping_sub(n, gap));
+    truncate_chunks(inout b, n -% gap);
 }

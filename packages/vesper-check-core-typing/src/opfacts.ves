@@ -22,7 +22,7 @@
 // at most 64 bits of magnitude are exact here (sign and magnitude); a
 // larger one is `big` (only its sign is kept) and gives no fact.
 
-use @vesper/check-data::util::{add, copy_seq, n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, copy_seq, n32, u32_at, u64_at, w, take_vector, return_vector};
 use @vesper/check-data::types::{TyKind};
 use self::exprs::{Arm, Arg, Ck, Ex, Stmt, put, put_u64};
 use self::relations::{lit_of};
@@ -205,7 +205,7 @@ pub struct OpFacts {
     ranges_ready: bool,
 }
 
-fn call_range_rows_clone(in rows: ChunkSeq[CallRange]) -> ChunkSeq[CallRange] {
+fn call_range_rows_clone(in rows: Slice[CallRange]) -> ChunkSeq[CallRange] {
     let mut copy = ChunkSeq::with_capacity[CallRange](rows.len());
     for i in 0..rows.len() {
         match rows.try_get(i) {
@@ -227,7 +227,7 @@ pub fn facts_clone_in_heap(in f: OpFacts) -> OpFacts {
         overflow: copy_seq[u64](in f.overflow),
         current: f.current,
         stale: f.stale,
-        ranges: call_range_rows_clone(in f.ranges),
+        ranges: call_range_rows_clone(in f.ranges.as_slice()),
         ranges_ready: f.ranges_ready
     }
 }
@@ -249,23 +249,23 @@ pub fn facts_new() -> OpFacts {
 }
 
 // The checker bound pattern `pat` at `ty`.
-pub fn note_pattern(inout facts: OpFacts, pat: u32, ty: u32) {
+pub fn note_pattern(inout facts.{pat_types}: OpFacts, pat: u32, ty: u32) {
     if pat == NONE32 {
         return;
     }
     for i in facts.pat_types.len()..add(w(pat), 1) {
         facts.pat_types.push(0);
     }
-    let _ok = facts.pat_types.try_set(w(pat), wrapping_add(ty, 1));
+    let _ok = facts.pat_types.try_set(w(pat), ty +% 1);
 }
 
 // The function `name` has body `body` (for `const` initializers).
-pub fn note_body(inout facts: OpFacts, name: u32, body: u32) {
+pub fn note_body(inout facts.{body_ids, body_names}: OpFacts, name: u32, body: u32) {
     facts.body_names.push(name);
     facts.body_ids.push(body);
 }
 
-fn mark(inout facts: OpFacts, start: u64, end: u64, kind: u64, datum: u64) {
+fn mark(inout facts.{marks}: OpFacts, start: u64, end: u64, kind: u64, datum: u64) {
     facts.marks.push(start);
     facts.marks.push(end);
     facts.marks.push(kind);
@@ -274,19 +274,19 @@ fn mark(inout facts: OpFacts, start: u64, end: u64, kind: u64, datum: u64) {
 
 // The operation at (start, end) may raise `Fail[RuntimeError]` whatever
 // the facts.
-pub fn mark_partial(inout facts: OpFacts, start: u64, end: u64) {
+pub fn mark_partial(inout facts.{marks}: OpFacts, start: u64, end: u64) {
     mark(inout facts, start, end, MARK_PARTIAL, 0);
 }
 
 // The operation at (start, end) may raise `Fail[ArithOverflow]` whatever
 // the facts.
-pub fn mark_overflow(inout facts: OpFacts, start: u64, end: u64) {
+pub fn mark_overflow(inout facts.{marks}: OpFacts, start: u64, end: u64) {
     mark(inout facts, start, end, MARK_OVERFLOW, 0);
 }
 
 // `narrow_k(x)` of an integer `x` at (start, end), to the kind `to`: it may
 // overflow unless the operand's bounds fit `to`.
-pub fn mark_narrow(inout facts: OpFacts, start: u64, end: u64, to: u32) {
+pub fn mark_narrow(inout facts.{marks}: OpFacts, start: u64, end: u64, to: u32) {
     mark(inout facts, start, end, MARK_NARROW, w(to));
 }
 
@@ -294,7 +294,7 @@ pub fn mark_narrow(inout facts: OpFacts, start: u64, end: u64, to: u32) {
 fn mark_at(in facts: OpFacts, start: u64, end: u64, inout datum: u64) -> u64 {
     let count = facts.marks.len() / MARK_WIDTH;
     for i in 0..count {
-        let row = wrapping_mul(i, MARK_WIDTH);
+        let row = i *% MARK_WIDTH;
         if u64_at(in facts.marks, add(row, MARK_START)) == start
             && u64_at(in facts.marks, add(row, MARK_END)) == end
         {
@@ -307,7 +307,7 @@ fn mark_at(in facts: OpFacts, start: u64, end: u64, inout datum: u64) -> u64 {
 
 // A check of `body` starts: the checker's marks and binding types are its
 // own.
-pub fn begin_run(inout facts: OpFacts, body: u32) {
+pub fn begin_run(inout facts.{current, marks, stale}: OpFacts, body: u32) {
     facts.marks.truncate(0);
     facts.current = body;
     facts.stale = false;
@@ -321,9 +321,9 @@ fn has_span(in spans: ChunkSeq[u64], start: u64, end: u64) -> bool {
         if lo >= hi {
             break;
         }
-        let mid = add(lo, wrapping_sub(hi, lo) / 2);
-        let s = u64_at(in spans, wrapping_mul(mid, 2));
-        let t = u64_at(in spans, add(wrapping_mul(mid, 2), 1));
+        let mid = add(lo, (hi -% lo) / 2);
+        let s = u64_at(in spans, mid *% 2);
+        let t = u64_at(in spans, add(mid *% 2, 1));
         if s == start && t == end {
             return true;
         }
@@ -340,7 +340,12 @@ fn has_span(in spans: ChunkSeq[u64], start: u64, end: u64) -> bool {
 // raise `Fail[RuntimeError]` (`partial`) or `Fail[ArithOverflow]`, by the
 // last walk of this body. Before a walk of it the answer is no, and the
 // run is checked again once its walk is done (`finish_run`).
-pub fn op_fails(inout facts: OpFacts, start: u64, end: u64, partial: bool) -> bool {
+pub fn op_fails(
+    inout facts.{stale, body, current, overflow, partial}: OpFacts,
+    start: u64,
+    end: u64,
+    partial: bool
+) -> bool {
     if facts.body != facts.current {
         facts.stale = true;
         return false;
@@ -368,10 +373,10 @@ pub fn finish_run(inout ck: Ck, body: u32, params: u32) -> bool {
 
 // Whether a failing operation of the last walk is unhandled at the top of
 // the function (`failure_pending`).
-pub fn failures_pending(inout ck: Ck) -> bool {
+pub fn failures_pending(in ck: Ck) -> bool {
     let partial = copy_spans(in ck.facts.partial);
     let overflow = copy_spans(in ck.facts.overflow);
-    failure_pending(inout ck, in partial, true) || failure_pending(inout ck, in overflow, false)
+    failure_pending(in ck, in partial, true) || failure_pending(in ck, in overflow, false)
 }
 
 // The `P start end` and `O start end` rows of the body's failing
@@ -392,9 +397,9 @@ pub fn write_ops(inout ck: Ck) {
             } else {
                 put(inout ck.r#out, "O ");
             }
-            put_u64(inout ck.r#out, u64_at(in rows, wrapping_mul(i, 2)));
+            put_u64(inout ck.r#out, u64_at(in rows, i *% 2));
             ck.r#out.push(32);
-            put_u64(inout ck.r#out, u64_at(in rows, add(wrapping_mul(i, 2), 1)));
+            put_u64(inout ck.r#out, u64_at(in rows, add(i *% 2, 1)));
             ck.r#out.push(10);
         }
     }
@@ -411,6 +416,7 @@ fn copy_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // ----- values ----------------------------------------------------------------
 
 struct Fw {
+    buffers: ChunkSeq[ChunkSeq[u32]],
     env: ChunkSeq[FB],
     marks: ChunkSeq[u64],
     frames: ChunkSeq[Fr],
@@ -535,17 +541,43 @@ pub fn spells(in ck: Ck, sym: u32, in text: Str) -> bool {
     ck.ctx.names.spells(sym, in text.as_bytes())
 }
 
-// The root of a place (`Place::from_expr`): a name, or a field path of
-// one. NONE32 for any other expression.
-pub fn place_root(in ck: Ck, id: u32) -> u32 {
-    let e = ck.ex(id);
-    if e.kind == E_NAME {
-        return e.x;
-    }
-    if e.kind == E_FIELD {
-        return place_root(in ck, e.x);
+// Find the name expression under a field chain. Ownership checks can
+// additionally follow indices, which Place::from_expr must reject.
+// A bounded walk over borrowed rows needs neither a path nor an Option
+// record per link, even for long chains or malformed expression IDs.
+pub fn place_base(in ck: Ck, id: u32, indexed: bool) -> u32 {
+    let rows = ck.exs.as_slice();
+    let mut at = id;
+    for _ in 0..rows.len() {
+        let i = w(at);
+        if i >= rows.len() {
+            return NONE32;
+        }
+        let mut next = NONE32;
+        for e in rows[i..(i +% 1)] {
+            if e.kind == E_NAME {
+                return at;
+            }
+            if e.kind == E_FIELD || (indexed && e.kind == E_INDEX) {
+                next = e.x;
+            }
+        }
+        if next == NONE32 {
+            return NONE32;
+        }
+        at = next;
     }
     NONE32
+}
+
+// The root binding of a place (`Place::from_expr`), or NONE32.
+pub fn place_root(in ck: Ck, id: u32) -> u32 {
+    let base = place_base(in ck, id, false);
+    if base == NONE32 {
+        NONE32
+    } else {
+        ck.ex_x(base)
+    }
 }
 
 fn name_contains(in ck: Ck, sym: u32, in part: Str) -> bool {
@@ -554,14 +586,14 @@ fn name_contains(in ck: Ck, sym: u32, in part: Str) -> bool {
     if n < b.len() {
         return false;
     }
-    for start in 0..wrapping_add(wrapping_sub(n, b.len()), 1) {
+    for start in 0..((n -% b.len()) +% 1) {
         let mut same = true;
         for i in 0..b.len() {
             let c = match b.try_get(i) {
                 Option::Some(v) => v,
                 Option::None => 0,
             };
-            if ck.ctx.names.byte(sym, wrapping_add(start, i)) != c {
+            if ck.ctx.names.byte(sym, start +% i) != c {
                 same = false;
                 break;
             }
@@ -581,8 +613,8 @@ fn is_const_function(in ck: Ck, sym: u32) -> bool {
 
 // ----- environment -----------------------------------------------------------
 
-fn fresh_mutation(inout fw: Fw) -> u64 {
-    fw.next_mutation = wrapping_add(fw.next_mutation, 1);
+fn fresh_mutation(inout fw.{next_mutation}: Fw) -> u64 {
+    fw.next_mutation = fw.next_mutation +% 1;
     fw.next_mutation
 }
 
@@ -592,7 +624,7 @@ fn lookup(in fw: Fw, name: u32) -> u64 {
         if i == 0 {
             return NONE64;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match fw.env.try_get(i) {
             Option::Some(b) => {
                 if b.name == name {
@@ -612,18 +644,18 @@ fn binding(in fw: Fw, i: u64) -> Option[FB] {
     fw.env.try_get(i)
 }
 
-fn put_binding(inout fw: Fw, i: u64, b: FB) {
+fn put_binding(inout fw.{env}: Fw, i: u64, b: FB) {
     let _ok = fw.env.try_set(i, b);
 }
 
-fn bind_name(inout fw: Fw, name: u32, pass: u8, ty: u32) {
-    fw.next_id = wrapping_add(fw.next_id, 1);
+fn bind_name(inout fw.{env, next_id, next_mutation}: Fw, name: u32, pass: u8, ty: u32) {
+    fw.next_id = fw.next_id +% 1;
     let mutation = fresh_mutation(inout fw);
     fw.env.push(FB {
-        name: name,
+        name,
         id: fw.next_id,
-        pass: pass,
-        ty: ty,
+        pass,
+        ty,
         has_int: false,
         int: v_zero(),
         nonzero: false,
@@ -632,7 +664,7 @@ fn bind_name(inout fw: Fw, name: u32, pass: u8, ty: u32) {
         hi: v_zero(),
         at: 0,
         looped: false,
-        mutation: mutation
+        mutation
     });
 }
 
@@ -651,24 +683,24 @@ fn forget(inout fw: Fw, i: u64) {
     }
 }
 
-fn push_scope(inout fw: Fw) {
+fn push_scope(inout fw.{marks, env}: Fw) {
     fw.marks.push(fw.env.len());
 }
 
-fn pop_scope(inout fw: Fw) {
+fn pop_scope(inout fw.{env, marks}: Fw) {
     match fw.marks.pop() {
         Option::Some(n) => fw.env.truncate(n),
         Option::None => {},
     }
 }
 
-fn take_env(inout fw: Fw) -> ChunkSeq[FB] {
+fn take_env(inout fw.{env}: Fw) -> ChunkSeq[FB] {
     let mut r#out = ChunkSeq::new[FB]();
     swap(inout r#out, inout fw.env);
     r#out
 }
 
-fn set_env(inout fw: Fw, sink env: ChunkSeq[FB]) {
+fn set_env(inout fw.{env}: Fw, sink env: ChunkSeq[FB]) {
     let mut e = env;
     swap(inout e, inout fw.env);
 }
@@ -729,27 +761,27 @@ fn wrapping_fact(k: K, op: u32, a: V, b: V) -> OptV {
     if k.bits == 0 || k.bits > WORD_BITS || a.big || b.big {
         return no_v();
     }
-    let pa = if a.neg { wrapping_sub(0, a.mag) } else { a.mag };
-    let pb = if b.neg { wrapping_sub(0, b.mag) } else { b.mag };
+    let pa = if a.neg { 0 -% a.mag } else { a.mag };
+    let pb = if b.neg { 0 -% b.mag } else { b.mag };
     let r = if op == B_ADD {
-        wrapping_add(pa, pb)
+        pa +% pb
     } else if op == B_SUB {
-        wrapping_sub(pa, pb)
+        pa -% pb
     } else {
-        wrapping_mul(pa, pb)
+        pa *% pb
     };
     let mask = if k.bits >= WORD_BITS {
         U64_MAX
     } else {
-        wrapping_sub(wrapping_shl_u64(1, k.bits), 1)
+        wrapping_shl_u64(1, k.bits) -% 1
     };
     let bits = r & mask;
     if k.signed {
-        let top = wrapping_shl_u64(1, wrapping_sub(k.bits, 1));
+        let top = wrapping_shl_u64(1, k.bits -% 1);
         if (bits & top) != 0 {
             // Negative: the magnitude of the sign-extended pattern.
             let extended = bits | (U64_MAX ^ mask);
-            return some_v(v_small(true, wrapping_sub(0, extended)));
+            return some_v(v_small(true, 0 -% extended));
         }
     }
     some_v(v_small(false, bits))
@@ -1234,7 +1266,7 @@ fn array_index_bounds(in ck: Ck, in fw: Fw, id: u32, depth: u64) -> B {
     if e.kind != E_BINARY || depth > INDEX_BOUNDS_DEPTH {
         return no_bounds();
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     if e.y == B_BIT_AND {
         let ma = if pure_integer(in ck, e.z) {
             nonneg_hi(array_index_bounds(in ck, in fw, e.x, next))
@@ -1329,14 +1361,14 @@ fn array_len_bounds(in ck: Ck, id: u32) -> B {
 
 // ----- failures --------------------------------------------------------------
 
-fn primitive_failure(inout fw: Fw, e: Ex) {
+fn primitive_failure(inout fw.{partial, dead}: Fw, e: Ex) {
     if fw.dead == 0 {
         fw.partial.push(e.start);
         fw.partial.push(e.end);
     }
 }
 
-fn overflow_failure(inout fw: Fw, e: Ex) {
+fn overflow_failure(inout fw.{overflow, dead}: Fw, e: Ex) {
     if fw.dead == 0 {
         fw.overflow.push(e.start);
         fw.overflow.push(e.end);
@@ -1354,10 +1386,10 @@ const JOIN_CURRENT_RIGHT: u8 = 2;
 // Only the other input sequence is consulted in that mode.
 fn merge(
     in ck: Ck,
-    inout fw: Fw,
-    in x_env: ChunkSeq[FB],
+    inout fw.{env, next_mutation}: Fw,
+    in x_env: Slice[FB],
     x_start: u64,
-    in y_env: ChunkSeq[FB],
+    in y_env: Slice[FB],
     y_start: u64,
     mode: u8
 ) {
@@ -1369,7 +1401,7 @@ fn merge(
         let x = if mode == JOIN_CURRENT_LEFT {
             b
         } else {
-            match x_env.try_get(wrapping_add(x_start, i)) {
+            match x_env.try_get(x_start +% i) {
                 Option::Some(x) => x,
                 Option::None => missing_binding(),
             }
@@ -1377,7 +1409,7 @@ fn merge(
         let y = if mode == JOIN_CURRENT_RIGHT {
             b
         } else {
-            match y_env.try_get(wrapping_add(y_start, i)) {
+            match y_env.try_get(y_start +% i) {
                 Option::Some(y) => y,
                 Option::None => missing_binding(),
             }
@@ -1569,7 +1601,7 @@ fn pattern_type(in ck: Ck, pat: u32) -> u32 {
         return NONE32;
     }
     let t = u32_at(in ck.facts.pat_types, w(pat));
-    if t == 0 { NONE32 } else { wrapping_sub(t, 1) }
+    if t == 0 { NONE32 } else { t -% 1 }
 }
 
 fn bind_pattern(in ck: Ck, inout fw: Fw, pat: u32, pass: u8) {
@@ -1601,7 +1633,12 @@ fn simple_pattern(in ck: Ck, pat: u32) -> bool {
 // The names a loop body may write (`havoc`'s visit): assignment targets,
 // call receivers, called locals and argument places. Returns whether the
 // body calls anything.
-fn visit_written(in ck: Ck, id: u32, inout written: ChunkSeq[u32]) -> bool {
+fn visit_written(
+    in ck: Ck,
+    id: u32,
+    inout written: ChunkSeq[u32],
+    inout buffers: ChunkSeq[ChunkSeq[u32]]
+) -> bool {
     let e = ck.ex(id);
     let mut calls = false;
     if e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE {
@@ -1619,13 +1656,14 @@ fn visit_written(in ck: Ck, id: u32, inout written: ChunkSeq[u32]) -> bool {
             note_written(inout written, place_root(in ck, arg_at(in ck, e, i).expr));
         }
     }
-    let mut child = ChunkSeq::new[u32]();
+    let mut child = take_vector[u32](inout buffers);
     children(in ck, e, inout child);
     for i in 0..child.len() {
-        if visit_written(in ck, u32_at(in child, i), inout written) {
+        if visit_written(in ck, u32_at(in child, i), inout written, inout buffers) {
             calls = true;
         }
     }
+    return_vector[u32](inout buffers, sink child);
     calls
 }
 
@@ -1698,8 +1736,8 @@ pub fn children(in ck: Ck, e: Ex, inout r#out: ChunkSeq[u32]) {
 
 // `havoc`: forget the facts of every binding the body may write.
 fn havoc(in ck: Ck, inout fw: Fw, body: u32) {
-    let mut written = ChunkSeq::new[u32]();
-    let calls = visit_written(in ck, body, inout written);
+    let mut written = take_vector[u32](inout fw.buffers);
+    let calls = visit_written(in ck, body, inout written, inout fw.buffers);
     for i in 0..fw.env.len() {
         match fw.env.try_get(i) {
             Option::Some(b) => {
@@ -1710,6 +1748,7 @@ fn havoc(in ck: Ck, inout fw: Fw, body: u32) {
             Option::None => {},
         }
     }
+    return_vector[u32](inout fw.buffers, sink written);
 }
 
 // `loop_body`: a `loop` (`value`) or `for` body. `pat` is the `for`
@@ -1732,13 +1771,12 @@ fn loop_body(
         push_rows(inout fw.exits, in entry, 0, entry_len);
     }
     let first = if value { 0 } else { 1 };
-    fw.frames
-        .push(Fr { kind: FRAME_LOOP, entry_len: entry_len, exit_start: exit_start, count: first });
+    fw.frames.push(Fr { kind: FRAME_LOOP, entry_len, exit_start, count: first });
     push_scope(inout fw);
     if pat != NONE32 {
         bind_pattern(in ck, inout fw, pat, P_SINK);
         if simple_pattern(in ck, pat) && fw.env.len() > entry_len {
-            let i = wrapping_sub(fw.env.len(), 1);
+            let i = fw.env.len() -% 1;
             match binding(in fw, i) {
                 Option::Some(b) => {
                     let mut nb = b;
@@ -1770,15 +1808,23 @@ fn loop_body(
         fw.env.clear();
         push_rows(inout fw.env, in rows, exit_start, entry_len);
         for xi in 1..count {
-            let at = wrapping_add(exit_start, wrapping_mul(xi, entry_len));
-            merge(in ck, inout fw, in rows, 0, in rows, at, JOIN_CURRENT_LEFT);
+            let at = exit_start +% (xi *% entry_len);
+            merge(
+                in ck,
+                inout fw,
+                in rows.as_slice(),
+                0,
+                in rows.as_slice(),
+                at,
+                JOIN_CURRENT_LEFT
+            );
         }
     }
     fw.exits.truncate(exit_start);
     false
 }
 
-fn record_exit(inout fw: Fw) {
+fn record_exit(inout fw.{exits, frames, env}: Fw) {
     let top = match fw.frames.last() {
         Option::Some(f) => f,
         Option::None => return,
@@ -1789,8 +1835,8 @@ fn record_exit(inout fw: Fw) {
     let env = copy_env(in fw.env);
     push_rows(inout fw.exits, in env, 0, top.entry_len);
     let mut next = top;
-    next.count = wrapping_add(top.count, 1);
-    let _ok = fw.frames.try_set(wrapping_sub(fw.frames.len(), 1), next);
+    next.count = top.count +% 1;
+    let _ok = fw.frames.try_set(fw.frames.len() -% 1, next);
 }
 
 // ----- expressions -----------------------------------------------------------
@@ -1934,9 +1980,9 @@ fn ev_index(in ck: Ck, inout fw: Fw, e: Ex) {
 }
 
 fn ev_shift_amount(in ck: Ck, inout fw: Fw, e: Ex, value: u32, kind: K, checked: bool) {
-    fw.total_operands = wrapping_add(fw.total_operands, 1);
+    fw.total_operands = fw.total_operands +% 1;
     let _v = ev(in ck, inout fw, value);
-    fw.total_operands = wrapping_sub(fw.total_operands, 1);
+    fw.total_operands = fw.total_operands -% 1;
     let amount = operand_bounds(in ck, in fw, value);
     if checked
         && kind.bits != 0
@@ -1977,21 +2023,29 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         let l = ck.ex(e.x);
         let dead = l.kind == E_BOOL && ((l.x == 0) == and);
         if dead {
-            fw.dead = wrapping_add(fw.dead, 1);
+            fw.dead = fw.dead +% 1;
         }
         let _r = ev(in ck, inout fw, e.z);
         if dead {
-            fw.dead = wrapping_sub(fw.dead, 1);
+            fw.dead = fw.dead -% 1;
             set_env(inout fw, sink before);
         } else {
-            merge(in ck, inout fw, in before, 0, in before, 0, JOIN_CURRENT_RIGHT);
+            merge(
+                in ck,
+                inout fw,
+                in before.as_slice(),
+                0,
+                in before.as_slice(),
+                0,
+                JOIN_CURRENT_RIGHT
+            );
         }
         return;
     }
     if op == B_DIV || op == B_REM {
-        fw.total_operands = wrapping_add(fw.total_operands, 1);
+        fw.total_operands = fw.total_operands +% 1;
         let _r = ev(in ck, inout fw, e.z);
-        fw.total_operands = wrapping_sub(fw.total_operands, 1);
+        fw.total_operands = fw.total_operands -% 1;
     } else {
         let _r = ev(in ck, inout fw, e.z);
     }
@@ -2176,7 +2230,7 @@ fn ev_block(in ck: Ck, inout fw: Fw, e: Ex) -> bool {
             let before = fw.env.len();
             bind_pattern(in ck, inout fw, stmt.pat, P_SINK);
             if simple_pattern(in ck, stmt.pat) && fw.env.len() > before {
-                let bi = wrapping_sub(fw.env.len(), 1);
+                let bi = fw.env.len() -% 1;
                 match binding(in fw, bi) {
                     Option::Some(nb0) => {
                         let mut nb = nb0;
@@ -2265,7 +2319,7 @@ fn ev_if(in ck: Ck, inout fw: Fw, e: Ex) -> bool {
         set_env(inout fw, sink left);
     } else {
         set_env(inout fw, sink original);
-        merge(in ck, inout fw, in left, 0, in right, 0, JOIN_IF);
+        merge(in ck, inout fw, in left.as_slice(), 0, in right.as_slice(), 0, JOIN_IF);
     }
     then_never && else_never
 }
@@ -2286,7 +2340,7 @@ fn ev_match(in ck: Ck, inout fw: Fw, e: Ex) -> bool {
         fw.env.truncate(len);
         if !never {
             push_rows(inout branches, in fw.env, 0, len);
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     if count == 0 || len == 0 {
@@ -2299,10 +2353,10 @@ fn ev_match(in ck: Ck, inout fw: Fw, e: Ex) -> bool {
         merge(
             in ck,
             inout fw,
-            in branches,
+            in branches.as_slice(),
             0,
-            in branches,
-            wrapping_mul(bi, len),
+            in branches.as_slice(),
+            bi *% len,
             JOIN_CURRENT_LEFT
         );
     }
@@ -2426,9 +2480,9 @@ fn ev_handle(in ck: Ck, inout fw: Fw, e: Ex) {
 // ----- entry -----------------------------------------------------------------
 
 // Sorts (start, end) pairs and drops repeats.
-fn sort_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
+fn sort_spans(in spans: ChunkSeq[u64], inout order: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let count = spans.len() / 2;
-    let mut order = ChunkSeq::with_capacity[u64](count);
+    order.clear();
     for i in 0..count {
         order.push(i);
     }
@@ -2439,22 +2493,16 @@ fn sort_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
             if j == 0 {
                 break;
             }
-            let a = u64_at(in order, wrapping_sub(j, 1));
+            let a = u64_at(in order, j -% 1);
             let b = u64_at(in order, j);
-            let (sa, ta) = (
-                u64_at(in spans, wrapping_mul(a, 2)),
-                u64_at(in spans, add(wrapping_mul(a, 2), 1))
-            );
-            let (sb, tb) = (
-                u64_at(in spans, wrapping_mul(b, 2)),
-                u64_at(in spans, add(wrapping_mul(b, 2), 1))
-            );
+            let (sa, ta) = (u64_at(in spans, a *% 2), u64_at(in spans, add(a *% 2, 1)));
+            let (sb, tb) = (u64_at(in spans, b *% 2), u64_at(in spans, add(b *% 2, 1)));
             if sa < sb || (sa == sb && ta <= tb) {
                 break;
             }
-            let _x = order.try_set(wrapping_sub(j, 1), b);
+            let _x = order.try_set(j -% 1, b);
             let _y = order.try_set(j, a);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
     }
     let mut r#out = ChunkSeq::with_capacity[u64](spans.len());
@@ -2462,8 +2510,8 @@ fn sort_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut prev_end = NONE64;
     for i in 0..count {
         let k = u64_at(in order, i);
-        let s = u64_at(in spans, wrapping_mul(k, 2));
-        let t = u64_at(in spans, add(wrapping_mul(k, 2), 1));
+        let s = u64_at(in spans, k *% 2);
+        let t = u64_at(in spans, add(k *% 2, 1));
         if s != prev_start || t != prev_end {
             r#out.push(s);
             r#out.push(t);
@@ -2478,6 +2526,7 @@ fn sort_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // `fsig(params)` and keeps its failing operations in `ck.facts`.
 fn record_ops(inout ck: Ck, body: u32, params: u32) {
     let mut fw = Fw {
+        buffers: ChunkSeq::new[ChunkSeq[u32]](),
         env: ChunkSeq::new[FB](),
         marks: ChunkSeq::new[u64](),
         frames: ChunkSeq::new[Fr](),
@@ -2496,7 +2545,9 @@ fn record_ops(inout ck: Ck, body: u32, params: u32) {
     }
     fw.frames.push(Fr { kind: FRAME_FUNCTION, entry_len: 0, exit_start: 0, count: 0 });
     let _n = ev(in ck, inout fw, body);
-    ck.facts.partial = sort_spans(in fw.partial);
-    ck.facts.overflow = sort_spans(in fw.overflow);
+    let mut order = take_vector[u64](inout ck.work.words);
+    ck.facts.partial = sort_spans(in fw.partial, inout order);
+    ck.facts.overflow = sort_spans(in fw.overflow, inout order);
+    return_vector[u64](inout ck.work.words, sink order);
     ck.facts.body = body;
 }

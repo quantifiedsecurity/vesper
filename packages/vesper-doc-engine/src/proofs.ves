@@ -4,7 +4,7 @@ use @vesper/cli-commands::doc_audit::{MAX_AUDIT, parse_audit};
 use @vesper/cli-commands::doc_store::{bounded, certificates, Downloads, downloads};
 use @vesper/proof-audit::name_valid;
 use @vesper/proof-audit::strs::{
-    Strs, byte, contains, count, get, index_of, push, same_str, strs_new
+    Strs, byte, contains, count, start, end, get, index_of, push, same_str, strs_new
 };
 use @vesper-std/bytes::ascii::{CLOSE_PAREN, NEWLINE, SPACE};
 use self::emit::{JSON_COMMA, put, put_json_string};
@@ -42,7 +42,7 @@ pub fn empty_proofs() -> Proofs {
 }
 
 pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
-    proofs.files.enabled = req.bundle.len() != 0;
+    proofs.files.enabled = !req.bundle.is_empty();
     if count(in req.audits) > MAX_REPORTS {
         return "at most 16 --proof-audit reports";
     }
@@ -61,7 +61,7 @@ pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
         }
         put_json_string(inout proofs.modules, in a.module.as_slice());
         let mut links = ChunkSeq::new[u8]();
-        if req.store.len() != 0 {
+        if !req.store.is_empty() {
             if !certificates(
                 in a,
                 in bytes.as_slice(),
@@ -72,7 +72,7 @@ pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
             ) {
                 return "cannot link certificate: audit was not accepted and replayed, store invalid, or .olean bytes differ from the audited size/BLAKE3";
             }
-            if links.len() != 0 && proofs.certificates.len() != 0 {
+            if !links.is_empty() && !proofs.certificates.is_empty() {
                 proofs.certificates.push(JSON_COMMA);
             }
             proofs.certificates.extend(in links.as_slice());
@@ -97,25 +97,25 @@ pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
 
 fn anchors(in docs: Slice[u8], inout names: Strs) -> bool {
     let mut start = 0u64;
-    for i in 0..wrapping_add(docs.len(), 1) {
+    for i in 0..(docs.len() +% 1) {
         if i < docs.len() && byte(in docs, i) != NEWLINE {
             continue;
         }
         let mut from = start;
-        start = wrapping_add(i, 1);
+        start = i +% 1;
         let mut to = i;
         while from < to && byte(in docs, from) <= SPACE {
-            from = wrapping_add(from, 1);
+            from = from +% 1;
         }
-        while from < to && byte(in docs, wrapping_sub(to, 1)) <= SPACE {
-            to = wrapping_sub(to, 1);
+        while from < to && byte(in docs, to -% 1) <= SPACE {
+            to = to -% 1;
         }
         for at in from..to {
-            let after = wrapping_add(at, PREFIX.len());
+            let after = at +% PREFIX.len();
             if after > to || !same_str(in docs[at..after], in PREFIX) {
                 continue;
             }
-            let close = wrapping_sub(to, 1);
+            let close = to -% 1;
             if at != from || after >= close || byte(in docs, close) != CLOSE_PAREN {
                 return false;
             }
@@ -142,7 +142,7 @@ const HREF: Str = ",\"href\":\"";
 fn relative_links(inout o: ChunkSeq[u8], in links: Slice[u8], in prefix: Slice[u8]) {
     let mut start = 0u64;
     for i in 0..links.len() {
-        let end = wrapping_add(i, HREF.len());
+        let end = i +% HREF.len();
         if end <= links.len() && same_str(in links[i..end], in HREF) {
             o.extend(in links[start..end]);
             o.extend(in prefix);
@@ -173,7 +173,9 @@ pub fn badge(
     put(inout o, in ",\"kind\":");
     put_json_string(inout o, in kind.as_bytes());
     put(inout o, in ",\"anchors\":[");
-    let mut evidence = ChunkSeq::new[u8]();
+    let mut evidence = ChunkSeq::new[u64]();
+    evidence.resize(count(in names), 0);
+    let mut bytes: u64 = 0;
     let mut used = ChunkSeq::new[u8]();
     used.resize(count(in proofs.links), 0);
     let mut reason = ChunkSeq::new[u8]();
@@ -187,7 +189,7 @@ pub fn badge(
         }
         let name = get(in names, i);
         put_json_string(inout o, in name.as_slice());
-        if reason.len() != 0 {
+        if !reason.is_empty() {
             continue;
         }
         let k = match index_of(in proofs.names, in name.as_slice()) {
@@ -203,16 +205,16 @@ pub fn badge(
         if proofs.assumptions.try_get(k).unwrap_or(1) != 0 {
             assumed = true;
         }
+        let _ = evidence.try_set(i, k);
         if i != 0 {
-            evidence.push(JSON_COMMA);
+            bytes = bytes +% 1;
         }
-        let e = get(in proofs.evidence, k);
-        evidence.extend(in e.as_slice());
-        if evidence.len() > MAX_AUDIT {
+        bytes = bytes +% (end(in proofs.evidence, k) -% start(in proofs.evidence, k));
+        if bytes > MAX_AUDIT {
             return false;
         }
     }
-    let verified = reason.len() == 0;
+    let verified = reason.is_empty();
     let mut level = UNVERIFIED;
     if verified {
         if assumed {
@@ -233,7 +235,15 @@ pub fn badge(
     put_json_string(inout o, in reason.as_slice());
     put(inout o, in ",\"evidence\":[");
     if verified {
-        o.extend(in evidence.as_slice());
+        for i in 0..evidence.len() {
+            if i != 0 {
+                o.push(JSON_COMMA);
+            }
+            let k = evidence.try_get(i).unwrap_or(0);
+            o.extend(
+                in proofs.evidence.bytes[start(in proofs.evidence, k)..end(in proofs.evidence, k)]
+            );
+        }
     }
     put(inout o, in "],\"certificates\":[");
     if verified {
@@ -243,7 +253,7 @@ pub fn badge(
                 continue;
             }
             let links = get(in proofs.links, i);
-            if links.len() != 0 {
+            if !links.is_empty() {
                 if !first {
                     o.push(JSON_COMMA);
                 }

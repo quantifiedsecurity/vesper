@@ -12,7 +12,7 @@ use @vesper/place-ir::{program_new};
 use @vesper/place-ir::codes::{Op, Pat, Term};
 use @vesper/check-data::util::{
     add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
-    u64_at, w
+    u64_at, w, stage2_heap_room
 };
 use @vesper/check-data::names::{
     Names, REGION_DEFAULT_CAPACITY, function_region_lookup, function_region_name, names_sized,
@@ -36,6 +36,7 @@ use self::err::{
     E_INOUT_EFFECT_CLAUSE, U_INOUT_EFFECT_ARGUMENT
 };
 use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_new, pattern_end};
+use self::lower::{WorkBuffers, work_buffers, checkout, recycle};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -218,13 +219,13 @@ pub fn cx_new(sink ctx: Ctx, sink facts: Facts, sink ir: Ir) -> Cx {
     let syms = syms_new(inout names);
     let known = world.k;
     Cx {
-        names: names,
-        types: types,
-        world: world,
-        known: known,
-        facts: facts,
-        ir: ir,
-        syms: syms,
+        names,
+        types,
+        world,
+        known,
+        facts,
+        ir,
+        syms,
     }
 }
 
@@ -235,8 +236,8 @@ pub fn cmp_syms(in names: Names, lhs: u32, rhs: u32) -> i64 {
     }
     let (lhs_start, lhs_end) = (names.start(lhs), names.end(lhs));
     let (rhs_start, rhs_end) = (names.start(rhs), names.end(rhs));
-    let lhs_len = wrapping_sub(lhs_end, lhs_start);
-    let rhs_len = wrapping_sub(rhs_end, rhs_start);
+    let lhs_len = lhs_end -% lhs_start;
+    let rhs_len = rhs_end -% rhs_start;
     let n = if lhs_len < rhs_len { lhs_len } else { rhs_len };
     for i in 0..n {
         let lhs_byte = names.byte(lhs, i);
@@ -259,8 +260,12 @@ pub fn cmp_syms(in names: Names, lhs: u32, rhs: u32) -> i64 {
 
 // Inserts symbol `sym_id` into the byte-sorted set `set` (no duplicates).
 pub fn sorted_insert(in names: Names, inout set: ChunkSeq[u32], sym_id: u32) {
+    sorted_insert_from(in names, inout set, sym_id, 0);
+}
+
+fn sorted_insert_from(in names: Names, inout set: ChunkSeq[u32], sym_id: u32, start: u64) {
     let mut pos = set.len();
-    for i in 0..set.len() {
+    for i in start..set.len() {
         let order = cmp_syms(in names, u32_at(in set, i), sym_id);
         if order == 0 {
             return;
@@ -271,14 +276,14 @@ pub fn sorted_insert(in names: Names, inout set: ChunkSeq[u32], sym_id: u32) {
         }
     }
     set.push(sym_id);
-    let mut i = wrapping_sub(set.len(), 1);
+    let mut i = set.len() -% 1;
     loop {
         if i <= pos {
             break;
         }
-        let prev = u32_at(in set, wrapping_sub(i, 1));
+        let prev = u32_at(in set, i -% 1);
         let ok = set.try_set(i, prev);
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
     }
     let ok = set.try_set(pos, sym_id);
 }
@@ -305,15 +310,15 @@ pub copy struct Shape {
 }
 
 fn shape_of(kind: u8, scalar: u8, adt: u32, ty: u32) -> Shape {
-    Shape { kind: kind, scalar: scalar, adt: adt, ty: ty }
+    Shape { kind, scalar, adt, ty }
 }
 
 impl Cx {
-    pub fn default_ty(inout self, ty: u32) -> u32 {
+    pub fn default_ty(inout self.{types}, ty: u32) -> u32 {
         default_type(inout self.types, ty)
     }
 
-    pub fn subst(inout self, ty: u32, in vars: Vars) -> u32 {
+    pub fn subst(inout self.{types}, ty: u32, in vars: Vars) -> u32 {
         substitute(inout self.types, ty, in vars)
     }
 
@@ -377,10 +382,7 @@ impl Cx {
             if name == syms.u128_ || name == syms.i128_ {
                 // the tuple (low word, high word): src/wide.ves
                 let u64_ty = self.types.named0(syms.u64_);
-                let mut elems = ChunkSeq::new[u32]();
-                elems.push(u64_ty);
-                elems.push(u64_ty);
-                let pair_ty = self.types.tuple(in elems);
+                let pair_ty = self.types.tuple2(u64_ty, u64_ty);
                 return shape_of(SH_TUPLE, 0, NO_ADT, pair_ty);
             }
             if self.is_integer_name(name) {
@@ -424,7 +426,12 @@ impl Cx {
 
     // Field `i` of variant `variant_index` of ADT shape `shape`: its name and its type
     // under the shape's arguments (substituted, not defaulted).
-    pub fn variant_field(inout self, shape: Shape, variant_index: u64, i: u64) -> (u32, u32) {
+    pub fn variant_field(
+        inout self.{types, world},
+        shape: Shape,
+        variant_index: u64,
+        i: u64
+    ) -> (u32, u32) {
         let adt = self.world.adt(shape.adt);
         let variant = self.world.variant(add(w(adt.va), variant_index));
         let field = self.world.field(add(w(variant.fa), i));
@@ -464,14 +471,14 @@ impl Cx {
             if i >= self.types.arity(shape.ty) {
                 Fail::raise(werr(K_INVALID, 0, 21));
             }
-            return (wrapping_mul(8, i), self.types.arg(shape.ty, i));
+            return (8 *% i, self.types.arg(shape.ty, i));
         }
         if shape.kind == SH_STRUCT {
             let n = self.field_count(shape, 0);
             for i in 0..n {
                 let (fname, fty) = self.variant_field(shape, 0, i);
                 if fname == name {
-                    return (wrapping_mul(8, i), fty);
+                    return (8 *% i, fty);
                 }
             }
             Fail::raise(werr(K_INVALID, 0, 22));
@@ -492,7 +499,7 @@ impl Cx {
             if digit < 48 || digit > 57 {
                 return 18446744073709551615;
             }
-            value = wrapping_add(wrapping_mul(value, 10), widen_u64(wrapping_sub(digit, 48)));
+            value = (value *% 10) +% widen_u64(digit -% 48);
         }
         value
     }
@@ -541,7 +548,7 @@ impl Cx {
     }
 
     // The part of `name` after its last `::` (`rsplit("::").next()`).
-    pub fn short_name(inout self, name: u32) -> u32 {
+    pub fn short_name(inout self.{names}, name: u32) -> u32 {
         let n = self.names.size(name);
         let mut cut: u64 = 0;
         let mut i: u64 = 0;
@@ -565,7 +572,7 @@ impl Cx {
     }
 
     // The index of field `name` in variant `variant_index` of shape `shape`, or NONE.
-    pub fn field_index(inout self, shape: Shape, variant_index: u64, name: u32) -> u64 {
+    pub fn field_index(in self, shape: Shape, variant_index: u64, name: u32) -> u64 {
         let n = self.field_count(shape, variant_index);
         let adt = self.world.adt(shape.adt);
         let variant = self.world.variant(add(w(adt.va), variant_index));
@@ -588,7 +595,7 @@ impl Cx {
         if sig_ref == 0 {
             return self.facts.sig(18446744073709551615);
         }
-        self.facts.sig(wrapping_sub(sig_ref, 1))
+        self.facts.sig(sig_ref -% 1)
     }
 
     // Appends the `Display` of type `ty` to `out`.
@@ -600,7 +607,7 @@ impl Cx {
         self.names.write(sym_id, inout r#out);
     }
 
-    pub fn intern(inout self, in text: ChunkSeq[u8]) -> u32 {
+    pub fn intern(inout self.{names}, in text: ChunkSeq[u8]) -> u32 {
         let hit = self.names.lookup(in text.as_slice());
         if hit != NONE32 {
             return hit;
@@ -690,16 +697,16 @@ impl TVars {
         }
         self.keys.push(key);
         self.vals.push(value);
-        let mut i = wrapping_sub(self.keys.len(), 1);
+        let mut i = self.keys.len() -% 1;
         loop {
             if i <= pos {
                 break;
             }
-            let prev_key = u32_at(in self.keys, wrapping_sub(i, 1));
-            let prev_val = u32_at(in self.vals, wrapping_sub(i, 1));
+            let prev_key = u32_at(in self.keys, i -% 1);
+            let prev_val = u32_at(in self.vals, i -% 1);
             let ok = self.keys.try_set(i, prev_key);
             let ok2 = self.vals.try_set(i, prev_val);
-            i = wrapping_sub(i, 1);
+            i = i -% 1;
         }
         let ok = self.keys.try_set(pos, key);
         let ok2 = self.vals.try_set(pos, value);
@@ -831,14 +838,14 @@ impl Plan {
 
     // Mark unproven instances and propagate to their callers. All instance
     // and reverse edge indices are one-based, with zero for a missing entry.
-    pub fn non_aborting(in self, in ir: Ir) -> ChunkSeq[u8] {
+    pub fn non_aborting(in self, in ir: Ir, inout work.{words}: WorkBuffers) -> ChunkSeq[u8] {
         let mut proven = ChunkSeq::new[u8]();
         proven.push(0);
-        let mut heads = ChunkSeq::new[u64]();
+        let mut heads = checkout(inout work.words);
         heads.resize(inc(self.insts.len()), 0);
-        let mut callers = ChunkSeq::new[u64]();
-        let mut next = ChunkSeq::new[u64]();
-        let mut pending = ChunkSeq::new[u64]();
+        let mut callers = checkout(inout work.words);
+        let mut next = checkout(inout work.words);
+        let mut pending = checkout(inout work.words);
         for i in 0..self.insts.len() {
             let instance = self.inst(i);
             let caller = inc(i);
@@ -875,7 +882,7 @@ impl Plan {
                 if edge == 0 {
                     break;
                 }
-                let index = wrapping_sub(edge, 1);
+                let index = edge -% 1;
                 let caller = u64_at(in callers, index);
                 edge = u64_at(in next, index);
                 if proven.try_get(caller).unwrap_or(0) != 0 {
@@ -884,6 +891,10 @@ impl Plan {
                 }
             }
         }
+        recycle(inout work.words, sink pending);
+        recycle(inout work.words, sink next);
+        recycle(inout work.words, sink callers);
+        recycle(inout work.words, sink heads);
         proven
     }
 
@@ -967,14 +978,14 @@ pub fn instance_name(inout ctx: Cx, base: u32, in vars: TVars) -> u32 {
 }
 
 // `call_vars`: the type arguments of the call at span (s0, s1) to
-// `callee` with explicit types `explicit` inside an instance with `outer`
+// `callee` with explicit types at `types_at` inside an instance with `outer`
 // arguments, when all are concrete (else none).
 fn call_vars(
     inout ctx: Cx,
     callee: u32,
     s0: u64,
     s1: u64,
-    in explicit: ChunkSeq[u32],
+    types_at: u64,
     in outer: TVars
 ) -> TVars {
     let mut r#out = tvars_new();
@@ -982,7 +993,7 @@ fn call_vars(
     if sig_ref == 0 {
         return r#out;
     }
-    let sig = ctx.facts.sig(wrapping_sub(sig_ref, 1));
+    let sig = ctx.facts.sig(sig_ref -% 1);
     let mut all_rows = true;
     for gen_index in 0..sig.gen_count {
         if !ctx.facts.gen(add(sig.gen_start, gen_index)).row {
@@ -1003,15 +1014,17 @@ fn call_vars(
             vars.set(in ctx.names, pair.name, ty);
         }
     }
-    let n = if sig.gen_count < explicit.len() {
+    let n_types = ctx.ir.word(types_at);
+    let n = if sig.gen_count < n_types {
         sig.gen_count
     } else {
-        explicit.len()
+        n_types
     };
     for gen_index in 0..n {
         let generic = ctx.facts.gen(add(sig.gen_start, gen_index));
         if !generic.row && vars.get(generic.name) == NONE32 {
-            let ty = ctx.subst(u32_at(in explicit, gen_index), in outer_vars);
+            let explicit = n32(ctx.ir.word(add(inc(types_at), gen_index)));
+            let ty = ctx.subst(explicit, in outer_vars);
             vars.set(in ctx.names, generic.name, ty);
         }
     }
@@ -1108,7 +1121,7 @@ fn slot_sources(in ctx: Cx) -> SlotSources {
             slots.names.push(NONE32);
         }
     }
-    if slots.ids.len() == 0 {
+    if slots.ids.is_empty() {
         return slots;
     }
     for i in 0..ctx.ir.program.insts.len() {
@@ -1120,7 +1133,7 @@ fn slot_sources(in ctx: Cx) -> SlotSources {
                 let fact = ctx.facts.expr(pool);
                 let label = hop(in ctx, fact.hop_start);
                 if fact.kind == ExprFactKind::Handler && label != 0 {
-                    slots.record(id, n32(wrapping_sub(label, 1)));
+                    slots.record(id, n32(label -% 1));
                 }
             }
         }
@@ -1138,11 +1151,17 @@ fn slot_sources(in ctx: Cx) -> SlotSources {
     slots
 }
 
-pub fn formal_slot(inout ctx: Cx, in slots: SlotSources, base: u32, i: u64, eff: EffInst) -> u32 {
+pub fn formal_slot(
+    inout ctx.{names, facts.builtin_region, known.region}: Cx,
+    in slots: SlotSources,
+    base: u32,
+    i: u64,
+    eff: EffInst
+) -> u32 {
     if ctx.facts.builtin_region && eff.name == ctx.known.region && eff.label != NONE32 {
         return function_region_name(inout ctx.names, base, i);
     }
-    if slots.ids.len() != 0 {
+    if !slots.ids.is_empty() {
         let id = function_region_lookup(in ctx.names, base, i);
         if slots.uses(id) {
             return id;
@@ -1153,23 +1172,24 @@ pub fn formal_slot(inout ctx: Cx, in slots: SlotSources, base: u32, i: u64, eff:
 
 // The labels a function's own effect row binds (`eff [l: E]`).
 fn row_labels(inout ctx: Cx, in slots: SlotSources, inout r#out: ChunkSeq[u32], base: u32) {
+    let start = r#out.len();
     let sig_ref = ctx.fn_sig(base);
     if sig_ref == 0 {
         return;
     }
-    let sig = ctx.facts.sig(wrapping_sub(sig_ref, 1));
+    let sig = ctx.facts.sig(sig_ref -% 1);
     for i in 0..sig.eff_count {
         let effect = ctx.facts.eff(add(sig.eff_start, i));
         if slots.binds_label(in ctx.names, effect.label) {
-            sorted_insert(in ctx.names, inout r#out, effect.label);
+            sorted_insert_from(in ctx.names, inout r#out, effect.label, start);
             let alias = slots.alias(in ctx, sig, i);
             if alias != NONE32 {
-                sorted_insert(in ctx.names, inout r#out, alias);
+                sorted_insert_from(in ctx.names, inout r#out, alias, start);
             }
         }
         let identity = formal_slot(inout ctx, in slots, base, i, effect);
         if identity != NONE32 {
-            sorted_insert(in ctx.names, inout r#out, identity);
+            sorted_insert_from(in ctx.names, inout r#out, identity, start);
         }
     }
 }
@@ -1179,7 +1199,7 @@ fn formal_row_keys(inout ctx: Cx, in slots: SlotSources, inout keys: ChunkSeq[u3
         let base = ctx.ir.info(i).name;
         let sig = ctx.fn_sig(base);
         if sig != 0 {
-            let row = ctx.facts.sig(wrapping_sub(sig, 1));
+            let row = ctx.facts.sig(sig -% 1);
             for j in 0..row.eff_count {
                 let effect = ctx.facts.eff(add(row.eff_start, j));
                 let identity = formal_slot(inout ctx, in slots, base, j, effect);
@@ -1211,7 +1231,7 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
     if sig_ref == 0 {
         Fail::raise(werr(K_ENTRY, 0, 30));
     }
-    let sig = ctx.facts.sig(wrapping_sub(sig_ref, 1));
+    let sig = ctx.facts.sig(sig_ref -% 1);
     if sig.tail != NONE32 {
         Fail::raise(werr(K_ENTRY, 0, E_OPEN_ENTRY_ROW));
     }
@@ -1248,7 +1268,7 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
             } else {
                 HOST_HYBRID_COMMANDS
             };
-            if !has_host(in r#out, code) {
+            if !has_host(in r#out.as_slice(), code) {
                 r#out.push(code);
             }
             continue;
@@ -1261,7 +1281,7 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
             if reference == 0 || effect.arg_count != 0 || effect.label != NONE32 {
                 Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
             }
-            let decl = ctx.facts.decl(wrapping_sub(reference, 1));
+            let decl = ctx.facts.decl(reference -% 1);
             if !decl.linear || decl.gen_count != 0 || decl.op_count != 1 {
                 Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
             }
@@ -1319,13 +1339,13 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
                 }
                 HOST_STDOUT
             };
-            if !has_host(in r#out, code) {
+            if !has_host(in r#out.as_slice(), code) {
                 r#out.push(code);
             }
             continue;
         }
         if effect.name == ctx.syms.trace && trace_capability(in ctx, effect) {
-            if !has_host(in r#out, HOST_TRACE) {
+            if !has_host(in r#out.as_slice(), HOST_TRACE) {
                 r#out.push(HOST_TRACE);
             }
             continue;
@@ -1356,7 +1376,7 @@ fn trace_capability(in ctx: Cx, effect: EffInst) -> bool {
     if !trace_active {
         return false;
     }
-    let decl = ctx.facts.decl(wrapping_sub(reference, 1));
+    let decl = ctx.facts.decl(reference -% 1);
     if !decl.linear || decl.gen_count != 0 || decl.op_count != 6 {
         return false;
     }
@@ -1498,7 +1518,7 @@ fn trace_op(
     true
 }
 
-fn has_host(in capabilities: ChunkSeq[u8], host: u8) -> bool {
+fn has_host(in capabilities: Slice[u8], host: u8) -> bool {
     for i in 0..capabilities.len() {
         match capabilities.try_get(i) {
             Option::Some(code) => {
@@ -1530,7 +1550,7 @@ fn check_prefix(in ctx: Cx, fn_index: u64, in caps: ChunkSeq[u32]) eff [Fail[WEr
 // (closure and handler `aliases`), or NONE32.
 pub fn alias_of(in ctx: Cx, pairs_at: u64, n: u64, name: u32) -> u32 {
     for i in 0..n {
-        let pair_at = add(pairs_at, wrapping_mul(i, 2));
+        let pair_at = add(pairs_at, i *% 2);
         if n32(ctx.ir.word(pair_at)) == name {
             return n32(ctx.ir.word(inc(pair_at)));
         }
@@ -1596,11 +1616,8 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     let foreign_next = ctx.names.lookup(in FOREIGN_NEXT.as_bytes());
     let command_status = ctx.names.lookup(in COMMAND_STATUS.as_bytes());
     let mut p_insts = ChunkSeq::new[Inst]();
-    let mut p_vkeys = ChunkSeq::new[u32]();
-    let mut p_vvals = ChunkSeq::new[u32]();
     let mut p_by_key = ChunkSeq::new[u32]();
     let mut p_calls = ChunkSeq::new[CallTarget]();
-    let mut p_labels = ChunkSeq::new[u32]();
     let mut p_keys = ChunkSeq::new[u32]();
     let mut p_max_arity: u64 = 0;
     let mut p_host = ChunkSeq::new[u8]();
@@ -1610,22 +1627,22 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     capabilities(inout ctx, inout p_host, entry);
     let slots = slot_sources(in ctx);
     formal_row_keys(inout ctx, in slots, inout p_keys);
-    if has_host(in p_host, HOST_CLOCK) {
+    if has_host(in p_host.as_slice(), HOST_CLOCK) {
         let effect = ctx.syms.clock;
         let key = prefixed_key(inout ctx, false, effect);
         sorted_insert(in ctx.names, inout p_keys, key);
     }
-    if has_host(in p_host, HOST_STDIN) {
+    if has_host(in p_host.as_slice(), HOST_STDIN) {
         let effect = ctx.syms.stdin;
         let key = prefixed_key(inout ctx, false, effect);
         sorted_insert(in ctx.names, inout p_keys, key);
     }
-    if has_host(in p_host, HOST_STDOUT) {
+    if has_host(in p_host.as_slice(), HOST_STDOUT) {
         let effect = ctx.syms.stdout;
         let key = prefixed_key(inout ctx, false, effect);
         sorted_insert(in ctx.names, inout p_keys, key);
     }
-    if has_host(in p_host, HOST_TRACE) {
+    if has_host(in p_host.as_slice(), HOST_TRACE) {
         let effect = ctx.syms.trace;
         let key = prefixed_key(inout ctx, false, effect);
         sorted_insert(in ctx.names, inout p_keys, key);
@@ -1649,12 +1666,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     let mut qkeys = ChunkSeq::new[u32]();
     let mut qvals = ChunkSeq::new[u32]();
     let mut qlabels = ChunkSeq::new[u32]();
-    let mut entry_labels = ChunkSeq::new[u32]();
-    row_labels(inout ctx, in slots, inout entry_labels, entry);
-    let entry_label_start = qlabels.len();
-    for i in 0..entry_labels.len() {
-        qlabels.push(u32_at(in entry_labels, i));
-    }
+    row_labels(inout ctx, in slots, inout qlabels, entry);
     queue.push(Queued {
         key: entry,
         base: entry,
@@ -1663,10 +1675,10 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         role: R_ORDINARY,
         handler: 0,
         op: 0,
-        l0: entry_label_start,
-        ln: entry_labels.len()
+        l0: 0,
+        ln: qlabels.len()
     });
-    let mut seen = ChunkSeq::new[u32]();
+    let mut handler_work = work_buffers();
     let has_stage2_heap = stage2_heap_mark() != 0;
     let mut scratch_end: u64 = 0;
     let mut max_names: u64 = 0;
@@ -1675,16 +1687,12 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     let mut max_items: u64 = 0;
     let mut max_rows: u64 = 0;
     let mut max_effs: u64 = 0;
-    let mut scratch = ChunkSeq::new[u8]();
     let mut perm: u64 = 0;
     let mut scratch_mark: u64 = 0;
     if has_stage2_heap {
         p_insts.reserve(PLANNED_INSTANCES_RESERVED);
-        p_vkeys.reserve(32768);
-        p_vvals.reserve(32768);
         p_by_key.reserve(262144);
         p_calls.reserve(262144);
-        p_labels.reserve(16384);
         p_keys.reserve(8192);
         p_host.reserve(4096);
         p_handlers.reserve(2048);
@@ -1694,7 +1702,6 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         qkeys.reserve(131072);
         qvals.reserve(131072);
         qlabels.reserve(131072);
-        seen.reserve(262144);
         max_names = add(ctx.names.len(), 32768);
         max_text = add(ctx.names.text_len(), 524288);
         ctx.names.reserve_names(max_names, max_text);
@@ -1703,11 +1710,14 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         max_rows = add(ctx.types.rows.len(), 8192);
         max_effs = add(ctx.types.effs_len(), 16384);
         ctx.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
-        scratch.reserve(PLANNING_SCRATCH_BYTES);
-        scratch_end = stage2_heap_mark();
-        let scratch_base = wrapping_sub(scratch_end, PLANNING_SCRATCH_BYTES);
-        perm = stage2_heap_swap(scratch_base);
-        scratch_mark = scratch_base;
+        // Scratch grows from the current cursor. Kept allocations start
+        // above its limit and grow memory on demand through the allocator.
+        scratch_mark = stage2_heap_mark();
+        if stage2_heap_room() < PLANNING_SCRATCH_BYTES {
+            Fail::raise(werr(K_LIMIT, 96, scratch_mark));
+        }
+        scratch_end = add(scratch_mark, PLANNING_SCRATCH_BYTES);
+        perm = scratch_end;
     }
     let mut head: u64 = 0;
     loop {
@@ -1720,17 +1730,15 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 Queued { key: 0, base: 0, v0: 0, vn: 0, role: 0, handler: 0, op: 0, l0: 0, ln: 0 },
         };
         head = inc(head);
-        if u32_at(in seen, w(queued.key)) != 0 {
+        if u32_at(in p_by_key, w(queued.key)) != 0 {
             continue;
         }
-        // m moved down for bisect2
         let n_mask = ctx.names.mask_val();
         let n_tmask = ctx.types.t_mask();
         let n_rmask = ctx.types.r_mask();
         let n_nodes = ctx.types.nodes.len();
         let n_rows = ctx.types.rows.len();
         let n_effs = ctx.types.effs_len();
-        set_by_symbol(inout seen, queued.key, 1);
         if p_insts.len() >= ctx.facts.max_functions {
             refusal.extend(in "wasm32-wasip2: limit: more than ".as_bytes());
             push_decimal(inout refusal, ctx.facts.max_functions);
@@ -1747,22 +1755,16 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 queued.base
             ));
         }
-        let fn_index = wrapping_sub(found, 1);
+        let fn_index = found -% 1;
         let info = ctx.ir.info(fn_index);
         let mut vars = tvars_new();
         for k in 0..queued.vn {
             vars.keys.push(u32_at(in qkeys, add(queued.v0, k)));
             vars.vals.push(u32_at(in qvals, add(queued.v0, k)));
         }
-        let var_start = p_vkeys.len();
-        for k in 0..vars.len() {
-            p_vkeys.push(vars.key(k));
-            p_vvals.push(vars.val(k));
-        }
-        let label_start = p_labels.len();
-        for k in 0..queued.ln {
-            p_labels.push(u32_at(in qlabels, add(queued.l0, k)));
-        }
+        // Each instance retains its original ranges in the queue's append-only tables.
+        let var_start = queued.v0;
+        let label_start = queued.l0;
         let call_start = p_calls.len();
         let row = ctx.ir.program.function(fn_index);
         for block_index in 0..row.bc {
@@ -1773,20 +1775,20 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     let callee = n32(ctx.ir.word(instr.a));
                     if ctx.ir.find(callee) == 0 {
                         if callee == proc_stdin
-                            && has_host(in p_host, HOST_PROC)
-                            && !has_host(in p_host, HOST_PROC_STDIN)
+                            && has_host(in p_host.as_slice(), HOST_PROC)
+                            && !has_host(in p_host.as_slice(), HOST_PROC_STDIN)
                         {
                             p_host.push(HOST_PROC_STDIN);
                         }
                         if callee == proc_clock
-                            && has_host(in p_host, HOST_PROC)
-                            && !has_host(in p_host, HOST_PROC_CLOCK)
+                            && has_host(in p_host.as_slice(), HOST_PROC)
+                            && !has_host(in p_host.as_slice(), HOST_PROC_CLOCK)
                         {
                             p_host.push(HOST_PROC_CLOCK);
                         }
                         if callee == receipt_check
-                            && has_host(in p_host, HOST_PROC)
-                            && !has_host(in p_host, HOST_RECEIPT)
+                            && has_host(in p_host.as_slice(), HOST_PROC)
+                            && !has_host(in p_host.as_slice(), HOST_RECEIPT)
                         {
                             p_host.push(HOST_RECEIPT);
                         }
@@ -1796,8 +1798,8 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                             p_host.push(HOST_FOREIGN);
                         }
                         if callee == command_status
-                            && has_host(in p_host, HOST_PROC)
-                            && !has_host(in p_host, HOST_COMMAND_STATUS)
+                            && has_host(in p_host.as_slice(), HOST_PROC)
+                            && !has_host(in p_host.as_slice(), HOST_COMMAND_STATUS)
                         {
                             p_host.push(HOST_COMMAND_STATUS);
                         }
@@ -1805,38 +1807,29 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     }
                     // callee, args (n, n x 4), types (n, ...), capability
                     let n_args = ctx.ir.word(inc(instr.a));
-                    let types_at = add(add(instr.a, 2), wrapping_mul(n_args, 4));
-                    let n_types = ctx.ir.word(types_at);
-                    let mut explicit = ChunkSeq::new[u32]();
-                    for k in 0..n_types {
-                        explicit.push(n32(ctx.ir.word(add(inc(types_at), k))));
-                    }
+                    let types_at = add(add(instr.a, 2), n_args *% 4);
                     let callee_vars = call_vars(
                         inout ctx,
                         callee,
                         instr.s0,
                         instr.s1,
-                        in explicit,
+                        types_at,
                         in vars
                     );
                     let key = instance_name(inout ctx, callee, in callee_vars);
                     let scratch_at_call = stage2_heap_swap(perm);
                     p_calls.push(CallTarget { dest: widen_u64(instr.dest), callee: key });
                     perm = stage2_heap_swap(scratch_at_call);
-                    let mut labels = ChunkSeq::new[u32]();
-                    row_labels(inout ctx, in slots, inout labels, callee);
                     let queued_var_start = qkeys.len();
                     for k in 0..callee_vars.len() {
                         qkeys.push(callee_vars.key(k));
                         qvals.push(callee_vars.val(k));
                     }
                     let queued_label_start = qlabels.len();
-                    for k in 0..labels.len() {
-                        qlabels.push(u32_at(in labels, k));
-                    }
+                    row_labels(inout ctx, in slots, inout qlabels, callee);
                     let scratch_at_queue = stage2_heap_swap(perm);
                     queue.push(Queued {
-                        key: key,
+                        key,
                         base: callee,
                         v0: queued_var_start,
                         vn: callee_vars.len(),
@@ -1844,7 +1837,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                         handler: 0,
                         op: 0,
                         l0: queued_label_start,
-                        ln: labels.len()
+                        ln: qlabels.len() -% queued_label_start
                     });
                     perm = stage2_heap_swap(scratch_at_queue);
                 } else if instr.op == Op::Closure {
@@ -1865,7 +1858,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     if nested_fn == 0 {
                         Fail::raise(werr(K_INVALID, 0, 43));
                     }
-                    check_prefix(in ctx, wrapping_sub(nested_fn, 1), in caps);
+                    check_prefix(in ctx, nested_fn -% 1, in caps);
                     let key = instance_name(inout ctx, fact.fn_, in vars);
                     let queued_var_start = qkeys.len();
                     for k in 0..vars.len() {
@@ -1878,7 +1871,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     }
                     let scratch_at_queue = stage2_heap_swap(perm);
                     queue.push(Queued {
-                        key: key,
+                        key,
                         base: fact.fn_,
                         v0: queued_var_start,
                         vn: vars.len(),
@@ -1893,12 +1886,8 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     let root = n32(ctx.ir.word(instr.a));
                     let path = ctx.ir.word(inc(instr.a));
                     if path == 0 && !ctx.ir.has_local(info, root) && ctx.ir.find(root) != 0 {
-                        let mut labels = ChunkSeq::new[u32]();
-                        row_labels(inout ctx, in slots, inout labels, root);
                         let queued_label_start = qlabels.len();
-                        for k in 0..labels.len() {
-                            qlabels.push(u32_at(in labels, k));
-                        }
+                        row_labels(inout ctx, in slots, inout qlabels, root);
                         let scratch_at_queue = stage2_heap_swap(perm);
                         queue.push(Queued {
                             key: root,
@@ -1909,7 +1898,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                             handler: 0,
                             op: 0,
                             l0: queued_label_start,
-                            ln: labels.len()
+                            ln: qlabels.len() -% queued_label_start
                         });
                         perm = stage2_heap_swap(scratch_at_queue);
                     }
@@ -1918,6 +1907,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     let scratch_at_handler = stage2_heap_swap(perm);
                     let handler_row = handler(
                         inout ctx,
+                        inout handler_work,
                         inout refusal,
                         inout p_clauses,
                         inout p_hw,
@@ -1929,14 +1919,14 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                         instr.s0,
                         in slots
                     );
-                    for part in 0..wrapping_add(2, handler_row.clause_count) {
+                    for part in 0..(2 +% handler_row.clause_count) {
                         let (key, base, role, op) = if part == 0 {
                             (handler_row.body, handler_row.body_base, R_HANDLER_BODY, 0)
                         } else if part == 1 {
                             (handler_row.ret, handler_row.ret_base, R_RETURN_CLAUSE, 0)
                         } else {
                             let clause = match p_clauses
-                                .try_get(add(handler_row.clause_start, wrapping_sub(part, 2)))
+                                .try_get(add(handler_row.clause_start, part -% 2))
                             {
                                 Option::Some(hit) => hit,
                                 Option::None => clause0(),
@@ -1967,15 +1957,15 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                             qlabels.push(handler_row.identity);
                         }
                         queue.push(Queued {
-                            key: key,
-                            base: base,
+                            key,
+                            base,
                             v0: queued_var_start,
                             vn: vars.len(),
-                            role: role,
+                            role,
                             handler: id,
-                            op: op,
+                            op,
                             l0: queued_label_start,
-                            ln: wrapping_sub(qlabels.len(), queued_label_start)
+                            ln: qlabels.len() -% queued_label_start
                         });
                     }
                     for k in 0..handler_row.en {
@@ -1996,14 +1986,14 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
             p_insts.push(Inst {
                 key: queued.key,
                 base: queued.base,
-                fn_index: fn_index,
+                fn_index,
                 v0: var_start,
                 vn: vars.len(),
                 role: queued.role,
                 handler: queued.handler,
                 op: queued.op,
                 c0: call_start,
-                cn: wrapping_sub(p_calls.len(), call_start),
+                cn: p_calls.len() -% call_start,
                 l0: label_start,
                 ln: queued.ln
             });
@@ -2022,11 +2012,8 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 && ctx.types.rows.len() < max_rows
                 && ctx.types.effs_len() < max_effs
                 && p_insts.len() <= PLANNED_INSTANCES_REWOUND
-                && p_vkeys.len() <= 32000
-                && p_vvals.len() <= 32000
                 && p_by_key.len() <= 260000
                 && p_calls.len() <= 260000
-                && p_labels.len() <= 16000
                 && p_keys.len() <= 8000
                 && p_host.len() <= 4000
                 && p_handlers.len() <= 2000
@@ -2036,7 +2023,6 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 && qkeys.len() <= 130000
                 && qvals.len() <= 130000
                 && qlabels.len() <= 130000
-                && seen.len() <= 260000
             {
                 let mut old_cx = dummy_cx(ctx.known, ctx.syms);
                 swap(inout ctx, inout old_cx);
@@ -2058,14 +2044,14 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
             p_insts.push(Inst {
                 key: queued.key,
                 base: queued.base,
-                fn_index: fn_index,
+                fn_index,
                 v0: var_start,
                 vn: vars.len(),
                 role: queued.role,
                 handler: queued.handler,
                 op: queued.op,
                 c0: call_start,
-                cn: wrapping_sub(p_calls.len(), call_start),
+                cn: p_calls.len() -% call_start,
                 l0: label_start,
                 ln: queued.ln
             });
@@ -2086,13 +2072,13 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         }
     }
     Plan {
-        slots: slots,
+        slots,
         insts: p_insts,
-        vkeys: p_vkeys,
-        vvals: p_vvals,
+        vkeys: qkeys,
+        vvals: qvals,
         by_key: p_by_key,
         calls: p_calls,
-        labels: p_labels,
+        labels: qlabels,
         keys: p_keys,
         max_arity: p_max_arity,
         host: p_host,
@@ -2116,13 +2102,13 @@ pub fn dummy_cx(known: Known, syms: Syms) -> Cx {
     let facts = empty_facts(0, 1, 1, 1);
     let ir = ir_new(program_new());
     Cx {
-        names: names,
-        types: types,
-        world: world,
-        known: known,
-        facts: facts,
-        ir: ir,
-        syms: syms,
+        names,
+        types,
+        world,
+        known,
+        facts,
+        ir,
+        syms,
     }
 }
 
@@ -2152,11 +2138,11 @@ fn rebuild_cx(
     let fresh = Cx {
         names: names.clone_in_heap(),
         types: types.clone_tail_in_heap(n_nodes, n_rows, n_effs),
-        world: world,
-        known: known,
-        facts: facts,
-        ir: ir,
-        syms: syms,
+        world,
+        known,
+        facts,
+        ir,
+        syms,
     };
     let next_perm = stage2_heap_swap(scratch_at_rebuild);
     (fresh, next_perm)
@@ -2368,7 +2354,7 @@ fn open_type(in ctx: Cx, ty: u32) -> bool {
 // `numeric::instance_key(name, args)`: `$effect:E[T, ..]`, or NONE32
 // when there are no arguments or one is open.
 pub fn instance_key(inout ctx: Cx, name: u32, in args: ChunkSeq[u32]) -> u32 {
-    if args.len() == 0 {
+    if args.is_empty() {
         return NONE32;
     }
     for i in 0..args.len() {
@@ -2446,10 +2432,7 @@ fn region_capacity(in ctx: Cx, pattern: u64) -> Option[u64] {
         if digit < ASCII_ZERO || digit > ASCII_NINE {
             return Option::None;
         }
-        value = wrapping_add(
-            wrapping_mul(value, DECIMAL_RADIX),
-            widen_u64(wrapping_sub(digit, ASCII_ZERO))
-        );
+        value = (value *% DECIMAL_RADIX) +% widen_u64(digit -% ASCII_ZERO);
         if value > REGION_MAX_CAPACITY {
             return Option::None;
         }
@@ -2462,6 +2445,7 @@ fn region_capacity(in ctx: Cx, pattern: u64) -> Option[u64] {
 // function `outer` under `vars`). Pushes its clauses and side words.
 fn handler(
     inout ctx: Cx,
+    inout work.{ids, words}: WorkBuffers,
     inout refusal: ChunkSeq[u8],
     inout p_clauses: ChunkSeq[HClause],
     inout p_hw: ChunkSeq[u32],
@@ -2491,11 +2475,11 @@ fn handler(
     let label = if label_word == 0 {
         NONE32
     } else {
-        n32(wrapping_sub(label_word, 1))
+        n32(label_word -% 1)
     };
     let effect_name = n32(hop(in ctx, inc(hop_pos)));
     let n_args = hop(in ctx, add(hop_pos, 2));
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = checkout(inout work.ids);
     let mut generic = false;
     for i in 0..n_args {
         let ty = ctx.subst(n32(hop(in ctx, add(add(hop_pos, 3), i))), in outer_vars);
@@ -2517,7 +2501,7 @@ fn handler(
     if decl_ref == 0 {
         Fail::raise(werr(K_INVALID, 0, 47));
     }
-    let decl = ctx.facts.decl(wrapping_sub(decl_ref, 1));
+    let decl = ctx.facts.decl(decl_ref -% 1);
     let mut dvars = tvars_new();
     for i in 0..decl.gen_count {
         if i < args.len() {
@@ -2560,7 +2544,7 @@ fn handler(
     let nfree = hop(in ctx, clause_pos);
     let ret_caps = captures_h(in ctx, inc(clause_pos), nfree, aliases_at, n_aliases, outer);
     clause_pos = add(inc(clause_pos), nfree);
-    check_prefix(in ctx, wrapping_sub(ret_found, 1), in ret_caps);
+    check_prefix(in ctx, ret_found -% 1, in ret_caps);
     let ret_cap_start = p_hw.len();
     for i in 0..ret_caps.len() {
         p_hw.push(u32_at(in ret_caps, i));
@@ -2574,7 +2558,7 @@ fn handler(
         let pat_count = hop(in ctx, add(clause_pos, 2));
         let pat_start = add(clause_pos, 3);
         let mut pat_pos = pat_start;
-        let mut pat_at = ChunkSeq::new[u64]();
+        let mut pat_at = checkout(inout work.words);
         for i in 0..pat_count {
             pat_at.push(pat_pos);
             pat_pos = pattern_end(in ctx.facts.hops, pat_pos, 0);
@@ -2608,9 +2592,9 @@ fn handler(
             }
         }
         let caps = captures_h(in ctx, free_at, clause_nfree, aliases_at, n_aliases, outer);
-        check_prefix(in ctx, wrapping_sub(clause_found, 1), in caps);
+        check_prefix(in ctx, clause_found -% 1, in caps);
         let mut captured = false;
-        let mut mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume, inout captured);
+        let mut mode = clause_mode(in ctx, clause_found -% 1, resume, inout captured, inout work);
         // Ordinary dispatch copies a cell back when the operation returns:
         // only a clause that resumes in tail position makes all its writes
         // before that. Standalone resuming clauses keep a stable slot across
@@ -2644,6 +2628,7 @@ fn handler(
                 Fail::raise(werr(K_UNSUPPORTED, U_INOUT_EFFECT_ARGUMENT, E_INOUT_EFFECT_CLAUSE));
             }
         }
+        recycle(inout work.words, sink pat_at);
         if mode == M_STACK_SWITCHING {
             if ctx.facts.stack_switching {
                 stack_switching = true;
@@ -2663,18 +2648,18 @@ fn handler(
         }
         let function = instance_name(inout ctx, clause_fn, in vars);
         p_clauses.push(HClause {
-            op: op,
+            op,
             sig: op_decl.sig,
-            function: function,
+            function,
             base: clause_fn,
-            mode: mode,
-            pat_start: pat_start,
-            pat_count: pat_count,
-            resume: resume,
-            captured: captured,
-            cap_start: cap_start,
+            mode,
+            pat_start,
+            pat_count,
+            resume,
+            captured,
+            cap_start,
             cap_count: caps.len(),
-            param_ty_start: param_ty_start
+            param_ty_start
         });
     }
     if n_ret_pats == 0 {
@@ -2685,6 +2670,7 @@ fn handler(
     let by_name = prefixed_key(inout ctx, false, effect_name);
     p_hw.push(by_name);
     let exact = instance_key(inout ctx, effect_name, in args);
+    recycle(inout work.ids, sink args);
     if exact != NONE32 {
         p_hw.push(exact);
     }
@@ -2699,7 +2685,7 @@ fn handler(
     };
     let identity = if region.is_some() {
         region_identity(inout ctx.names, start)
-    } else if slots.ids.len() != 0 {
+    } else if !slots.ids.is_empty() {
         let id = region_identity_lookup(in ctx.names, start);
         if slots.uses(id) { id } else { NONE32 }
     } else {
@@ -2708,34 +2694,34 @@ fn handler(
     if identity != NONE32 {
         p_hw.push(prefixed_key(inout ctx, true, identity));
     }
-    let key_count = wrapping_sub(p_hw.len(), key_start);
+    let key_count = p_hw.len() -% key_start;
     let capacity = region.unwrap_or(0);
-    let body_type = ctx.subst(ctx.ir.info(wrapping_sub(body_found, 1)).result, in outer_vars);
+    let body_type = ctx.subst(ctx.ir.info(body_found -% 1).result, in outer_vars);
     let body = instance_name(inout ctx, body_fn, in vars);
     let ret = instance_name(inout ctx, ret_fn, in vars);
     Handler {
-        stack_switching: stack_switching,
-        cps: cps,
-        site: site,
-        dest: dest,
-        label: label,
-        identity: identity,
+        stack_switching,
+        cps,
+        site,
+        dest,
+        label,
+        identity,
         region_identity: if region.is_some() { identity } else { NONE32 },
         region_capacity: capacity,
-        effect_name: effect_name,
+        effect_name,
         e0: key_start,
         en: key_count,
-        state: state,
-        body: body,
+        state,
+        body,
         body_base: body_fn,
-        body_type: body_type,
-        ret: ret,
+        body_type,
+        ret,
         ret_base: ret_fn,
-        ret_pat: ret_pat,
-        ret_cap_start: ret_cap_start,
+        ret_pat,
+        ret_cap_start,
         ret_cap_count: ret_caps.len(),
-        clause_start: clause_start,
-        clause_count: wrapping_sub(p_clauses.len(), clause_start),
+        clause_start,
+        clause_count: p_clauses.len() -% clause_start,
         alias_at: aliases_at,
         alias_count: n_aliases
     }
@@ -2769,7 +2755,7 @@ pub fn inst_operands(in ctx: Cx, op: u8, args_at: u64) -> ChunkSeq[u64] {
     } else if op == Op::Data {
         let n = ctx.ir.word(inc(args_at));
         for i in 0..n {
-            r#out.push(ctx.ir.word(add(add(args_at, 3), wrapping_mul(2, i))));
+            r#out.push(ctx.ir.word(add(add(args_at, 3), 2 *% i)));
         }
     } else if op == Op::Call
         || op == Op::Tiled
@@ -2783,7 +2769,7 @@ pub fn inst_operands(in ctx: Cx, op: u8, args_at: u64) -> ChunkSeq[u64] {
         // callee/pool, then args: n, n x (pass, value, root, path)
         let n = ctx.ir.word(inc(args_at));
         for i in 0..n {
-            r#out.push(ctx.ir.word(add(add(args_at, 3), wrapping_mul(4, i))));
+            r#out.push(ctx.ir.word(add(add(args_at, 3), 4 *% i)));
         }
     } else if op == Op::Handle && ctx.ir.word(args_at) != 0 {
         r#out.push(ctx.ir.word(inc(args_at)));
@@ -2918,13 +2904,40 @@ fn clause_mode(
     in ctx: Cx,
     fn_index: u64,
     resume: u32,
-    inout captured: bool
+    inout captured: bool,
+    inout work.{words}: WorkBuffers
 ) -> u8 eff [Fail[WErr]] {
     if resume == NONE32 {
         return M_ABORT;
     }
+    let mut reads = checkout(inout work.words);
+    let mut calls = checkout(inout work.words);
+    let mut tail = checkout(inout work.words);
+    let mode = analyze_resume(
+        in ctx,
+        fn_index,
+        resume,
+        inout captured,
+        inout reads,
+        inout calls,
+        inout tail
+    );
+    recycle(inout work.words, sink tail);
+    recycle(inout work.words, sink calls);
+    recycle(inout work.words, sink reads);
+    mode
+}
+
+fn analyze_resume(
+    in ctx: Cx,
+    fn_index: u64,
+    resume: u32,
+    inout captured: bool,
+    inout reads: ChunkSeq[u64],
+    inout calls: ChunkSeq[u64],
+    inout tail: ChunkSeq[u64]
+) -> u8 eff [Fail[WErr]] {
     let row = ctx.ir.program.function(fn_index);
-    let mut reads = ChunkSeq::new[u64]();
     for block_index in 0..row.bc {
         let blk = ctx.ir.program.block(add(row.b0, block_index));
         for inst_index in 0..blk.ic {
@@ -2945,7 +2958,6 @@ fn clause_mode(
     }
     // Direct calls can use the cheaper tail path. Any other use needs a
     // one-shot closure with the same lifetime as this clause's table entry.
-    let mut calls = ChunkSeq::new[u64]();
     for block_index in 0..row.bc {
         let blk = ctx.ir.program.block(add(row.b0, block_index));
         for inst_index in 0..blk.ic {
@@ -2954,7 +2966,7 @@ fn clause_mode(
             if instr.op == Op::Indirect && contains64(in reads, ctx.ir.word(args_at)) {
                 let n = ctx.ir.word(inc(args_at));
                 for k in 0..n {
-                    if contains64(in reads, ctx.ir.word(add(add(args_at, 3), wrapping_mul(4, k)))) {
+                    if contains64(in reads, ctx.ir.word(add(add(args_at, 3), 4 *% k))) {
                         Fail::raise(werr_syms(
                             K_UNSUPPORTED,
                             U_FIRST_CLASS_CONTINUATION,
@@ -3032,18 +3044,17 @@ fn clause_mode(
     if captured {
         return M_STACK_SWITCHING;
     }
-    if calls.len() == 0 {
+    if calls.is_empty() {
         return M_ABORT;
     }
     // Tail-resumptive: each resumption result flows unchanged to a return,
     // and every return returns a resumption result.
-    let mut tail = ChunkSeq::new[u64]();
     for block_index in 0..row.bc {
         let blk = ctx.ir.program.block(add(row.b0, block_index));
         if blk.ic == 0 {
             continue;
         }
-        let last = ctx.ir.program.inst(add(blk.i0, wrapping_sub(blk.ic, 1)));
+        let last = ctx.ir.program.inst(add(blk.i0, blk.ic -% 1));
         let dest = widen_u64(last.dest);
         if contains64(in calls, dest)
             && flows_to_return(in ctx, fn_index, block_index, dest, 0)

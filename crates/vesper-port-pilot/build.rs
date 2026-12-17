@@ -59,19 +59,13 @@ fn main() {
 #[cfg(feature = "vesper-port-divergent")]
 const KIT_EDITS: &[(&str, &str)] = &[
     // Sequence results: `sequence_results` fails.
-    (
-        "        s.push(wrapping_mul(i, i));",
-        "        s.push(wrapping_mul(i, wrapping_add(i, 1)));",
-    ),
+    ("        s.push(i *% i);", "        s.push(i *% (i +% 1));"),
     // Slices: `slice_parameters` fails.
     ("if c >= 48 && c <= 57 {", "if c >= 48 && c <= 58 {"),
     // Strings: `strings` fails.
     ("    s.push_char(33);", "    s.push_char(63);"),
     // Owned handles: `owned_handles` fails.
-    (
-        "c.total = wrapping_add(c.total, v);",
-        "c.total = wrapping_add(c.total, wrapping_add(v, 1));",
-    ),
+    ("c.total = c.total +% v;", "c.total = c.total +% (v +% 1);"),
     // Linear handles: `linear_handles` fails.
     ("    id\n}", "    wrapping_add(id, 1)\n}"),
     // Boxes and recursive enums: `recursive_enum_handles` fails.
@@ -83,8 +77,8 @@ const KIT_EDITS: &[(&str, &str)] = &[
     ("Greater => {", "Less => {"),
     // `.vsys` imports: `vsys_imports` fails.
     (
-        "wrapping_add(base, Clock::pilot_clock_ticks())",
-        "wrapping_sub(base, Clock::pilot_clock_ticks())",
+        "base +% Clock::pilot_clock_ticks()",
+        "base -% Clock::pilot_clock_ticks()",
     ),
     // One Vesper-side free omitted: tests/kit_memory.rs fails. The reset
     // parks a fresh sequence in a dropped `Box`, whose payload native code

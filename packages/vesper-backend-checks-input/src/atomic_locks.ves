@@ -23,7 +23,7 @@ pub struct State {
 
 impl State {
     pub fn atomic(in self) -> bool {
-        self.guards != 0 || self.held.len() != 0
+        self.guards != 0 || !self.held.is_empty()
     }
 }
 
@@ -45,11 +45,11 @@ fn position(in p: AtomicPolicy, name: u64, take: bool) -> u64 {
 
 fn release(inout held: ChunkSeq[u64], id: u64) -> bool {
     for k in 0..held.len() {
-        let pos = wrapping_sub(held.len(), wrapping_add(k, 1));
+        let pos = held.len() -% (k +% 1);
         if g(in held, pos) == id {
-            let end = wrapping_sub(held.len(), 1);
+            let end = held.len() -% 1;
             for i in pos..end {
-                let next = g(in held, wrapping_add(i, 1));
+                let next = g(in held, i +% 1);
                 st(inout held, i, next);
             }
             held.truncate(end);
@@ -60,8 +60,13 @@ fn release(inout held: ChunkSeq[u64], id: u64) -> bool {
 }
 
 // A sorted set of (from,to) edges, encoded as a row-major index.
+pub struct LockOrder {
+    pairs: ChunkSeq[u64],
+    roots: ChunkSeq[u32]
+}
+
 fn edge(from: u64, to: u64, count: u64) -> u64 {
-    wrapping_add(wrapping_mul(from, count), to)
+    (from *% count) +% to
 }
 
 fn dependencies(in state: State, id: u64, count: u64, inout order: ChunkSeq[u64]) {
@@ -74,7 +79,7 @@ fn dependencies(in state: State, id: u64, count: u64, inout order: ChunkSeq[u64]
                 if at == 0 {
                     break;
                 }
-                let prev = wrapping_sub(at, 1);
+                let prev = at -% 1;
                 let before = g(in order, prev);
                 if before < pair {
                     break;
@@ -88,35 +93,42 @@ fn dependencies(in state: State, id: u64, count: u64, inout order: ChunkSeq[u64]
 }
 
 pub fn callee(
-    inout ctx: Cx,
+    inout ctx.{names, raw_findings, report.text}: Cx,
     in c: Calls,
     in p: AtomicPolicy,
     in state: State,
     caller: u64,
     inst: u64,
     name: u64,
-    inout order: ChunkSeq[u64]
+    inout order: LockOrder
 ) {
-    if state.held.len() != 0 && g(in c.defined, name) != 0 {
+    if !state.held.is_empty() && g(in c.defined, name) != 0 {
         // A lock is in the transitive set only for a path containing at
         // least one call, even if the callee itself is an acquire symbol.
-        let mut roots = ChunkSeq::new[u32]();
+        order.roots.clear();
         let (lo, hi) = c.graph.succ_range(n32(name));
+        order.roots.resize(hi -% lo, 0);
         for e in lo..hi {
-            roots.push(c.graph.succ_edge(e));
+            let _ = order.roots.try_set(e -% lo, c.graph.succ_edge(e));
         }
-        let reached = reachable_from_all(in c.graph, in roots.as_slice());
+        let reached = reachable_from_all(in c.graph, in order.roots.as_slice());
         for id in 0..p.locks.len() {
             let acquire = lock(in p, id).acquire;
             if reached.try_get(acquire).unwrap_or(false) {
-                dependencies(in state, id, p.locks.len(), inout order);
+                dependencies(in state, id, p.locks.len(), inout order.pairs);
             }
         }
     }
     check_effect(inout ctx, in c, in p, caller, inst, name, false);
 }
 
-fn restore(inout ctx: Cx, in p: AtomicPolicy, in state: State, caller: u64, inst: u64) {
+fn restore(
+    inout ctx.{raw_findings, report.text, names}: Cx,
+    in p: AtomicPolicy,
+    in state: State,
+    caller: u64,
+    inst: u64
+) {
     for h in state.held.as_slice() {
         let spec = lock(in p, h);
         if spec.isr_shared {
@@ -130,18 +142,18 @@ fn restore(inout ctx: Cx, in p: AtomicPolicy, in state: State, caller: u64, inst
 }
 
 pub fn direct(
-    inout ctx: Cx,
+    inout ctx.{names, raw_findings, report.text}: Cx,
     in c: Calls,
     in p: AtomicPolicy,
     inout state: State,
     caller: u64,
     inst: u64,
     name: u64,
-    inout order: ChunkSeq[u64]
+    inout order: LockOrder
 ) {
     let only = c.isr_only.try_get(caller).unwrap_or(false);
     if contains(in p.guard_acquire, name) {
-        state.guards = wrapping_add(state.guards, 1);
+        state.guards = state.guards +% 1;
         return;
     }
     if contains(in p.guard_release, name) {
@@ -152,7 +164,7 @@ pub fn direct(
             put(inout ctx.report.text, "` without a held interrupt guard");
             raw_finding(inout ctx, caller, true, inst, UNHELD, at);
         } else {
-            state.guards = wrapping_sub(state.guards, 1);
+            state.guards = state.guards -% 1;
             if state.guards == 0 && !only {
                 restore(inout ctx, in p, in state, caller, inst);
             }
@@ -176,7 +188,7 @@ pub fn direct(
             put(inout ctx.report.text, "` already held");
             raw_finding(inout ctx, caller, true, inst, RECURSIVE, at);
         }
-        dependencies(in state, take, p.locks.len(), inout order);
+        dependencies(in state, take, p.locks.len(), inout order.pairs);
         state.held.push(take);
         return;
     }
@@ -194,15 +206,19 @@ pub fn direct(
     }
 }
 
-pub fn check_order(inout ctx: Cx, in p: AtomicPolicy, in order: ChunkSeq[u64]) {
+pub fn check_order(
+    inout ctx.{raw_findings, report.text, names}: Cx,
+    in p: AtomicPolicy,
+    in order: ChunkSeq[u64]
+) {
     let count = p.locks.len();
-    if count == 0 || order.len() == 0 {
+    if count == 0 || order.is_empty() {
         return;
     }
     let mut edges = graph_builder(n32(count));
     for pair in order.as_slice() {
         let from = dv(pair, count);
-        let to = wrapping_sub(pair, wrapping_mul(from, count));
+        let to = pair -% (from *% count);
         edges.add_edge(n32(from), n32(to));
     }
     let graph = edges.build();

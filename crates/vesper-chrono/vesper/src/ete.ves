@@ -185,9 +185,9 @@ fn need_bytes(in bytes: Slice[u8], offset: u64, needed: u64) -> Result[u64, EteE
     };
     if available < needed {
         Result::Err(EteError::Truncated {
-            offset: offset,
-            needed: needed,
-            available: available,
+            offset,
+            needed,
+            available,
         })
     } else {
         Result::Ok(needed)
@@ -208,11 +208,11 @@ fn uleb(in bytes: Slice[u8], at: u64, max: u64, offset: u64) -> Result[UlebOut, 
         let b = byte_at(in bytes, (at +% i));
         value = value | shl(widen_u64(b & 0x7f), (7 *% i));
         if (b & 0x80) == 0 {
-            return Result::Ok(UlebOut { value: value, len: (i +% 1) });
+            return Result::Ok(UlebOut { value, len: (i +% 1) });
         }
         i = i +% 1;
     }
-    Result::Err(EteError::FieldTooLong { offset: offset })
+    Result::Err(EteError::FieldTooLong { offset })
 }
 
 fn clone_isa(in isa: InstructionSet) -> InstructionSet {
@@ -239,7 +239,11 @@ fn clone_ctx(in c: EteContext) -> EteContext {
     }
 }
 
-fn push_address(inout st: EteState, address: u64, in isa: InstructionSet) {
+fn push_address(
+    inout st.{h0_addr, h0_isa, h1_addr, h1_isa, h2_addr, h2_isa, has_h0, has_h1, has_h2}: EteState,
+    address: u64,
+    in isa: InstructionSet
+) {
     st.has_h2 = st.has_h1;
     st.h2_addr = st.h1_addr;
     st.h2_isa = clone_isa(in st.h1_isa);
@@ -310,7 +314,7 @@ fn decode_address(
             return Result::Ok(AddrOut {
                 address: addr,
                 isa: InstructionSet::Is0,
-                len: len,
+                len,
             });
         }
         let mask: u64 = if two { 0xfffe } else { 0xfe };
@@ -324,7 +328,7 @@ fn decode_address(
         return Result::Ok(AddrOut {
             address: addr,
             isa: InstructionSet::Is1,
-            len: len,
+            len,
         });
     }
     if h == 0x9a || h == 0x82 || h == 0x9d || h == 0x85 {
@@ -387,32 +391,32 @@ fn decode_address(
     }
     if h == 0x90 {
         if !st.has_h0 {
-            return Result::Err(EteError::EmptyAddressHistory { offset: offset });
+            return Result::Err(EteError::EmptyAddressHistory { offset });
         }
         let a = st.h0_addr;
         let isa = clone_isa(in st.h0_isa);
         push_address(inout st, a, in isa);
-        return Result::Ok(AddrOut { address: a, isa: isa, len: 0 });
+        return Result::Ok(AddrOut { address: a, isa, len: 0 });
     }
     if h == 0x91 {
         if !st.has_h1 {
-            return Result::Err(EteError::EmptyAddressHistory { offset: offset });
+            return Result::Err(EteError::EmptyAddressHistory { offset });
         }
         let a = st.h1_addr;
         let isa = clone_isa(in st.h1_isa);
         push_address(inout st, a, in isa);
-        return Result::Ok(AddrOut { address: a, isa: isa, len: 0 });
+        return Result::Ok(AddrOut { address: a, isa, len: 0 });
     }
     if h == 0x92 {
         if !st.has_h2 {
-            return Result::Err(EteError::EmptyAddressHistory { offset: offset });
+            return Result::Err(EteError::EmptyAddressHistory { offset });
         }
         let a = st.h2_addr;
         let isa = clone_isa(in st.h2_isa);
         push_address(inout st, a, in isa);
-        return Result::Ok(AddrOut { address: a, isa: isa, len: 0 });
+        return Result::Ok(AddrOut { address: a, isa, len: 0 });
     }
-    Result::Err(EteError::Reserved { offset: offset, header: h })
+    Result::Err(EteError::Reserved { offset, header: h })
 }
 
 fn context_field(in bytes: Slice[u8], at: u64, count: u64) -> u32 {
@@ -423,7 +427,11 @@ fn context_field(in bytes: Slice[u8], at: u64, count: u64) -> u32 {
     wrapping_u32(value)
 }
 
-fn decode_context_info(inout st: EteState, in bytes: Slice[u8], at: u64) -> Result[u64, EteError] {
+fn decode_context_info(
+    inout st.{context, vmid_bytes}: EteState,
+    in bytes: Slice[u8],
+    at: u64
+) -> Result[u64, EteError] {
     match need_bytes(in bytes, at, 1) {
         Result::Ok(_) => {}
         Result::Err(e) => return Result::Err(e),
@@ -452,8 +460,8 @@ fn decode_context_info(inout st: EteState, in bytes: Slice[u8], at: u64) -> Resu
         el: info & 0x03,
         sixty_four: (info & 0x10) != 0,
         non_secure: (info & 0x20) != 0,
-        vmid: vmid,
-        context_id: context_id,
+        vmid,
+        context_id,
     };
     Result::Ok(len)
 }
@@ -465,7 +473,7 @@ fn emit_atoms(inout r#out: ChunkSeq[EteElementAt], offset: u64, pattern: u64, co
             break;
         }
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Atom {
                 executed: (shr(pattern, i) & 1) == 1,
             },
@@ -510,17 +518,17 @@ fn decode_packet(
         if is_async_at(in bytes, offset) {
             st.synced = true;
             r#out.push(EteElementAt {
-                offset: offset,
+                offset,
                 element: EteElement::Sync,
             });
             return Result::Ok(async_len());
         }
-        return Result::Err(EteError::NotSynchronized { offset: offset });
+        return Result::Err(EteError::NotSynchronized { offset });
     }
     if h == 0x00 {
         if is_async_at(in bytes, offset) {
             r#out.push(EteElementAt {
-                offset: offset,
+                offset,
                 element: EteElement::Sync,
             });
             return Result::Ok(async_len());
@@ -532,14 +540,14 @@ fn decode_packet(
         let b1 = byte_at(in bytes, (offset +% 1));
         if b1 == 0x03 {
             r#out.push(EteElementAt {
-                offset: offset,
+                offset,
                 element: EteElement::Discard,
             });
             return Result::Ok(2);
         }
         if b1 == 0x05 {
             r#out.push(EteElementAt {
-                offset: offset,
+                offset,
                 element: EteElement::StreamOverflow,
             });
             return Result::Ok(2);
@@ -549,9 +557,9 @@ fn decode_packet(
                 Result::Ok(_) => {}
                 Result::Err(e) => return Result::Err(e),
             }
-            return Result::Err(EteError::MalformedExtension { offset: offset });
+            return Result::Err(EteError::MalformedExtension { offset });
         }
-        return Result::Err(EteError::MalformedExtension { offset: offset });
+        return Result::Err(EteError::MalformedExtension { offset });
     }
     if h == 0x01 {
         let pl = match uleb(in bytes, at, 1, offset) {
@@ -597,7 +605,7 @@ fn decode_packet(
             len = len +% r.len;
         }
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::TraceInfo {
                 info: f0,
                 key: f1,
@@ -645,17 +653,17 @@ fn decode_packet(
             cycle_count = Option::Some(cc.value);
         }
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Timestamp {
                 timestamp: st.timestamp,
-                cycle_count: cycle_count,
+                cycle_count,
             },
         });
         return Result::Ok(1 +% len);
     }
     if h == 0x04 {
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::TraceOn,
         });
         return Result::Ok(1);
@@ -675,18 +683,18 @@ fn decode_packet(
             }
             let b2 = byte_at(in bytes, (at +% 1));
             if (b2 & 0x80) != 0 {
-                return Result::Err(EteError::FieldTooLong { offset: offset });
+                return Result::Err(EteError::FieldTooLong { offset });
             }
             exception_type = exception_type | (widen_u64(b2 & 0x1f) << 5);
             len = 2;
         }
         let addr_at = at +% len;
         if addr_at >= bytes.len() {
-            return Result::Err(EteError::ExceptionWithoutAddress { offset: offset });
+            return Result::Err(EteError::ExceptionWithoutAddress { offset });
         }
         let ah = byte_at(in bytes, addr_at);
         if !is_addr_header(ah) {
-            return Result::Err(EteError::ExceptionWithoutAddress { offset: offset });
+            return Result::Err(EteError::ExceptionWithoutAddress { offset });
         }
         let ao = match decode_address(inout st, in bytes, ah, (addr_at +% 1), offset) {
             Result::Ok(v) => v,
@@ -704,12 +712,12 @@ fn decode_packet(
             };
             total = total +% clen;
             r#out.push(EteElementAt {
-                offset: offset,
+                offset,
                 element: EteElement::Context(clone_ctx(in st.context)),
             });
         }
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Exception {
                 exception_type: wrapping_u16(exception_type),
                 preferred_return: ao.address,
@@ -720,7 +728,7 @@ fn decode_packet(
     }
     if h == 0x07 {
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::ExceptionReturn,
         });
         return Result::Ok(1);
@@ -730,14 +738,14 @@ fn decode_packet(
     }
     if h >= 0x71 && h <= 0x7f {
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Event { mask: h & 0x0f },
         });
         return Result::Ok(1);
     }
     if h == 0x80 {
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Context(clone_ctx(in st.context)),
         });
         return Result::Ok(1);
@@ -748,7 +756,7 @@ fn decode_packet(
             Result::Err(e) => return Result::Err(e),
         };
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Context(clone_ctx(in st.context)),
         });
         return Result::Ok(1 +% n);
@@ -763,11 +771,11 @@ fn decode_packet(
             Result::Err(e) => return Result::Err(e),
         };
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Context(clone_ctx(in st.context)),
         });
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Address {
                 address: ao.address,
                 isa: ao.isa,
@@ -781,7 +789,7 @@ fn decode_packet(
             Result::Err(e) => return Result::Err(e),
         };
         r#out.push(EteElementAt {
-            offset: offset,
+            offset,
             element: EteElement::Address {
                 address: ao.address,
                 isa: ao.isa,
@@ -826,9 +834,9 @@ fn decode_packet(
         return Result::Ok(1);
     }
     if is_unsupported_header(h) {
-        return Result::Err(EteError::Unsupported { offset: offset, header: h });
+        return Result::Err(EteError::Unsupported { offset, header: h });
     }
-    Result::Err(EteError::Reserved { offset: offset, header: h })
+    Result::Err(EteError::Reserved { offset, header: h })
 }
 
 fn decode_from(

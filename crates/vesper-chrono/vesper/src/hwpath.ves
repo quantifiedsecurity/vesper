@@ -115,12 +115,12 @@ pub fn new_branch_timeline(
         if i >= alen {
             break;
         }
-        let a0 = anchor_at(in anchors.as_slice(), wrapping_sub(i, 1));
+        let a0 = anchor_at(in anchors.as_slice(), i -% 1);
         let a1 = anchor_at(in anchors.as_slice(), i);
         if a1.lamport_seq <= a0.lamport_seq || a1.tsc < a0.tsc {
             return Result::Err(PathError::AnchorsOutOfOrder { index: i });
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let slen = steps.len();
     let mut j: u64 = 0;
@@ -137,7 +137,7 @@ pub fn new_branch_timeline(
         if bad {
             return Result::Err(PathError::BadInterval { index: j });
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     let mut k: u64 = 1;
     loop {
@@ -145,8 +145,8 @@ pub fn new_branch_timeline(
             break;
         }
         let ooo = handle Fail[RuntimeError] in {
-            let l0 = step_lo(in steps[wrapping_sub(k, 1)]);
-            let h0 = step_hi(in steps[wrapping_sub(k, 1)]);
+            let l0 = step_lo(in steps[(k -% 1)]);
+            let h0 = step_hi(in steps[(k -% 1)]);
             let l1 = step_lo(in steps[k]);
             let h1 = step_hi(in steps[k]);
             l1 < l0 || h1 < h0
@@ -157,7 +157,7 @@ pub fn new_branch_timeline(
         if ooo {
             return Result::Err(PathError::StepsOutOfOrder { index: k });
         }
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
     Result::Ok(BranchTimeline {
         anchors: replace(inout anchors, ChunkSeq::new()),
@@ -182,7 +182,7 @@ pub fn anchors_from_events(in events: Slice[FlightEvent]) -> ChunkSeq[EffectAnch
             return _ => 0,
             raise(e, k) => 0,
         };
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     r#out
 }
@@ -219,37 +219,13 @@ pub fn steps_from_pt(in trace: FlowTrace) -> ChunkSeq[TraceStep] {
             return _ => 0,
             raise(e, k) => 0,
         };
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     r#out
 }
 
-fn flush_steps(inout open: ChunkSeq[TraceStep], inout r#out: ChunkSeq[TraceStep], ts: Option[u64]) {
-    let mut rev: ChunkSeq[TraceStep] = ChunkSeq::new();
-    loop {
-        match open.pop() {
-            Option::Some(s) => rev.push(sink s),
-            Option::None => break,
-        }
-    }
-    loop {
-        match rev.pop() {
-            Option::Some(s) => {
-                r#out.push(TraceStep {
-                    from: s.from,
-                    to: s.to,
-                    kind: s.kind,
-                    tsc_lo: s.tsc_lo,
-                    tsc_hi: clone_opt_u64(in ts),
-                });
-            }
-            Option::None => break,
-        }
-    }
-}
-
 fn push_ete_step(
-    inout open: ChunkSeq[TraceStep],
+    inout open: u64,
     inout steps: ChunkSeq[TraceStep],
     inout ts: Option[u64],
     inout at: u64,
@@ -257,14 +233,25 @@ fn push_ete_step(
 ) {
     match el {
         EteElement::Timestamp { timestamp, cycle_count: _ } => {
-            flush_steps(inout open, inout steps, Option::Some(timestamp));
+            // Fill just the steps since the previous timestamp. Steps
+            // following the last timestamp retain an open upper bound.
+            let n = steps.len();
+            for i in open..n {
+                match steps.try_get_mut(i) {
+                    Option::Some(step) => {
+                        step.tsc_hi = Option::Some(timestamp);
+                    }
+                    Option::None => (),
+                }
+            }
+            open = n;
             ts = Option::Some(timestamp);
         }
         EteElement::Address { address, isa } => {
             let from = at;
             at = address;
-            open.push(TraceStep {
-                from: from,
+            steps.push(TraceStep {
+                from,
                 to: Option::Some(address),
                 kind: StepKind::StepAddress(clone_isa(in isa)),
                 tsc_lo: clone_opt_u64(in ts),
@@ -272,25 +259,25 @@ fn push_ete_step(
             });
         }
         EteElement::Atom { executed } => {
-            open.push(TraceStep {
+            steps.push(TraceStep {
                 from: at,
                 to: Option::None,
-                kind: StepKind::StepAtom { executed: executed },
+                kind: StepKind::StepAtom { executed },
                 tsc_lo: clone_opt_u64(in ts),
                 tsc_hi: Option::None,
             });
         }
         EteElement::Exception { exception_type, preferred_return, isa: _ } => {
-            open.push(TraceStep {
+            steps.push(TraceStep {
                 from: preferred_return,
                 to: Option::None,
-                kind: StepKind::StepException { exception_type: exception_type },
+                kind: StepKind::StepException { exception_type },
                 tsc_lo: clone_opt_u64(in ts),
                 tsc_hi: Option::None,
             });
         }
         EteElement::ExceptionReturn => {
-            open.push(TraceStep {
+            steps.push(TraceStep {
                 from: at,
                 to: Option::None,
                 kind: StepKind::StepExceptionReturn,
@@ -303,7 +290,7 @@ fn push_ete_step(
 }
 
 pub fn steps_from_ete(in elements: Slice[EteElementAt]) -> ChunkSeq[TraceStep] {
-    let mut open: ChunkSeq[TraceStep] = ChunkSeq::new();
+    let mut open: u64 = 0;
     let mut steps: ChunkSeq[TraceStep] = ChunkSeq::new();
     let mut ts: Option[u64] = Option::None;
     let mut at: u64 = 0;
@@ -319,9 +306,8 @@ pub fn steps_from_ete(in elements: Slice[EteElementAt]) -> ChunkSeq[TraceStep] {
             return _ => 0,
             raise(e, k) => 0,
         };
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    flush_steps(inout open, inout steps, Option::None);
     steps
 }
 
@@ -332,18 +318,18 @@ fn anchor_index(in tl: BranchTimeline, lamport_seq: u64) -> Result[u64, PathErro
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let a = anchor_at(in tl.anchors.as_slice(), mid);
         if a.lamport_seq == lamport_seq {
             return Result::Ok(mid);
         }
         if a.lamport_seq < lamport_seq {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
     }
-    Result::Err(PathError::UnknownSeq { lamport_seq: lamport_seq })
+    Result::Err(PathError::UnknownSeq { lamport_seq })
 }
 
 fn partition_lo_le(in steps: Slice[TraceStep], tsc: u64) -> u64 {
@@ -353,7 +339,7 @@ fn partition_lo_le(in steps: Slice[TraceStep], tsc: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let pred = handle Fail[RuntimeError] in {
             step_lo(in steps[mid]) <= tsc
         } with {
@@ -361,7 +347,7 @@ fn partition_lo_le(in steps: Slice[TraceStep], tsc: u64) -> u64 {
             raise(e, k) => false,
         };
         if pred {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -376,7 +362,7 @@ fn partition_hi_le(in steps: Slice[TraceStep], tsc: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let pred = handle Fail[RuntimeError] in {
             step_hi(in steps[mid]) <= tsc
         } with {
@@ -384,7 +370,7 @@ fn partition_hi_le(in steps: Slice[TraceStep], tsc: u64) -> u64 {
             raise(e, k) => false,
         };
         if pred {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -399,7 +385,7 @@ fn partition_lo_lt(in steps: Slice[TraceStep], tsc: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let pred = handle Fail[RuntimeError] in {
             step_lo(in steps[mid]) < tsc
         } with {
@@ -407,7 +393,7 @@ fn partition_lo_lt(in steps: Slice[TraceStep], tsc: u64) -> u64 {
             raise(e, k) => false,
         };
         if pred {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -469,12 +455,12 @@ pub fn path_before(in tl: BranchTimeline, to_seq: u64) -> Result[PathSliceRange,
             lamport_seq: to_seq,
         });
     }
-    let prev = anchor_at(in tl.anchors.as_slice(), wrapping_sub(i, 1));
+    let prev = anchor_at(in tl.anchors.as_slice(), i -% 1);
     path_between(in tl, prev.lamport_seq, to_seq)
 }
 
 pub fn reverse_watch_path(
-    inout session: ReplaySession,
+    inout session.{cursor, timeline}: ReplaySession,
     place_hash: u64,
     in tl: BranchTimeline,
 ) -> Result[WatchPathRange, PathError] {
@@ -487,7 +473,7 @@ pub fn reverse_watch_path(
         Result::Err(e) => return Result::Err(e),
     };
     Result::Ok(WatchPathRange {
-        cursor: cursor,
-        path: path,
+        cursor,
+        path,
     })
 }

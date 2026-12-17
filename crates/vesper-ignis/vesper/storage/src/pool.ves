@@ -52,7 +52,7 @@ pub enum TileCompletion[T] {
 }
 
 pub fn slot_ledger(limit: u64) -> SlotLedger {
-    SlotLedger { limit: limit, sequence: 0, owners: ChunkSeq::new[u64]() }
+    SlotLedger { limit, sequence: 0, owners: ChunkSeq::new[u64]() }
 }
 
 /// Allocate ownership records at heap creation, before frame submission.
@@ -73,7 +73,7 @@ pub fn slot_owner(in slots: SlotLedger, index: u64) -> u64 {
 
 pub fn claim_slot(inout slots: SlotLedger, index: u64) -> Option[u64] {
     if index >= slots.limit
-        || slots.sequence >= wrapping_sub(LAST_GENERATION, 1)
+        || slots.sequence >= (LAST_GENERATION -% 1)
         || slot_owner(in slots, index) != FREE
     {
         return Option::None;
@@ -81,7 +81,7 @@ pub fn claim_slot(inout slots: SlotLedger, index: u64) -> Option[u64] {
     while slots.owners.len() <= index {
         slots.owners.push(FREE);
     }
-    slots.sequence = wrapping_add(slots.sequence, 1);
+    slots.sequence = slots.sequence +% 1;
     slots.owners.try_set(index, slots.sequence);
     Option::Some(slots.sequence)
 }
@@ -104,7 +104,7 @@ pub fn slots_busy(in slots: SlotLedger) -> bool {
 }
 
 pub fn tile_pool(heap: u64, budget_bytes: u64) -> VramTilePool {
-    VramTilePool { heap: heap, slots: slot_ledger(budget_bytes / TILE_BYTES) }
+    VramTilePool { heap, slots: slot_ledger(budget_bytes / TILE_BYTES) }
 }
 
 pub fn reserve_tile[T](
@@ -126,15 +126,15 @@ pub fn reserve_tile[T](
     let Option::Some(generation) = claim_slot(inout pool.slots, slot) else {
         return Option::None;
     };
-    let allocation = Allocation { heap: pool.heap, slot: slot, generation: generation };
+    let allocation = Allocation { heap: pool.heap, slot, generation };
     Option::Some(PendingTileLoad {
-        allocation: allocation,
+        allocation,
         load: track_submitted_load(request, fence, slot, srv)
     })
 }
 
 pub fn placement_offset[T](in pending: PendingTileLoad[T]) -> u64 {
-    wrapping_mul(pending.allocation.slot, TILE_BYTES)
+    pending.allocation.slot *% TILE_BYTES
 }
 
 pub fn complete_tile[T](
@@ -144,27 +144,22 @@ pub fn complete_tile[T](
     let PendingTileLoad { allocation, load } = pending;
     match finish_load(sink load, observation) {
         Result::Ok(LoadOutcome::Ready(asset)) =>
-            TileCompletion::PoolLoaded(ResidentAsset { allocation: allocation, asset: asset }),
-        Result::Ok(LoadOutcome::TileLoadFailed(failure)) => TileCompletion::PoolFailed(
-            failure.hresult,
-            RetiredFenceReceipt { allocation: allocation }
-        ),
+            TileCompletion::PoolLoaded(ResidentAsset { allocation, asset }),
+        Result::Ok(LoadOutcome::TileLoadFailed(failure)) =>
+            TileCompletion::PoolFailed(failure.hresult, RetiredFenceReceipt { allocation }),
         Result::Err(deferred) => {
             let LoadDeferred { reason, pending } = deferred;
-            TileCompletion::PoolWaiting(
-                reason,
-                PendingTileLoad { allocation: allocation, load: pending }
-            )
+            TileCompletion::PoolWaiting(reason, PendingTileLoad { allocation, load: pending })
         },
     }
 }
 
 pub fn tile_srv[T](
-    inout tile: ResidentAsset[T],
+    inout tile.{asset.consumers, asset.runtime, asset.srv}: ResidentAsset[T],
     fence: FencePoint
 ) -> Result[BindlessSrv[T], ResidencyError] {
     let index = descriptor_for_submission(inout tile.asset, fence)?;
-    Result::Ok(BindlessSrv { index: index })
+    Result::Ok(BindlessSrv { index })
 }
 
 pub fn retire_tile[T](
@@ -173,10 +168,10 @@ pub fn retire_tile[T](
 ) -> Result[RetiredFenceReceipt, ResidentAsset[T]] {
     let ResidentAsset { allocation, asset } = tile;
     match evict_after_fences(sink asset, in observations) {
-        Result::Ok(_) => Result::Ok(RetiredFenceReceipt { allocation: allocation }),
+        Result::Ok(_) => Result::Ok(RetiredFenceReceipt { allocation }),
         Result::Err(deferred) => {
             let EvictionDeferred { reason: _, resident } = deferred;
-            Result::Err(ResidentAsset { allocation: allocation, asset: resident })
+            Result::Err(ResidentAsset { allocation, asset: resident })
         },
     }
 }
@@ -189,7 +184,7 @@ pub fn reclaim_verified_slot(
     if pool.heap != allocation.heap
         || !release_slot(inout pool.slots, allocation.slot, allocation.generation)
     {
-        return Result::Err(RetiredFenceReceipt { allocation: allocation });
+        return Result::Err(RetiredFenceReceipt { allocation });
     }
     Result::Ok(())
 }

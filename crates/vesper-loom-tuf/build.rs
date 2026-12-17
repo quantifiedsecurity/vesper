@@ -29,8 +29,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // Skip cycle detection in delegation graph traversal.
     (
         "graph",
-        "                    if at_u8(in visit, child) == VISIT_ON_PATH {",
-        "                    if false && at_u8(in visit, child) == VISIT_ON_PATH {",
+        "                if next.active {",
+        "                if false && next.active {",
     ),
     // Off-by-one in Ed25519 quorum threshold check.
     (

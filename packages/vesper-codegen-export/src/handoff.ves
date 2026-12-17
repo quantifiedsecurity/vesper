@@ -63,6 +63,8 @@ struct H {
     // the hash-consed nodes, in index order, and where each starts
     nodes: ChunkSeq[u64],
     starts: ChunkSeq[u64],
+    // Declaration order followed by the active recursive node keys.
+    scratch: ChunkSeq[u64],
     r#out: ChunkSeq[u64],
 }
 
@@ -78,11 +80,11 @@ const BYTE_SHIFT: u32 = 8;
 // The word after the string at `p` (its length, then its words).
 fn str_end(in a: ChunkSeq[u64], p: u64) -> u64 {
     let len = at(in a, p);
-    wrapping_add(inc(p), wrapping_shr_u64(wrapping_add(len, WORD_ROUND_UP), WORD_BYTES_SHIFT))
+    (inc(p) +% wrapping_shr_u64(len +% WORD_ROUND_UP, WORD_BYTES_SHIFT))
 }
 
 fn str_byte(in a: ChunkSeq[u64], p: u64, i: u64) -> u8 {
-    let word = at(in a, wrapping_add(inc(p), wrapping_shr_u64(i, WORD_BYTES_SHIFT)));
+    let word = at(in a, inc(p) +% wrapping_shr_u64(i, WORD_BYTES_SHIFT));
     wrapping_u8(
         wrapping_shr_u64(word, wrapping_u32(wrapping_shl_u64(i & WORD_BYTES_MASK, BYTE_BITS_SHIFT)))
             & BYTE_MASK
@@ -191,12 +193,12 @@ fn opt_end(in a: ChunkSeq[u64], p: u64) -> u64 {
 }
 
 impl H {
-    fn push(inout self, x: u64) {
+    fn push(inout self.{r#out}, x: u64) {
         self.r#out.push(x);
     }
 
     // `Enc::name` of `bytes`: its index, numbered at its first use.
-    fn name_of(inout self, in bytes: Slice[u8]) -> u64 {
+    fn name_of(inout self.{index, names, order}, in bytes: Slice[u8]) -> u64 {
         let sym = self.names.intern(in bytes);
         loop {
             if self.index.len() > w(sym) {
@@ -206,7 +208,7 @@ impl H {
         }
         let i = u64_at(in self.index, w(sym));
         if i != 0 {
-            return wrapping_sub(i, 1);
+            return i -% 1;
         }
         let next = self.order.len();
         let ok = self.index.try_set(w(sym), inc(next));
@@ -215,13 +217,13 @@ impl H {
     }
 
     // `Enc::name` of the string at `p`.
-    fn name(inout self, p: u64) -> u64 {
+    fn name(inout self.{index, names, order, a}, p: u64) -> u64 {
         let b = str_bytes(in self.a, p);
         self.name_of(in b.as_slice())
     }
 
     // `Enc::opt` of the optional string at `p`.
-    fn opt(inout self, p: u64) -> u64 {
+    fn opt(inout self.{a, index, names, order}, p: u64) -> u64 {
         if at(in self.a, p) == 0 {
             0
         } else {
@@ -230,14 +232,14 @@ impl H {
     }
 
     // The index of a node, adding it when new.
-    fn node(inout self, in key: ChunkSeq[u64]) -> u64 {
+    fn node(inout self.{nodes, starts, scratch}, base: u64) -> u64 {
         for i in 0..self.starts.len() {
             let s = at(in self.starts, i);
-            let n = wrapping_add(NODE_HEAD, at(in self.nodes, wrapping_add(s, NODE_PART_COUNT)));
-            if n == key.len() {
+            let n = NODE_HEAD +% at(in self.nodes, s +% NODE_PART_COUNT);
+            if n == self.scratch.len() -% base {
                 let mut same = true;
                 for j in 0..n {
-                    if at(in self.nodes, wrapping_add(s, j)) != at(in key, j) {
+                    if at(in self.nodes, s +% j) != at(in self.scratch, base +% j) {
                         same = false;
                         break;
                     }
@@ -249,7 +251,9 @@ impl H {
         }
         let i = self.starts.len();
         self.starts.push(self.nodes.len());
-        self.nodes.extend(in key.as_slice());
+        for j in base..self.scratch.len() {
+            self.nodes.push(at(in self.scratch, j));
+        }
         i
     }
 
@@ -259,7 +263,8 @@ impl H {
         let q = inc(p);
         let mut name: u64 = 0;
         let mut flag: u64 = 0;
-        let mut ids = ChunkSeq::new[u64]();
+        let base = self.scratch.len();
+        self.scratch.resize(base +% NODE_HEAD, 0);
         let mut r = q;
         if kind == widen_u64(K_SCALAR)
             || kind == widen_u64(K_OBJECT)
@@ -280,21 +285,22 @@ impl H {
             r = inc(r);
             for _i in 0..n {
                 let (id, next) = self.ty(r);
-                ids.push(id);
+                self.scratch.push(id);
                 r = next;
             }
         } else {
             let (id, next) = self.ty(q);
-            ids.push(id);
+            self.scratch.push(id);
             r = next;
         }
-        let mut key = ChunkSeq::new[u64]();
-        key.push(kind);
-        key.push(name);
-        key.push(flag);
-        key.push(ids.len());
-        key.extend(in ids.as_slice());
-        (self.node(in key), r)
+        let parts = self.scratch.len() -% base -% NODE_HEAD;
+        let _ = self.scratch.try_set(base, kind);
+        let _ = self.scratch.try_set(inc(base), name);
+        let _ = self.scratch.try_set(inc(inc(base)), flag);
+        let _ = self.scratch.try_set(base +% NODE_PART_COUNT, parts);
+        let id = self.node(base);
+        self.scratch.truncate(base);
+        (id, r)
     }
 
     // One declaration at `p` (`decode_plan`'s type decl), written.
@@ -302,10 +308,10 @@ impl H {
         let name = self.name(p);
         let mut r = str_end(in self.a, p);
         let is_enum = at(in self.a, r);
-        let words = at(in self.a, wrapping_add(r, DECL_WORDS));
-        let handle = at(in self.a, wrapping_add(r, DECL_HANDLE));
-        let linear = at(in self.a, wrapping_add(r, DECL_LINEAR));
-        r = wrapping_add(r, DECL_HEAD);
+        let words = at(in self.a, r +% DECL_WORDS);
+        let handle = at(in self.a, r +% DECL_HANDLE);
+        let linear = at(in self.a, r +% DECL_LINEAR);
+        r = r +% DECL_HEAD;
         let drop = self.opt(r);
         r = opt_end(in self.a, r);
         let owns = at(in self.a, r);
@@ -405,7 +411,7 @@ impl H {
         r = next;
         let result_words = at(in self.a, r);
         let result_pointer = at(in self.a, inc(r));
-        r = wrapping_add(r, RESULT_HEAD);
+        r = r +% RESULT_HEAD;
         let ne = at(in self.a, r);
         r = inc(r);
         self.push(result);
@@ -437,7 +443,7 @@ impl H {
     }
 
     // One foreign library at `p`, written; the word after it.
-    fn foreign(inout self, p: u64) -> u64 {
+    fn foreign(inout self.{a, index, names, order, r#out}, p: u64) -> u64 {
         let name = self.name(p);
         let mut r = str_end(in self.a, p);
         let handler = self.name(r);
@@ -460,7 +466,7 @@ impl H {
 
 // The word after the declaration at `p`.
 fn skip_decl(in a: ChunkSeq[u64], p: u64) -> u64 {
-    let mut r = wrapping_add(str_end(in a, p), DECL_HEAD);
+    let mut r = str_end(in a, p) +% DECL_HEAD;
     r = opt_end(in a, r);
     r = inc(r);
     let m = at(in a, r);
@@ -484,9 +490,7 @@ fn skip_decl(in a: ChunkSeq[u64], p: u64) -> u64 {
 
 fn put_word_bytes(inout o: ChunkSeq[u8], x: u64) {
     for i in 0..WORD_BYTES {
-        o.push(wrapping_u8(
-            wrapping_shr_u64(x, wrapping_u32(wrapping_mul(i, BYTE_BITS))) & BYTE_MASK
-        ));
+        o.push(wrapping_u8(wrapping_shr_u64(x, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK));
     }
 }
 
@@ -591,7 +595,7 @@ pub fn binding_input_of_plan(
     has_types_path: bool,
     in types_path: Slice[u8]
 ) -> Option[ChunkSeq[u8]] {
-    if answer.len() == 0 || at(in answer, 0) != PLAN_OK {
+    if answer.is_empty() || at(in answer, 0) != PLAN_OK {
         return Option::None;
     }
     let mut h = H {
@@ -601,6 +605,7 @@ pub fn binding_input_of_plan(
         order: ChunkSeq::new[u32](),
         nodes: ChunkSeq::new[u64](),
         starts: ChunkSeq::new[u64](),
+        scratch: ChunkSeq::new[u64](),
         r#out: ChunkSeq::new[u64](),
     };
     h.a.extend(in answer.as_slice());
@@ -643,31 +648,32 @@ pub fn binding_input_of_plan(
     // The declarations, in name order.
     let nd = at(in h.a, r);
     r = inc(r);
-    let mut decls = ChunkSeq::new[u64]();
     for _i in 0..nd {
-        decls.push(r);
+        h.scratch.push(r);
         r = skip_decl(in h.a, r);
     }
-    for i in 1..decls.len() {
-        let x = at(in decls, i);
+    for i in 1..nd {
+        let x = at(in h.scratch, i);
         let mut j = i;
         loop {
             if j == 0 {
                 break;
             }
-            let prev = at(in decls, wrapping_sub(j, 1));
+            let prev = at(in h.scratch, j -% 1);
             if str_cmp(in h.a, prev, x) <= 0 {
                 break;
             }
-            let ok = decls.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            let ok = h.scratch.try_set(j, prev);
+            j = j -% 1;
         }
-        let ok2 = decls.try_set(j, x);
+        let ok2 = h.scratch.try_set(j, x);
     }
     h.push(nd);
-    for i in 0..decls.len() {
-        h.decl(at(in decls, i));
+    for i in 0..nd {
+        let offset = at(in h.scratch, i);
+        h.decl(offset);
     }
+    h.scratch.clear();
     let nfn = at(in h.a, r);
     r = inc(r);
     h.push(nfn);

@@ -133,7 +133,7 @@ pub fn exprs_new() -> Exprs {
     }
 }
 
-fn at32(in seq: ChunkSeq[u32], i: u64) -> u32 {
+fn at32(in seq: Slice[u32], i: u64) -> u32 {
     seq.try_get(i).unwrap_or(NONE32)
 }
 
@@ -177,7 +177,7 @@ impl Exprs {
         if i >= widen_u64(row.kid_count) {
             return NONE32;
         }
-        at32(in self.kids, wrapping_add(widen_u64(row.kid_start), i))
+        at32(in self.kids.as_slice(), widen_u64(row.kid_start) +% i)
     }
 
     // One past the last row of `expr`'s subtree: rows are written in
@@ -188,9 +188,9 @@ impl Exprs {
         loop {
             let row = self.row(at);
             if row.kid_count == 0 {
-                return wrapping_add(at, 1);
+                return at +% 1;
             }
-            at = self.kid(at, wrapping_sub(widen_u64(row.kid_count), 1));
+            at = self.kid(at, widen_u64(row.kid_count) -% 1);
         }
     }
 
@@ -200,7 +200,7 @@ impl Exprs {
 
     pub fn ty_at(in self, expr: u32, i: u64) -> u32 {
         let row = self.row(expr);
-        at32(in self.tys, wrapping_add(widen_u64(row.ty_start), i))
+        at32(in self.tys.as_slice(), widen_u64(row.ty_start) +% i)
     }
 
     pub fn pat(in self, pattern: u32) -> PatRow {
@@ -213,7 +213,7 @@ impl Exprs {
 
     pub fn pat_kid(in self, pattern: u32, i: u64) -> u32 {
         let row = self.pat(pattern);
-        at32(in self.pat_kids, wrapping_add(widen_u64(row.kid_start), i))
+        at32(in self.pat_kids.as_slice(), widen_u64(row.kid_start) +% i)
     }
 
     pub fn fn_count(in self) -> u64 {
@@ -236,24 +236,24 @@ impl Exprs {
     }
 
     pub fn param_pass(in self, func: FnRow, i: u64) -> u8 {
-        self.param_passes.try_get(wrapping_add(widen_u64(func.param_start), i)).unwrap_or(0)
+        self.param_passes.try_get(widen_u64(func.param_start) +% i).unwrap_or(0)
     }
 
     pub fn param_type(in self, func: FnRow, i: u64) -> u32 {
-        at32(in self.param_types, wrapping_add(widen_u64(func.param_start), i))
+        at32(in self.param_types.as_slice(), widen_u64(func.param_start) +% i)
     }
 
-    fn set(inout self, expr: u32, row: ExprRow) {
+    fn set(inout self.{rows}, expr: u32, row: ExprRow) {
         let ok = self.rows.try_set(widen_u64(expr), row);
     }
 
     // Moves the children `stack[mark..]` of a pattern to `pat_kids`;
     // returns where they start.
-    fn finish_pat_kids(inout self, mark: u64) -> u32 {
+    fn finish_pat_kids(inout self.{pat_kids, stack}, mark: u64) -> u32 {
         let start = wrapping_u32(self.pat_kids.len());
         let end = self.stack.len();
         for i in mark..end {
-            self.pat_kids.push(at32(in self.stack, i));
+            self.pat_kids.push(at32(in self.stack.as_slice(), i));
         }
         self.stack.truncate(mark);
         start
@@ -261,7 +261,7 @@ impl Exprs {
 }
 
 fn sym(in nmap: ChunkSeq[u32], name_id: u64) -> u32 {
-    at32(in nmap, name_id)
+    at32(in nmap.as_slice(), name_id)
 }
 
 // One pattern, in pre-order: kind, start, end, then Bind: name; Tuple: n,
@@ -277,14 +277,7 @@ pub fn read_pat(
     let start = reader.word(in bytes);
     let end = reader.word(in bytes);
     let id = wrapping_u32(exprs.pats.len());
-    exprs.pats.push(PatRow {
-        kind: kind,
-        start: start,
-        end: end,
-        name: NONE32,
-        kid_start: 0,
-        kid_count: 0
-    });
+    exprs.pats.push(PatRow { kind, start, end, name: NONE32, kid_start: 0, kid_count: 0 });
     let mut name = NONE32;
     let mark = exprs.stack.len();
     if kind == P_BIND {
@@ -304,32 +297,24 @@ pub fn read_pat(
             exprs.stack.push(kid);
         }
     }
-    let kid_count = wrapping_u32(wrapping_sub(exprs.stack.len(), mark));
+    let kid_count = wrapping_u32(exprs.stack.len() -% mark);
     let kid_start = exprs.finish_pat_kids(mark);
-    let ok = exprs.pats.try_set(
-        widen_u64(id),
-        PatRow {
-            kind: kind,
-            start: start,
-            end: end,
-            name: name,
-            kid_start: kid_start,
-            kid_count: kid_count
-        }
-    );
+    let ok = exprs
+        .pats
+        .try_set(widen_u64(id), PatRow { kind, start, end, name, kid_start, kid_count });
     id
 }
 
 fn read_types_into(
     inout reader: Reader,
     in bytes: Slice[u8],
-    inout exprs: Exprs,
+    inout exprs.{tys}: Exprs,
     in tmap: ChunkSeq[u32],
     n: u64
 ) -> u32 {
     let start = wrapping_u32(exprs.tys.len());
     for i in 0..n {
-        exprs.tys.push(at32(in tmap, reader.word(in bytes)));
+        exprs.tys.push(at32(in tmap.as_slice(), reader.word(in bytes)));
     }
     start
 }
@@ -397,7 +382,7 @@ pub fn read_expr(
             let tag = reader.word(in bytes);
             if tag == 0 {
                 let pattern = read_pat(inout reader, in bytes, inout exprs, in nmap, in tmap);
-                let let_ty = at32(in tmap, reader.word(in bytes));
+                let let_ty = at32(in tmap.as_slice(), reader.word(in bytes));
                 let mut kid_up = up_none();
                 kid_up.is_let = true;
                 kid_up.pat = pattern;
@@ -478,8 +463,8 @@ pub fn read_expr(
         let n = reader.word(in bytes);
         row.ty_start = read_types_into(inout reader, in bytes, inout exprs, in tmap, n);
         row.ty_count = wrapping_u32(n);
-        row.ty = at32(in tmap, reader.word(in bytes));
-        row.expected = at32(in tmap, reader.word(in bytes));
+        row.ty = at32(in tmap.as_slice(), reader.word(in bytes));
+        row.expected = at32(in tmap.as_slice(), reader.word(in bytes));
         let kid = read_expr(inout reader, in bytes, inout exprs, in nmap, in tmap, up_none());
         exprs.stack.push(kid);
     } else if kind == E_HANDLE {
@@ -527,9 +512,9 @@ pub fn read_expr(
     // in `up`), so the local row, with its children, is the whole row.
     let end_kids = exprs.stack.len();
     row.kid_start = wrapping_u32(exprs.kids.len());
-    row.kid_count = wrapping_u32(wrapping_sub(end_kids, mark));
+    row.kid_count = wrapping_u32(end_kids -% mark);
     for i in mark..end_kids {
-        let kid = at32(in exprs.stack, i);
+        let kid = at32(in exprs.stack.as_slice(), i);
         exprs.kids.push(kid);
     }
     exprs.stack.truncate(mark);
@@ -553,22 +538,22 @@ pub fn read_fn(
     let param_start = wrapping_u32(exprs.param_passes.len());
     for i in 0..param_count {
         exprs.param_passes.push(wrapping_u8(reader.word(in bytes)));
-        exprs.param_types.push(at32(in tmap, reader.word(in bytes)));
+        exprs.param_types.push(at32(in tmap.as_slice(), reader.word(in bytes)));
     }
-    let result = at32(in tmap, reader.word(in bytes));
+    let result = at32(in tmap.as_slice(), reader.word(in bytes));
     let body = if reader.word(in bytes) != 0 {
         read_expr(inout reader, in bytes, inout exprs, in nmap, in tmap, up_none())
     } else {
         NONE32
     };
     FnRow {
-        name: name,
-        generics: generics,
-        worker_row: worker_row,
-        param_start: param_start,
+        name,
+        generics,
+        worker_row,
+        param_start,
         param_count: wrapping_u32(param_count),
-        result: result,
-        body: body
+        result,
+        body
     }
 }
 
@@ -584,7 +569,7 @@ pub fn read_fns(
     // An expression takes at least three words (kind, start, end), so a
     // ninth of the words left is a fair first size for the tables.
     let left = if reader.pos < bytes.len() {
-        wrapping_sub(bytes.len(), reader.pos) >> 3
+        (bytes.len() -% reader.pos) >> 3
     } else {
         0
     };

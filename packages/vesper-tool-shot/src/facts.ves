@@ -67,15 +67,15 @@ fn byte(in b: Slice[u8], at: u64) -> u8 {
 
 // Whether `b[from..to]` starts with three of `mark`.
 fn starts_with_fence(in b: Slice[u8], from: u64, to: u64, mark: u8) -> bool {
-    if wrapping_sub(to, from) < FENCE_LEN {
+    if (to -% from) < FENCE_LEN {
         return false;
     }
     let mut i: u64 = 0;
     while i < FENCE_LEN {
-        if byte(in b, wrapping_add(from, i)) != mark {
+        if byte(in b, from +% i) != mark {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     true
 }
@@ -92,12 +92,12 @@ fn wrap_example(
     while at < display.len() {
         let mut end = at;
         while end < display.len() && byte(in display, end) != LINE_FEED {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
-        let next_line = wrapping_add(end, 1);
+        let next_line = end +% 1;
         // `str::lines`: a `\r` before the line feed is not part of the line.
-        if end > at && byte(in display, wrapping_sub(end, 1)) == CARRIAGE_RETURN {
-            end = wrapping_sub(end, 1);
+        if end > at && byte(in display, end -% 1) == CARRIAGE_RETURN {
+            end = end -% 1;
         }
         let body = trim_start(in display, at, end);
         if starts_with_fence(in display, body, end, BACKTICK)
@@ -154,7 +154,15 @@ fn verdict(in answer: Slice[u8], inout failure: ChunkSeq[u8]) -> bool {
 
 // One call to the compiler for everything the card needs from the checker:
 // the `--verify` verdict, Tier 1 facts and an answer for each asked span.
+struct CalloutWork {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    error: ChunkSeq[u8],
+    reason: ChunkSeq[u8]
+}
+
 fn ask(
+    inout reason: ChunkSeq[u8],
     in doc: ShotDocument,
     verify: bool,
     in starts: ChunkSeq[u64],
@@ -183,7 +191,7 @@ fn ask(
     }
     let mut i: u64 = 0;
     while i < starts.len() {
-        if extra.len() != 0 {
+        if !extra.is_empty() {
             extra.push(OPTION_SEPARATOR);
         }
         extra.extend(in OPTION_SPAN.as_bytes());
@@ -192,9 +200,9 @@ fn ask(
         extra.push(DOT);
         extra.push(DOT);
         push_decimal(inout extra, at_u64(in ends, i));
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    reason.clear();
     let answer = facts_about(
         in SHOT_FACTS,
         in doc.display.as_slice(),
@@ -202,7 +210,7 @@ fn ask(
         in extra.as_slice(),
         inout reason
     );
-    if wrapped_path.len() != 0 {
+    if !wrapped_path.is_empty() {
         remove_staged(in wrapped_path.as_slice());
     }
     match answer {
@@ -250,7 +258,7 @@ fn read_answers(
             k.reply_end.push(k.reply_text.len());
         }
         item = next(in answer, item);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     true
 }
@@ -283,13 +291,17 @@ pub fn highlight_and_pins(
         },
     };
     // `--verify` reports first, as it ran before highlighting.
-    let mut asked_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut asked_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut first_error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut work = CalloutWork {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        error: ChunkSeq::new[u8](),
+        reason: ChunkSeq::new[u8]()
+    };
+
     let mut collected = false;
     let tier0 = tier0_highlight(in display.as_str(), TIER_LOSSLESS, sink no_fallback());
     match tier0 {
-        Option::None => first_error.extend(in HIGHLIGHTED_ERROR_TOKENS.as_bytes()),
+        Option::None => work.error.extend(in HIGHLIGHTED_ERROR_TOKENS.as_bytes()),
         Option::Some(t) => {
             let spans = spans_of(in t);
             let mut scratch = pins_empty();
@@ -298,25 +310,32 @@ pub fn highlight_and_pins(
                 in spans,
                 in knowledge_empty(),
                 true,
-                inout asked_starts,
-                inout asked_ends,
+                inout work.starts,
+                inout work.ends,
                 inout scratch,
-                inout first_error
+                inout work.error
             );
         },
     }
     if !collected {
         if verify {
             let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            match ask(in doc, true, in none, in none, inout failure) {
+            match ask(inout work.reason, in doc, true, in none, in none, inout failure) {
                 Option::None => return false,
                 Option::Some(_) => (),
             }
         }
-        failure.extend(in first_error.as_slice());
+        failure.extend(in work.error.as_slice());
         return false;
     }
-    let answer = match ask(in doc, verify, in asked_starts, in asked_ends, inout failure) {
+    let answer = match ask(
+        inout work.reason,
+        in doc,
+        verify,
+        in work.starts,
+        in work.ends,
+        inout failure
+    ) {
         Option::Some(a) => a,
         Option::None => return false,
     };
@@ -330,32 +349,32 @@ pub fn highlight_and_pins(
         }
         outcome = outcome_at(in bytes, chroma);
     }
-    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let highlighted = match highlight_with(in display.as_str(), sink outcome, inout reason) {
+    work.error.clear();
+    let highlighted = match highlight_with(in display.as_str(), sink outcome, inout work.error) {
         Option::Some(h) => h,
         Option::None => {
             failure.extend(in HIGHLIGHT_PREFIX.as_bytes());
-            failure.extend(in reason.as_slice());
+            failure.extend(in work.error.as_slice());
             return false;
         },
     };
     let mut k = knowledge_empty();
-    if !read_answers(in bytes, in asked_starts, in asked_ends, inout k) {
+    if !read_answers(in bytes, in work.starts, in work.ends, inout k) {
         failure.extend(in NO_ANSWERS.as_bytes());
         return false;
     }
     copy_hovers(in highlighted, inout k);
     card.spans = spans_of(in highlighted);
     card.live.extend(in highlighted.live.as_slice());
-    let mut ignored_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ignored_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    work.starts.clear();
+    work.ends.clear();
     resolve_callouts(
         in doc,
         in card.spans,
         in k,
         false,
-        inout ignored_starts,
-        inout ignored_ends,
+        inout work.starts,
+        inout work.ends,
         inout pins,
         inout failure
     )

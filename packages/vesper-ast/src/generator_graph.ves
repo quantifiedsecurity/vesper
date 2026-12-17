@@ -1,4 +1,5 @@
 // Build scalar generator dispatch graphs and plan the copy slots they save.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::{
     Ast, AdtNode, VariantNode, ParamNode, PatNode, ExprNode, StmtNode, ArgNode, list_len, list_at,
     type_at, pat_at, none, TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY, EX_IF, EX_NAME, EX_LITERAL,
@@ -14,13 +15,14 @@ use self::generators::{
     GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, GENERATOR_BODY,
     OPTION_ABSENT, STMT_EXPR, STMT_LET, PAT_BIND, EX_LOOP, EX_MATCH, EX_BREAK, EX_CONTINUE,
     EX_RETURN, generator_statement, generator_number, generator_at, generator_capture_edges,
-    collect_pattern_bindings, generator_binding, GeneratorLocal, generator_mentions_capture,
-    INFERRED_TYPE, GeneratorFrame, generator_bind_pattern, generator_field, generator_name,
-    PAT_TUPLE, PAT_WILD, EX_ASSIGN, EX_TRY, EX_INDEX, generator_local, generator_payload_type,
-    generator_call_result, generator_inferred_call_result, generator_field_result, generator_option,
-    generator_option_type, generator_take, generator_indexed_item, generator_borrow_place,
-    generator_method_result, generator_method_call_with, AFFINE_AST_MODE, LINEAR_AST_MODE,
-    EX_STRUCT, NAMED_PATTERN_FIELD_WORDS, EX_FOR, EX_RANGE
+    collect_pattern_bindings, binding_matches, pattern_child, pattern_child_count,
+    generator_binding, GeneratorLocal, generator_mentions_capture, INFERRED_TYPE, GeneratorFrame,
+    generator_bind_pattern, generator_field, generator_name, PAT_TUPLE, PAT_WILD, EX_ASSIGN, EX_TRY,
+    EX_INDEX, generator_local, generator_payload_type, generator_call_result,
+    generator_inferred_call_result, generator_field_result, generator_option, generator_option_type,
+    generator_take, generator_indexed_item, generator_borrow_place, generator_method_result,
+    generator_method_call_with, AFFINE_AST_MODE, LINEAR_AST_MODE, EX_STRUCT,
+    NAMED_PATTERN_FIELD_WORDS, EX_FOR, EX_RANGE
 };
 use self::generator_types::{
     COPY_AST_MODE, generator_copy_capture, generator_local_mode, generator_sequence_type,
@@ -66,12 +68,12 @@ pub fn plan_copy_slots(
     let mut declared = ChunkSeq::new[CopyBinding]();
     for pc in 0..steps.len() {
         if let Option::Some(step) = steps.try_get(pc) {
-            if !copy_slot_expression(in l, step.item) {
+            if !copy_slot_expression(inout l, step.item) {
                 return Option::None;
             }
             for j in 0..step.statements.len() {
                 let stmt = generator_statement(in l, u32_at(in step.statements, j));
-                if !copy_slot_expression(in l, stmt.value) {
+                if !copy_slot_expression(inout l, stmt.value) {
                     return Option::None;
                 }
                 if stmt.kind == STMT_LET {
@@ -89,12 +91,12 @@ pub fn plan_copy_slots(
     let mut copies = ChunkSeq::new[GeneratorLocal]();
     let mut slots = ChunkSeq::new[u32]();
     slots.resize(locals.len(), none());
-    let mut last_reads = ChunkSeq::new[u32]();
-    let mut ordered = ChunkSeq::new[u32]();
+    let mut last_reads = take_vector[u32](inout l.scratch.ids);
+    let mut ordered = take_vector[u32](inout l.scratch.ids);
     for i in 0..locals.len() {
         let local = locals.try_get(i)?;
         let binding = declared.try_get(i)?;
-        let last = local_last_read(in l, in steps, binding.after, local.name);
+        let last = local_last_read(in l, in steps.as_slice(), binding.after, local.name);
         last_reads.push(n32(last));
         if last == 0 {
             continue;
@@ -157,6 +159,8 @@ pub fn plan_copy_slots(
         let saved = list_from(inout l, row);
         push(inout l, saved);
     }
+    return_vector[u32](inout l.scratch.ids, sink last_reads);
+    return_vector[u32](inout l.scratch.ids, sink ordered);
     Option::Some(sink CopySlotPlan {
         locals: copies,
         rows: list_from(inout l, rows),
@@ -164,9 +168,11 @@ pub fn plan_copy_slots(
     })
 }
 
-fn copy_slot_expression(in l: L, id: u32) -> bool {
-    let mut unused = ChunkSeq::new[u32]();
-    branch_local_reads(in l, id, none(), false, inout unused)
+fn copy_slot_expression(inout l: L, id: u32) -> bool {
+    let mut unused = take_vector[u32](inout l.scratch.ids);
+    let valid = branch_local_reads(in l, id, none(), false, inout unused);
+    return_vector[u32](inout l.scratch.ids, sink unused);
+    valid
 }
 
 pub fn restore_copy_slots(
@@ -175,11 +181,11 @@ pub fn restore_copy_slots(
     in locals: ChunkSeq[GeneratorLocal],
     row: u32
 ) -> (u32, u32) {
-    if locals.len() == 0 || list_len(in l.ast, row) == 0 {
+    if locals.is_empty() || list_len(in l.ast, row) == 0 {
         return (none(), none());
     }
-    let mut patterns = ChunkSeq::new[u32]();
-    let mut values = ChunkSeq::new[u32]();
+    let mut patterns = take_vector[u32](inout l.scratch.ids);
+    let mut values = take_vector[u32](inout l.scratch.ids);
     for i in 0..list_len(in l.ast, row) {
         let slot = list_at(in l.ast, row, i);
         if let Option::Some(local) = locals.try_get(w(slot)) {
@@ -207,18 +213,20 @@ pub fn restore_copy_slots(
     for i in 0..values.len() {
         push(inout l, u32_at(in values, i));
     }
+    return_vector[u32](inout l.scratch.ids, sink values);
     let value_list = list_from(inout l, value_list);
     let pattern_list = mark(in l);
     for i in 0..patterns.len() {
         push(inout l, u32_at(in patterns, i));
     }
+    return_vector[u32](inout l.scratch.ids, sink patterns);
     let pattern_list = list_from(inout l, pattern_list);
     let value = mk(inout l, EX_TUPLE, frame.start, generator_at(in l), value_list, none(), none());
     let pattern = mkp(inout l, PAT_TUPLE, frame.start, frame.start, pattern_list, none(), none());
     (value, pattern)
 }
 
-fn local_last_read(in l: L, in steps: ChunkSeq[GeneratorStep], first: u64, name: u32) -> u64 {
+fn local_last_read(in l: L, in steps: Slice[GeneratorStep], first: u64, name: u32) -> u64 {
     let mut last: u64 = 0;
     for pc in first..steps.len() {
         if let Option::Some(step) = steps.try_get(pc) {
@@ -422,7 +430,7 @@ pub fn plan_generator_branches(
         );
     }
     if node.kind == EX_BLOCK {
-        let mut pending = ChunkSeq::new[u32]();
+        let mut pending = take_vector[u32](inout l.scratch.ids);
         let mut continuation = next;
         if node.b != none() {
             if branch_control(in l, node.b, targets, in controls) {
@@ -443,7 +451,7 @@ pub fn plan_generator_branches(
                 pending.push(statement);
             }
         }
-        plan_branch_statements(
+        let pending_result = plan_branch_statements(
             inout l,
             node.a,
             continuation,
@@ -452,7 +460,9 @@ pub fn plan_generator_branches(
             in controls,
             inout pending,
             inout steps
-        )
+        );
+        return_vector[u32](inout l.scratch.ids, sink pending);
+        pending_result
     } else if node.kind == EX_UNARY && node.a == context.yield_symbol {
         if branch_control(in l, node.b, Option::None, in controls) {
             let ty = if type_at(in l.ast, context.item).kind == INFERRED_TYPE {
@@ -632,9 +642,15 @@ pub fn plan_generator_branches(
         let control = targets?;
         Option::Some(control.again)
     } else if !branch_control(in l, id, targets, in controls) {
-        let mut pending = ChunkSeq::new[u32]();
+        let mut pending = take_vector[u32](inout l.scratch.ids);
         pending.push(expr_stmt(inout l, id));
-        Option::Some(flush_branch_statements(inout pending, next, inout steps))
+        let pending_result = Option::Some(flush_branch_statements(
+            inout pending,
+            next,
+            inout steps
+        ));
+        return_vector[u32](inout l.scratch.ids, sink pending);
+        pending_result
     } else {
         Option::None
     }
@@ -1427,7 +1443,7 @@ fn plan_branch_initializer(
             in controls,
             inout steps
         )?;
-        let mut pending = ChunkSeq::new[u32]();
+        let mut pending = take_vector[u32](inout l.scratch.ids);
         return plan_branch_statements(
             inout l,
             value.a,
@@ -1438,6 +1454,7 @@ fn plan_branch_initializer(
             inout pending,
             inout steps
         );
+        return_vector[u32](inout l.scratch.ids, sink pending);
     }
     if value.kind == EX_IF {
         let mut arm = statement;
@@ -1479,7 +1496,7 @@ fn plan_branch_initializer(
         );
     }
     if value.kind == EX_MATCH {
-        let mut arms = ChunkSeq::new[u32]();
+        let mut arms = take_vector[u32](inout l.scratch.ids);
         for i in 0..(list_len(in l.ast, value.b) / GENERATOR_MATCH_ARM_WORDS) {
             let arm_at = i *% GENERATOR_MATCH_ARM_WORDS;
             let mut arm = statement;
@@ -1501,6 +1518,7 @@ fn plan_branch_initializer(
         for i in 0..arms.len() {
             push(inout l, u32_at(in arms, i));
         }
+        return_vector[u32](inout l.scratch.ids, sink arms);
         let lowered = list_from(inout l, list);
         return plan_branch_match(
             inout l,
@@ -1687,7 +1705,7 @@ fn branch_capture(inout l: L, operand_id: u32, ty: u32) -> (StmtNode, u32) {
     (capture, reference)
 }
 
-fn branch_synthetic_name(inout l: L, in prefix: Str, id: u32) -> u32 {
+fn branch_synthetic_name(inout l.{ast.names, buf}: L, in prefix: Str, id: u32) -> u32 {
     let _ = l.ast.names.intern(in prefix);
     l.buf.clear();
     l.buf.push_str(in prefix);
@@ -1862,7 +1880,7 @@ fn plan_branch_operands(
             prefix = inc(i);
         }
     }
-    let mut rebuilt = ChunkSeq::new[u32]();
+    let mut rebuilt = take_vector[u32](inout l.scratch.ids);
     let mut captures = ChunkSeq::new[StmtNode]();
     for i in 0..count {
         let id = list_at(in l.ast, operands, i);
@@ -1899,6 +1917,7 @@ fn plan_branch_operands(
     for i in 0..rebuilt.len() {
         push(inout l, u32_at(in rebuilt, i));
     }
+    return_vector[u32](inout l.scratch.ids, sink rebuilt);
     let list = list_from(inout l, start);
     let result = if call {
         mk(inout l, EX_CALL, w(value.start), w(value.end), value.a, value.b, list)
@@ -2065,7 +2084,7 @@ fn branch_cast_literal(inout l: L, id: u32) -> Option[(u32, u32)] {
 }
 
 fn append_branch_assignment(
-    inout l: L,
+    inout l.{ast.stmts}: L,
     statement: StmtNode,
     value: u32,
     next: u64,
@@ -2145,7 +2164,7 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
                 }
             }
             if value.b == 0 {
-                let mut actuals = ChunkSeq::new[u32]();
+                let mut actuals = take_vector[u32](inout l.scratch.ids);
                 for i in 0..list_len(in l.ast, value.c) {
                     let id = list_at(in l.ast, value.c, i);
                     if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](id)) {
@@ -2153,7 +2172,9 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
                         actuals.push(branch_initializer_type(inout l, expr, context));
                     }
                 }
-                return generator_inferred_call_result(inout l, value, in actuals);
+                let inferred = generator_inferred_call_result(inout l, value, in actuals);
+                return_vector[u32](inout l.scratch.ids, sink actuals);
+                return inferred;
             }
         }
         return none();
@@ -2178,7 +2199,7 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
         return named(inout l, value.a, 0);
     }
     if value.kind == EX_TUPLE {
-        let mut types = ChunkSeq::new[u32]();
+        let mut types = take_vector[u32](inout l.scratch.ids);
         for i in 0..list_len(in l.ast, value.a) {
             let item = list_at(in l.ast, value.a, i);
             let ty = branch_initializer_type(inout l, item, context);
@@ -2191,6 +2212,7 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
         for i in 0..types.len() {
             push(inout l, u32_at(in types, i));
         }
+        return_vector[u32](inout l.scratch.ids, sink types);
         let list = list_from(inout l, start);
         return mkt(inout l, TYPE_TUPLE, list, 0, 0, 0);
     }
@@ -2313,6 +2335,25 @@ fn branch_loop_parameter_type(
     none()
 }
 
+fn latest_binding(in ast: Ast, id: u32, name: u32, minimum: u32) -> Option[u32] {
+    let pattern = pat_at(in ast, id);
+    if pattern.kind == PAT_BIND && pattern.a == name && pattern.start >= minimum {
+        return Option::Some(pattern.start);
+    }
+    let mut latest: Option[u32] = Option::None;
+    for i in 0..pattern_child_count(in ast, id) {
+        if let Option::Some(at) = latest_binding(
+            in ast,
+            pattern_child(in ast, id, i),
+            name,
+            latest.unwrap_or(minimum)
+        ) {
+            latest = Option::Some(at);
+        }
+    }
+    latest
+}
+
 fn branch_visible_declaration(
     in l: L,
     value: ExprNode,
@@ -2334,14 +2375,14 @@ fn branch_visible_declaration(
                 && initializer.start == context.start
                 && initializer.end > context.end;
             if statement.kind == STMT_LET && (initial || initializer.end <= value.start) {
-                let mut bindings = ChunkSeq::new[u32]();
-                collect_pattern_bindings(in l.ast, statement.pat, inout bindings);
-                for j in 0..bindings.len() {
-                    let pattern = pat_at(in l.ast, u32_at(in bindings, j));
-                    if pattern.a == value.a && pattern.start >= declared_at {
-                        declaration = Option::Some(statement);
-                        declared_at = pattern.start;
-                    }
+                if let Option::Some(at) = latest_binding(
+                    in l.ast,
+                    statement.pat,
+                    value.a,
+                    declared_at
+                ) {
+                    declaration = Option::Some(statement);
+                    declared_at = at;
                 }
             }
         }
@@ -2406,7 +2447,7 @@ fn branch_numeric_name(in text: Str, floats: bool) -> bool {
         || (floats && (text == "f32" || text == "f64"))
 }
 
-fn branch_conversion_type(inout l: L, operator: u32) -> u32 {
+fn branch_conversion_type(inout l.{ast.names, ast.types}: L, operator: u32) -> u32 {
     let symbol = symbol_from_id(operator);
     let len = l.ast.names.symbol_len(symbol);
     for prefix in ["widen_", "narrow_", "wrapping_", "saturating$", "nearest_"] {
@@ -2509,7 +2550,7 @@ pub fn plan_branch_locals(
     in steps: ChunkSeq[GeneratorStep]
 ) -> Option[CopySlotPlan] {
     let mut locals = ChunkSeq::new[BranchLocal]();
-    let mut names = ChunkSeq::new[u32]();
+    let mut names = take_vector[u32](inout l.scratch.ids);
     let root = ex(in l, original.body);
     for i in 0..list_len(in l.ast, original.params) {
         if let Option::Some(param) = l.ast
@@ -2598,11 +2639,11 @@ pub fn plan_branch_locals(
                 } else {
                     ty
                 };
-                let mut bindings = ChunkSeq::new[u32]();
+                let mut bindings = take_vector[u32](inout l.scratch.ids);
                 collect_pattern_bindings(in l.ast, stmt.pat, inout bindings);
                 for k in 0..bindings.len() {
                     let binding_id = u32_at(in bindings, k);
-                    if branch_local_declared(in locals, binding_id) {
+                    if branch_local_declared(in locals.as_slice(), binding_id) {
                         continue;
                     }
                     let binding = pat_at(in l.ast, binding_id);
@@ -2637,6 +2678,7 @@ pub fn plan_branch_locals(
                         nested: false
                     });
                 }
+                return_vector[u32](inout l.scratch.ids, sink bindings);
             }
         } else {
             return Option::None;
@@ -2645,17 +2687,17 @@ pub fn plan_branch_locals(
     if !resolve_branch_shadow_scopes(in l, context, inout locals) {
         return Option::None;
     }
-    if !collect_branch_match_locals(inout l, original.params, in steps, inout locals)
+    if !collect_branch_match_locals(inout l, original.params, in steps.as_slice(), inout locals)
         || !resolve_branch_shadow_scopes(in l, context, inout locals)
     {
         return Option::None;
     }
     let item_types = if type_at(in l.ast, original.result).kind == INFERRED_TYPE {
-        branch_yield_types(inout l, original.params, in steps, in locals)
+        branch_yield_types(inout l, original.params, in steps.as_slice(), in locals)
     } else {
         0
     };
-    if locals.len() == 0 {
+    if locals.is_empty() {
         return Option::Some(sink CopySlotPlan {
             locals: ChunkSeq::new[GeneratorLocal](),
             rows: 0,
@@ -2663,15 +2705,15 @@ pub fn plan_branch_locals(
         });
     }
     let mut reads = ChunkSeq::new[BranchRead]();
-    let mut live = ChunkSeq::new[bool]();
-    let mut defines = ChunkSeq::new[bool]();
+    let mut live = take_vector[bool](inout l.scratch.flags);
+    let mut defines = take_vector[bool](inout l.scratch.flags);
     for i in 0..locals.len() {
         let Option::Some(local) = locals.try_get(i) else {
             return Option::None;
         };
         let binding = pat_at(in l.ast, local.pat);
         let name = binding.a;
-        let mut uses = ChunkSeq::new[u32]();
+        let mut uses = take_vector[u32](inout l.scratch.ids);
         for j in 0..steps.len() {
             if let Option::Some(step) = steps.try_get(j) {
                 let before = uses.len();
@@ -2691,7 +2733,7 @@ pub fn plan_branch_locals(
                         name,
                         i,
                         in_scope,
-                        in locals,
+                        in locals.as_slice(),
                         inout uses
                     ) {
                         return Option::None;
@@ -2711,7 +2753,15 @@ pub fn plan_branch_locals(
                     || local.statement_id == none()
                     || assigned
                     || (local.outer && ex(in l, value).start >= local.scope_start);
-                if !branch_scoped_reads(in l, value, name, i, in_scope, in locals, inout uses) {
+                if !branch_scoped_reads(
+                    in l,
+                    value,
+                    name,
+                    i,
+                    in_scope,
+                    in locals.as_slice(),
+                    inout uses
+                ) {
                     return Option::None;
                 }
                 live.push(
@@ -2727,6 +2777,7 @@ pub fn plan_branch_locals(
         for j in 0..uses.len() {
             reads.push(BranchRead { owner: i, expr: u32_at(in uses, j) });
         }
+        return_vector[u32](inout l.scratch.ids, sink uses);
     }
     let edges = mark(in l);
     for pc in 0..steps.len() {
@@ -2772,8 +2823,9 @@ pub fn plan_branch_locals(
             }
         }
     }
-    let mut symbols = ChunkSeq::new[u32]();
-    let mut order = ChunkSeq::new[u32]();
+    return_vector[bool](inout l.scratch.flags, sink defines);
+    let mut symbols = take_vector[u32](inout l.scratch.ids);
+    let mut order = take_vector[u32](inout l.scratch.ids);
     for i in 0..locals.len() {
         let local = locals.try_get(i)?;
         let mut pattern = pat_at(in l.ast, local.pat);
@@ -2812,7 +2864,7 @@ pub fn plan_branch_locals(
         order.push(n32(i));
         pattern.end = n32(generator_at(in l));
         l.ast.pats.set(idx_from_raw[PatNode](local.pat), pattern);
-        clone_branch_definition_patterns(inout l, local.pat, pattern, in steps);
+        clone_branch_definition_patterns(inout l, local.pat, pattern, in steps.as_slice());
         for j in 0..reads.len() {
             if let Option::Some(read) = reads.try_get(j) {
                 if read.owner == i {
@@ -2879,12 +2931,16 @@ pub fn plan_branch_locals(
         let row = list_from(inout l, row);
         push(inout l, row);
     }
+    return_vector[u32](inout l.scratch.ids, sink names);
+    return_vector[bool](inout l.scratch.flags, sink live);
+    return_vector[u32](inout l.scratch.ids, sink symbols);
+    return_vector[u32](inout l.scratch.ids, sink order);
     let rows = list_from(inout l, rows);
-    clear_ordinary_loop_metadata(inout l, in steps);
+    clear_ordinary_loop_metadata(inout l, in steps.as_slice());
     Option::Some(sink CopySlotPlan { rows, locals: saved, item_types })
 }
 
-fn clear_ordinary_loop_metadata(inout l: L, in steps: ChunkSeq[GeneratorStep]) {
+fn clear_ordinary_loop_metadata(inout l: L, in steps: Slice[GeneratorStep]) {
     for pc in 0..steps.len() {
         if let Option::Some(step) = steps.try_get(pc) {
             for i in 0..step.statements.len() {
@@ -2909,10 +2965,10 @@ fn clear_ordinary_loop_metadata(inout l: L, in steps: ChunkSeq[GeneratorStep]) {
 fn branch_yield_types(
     inout l: L,
     params: u32,
-    in steps: ChunkSeq[GeneratorStep],
+    in steps: Slice[GeneratorStep],
     in locals: ChunkSeq[BranchLocal]
 ) -> u32 {
-    let mut types = ChunkSeq::new[u32]();
+    let mut types = take_vector[u32](inout l.scratch.ids);
     for i in 0..steps.len() {
         let mut ty = none();
         if let Option::Some(step) = steps.try_get(i) {
@@ -2941,6 +2997,7 @@ fn branch_yield_types(
     for i in 0..types.len() {
         push(inout l, u32_at(in types, i));
     }
+    return_vector[u32](inout l.scratch.ids, sink types);
     list_from(inout l, start)
 }
 
@@ -2970,7 +3027,7 @@ fn branch_graph_slot_supported(in ast: Ast, ty: u32, context: BranchContext) -> 
         || generator_local_mode(in ast, context.generics, ty) == LINEAR_AST_MODE
 }
 
-fn branch_local_declared(in locals: ChunkSeq[BranchLocal], pattern: u32) -> bool {
+fn branch_local_declared(in locals: Slice[BranchLocal], pattern: u32) -> bool {
     for i in 0..locals.len() {
         if let Option::Some(local) = locals.try_get(i) {
             if local.pat == pattern {
@@ -3009,7 +3066,7 @@ fn clone_branch_definition_patterns(
     inout l: L,
     original: u32,
     pattern: PatNode,
-    in steps: ChunkSeq[GeneratorStep]
+    in steps: Slice[GeneratorStep]
 ) {
     let mut seen = false;
     for i in 0..steps.len() {
@@ -3046,7 +3103,7 @@ copy struct BranchSelection {
 fn collect_branch_match_locals(
     inout l: L,
     params: u32,
-    in steps: ChunkSeq[GeneratorStep],
+    in steps: Slice[GeneratorStep],
     inout locals: ChunkSeq[BranchLocal]
 ) -> bool {
     let mut matches = ChunkSeq::new[BranchSelection]();
@@ -3169,9 +3226,11 @@ fn collect_branch_arm_locals(
         }
         return true;
     }
-    let mut bindings = ChunkSeq::new[u32]();
+    let mut bindings = take_vector[u32](inout l.scratch.ids);
     collect_pattern_bindings(in l.ast, pattern, inout bindings);
-    bindings.len() == 0
+    let bindings_result = bindings.is_empty();
+    return_vector[u32](inout l.scratch.ids, sink bindings);
+    bindings_result
 }
 
 fn add_branch_typed_arm_locals(
@@ -3392,7 +3451,7 @@ fn branch_scoped_reads(
     name: u32,
     owner: u64,
     allowed: bool,
-    in locals: ChunkSeq[BranchLocal],
+    in locals: Slice[BranchLocal],
     inout uses: ChunkSeq[u32]
 ) -> bool {
     let Option::Some(local) = locals.try_get(owner) else {
@@ -3401,12 +3460,12 @@ fn branch_scoped_reads(
     if local.scope_end == 0 {
         return branch_local_reads(in l, id, name, allowed, inout uses);
     }
-    let mut candidates = ChunkSeq::new[u32]();
-    if !branch_local_reads(in l, id, name, true, inout candidates) {
+    let mut retained = uses.len();
+    if !branch_local_reads(in l, id, name, true, inout uses) {
         return false;
     }
-    for i in 0..candidates.len() {
-        let read = u32_at(in candidates, i);
+    for i in retained..uses.len() {
+        let read = u32_at(in uses, i);
         let position = ex(in l, read).start;
         let mut selected: Option[u64] = Option::None;
         let mut latest = 0;
@@ -3430,9 +3489,11 @@ fn branch_scoped_reads(
             if !allowed {
                 return false;
             }
-            uses.push(read);
+            let _ = uses.try_set(retained, read);
+            retained = inc(retained);
         }
     }
+    uses.truncate(retained);
     true
 }
 
@@ -3518,9 +3579,8 @@ fn branch_local_reads(
             }
             for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
                 let at = i *% GENERATOR_MATCH_ARM_WORDS;
-                let mut bindings = ChunkSeq::new[u32]();
-                collect_pattern_bindings(in l.ast, list_at(in l.ast, node.b, at), inout bindings);
-                if (node.d == none() && bindings.len() != 0)
+                if (node.d == none()
+                    && binding_matches(in l.ast, list_at(in l.ast, node.b, at), none(), false))
                     || !branch_local_reads(
                         in l,
                         list_at(in l.ast, node.b, inc(at)),

@@ -2,18 +2,22 @@
 //! then the contiguous payload cells. A unique product has one allocation
 //! and can only be moved out whole. All offsets are relative to the owning
 //! region, including when a helper borrows its caller's frame.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, inc};
 use @vesper/native-backend::scalar::{
     ADD, AND, BRANCH_ZERO, COMPARE, CONSTANT, EARLY_RETURN, EQUAL, FLOAT_LOAD, LOAD, MUL, NO_VALUE,
-    NOT_EQUAL, OR, SELECT, SHL, SHR, SUB, TRAP_VALUE, UNSIGNED_GREATER, UNSIGNED_GREATER_EQUAL
+    NOT_EQUAL, OR, SELECT, SHL, SHR, SUB, SYMBOL_GOT, SYMBOL_RELATIVE, TRAP_VALUE, UNSIGNED_GREATER,
+    UNSIGNED_GREATER_EQUAL
 };
 use @vesper/native-backend::x86_64::{QWORD_BITS};
 use @vesper/place-ir::{InstRow};
 use @vesper/place-ir-lower::lower::{L};
-use self::abi::{ScalarKind, abi_width, enum_field_cells, is_aggregate, is_float, scalar_kind};
+use self::abi::{
+    ScalarKind, abi_width, enum_field_cells, is_aggregate, is_float, scalar_kind, MAX_RESULT_CELLS
+};
 use self::call_abi::{CallArguments};
 use self::call_graph::{ARGUMENT_VALUE, CALL_COUNT, call_argument, CallGraph, NativeImport};
-use self::region_fault::{REGION_FAULT_STATUS};
+use self::region_fault::{BOUND_MESSAGE, REGION_FAULT_STATUS, STDERR_FD};
 use self::memory::{load_product, product_cells, store_fields};
 use self::native::{Function};
 use self::region::{
@@ -62,7 +66,7 @@ pub fn collection_bytes(in low: L, inst: InstRow) -> u64 {
     {
         return 0;
     }
-    let bytes = wrapping_mul(inc(wrapping_mul(count, inc(cells))), REGION_WORD_BYTES);
+    let bytes = inc(count *% inc(cells)) *% REGION_WORD_BYTES;
     if bytes > MAX_REGION_CHARGE { 0 } else { bytes }
 }
 
@@ -92,7 +96,7 @@ pub fn advance_cursor(
     size: u64,
     shared: bool,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> u64 {
     let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
     let before = if shared {
@@ -117,7 +121,7 @@ pub fn collection_store(
     base: u64,
     shared: bool,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> u64 {
     let size = collection_bytes(in low, inst);
     if size == 0 {
@@ -125,18 +129,30 @@ pub fn collection_store(
     }
     let count = low.program.op(add(inst.a, CALL_COUNT));
     let entries = records(in low, inst);
-    let start = wrapping_mul(inc(entries), REGION_WORD_BYTES);
-    let mut fields = ChunkSeq::new[u64]();
+    let start = inc(entries) *% REGION_WORD_BYTES;
+    let mut fields = take_vector[u64](inout m.work.words);
     for i in 0..count {
         let source = arg(in low, inst, i, in m);
-        if !product_cells(in low, source, in m, inout fields) {
+        if !product_cells(in low, source, inout m, inout fields) {
             return NO_VALUE;
         }
     }
-    if add(start, wrapping_mul(fields.len(), REGION_WORD_BYTES)) != size {
+    if add(start, fields.len() *% REGION_WORD_BYTES) != size {
         return NO_VALUE;
     }
-    let before = advance_cursor(base, size, shared, inout m, inout graph);
+    let before = if m.region.sequences {
+        let state = m.sequence_region_base();
+        advance_sequence_cursor(
+            state,
+            size,
+            inc(entries),
+            m.region.scope.capacity,
+            inout m,
+            inout graph
+        )
+    } else {
+        advance_cursor(base, size, shared, inout m, inout graph)
+    };
     let first = if shared {
         offset(before, REGION_WORD_BYTES, inout m)
     } else {
@@ -149,12 +165,12 @@ pub fn collection_store(
     let length = constant(count, inout m);
     m.store_addressed(table, length, ScalarKind::U64, LENGTH);
     let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
-    let stride = wrapping_mul(cells, REGION_WORD_BYTES);
+    let stride = cells *% REGION_WORD_BYTES;
     for i in 0..entries {
-        let index = wrapping_mul(inc(i), REGION_WORD_BYTES);
+        let index = inc(i) *% REGION_WORD_BYTES;
         let generation = offset(first, index, inout m);
         let upper = m.record(SHL, generation, GENERATION_SHIFT, QWORD_BITS);
-        let payload = offset(first, add(add(start, wrapping_mul(i, stride)), INDEXED), inout m);
+        let payload = offset(first, add(add(start, i *% stride), INDEXED), inout m);
         let handle = m.record(OR, upper, payload, QWORD_BITS);
         m.store_addressed(table, handle, ScalarKind::U64, index);
     }
@@ -162,7 +178,9 @@ pub fn collection_store(
     if !store_fields(in fields, data, block, inout m) {
         return NO_VALUE;
     }
-    table
+    let result_value = table;
+    return_vector(inout m.work.words, sink fields);
+    result_value
 }
 
 pub fn collection_value(table: u64, inout m: Function) -> u64 {
@@ -171,7 +189,12 @@ pub fn collection_value(table: u64, inout m: Function) -> u64 {
 
 // get/set on a copy collection select position zero. The table always
 // has a first entry, but removal can leave that entry vacant.
-pub fn first_address(table: u64, base: u64, inout m: Function, inout graph: CallGraph) -> u64 {
+pub fn first_address(
+    table: u64,
+    base: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) -> u64 {
     let handle = m.record(LOAD, table, FIRST_ENTRY, QWORD_BITS);
     let empty = masked(handle, VACANT, inout m);
     let zero = constant(0, inout m);
@@ -180,8 +203,34 @@ pub fn first_address(table: u64, base: u64, inout m: Function, inout graph: Call
     payload_address(handle, base, inout m)
 }
 
-fn guard(fault: u64, inout m: Function, inout graph: CallGraph) {
+pub fn guard(fault: u64, inout m: Function, inout graph.{imports, pending}: CallGraph) {
+    guard_region(fault, false, inout m, inout graph);
+}
+
+fn guard_region(
+    fault: u64,
+    exhausted: bool,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) {
     let ready = m.record(BRANCH_ZERO, fault, 0, 0);
+    if exhausted {
+        let message = graph.discover_import(NativeImport::RegionMessage);
+        let write = graph.discover_import(NativeImport::RegionWrite);
+        let opcode = if m.windows {
+            SYMBOL_RELATIVE
+        } else {
+            SYMBOL_GOT
+        };
+        let fd = constant(STDERR_FD, inout m);
+        let address = m.record(opcode, message, 0, 0);
+        let length = constant(BOUND_MESSAGE.as_bytes().len(), inout m);
+        let mut output = CallArguments::new();
+        output.push(fd, 0, inout m);
+        output.push(address, 0, inout m);
+        output.push(length, 0, inout m);
+        let _ = output.call(write, ScalarKind::Unit, false, inout m);
+    }
     let status = constant(REGION_FAULT_STATUS, inout m);
     let mut args = CallArguments::new();
     args.push(status, 0, inout m);
@@ -193,6 +242,153 @@ fn guard(fault: u64, inout m: Function, inout graph: CallGraph) {
 fn masked(value: u64, mask: u64, inout m: Function) -> u64 {
     let bits = constant(mask, inout m);
     m.record(AND, value, bits, QWORD_BITS)
+}
+
+// A descriptor stays at its frame address while the initialized prefix can
+// move to a freshly charged range. All byte offsets are region-relative.
+pub const SEQ_LENGTH: u64 = LENGTH;
+pub const SEQ_CAPACITY: u64 = SEQ_LENGTH + REGION_WORD_BYTES;
+pub const SEQ_DATA: u64 = SEQ_CAPACITY + REGION_WORD_BYTES;
+pub const SEQ_REGION: u64 = SEQ_DATA + REGION_WORD_BYTES;
+pub const SEQ_LIMIT: u64 = SEQ_REGION + REGION_WORD_BYTES;
+pub const SEQ_DESCRIPTOR_BYTES: u64 = SEQ_LIMIT + REGION_WORD_BYTES;
+const SEQ_MAX_COUNT: u64 = 4294967295;
+pub const SEQ_RECORD_COUNT: u64 = REGION_USED_OFFSET + REGION_WORD_BYTES;
+pub const SEQ_PAYLOAD_OFFSET: u64 = SEQ_RECORD_COUNT + REGION_WORD_BYTES;
+const SEQ_MAX_RECORDS: u64 = 1048576;
+
+// An ordinary region object after a byte buffer still requires word
+// alignment. Account for the gap and the complete object before writing.
+pub fn advance_sequence_cursor(
+    base: u64,
+    size: u64,
+    records: u64,
+    capacity: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) -> u64 {
+    let cursor = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    let padded = offset(cursor, REGION_WORD_BYTES -% 1, inout m);
+    let start = masked(padded, 0u64 -% REGION_WORD_BYTES, inout m);
+    let after = offset(start, size, inout m);
+    let limit = constant(capacity, inout m);
+    let count = m.record(LOAD, base, SEQ_RECORD_COUNT, QWORD_BITS);
+    let next = offset(count, records, inout m);
+    let max_records = constant(SEQ_MAX_RECORDS, inout m);
+    let record_fault = m.record(COMPARE, next, max_records, UNSIGNED_GREATER);
+    let byte_fault = m.record(COMPARE, after, limit, UNSIGNED_GREATER);
+    let exhausted = m.record(OR, byte_fault, record_fault, QWORD_BITS);
+    guard_region(exhausted, true, inout m, inout graph);
+    m.store_addressed(base, after, ScalarKind::U64, REGION_USED_OFFSET);
+    m.store_addressed(base, next, ScalarKind::U64, SEQ_RECORD_COUNT);
+    start
+}
+
+pub fn grow_sequence(
+    buffer: u64,
+    extra: u64,
+    stride: u64,
+    alignment: u64,
+    exact: bool,
+    fallible: bool,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) -> u64 {
+    if buffer == NO_VALUE
+        || extra == NO_VALUE
+        || stride > REGION_WORD_BYTES * MAX_RESULT_CELLS
+        || (stride != 0 && (alignment == 0 || (alignment & (alignment -% 1)) != 0))
+    {
+        return NO_VALUE;
+    }
+    let length = m.record(LOAD, buffer, SEQ_LENGTH, QWORD_BITS);
+    let capacity = m.record(LOAD, buffer, SEQ_CAPACITY, QWORD_BITS);
+    let maximum = constant(SEQ_MAX_COUNT, inout m);
+    // Check the request before adding it. Even an extra of u64::MAX
+    // must fail without allowing a wrapped sum to commit.
+    let remaining = m.record(SUB, maximum, length, QWORD_BITS);
+    let overflow = m.record(COMPARE, extra, remaining, UNSIGNED_GREATER);
+    let required = m.record(ADD, length, extra, QWORD_BITS);
+    let grows = m.record(COMPARE, required, capacity, UNSIGNED_GREATER);
+    let zero = constant(0, inout m);
+    if stride == 0 {
+        let success = m.record(COMPARE, overflow, zero, EQUAL);
+        if !fallible {
+            guard_region(overflow, true, inout m, inout graph);
+        }
+        let commit = m.record(AND, grows, success, QWORD_BITS);
+        let next = m.record(SELECT, commit, required, capacity);
+        m.store_addressed(buffer, next, ScalarKind::U64, SEQ_CAPACITY);
+        return success;
+    }
+    let next = if exact {
+        required
+    } else {
+        let doubled = m.record(ADD, capacity, capacity, QWORD_BITS);
+        let larger = m.record(COMPARE, doubled, required, UNSIGNED_GREATER);
+        m.record(SELECT, larger, doubled, required)
+    };
+    let base = m.record(LOAD, buffer, SEQ_REGION, QWORD_BITS);
+    let limit = m.record(LOAD, buffer, SEQ_LIMIT, QWORD_BITS);
+    let used = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    let payload = offset(base, SEQ_PAYLOAD_OFFSET, inout m);
+    let old = m.record(LOAD, buffer, SEQ_DATA, QWORD_BITS);
+    let width = constant(stride, inout m);
+    let previous = m.record(MUL, capacity, width, QWORD_BITS);
+    let end = m.record(ADD, old, previous, QWORD_BITS);
+    let cursor = m.record(ADD, payload, used, QWORD_BITS);
+    let at_tip = m.record(COMPARE, end, cursor, EQUAL);
+    let allocated = m.record(COMPARE, capacity, zero, NOT_EQUAL);
+    let extend = m.record(AND, at_tip, allocated, QWORD_BITS);
+    let prior = m.record(SUB, used, previous, QWORD_BITS);
+    let padded = offset(used, alignment -% 1, inout m);
+    let aligned = masked(padded, 0u64 -% alignment, inout m);
+    let start = m.record(SELECT, extend, prior, aligned);
+    let bytes = m.record(MUL, next, width, QWORD_BITS);
+    let after = m.record(ADD, start, bytes, QWORD_BITS);
+    let exceeds = m.record(COMPARE, after, limit, UNSIGNED_GREATER);
+    let too_many = m.record(COMPARE, next, maximum, UNSIGNED_GREATER);
+    let count = m.record(LOAD, base, SEQ_RECORD_COUNT, QWORD_BITS);
+    let fresh = m.record(COMPARE, extend, zero, EQUAL);
+    let new_count = m.record(ADD, count, fresh, QWORD_BITS);
+    let max_records = constant(SEQ_MAX_RECORDS, inout m);
+    let record_fault = m.record(COMPARE, new_count, max_records, UNSIGNED_GREATER);
+    let size_fault = m.record(OR, exceeds, too_many, QWORD_BITS);
+    let invalid = m.record(OR, record_fault, size_fault, QWORD_BITS);
+    let exhausted = m.record(AND, grows, invalid, QWORD_BITS);
+    let fault = m.record(OR, overflow, exhausted, QWORD_BITS);
+    let success = m.record(COMPARE, fault, zero, EQUAL);
+    if !fallible {
+        guard_region(fault, true, inout m, inout graph);
+    }
+    let commit = m.record(AND, grows, success, QWORD_BITS);
+    let target = m.record(ADD, payload, start, QWORD_BITS);
+    let relocate = m.record(AND, commit, fresh, QWORD_BITS);
+    let initialized = m.record(MUL, length, width, QWORD_BITS);
+    let copy_bytes = m.record(SELECT, relocate, initialized, zero);
+    // Even a zero-byte memcpy must receive valid addresses.
+    let source = m.record(SELECT, copy_bytes, old, buffer);
+    let destination = m.record(SELECT, copy_bytes, target, base);
+    let copy = graph.discover_import(NativeImport::Memcpy);
+    if copy == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    args.push(destination, 0, inout m);
+    args.push(source, 0, inout m);
+    args.push(copy_bytes, 0, inout m);
+    if args.call(copy, ScalarKind::Unit, false, inout m) == NO_VALUE {
+        return NO_VALUE;
+    }
+    let new_used = m.record(SELECT, commit, after, used);
+    let records_after = m.record(SELECT, commit, new_count, count);
+    let new_capacity = m.record(SELECT, commit, next, capacity);
+    let new_data = m.record(SELECT, commit, target, old);
+    m.store_addressed(base, new_used, ScalarKind::U64, REGION_USED_OFFSET);
+    m.store_addressed(base, records_after, ScalarKind::U64, SEQ_RECORD_COUNT);
+    m.store_addressed(buffer, new_capacity, ScalarKind::U64, SEQ_CAPACITY);
+    m.store_addressed(buffer, new_data, ScalarKind::U64, SEQ_DATA);
+    success
 }
 
 fn generation_address(handle: u64, base: u64, inout m: Function) -> u64 {
@@ -208,7 +404,12 @@ fn payload_address(handle: u64, base: u64, inout m: Function) -> u64 {
 
 // A direct ref has no table. Select the valid frame header before the
 // speculative generation load, then test only tagged references.
-pub fn reference_address(handle: u64, base: u64, inout m: Function, inout graph: CallGraph) -> u64 {
+pub fn reference_address(
+    handle: u64,
+    base: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) -> u64 {
     let indexed = masked(handle, INDEXED, inout m);
     let generation = generation_address(handle, base, inout m);
     let checked = m.record(SELECT, indexed, generation, base);
@@ -227,7 +428,7 @@ pub fn collection_access(
     op: u8,
     base: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> u64 {
     let source = arg(in low, inst, 0, in m);
     let table = m.read(source, block);
@@ -267,15 +468,17 @@ pub fn collection_access(
         guard(occupied, inout m, inout graph);
         let value = arg(in low, inst, INSERT_VALUE, in m);
         let address = payload_address(handle, base, inout m);
-        let mut fields = ChunkSeq::new[u64]();
-        if !product_cells(in low, value, in m, inout fields)
+        let mut fields = take_vector[u64](inout m.work.words);
+        if !product_cells(in low, value, inout m, inout fields)
             || !store_fields(in fields, address, block, inout m)
         {
             return NO_VALUE;
         }
         let live = m.record(SUB, handle, empty, QWORD_BITS);
         m.store_addressed(entry, live, ScalarKind::U64, 0);
-        return live;
+        let result_value = live;
+        return_vector(inout m.work.words, sink fields);
+        return result_value;
     }
     let absent = m.record(COMPARE, empty, zero, NOT_EQUAL);
     guard(absent, inout m, inout graph);

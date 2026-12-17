@@ -14,6 +14,7 @@
 // Spans are (start, end) pairs in `ChunkSeq[u64]` rows; edits are rows of
 // (start, end, text first, text length, forwarded) over one text pool.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/ast::{
     Ast, ConfNode, EffectDeclNode, EffectNode, EffectsNode, ImplNode, ItemNode, expr_at, list_at,
     list_len, none, type_at
@@ -76,11 +77,8 @@ pub fn refusal(in diag: @vesper/front::Diags) -> Sc {
     } else {
         diag.text.len()
     };
-    let mut message = ChunkSeq::new[u8]();
-    for j in w32(in diag.at, 0)..end {
-        message.push(b8(in diag.text, j));
-    }
-    sc_err_seq(in message)
+    let bytes = diag.text.as_slice();
+    sc_err(in bytes[w32(in diag.at, 0)..end])
 }
 
 // ---------------------------------------------------------------- spans
@@ -97,7 +95,7 @@ fn sp_e(in spans: ChunkSeq[u64], i: u64) -> u64 {
     w64(in spans, inc(i << 1))
 }
 
-fn sp_n(in spans: ChunkSeq[u64]) -> u64 {
+fn sp_n(in spans: Slice[u64]) -> u64 {
     spans.len() >> 1
 }
 
@@ -109,13 +107,14 @@ fn sp_push(inout spans: ChunkSeq[u64], start: u64, end: u64) {
 // `outermost`: sorted by (start, Reverse(end)), the spans no earlier kept
 // span covers.
 fn outermost(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let n = sp_n(in spans);
+    let n = sp_n(in spans.as_slice());
     let mut order = ChunkSeq::new[u64]();
+    order.resize(n, 0);
     for i in 0..n {
         // Insertion keeps the sort stable.
         let start = sp_s(in spans, i);
         let end = sp_e(in spans, i);
-        let mut at = order.len();
+        let mut at = i;
         loop {
             if at == 0 {
                 break;
@@ -128,8 +127,8 @@ fn outermost(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
             }
             at = sub(at, 1);
         }
-        order.push(0);
-        let mut slot = sub(order.len(), 1);
+
+        let mut slot = i;
         loop {
             if slot <= at {
                 break;
@@ -144,7 +143,7 @@ fn outermost(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
         let i = w64(in order, rank);
         let start = sp_s(in spans, i);
         let end = sp_e(in spans, i);
-        let kept_len = sp_n(in r#out);
+        let kept_len = sp_n(in r#out.as_slice());
         if kept_len == 0
             || !covers(
                 sp_s(in r#out, sub(kept_len, 1)),
@@ -162,7 +161,7 @@ fn outermost(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // `enclosed`: whether the last span starting at or before `span_start` covers it.
 fn enclosed(in spans: ChunkSeq[u64], span_start: u64, span_end: u64) -> bool {
     let mut end: u64 = 0;
-    for i in 0..sp_n(in spans) {
+    for i in 0..sp_n(in spans.as_slice()) {
         if sp_s(in spans, i) <= span_start {
             end = inc(i);
         } else {
@@ -189,7 +188,7 @@ fn significant(in text: ChunkSeq[u8], inout toks: ChunkSeq[u64]) -> Sc {
     if lexed.rejected {
         return refusal(in diags);
     }
-    if diags.code.len() != 0 {
+    if !diags.code.is_empty() {
         return sc_err(in "invalid tokens in scope capture".as_bytes());
     }
     for i in 0..lexed.kind.len() {
@@ -202,7 +201,7 @@ fn significant(in text: ChunkSeq[u8], inout toks: ChunkSeq[u64]) -> Sc {
 }
 
 fn word_is(in text: ChunkSeq[u8], in toks: ChunkSeq[u64], i: u64, in expected: Slice[u8]) -> bool {
-    let (start, end) = if i < sp_n(in toks) {
+    let (start, end) = if i < sp_n(in toks.as_slice()) {
         (sp_s(in toks, i), sp_e(in toks, i))
     } else {
         (0, 0)
@@ -223,7 +222,7 @@ fn word_is(in text: ChunkSeq[u8], in toks: ChunkSeq[u64], i: u64, in expected: S
 }
 
 fn words_eq(in text: ChunkSeq[u8], in toks: ChunkSeq[u64], i: u64, other: u64) -> bool {
-    let n = sp_n(in toks);
+    let n = sp_n(in toks.as_slice());
     let (start, end) = if i < n {
         (sp_s(in toks, i), sp_e(in toks, i))
     } else {
@@ -341,12 +340,12 @@ fn kids(in ast: Ast, expr: u32) -> ChunkSeq[u32] {
 }
 
 // The expressions under `root` in `walk_exprs` order (children first).
-fn post_order(in ast: Ast, root: u32) -> ChunkSeq[u32] {
+fn post_order(in ast: Ast, root: u32, inout words: ChunkSeq[ChunkSeq[u64]]) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::new[u32]();
     // A stack of (expression, next child) rows.
-    let mut stack = ChunkSeq::new[u64]();
+    let mut stack = take_vector[u64](inout words);
     let mut kid_lists = ChunkSeq::new[u32]();
-    let mut kid_at = ChunkSeq::new[u64]();
+    let mut kid_at = take_vector[u64](inout words);
     stack.push(widen_u64(root));
     stack.push(0);
     kid_at.push(0);
@@ -385,6 +384,8 @@ fn post_order(in ast: Ast, root: u32) -> ChunkSeq[u32] {
             kid_lists.truncate(base);
         }
     }
+    return_vector[u64](inout words, sink stack);
+    return_vector[u64](inout words, sink kid_at);
     r#out
 }
 
@@ -393,6 +394,7 @@ fn post_order(in ast: Ast, root: u32) -> ChunkSeq[u32] {
 // `Control`: jumps as rows (exit, start, end, value start or NONE, value
 // end), `?` as rows (whole start, end, operand start, end).
 struct Ctl {
+    scratch: WorkVectors,
     jumps: ChunkSeq[u64],
     questions: ChunkSeq[u64],
     crosses_loop: bool,
@@ -404,7 +406,7 @@ fn j_n(in ctl: Ctl) -> u64 {
 }
 
 fn j_at(in ctl: Ctl, jump: u64, field: u64) -> u64 {
-    w64(in ctl.jumps, add(wrapping_mul(jump, 5), field))
+    w64(in ctl.jumps, add(jump *% 5, field))
 }
 
 fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
@@ -416,25 +418,25 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
         Option::None => String::new(),
     };
     let lowered = lower_source(in source.as_str());
-    if lowered.p.d.code.len() != 0 {
+    if !lowered.p.d.code.is_empty() {
         return sc_err(in "expand nested surface forms before capturing a scope".as_bytes());
     }
     let ast = lowered.ast;
     let item = item_of(in ast, 0);
-    if ast.m_items.len() == 0 || item.kind != 2 {
+    if ast.m_items.is_empty() || item.kind != 2 {
         return sc_err(in "invalid scope body".as_bytes());
     }
     let func = fn_of(in ast, item.node);
     if func.body == none() {
         return sc_err(in "invalid scope body".as_bytes());
     }
-    let mut closures = ChunkSeq::new[u64]();
-    let mut loops = ChunkSeq::new[u64]();
-    let mut handlers = ChunkSeq::new[u64]();
-    let mut forbidden = ChunkSeq::new[u64]();
-    let mut jump_rows = ChunkSeq::new[u64]();
-    let mut tries = ChunkSeq::new[u64]();
-    let order = post_order(in ast, func.body);
+    let mut closures = take_vector[u64](inout ctl.scratch.words);
+    let mut loops = take_vector[u64](inout ctl.scratch.words);
+    let mut handlers = take_vector[u64](inout ctl.scratch.words);
+    let mut forbidden = take_vector[u64](inout ctl.scratch.words);
+    let mut jump_rows = take_vector[u64](inout ctl.scratch.words);
+    let mut tries = take_vector[u64](inout ctl.scratch.words);
+    let order = post_order(in ast, func.body, inout ctl.scratch.words);
     for order_index in 0..order.len() {
         let expr = match order.try_get(order_index) {
             Option::Some(expr) => expr,
@@ -504,6 +506,7 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
         }
         row = add(row, 5);
     }
+    return_vector[u64](inout ctl.scratch.words, sink jump_rows);
     for jump in 0..j_n(in ctl) {
         let start = j_at(in ctl, jump, 1);
         let end = j_at(in ctl, jump, 2);
@@ -515,6 +518,7 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
             );
         }
     }
+    return_vector[u64](inout ctl.scratch.words, sink forbidden);
     let mut try_row: u64 = 0;
     loop {
         if try_row >= tries.len() {
@@ -532,6 +536,8 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
         }
         try_row = add(try_row, 4);
     }
+    return_vector[u64](inout ctl.scratch.words, sink closures);
+    return_vector[u64](inout ctl.scratch.words, sink tries);
     for jump in 0..j_n(in ctl) {
         let start = j_at(in ctl, jump, 1);
         let end = j_at(in ctl, jump, 2);
@@ -541,6 +547,8 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
             ctl.crosses_loop = true;
         }
     }
+    return_vector[u64](inout ctl.scratch.words, sink loops);
+    return_vector[u64](inout ctl.scratch.words, sink handlers);
     sc_ok()
 }
 
@@ -573,7 +581,7 @@ pub fn recover_scope_jumps(
     in kinds: Slice[u8],
     valued_break: bool
 ) -> Option[ChunkSeq[u8]] {
-    if kinds.len() == 0 || kinds.len() > MAX_REVERSE_SCOPE_JUMP_KINDS {
+    if kinds.is_empty() || kinds.len() > MAX_REVERSE_SCOPE_JUMP_KINDS {
         return Option::None;
     }
     for i in 0..kinds.len() {
@@ -588,6 +596,7 @@ pub fn recover_scope_jumps(
         }
     }
     let mut control = Ctl {
+        scratch: work_vectors(),
         jumps: ChunkSeq::new[u64](),
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
@@ -599,7 +608,7 @@ pub fn recover_scope_jumps(
     {
         return Option::None;
     }
-    let mut tokens = ChunkSeq::new[u64]();
+    let mut tokens = take_vector[u64](inout control.scratch.words);
     if significant(in body, inout tokens).failed {
         return Option::None;
     }
@@ -621,18 +630,18 @@ pub fn recover_scope_jumps(
         {
             return Option::None;
         }
-        while at < sp_n(in tokens) && sp_s(in tokens, at) < value {
+        while at < sp_n(in tokens.as_slice()) && sp_s(in tokens, at) < value {
             at = inc(at);
         }
-        if at >= sp_n(in tokens) || sp_s(in tokens, at) != value {
+        if at >= sp_n(in tokens.as_slice()) || sp_s(in tokens, at) != value {
             return Option::None;
         }
         let mut payload = add(at, SCOPE_RESULT_HEADER_WORDS);
         let mut close = payload;
-        while close < sp_n(in tokens) && sp_e(in tokens, close) < end {
+        while close < sp_n(in tokens.as_slice()) && sp_e(in tokens, close) < end {
             close = inc(close);
         }
-        if close >= sp_n(in tokens)
+        if close >= sp_n(in tokens.as_slice())
             || sp_e(in tokens, close) != end
             || !scope_result_wrapper(in body, in tokens, at, close, "Err")
         {
@@ -855,6 +864,7 @@ fn type_text(inout r#out: ChunkSeq[u8], in ast: Ast, ty: u32) {
 // a 0 byte in `rows`) and its result type (text, whether it is a source
 // type, whether it is named Option).
 struct Amb {
+    scratch: WorkVectors,
     rows: ChunkSeq[u8],
     row_count: u64,
     result: ChunkSeq[u8],
@@ -891,7 +901,21 @@ fn has_row(in rows: ChunkSeq[u8], in row: ChunkSeq[u8]) -> bool {
     }
 }
 
-fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: Amb) -> Sc {
+fn ambient(
+    in source: ChunkSeq[u8],
+    call_start: u64,
+    call_end: u64,
+    inout amb.{
+        result,
+        result_is_option,
+        result_is_source,
+        row_count,
+        rows,
+        scratch.bytes,
+        scratch.ids,
+        scratch.words
+    }: Amb
+) -> Sc {
     let text = match String::from_utf8(in source.as_slice()) {
         Option::Some(decoded) => decoded,
         Option::None => String::new(),
@@ -900,12 +924,12 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
     if lowered.p.t.rejected {
         return refusal(in lowered.p.d);
     }
-    if lowered.p.d.code.len() != 0 {
+    if !lowered.p.d.code.is_empty() {
         return sc_err(in "could not determine effects at scope capture".as_bytes());
     }
     let ast = lowered.ast;
     // The linear effects, by name.
-    let mut linear = ChunkSeq::new[u32]();
+    let mut linear = take_vector[u32](inout amb.scratch.ids);
     for item_index in 0..ast.m_items.len() {
         let item = item_of(in ast, item_index);
         if item.kind == 3 {
@@ -933,7 +957,7 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
             break;
         }
         let item = item_of(in ast, item_index);
-        let mut fns = ChunkSeq::new[u32]();
+        let mut fns = take_vector[u32](inout amb.scratch.ids);
         if item.kind == 2 {
             fns.push(item.node);
         } else if item.kind == 4 {
@@ -983,6 +1007,7 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
                 }
             }
         }
+        return_vector[u32](inout amb.scratch.ids, sink fns);
     }
     if found == none() {
         return sc_err(in "scope capture requires a function body".as_bytes());
@@ -990,7 +1015,7 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
     let func = fn_of(in ast, found);
     let mut result = func.result;
     let fn_effects = effects_of(in ast, func.effects);
-    let mut instances = ChunkSeq::new[u32]();
+    let mut instances = take_vector[u32](inout amb.scratch.ids);
     for i in 0..list_len(in ast, fn_effects.instances) {
         instances.push(list_at(in ast, fn_effects.instances, i));
     }
@@ -1000,8 +1025,8 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
         fn_effects.tail
     };
     // Frames as rows (body length, expression), longest first, stable.
-    let mut frames = ChunkSeq::new[u64]();
-    let order = post_order(in ast, func.body);
+    let mut frames = take_vector[u64](inout amb.scratch.words);
+    let order = post_order(in ast, func.body, inout amb.scratch.words);
     for order_index in 0..order.len() {
         let expr = match order.try_get(order_index) {
             Option::Some(expr) => expr,
@@ -1071,6 +1096,7 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
             instances.push(expr_node.a);
         }
     }
+    return_vector[u64](inout amb.scratch.words, sink frames);
     if tail != none() {
         return sc_err(in "an exit-aware scope requires concrete effect rows".as_bytes());
     }
@@ -1095,13 +1121,14 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
                     in "scope exit requires an explicit named or tuple payload type".as_bytes()
                 );
             }
-            let mut payload = ChunkSeq::new[u8]();
+            let mut payload = take_vector[u8](inout amb.scratch.bytes);
             type_text(inout payload, in ast, arg);
             if !has_row(in amb.rows, in payload) {
                 amb.rows.extend(in payload.as_slice());
                 amb.rows.push(0);
                 amb.row_count = inc(amb.row_count);
             }
+            return_vector[u8](inout amb.scratch.bytes, sink payload);
         } else if name_is(in ast, effect.name, in "ConstTime".as_bytes())
             || name_is(in ast, effect.name, in "Realtime".as_bytes())
             || name_is(in ast, effect.name, in "ConstDenorm".as_bytes())
@@ -1120,16 +1147,20 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
                 }
             }
             if !is_linear {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout amb.scratch.bytes);
                 message.extend(
                     in "exit-aware scope cannot relay potentially abortive effect `".as_bytes()
                 );
                 push_name(inout message, in ast, effect.name);
                 message.push(96);
-                return sc_err_seq(in message);
+                let diagnostic = sc_err_seq(in message);
+                return_vector[u8](inout amb.scratch.bytes, sink message);
+                return diagnostic;
             }
         }
     }
+    return_vector[u32](inout amb.scratch.ids, sink linear);
+    return_vector[u32](inout amb.scratch.ids, sink instances);
     amb.result_is_source = source_ok(in ast, result);
     type_text(inout amb.result, in ast, result);
     amb.result_is_option = result != none()
@@ -1186,21 +1217,26 @@ fn encode(i: u64, total: u64, in leaf: ChunkSeq[u8]) -> ChunkSeq[u8] {
 }
 
 // `rewrite(r, edits, max)`.
-fn rewrite(inout rendered: Rd, in edits: ChunkSeq[u64], in pool: ChunkSeq[u8], max: u64) -> Sc {
+fn rewrite(
+    inout rendered.{holes, origins, places, scratch.words, text}: Rd,
+    in edits: ChunkSeq[u64],
+    in pool: ChunkSeq[u8],
+    max: u64
+) -> Sc {
     let n = edits.len() / 5;
     // A stable sort of the edits by (start, end).
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = take_vector[u64](inout rendered.scratch.words);
     for i in 0..n {
-        let edit_start = w64(in edits, wrapping_mul(i, 5));
-        let edit_end = w64(in edits, inc(wrapping_mul(i, 5)));
+        let edit_start = w64(in edits, i *% 5);
+        let edit_end = w64(in edits, inc(i *% 5));
         let mut at = order.len();
         loop {
             if at == 0 {
                 break;
             }
             let prev = w64(in order, sub(at, 1));
-            let prev_start = w64(in edits, wrapping_mul(prev, 5));
-            let prev_end = w64(in edits, inc(wrapping_mul(prev, 5)));
+            let prev_start = w64(in edits, prev *% 5);
+            let prev_end = w64(in edits, inc(prev *% 5));
             if prev_start < edit_start || prev_start == edit_start && prev_end <= edit_end {
                 break;
             }
@@ -1220,10 +1256,10 @@ fn rewrite(inout rendered: Rd, in edits: ChunkSeq[u64], in pool: ChunkSeq[u8], m
     let mut text = ChunkSeq::new[u8]();
     let mut pos: u64 = 0;
     // Map rows (source start, source end, offset).
-    let mut map = ChunkSeq::new[u64]();
-    let mut forwarding = ChunkSeq::new[u64]();
+    let mut map = take_vector[u64](inout rendered.scratch.words);
+    let mut forwarding = take_vector[u64](inout rendered.scratch.words);
     for rank in 0..n {
-        let row = wrapping_mul(w64(in order, rank), 5);
+        let row = w64(in order, rank) *% 5;
         let edit_start = w64(in edits, row);
         let edit_end = w64(in edits, inc(row));
         let first = w64(in edits, add(row, 2));
@@ -1252,6 +1288,7 @@ fn rewrite(inout rendered: Rd, in edits: ChunkSeq[u64], in pool: ChunkSeq[u8], m
         }
         pos = edit_end;
     }
+    return_vector[u64](inout rendered.scratch.words, sink order);
     if add(text.len(), sub(rendered.text.len(), pos)) > max {
         return sc_err(in "scope expansion exceeds output budget".as_bytes());
     }
@@ -1274,10 +1311,11 @@ fn rewrite(inout rendered: Rd, in edits: ChunkSeq[u64], in pool: ChunkSeq[u8], m
         }
     }
     holes.extend(in forwarding.as_slice());
+    return_vector[u64](inout rendered.scratch.words, sink forwarding);
     let mut origins = ChunkSeq::new[u64]();
     let origin_count = rendered.origins.len() / 5;
     for origin in 0..origin_count {
-        let row = wrapping_mul(origin, 5);
+        let row = origin *% 5;
         let orig_start = w64(in rendered.origins, row);
         let orig_end = w64(in rendered.origins, inc(row));
         let value_start = w64(in rendered.origins, add(row, 2));
@@ -1296,7 +1334,7 @@ fn rewrite(inout rendered: Rd, in edits: ChunkSeq[u64], in pool: ChunkSeq[u8], m
     let mut places = ChunkSeq::new[u64]();
     let place_count = rendered.places.len() / 3;
     for place in 0..place_count {
-        let row = wrapping_mul(place, 3);
+        let row = place *% 3;
         let parts = parts_of(
             in map,
             w64(in rendered.places, row),
@@ -1308,6 +1346,7 @@ fn rewrite(inout rendered: Rd, in edits: ChunkSeq[u64], in pool: ChunkSeq[u8], m
             places.push(w64(in rendered.places, add(row, 2)));
         }
     }
+    return_vector[u64](inout rendered.scratch.words, sink map);
     rendered.holes = holes;
     rendered.origins = origins;
     rendered.places = places;
@@ -1320,9 +1359,9 @@ fn parts_of(in map: ChunkSeq[u64], start: u64, end: u64) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
     let n = map.len() / 3;
     for i in 0..n {
-        let seg_start = w64(in map, wrapping_mul(i, 3));
-        let seg_end = w64(in map, inc(wrapping_mul(i, 3)));
-        let at = w64(in map, add(wrapping_mul(i, 3), 2));
+        let seg_start = w64(in map, i *% 3);
+        let seg_end = w64(in map, inc(i *% 3));
+        let at = w64(in map, add(i *% 3, 2));
         if seg_end <= start {
             continue;
         }
@@ -1354,7 +1393,7 @@ fn exit_known(in kinds: ChunkSeq[u64], exit: u64) -> u64 {
 
 // `lower(r, captures, source, call, mark, max)`.
 pub fn lower(
-    inout rendered: Rd,
+    inout rendered.{holes, origins, places, scratch.bytes, scratch.words, text}: Rd,
     in caps: Caps,
     in source: ChunkSeq[u8],
     call_start: u64,
@@ -1388,7 +1427,7 @@ pub fn lower(
     let mut body_start: u64 = 0;
     let mut body_end: u64 = 0;
     for origin in 0..(rendered.origins.len() / 5) {
-        let row = wrapping_mul(origin, 5);
+        let row = origin *% 5;
         let tail = w64(in rendered.origins, add(row, 4)) != 0;
         if w64(in rendered.origins, add(row, 2)) == value_start
             && w64(in rendered.origins, add(row, 3)) == value_end
@@ -1406,12 +1445,12 @@ pub fn lower(
         body_start = sub(body_start, 1);
         body_end = inc(body_end);
     }
-    let mut toks = ChunkSeq::new[u64]();
+    let mut toks = take_vector[u64](inout rendered.scratch.words);
     let lexed = significant(in rendered.text, inout toks);
     if lexed.failed {
         return lexed;
     }
-    let tok_count = sp_n(in toks);
+    let tok_count = sp_n(in toks.as_slice());
     let mut first: u64 = 0;
     let mut after: u64 = 0;
     for i in 0..tok_count {
@@ -1457,11 +1496,12 @@ pub fn lower(
             in "a scope exit must be resumed as the tail of its cleanup block".as_bytes()
         );
     }
-    let mut body = ChunkSeq::new[u8]();
+    let mut body = take_vector[u8](inout rendered.scratch.bytes);
     for j in body_start..body_end {
         body.push(b8(in rendered.text, j));
     }
     let mut ctl = Ctl {
+        scratch: work_vectors(),
         jumps: ChunkSeq::new[u64](),
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
@@ -1472,6 +1512,7 @@ pub fn lower(
         return jumped;
     }
     let mut amb = Amb {
+        scratch: work_vectors(),
         rows: ChunkSeq::new[u8](),
         row_count: 0,
         result: ChunkSeq::new[u8](),
@@ -1482,7 +1523,7 @@ pub fn lower(
     if ambient_sc.failed {
         return ambient_sc;
     }
-    let option_try = ctl.questions.len() != 0 && amb.result_is_option;
+    let option_try = !ctl.questions.is_empty() && amb.result_is_option;
     if option_try && (amb.row_count != 0 || ctl.question_in_handler) {
         return sc_err(
             in "use an explicit match for `?` when both Option and Fail exits are active in a scope"
@@ -1496,7 +1537,7 @@ pub fn lower(
     let mut label = ChunkSeq::new[u8]();
     cat_seq(inout label, in mark);
     cat(inout label, in "leave");
-    let mut kinds = ChunkSeq::new[u64]();
+    let mut kinds = take_vector[u64](inout rendered.scratch.words);
     kinds.push(X_NORMAL);
     for j in 0..j_n(in ctl) {
         let exit = j_at(in ctl, j, 0);
@@ -1511,7 +1552,7 @@ pub fn lower(
     let mut err = ChunkSeq::new[u8]();
     cat_seq(inout err, in mark);
     cat(inout err, in "error");
-    let mut head = ChunkSeq::new[u8]();
+    let mut head = take_vector[u8](inout rendered.scratch.bytes);
     let mut foot = ChunkSeq::new[u8]();
     if relay_return {
         if !amb.result_is_source {
@@ -1528,7 +1569,7 @@ pub fn lower(
         cat(inout head, in "] in { ");
     }
     // Keep the payload starts for the matching dispatch arms below.
-    let mut fail_payload_starts = ChunkSeq::new[u64]();
+    let mut fail_payload_starts = take_vector[u64](inout rendered.scratch.words);
     let mut at: u64 = 0;
     for fail_row in 0..amb.row_count {
         fail_payload_starts.push(at);
@@ -1574,15 +1615,16 @@ pub fn lower(
         cat_seq(inout foot, in err);
         cat(inout foot, in "), }");
     }
-    let mut edits = ChunkSeq::new[u64]();
+    let mut edits = take_vector[u64](inout rendered.scratch.words);
     let mut pool = ChunkSeq::new[u8]();
     push_change(inout edits, inout pool, body_start, body_start, in head, false);
-    let mut hash = ChunkSeq::new[u8]();
+    return_vector[u8](inout rendered.scratch.bytes, sink head);
+    let mut hash = take_vector[u8](inout rendered.scratch.bytes);
     hash.push(35);
     for j in 0..j_n(in ctl) {
         let exit = j_at(in ctl, j, 0);
-        let mut left = ChunkSeq::new[u8]();
-        let mut right = ChunkSeq::new[u8]();
+        let mut left = take_vector[u8](inout rendered.scratch.bytes);
+        let mut right = take_vector[u8](inout rendered.scratch.bytes);
         if relay_return && exit == X_RETURN {
             cat_seq(inout left, in label);
             cat(inout left, in ".leave(");
@@ -1624,7 +1666,10 @@ pub fn lower(
             cat_seq(inout text, in right);
             push_change(inout edits, inout pool, jump_start, jump_end, in text, false);
         }
+        return_vector[u8](inout rendered.scratch.bytes, sink left);
+        return_vector[u8](inout rendered.scratch.bytes, sink right);
     }
+    return_vector[u8](inout rendered.scratch.bytes, sink hash);
     if option_try {
         let mut question: u64 = 0;
         loop {
@@ -1679,6 +1724,7 @@ pub fn lower(
         cat(inout text, in ", }");
         result = text;
     }
+    return_vector[u64](inout rendered.scratch.words, sink kinds);
     let mut payload_end = amb.rows.len();
     for fail_wrap in 0..amb.row_count {
         let mut text = ChunkSeq::new[u8]();
@@ -1715,6 +1761,7 @@ pub fn lower(
         cat(inout text, in ", }");
         result = text;
     }
+    return_vector[u64](inout rendered.scratch.words, sink fail_payload_starts);
     if relay_return {
         let mut text = ChunkSeq::new[u8]();
         cat(inout text, in "match ");
@@ -1730,7 +1777,7 @@ pub fn lower(
         cat(inout text, in ", }");
         result = text;
     }
-    let mut resumed = ChunkSeq::new[u8]();
+    let mut resumed = take_vector[u8](inout rendered.scratch.bytes);
     cat(inout resumed, in "{ let ");
     cat_seq(inout resumed, in value);
     cat(inout resumed, in " = ");
@@ -1748,10 +1795,13 @@ pub fn lower(
         in resumed,
         true
     );
+    return_vector[u64](inout rendered.scratch.words, sink toks);
+    return_vector[u8](inout rendered.scratch.bytes, sink resumed);
     // The forwarded body: the body's span after its own edits.
     let mut size = sub(body_end, body_start);
+    return_vector[u8](inout rendered.scratch.bytes, sink body);
     for i in 0..(edits.len() / 5) {
-        let row = wrapping_mul(i, 5);
+        let row = i *% 5;
         let edit_start = w64(in edits, row);
         let edit_end = w64(in edits, inc(row));
         if covers(body_start, body_end, edit_start, edit_end) {
@@ -1759,6 +1809,7 @@ pub fn lower(
         }
     }
     let rewritten = rewrite(inout rendered, in edits, in pool, max);
+    return_vector[u64](inout rendered.scratch.words, sink edits);
     if rewritten.failed {
         return rewritten;
     }

@@ -16,10 +16,11 @@ use @vesper/aura-gtk::{
     AtspiClient, AtspiTree, Image, ImageCompare, Tolerance, atspi_application, atspi_audit,
     atspi_close, atspi_connect, atspi_count, atspi_find, atspi_has, atspi_text_blank, diff_allowed,
     diff_differing, diff_max_channel_delta, image_channel, image_compare, image_height, image_new,
-    image_width, load_png, save_png, screenshot, set_program_name, tolerance_exact, DispatchFault,
-    Dispatcher, dispatch_channel, dispatcher_drop, dispatcher_from_word, dispatcher_is_open,
-    dispatcher_send, dispatcher_word, inbox_close, inbox_closed, inbox_dispatcher, inbox_drop,
-    inbox_len, inbox_poll_batch, inbox_stats, inbox_try_recv, focus_widget
+    image_width, image_from_pixels, load_png, save_png, screenshot, set_program_name,
+    tolerance_exact, DispatchFault, Dispatcher, dispatch_channel, dispatcher_drop,
+    dispatcher_send_word, dispatcher_is_open, dispatcher_send, dispatcher_word, inbox_close,
+    inbox_closed, inbox_dispatcher, inbox_drop, inbox_len, inbox_poll_batch, inbox_stats,
+    inbox_try_recv, focus_widget
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -184,7 +185,7 @@ fn limits() -> ChunkSeq[u64] {
     l
 }
 
-fn node(inout b: TreeBuf, key: u64, kind: u64, props: u64, subs: u64, kids: u64) {
+fn node(inout b.{words}: TreeBuf, key: u64, kind: u64, props: u64, subs: u64, kids: u64) {
     b.words.push(key);
     b.words.push(kind);
     b.words.push(props);
@@ -205,7 +206,7 @@ fn text_bytes(inout b: TreeBuf, property: u64, in s: Slice[u8]) {
     b.text.extend(in s);
 }
 
-fn int_prop(inout b: TreeBuf, property: u64, value: u64) {
+fn int_prop(inout b.{words}: TreeBuf, property: u64, value: u64) {
     b.words.push(property);
     b.words.push(TAG_INT);
     b.words.push(value);
@@ -213,7 +214,7 @@ fn int_prop(inout b: TreeBuf, property: u64, value: u64) {
     b.words.push(0);
 }
 
-fn bool_prop(inout b: TreeBuf, property: u64, value: u64) {
+fn bool_prop(inout b.{words}: TreeBuf, property: u64, value: u64) {
     b.words.push(property);
     b.words.push(TAG_BOOL);
     b.words.push(value);
@@ -221,7 +222,7 @@ fn bool_prop(inout b: TreeBuf, property: u64, value: u64) {
     b.words.push(0);
 }
 
-fn sub(inout b: TreeBuf, event: u64, handler: u64) {
+fn sub(inout b.{words}: TreeBuf, event: u64, handler: u64) {
     b.words.push(event);
     b.words.push(handler);
 }
@@ -269,7 +270,7 @@ fn mount(
 fn check_rejection(
     inout ui: Gtk,
     in current: TreeBuf
-) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs]] {
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     let wide = tree(in "rejected", LABEL, BUTTON, FIELD, 1, TOO_WIDE);
     match render(inout ui, true, in wide.words.as_slice(), in wide.text.as_slice()) {
         Result::Ok(_) => return failure(in "a width above i32::MAX was accepted"),
@@ -351,7 +352,7 @@ fn edits_keep_their_text(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]
 fn check_style(
     inout ui: Gtk,
     in b: TreeBuf
-) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs], Ffi[AuraGobject]] {
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs], Ffi[AuraGobject], Ffi[AuraLibc]] {
     let grid = Layout {
         kind: LAYOUT_GRID,
         spacing: GRID_ROW_SPACING,
@@ -428,7 +429,7 @@ fn rejected(
 // pending is coalesced, a veto keeps the tree, allow unmounts it.
 fn check_close(
     inout ui: Gtk
-) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs]] {
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     press_close(in ui);
     pump(inout ui);
     let first = match take_close(inout ui) {
@@ -483,28 +484,18 @@ fn check_close(
 
 // `n` in decimal, appended to `buf`.
 fn decimal(inout buf: ChunkSeq[u8], n: u64) {
-    let mut places: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    places.push(1000000);
-    places.push(100000);
-    places.push(10000);
-    places.push(1000);
-    places.push(100);
-    places.push(10);
-    places.push(1);
+    let places: [u64; 7] = [1000000, 100000, 10000, 1000, 100, 10, 1];
     let mut rest = n;
     let mut started = false;
     for i in 0..places.len() {
-        let place = match places.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 1,
-        };
+        let place = places[i];
         let mut digit: u8 = 0;
         while rest >= place {
-            rest = wrapping_sub(rest, place);
-            digit = wrapping_add(digit, 1);
+            rest = rest -% place;
+            digit = digit +% 1;
         }
         if digit > 0 || started || place == 1 {
-            buf.push(wrapping_add(DECIMAL_BASE_CHAR, digit));
+            buf.push(DECIMAL_BASE_CHAR +% digit);
             started = true;
         }
     }
@@ -520,7 +511,7 @@ fn serve(inout ui: Gtk, in prefix: Str) -> u64 eff [Ffi[AuraGtk], Ffi[AuraGlib],
                 text.extend(in prefix.as_bytes());
                 decimal(inout text, req.row);
                 let _ = supply_row(inout ui, req.key, req.row, in text.as_slice());
-                served = wrapping_add(served, 1);
+                served = served +% 1;
             },
             Option::None => return served,
         }
@@ -533,7 +524,7 @@ fn show(inout ui: Gtk, in prefix: Str) -> u64 eff [Ffi[AuraGtk], Ffi[AuraGlib], 
     for _ in 0..LIST_SERVE_ROUNDS {
         let _ = settle(inout ui, LIST_FRAMES);
         let n = serve(inout ui, in prefix);
-        total = wrapping_add(total, n);
+        total = total +% n;
         if n == 0 {
             break;
         }
@@ -549,7 +540,7 @@ fn has_text(in texts: Slice[u8], in want: Str, first: bool) -> bool {
     while at < texts.len() {
         let mut end = at;
         while end < texts.len() && word_at(in texts, end) != 0 {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         let seg = texts[at..end];
         if seg.len() == w.len() {
@@ -566,16 +557,13 @@ fn has_text(in texts: Slice[u8], in want: Str, first: bool) -> bool {
         if first {
             return false;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
     false
 }
 
 fn word_at(in b: Slice[u8], i: u64) -> u8 {
-    match b.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    b.try_get(i).unwrap_or(0)
 }
 
 fn list_tree(stray: bool) -> TreeBuf {
@@ -598,7 +586,9 @@ fn list_tree(stray: bool) -> TreeBuf {
     b
 }
 
-fn run(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs]] {
+fn run(
+    inout ui: Gtk
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     present(in ui);
     let first = tree(in "hello", LABEL, BUTTON, FIELD, 1, WIDTH);
     if !mount(inout ui, in first) {
@@ -667,7 +657,7 @@ fn check_css(
         return failure(in "a stylesheet with a NUL reported a parse error");
     }
     let mut big: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for _ in 0..wrapping_add(MAX_CSS_BYTES, 1) {
+    for _ in 0..(MAX_CSS_BYTES +% 1) {
         big.push(SPACE);
     }
     match load_css(inout ui, in big.as_slice()) {
@@ -714,11 +704,11 @@ fn check_list(
         return failure(in "the list did not recycle row widgets");
     }
     // Scrolling to the end binds the last rows.
-    match scroll_virtual_list(in ui, LIST_BOX, wrapping_sub(LIST_ROWS, 1)) {
+    match scroll_virtual_list(in ui, LIST_BOX, LIST_ROWS -% 1) {
         Result::Ok(_) => (),
         Result::Err(_) => return failure(in "the scroll to the last row was refused"),
     }
-    fetched = wrapping_add(fetched, show(inout ui, in ROW_PREFIX));
+    fetched = fetched +% (show(inout ui, in ROW_PREFIX));
     let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let _ = visible_rows(in ui, LIST_BOX, inout tail);
     if !has_text(in tail.as_slice(), in LIST_LAST_ROW, false) {
@@ -762,7 +752,7 @@ fn check_list(
         Option::None => return failure(in "the list lost its stats after the change"),
     }
     // Refused: too many rows, and Aura children in the list container.
-    match set_virtual_list(inout ui, LIST_BOX, wrapping_add(MAX_VIRTUAL_ROWS, 1)) {
+    match set_virtual_list(inout ui, LIST_BOX, MAX_VIRTUAL_ROWS +% 1) {
         Result::Ok(_) => return failure(in "too many rows were accepted"),
         Result::Err(_) => (),
     }
@@ -807,33 +797,30 @@ fn swatch_class(i: u64) -> Str {
 fn shot_tree(reversed: bool) -> TreeBuf {
     let mut b = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
     b.words.push(SHOT_ROOT);
-    b.words.push(wrapping_add(SHOT_SWATCHES, 1));
+    b.words.push(SHOT_SWATCHES +% 1);
     node(inout b, SHOT_ROOT, KIND_CONTAINER, 0, 0, SHOT_SWATCHES);
     for i in 0..SHOT_SWATCHES {
         if reversed {
-            b.words.push(wrapping_sub(wrapping_add(SHOT_FIRST, SHOT_SWATCHES), wrapping_add(i, 1)));
+            b.words.push((SHOT_FIRST +% SHOT_SWATCHES) -% (i +% 1));
         } else {
-            b.words.push(wrapping_add(SHOT_FIRST, i));
+            b.words.push(SHOT_FIRST +% i);
         }
     }
     for i in 0..SHOT_SWATCHES {
-        node(inout b, wrapping_add(SHOT_FIRST, i), KIND_CONTAINER, 0, 0, 0);
+        node(inout b, SHOT_FIRST +% i, KIND_CONTAINER, 0, 0, 0);
     }
     b
 }
 
 fn channel(in img: Image, x: u64, y: u64, c: u64) -> u64 {
-    match image_channel(in img, x, y, c) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    image_channel(in img, x, y, c).unwrap_or(0)
 }
 
 fn close_to(a: u64, b: u64) -> bool {
     if a > b {
-        wrapping_sub(a, b) <= NEAR
+        (a -% b) <= NEAR
     } else {
-        wrapping_sub(b, a) <= NEAR
+        (b -% a) <= NEAR
     }
 }
 
@@ -863,7 +850,14 @@ fn check_golden(
     in dir: Slice[u8],
     in name: Str,
     in shot: Image
-) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[StdFs], Ffi[StdEnv]] {
+) -> bool eff [
+    Ffi[AuraGtk],
+    Ffi[AuraGlib],
+    Ffi[AuraGobject],
+    Ffi[AuraLibc],
+    Ffi[StdFs],
+    Ffi[StdEnv]
+] {
     let path = golden_path(in dir, in name);
     match var_bytes(in UPDATE_GOLDENS) {
         Option::Some(_) => {
@@ -883,13 +877,13 @@ fn check_golden(
 
 fn solid(width: u64, height: u64, red: u8, green: u8, blue: u8, alpha: u8) -> Option[Image] {
     let mut px: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for _ in 0..wrapping_mul(width, height) {
+    for _ in 0..(width *% height) {
         px.push(red);
         px.push(green);
         px.push(blue);
         px.push(alpha);
     }
-    match image_new(width, height, in px.as_slice()) {
+    match image_from_pixels(width, height, sink px) {
         Result::Ok(img) => Option::Some(img),
         Result::Err(_) => Option::None,
     }
@@ -915,7 +909,7 @@ fn drifted(extra: bool) -> Option[Image] {
         px.push(30);
         px.push(255);
     }
-    match image_new(DRIFT_SIDE, DRIFT_SIDE, in px.as_slice()) {
+    match image_from_pixels(DRIFT_SIDE, DRIFT_SIDE, sink px) {
         Result::Ok(img) => Option::Some(img),
         Result::Err(_) => Option::None,
     }
@@ -929,11 +923,7 @@ fn check_compare() -> bool eff [Ffi[StdFs]] {
         Result::Ok(_) => return failure(in "a zero-width image was accepted"),
         Result::Err(_) => (),
     }
-    let mut short: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    short.push(0);
-    short.push(0);
-    short.push(0);
-    match image_new(1, 1, in short.as_slice()) {
+    match image_new(1, 1, in "\u{0}\u{0}\u{0}".as_bytes()) {
         Result::Ok(_) => return failure(in "an image of 3 bytes was accepted"),
         Result::Err(_) => (),
     }
@@ -982,7 +972,7 @@ fn check_compare() -> bool eff [Ffi[StdFs]] {
         ImageCompare::Exceeds(_) => (),
         _ => return failure(in "the loose comparison accepted more differing pixels than allowed"),
     }
-    let taller = match solid(DRIFT_SIDE, wrapping_sub(DRIFT_SIDE, 1), 0, 0, 0, 0) {
+    let taller = match solid(DRIFT_SIDE, DRIFT_SIDE -% 1, 0, 0, 0, 0) {
         Option::Some(a) => a,
         Option::None => return failure(in "a shorter image was refused"),
     };
@@ -1022,12 +1012,7 @@ fn check_shot(
         return failure(in "the swatch grid was refused");
     }
     for i in 0..SHOT_SWATCHES {
-        if !styled(
-            inout ui,
-            wrapping_add(SHOT_FIRST, i),
-            layout_none(),
-            in swatch_class(i).as_bytes()
-        ) {
+        if !styled(inout ui, SHOT_FIRST +% i, layout_none(), in swatch_class(i).as_bytes()) {
             return failure(in "a swatch decoration was refused");
         }
     }
@@ -1069,14 +1054,14 @@ fn check_shot(
         Result::Ok(img) => img,
         Result::Err(_) => return failure(in "the stack could not be captured"),
     };
-    if image_width(in stack_shot) <= wrapping_mul(image_height(in stack_shot), STACK_WIDER) {
+    if image_width(in stack_shot) <= ((image_height(in stack_shot)) *% STACK_WIDER) {
         return failure(in "the six swatches are not in one row");
     }
     // The teal swatch is first now.
     if !near(
         in stack_shot,
-        wrapping_add(SHOT_PADDING, HALF_SWATCH_X),
-        wrapping_add(SHOT_PADDING, HALF_SWATCH_Y),
+        SHOT_PADDING +% HALF_SWATCH_X,
+        SHOT_PADDING +% HALF_SWATCH_Y,
         32,
         160,
         160
@@ -1105,7 +1090,7 @@ fn check_shot(
     };
     match image_compare(in golden, in changed, shot_tolerance()) {
         ImageCompare::Exceeds(d) => {
-            if diff_differing(d) < wrapping_mul(SWATCH_WIDTH, SWATCH_HEIGHT) {
+            if diff_differing(d) < (SWATCH_WIDTH *% SWATCH_HEIGHT) {
                 return failure(in "the changed swatch differs by too few pixels");
             }
         },
@@ -1117,35 +1102,28 @@ fn check_shot(
 // GTK's own layout says where each swatch is: the pixels there have the
 // stylesheet's colours. The gold swatch's border widens the first column.
 fn check_grid_pixels(in shot: Image) -> bool eff [Ffi[StdFs]] {
-    let first_column = wrapping_add(SWATCH_WIDTH, wrapping_mul(GOLD_BORDER, 2));
-    let second_x = wrapping_add(SHOT_PADDING, wrapping_add(first_column, SHOT_SPACING));
-    let third_x = wrapping_add(second_x, wrapping_add(SWATCH_WIDTH, SHOT_SPACING));
-    let second_row = wrapping_add(SHOT_PADDING, wrapping_add(SWATCH_HEIGHT, SHOT_SPACING));
-    let top = wrapping_add(SHOT_PADDING, HALF_SWATCH_Y);
-    let middle = wrapping_add(second_row, HALF_SWATCH_Y);
+    let first_column = SWATCH_WIDTH +% (GOLD_BORDER *% 2);
+    let second_x = SHOT_PADDING +% (first_column +% SHOT_SPACING);
+    let third_x = second_x +% (SWATCH_WIDTH +% SHOT_SPACING);
+    let second_row = SHOT_PADDING +% (SWATCH_HEIGHT +% SHOT_SPACING);
+    let top = SHOT_PADDING +% HALF_SWATCH_Y;
+    let middle = second_row +% HALF_SWATCH_Y;
     if !near(in shot, 1, 1, 24, 32, 42) {
         return failure(in "the root padding has the wrong colour");
     }
-    if !near(in shot, wrapping_add(SHOT_PADDING, HALF_SWATCH_X), top, 224, 64, 64) {
+    if !near(in shot, SHOT_PADDING +% HALF_SWATCH_X, top, 224, 64, 64) {
         return failure(in "the red swatch is not red");
     }
-    if !near(in shot, wrapping_add(second_x, HALF_SWATCH_X), top, 48, 176, 80) {
+    if !near(in shot, second_x +% HALF_SWATCH_X, top, 48, 176, 80) {
         return failure(in "the green swatch is not green");
     }
-    if !near(in shot, wrapping_add(third_x, HALF_SWATCH_X), middle, 32, 160, 160) {
+    if !near(in shot, third_x +% HALF_SWATCH_X, middle, 32, 160, 160) {
         return failure(in "the teal swatch is not teal");
     }
-    if !near(in shot, wrapping_add(SHOT_PADDING, 1), wrapping_add(second_row, 1), 255, 255, 255) {
+    if !near(in shot, SHOT_PADDING +% 1, second_row +% 1, 255, 255, 255) {
         return failure(in "the gold swatch has no white border");
     }
-    if !near(
-        in shot,
-        wrapping_add(SHOT_PADDING, wrapping_add(GOLD_BORDER, HALF_SWATCH_X)),
-        middle,
-        224,
-        176,
-        32
-    ) {
+    if !near(in shot, SHOT_PADDING +% (GOLD_BORDER +% HALF_SWATCH_X), middle, 224, 176, 32) {
         return failure(in "the gold swatch is not gold");
     }
     true
@@ -1164,7 +1142,7 @@ fn list_session()
     if !passed {
         return false;
     }
-    if report.still_alive != 0 || report.created != wrapping_add(LIST_NODES, LIST_ISLAND_WIDGETS) {
+    if report.still_alive != 0 || report.created != (LIST_NODES +% LIST_ISLAND_WIDGETS) {
         return failure(in "the list teardown left GTK widgets alive");
     }
     true
@@ -1314,7 +1292,10 @@ fn check_atspi(
     if atspi_count(in app, in ROLE_BUTTON.as_bytes()) != 2 {
         return failure(in "AT-SPI does not show exactly two buttons");
     }
-    let mut roles: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // After mount the original tree is no longer needed. Reuse its text
+    // allocation for both audit reports.
+    let mut roles = first.text;
+    roles.clear();
     if atspi_audit(in app, inout roles) != 0 {
         return failure(in "a named tree failed the accessibility audit");
     }
@@ -1350,11 +1331,11 @@ fn check_atspi(
         Option::Some(t) => t,
         Option::None => return failure(in "AT-SPI did not return the unnamed tree"),
     };
-    let mut issues: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if atspi_audit(in app, inout issues) != 1 {
+    roles.clear();
+    if atspi_audit(in app, inout roles) != 1 {
         return failure(in "the audit did not find exactly one unnamed object");
     }
-    if !same_text(in issues.as_slice(), in ROLE_TEXT_BOX) {
+    if !same_text(in roles.as_slice(), in ROLE_TEXT_BOX) {
         return failure(in "the unnamed object is not the text box");
     }
     true
@@ -1363,7 +1344,7 @@ fn check_atspi(
 // `bytes` is `text` followed by one NUL.
 fn same_text(in bytes: Slice[u8], in text: Str) -> bool {
     let want = text.as_bytes();
-    if bytes.len() != wrapping_add(want.len(), 1) {
+    if bytes.len() != ((want.len()) +% 1) {
         return false;
     }
     for i in 0..want.len() {
@@ -1377,33 +1358,20 @@ fn same_text(in bytes: Slice[u8], in text: Str) -> bool {
 // Whether an accessible name counts as empty: `trim().is_empty()` in Rust, so
 // Unicode white space counts, and text that is not UTF-8 does not.
 fn check_blank_names() -> bool eff [Ffi[StdFs]] {
-    let mut nbsp: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    nbsp.push(32);
-    nbsp.push(194);
-    nbsp.push(160);
-    let mut ideographic: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    ideographic.push(227);
-    ideographic.push(128);
-    ideographic.push(128);
-    ideographic.push(9);
-    let mut letter_after: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    letter_after.push(194);
-    letter_after.push(160);
-    letter_after.push(97);
-    let mut truncated: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    truncated.push(194);
-    let mut stray: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    stray.push(128);
+    let nbsp = " \u{a0}".as_bytes();
+    let ideographic = "\u{3000}\t".as_bytes();
+    let letter_after = "\u{a0}a".as_bytes();
+    let malformed = "\u{80}".as_bytes();
     if !atspi_text_blank(in "".as_bytes()) || !atspi_text_blank(in " \t\n".as_bytes()) {
         return failure(in "ASCII white space is not blank");
     }
-    if !atspi_text_blank(in nbsp.as_slice()) || !atspi_text_blank(in ideographic.as_slice()) {
+    if !atspi_text_blank(in nbsp) || !atspi_text_blank(in ideographic) {
         return failure(in "Unicode white space is not blank");
     }
-    if atspi_text_blank(in letter_after.as_slice()) || atspi_text_blank(in "a".as_bytes()) {
+    if atspi_text_blank(in letter_after) || atspi_text_blank(in "a".as_bytes()) {
         return failure(in "a name with a letter is blank");
     }
-    if atspi_text_blank(in truncated.as_slice()) || atspi_text_blank(in stray.as_slice()) {
+    if atspi_text_blank(in malformed[0..1]) || atspi_text_blank(in malformed[1..2]) {
         return failure(in "malformed UTF-8 is blank");
     }
     true
@@ -1428,19 +1396,16 @@ const DISPATCH_LAST_MESSAGE: u64 = 7;
 // A sender thread: `data` points at the dispatcher word and the base of the
 // messages it sends.
 fn sender(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let dispatcher = dispatcher_from_word(AuraGlib::g_atomic_pointer_get(data));
-    let base = AuraGlib::g_atomic_pointer_get(wrapping_add(data, WORD_BYTES_PROBE));
+    let dispatcher = AuraGlib::g_atomic_pointer_get(data);
+    let base = AuraGlib::g_atomic_pointer_get(data +% WORD_BYTES_PROBE);
     for i in 0..DISPATCH_PER_SENDER {
-        let _ = dispatcher_send(in dispatcher, wrapping_add(base, i));
+        let _ = dispatcher_send_word(dispatcher, base +% i);
     }
     NO_THREAD_RESULT
 }
 
 fn slot(in words: Slice[u64], i: u64) -> u64 {
-    match words.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    words.try_get(i).unwrap_or(0)
 }
 
 fn is_full(in result: Result[(), DispatchFault]) -> bool {
@@ -1509,15 +1474,12 @@ fn check_dispatch() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
 }
 
 fn run_senders(in tx: Dispatcher) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
-    let mut threads: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut threads: [u64; DISPATCH_SENDERS] = [0; 4];
+    let mut args: [u64; DISPATCH_SENDERS] = [0; 4];
     for t in 0..DISPATCH_SENDERS {
         let arg = AuraLibc::calloc(DISPATCH_ARG_WORDS, WORD_BYTES_PROBE);
         AuraGlib::g_atomic_pointer_set(arg, dispatcher_word(in tx));
-        AuraGlib::g_atomic_pointer_set(
-            wrapping_add(arg, WORD_BYTES_PROBE),
-            wrapping_mul(t, DISPATCH_SENDER_STRIDE)
-        );
+        AuraGlib::g_atomic_pointer_set(arg +% WORD_BYTES_PROBE, t *% DISPATCH_SENDER_STRIDE);
         let thread = match AuraGlib::g_thread_new(in "aura-sender".as_bytes(), sender, arg) {
             Result::Ok(h) => h,
             Result::Err(_) => NO_THREAD,
@@ -1525,12 +1487,12 @@ fn run_senders(in tx: Dispatcher) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi
         if thread == NO_THREAD {
             return failure(in "a sender thread did not start");
         }
-        threads.push(thread);
-        args.push(arg);
+        threads[t] = thread;
+        args[t] = arg;
     }
-    for i in 0..threads.len() {
-        let _ = AuraGlib::g_thread_join(slot(in threads.as_slice(), i));
-        AuraLibc::free(slot(in args.as_slice(), i));
+    for i in 0..DISPATCH_SENDERS {
+        let _ = AuraGlib::g_thread_join(threads[i]);
+        AuraLibc::free(args[i]);
     }
     true
 }
@@ -1540,7 +1502,8 @@ fn check_dispatch_threads() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs
         Result::Ok(inbox) => inbox,
         Result::Err(_) => return failure(in "the big channel was refused"),
     };
-    if inbox_poll_batch(in inbox, DISPATCH_BATCH).len() != 0 {
+    let empty_batch = inbox_poll_batch(in inbox, DISPATCH_BATCH);
+    if !empty_batch.is_empty() {
         return failure(in "an empty inbox produced a batch");
     }
     let tx = inbox_dispatcher(in inbox);
@@ -1551,32 +1514,32 @@ fn check_dispatch_threads() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs
     if inbox_stats(in inbox).wakes != 1 {
         return failure(in "the first send did not wake the inbox exactly once");
     }
-    let total = wrapping_mul(DISPATCH_SENDERS, DISPATCH_PER_SENDER);
+    let total = DISPATCH_SENDERS *% DISPATCH_PER_SENDER;
     let mut got: ChunkSeq[u64] = ChunkSeq::new[u64]();
     loop {
         let batch = inbox_poll_batch(in inbox, DISPATCH_BATCH);
-        if batch.len() == 0 {
+        if batch.is_empty() {
             break;
         }
         if batch.len() > DISPATCH_BATCH {
             return failure(in "a batch was larger than asked");
         }
-        got.extend(batch.as_slice());
+        got.extend(in batch.as_slice());
     }
     if got.len() != total {
         return failure(in "messages from the sender threads were lost");
     }
     // Per-sender order is preserved: each sender's messages rise by one.
     for t in 0..DISPATCH_SENDERS {
-        let low = wrapping_mul(t, DISPATCH_SENDER_STRIDE);
+        let low = t *% DISPATCH_SENDER_STRIDE;
         let mut expect = low;
         for i in 0..got.len() {
             let m = slot(in got.as_slice(), i);
-            if m >= low && m < wrapping_add(low, DISPATCH_SENDER_STRIDE) {
+            if m >= low && m < (low +% DISPATCH_SENDER_STRIDE) {
                 if m != expect {
                     return failure(in "a sender's messages arrived out of order");
                 }
-                expect = wrapping_add(expect, 1);
+                expect = expect +% 1;
             }
         }
     }
@@ -1589,7 +1552,7 @@ fn check_dispatch_threads() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs
         return failure(in "a send to a waiting inbox did not wake it");
     }
     let rest = inbox_close(in inbox);
-    if rest.len() != 1 || inbox_try_recv(in inbox).is_some() {
+    if rest.len() != 1 || inbox_try_recv(in inbox) != Option::None {
         return failure(in "the last message was not returned on close");
     }
     dispatcher_drop(sink tx);
@@ -1651,10 +1614,10 @@ fn keys1(a: u64) -> ChunkSeq[u64] {
     k
 }
 
-fn column(inout b: TreeBuf, key: u64, in kids: Slice[u64]) {
+fn tree_column(inout b: TreeBuf, key: u64, in kids: ChunkSeq[u64]) {
     node(inout b, key, KIND_CONTAINER, 0, 0, kids.len());
     for i in 0..kids.len() {
-        b.words.push(slot(in kids, i));
+        b.words.push(slot(in kids.as_slice(), i));
     }
 }
 
@@ -1673,10 +1636,10 @@ fn button_node(inout b: TreeBuf, key: u64, in s: Str, enabled: u64, click: u64, 
     let props = if enabled == NO_PROPERTY { 1 } else { 2 };
     let mut subs: u64 = 0;
     if click != NO_HANDLER {
-        subs = wrapping_add(subs, 1);
+        subs = subs +% 1;
     }
     if focus != NO_HANDLER {
-        subs = wrapping_add(subs, 1);
+        subs = subs +% 1;
     }
     node(inout b, key, KIND_BUTTON, props, subs, 0);
     text_prop(inout b, PROP_TEXT, in s);
@@ -1738,7 +1701,7 @@ fn reconcile_plans(
     inout ui: Gtk
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     let mut one = body();
-    column(inout one, 0, in keys3(1, 2, 3).as_slice());
+    tree_column(inout one, 0, in keys3(1, 2, 3));
     label_node(inout one, 1, in "title", NO_WIDTH);
     button_node(inout one, 2, in "ok", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     input_node(inout one, 3, in "name", in "Ada", NO_HANDLER);
@@ -1753,7 +1716,7 @@ fn reconcile_plans(
         return failure(in "the first plan made the wrong number of widgets");
     }
     let mut two = body();
-    column(inout two, 0, in keys4(3, 2, 4, 1).as_slice());
+    tree_column(inout two, 0, in keys4(3, 2, 4, 1));
     label_node(inout two, 1, in "renamed", NO_WIDTH);
     button_node(inout two, 2, in "ok", 0, NO_HANDLER, NO_HANDLER);
     input_node(inout two, 3, in "name", in "Ada", NO_HANDLER);
@@ -1766,8 +1729,8 @@ fn reconcile_plans(
         return false;
     }
     let mut three = body();
-    column(inout three, 0, in keys2(5, 1).as_slice());
-    column(inout three, 5, in keys2(2, 3).as_slice());
+    tree_column(inout three, 0, in keys2(5, 1));
+    tree_column(inout three, 5, in keys2(2, 3));
     button_node(inout three, 1, in "was text", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     button_node(inout three, 2, in "ok", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     input_node(inout three, 3, in "name", in "Grace", NO_HANDLER);
@@ -1828,7 +1791,7 @@ fn keyed_tree(in order: Slice[u64], len: u64) -> TreeBuf {
     for i in 0..len {
         kids.push(slot(in order, i));
     }
-    column(inout b, 0, in kids.as_slice());
+    tree_column(inout b, 0, in kids);
     for i in 0..len {
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in ITEM_PREFIX.as_bytes());
@@ -1836,7 +1799,7 @@ fn keyed_tree(in order: Slice[u64], len: u64) -> TreeBuf {
         node(inout b, slot(in order, i), KIND_BUTTON, 1, 0, 0);
         text_bytes(inout b, PROP_TEXT, in name.as_slice());
     }
-    finish(0, wrapping_add(len, 1), in b)
+    finish(0, len +% 1, in b)
 }
 
 // Every permutation of four keys and then prefixes of them, applied in
@@ -1866,7 +1829,7 @@ fn keyed_transitions(
                         let mut len: u64 = KEY_LIMIT - KEY_BASE;
                         if pass == PASS_PREFIXES {
                             len = cycle;
-                            cycle = wrapping_add(cycle, 1);
+                            cycle = cycle +% 1;
                             if cycle == PREFIX_CYCLE {
                                 cycle = 0;
                             }
@@ -1879,19 +1842,19 @@ fn keyed_transitions(
                         for i in 0..len {
                             let key = slot(in order.as_slice(), i);
                             if !listed(in previous.as_slice(), previous.len(), key) {
-                                created = wrapping_add(created, 1);
+                                created = created +% 1;
                             }
                         }
                         previous = ChunkSeq::new[u64]();
                         for i in 0..len {
                             previous.push(slot(in order.as_slice(), i));
                         }
-                        transitions = wrapping_add(transitions, 1);
+                        transitions = transitions +% 1;
                     }
                 }
             }
         }
-        pass = wrapping_add(pass, 1);
+        pass = pass +% 1;
     }
     let _ = transitions;
     created
@@ -1918,7 +1881,7 @@ fn keyed_session()
 // A button and an entry with handlers; `value` is the entry's text.
 fn handler_tree(click: u64, in value: Str) -> TreeBuf {
     let mut b = body();
-    column(inout b, 0, in keys2(1, 2).as_slice());
+    tree_column(inout b, 0, in keys2(1, 2));
     button_node(inout b, 1, in "go", NO_PROPERTY, click, NO_HANDLER);
     input_node(inout b, 2, in "type here", in value, CHANGE_HANDLER);
     finish(0, SMALL_TREE_NODES, in b)
@@ -1937,7 +1900,7 @@ fn expect_events(
                 if e.handler != handler {
                     return failure(in "an event reached the wrong handler");
                 }
-                seen = wrapping_add(seen, 1);
+                seen = seen +% 1;
             },
             Option::None => break,
         }
@@ -2023,7 +1986,7 @@ fn callback_routing(
     }
     // Without its subscription a button routes nothing.
     let mut bare = body();
-    column(inout bare, 0, in keys1(1).as_slice());
+    tree_column(inout bare, 0, in keys1(1));
     button_node(inout bare, 1, in "go", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     if !mount_clean(
         inout ui,
@@ -2058,7 +2021,7 @@ fn callback_session()
 
 fn focus_tree(subscribed: bool) -> TreeBuf {
     let mut b = body();
-    column(inout b, 0, in keys2(1, 2).as_slice());
+    tree_column(inout b, 0, in keys2(1, 2));
     let handler = if subscribed {
         FOCUS_HANDLER
     } else {
@@ -2123,7 +2086,7 @@ fn nul_refused(
     inout ui: Gtk
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     let mut base = body();
-    column(inout base, 0, in keys2(1, 2).as_slice());
+    tree_column(inout base, 0, in keys2(1, 2));
     label_node(inout base, 1, in "a", NO_WIDTH);
     button_node(inout base, 2, in "b", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     let good = finish(0, SMALL_TREE_NODES, in base);
@@ -2131,7 +2094,7 @@ fn nul_refused(
         return false;
     }
     let mut bad = body();
-    column(inout bad, 0, in keys2(1, 2).as_slice());
+    tree_column(inout bad, 0, in keys2(1, 2));
     label_node(inout bad, 1, in NUL_TEXT, NO_WIDTH);
     button_node(inout bad, 2, in "b", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     let refused = finish(0, SMALL_TREE_NODES, in bad);
@@ -2148,7 +2111,7 @@ fn nul_refused(
     }
     // The session still works afterwards.
     let mut next = body();
-    column(inout next, 0, in keys2(1, 2).as_slice());
+    tree_column(inout next, 0, in keys2(1, 2));
     label_node(inout next, 1, in "c", NO_WIDTH);
     button_node(inout next, 2, in "b", NO_PROPERTY, NO_HANDLER, NO_HANDLER);
     mount_clean(
@@ -2206,7 +2169,7 @@ fn atspi_session()
         },
     };
     let passed = check_atspi(inout ui, in client);
-    atspi_close(sink client);
+    atspi_close(client);
     let report = close(sink ui);
     if !passed {
         return false;
@@ -2245,7 +2208,7 @@ fn shot_session()
     if !passed {
         return false;
     }
-    if report.still_alive != 0 || report.created != wrapping_add(SHOT_SWATCHES, 1) {
+    if report.still_alive != 0 || report.created != (SHOT_SWATCHES +% 1) {
         return failure(in "the screenshot teardown left GTK widgets alive");
     }
     true

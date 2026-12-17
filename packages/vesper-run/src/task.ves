@@ -16,12 +16,12 @@
 // and `{"o":DISPLAY}`. This module writes them; the caller reads the ones it
 // receives and builds the values with `make_tuple` and `make_data`.
 
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at};
 use @vesper/check-data::world::{constructor};
 use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8};
 use self::machine::{
     M, Val, T_BOOL, T_DATA, T_F64, T_STR, T_TUPLE, NONE32, NONE64, PASS_INOUT, agg, boxed_object,
-    display, kid, make, push_kid, put, put_sym, put_signed, str_at, sym_less, unit
+    display, field_order, kid, make, ordered_field, push_kid, put, put_signed, str_at, unit
 };
 
 // Statuses of `write_argument`.
@@ -66,7 +66,7 @@ const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 
 // The effects (separated by byte 0) whose unhandled operations stop the task.
-pub fn set_effects(inout machine: M, in names: Slice[u8]) {
+pub fn set_effects(inout machine.{task_effects, task_host, ctx.names}: M, in names: Slice[u8]) {
     machine.task_host = true;
     machine.task_effects.clear();
     let mut start: u64 = 0;
@@ -98,7 +98,7 @@ pub fn name_of(in machine: M, in text: Slice[u8]) -> u32 {
 }
 
 // A string value of `bytes`.
-pub fn text_value(inout machine: M, in bytes: Slice[u8]) -> Val {
+pub fn text_value(inout machine.{str_bytes, strs}: M, in bytes: Slice[u8]) -> Val {
     let at = machine.str_bytes.len();
     machine.str_bytes.extend(in bytes);
     self::machine::new_str(inout machine, at)
@@ -110,7 +110,10 @@ pub fn float_value(bits: u64) -> Val {
 }
 
 // A tuple of `values`.
-pub fn make_tuple(inout machine: M, in values: ChunkSeq[Val]) -> Val {
+pub fn make_tuple(
+    inout machine.{heap, kid_names, kids, zero_sym}: M,
+    in values: ChunkSeq[Val]
+) -> Val {
     let start = machine.kids.len();
     for i in 0..values.len() {
         push_kid(inout machine, machine.zero_sym, self::machine::val_at(in values, i));
@@ -122,7 +125,7 @@ pub fn make_tuple(inout machine: M, in values: ChunkSeq[Val]) -> Val {
 // pushed in the constructor's declared order. None when the constructor is
 // unknown or the fields are not exactly its own.
 pub fn make_data(
-    inout machine: M,
+    inout machine.{heap, kid_names, kids, ctx.world}: M,
     ctor: u32,
     in names: ChunkSeq[u32],
     in values: ChunkSeq[Val]
@@ -163,7 +166,7 @@ const VARIANT_MASK: u64 = 4294967295;
 const ADT_SHIFT: u64 = 4294967296;
 
 // Pushes `value` as the next argument of the entry.
-pub fn push_argument(inout machine: M, value: Val) {
+pub fn push_argument(inout machine.{arg_vals}: M, value: Val) {
     machine.arg_vals.push(value);
 }
 
@@ -184,9 +187,13 @@ pub fn put_request(in machine: M, inout r#out: ChunkSeq[u8]) {
 }
 
 fn put_json_name(in machine: M, sym: u32, inout r#out: ChunkSeq[u8]) {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_sym(inout text, in machine.ctx.names, sym);
-    put_json_string(inout r#out, in text.as_slice());
+    let start = machine.ctx.names.start(sym);
+    let end = machine.ctx.names.end(sym);
+    if start < end && end <= machine.ctx.names.text.len() {
+        put_json_string(inout r#out, in machine.ctx.names.text[start..end]);
+    } else {
+        put_json_string(inout r#out, in "".as_bytes());
+    }
 }
 
 // The entry's result as the wire form.
@@ -207,7 +214,7 @@ pub fn write_argument(inout machine: M, index: u64, updated: Val) -> u64 {
 }
 
 // Resumes the stopped operation with `value`.
-pub fn resume_operation(inout machine: M, value: Val) {
+pub fn resume_operation(inout machine.{control, foreign_wait, ret_value}: M, value: Val) {
     machine.ret_value = value;
     machine.control = self::machine::C_RET;
     machine.foreign_wait = false;
@@ -243,12 +250,8 @@ pub fn put_wire(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64
         }
     } else if value.tag == T_STR {
         let text = str_at(in machine, value.payload);
-        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        for i in 0..text.len {
-            bytes.push(u8_at(in machine.str_bytes, add(text.at, i)));
-        }
         put(inout r#out, "{\"str\":");
-        put_json_string(inout r#out, in bytes.as_slice());
+        put_json_string(inout r#out, in machine.str_bytes[text.at..add(text.at, text.len)]);
         r#out.push(CLOSE_BRACE);
     } else if value.tag == T_TUPLE {
         let aggregate = agg(in machine, value);
@@ -268,10 +271,12 @@ pub fn put_wire(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64
     } else if value.tag == T_DATA && !boxed_object(in machine, value) {
         put_data(in machine, value, inout r#out, depth);
     } else {
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        display(in machine, value, inout text, 0);
         put(inout r#out, "{\"o\":");
-        put_json_string(inout r#out, in text.as_slice());
+        r#out.push(QUOTE);
+        let start = r#out.len();
+        display(in machine, value, inout r#out, 0);
+        escape_display(inout r#out, start);
+        r#out.push(QUOTE);
         r#out.push(CLOSE_BRACE);
     }
 }
@@ -302,33 +307,12 @@ fn put_data(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
     r#out.push(COMMA);
     put_json_name(in machine, aggregate.ctor, inout r#out);
     put(inout r#out, ",{");
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..aggregate.kid_count {
-        order.push(i);
-    }
-    for i in 1..aggregate.kid_count {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev_field = u64_at(in order, wrapping_sub(j, 1));
-            let cur_field = u64_at(in order, j);
-            let prev_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, prev_field));
-            let cur_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, cur_field));
-            if !sym_less(in machine, cur_sym, prev_sym) {
-                break;
-            }
-            let first = order.try_set(wrapping_sub(j, 1), cur_field);
-            let second = order.try_set(j, prev_field);
-            j = wrapping_sub(j, 1);
-        }
-    }
+    let order = field_order(in machine, aggregate, false);
     for i in 0..aggregate.kid_count {
         if i > 0 {
             r#out.push(COMMA);
         }
-        let at = add(aggregate.kid_start, u64_at(in order, i));
+        let at = add(aggregate.kid_start, ordered_field(in order.as_slice(), i));
         put_json_name(in machine, u32_at(in machine.kid_names, at), inout r#out);
         r#out.push(COLON);
         put_wire(in machine, kid(in machine, at), inout r#out, inc(depth));
@@ -337,49 +321,72 @@ fn put_data(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
 }
 
 // `serde_json`'s string: the escapes of `"`, `\` and the control characters.
+fn put_json_byte(inout r#out: ChunkSeq[u8], b: u8) {
+    if b == QUOTE || b == BACKSLASH {
+        r#out.push(BACKSLASH);
+        r#out.push(b);
+    } else if b == NEWLINE {
+        r#out.push(BACKSLASH);
+        r#out.push(LOWER_N);
+    } else if b == CARRIAGE_RETURN {
+        r#out.push(BACKSLASH);
+        r#out.push(LOWER_R);
+    } else if b == TAB {
+        r#out.push(BACKSLASH);
+        r#out.push(LOWER_T);
+    } else if b == BACKSPACE {
+        r#out.push(BACKSLASH);
+        r#out.push(LOWER_B);
+    } else if b == FORM_FEED {
+        r#out.push(BACKSLASH);
+        r#out.push(LOWER_F);
+    } else if b < FIRST_PRINTABLE {
+        r#out.push(BACKSLASH);
+        r#out.push(LOWER_U);
+        r#out.push(HEX_DIGIT_BASE);
+        r#out.push(HEX_DIGIT_BASE);
+        r#out.push(hex_digit(wrapping_u8(wrapping_shr_u64(widen_u64(b), NIBBLE_BITS))));
+        r#out.push(hex_digit(b & NIBBLE_MASK));
+    } else {
+        r#out.push(b);
+    }
+}
+
 fn put_json_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
     r#out.push(QUOTE);
     for i in 0..bytes.len() {
-        let b = match bytes.try_get(i) {
-            Option::Some(b) => b,
-            Option::None => 0,
-        };
-        if b == QUOTE || b == BACKSLASH {
-            r#out.push(BACKSLASH);
-            r#out.push(b);
-        } else if b == NEWLINE {
-            r#out.push(BACKSLASH);
-            r#out.push(LOWER_N);
-        } else if b == CARRIAGE_RETURN {
-            r#out.push(BACKSLASH);
-            r#out.push(LOWER_R);
-        } else if b == TAB {
-            r#out.push(BACKSLASH);
-            r#out.push(LOWER_T);
-        } else if b == BACKSPACE {
-            r#out.push(BACKSLASH);
-            r#out.push(LOWER_B);
-        } else if b == FORM_FEED {
-            r#out.push(BACKSLASH);
-            r#out.push(LOWER_F);
-        } else if b < FIRST_PRINTABLE {
-            r#out.push(BACKSLASH);
-            r#out.push(LOWER_U);
-            r#out.push(HEX_DIGIT_BASE);
-            r#out.push(HEX_DIGIT_BASE);
-            r#out.push(hex_digit(wrapping_u8(wrapping_shr_u64(widen_u64(b), NIBBLE_BITS))));
-            r#out.push(hex_digit(b & NIBBLE_MASK));
-        } else {
-            r#out.push(b);
-        }
+        put_json_byte(inout r#out, bytes.try_get(i).unwrap_or(0));
     }
     r#out.push(QUOTE);
 }
 
+// Most display text needs no escaping. On the first special byte, append
+// the escaped suffix beyond the original, then slide it down over the raw text.
+fn escape_display(inout r#out: ChunkSeq[u8], start: u64) {
+    let end = r#out.len();
+    for i in start..end {
+        let b = r#out.try_get(i).unwrap_or(0);
+        if b < FIRST_PRINTABLE || b == QUOTE || b == BACKSLASH {
+            for j in i..end {
+                let raw = r#out.try_get(j).unwrap_or(0);
+                put_json_byte(inout r#out, raw);
+            }
+            let mut dst = i;
+            for src in end..r#out.len() {
+                let byte = r#out.try_get(src).unwrap_or(0);
+                let _ = r#out.try_set(dst, byte);
+                dst = inc(dst);
+            }
+            r#out.truncate(dst);
+            break;
+        }
+    }
+}
+
 fn hex_digit(nibble: u8) -> u8 {
     if nibble < HEX_DIGIT_LIMIT {
-        wrapping_add(HEX_DIGIT_BASE, nibble)
+        HEX_DIGIT_BASE +% nibble
     } else {
-        wrapping_add(HEX_LETTER_BASE, nibble)
+        HEX_LETTER_BASE +% nibble
     }
 }

@@ -1,4 +1,5 @@
 use @vesper/check-data::input::{Reader as IrReader, read_ctx};
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{add, n32, push_decimal, w};
@@ -19,8 +20,8 @@ use @vesper/cranelift-native::api::{
     Block, Builder, FuncId, FuncRef, Module, SigId, Ty, Value, append_block_param,
     append_block_params_for_function_params, block_param, builder_finalize, builder_free,
     builder_freshness_words, builder_new, call_conv_default, create_block, declare_function,
-    define_function, import_data, import_function, ins_call, ins_func_addr, ins_iconst, ins_load,
-    inst_result, ins_return1, ins_store, ins_symbol_value, intern_readonly_data, is_invalid_data,
+    define_function, import_data, ins_call, ins_func_addr, ins_iconst, ins_load, inst_result,
+    ins_return1, ins_store, ins_symbol_value, intern_readonly_data, is_invalid_data,
     is_invalid_func, linkage_export, linkage_import, module_error_text, module_pointer_type,
     seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_f32, ty_f64, ty_i32,
     ty_i64, ty_i8
@@ -284,13 +285,13 @@ pub fn define_session_main(
     let block = create_block(inout b);
     append_block_params_for_function_params(inout b, block);
     switch_to_block(inout b, block);
-    let run_ref = import_function(inout b, inout m, run_id);
-    let entry_ref = import_function(inout b, inout m, entry_id);
+    let run_ref = m.import_function(inout b, run_id);
+    let entry_ref = m.import_function(inout b, entry_id);
     let entry_addr = ins_func_addr(inout b, ptr, entry_ref);
     let bytes_val = ins_iconst(inout b, i32_ty, widen_i64(frame_bytes));
     let effects_val = ins_iconst(inout b, i32_ty, widen_i64(effects_count));
     let reads_val = ins_iconst(inout b, i32_ty, if has_reads { 1 } else { 0 });
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout m.raw.work.ids);
     args.push(entry_addr.id);
     args.push(bytes_val.id);
     args.push(effects_val.id);
@@ -301,6 +302,7 @@ pub fn define_session_main(
         args.push(ins_iconst(inout b, i32_ty, wrapping_i64(descriptor.len())).id);
     }
     let _call = ins_call(inout b, run_ref, in args.as_slice());
+    return_vector(inout m.raw.work.ids, sink args);
     let status = inst_result(inout b, 0);
     ins_return1(inout b, status);
     seal_all_blocks(inout b);
@@ -429,7 +431,7 @@ fn build_session_specs(
             names.write(bo.op, inout qualified);
             let op_sym = names.intern(in qualified.as_slice());
             session_ops.push(SessionOpSpec {
-                op_sym: op_sym,
+                op_sym,
                 depth: ei,
                 op_tag: if bo.read {
                     wrapping_u64(OP_READ)
@@ -440,15 +442,15 @@ fn build_session_specs(
                 buf_len: w(bo.buffer_size),
                 staging_offset: w(frame.staging_offset),
                 result_size: w(res_layout.size),
-                val_tag: val_tag,
+                val_tag,
                 has_val_field: bo.value_field != NONE32,
                 val_field_off: WORD_BYTES,
                 val_field_kind: scalar_kind_of(in names, in types, bo.value_field),
-                err_tag: err_tag,
+                err_tag,
                 err_field_off: WORD_BYTES,
                 err_field_kind: scalar_kind_of(in names, in types, bo.error_field),
                 cancel_is_ctor: bo.cancel_ctor,
-                cancel_tag: cancel_tag,
+                cancel_tag,
                 cancel_code: bo.code,
             });
         }
@@ -492,7 +494,7 @@ pub fn define_session_entry(
     in runtime: Slice[u64],
     locations: u64
 ) -> (bool, FuncId, ChunkSeq[u8]) {
-    let mut session_effects = ChunkSeq::new[u32]();
+    let mut session_effects = take_vector[u32](inout m.raw.work.ids);
     let mut session_ops = ChunkSeq::new[SessionOpSpec]();
     build_session_specs(
         inout names,
@@ -510,6 +512,7 @@ pub fn define_session_entry(
         in session_effects.as_slice(),
         in session_ops.as_slice()
     );
+    return_vector(inout m.raw.work.ids, sink session_effects);
     if !planned {
         let mut err = ChunkSeq::new[u8]();
         err.extend(in "session entry planning failed (why=".as_bytes());
@@ -539,7 +542,7 @@ pub fn define_session_entry(
     append_block_params_for_function_params(inout b, entry_blk);
     switch_to_block(inout b, entry_blk);
     let ctx = block_param(inout b, entry_blk, 0);
-    let park_fn = import_function(inout b, inout m, park_id);
+    let park_fn = m.import_function(inout b, park_id);
     let violation = create_block(inout b);
     let session_join = create_block(inout b);
     let res_ty = planner.plan_result();
@@ -588,9 +591,9 @@ pub fn define_session_entry(
         inout emit_why,
         SessionEmit {
             active: true,
-            ctx: ctx,
-            park_fn: park_fn,
-            violation: violation,
+            ctx,
+            park_fn,
+            violation,
             join: session_join,
             failure_offset: widen_i64(frame.failure_offset),
         }
@@ -679,7 +682,7 @@ pub fn define_session_into(
     }
     let mut ls = layouts_new();
     let mut planner = planner_new(inout c.names);
-    let mut plan_out = ChunkSeq::new[u8]();
+    let mut plan_out = take_vector[u8](inout m.raw.work.bytes);
     if !planner.plan(
         inout ls,
         inout c.types,
@@ -695,7 +698,8 @@ pub fn define_session_into(
         planner.plan_error_into(inout err);
         return (false, err);
     }
-    let mut descriptor = ChunkSeq::new[u8]();
+    return_vector(inout m.raw.work.bytes, sink plan_out);
+    let mut descriptor = take_vector[u8](inout m.raw.work.bytes);
     let mut out_err = ChunkSeq::new[u8]();
     if !encode_session_outputs(
         inout ls,
@@ -742,6 +746,7 @@ pub fn define_session_into(
         has_reads,
         in descriptor.as_slice()
     );
+    return_vector(inout m.raw.work.bytes, sink descriptor);
     if !main_err.is_empty() {
         return (false, main_err);
     }

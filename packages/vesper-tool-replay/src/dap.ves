@@ -45,6 +45,7 @@ copy struct Watch {
 }
 
 struct Adapter {
+    places: ChunkSeq[u64],
     phase: Phase,
     next: u64,
     watches: ChunkSeq[Watch],
@@ -70,15 +71,20 @@ fn frame(inout stream: ChunkSeq[u8], in body: ChunkSeq[u8]) {
     stream.extend(in body.as_slice());
 }
 
-fn message(inout adapter: Adapter) -> ChunkSeq[u8] {
+fn message(inout adapter.{next}: Adapter) -> ChunkSeq[u8] {
     let mut m = ChunkSeq::new[u8]();
     put(inout m, in "{\"seq\":");
     push_decimal(inout m, adapter.next);
-    adapter.next = wrapping_add(adapter.next, 1);
+    adapter.next = adapter.next +% 1;
     m
 }
 
-fn event(inout adapter: Adapter, inout stream: ChunkSeq[u8], in name: Str, in body: ChunkSeq[u8]) {
+fn event(
+    inout adapter.{next}: Adapter,
+    inout stream: ChunkSeq[u8],
+    in name: Str,
+    in body: ChunkSeq[u8]
+) {
     let mut m = message(inout adapter);
     put(inout m, in ",\"type\":\"event\",\"event\":");
     quote_json(inout m, in name.as_bytes());
@@ -92,7 +98,7 @@ fn event(inout adapter: Adapter, inout stream: ChunkSeq[u8], in name: Str, in bo
 
 fn set_data(
     in session: ReplaySession,
-    inout adapter: Adapter,
+    inout adapter.{watches, writes, places}: Adapter,
     in doc: Doc,
     in body: Slice[u8],
     args: u64,
@@ -103,8 +109,8 @@ fn set_data(
         return "expected a breakpoints array";
     }
     let mut watches = ChunkSeq::new[Watch]();
-    let mut places = ChunkSeq::new[u64]();
-    let mut at = wrapping_add(array, 1);
+    adapter.places.clear();
+    let mut at = array +% 1;
     let mut id: u64 = 0;
     put(inout result, in "{\"breakpoints\":[");
     while at < token(in doc, array).next {
@@ -114,7 +120,7 @@ fn set_data(
         if id > 0 {
             put(inout result, in ",");
         }
-        id = wrapping_add(id, 1);
+        id = id +% 1;
         let data = text(in doc, in body, get(in doc, in body, at, in "dataId"));
         let access = get(in doc, in body, at, in "accessType");
         let mode = text(in doc, in body, access);
@@ -124,8 +130,8 @@ fn set_data(
             && get(in doc, in body, at, in "hitCondition") == NO_TOKEN
             && parse_u64(in data.as_slice(), inout place)
         {
-            watches.push(Watch { place: place, id: id });
-            places.push(place);
+            watches.push(Watch { place, id });
+            adapter.places.push(place);
             put(inout result, in "{\"verified\":true,\"id\":");
             push_decimal(inout result, id);
             put(inout result, in "}");
@@ -138,7 +144,7 @@ fn set_data(
         at = token(in doc, at).next;
     }
     put(inout result, in "]}");
-    adapter.writes = watched_writes(in session.timeline, in places.as_slice());
+    adapter.writes = watched_writes(in session.timeline, in adapter.places.as_slice());
     adapter.watches = watches;
     ""
 }
@@ -310,7 +316,7 @@ fn request(
     };
     if number < 0
         || !is(in kind, in REQUEST)
-        || cmd.len() == 0
+        || cmd.is_empty()
         || cmd.len() > default_limits().max_method_bytes
     {
         return false;
@@ -331,7 +337,7 @@ fn request(
     push_decimal(inout response, wrapping_u64(number));
     put(inout response, in ",\"command\":");
     quote_json(inout response, in cmd.as_slice());
-    if error.len() == 0 {
+    if error.is_empty() {
         put(inout response, in ",\"success\":true");
         if result.len() > 0 {
             put(inout response, in ",\"body\":");
@@ -343,7 +349,7 @@ fn request(
     }
     put(inout response, in "}");
     frame(inout stream, in response);
-    if error.len() == 0 {
+    if error.is_empty() {
         if is(in cmd, in LAUNCH) || is(in cmd, in ATTACH) {
             event(inout adapter, inout stream, in "initialized", in stop);
         } else if stop.len() > 0 {
@@ -360,6 +366,7 @@ pub fn serve(
     inout error: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut adapter = Adapter {
+        places: ChunkSeq::new[u64](),
         phase: Phase::Fresh,
         next: 1,
         watches: ChunkSeq::new[Watch](),
@@ -376,7 +383,7 @@ pub fn serve(
             match read_frame(in pending.as_slice(), inout cursor, limits) {
                 Option::Some(b) => {
                     start = b.start;
-                    end = wrapping_add(start, b.len);
+                    end = start +% b.len;
                 },
                 Option::None => (),
             }
@@ -391,7 +398,7 @@ pub fn serve(
         }
         if start == 0 {
             let at = pending.len();
-            pending.resize(wrapping_add(at, READ_CHUNK), 0);
+            pending.resize(at +% READ_CHUNK, 0);
             match read_wait(input, inout pending[at..pending.len()], WAIT_FOREVER) {
                 Result::Ok(n) => {
                     if n == 0 && at == 0 {
@@ -401,7 +408,7 @@ pub fn serve(
                         put(inout error, in "truncated Lens DAP request");
                         return false;
                     }
-                    pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                    pending.truncate(at +% wrapping_u64(n));
                 },
                 Result::Err(_) => {
                     put(inout error, in "failed to read Lens DAP request");

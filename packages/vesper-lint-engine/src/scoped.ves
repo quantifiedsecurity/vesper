@@ -20,9 +20,6 @@ const ESCAPED_NEWLINE: u8 = 110;
 const ESCAPED_RETURN: u8 = 114;
 const ESCAPED_TAB: u8 = 116;
 const ESCAPED_NULL: u8 = 48;
-const REASON_TOKEN: u64 = 7;
-const BARE_ATTRIBUTE_TOKENS: u64 = 5;
-const REASON_ATTRIBUTE_TOKENS: u64 = 9;
 const MAX_DIAGNOSTICS: u64 = 16;
 const MAX_WIDTH: u64 = 18446744073709551615;
 
@@ -55,11 +52,11 @@ fn start(in t: Tokens, i: u64) -> u64 {
 fn matches(in bytes: Slice[u8], in t: Tokens, i: u64, in name: Str) -> bool {
     let begin = start(in t, i);
     let wanted = name.as_bytes();
-    if wrapping_sub(token_end(in t, i), begin) != wanted.len() {
+    if (token_end(in t, i) -% begin) != wanted.len() {
         return false;
     }
     for offset in 0..wanted.len() {
-        if bytes.try_get(wrapping_add(begin, offset)) != wanted.try_get(offset) {
+        if bytes.try_get(begin +% offset) != wanted.try_get(offset) {
             return false;
         }
     }
@@ -79,12 +76,12 @@ fn rationale(in bytes: Slice[u8], in t: Tokens, i: u64) -> bool {
     if kind(in t, i) != k_string() {
         return false;
     }
-    let lo = wrapping_add(start(in t, i), 1);
-    let hi = wrapping_sub(token_end(in t, i), 1);
+    let lo = start(in t, i) +% 1;
+    let hi = token_end(in t, i) -% 1;
     let mut at = lo;
     while at < hi {
         let b = bytes.try_get(at).unwrap_or(0);
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         if b == ESCAPE_BYTE && at < hi {
             let escaped = bytes.try_get(at).unwrap_or(0);
             if escaped == ESCAPED_NEWLINE
@@ -92,7 +89,7 @@ fn rationale(in bytes: Slice[u8], in t: Tokens, i: u64) -> bool {
                 || escaped == ESCAPED_TAB
                 || escaped == ESCAPED_NULL
             {
-                at = wrapping_add(at, 1);
+                at = at +% 1;
                 continue;
             }
         }
@@ -101,6 +98,17 @@ fn rationale(in bytes: Slice[u8], in t: Tokens, i: u64) -> bool {
         }
     }
     false
+}
+
+fn attribute_token(in t: Tokens, inout at: u64, end: u64) -> u64 {
+    while at < t.kind.len() && start(in t, at) < end {
+        let tok = at;
+        at = at +% 1;
+        if significant(kind(in t, tok)) {
+            return tok;
+        }
+    }
+    MAX_WIDTH
 }
 
 pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
@@ -137,31 +145,30 @@ pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
         let mut lo = 0;
         let mut hi = p.t.kind.len();
         while lo < hi {
-            let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+            let mid = lo +% ((hi -% lo) >> 1);
             if start(in p.t, mid) < begin {
-                lo = wrapping_add(mid, 1);
+                lo = mid +% 1;
             } else {
                 hi = mid;
             }
         }
-        let mut parts = ChunkSeq::with_capacity[u64](REASON_ATTRIBUTE_TOKENS);
         let mut at = lo;
-        while at < p.t.kind.len() && start(in p.t, at) < end {
-            if significant(kind(in p.t, at)) {
-                parts.push(at);
-                if parts.len() > REASON_ATTRIBUTE_TOKENS {
-                    break;
-                }
-            }
-            at = wrapping_add(at, 1);
-        }
-        let n = parts.len();
-        let rule_token = parts.try_get(3).unwrap_or(0);
-        if (n != BARE_ATTRIBUTE_TOKENS && n != REASON_ATTRIBUTE_TOKENS)
-            || kind(in p.t, parts.try_get(0).unwrap_or(0)) != k_at()
-            || kind(in p.t, parts.try_get(2).unwrap_or(0)) != k_l_paren()
+        let marker = attribute_token(in p.t, inout at, end);
+        let head = attribute_token(in p.t, inout at, end);
+        let open = attribute_token(in p.t, inout at, end);
+        let rule_token = attribute_token(in p.t, inout at, end);
+        let separator = attribute_token(in p.t, inout at, end);
+        let key = attribute_token(in p.t, inout at, end);
+        let equals = attribute_token(in p.t, inout at, end);
+        let reason = attribute_token(in p.t, inout at, end);
+        let close = attribute_token(in p.t, inout at, end);
+        let bare = key == MAX_WIDTH;
+        if (!bare && close == MAX_WIDTH)
+            || attribute_token(in p.t, inout at, end) != MAX_WIDTH
+            || kind(in p.t, marker) != k_at()
+            || kind(in p.t, open) != k_l_paren()
             || kind(in p.t, rule_token) != k_lower()
-            || kind(in p.t, parts.try_get(wrapping_sub(n, 1)).unwrap_or(0)) != k_r_paren()
+            || kind(in p.t, if bare { separator } else { close }) != k_r_paren()
         {
             return Scopes {
                 entries,
@@ -172,7 +179,6 @@ pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
         if lint == lint_count() {
             return Scopes { entries, error: "unknown lint name in scoped lint attribute" };
         }
-        let head = parts.try_get(1).unwrap_or(0);
         let level = if matches(in bytes, in p.t, head, in LINT_ALLOW) {
             ALLOW
         } else if matches(in bytes, in p.t, head, in LINT_WARN) {
@@ -188,11 +194,11 @@ pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
                 error: "scoped @deny requests a lint that is not implemented"
             };
         }
-        if n == REASON_ATTRIBUTE_TOKENS
-            && (kind(in p.t, parts.try_get(4).unwrap_or(0)) != k_comma()
-                || !matches(in bytes, in p.t, parts.try_get(5).unwrap_or(0), in REASON)
-                || kind(in p.t, parts.try_get(6).unwrap_or(0)) != k_eq()
-                || !rationale(in bytes, in p.t, parts.try_get(REASON_TOKEN).unwrap_or(0)))
+        if !bare
+            && (kind(in p.t, separator) != k_comma()
+                || !matches(in bytes, in p.t, key, in REASON)
+                || kind(in p.t, equals) != k_eq()
+                || !rationale(in bytes, in p.t, reason))
         {
             return Scopes { entries, error: "invalid lint reason: expected a nonempty string" };
         }
@@ -204,25 +210,20 @@ pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
         let first = widen_u64(tree.node_start.try_get(parent).unwrap_or(0));
         let last = widen_u64(tree.node_end.try_get(parent).unwrap_or(0));
         if level == ALLOW
-            && n == BARE_ATTRIBUTE_TOKENS
+            && bare
             && (lint_severity(in policy, lint) == DENY
-                || scoped_level(in entries, in policy, lint, first, last) == DENY)
+                || scoped_level(in entries.as_slice(), in policy, lint, first, last) == DENY)
         {
             return Scopes { entries, error: "@allow for a denied lint requires reason = \"...\"" };
         }
-        let reason = parts.try_get(REASON_TOKEN).unwrap_or(0);
         entries.push(Scope {
             start: first,
             end: last,
             lint,
             level,
-            reason_start: if n == REASON_ATTRIBUTE_TOKENS {
-                wrapping_add(start(in p.t, reason), 1)
-            } else {
-                0
-            },
-            reason_end: if n == REASON_ATTRIBUTE_TOKENS {
-                wrapping_sub(token_end(in p.t, reason), 1)
+            reason_start: if !bare { start(in p.t, reason) +% 1 } else { 0 },
+            reason_end: if !bare {
+                token_end(in p.t, reason) -% 1
             } else {
                 0
             }
@@ -238,11 +239,11 @@ pub fn effective_level(
     start: u64,
     end: u64
 ) -> u64 {
-    scoped_level(in scopes.entries, in policy, lint, start, end)
+    scoped_level(in scopes.entries.as_slice(), in policy, lint, start, end)
 }
 
 fn scoped_level(
-    in entries: ChunkSeq[Scope],
+    in entries: Slice[Scope],
     in policy: Slice[u64],
     lint: u64,
     start: u64,
@@ -253,7 +254,7 @@ fn scoped_level(
     for i in 0..entries.len() {
         match entries.try_get(i) {
             Option::Some(scope) => {
-                let size = wrapping_sub(scope.end, scope.start);
+                let size = scope.end -% scope.start;
                 if scope.lint == lint && scope.start <= start && end <= scope.end && size <= width {
                     width = size;
                     level = scope.level;

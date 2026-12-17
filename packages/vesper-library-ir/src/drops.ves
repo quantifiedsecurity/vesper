@@ -25,7 +25,7 @@
 // call cannot be resolved so (a method, an effect operation, a generic
 // function parameter) is refused (`DropStatus::LentClosure`).
 
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, substitute, vars_new};
 use @vesper/check-data::world::{World, constructor, field_step};
@@ -149,20 +149,8 @@ fn name_less(in names: Names, a: u32, b: u32) -> bool {
 
 // The symbol of a decimal index (a tuple field's name).
 fn decimal_sym(inout names: Names, i: u64) -> u32 {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut x = i;
-    loop {
-        digits.push(wrapping_u8(add(x % 10, 48)));
-        x = x / 10;
-        if x == 0 {
-            break;
-        }
-    }
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let n = digits.len();
-    for k in 0..n {
-        text.push(u8_at(in digits, wrapping_sub(wrapping_sub(n, 1), k)));
-    }
+    push_decimal(inout text, i);
     names.intern(in text.as_slice())
 }
 
@@ -203,7 +191,7 @@ fn starts_with(in ar: ChunkSeq[u32], path: PRef, prefix: PRef) -> bool {
     true
 }
 
-fn pref_at(in s: ChunkSeq[PRef], i: u64) -> PRef {
+fn pref_at(in s: Slice[PRef], i: u64) -> PRef {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => PRef { a: 0, n: 0 },
@@ -213,7 +201,7 @@ fn pref_at(in s: ChunkSeq[PRef], i: u64) -> PRef {
 // `path_is_covered`: some path of `set` is a prefix of `path`.
 fn covered(in ar: ChunkSeq[u32], path: PRef, in set: ChunkSeq[PRef]) -> bool {
     for i in 0..set.len() {
-        if starts_with(in ar, path, pref_at(in set, i)) {
+        if starts_with(in ar, path, pref_at(in set.as_slice(), i)) {
             return true;
         }
     }
@@ -222,7 +210,7 @@ fn covered(in ar: ChunkSeq[u32], path: PRef, in set: ChunkSeq[PRef]) -> bool {
 
 fn contains_path(in ar: ChunkSeq[u32], in set: ChunkSeq[PRef], path: PRef) -> bool {
     for i in 0..set.len() {
-        if path_eq(in ar, pref_at(in set, i), path) {
+        if path_eq(in ar, pref_at(in set.as_slice(), i), path) {
             return true;
         }
     }
@@ -240,7 +228,7 @@ fn concat(inout ar: ChunkSeq[u32], x: PRef, y: PRef) -> PRef {
         let c = comp(in ar, y, i);
         ar.push(c);
     }
-    PRef { a: a, n: add(x.n, y.n) }
+    PRef { a, n: add(x.n, y.n) }
 }
 
 fn stack_path(inout ar: ChunkSeq[u32], in stack: ChunkSeq[u32]) -> PRef {
@@ -248,7 +236,7 @@ fn stack_path(inout ar: ChunkSeq[u32], in stack: ChunkSeq[u32]) -> PRef {
     for i in 0..stack.len() {
         ar.push(u32_at(in stack, i));
     }
-    PRef { a: a, n: stack.len() }
+    PRef { a, n: stack.len() }
 }
 
 // A place-ir path id's components, as a path.
@@ -258,7 +246,7 @@ fn program_path(inout ar: ChunkSeq[u32], in p: Program, id: u64) -> PRef {
     for k in 0..row.n {
         ar.push(p.path_name(id, k));
     }
-    PRef { a: a, n: row.n }
+    PRef { a, n: row.n }
 }
 
 // ----- the world's questions ----------------------------------------------------------
@@ -274,7 +262,7 @@ pub struct Dx {
 const ASKED_NO: u8 = 1;
 const ASKED_YES: u8 = 2;
 
-fn holds_box(inout t: Types, in wd: World, inout dx: Dx, ty: u32) -> bool {
+fn holds_box(inout t: Types, in wd: World, inout dx.{boxed}: Dx, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
     }
@@ -319,7 +307,7 @@ fn is_never(in t: Types, in dx: Dx, ty: u32) -> bool {
 // `World::field(ty, path)`, or NONE32.
 fn resolve(
     inout t: Types,
-    inout names: Names,
+    in names: Names,
     in wd: World,
     in ar: ChunkSeq[u32],
     ty: u32,
@@ -332,7 +320,7 @@ fn resolve(
         }
         let c = comp(in ar, path, i);
         let segment = names.size(c) != 0 && names.byte(c, 0) == SEGMENT_OPEN;
-        at = field_step(inout t, inout names, in wd, at, c, segment);
+        at = field_step(inout t, in names, in wd, at, c, segment);
     }
     at
 }
@@ -436,19 +424,19 @@ fn moved_of(in s: St, name: u32) -> ChunkSeq[PRef] {
     let mut r#out: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
     for i in 0..s.mo.len() {
         if u32_at(in s.mo, i) == name {
-            r#out.push(pref_at(in s.mv, i));
+            r#out.push(pref_at(in s.mv.as_slice(), i));
         }
     }
     r#out
 }
 
-fn drop_moved(inout s: St, name: u32) {
+fn drop_moved(inout s.{mo, mv}: St, name: u32) {
     let mut mo: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut mv: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
     for i in 0..s.mo.len() {
         if u32_at(in s.mo, i) != name {
             mo.push(u32_at(in s.mo, i));
-            mv.push(pref_at(in s.mv, i));
+            mv.push(pref_at(in s.mv.as_slice(), i));
         }
     }
     s.mo = mo;
@@ -481,7 +469,7 @@ fn put_slot(inout s: St, in names: Names, name: u32, ty: u32, pass: u8, proj: u3
         if k <= pos {
             break;
         }
-        let j = wrapping_sub(k, 1);
+        let j = k -% 1;
         let a = s.sn.try_set(k, u32_at(in s.sn, j));
         let b = s.st.try_set(k, u32_at(in s.st, j));
         let c = s.sp.try_set(k, u8_at(in s.sp, j));
@@ -495,9 +483,9 @@ fn put_slot(inout s: St, in names: Names, name: u32, ty: u32, pass: u8, proj: u3
 }
 
 // `slot.moved.push(path)` unless it is there.
-fn mark_moved(inout s: St, in ar: ChunkSeq[u32], name: u32, path: PRef) {
+fn mark_moved(inout s.{mo, mv}: St, in ar: ChunkSeq[u32], name: u32, path: PRef) {
     for i in 0..s.mo.len() {
-        if u32_at(in s.mo, i) == name && path_eq(in ar, pref_at(in s.mv, i), path) {
+        if u32_at(in s.mo, i) == name && path_eq(in ar, pref_at(in s.mv.as_slice(), i), path) {
             return;
         }
     }
@@ -534,7 +522,7 @@ fn own(inout s: St, id: u32, ty: u32) {
         if k <= pos {
             break;
         }
-        let j = wrapping_sub(k, 1);
+        let j = k -% 1;
         let a = s.vi.try_set(k, u32_at(in s.vi, j));
         let b = s.vt.try_set(k, u32_at(in s.vt, j));
         k = j;
@@ -576,7 +564,7 @@ fn put_state(in s: St, in ar: ChunkSeq[u32], inout o: ChunkSeq[u64]) {
         let moved = moved_of(in s, name);
         o.push(moved.len());
         for k in 0..moved.len() {
-            let m = pref_at(in moved, k);
+            let m = pref_at(in moved.as_slice(), k);
             o.push(m.n);
             for j in 0..m.n {
                 o.push(w(comp(in ar, m, j)));
@@ -613,7 +601,7 @@ fn load_state(in ex: ChunkSeq[u64], at0: u64, inout ar: ChunkSeq[u32]) -> St {
             }
             at = add(at, len);
             s.mo.push(name);
-            s.mv.push(PRef { a: a, n: len });
+            s.mv.push(PRef { a, n: len });
         }
     }
     let nv = u64_at(in ex, at);
@@ -754,7 +742,11 @@ pub struct Cx {
     borrowed: ChunkSeq[u8],
 }
 
-fn header_words(in p: Program, f: FnRow, inout cx: Cx) {
+fn header_words(
+    in p: Program,
+    f: FnRow,
+    inout cx.{ar, ext, pa, pc, pj, pn_, pp, ps0, ps1, pt, vty}: Cx
+) {
     let np = p.op(f.ha);
     let mut at = inc(f.ha);
     for i in 0..np {
@@ -775,7 +767,7 @@ fn header_words(in p: Program, f: FnRow, inout cx: Cx) {
     // result, effects
     at = add(at, 2);
     let nb = p.op(at);
-    at = add(inc(at), wrapping_mul(nb, 2));
+    at = add(inc(at), nb *% 2);
     let nc = p.op(at);
     at = inc(at);
     for i in 0..nc {
@@ -861,7 +853,7 @@ fn graph(in p: Program, inout cx: Cx) {
             }
             cx.succ.push(t);
         }
-        cx.sc.push(wrapping_sub(cx.succ.len(), start));
+        cx.sc.push(cx.succ.len() -% start);
     }
     // Turn the predecessor counts into write cursors for the packed table.
     let mut end: u64 = 0;
@@ -941,7 +933,7 @@ fn operands(in p: Program, inst: InstRow) -> ChunkSeq[u64] {
     } else if op == Op::Data {
         let n = p.op(inc(a));
         for i in 0..n {
-            r#out.push(p.op(add(add(a, 3), wrapping_mul(i, 2))));
+            r#out.push(p.op(add(add(a, 3), i *% 2)));
         }
     } else if op == Op::Call
         || op == Op::Tiled
@@ -951,7 +943,7 @@ fn operands(in p: Program, inst: InstRow) -> ChunkSeq[u64] {
     {
         let n = p.op(inc(a));
         for i in 0..n {
-            r#out.push(p.op(add(add(a, 2), add(wrapping_mul(i, ARG_WORDS), 1))));
+            r#out.push(p.op(add(add(a, 2), add(i *% ARG_WORDS, 1))));
         }
         if op == Op::Indirect {
             r#out.push(p.op(a));
@@ -979,7 +971,7 @@ fn sink_args(in p: Program, inst: InstRow) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let n = p.op(inc(inst.a));
     for i in 0..n {
-        let at = add(add(inst.a, 2), wrapping_mul(i, ARG_WORDS));
+        let at = add(add(inst.a, 2), i *% ARG_WORDS);
         if p.op(at) == widen_u64(TyPass::Sink) {
             r#out.push(p.op(inc(at)));
         }
@@ -999,7 +991,7 @@ fn live_in(in cx: Cx, b: u64, v: u64) -> bool {
     if k == NONE64 {
         return false;
     }
-    u8_at(in cx.live, add(wrapping_mul(b, cx.nbox), k)) != 0
+    u8_at(in cx.live, add(b *% cx.nbox, k)) != 0
 }
 
 fn live_out(in cx: Cx, b: u64, v: u64) -> bool {
@@ -1013,14 +1005,14 @@ fn live_out(in cx: Cx, b: u64, v: u64) -> bool {
 
 // `live_box_inputs`: the `Box` values defined in another block that each
 // block needs on arrival.
-fn live_inputs(inout t: Types, in wd: World, inout dx: Dx, in p: Program, inout cx: Cx) {
+fn live_inputs(inout t: Types, in wd: World, inout dx.{boxed}: Dx, in p: Program, inout cx: Cx) {
     let nb = cx.f.bc;
     // definitions: value -> block + 1
     let mut def: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for b in 0..nb {
         let bk = p.block(add(cx.f.b0, b));
         let ni = p.op(inc(bk.ha));
-        let at = add(add(bk.ha, HEAD_INCOMING), wrapping_mul(ni, INCOMING_WORDS));
+        let at = add(add(bk.ha, HEAD_INCOMING), ni *% INCOMING_WORDS);
         let np = p.op(inc(at));
         for k in 0..np {
             let v = p.op(add(add(at, 2), k));
@@ -1044,7 +1036,7 @@ fn live_inputs(inout t: Types, in wd: World, inout dx: Dx, in p: Program, inout 
             let ok = cx.bix.try_set(v, NONE64);
         }
     }
-    cx.live.resize(wrapping_mul(nb, cx.nbox), 0);
+    cx.live.resize(nb *% cx.nbox, 0);
     if cx.nbox == 0 {
         return;
     }
@@ -1063,7 +1055,7 @@ fn live_inputs(inout t: Types, in wd: World, inout dx: Dx, in p: Program, inout 
             if d == 0 {
                 continue;
             }
-            let definition = wrapping_sub(d, 1);
+            let definition = d -% 1;
             let k = box_index(in cx, v);
             if definition == b || k == NONE64 || live_in(in cx, b, v) {
                 continue;
@@ -1075,7 +1067,7 @@ fn live_inputs(inout t: Types, in wd: World, inout dx: Dx, in p: Program, inout 
                     Option::Some(x) => x,
                     Option::None => break,
                 };
-                let bit = add(wrapping_mul(at, cx.nbox), k);
+                let bit = add(at *% cx.nbox, k);
                 if at != definition && u8_at(in cx.live, bit) == 0 {
                     let ok = cx.live.try_set(bit, 1);
                     for j in 0..pred_count(in cx, at) {
@@ -1203,14 +1195,14 @@ fn owns_path(in cx: Cx, in s: St, i: u64, path: PRef) -> bool {
     if j == 0 {
         return true;
     }
-    let pi = wrapping_sub(w(j), 1);
+    let pi = w(j) -% 1;
     let a = u64_at(in cx.pa, pi);
     let c = u64_at(in cx.pc, pi);
     if c == 0 {
         return true;
     }
     for k in a..add(a, c) {
-        if starts_with(in cx.ar, path, pref_at(in cx.pj, k)) {
+        if starts_with(in cx.ar, path, pref_at(in cx.pj.as_slice(), k)) {
             return true;
         }
     }
@@ -1219,7 +1211,14 @@ fn owns_path(in cx: Cx, in s: St, i: u64, path: PRef) -> bool {
 
 // Whether slot `i` of `s` is one whose boxes the graph drops: `sink`,
 // not an external capture, holding a `Box`.
-fn droppable(inout t: Types, in wd: World, inout dx: Dx, in cx: Cx, in s: St, i: u64) -> bool {
+fn droppable(
+    inout t: Types,
+    in wd: World,
+    inout dx.{boxed}: Dx,
+    in cx: Cx,
+    in s: St,
+    i: u64
+) -> bool {
     u8_at(in s.sp, i) == TyPass::Sink
         && !has32(in cx.ext, u32_at(in s.sn, i))
         && holds_box(inout t, in wd, inout dx, u32_at(in s.st, i))
@@ -1247,11 +1246,11 @@ fn owned_slot_drops(
         let moved = moved_of(in s, name);
         let rem = remaining_paths(inout t, inout names, in wd, inout dx, inout cx.ar, ty, in moved);
         for k in 0..rem.len() {
-            let path = pref_at(in rem, k);
+            let path = pref_at(in rem.as_slice(), k);
             if !owns_path(in cx, in s, i, path) {
                 continue;
             }
-            let drop_ty = resolve(inout t, inout names, in wd, in cx.ar, ty, path);
+            let drop_ty = resolve(inout t, in names, in wd, in cx.ar, ty, path);
             if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
                 drop_place(inout plan, table, blk, at, name, path, drop_ty);
             }
@@ -1333,14 +1332,14 @@ fn entry_slots(
     inout plan: Plan
 ) -> St {
     let mut s = st_new();
-    if b == 0 && active.len() == 0 {
+    if b == 0 && active.is_empty() {
         for i in 0..cx.pn_.len() {
             let name = at32(in cx.pn_, i);
             put_slot(inout s, in names, name, at32(in cx.pt, i), u8_at(in cx.pp, i), n32(inc(i)));
         }
         return s;
     }
-    if active.len() == 0 {
+    if active.is_empty() {
         return s;
     }
     let first = load_state(in ex, u64_at(in xa, u64_at(in active, 0)), inout cx.ar);
@@ -1366,7 +1365,7 @@ fn entry_slots(
             let other = load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout cx.ar);
             let moved = moved_of(in other, name);
             for j in 0..moved.len() {
-                let m = pref_at(in moved, j);
+                let m = pref_at(in moved.as_slice(), j);
                 if !contains_path(in cx.ar, in union, m) {
                     union.push(m);
                 }
@@ -1382,7 +1381,7 @@ fn entry_slots(
         );
         for j in 0..union.len() {
             s.mo.push(name);
-            s.mv.push(pref_at(in union, j));
+            s.mv.push(pref_at(in union.as_slice(), j));
         }
     }
     for k in 0..active.len() {
@@ -1407,14 +1406,14 @@ fn entry_slots(
             let joined = slot_of(in s, name) != NONE64;
             let jm = moved_of(in s, name);
             for r in 0..rem.len() {
-                let path = pref_at(in rem, r);
+                let path = pref_at(in rem.as_slice(), r);
                 if !owns_path(in cx, in ps, i, path) {
                     continue;
                 }
                 if joined && !covered(in cx.ar, path, in jm) {
                     continue;
                 }
-                let drop_ty = resolve(inout t, inout names, in wd, in cx.ar, ty, path);
+                let drop_ty = resolve(inout t, in names, in wd, in cx.ar, ty, path);
                 if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
                     drop_place(inout plan, Table::Edge, pb, b, name, path, drop_ty);
                 }
@@ -1424,7 +1423,7 @@ fn entry_slots(
     s
 }
 
-fn copy_slots(in from: St, inout to: St) {
+fn copy_slots(in from: St, inout to.{mo, mv, sj, sn, sp, st}: St) {
     to.sn.extend(in from.sn.as_slice());
     to.st.extend(in from.st.as_slice());
     to.sp.extend(in from.sp.as_slice());
@@ -1482,7 +1481,7 @@ fn place_parts(inout names: Names, inout ar: ChunkSeq[u32], place: u32) -> (u32,
         }
         lo = inc(hi);
     }
-    (root, PRef { a: a, n: wrapping_sub(cuts.len(), 1) })
+    (root, PRef { a, n: cuts.len() -% 1 })
 }
 
 // A raising instruction transfers its sink arguments even on failure.
@@ -1523,7 +1522,7 @@ fn block_drops(
 ) -> bool {
     let bk = p.block(add(cx.f.b0, b));
     let ni = p.op(inc(bk.ha));
-    let pat = add(add(bk.ha, HEAD_INCOMING), wrapping_mul(ni, INCOMING_WORDS));
+    let pat = add(add(bk.ha, HEAD_INCOMING), ni *% INCOMING_WORDS);
     let np = p.op(inc(pat));
     for k in 0..np {
         let v = p.op(add(add(pat, 2), k));
@@ -1633,19 +1632,16 @@ fn block_drops(
             if at != NONE64 {
                 let sty = u32_at(in s.st, at);
                 if holds_box(inout t, in wd, inout dx, sty) {
-                    let sub = resolve(inout t, inout names, in wd, in cx.ar, sty, path);
+                    let sub = resolve(inout t, in names, in wd, in cx.ar, sty, path);
                     if sub != NONE32 && holds_box(inout t, in wd, inout dx, sub) {
                         let moved = moved_of(in s, root);
                         let mut sub_moved: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
                         for k in 0..moved.len() {
-                            let m = pref_at(in moved, k);
+                            let m = pref_at(in moved.as_slice(), k);
                             if starts_with(in cx.ar, path, m) {
                                 sub_moved.push(no_path());
                             } else if starts_with(in cx.ar, m, path) {
-                                sub_moved.push(PRef {
-                                    a: add(m.a, path.n),
-                                    n: wrapping_sub(m.n, path.n)
-                                });
+                                sub_moved.push(PRef { a: add(m.a, path.n), n: m.n -% path.n });
                             }
                         }
                         set_entry(inout plan.bi, b);
@@ -1659,11 +1655,11 @@ fn block_drops(
                             in sub_moved
                         );
                         for k in 0..rem.len() {
-                            let full = concat(inout cx.ar, path, pref_at(in rem, k));
+                            let full = concat(inout cx.ar, path, pref_at(in rem.as_slice(), k));
                             if !owns_path(in cx, in s, at, full) {
                                 continue;
                             }
-                            let drop_ty = resolve(inout t, inout names, in wd, in cx.ar, sty, full);
+                            let drop_ty = resolve(inout t, in names, in wd, in cx.ar, sty, full);
                             if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
                                 drop_place(
                                     inout plan,
@@ -1682,7 +1678,7 @@ fn block_drops(
                 let mut mo: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 let mut mv: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
                 for k in 0..s.mo.len() {
-                    let m = pref_at(in s.mv, k);
+                    let m = pref_at(in s.mv.as_slice(), k);
                     if u32_at(in s.mo, k) != root || !starts_with(in cx.ar, m, path) {
                         mo.push(u32_at(in s.mo, k));
                         mv.push(m);
@@ -1748,7 +1744,7 @@ fn block_drops(
                 at = add(a, 3);
             }
             let na = p.op(at);
-            at = add(inc(at), wrapping_mul(na, 2));
+            at = add(inc(at), na *% 2);
             let nm = p.op(at);
             at = inc(at);
             for k in 0..nm {
@@ -1920,7 +1916,7 @@ fn elaborate_owned(
         head = inc(head);
         for k in 0..succ_count(in cx, b) {
             let s = succ_of(in cx, b, k);
-            let d = wrapping_sub(u64_at(in indegree, s), 1);
+            let d = u64_at(in indegree, s) -% 1;
             let ok = indegree.try_set(s, d);
             if d == 0 {
                 order.push(s);
@@ -1963,7 +1959,7 @@ fn elaborate_owned(
         order.clear();
         let n = post.len();
         for k in 0..n {
-            order.push(u64_at(in post, wrapping_sub(wrapping_sub(n, 1), k)));
+            order.push(u64_at(in post, (n -% 1) -% k));
         }
     }
     live_inputs(inout t, in wd, inout dx, in p, inout cx);
@@ -2003,7 +1999,7 @@ fn elaborate_owned(
                 }
             }
             let mut active = live_preds;
-            if active.len() == 0 {
+            if active.is_empty() {
                 active = visited;
             }
             let mut s = entry_slots(
@@ -2018,7 +2014,7 @@ fn elaborate_owned(
                 in xa,
                 inout plan
             );
-            if active.len() != 0 {
+            if !active.is_empty() {
                 let first = load_state(in ex, u64_at(in xa, u64_at(in active, 0)), inout cx.ar);
                 for i in 0..first.vi.len() {
                     let id = u32_at(in first.vi, i);
@@ -2093,12 +2089,17 @@ fn elaborate_owned(
 
 // ----- writing the plan -------------------------------------------------------------------
 
-fn put_drop(inout p: Program, in plan: Plan, in ar: ChunkSeq[u32], k: u64) {
+fn put_drop(
+    inout p.{ops, path_syms, paths, tags}: Program,
+    in plan: Plan,
+    in ar: ChunkSeq[u32],
+    k: u64
+) {
     let kind = u8_at(in plan.kind, k);
     p.put(widen_u64(kind), Tag::Raw);
     if kind == DropKind::Place {
         p.put(u64_at(in plan.val, k), Tag::Name);
-        let path = pref_at(in plan.path, k);
+        let path = pref_at(in plan.path.as_slice(), k);
         let mut comps: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..path.n {
             comps.push(comp(in ar, path, i));
@@ -2117,7 +2118,13 @@ fn put_drop(inout p: Program, in plan: Plan, in ar: ChunkSeq[u32], k: u64) {
 
 // An instruction table (`before_inst` or `after_inst`): blocks with an
 // entry ascending, each with its (instruction, drop) records in order.
-fn put_inst_table(inout p: Program, in plan: Plan, in ar: ChunkSeq[u32], table: u8, nb: u64) {
+fn put_inst_table(
+    inout p.{ops, path_syms, paths, tags}: Program,
+    in plan: Plan,
+    in ar: ChunkSeq[u32],
+    table: u8,
+    nb: u64
+) {
     let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for b in 0..nb {
         let mut entry = false;
@@ -2153,7 +2160,12 @@ fn put_inst_table(inout p: Program, in plan: Plan, in ar: ChunkSeq[u32], table: 
     }
 }
 
-fn put_term_table(inout p: Program, in plan: Plan, in ar: ChunkSeq[u32], nb: u64) {
+fn put_term_table(
+    inout p.{ops, path_syms, paths, tags}: Program,
+    in plan: Plan,
+    in ar: ChunkSeq[u32],
+    nb: u64
+) {
     let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for b in 0..nb {
         let mut entry = flag_at(in plan.bt, b);
@@ -2190,7 +2202,7 @@ fn put_term_table(inout p: Program, in plan: Plan, in ar: ChunkSeq[u32], nb: u64
 fn trailer_drops_at(in p: Program, f: FnRow, inout joins: ChunkSeq[u64]) -> u64 {
     let mut at = f.ta;
     let n = p.op(at);
-    at = add(inc(at), wrapping_mul(n, CALL_SLOT_WORDS));
+    at = add(inc(at), n *% CALL_SLOT_WORDS);
     let nj = p.op(at);
     at = inc(at);
     for i in 0..nj {
@@ -2199,7 +2211,7 @@ fn trailer_drops_at(in p: Program, f: FnRow, inout joins: ChunkSeq[u64]) -> u64 
         at = add(at, 2);
         for j in 0..k {
             let m = p.op(add(at, 2));
-            at = add(at, add(JOIN_HEAD, wrapping_mul(m, JOIN_IN_WORDS)));
+            at = add(at, add(JOIN_HEAD, m *% JOIN_IN_WORDS));
         }
     }
     at
@@ -2230,7 +2242,7 @@ fn split_edge(inout p: Program, fi: u64, from: u64, to: u64) -> u64 {
     let at = f.bc;
     let fb = p.block(add(f.b0, from));
     let ni = p.op(inc(fb.ha));
-    let token = p.op(add(add(fb.ha, HEAD_INCOMING), wrapping_mul(ni, INCOMING_WORDS)));
+    let token = p.op(add(add(fb.ha, HEAD_INCOMING), ni *% INCOMING_WORDS));
     let ha = p.ops.len();
     p.put(token, Tag::Raw);
     p.put(1, Tag::Raw);
@@ -2238,20 +2250,12 @@ fn split_edge(inout p: Program, fi: u64, from: u64, to: u64) -> u64 {
     p.put(token, Tag::Raw);
     p.put(token, Tag::Raw);
     p.put(0, Tag::Raw);
-    let hn = wrapping_sub(p.ops.len(), ha);
+    let hn = p.ops.len() -% ha;
     let ta = p.ops.len();
     p.put(to, Tag::Block);
     p.put(0, Tag::Raw);
-    let tn = wrapping_sub(p.ops.len(), ta);
-    p.blocks.push(BlockRow {
-        ha: ha,
-        hn: hn,
-        i0: p.insts.len(),
-        ic: 0,
-        term: Term::Jump,
-        ta: ta,
-        tn: tn
-    });
+    let tn = p.ops.len() -% ta;
+    p.blocks.push(BlockRow { ha, hn, i0: p.insts.len(), ic: 0, term: Term::Jump, ta, tn });
     let mut nf = f;
     nf.bc = inc(f.bc);
     let ok = p.fns.try_set(fi, nf);
@@ -2277,7 +2281,7 @@ fn split_edge(inout p: Program, fi: u64, from: u64, to: u64) -> u64 {
     let tb = p.block(add(f.b0, to));
     let tni = p.op(inc(tb.ha));
     for k in 0..tni {
-        let x = add(add(tb.ha, HEAD_INCOMING), wrapping_mul(k, INCOMING_WORDS));
+        let x = add(add(tb.ha, HEAD_INCOMING), k *% INCOMING_WORDS);
         if p.op(x) == from {
             let ok4 = p.ops.try_set(x, at);
         }
@@ -2342,7 +2346,7 @@ fn write_plan(inout p: Program, fi: u64, inout plan: Plan, in ar: ChunkSeq[u32])
             {
                 let kind = u8_at(in plan.kind, k);
                 let val = u64_at(in plan.val, k);
-                let path = pref_at(in plan.path, k);
+                let path = pref_at(in plan.path.as_slice(), k);
                 let ty = u32_at(in plan.ty, k);
                 let keep = u32_at(in plan.keep, k);
                 record(inout plan, Table::BeforeTerm, at, 0, kind, val, path, ty, keep);
@@ -2364,14 +2368,14 @@ fn write_plan(inout p: Program, fi: u64, inout plan: Plan, in ar: ChunkSeq[u32])
     put_term_table(inout p, in plan, in ar, nb);
     let mut nf = p.function(fi);
     nf.ta = ta;
-    nf.tn = wrapping_sub(p.ops.len(), ta);
+    nf.tn = p.ops.len() -% ta;
     let ok = p.fns.try_set(fi, nf);
 }
 
 fn cx_new(fi: u64, f: FnRow) -> Cx {
     Cx {
-        fi: fi,
-        f: f,
+        fi,
+        f,
         ar: ChunkSeq::new[u32](),
         vty: ChunkSeq::new[u32](),
         pn_: ChunkSeq::new[u32](),
@@ -2397,7 +2401,13 @@ fn cx_new(fi: u64, f: FnRow) -> Cx {
 }
 
 // Whether `f` is a closure body whose `sink` parameter holds a `Box`.
-fn lent_risk(inout t: Types, in names: Names, in wd: World, inout dx: Dx, in cx: Cx) -> bool {
+fn lent_risk(
+    inout t: Types,
+    in names: Names,
+    in wd: World,
+    inout dx.{boxed}: Dx,
+    in cx: Cx
+) -> bool {
     if !names.has_prefix(cx.f.name, in CLOSURE_PREFIX.as_bytes()) {
         return false;
     }
@@ -2431,10 +2441,10 @@ fn number_at(in names: Names, sym: u32, at: u64) -> Number {
         if b < ASCII_ZERO || b > ASCII_NINE {
             break;
         }
-        value = add(wrapping_mul(value, DECIMAL_BASE), wrapping_sub(b, ASCII_ZERO));
+        value = add(value *% DECIMAL_BASE, b -% ASCII_ZERO);
         i = inc(i);
     }
-    Number { ok: i > at, value: value, next: i }
+    Number { ok: i > at, value, next: i }
 }
 
 // Whether the argument `arg` of a call whose callee is the row `callee`
@@ -2510,9 +2520,9 @@ fn closure_lending(in t: Types, in names: Names, in calls: Calls, sym: u32) -> C
                 let lending = if j == 0 {
                     Lending::Owned
                 } else {
-                    argument_lending(in t, in calls, inc(i), wrapping_sub(j, 1))
+                    argument_lending(in t, in calls, inc(i), j -% 1)
                 };
-                return ClosureUse { lending: lending, s0: lit.s0, s1: lit.s1 };
+                return ClosureUse { lending, s0: lit.s0, s1: lit.s1 };
             }
             k = add(k, w(calls.expr(k).size));
         }
@@ -2522,7 +2532,7 @@ fn closure_lending(in t: Types, in names: Names, in calls: Calls, sym: u32) -> C
 
 // A lent closure body's `sink` captures (the parameters at its literal's
 // span) are borrowed: `fip::elaborate_function` takes them as `in`.
-fn lend_captures(inout cx: Cx, u: ClosureUse) {
+fn lend_captures(inout cx.{pp, pn_, ps0, ps1}: Cx, u: ClosureUse) {
     for i in 0..cx.pn_.len() {
         if u8_at(in cx.pp, i) == TyPass::Sink
             && u64_at(in cx.ps0, i) == u.s0
@@ -2554,7 +2564,7 @@ pub fn fail_exit_drops(
     let fx = fact_names(inout names);
     let mut dx = Dx {
         boxed: ChunkSeq::new[u8](),
-        fx: fx,
+        fx,
         never: wd.k.never,
         collect_abort: true,
     };
@@ -2574,7 +2584,7 @@ pub fn fail_exit_drops(
     for i in 0..plan.table.len() {
         if u8_at(in plan.table, i) == Table::Abort {
             let kind = u8_at(in plan.kind, i);
-            if kind == DropKind::OtherFields || pref_at(in plan.path, i).n != 0 {
+            if kind == DropKind::OtherFields || pref_at(in plan.path.as_slice(), i).n != 0 {
                 return false;
             }
             result.push(AbortDrop {
@@ -2604,7 +2614,7 @@ pub fn elaborate_drops(
     }
     let mut dx = Dx {
         boxed: ChunkSeq::new[u8](),
-        fx: fx,
+        fx,
         never: wd.k.never,
         collect_abort: false,
     };

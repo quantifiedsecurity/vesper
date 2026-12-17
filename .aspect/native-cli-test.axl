@@ -4,6 +4,7 @@ load("./bazel-cli-test.axl", "mock_bazel_cli")
 load("./bootstrap-seed-test.axl", "mock_bootstrap")
 load("./cargo-metadata-test.axl", "mock_cargo_metadata")
 load("./disk-ci-test.axl", "mock_disk_tool")
+load("./lint-contexts.axl", "lint_context_source", "lint_fragment")
 load("./lean-workflow-test.axl", "mock_lean_workflow")
 load("./port-abi-test.axl", "mock_port_abi")
 load("./port-regression-test.axl", "mock_port_regression")
@@ -59,16 +60,43 @@ def _tool_fixture(ctx):
         equal(argv, ["fmt", "--check", "--json", "--", "test with spaces.ves"])
         ctx.std.io.stdout.write('{"status":"unchanged"}\n')
         return 0
-    if variant in ["lint-clean", "lint-bad"]:
+    if variant in ["lint-clean", "lint-bad", "lint-package", "lint-failed", "lint-body", "lint-recover", "lint-killed", "lint-advisory"]:
         if argv[0] == "compile":
             equal(argv[1:3], [cwd + "/bin/vesper-cli.wasm", "-o"])
             ctx.std.fs.write(argv[3], "compiled")
             return 0
         equal(argv[:5], ["run", "--allow-precompiled", "--dir", cwd + "::.", "--argv0"])
         equal(argv[5], "vesper")
-        equal(argv[7:9], ["lint", "test with spaces.ves"])
+        equal(argv[7], "lint")
         equal(argv[9], "--json")
-        if variant == "lint-clean":
+        if argv[8] == "crates/vesper-pulse/vesper/kqueue":
+            equal(argv[10:], ["--target", "aarch64-apple-darwin"])
+            ctx.std.io.stdout.write('{"status":"passed","files":[{"path":"src/lib.ves","report":{"status":"checked","diagnostics":[],"outcome":{"remaining_denied":0}}}]}\n')
+            return 0
+        if argv[8] == "pkg":
+            equal(argv[10:], [])
+            if variant in ["lint-recover", "lint-killed"]:
+                attempts = cwd + "/" + variant + ".attempts"
+                previous = ctx.std.fs.read_to_string(attempts) if ctx.std.fs.exists(attempts) else ""
+                ctx.std.fs.write(attempts, previous + "x")
+                if not previous or variant == "lint-killed":
+                    return 137  # SIGKILL
+            if variant == "lint-failed":
+                ctx.std.io.stdout.write('{"status":"invalid","error":"graph failed"}\n')
+                return 1
+            ctx.std.io.stdout.write('{"status":"passed","files":[{"path":"pkg/src/lib.ves","report":{"status":"checked","diagnostics":[],"outcome":{"remaining_denied":0}}}]}\n')
+            return 0
+        equal(argv[10:], ["--isolated"])
+        if argv[8] == "pkg/other.ves":
+            ctx.std.io.stdout.write('{"status":"partial","diagnostics":[],"outcome":{"remaining_denied":0}}\n')
+            return 0
+        if variant not in ["lint-failed", "lint-killed"]:
+            equal(argv[8], "test with spaces.ves")
+        if variant == "lint-body":
+            ctx.std.io.stdout.write('{"status":"checked","diagnostics":[],"skipped":[{"function":"read","reason":"indirect call"}],"outcome":{"remaining_denied":0}}\n')
+        elif variant == "lint-advisory":
+            ctx.std.io.stdout.write('{"status":"checked","diagnostics":[{"code":"L0204","message":"consider a lexical Region"}],"outcome":{"remaining_denied":0}}\n')
+        elif variant != "lint-bad":
             ctx.std.io.stdout.write('{"status":"checked","diagnostics":[],"outcome":{"remaining_denied":0}}\n')
         else:
             ctx.std.io.stdout.write('{"status":"checked","diagnostics":[{"code":"L0621","message":"needless bool"}],"outcome":{"remaining_denied":0}}\n')
@@ -119,7 +147,40 @@ native_tool_fixture = task(
     args = {"tool_args": args.trailing_var_args(description = "Fixture case, tool, working directory and tool arguments.")},
 )
 
+def _test_lint_contexts():
+    path = "packages/vesper-anvil/tests/artifact.ves"
+    source = "// précédé\ntest {\n    fn test_value() -> bool { true }\n}\n"
+    masked = lint_context_source(path, source)
+    equal(len(bytes(masked)), len(bytes(source)))
+    equal(masked.index("fn test_value"), source.index("fn test_value"))
+    equal("test {" in masked, False)
+    equal(lint_context_source("other.ves", source), source)
+
+    prefix = "// µ\n"
+    fragment = "fn run() {}"
+    module = prefix + fragment
+    skip = {"function": "run", "reason": "indirect call"}
+    report = {
+        "status": "checked",
+        "outcome": {"remaining_denied": 0, "remaining_warnings": 2},
+        "skipped": [skip],
+        "diagnostics": [
+            {"span": {"start": 0, "end": 3}},
+            {"span": {"start": 9, "end": 12}},
+        ],
+    }
+    mapped, error = lint_fragment(report, module, fragment)
+    equal(error, "")
+    equal(mapped["diagnostics"], [{"span": {"start": 3, "end": 6}}])
+    equal(mapped["outcome"]["remaining_warnings"], 1)
+    equal(mapped["skipped"], [skip])
+    equal(lint_fragment(report, module + fragment, fragment)[0], None)
+    equal(lint_fragment(report, module, "other")[0], None)
+    report["diagnostics"].append({"span": {"start": 5, "end": 8}})
+    equal(lint_fragment(report, module, fragment)[0], None)
+
 def _test(ctx):
+    _test_lint_contexts()
     workspace = fixture_workspace(ctx, "vesper-native-cli-test-")
     root, cwd = workspace.root, workspace.cwd
     launcher = fixture_launcher(ctx, workspace, "", ["cargo", "openssl", "vesper compiler", "compiler.exe", "rust arm", "vesper arm", "wasmtime"])
@@ -178,8 +239,33 @@ def _test(ctx):
     lint_excluded = root + "/scripts/lint-exclude.txt"
     write_fixture(ctx, lint_excluded, "# fixture exclusion\nskip.ves\n")
     lint = ["acceptance", "check-lint", "--", "--cli", root + "/bin/vesper-cli.wasm", "--wasmtime", root + "/bin/wasmtime"]
-    contains("1 files clean (1 checked, 0 partial), 1 excluded", run(lint, case = "lint-clean").stdout)
+    contains("1 files clean, 1/1 checked, 0 partial, 0 body skips in checked reports, 1 excluded", run(lint, case = "lint-clean").stdout)
     contains("L0621: needless bool", run(lint, 1, "lint-bad").stdout)
+    advisory = run(lint, 0, "lint-advisory")
+    contains("L0204: consider a lexical Region", advisory.stdout)
+    contains("1 advisory finding(s) (L0204) do not fail the gate", advisory.stdout)
+    contains("1 files clean, 1/1 checked", advisory.stdout)
+    body = run(lint, 1, "lint-body")
+    contains("0/1 fully analyzed", body.stdout)
+    contains("first in read (indirect call)", body.stderr)
+    members = ["pkg/Loom.toml", "pkg/src/lib.ves", "pkg/other.ves"]
+    members.extend(["crates/vesper-pulse/vesper/kqueue/" + p for p in ["Loom.toml", "src/lib.ves"]])
+    for member in members:
+        write_fixture(ctx, root + "/" + member, "")
+    check(ctx, "git", ["add", "--"] + members, root)
+    partial = run(lint, 1, "lint-package")
+    contains("3 files clean, 3/4 checked, 1 partial, 0 body skips in checked reports, 1 excluded, 2 analyzed in isolation", partial.stdout)
+    contains("pkg/other.ves: partial lint analysis", partial.stderr)
+    contains("pkg: graph failed", run(lint, 1, "lint-failed").stderr)
+    for variant, jobs, attempts in [("lint-recover", "2", "xx"), ("lint-killed", "1", "xxx")]:
+        retry = run(lint, 1, variant, {"VESPER_LINT_JOBS": jobs})
+        contains("retrying pkg after SIGKILL with one worker", retry.stderr)
+        equal(ctx.std.fs.read_to_string(root + "/" + variant + ".attempts"), attempts)
+        if variant == "lint-recover":
+            equal(retry.stdout, partial.stdout)
+            equal("pkg: exit 137" in retry.stderr, False)
+        else:
+            contains("pkg: exit 137", retry.stderr)
     write_fixture(ctx, lint_excluded, "missing.ves\n")
     contains("missing.ves", run(lint, 1, "lint-clean").stderr)
 

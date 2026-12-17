@@ -1,0 +1,141 @@
+"""Actual compiler inputs for the repo's loose test programs and native libraries."""
+
+_IGNIS = "crates/vesper-ignis/vesper/"
+_TESTS = _IGNIS + "tests/"
+_PILOT = "crates/vesper-port-pilot/vesper/"
+_ANVIL = "packages/vesper-anvil"
+SIMD_SOURCE = "crates/vesper-simd/tests/source.ves"
+_SVE_TARGET = "aarch64-unknown-linux-gnu"
+_STD_ENV = "packages/vesper-std/env"
+_STD_FS = "packages/vesper-std/fs"
+_STD_PROCESS = "packages/vesper-std/process"
+_PROOF_DEPS = [_STD_ENV, _STD_FS, _STD_PROCESS]
+_LIFECYCLE_DEPS = [_IGNIS + "windows", _IGNIS + "shader", "packages/vesper-std/hash", _STD_ENV]
+_LIFECYCLE_CEILING = ["Alloc", "Fail", "Ffi[IgnisWin32]", "Ffi[IgnisDxgi]", "Ffi[PulseSys]", "Ffi[StdEnv]"]
+_ANVIL_SUITES = {
+    _ANVIL + "/tests/artifact.ves": [_STD_ENV],
+    _ANVIL + "/tests/loose.ves": [_STD_PROCESS, _ANVIL],
+}
+
+def needs_lint_contexts(files):
+    return any([p in _ANVIL_SUITES or p == SIMD_SOURCE or p.startswith((_TESTS, _PILOT)) for p in files])
+
+def _package(fs, scratch, name, source, deps = [], ceiling = []):
+    directory = scratch + "/" + name
+    fs.create_dir_all(directory + "/src")
+    manifest = [
+        "[package]",
+        'name = "@vesper/' + name + '"',
+        'version = "0.1.0"',
+        'edition = "2026"',
+    ]
+    if ceiling:
+        manifest.append("capability_ceiling = " + json.encode(ceiling))
+    if deps:
+        manifest.append("[dependencies]")
+        for dep in deps:
+            dep_manifest = fs.read_to_string(scratch + "/" + dep + "/Loom.toml")
+            key = dep_manifest.partition('name = "')[2].partition('"')[0]
+            if not key.startswith("@"):
+                fail("cannot resolve test dependency " + dep)
+            manifest.append('"%s" = { version = "^0.1", path = "../%s" }' % (key, dep))
+    fs.write(directory + "/Loom.toml", "\n".join(manifest) + "\n")
+    fs.write(directory + "/src/lib.ves", source)
+
+def lint_context_source(path, source):
+    # Anvil's loose suites import the package under test. Compile each
+    # as its own consumer, preserving the byte offsets of the test bodies.
+    if path not in _ANVIL_SUITES:
+        return source
+    before, marker, body = source.partition("test {")
+    inner, close, tail = body.rpartition("}")
+    if not marker or not close or tail.strip() or marker in body or "fn test_" not in inner:
+        fail("expected one complete test block in " + path)
+    return before + " " * len(marker) + inner + " " + tail
+
+def _sources(fs, scratch, paths):
+    return "\n".join([fs.read_to_string(scratch + "/" + path) for path in paths])
+
+def stage_lint_contexts(fs, scratch, files, planner, windows):
+    result = {}
+    for name in ["fnptrs", "kit"]:
+        path = _PILOT + name + ".ves"
+        if path in files:
+            # The package checker loads the inline @export vsys directives.
+            _package(fs, scratch, name, fs.read_to_string(scratch + "/" + path))
+            result[name] = ("", [path])
+    if SIMD_SOURCE in files:
+        _package(fs, scratch, "simd", fs.read_to_string(scratch + "/" + SIMD_SOURCE))
+        result["simd"] = (_SVE_TARGET, [SIMD_SOURCE])
+    for path, deps in _ANVIL_SUITES.items():
+        if path in files:
+            name = path.rpartition("/")[2].removesuffix(".ves")
+            source = lint_context_source(path, fs.read_to_string(scratch + "/" + path))
+            _package(fs, scratch, name, source, deps)
+            result[name] = ("", [path])
+
+    # The graph proof executable is standalone. The certificate emitter
+    # is joined after the production planner through assemble.ves.
+    proof = _TESTS + "graph_proofs.ves"
+    if proof in files:
+        _package(fs, scratch, "graph-proofs", fs.read_to_string(scratch + "/" + proof), _PROOF_DEPS)
+        result["graph-proofs"] = ("", [proof])
+    certs = [_TESTS + "graph_barriers.ves", _TESTS + "graph_certificates.ves"]
+    if any([path in files for path in certs]):
+        parts = planner[:planner.index(_IGNIS + "src/assemble.ves") + 1]
+        _package(fs, scratch, "graph-certificates", _sources(fs, scratch, parts + certs), _PROOF_DEPS)
+        result["graph-certificates"] = ("", certs)
+
+    # Follow scripts/windows/test-ignis-lifecycle.ps1 including the
+    # sibling compute module and the Windows dependencies.
+    lifecycle = [_TESTS + "windows_lifecycle.ves", _TESTS + "windows_compute_lifecycle.ves"]
+    if any([path in files for path in lifecycle]):
+        name = "ignis-lifecycle-acceptance"
+        _package(fs, scratch, name, _sources(fs, scratch, planner + lifecycle), _LIFECYCLE_DEPS, _LIFECYCLE_CEILING)
+        fs.copy(scratch + "/" + _IGNIS + "windows-acceptance/src/compute.ves", scratch + "/" + name + "/src/compute.ves")
+        result[name] = (windows, lifecycle)
+
+    # The debug allocation probe extends the Windows frame acceptance
+    # program. Both depend on private declarations in shader-acceptance.
+    frame = [_TESTS + "windows_frame.ves", _TESTS + "windows_frame_allocations.ves"]
+    if any([path in files for path in frame]):
+        name = _IGNIS + "shader-acceptance"
+        directory = scratch + "/" + name
+        entry = name + "/src/lib.ves"
+        fs.write(scratch + "/" + entry, _sources(fs, scratch, [entry] + frame))
+        manifest = fs.read_to_string(directory + "/Loom.toml")
+        manifest = manifest.replace("[dependencies]", 'vsys = ["frame.vsys"]\n[dependencies]')
+        manifest = manifest.replace('capability_ceiling = [', 'capability_ceiling = ["Ffi[FrameDebugHeap]", "Ffi[IgnisDxgi]", ')
+        manifest += '\n"@vesper/pulse" = { version = "^0.1", path = "../../../vesper-pulse/vesper" }\n'
+        fs.write(directory + "/Loom.toml", manifest)
+        fs.copy(scratch + "/" + _TESTS + "windows_frame_allocations.vsys", directory + "/frame.vsys")
+        result[name] = (windows, frame)
+    return result
+
+def lint_fragment(report, module, source):
+    # Restrict diagnostics to the authored bytes. Carry skips forward
+    # conservatively since the compiler does not give them source spans.
+    if source == module:
+        return report, ""
+    if not source:
+        return None, "empty source fragment"
+    parts = module.split(source)
+    if len(parts) != 2:
+        return None, "source fragment missing or ambiguous"
+    start = len(bytes(parts[0]))
+    end = start + len(bytes(source))
+    size = len(bytes(module))
+    items = []
+    for item in report["diagnostics"]:
+        span = item["span"]
+        if span["start"] < 0 or span["end"] < span["start"] or span["end"] > size:
+            return None, "diagnostic outside staged source"
+        if start <= span["start"] and span["end"] <= end:
+            items.append(dict(item, span = {"start": span["start"] - start, "end": span["end"] - start}))
+        elif span["start"] < end and start < span["end"]:
+            return None, "staged diagnostic crosses a source boundary"
+    # Keep any denials on the whole checked context. Warnings, like
+    # their reported spans, are specific to this authored fragment.
+    warnings = len([item for item in items if item.get("severity") != "deny"])
+    outcome = dict(report["outcome"], remaining_warnings = warnings)
+    return dict(report, diagnostics = items, outcome = outcome), ""

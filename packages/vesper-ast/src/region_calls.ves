@@ -2,8 +2,8 @@
 // As in src/regions/generics.rs, specialize before collecting the world.
 // Only the name of a call changes downstream. Recursion shares instances.
 use self::{
-    Ast, ExprNode, FnNode, ItemNode, GenericNode, EffectsNode, EffectNode, ListRef, EX_CALL,
-    EX_NAME, EX_FIELD, TYPE_ROW, ast_clone_in_heap, expr_at, type_at, list_at, list_len, none
+    Ast, ExprNode, FnNode, ItemNode, GenericNode, EffectsNode, EffectNode, EX_CALL, EX_NAME,
+    EX_FIELD, TYPE_ROW, ast_clone_in_heap, expr_at, type_at, list_at, list_len, none
 };
 use self::merge::{copy_region_function};
 use @vesper-std/arena::{idx_from_raw};
@@ -47,13 +47,8 @@ pub fn identity() -> Rename {
     Rename { labels: 0, targets: 0 }
 }
 
-fn save(inout a: Ast, in ids: ChunkSeq[u32]) -> u32 {
-    if ids.len() == 0 {
-        return 0;
-    }
-    let first = wrapping_u32(a.pool.len());
-    a.pool.extend(in ids.as_slice());
-    a.lists.alloc(ListRef { first: first, len: wrapping_u32(ids.len()) }).raw()
+fn save(inout a.{lists, pool}: Ast, in ids: ChunkSeq[u32]) -> u32 {
+    a.append_list(in ids.as_slice())
 }
 
 pub fn renamed(in a: Ast, r: Rename, sym: u32) -> u32 {
@@ -82,12 +77,12 @@ pub fn hide(inout a: Ast, r: Rename, sym: u32) -> Rename {
     if renamed(in a, r, sym) == sym {
         return r;
     }
-    let mut labels = ChunkSeq::new[u32]();
+    let labels_mark = a.list_mark();
     for i in 0..list_len(in a, r.labels) {
         let label = list_at(in a, r.labels, i);
-        labels.push(if label == sym { none() } else { label });
+        a.list_word(if label == sym { none() } else { label });
     }
-    Rename { labels: save(inout a, in labels), targets: r.targets }
+    Rename { labels: a.finish_list(labels_mark), targets: r.targets }
 }
 
 pub fn rename_receiver(inout a: Ast, r: Rename, callee: u32) {
@@ -221,7 +216,7 @@ fn append_symbol(inout name: String, in a: Ast, sym: u32) {
     name.push_str(in a.names.text[start..end]);
 }
 
-fn instance_name(inout a: Ast, sym: u32, in targets: ChunkSeq[u32]) -> u32 {
+fn instance_name(inout a: Ast, sym: u32, in targets: Slice[u32]) -> u32 {
     let mut text = String::new();
     append_symbol(inout text, in a, sym);
     text.push_str(in INSTANCE);
@@ -257,21 +252,27 @@ fn rewrite(
         Option::None => return Option::None,
     };
     let labels = formals(in original, f);
-    if labels.len() == 0 {
+    if labels.is_empty() {
         return Option::None;
     }
     let mut targets = ChunkSeq::new[u32]();
     let mut keep = ChunkSeq::new[u32]();
+    targets.resize(labels.len(), none());
+    keep.resize(list_len(in a, call.b), none());
+    let mut kept = 0u64;
+    let mut supplied = 0u64;
     for i in 0..list_len(in a, call.b) {
         let ty = list_at(in a, call.b, i);
         let arg = argument(in a, ty);
         if arg == none() {
-            keep.push(ty);
+            let _ = keep.try_set(kept, ty);
+            kept = kept +% 1;
         } else {
-            targets.push(arg);
+            let _ = targets.try_set(supplied, arg);
+            supplied = supplied +% 1;
         }
     }
-    let supplied = targets.len();
+    keep.truncate(kept);
     let mut error = RegionError {
         kind: BAD_ARITY,
         start: call.start,
@@ -279,13 +280,13 @@ fn rewrite(
         name: f.name,
         label: none(),
         expected: labels.len(),
-        supplied: supplied
+        supplied
     };
     if supplied > labels.len() {
         return Option::Some(error);
     }
     for i in supplied..labels.len() {
-        targets.push(renamed(in a, site.scope, labels.try_get(i).unwrap_or(none())));
+        let _ = targets.try_set(i, renamed(in a, site.scope, labels.try_get(i).unwrap_or(none())));
     }
     let mut changed = false;
     for i in 0..targets.len() {
@@ -300,13 +301,16 @@ fn rewrite(
         }
     }
     if changed {
-        let name = instance_name(inout a, f.name, in targets);
+        let name = instance_name(inout a, f.name, in targets.as_slice());
         if function(in a, name) == none() {
-            if wrapping_sub(a.fns.len(), original.fns.len()) >= MAX_INSTANCES {
+            if (a.fns.len() -% original.fns.len()) >= MAX_INSTANCES {
                 error.kind = TOO_MANY;
                 return Option::Some(error);
             }
-            let r = Rename { labels: save(inout a, in labels), targets: save(inout a, in targets) };
+            let r = Rename {
+                labels: save(inout a, in labels),
+                targets: a.append_list(in targets.as_slice())
+            };
             let instances = row_instances(in a, f.effects);
             for i in 0..list_len(in a, instances) {
                 let x = member(in a, instances, i);
@@ -316,7 +320,7 @@ fn rewrite(
                     return Option::Some(error);
                 }
             }
-            let shift = wrapping_sub(next, f.start);
+            let shift = next -% f.start;
             let captured = copy_region_function(
                 inout a,
                 in original,
@@ -331,13 +335,13 @@ fn rewrite(
                 error.label = captured;
                 return Option::Some(error);
             }
-            next = wrapping_add(wrapping_add(f.end, shift), 1);
+            next = (f.end +% shift) +% 1;
         }
         callee.a = name;
         a.exprs.set(idx_from_raw[ExprNode](call.a), callee);
     }
     if supplied != 0 {
-        call.b = save(inout a, in keep);
+        call.b = a.append_list(in keep.as_slice());
         a.exprs.set(idx_from_raw[ExprNode](site.expr), call);
     }
     Option::None
@@ -354,15 +358,15 @@ pub fn region_instance_shift(in a: Ast, f: FnNode) -> u64 {
         if text.try_get(j) != marker.try_get(0) {
             continue;
         }
-        let mut same = wrapping_add(j, marker.len()) < end;
+        let mut same = (j +% marker.len()) < end;
         for k in 0..marker.len() {
-            same = same && text.try_get(wrapping_add(j, k)) == marker.try_get(k);
+            same = same && text.try_get(j +% k) == marker.try_get(k);
         }
         if same {
-            if let Option::Some(origin) = a.names.lookup_span(sym, 0, wrapping_sub(j, start)) {
+            if let Option::Some(origin) = a.names.lookup_span(sym, 0, j -% start) {
                 let id = function(in a, origin.id());
                 if let Option::Some(original) = a.fns.at(widen_u64(id)) {
-                    return widen_u64(wrapping_sub(f.start, original.start));
+                    return widen_u64(f.start -% original.start);
                 }
             }
         }
@@ -432,14 +436,13 @@ pub fn specialize_regions(inout a: Ast) -> Option[RegionError] {
     if !passes_region_argument(in a) {
         return Option::None;
     }
-    let mut scratch = String::new();
-    let mut result = ast_clone_in_heap(in a, inout scratch);
+    let mut result = ast_clone_in_heap(in a);
     let mut work = ChunkSeq::new[RegionCall]();
     let mut next: u32 = 0;
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
         if e.end >= next {
-            next = wrapping_add(e.end, 1);
+            next = e.end +% 1;
         }
         if explicit(in a, e) {
             work.push(RegionCall { expr: wrapping_u32(i), scope: identity() });
@@ -449,17 +452,17 @@ pub fn specialize_regions(inout a: Ast) -> Option[RegionError] {
         match a.fns.at(i) {
             Option::Some(f) => {
                 if f.end >= next {
-                    next = wrapping_add(f.end, 1);
+                    next = f.end +% 1;
                 }
             },
             Option::None => (),
         }
     }
     loop {
-        if work.len() == 0 {
+        if work.is_empty() {
             break;
         }
-        let last = wrapping_sub(work.len(), 1);
+        let last = work.len() -% 1;
         let site = match work.try_get(last) {
             Option::Some(v) => v,
             Option::None => break,
@@ -469,8 +472,8 @@ pub fn specialize_regions(inout a: Ast) -> Option[RegionError] {
             Option::Some(e) => {
                 let mut error = e;
                 let shift = wrapping_u32(region_source_shift(in result, widen_u64(e.start)));
-                error.start = wrapping_sub(e.start, shift);
-                error.end = wrapping_sub(e.end, shift);
+                error.start = e.start -% shift;
+                error.end = e.end -% shift;
                 return Option::Some(error);
             },
             Option::None => (),

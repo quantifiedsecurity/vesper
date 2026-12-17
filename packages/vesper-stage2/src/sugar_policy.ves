@@ -89,7 +89,7 @@ pub const CODEGEN_EFFECT_DENIED: u64 = 4;
 const MODULE_SPAN_SHIFT: u32 = 32;
 
 fn policy_fault(kind: u8, region: u64) -> u64 {
-    wrapping_shl_u64(wrapping_add(region, 1), POLICY_FAILURE_KIND_BITS) | widen_u64(kind)
+    wrapping_shl_u64(region +% 1, POLICY_FAILURE_KIND_BITS) | widen_u64(kind)
 }
 
 fn materialize_policy_fault(in policies: SugarPolicies, failure: u64) -> Option[PolicyFailure] {
@@ -106,12 +106,9 @@ fn materialize_policy_fault(in policies: SugarPolicies, failure: u64) -> Option[
     let origin = if indexed_region == 0 {
         Option::None
     } else {
-        policies.regions.try_get(wrapping_sub(indexed_region, 1))
+        policies.regions.try_get(indexed_region -% 1)
     };
-    Option::Some(PolicyFailure {
-        kind: wrapping_u8(failure & POLICY_FAILURE_KIND_MASK),
-        origin: origin
-    })
+    Option::Some(PolicyFailure { kind: wrapping_u8(failure & POLICY_FAILURE_KIND_MASK), origin })
 }
 
 pub fn diagnose_policy_fault(in src: PolicyInputs, failure: u64) -> Option[PolicyFailure] {
@@ -179,7 +176,7 @@ pub fn policy_inputs(
         Option::Some(data) => data,
         Option::None => return Option::None,
     };
-    if words.len() == 0 {
+    if words.is_empty() {
         return Option::Some(empty_inputs());
     }
     let policies = match decode(in words.as_slice(), bases.len(), mods.len()) {
@@ -210,13 +207,13 @@ pub fn policy_inputs(
             Option::None => return Option::None,
         }
     }
-    let fault = module_access_fault(in policies, in bases, in mods);
+    let fault = module_access_fault(in policies, in bases.as_slice(), in mods.as_slice());
     if fault != POLICY_OK {
         failure = materialize_policy_fault(in policies, fault);
         return Option::None;
     }
     Option::Some(PolicyInputs {
-        policies: policies,
+        policies,
         module_files: modules,
         file_bases: bases,
         rows: ChunkSeq::new[u32](),
@@ -225,8 +222,8 @@ pub fn policy_inputs(
 }
 
 pub fn resolve_rows(
-    inout inputs: PolicyInputs,
-    inout assembly: Assembly,
+    inout inputs.{rows, policies}: PolicyInputs,
+    inout assembly.{loader}: Assembly,
     inout names: Names,
     inout types: Types
 ) -> bool {
@@ -315,11 +312,7 @@ pub fn resolved_span(in src: PolicyInputs, start: u64, end: u64) -> Option[Polic
     if lo < base || lo > hi {
         return Option::None;
     }
-    Option::Some(PolicySpan {
-        file: file,
-        start: wrapping_sub(lo, base),
-        end: wrapping_sub(hi, base)
-    })
+    Option::Some(PolicySpan { file, start: lo -% base, end: hi -% base })
 }
 
 fn word(in src: Slice[u64], n: u64) -> u64 {
@@ -330,7 +323,7 @@ fn room(from: u64, to: u64, count: u64, width: u64) -> bool {
     if from > to {
         return false;
     }
-    let remaining = wrapping_sub(to, from);
+    let remaining = to -% from;
     let available = match width {
         1 => remaining,
         HOLE_WIDTH => remaining / HOLE_WIDTH,
@@ -342,7 +335,7 @@ fn room(from: u64, to: u64, count: u64, width: u64) -> bool {
 }
 
 fn span(in src: Slice[u64], file: u64, start: u64) -> PolicySpan {
-    PolicySpan { file: file, start: word(in src, start), end: word(in src, wrapping_add(start, 1)) }
+    PolicySpan { file, start: word(in src, start), end: word(in src, start +% 1) }
 }
 
 pub fn contains(outer: PolicySpan, inner: PolicySpan) -> bool {
@@ -359,7 +352,7 @@ fn decode_module(
     in src: Slice[u64],
     inout dst: SugarPolicies
 ) -> bool {
-    if src.len() == 0 {
+    if src.is_empty() {
         return false;
     }
     let mut pos: u64 = 1;
@@ -372,8 +365,8 @@ fn decode_module(
         if region.start > region.end {
             return false;
         }
-        let holes = word(in src, wrapping_add(pos, 2));
-        pos = wrapping_add(pos, 3);
+        let holes = word(in src, pos +% 2);
+        pos = pos +% 3;
         if !room(pos, src.len(), holes, HOLE_WIDTH) {
             return false;
         }
@@ -384,31 +377,31 @@ fn decode_module(
                 return false;
             }
             dst.holes.push(hole);
-            pos = wrapping_add(pos, HOLE_WIDTH);
+            pos = pos +% HOLE_WIDTH;
         }
         if !room(pos, src.len(), 1, 1) {
             return false;
         }
         let places = word(in src, pos);
-        pos = wrapping_add(pos, 1);
+        pos = pos +% 1;
         if !room(pos, src.len(), places, PLACE_WIDTH) {
             return false;
         }
         let first_place = dst.places.len();
         for _ in 0..places {
             let place = span(in src, file, pos);
-            let floor = word(in src, wrapping_add(pos, 2));
+            let floor = word(in src, pos +% 2);
             if !contains(region, place) || floor < PASS_IN || floor > PASS_SINK {
                 return false;
             }
-            dst.places.push(PolicyPlace { span: place, floor: floor });
-            pos = wrapping_add(pos, PLACE_WIDTH);
+            dst.places.push(PolicyPlace { span: place, floor });
+            pos = pos +% PLACE_WIDTH;
         }
         if !room(pos, src.len(), 1, 1) {
             return false;
         }
         let effect_len = word(in src, pos);
-        pos = wrapping_add(pos, 1);
+        pos = pos +% 1;
         if !room(pos, src.len(), effect_len, 1) {
             return false;
         }
@@ -419,19 +412,19 @@ fn decode_module(
                 return false;
             }
             dst.emitted_text.push(wrapping_u8(byte));
-            pos = wrapping_add(pos, 1);
+            pos = pos +% 1;
         }
         if !room(pos, src.len(), 1, PROVENANCE_WIDTH) {
             return false;
         }
         let call = span(in src, file, pos);
-        let rule = span(in src, file, wrapping_add(pos, RULE_SPAN_OFFSET));
+        let rule = span(in src, file, pos +% RULE_SPAN_OFFSET);
         if call.start > call.end || rule.start > rule.end {
             return false;
         }
         // The import is in the expander registry's numbering; translate
         // it through the loader's author map, never through caller imports.
-        let defining_import = word(in src, wrapping_add(pos, RULE_IMPORT_OFFSET));
+        let defining_import = word(in src, pos +% RULE_IMPORT_OFFSET);
         let author = if defining_import == LOCAL_RULE {
             caller
         } else {
@@ -440,16 +433,16 @@ fn decode_module(
                 Option::None => return false,
             }
         };
-        pos = wrapping_add(pos, PROVENANCE_WIDTH);
+        pos = pos +% PROVENANCE_WIDTH;
         dst.regions.push(PolicyRegion {
             span: region,
-            first_hole: first_hole,
+            first_hole,
             hole_count: holes,
-            first_place: first_place,
+            first_place,
             place_count: places,
-            emits_start: emits_start,
+            emits_start,
             emits_end: dst.emitted_text.len(),
-            call: call,
+            call,
             rule_start: rule.start,
             rule_end: rule.end,
             author_module: author,
@@ -475,19 +468,19 @@ pub fn decode(in src: Slice[u64], files: u64, modules: u64) -> Option[SugarPolic
             return Option::None;
         }
         let file = word(in src, pos);
-        let words = word(in src, wrapping_add(pos, 1));
-        pos = wrapping_add(pos, 2);
+        let words = word(in src, pos +% 1);
+        pos = pos +% 2;
         if file >= files || words < 2 || !room(pos, src.len(), words, 1) {
             return Option::None;
         }
-        let end = wrapping_add(pos, words);
+        let end = pos +% words;
         let caller = word(in src, pos);
-        let count = word(in src, wrapping_add(pos, 1));
-        let authors_start = wrapping_add(pos, 2);
+        let count = word(in src, pos +% 1);
+        let authors_start = pos +% 2;
         if caller >= modules || !room(authors_start, end, count, 1) {
             return Option::None;
         }
-        let records_start = wrapping_add(authors_start, count);
+        let records_start = authors_start +% count;
         let authors = src[authors_start..records_start];
         for i in 0..authors.len() {
             if word(in authors, i) >= modules {
@@ -508,7 +501,7 @@ pub fn caller_supplied(
     region: PolicyRegion,
     operation: PolicySpan
 ) -> bool {
-    let end = wrapping_add(region.first_hole, region.hole_count);
+    let end = region.first_hole +% region.hole_count;
     for i in region.first_hole..end {
         match policies.holes.try_get(i) {
             Option::Some(hole) => {
@@ -553,7 +546,7 @@ fn access_failure(
         if !contains(region.span, operation) || caller_supplied(in policies, region, operation) {
             continue;
         }
-        let end = wrapping_add(region.first_place, region.place_count);
+        let end = region.first_place +% region.place_count;
         for j in region.first_place..end {
             match policies.places.try_get(j) {
                 Option::Some(capture) => {
@@ -581,7 +574,7 @@ pub fn captured_value_fault(in policies: SugarPolicies, site: PolicySpan, pass: 
         if !contains(region.span, site) {
             continue;
         }
-        let end = wrapping_add(region.first_place, region.place_count);
+        let end = region.first_place +% region.place_count;
         for j in region.first_place..end {
             match policies.places.try_get(j) {
                 Option::Some(capture) => {
@@ -608,11 +601,7 @@ pub fn has_failure(failure: Option[PolicyFailure]) -> bool {
 }
 
 fn local_span(file: u64, base: u64, node: ExprNode) -> PolicySpan {
-    PolicySpan {
-        file: file,
-        start: wrapping_sub(widen_u64(node.start), base),
-        end: wrapping_sub(widen_u64(node.end), base)
-    }
+    PolicySpan { file, start: widen_u64(node.start) -% base, end: widen_u64(node.end) -% base }
 }
 
 fn explicit_place_fault(
@@ -694,7 +683,12 @@ fn authored_operation(in policies: SugarPolicies, site: PolicySpan) -> bool {
     false
 }
 
-fn primitive_operand_pass(inout ctx: Ctx, in a: IrAst, arg: u64, mode: u8) -> u8 {
+fn primitive_operand_pass(
+    in ctx.{types, names, world}: Ctx,
+    in a: IrAst,
+    arg: u64,
+    mode: u8
+) -> u8 {
     if mode != TyPass::Sink {
         return mode;
     }
@@ -706,7 +700,7 @@ fn primitive_operand_pass(inout ctx: Ctx, in a: IrAst, arg: u64, mode: u8) -> u8
         return mode;
     }
     let bounds = bounds_new();
-    if mode_of(inout ctx.types, in ctx.names, in ctx.world, ty, in bounds) == TyMode::Copy {
+    if mode_of(in ctx.types, in ctx.names, in ctx.world, ty, in bounds) == TyMode::Copy {
         TyPass::In
     } else {
         mode
@@ -722,7 +716,7 @@ pub fn failure_row(inout names: Names, inout types: Types, error_ty: u32) -> u32
     types.mk_row(in effects, in args, 0)
 }
 
-fn runtime_failure_row(inout ctx: Ctx) -> u32 {
+fn runtime_failure_row(inout ctx.{names, types}: Ctx) -> u32 {
     let error = ctx.names.intern(in "RuntimeError".as_bytes());
     let error_ty = ctx.types.named0(error);
     failure_row(inout ctx.names, inout ctx.types, error_ty)
@@ -809,7 +803,7 @@ fn integer_literal(in ctx: Ctx, in a: IrAst, e: Ex) -> Option[IntLit] {
     if e.c == 0 {
         Option::Some(IntLit { neg: false, mag: e.b, hi: 0 })
     } else if e.c == ALL_HIGH_BITS && e.b != 0 {
-        Option::Some(IntLit { neg: true, mag: wrapping_sub(0, e.b), hi: 0 })
+        Option::Some(IntLit { neg: true, mag: 0 -% e.b, hi: 0 })
     } else {
         Option::None
     }
@@ -824,32 +818,32 @@ fn is_op(in ctx: Ctx, name: u32, in spelling: Str, in assignment: Str, in indexe
 fn literal_sum(a: IntLit, b: IntLit) -> Option[IntLit] {
     if a.neg != b.neg {
         if a.mag >= b.mag {
-            let mag = wrapping_sub(a.mag, b.mag);
-            return Option::Some(IntLit { neg: a.neg && mag != 0, mag: mag, hi: 0 });
+            let mag = a.mag -% b.mag;
+            return Option::Some(IntLit { neg: a.neg && mag != 0, mag, hi: 0 });
         }
-        return Option::Some(IntLit { neg: b.neg, mag: wrapping_sub(b.mag, a.mag), hi: 0 });
+        return Option::Some(IntLit { neg: b.neg, mag: b.mag -% a.mag, hi: 0 });
     }
-    let mag = wrapping_add(a.mag, b.mag);
+    let mag = a.mag +% b.mag;
     if mag < a.mag {
         Option::None
     } else {
-        Option::Some(IntLit { neg: a.neg, mag: mag, hi: 0 })
+        Option::Some(IntLit { neg: a.neg, mag, hi: 0 })
     }
 }
 
 fn literal_product(a: IntLit, b: IntLit) -> Option[IntLit] {
     // The product of two u64 magnitudes is exactly representable in u128.
-    let product = wrapping_mul(widen_u128(a.mag), widen_u128(b.mag));
+    let product = widen_u128(a.mag) *% widen_u128(b.mag);
     if product > widen_u128(ALL_HIGH_BITS) {
         Option::None
     } else {
         let mag = wrapping_u64(product);
-        Option::Some(IntLit { neg: mag != 0 && a.neg != b.neg, mag: mag, hi: 0 })
+        Option::Some(IntLit { neg: mag != 0 && a.neg != b.neg, mag, hi: 0 })
     }
 }
 
 fn arithmetic_fault(
-    inout ctx: Ctx,
+    inout ctx.{names, types}: Ctx,
     in src: PolicyInputs,
     site: PolicySpan,
     in error_name: Str
@@ -892,7 +886,7 @@ fn arithmetic_policy(
         return POLICY_OK;
     }
     let right_expr = if indexed && rhs.kind == IR_TUPLE {
-        a.ex(a.x(wrapping_add(rhs.a, 1)))
+        a.ex(a.x(rhs.a +% 1))
     } else {
         rhs
     };
@@ -1023,7 +1017,7 @@ fn unresolved_operation(in src: PolicyInputs, site: PolicySpan) -> u64 {
 // in parameter of non-copy function type is lent until the call returns.
 // Check the resolved signature and the actual argument index. A spelling
 // or a matching function type on its own cannot certify the loan.
-fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: ChunkSeq[bool]) -> bool {
+fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: Slice[bool]) -> bool {
     for i in 0..a.exs.len() {
         let call = a.ex(i);
         if call.kind != IR_CALL || !checked_calls.try_get(i).unwrap_or(false) {
@@ -1042,9 +1036,9 @@ fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: ChunkSeq[b
             continue;
         }
         for j in 0..call.n {
-            let arg = a.x(wrapping_add(call.b, wrapping_add(wrapping_mul(j, CALL_ARG_WORDS), 1)));
+            let arg = a.x(call.b +% ((j *% CALL_ARG_WORDS) +% 1));
             if arg == id {
-                let pm = a.param(wrapping_add(f.param_start, j));
+                let pm = a.param(f.param_start +% j);
                 return pm.proj_count == 0
                     && pm.pass == TyPass::In
                     && ctx.types.kind(pm.ty) == TyKind::Fn
@@ -1059,7 +1053,7 @@ fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: ChunkSeq[b
 // authored body operations. Require a checked signature, an entire block
 // hole in every enclosing template, and captures either lent or copied.
 fn caller_block_closure(
-    inout ctx: Ctx,
+    in ctx: Ctx,
     in a: IrAst,
     in src: PolicyInputs,
     site: PolicySpan,
@@ -1085,7 +1079,7 @@ fn caller_block_closure(
     if !contains(site, block) || authored_operation(in src.policies, block) {
         return false;
     }
-    if lent_argument(in ctx, in a, id, in checked_calls) {
+    if lent_argument(in ctx, in a, id, in checked_calls.as_slice()) {
         return true;
     }
     for i in 0..a.exs.len() {
@@ -1093,7 +1087,7 @@ fn caller_block_closure(
         if value.kind != IR_NAME || value.s0 < body.s0 || value.s1 > body.s1 {
             continue;
         }
-        if primitive_operand_pass(inout ctx, in a, i, TyPass::Sink) != TyPass::In {
+        if primitive_operand_pass(in ctx, in a, i, TyPass::Sink) != TyPass::In {
             return false;
         }
     }
@@ -1144,7 +1138,7 @@ pub fn primitive_failure(
     in src: PolicyInputs,
     in checked_calls: ChunkSeq[bool]
 ) -> u64 {
-    if src.policies.regions.len() == 0 {
+    if src.policies.regions.is_empty() {
         return POLICY_OK;
     }
     let pruned = pruned_expressions(in a);
@@ -1179,7 +1173,7 @@ pub fn primitive_failure(
             // explicit lexical handler. Their authored operations are
             // checked individually, including the clock and recovery.
             if checked_calls.try_get(eid).unwrap_or(false)
-                || caller_block_closure(inout ctx, in a, in src, site, eid, in checked_calls)
+                || caller_block_closure(in ctx, in a, in src, site, eid, in checked_calls)
             {
                 continue;
             }
@@ -1235,9 +1229,9 @@ pub fn primitive_failure(
             return fault;
         }
         for i in 0..call.n {
-            let arg = a.x(wrapping_add(call.b, wrapping_add(wrapping_mul(i, CALL_ARG_WORDS), 1)));
+            let arg = a.x(call.b +% ((i *% CALL_ARG_WORDS) +% 1));
             let pass = primitive_operand_pass(
-                inout ctx,
+                in ctx,
                 in a,
                 arg,
                 seq_arg_pass(primitive.arg_mode, i)
@@ -1290,7 +1284,7 @@ pub fn explicit_access_valid(
     if meta.sugar_policy_truncated {
         return false;
     }
-    if meta.sugar_policy_words.len() == 0 {
+    if meta.sugar_policy_words.is_empty() {
         return true;
     }
     let policies = match decode(
@@ -1301,13 +1295,14 @@ pub fn explicit_access_valid(
         Option::Some(policies) => policies,
         Option::None => return false,
     };
-    module_access_fault(in policies, in meta.file_base, in modules) == POLICY_OK
+    module_access_fault(in policies, in meta.file_base.as_slice(), in modules.as_slice())
+        == POLICY_OK
 }
 
 fn module_access_fault(
     in policies: SugarPolicies,
-    in bases: ChunkSeq[u64],
-    in modules: ChunkSeq[AssembledModule]
+    in bases: Slice[u64],
+    in modules: Slice[AssembledModule]
 ) -> u64 {
     for i in 0..modules.len() {
         match modules.try_get(i) {
@@ -1383,7 +1378,7 @@ fn module_access_fault(
 fn emitted_row(
     in policies: SugarPolicies,
     region: PolicyRegion,
-    inout assembly: Assembly,
+    inout assembly.{loader}: Assembly,
     inout names: Names,
     inout types: Types
 ) -> Option[u32] {
@@ -1407,11 +1402,11 @@ fn emitted_row(
 pub fn resolve_closed_effect_header(
     in header: Slice[u8],
     author_module: u64,
-    inout assembly: Assembly,
+    inout assembly.{loader}: Assembly,
     inout names: Names,
     inout types: Types
 ) -> Option[u32] {
-    if header.len() == 0 {
+    if header.is_empty() {
         return Option::Some(types.empty_row);
     }
     let (ast, effects) = match parse_emitted_signature(in header) {
@@ -1435,7 +1430,7 @@ fn parse_emitted_signature(in header: Slice[u8]) -> Option[(Ast, u32)] {
         Option::None => return Option::None,
     };
     let lowered = lower_source(in text.as_str());
-    if lowered.p.d.code.len() != 0 || lowered.ast.m_items.len() != 1 {
+    if !lowered.p.d.code.is_empty() || lowered.ast.m_items.len() != 1 {
         return Option::None;
     }
     let item_id = lowered.ast.m_items.try_get(0).unwrap_or(none());
@@ -1485,8 +1480,8 @@ fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNo
         return false;
     }
     for j in 0..n {
-        let a = types.items.try_get(wrapping_add(widen_u64(allowed.a), j));
-        let b = types.items.try_get(wrapping_add(widen_u64(actual.a), j));
+        let a = types.items.try_get(widen_u64(allowed.a) +% j);
+        let b = types.items.try_get(widen_u64(actual.a) +% j);
         if a == Option::None || a != b {
             return false;
         }
@@ -1517,10 +1512,10 @@ fn permits_scoped_effects(
         return false;
     }
     for i in 0..widen_u64(b.n) {
-        let got = types.effect_at(wrapping_add(widen_u64(b.a), i));
+        let got = types.effect_at(widen_u64(b.a) +% i);
         let mut found = timer && got.n == 0 && names.spells(got.name, in PULSE_CANCEL.as_bytes());
         for k in 0..widen_u64(a.n) {
-            let cap = types.effect_at(wrapping_add(widen_u64(a.a), k));
+            let cap = types.effect_at(widen_u64(a.a) +% k);
             if same_effect(in names, in types, cap, got) {
                 found = true;
                 break;

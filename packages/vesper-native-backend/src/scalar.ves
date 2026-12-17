@@ -429,21 +429,21 @@ pub fn word_at(in words: Slice[u64], position: u64) -> u64 {
 }
 
 pub fn read_record(in words: Slice[u64], index: u64) -> Record {
-    let start = wrapping_add(HEADER_WORDS, wrapping_mul(index, RECORD_WORDS));
+    let start = HEADER_WORDS +% (index *% RECORD_WORDS);
     Record {
-        op: word_at(in words, wrapping_add(start, OP)),
-        left: word_at(in words, wrapping_add(start, LEFT)),
-        right: word_at(in words, wrapping_add(start, RIGHT)),
-        extra: word_at(in words, wrapping_add(start, EXTRA))
+        op: word_at(in words, start +% OP),
+        left: word_at(in words, start +% LEFT),
+        right: word_at(in words, start +% RIGHT),
+        extra: word_at(in words, start +% EXTRA)
     }
 }
 
 fn write_record(inout words: ChunkSeq[u64], index: u64, in record: Record) {
-    let start = wrapping_add(HEADER_WORDS, wrapping_mul(index, RECORD_WORDS));
-    let _ = words.try_set(wrapping_add(start, OP), record.op);
-    let _ = words.try_set(wrapping_add(start, LEFT), record.left);
-    let _ = words.try_set(wrapping_add(start, RIGHT), record.right);
-    let _ = words.try_set(wrapping_add(start, EXTRA), record.extra);
+    let start = HEADER_WORDS +% (index *% RECORD_WORDS);
+    let _ = words.try_set(start +% OP, record.op);
+    let _ = words.try_set(start +% LEFT, record.left);
+    let _ = words.try_set(start +% RIGHT, record.right);
+    let _ = words.try_set(start +% EXTRA, record.extra);
 }
 
 fn fold_memory_address(
@@ -457,11 +457,11 @@ fn fold_memory_address(
     if index == 0 || (!store && memory.op != LOAD && memory.op != FLOAT_LOAD) {
         return Option::None;
     }
-    let address_index = wrapping_sub(index, 1);
-    let address_value = wrapping_add(arguments, address_index);
+    let address_index = index -% 1;
+    let address_value = arguments +% address_index;
     if memory.left != address_value
         || (store && memory.right == address_value)
-        || last_read(in reads, address_value) != wrapping_add(address_value, 1)
+        || last_read(in reads.as_slice(), address_value) != (address_value +% 1)
     {
         return Option::None;
     }
@@ -472,9 +472,9 @@ fn fold_memory_address(
     let displacement = widen_i64(wrapping_i32(if store { memory.extra } else { memory.right }));
     let immediate = widen_i64(wrapping_i32(address.right));
     let combined = if address.op == ADD_IMMEDIATE {
-        wrapping_add(displacement, immediate)
+        displacement +% immediate
     } else {
-        wrapping_sub(displacement, immediate)
+        displacement -% immediate
     };
     let encoded = wrapping_i32(combined);
     if widen_i64(encoded) != combined {
@@ -493,22 +493,18 @@ fn fold_power_divisor(in words: Slice[u64], arguments: u64, in divide: Record) -
     if !is_integer_division(divide.op) || divide.right < arguments {
         return Option::None;
     }
-    let divisor = read_record(in words, wrapping_sub(divide.right, arguments));
+    let divisor = read_record(in words, divide.right -% arguments);
     if divisor.op != CONSTANT {
         return Option::None;
     }
     let width = divide.extra;
-    let mask = wrapping_shr_u64(ALL_REGISTER_BITS, wrapping_u32(wrapping_sub(QWORD_BITS, width)));
+    let mask = wrapping_shr_u64(ALL_REGISTER_BITS, wrapping_u32(QWORD_BITS -% width));
     let raw = divisor.left & mask;
     let signed = divide.op == SIGNED_DIV || divide.op == SIGNED_REM;
     let remainder = divide.op == SIGNED_REM || divide.op == UNSIGNED_REM;
-    let negative = signed && wrapping_shr_u64(raw, wrapping_u32(wrapping_sub(width, 1))) != 0;
-    let magnitude = if negative {
-        wrapping_sub(0, raw) & mask
-    } else {
-        raw
-    };
-    if magnitude == 0 || (magnitude & wrapping_sub(magnitude, 1)) != 0 {
+    let negative = signed && wrapping_shr_u64(raw, wrapping_u32(width -% 1)) != 0;
+    let magnitude = if negative { (0 -% raw) & mask } else { raw };
+    if magnitude == 0 || (magnitude & (magnitude -% 1)) != 0 {
         return Option::None;
     }
     if magnitude == 1 {
@@ -565,7 +561,7 @@ fn optimize_scalar_block(
             };
             match replacement {
                 Option::Some(record) => {
-                    if folded.len() == 0 {
+                    if folded.is_empty() {
                         folded.extend(in words);
                     }
                     write_record(inout folded, index, in record);
@@ -578,14 +574,14 @@ fn optimize_scalar_block(
         let mut base = first.left;
         let mut term = first.right;
         let mut end = index;
-        for candidate in wrapping_add(index, 1)..count {
-            let previous = wrapping_add(arguments, wrapping_sub(candidate, 1));
+        for candidate in (index +% 1)..count {
+            let previous = arguments +% (candidate -% 1);
             let current = read_record(in words, candidate);
             // The preceding value is defined immediately before this record.
             // Its last read here proves that no other record can use it.
             if current.op != ADD
                 || current.extra != first.extra
-                || last_read(in reads, previous) != wrapping_add(previous, 1)
+                || last_read(in reads.as_slice(), previous) != (previous +% 1)
             {
                 break;
             }
@@ -597,7 +593,7 @@ fn optimize_scalar_block(
                 break;
             };
             if repeated != term {
-                if candidate == wrapping_add(index, 1) && repeated == first.left {
+                if candidate == (index +% 1) && repeated == first.left {
                     base = first.right;
                     term = first.left;
                 } else {
@@ -606,15 +602,15 @@ fn optimize_scalar_block(
             }
             end = candidate;
         }
-        let length = wrapping_add(wrapping_sub(end, index), 1);
-        next = wrapping_add(end, 1);
+        let length = (end -% index) +% 1;
+        next = end +% 1;
         if length < MIN_FOLDED_ADDS || length > MAX_FOLDED_ADDS {
             continue;
         }
-        if folded.len() == 0 {
+        if folded.is_empty() {
             folded.extend(in words);
         }
-        let product = wrapping_sub(end, 1);
+        let product = end -% 1;
         write_record(
             inout folded,
             product,
@@ -623,32 +619,24 @@ fn optimize_scalar_block(
         write_record(
             inout folded,
             end,
-            in Record {
-                op: ADD,
-                left: base,
-                right: wrapping_add(arguments, product),
-                extra: first.extra
-            }
+            in Record { op: ADD, left: base, right: arguments +% product, extra: first.extra }
         );
     }
     folded
 }
 
 fn call_argument(in words: Slice[u64], start: u64, argument: u64) -> u64 {
-    read_record(in words, wrapping_add(start, argument)).left
+    read_record(in words, start +% argument).left
 }
 
 pub fn align_up(size: u64, alignment: u64) -> u64 {
-    let mask = wrapping_sub(alignment, 1);
-    wrapping_add(size, mask) & ~mask
+    let mask = alignment -% 1;
+    (size +% mask) & ~mask
 }
 
 fn aligned_frame_size(used: u64) -> u64 {
     // Incoming RSP is one return address below a 16-byte boundary.
-    wrapping_sub(
-        align_up(wrapping_add(used, RETURN_ADDRESS_BYTES), STACK_ALIGNMENT),
-        RETURN_ADDRESS_BYTES
-    )
+    (align_up(used +% RETURN_ADDRESS_BYTES, STACK_ALIGNMENT) -% RETURN_ADDRESS_BYTES)
 }
 
 fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLayout] {
@@ -662,19 +650,19 @@ fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLay
         let alignment = record.right;
         if alignment == 0
             || alignment > STACK_ALIGNMENT
-            || (alignment & wrapping_sub(alignment, 1)) != 0
+            || (alignment & (alignment -% 1)) != 0
             || record.left > limit
         {
             return Option::None;
         }
         let offset = align_up(used, alignment);
-        used = wrapping_add(offset, record.left);
+        used = offset +% record.left;
         if used > limit {
             return Option::None;
         }
-        slots.push(FrameSlot { offset: offset, size: record.left });
+        slots.push(FrameSlot { offset, size: record.left });
     }
-    let size = if slots.len() == 0 {
+    let size = if slots.is_empty() {
         0
     } else {
         aligned_frame_size(used)
@@ -683,9 +671,9 @@ fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLay
         return Option::None;
     }
     Option::Some(FrameLayout {
-        slots: slots,
-        limit: limit,
-        size: size,
+        slots,
+        limit,
+        size,
         used: false,
         outgoing: 0,
         fixed: false,
@@ -702,7 +690,7 @@ fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLay
     })
 }
 
-fn last_read(in reads: ChunkSeq[u64], value: u64) -> u64 {
+fn last_read(in reads: Slice[u64], value: u64) -> u64 {
     match reads.try_get(value) {
         Option::Some(user) => user,
         Option::None => NEVER_READ,
@@ -710,7 +698,7 @@ fn last_read(in reads: ChunkSeq[u64], value: u64) -> u64 {
 }
 
 fn first_read_backwards(inout reads: ChunkSeq[u64], value: u64, user: u64) {
-    if last_read(in reads, value) == NEVER_READ {
+    if last_read(in reads.as_slice(), value) == NEVER_READ {
         let _ = reads.try_set(value, user);
     }
 }
@@ -891,7 +879,7 @@ pub fn consumes_carry(op: u64) -> bool {
 }
 
 pub fn live_overflow_flag(in reads: ChunkSeq[u64], value: u64, op: u64) -> bool {
-    is_checked_arithmetic(op) && last_read(in reads, wrapping_add(value, 1)) != NEVER_READ
+    is_checked_arithmetic(op) && last_read(in reads.as_slice(), value +% 1) != NEVER_READ
 }
 
 fn overflow_condition(op: u64) -> u8 {
@@ -947,8 +935,8 @@ fn stack_displacement(in frame: FrameLayout, in record: Record) -> Option[u32] {
     };
     match frame.slots.try_get(index) {
         Option::Some(slot) => {
-            if offset <= slot.size && width / BYTE_BITS <= wrapping_sub(slot.size, offset) {
-                Option::Some(wrapping_u32(wrapping_add(slot.offset, offset)))
+            if offset <= slot.size && width / BYTE_BITS <= (slot.size -% offset) {
+                Option::Some(wrapping_u32(slot.offset +% offset))
             } else {
                 Option::None
             }
@@ -957,7 +945,10 @@ fn stack_displacement(in frame: FrameLayout, in record: Record) -> Option[u32] {
     }
 }
 
-fn track_home(inout frame: FrameLayout, in record: Record) {
+fn track_home(
+    inout frame.{double_homes, gp_homes, promoted, single_homes, home_slot}: FrameLayout,
+    in record: Record
+) {
     if frame.promoted == 0 || stack_slot(in record) != frame.home_slot {
         return;
     }
@@ -1008,8 +999,7 @@ fn promoted_home(in frame: FrameLayout, in record: Record) -> u8 {
 
 fn local_displacement(in frame: FrameLayout, in record: Record, local_frame: u64) -> Option[u32] {
     match stack_displacement(in frame, in record) {
-        Option::Some(offset) =>
-            Option::Some(wrapping_u32(wrapping_add(local_frame, widen_u64(offset)))),
+        Option::Some(offset) => Option::Some(wrapping_u32(local_frame +% widen_u64(offset))),
         Option::None => Option::None,
     }
 }
@@ -1196,9 +1186,7 @@ pub fn is_vector_operation(op: u64) -> bool {
 }
 
 pub fn valid_vector_lane(index: u64, width: u64) -> bool {
-    valid_width(width)
-        && index < VECTOR_BITS / BYTE_BITS
-        && wrapping_mul(index, width) < VECTOR_BITS
+    valid_width(width) && index < VECTOR_BITS / BYTE_BITS && (index *% width) < VECTOR_BITS
 }
 
 fn vector_binary_opcode(op: u64, width: u64) -> u8 {
@@ -1224,7 +1212,7 @@ pub fn is_vector_result(op: u64) -> bool {
 }
 
 pub fn vector_value(in words: Slice[u64], arguments: u64, value: u64) -> bool {
-    value >= arguments && is_vector_result(read_record(in words, wrapping_sub(value, arguments)).op)
+    value >= arguments && is_vector_result(read_record(in words, value -% arguments).op)
 }
 
 fn is_float_result(op: u64) -> bool {
@@ -1244,7 +1232,7 @@ fn is_float_result(op: u64) -> bool {
 }
 
 pub fn float_value(in words: Slice[u64], arguments: u64, value: u64) -> bool {
-    value >= arguments && is_float_result(read_record(in words, wrapping_sub(value, arguments)).op)
+    value >= arguments && is_float_result(read_record(in words, value -% arguments).op)
 }
 
 fn float_left(op: u64) -> bool {
@@ -1332,26 +1320,26 @@ fn valid_edge_copy(
     if is_stack_store(record.op) {
         return true;
     }
-    let address_index = if record.op == STACK_ADDRESS && wrapping_add(index, 1) < count {
+    let address_index = if record.op == STACK_ADDRESS && (index +% 1) < count {
         index
     } else if record.op == VECTOR_STORE && index > start {
-        wrapping_sub(index, 1)
+        index -% 1
     } else {
         return false;
     };
     let address = read_record(in words, address_index);
-    let store = read_record(in words, wrapping_add(address_index, 1));
+    let store = read_record(in words, address_index +% 1);
     let arguments = word_at(in words, ARGUMENT_COUNT) & ~WINDOWS_ABI;
     if address.op != STACK_ADDRESS
         || address.left >= start
         || store.op != VECTOR_STORE
-        || store.left != wrapping_add(arguments, address_index)
+        || store.left != (arguments +% address_index)
         || store.extra != 0
     {
         return false;
     }
     let slot = read_record(in words, address.left);
-    address.right <= slot.left && VECTOR_SLOT_BYTES <= wrapping_sub(slot.left, address.right)
+    address.right <= slot.left && VECTOR_SLOT_BYTES <= (slot.left -% address.right)
 }
 
 pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns: u64) -> bool {
@@ -1380,7 +1368,7 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
                 } else if record.op == BRANCH_TABLE {
                     if record.right == 0
                         || record.right > DISP32_MASK
-                        || record.right >= wrapping_sub(count, index)
+                        || record.right >= (count -% index)
                         || record.extra == 0
                         || record.extra >= count
                     {
@@ -1406,10 +1394,10 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
                     part = if depth == 1 {
                         BlockPart::Body
                     } else {
-                        BlockPart::Guarded(wrapping_sub(depth, 1))
+                        BlockPart::Guarded(depth -% 1)
                     };
                 } else if record.op == BRANCH_ZERO {
-                    part = BlockPart::Guarded(wrapping_add(depth, 1));
+                    part = BlockPart::Guarded(depth +% 1);
                 } else if (record.op >= BLOCK_LABEL && record.op <= BRANCH_BLOCK)
                     || record.op == BRANCH_TABLE
                     || record.op == BRANCH_TABLE_TARGET
@@ -1453,7 +1441,7 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
                 part = if remaining == 1 {
                     BlockPart::BlockEnd
                 } else {
-                    BlockPart::Table(wrapping_sub(remaining, 1))
+                    BlockPart::Table(remaining -% 1)
                 };
             },
         };
@@ -1507,7 +1495,7 @@ fn is_conditional_branch(op: u64) -> bool {
 fn flags_feed_branch(in reads: ChunkSeq[u64], value: u64, in branch: Record) -> bool {
     is_conditional_branch(branch.op)
         && branch.left == value
-        && last_read(in reads, value) == wrapping_add(value, 1)
+        && last_read(in reads.as_slice(), value) == (value +% 1)
 }
 
 fn prepare_win64_call(
@@ -1516,7 +1504,7 @@ fn prepare_win64_call(
     index: u64,
     arguments: u64,
     inout reads: ChunkSeq[u64],
-    inout frame: FrameLayout
+    inout frame.{floating, outgoing}: FrameLayout
 ) -> bool {
     let indirect = indirect_call(record.extra);
     // Values above the function index range are reserved for memory
@@ -1526,7 +1514,7 @@ fn prepare_win64_call(
         || (memory
             && (record.op != CALL
                 || record.extra != 0
-                || wrapping_sub(record.left, LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
+                || (record.left -% LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
                 || record.right != MEMORY_CALL_ARGUMENTS))
         || record.right > index
         || record.right > MAX_ARGUMENTS
@@ -1538,13 +1526,13 @@ fn prepare_win64_call(
     } else {
         WIN64_ARGUMENTS
     };
-    let bytes = align_up(wrapping_mul(slots, SPILL_SLOT_BYTES), STACK_ALIGNMENT);
+    let bytes = align_up(slots *% SPILL_SLOT_BYTES, STACK_ALIGNMENT);
     if bytes > frame.outgoing {
         frame.outgoing = bytes;
     }
-    let start = wrapping_sub(index, record.right);
-    let limit = wrapping_add(arguments, start);
-    let call = wrapping_add(arguments, index);
+    let start = index -% record.right;
+    let limit = arguments +% start;
+    let call = arguments +% index;
     if indirect {
         if record.left >= limit
             || float_value(in words, arguments, record.left)
@@ -1555,7 +1543,7 @@ fn prepare_win64_call(
         first_read_backwards(inout reads, record.left, call);
     }
     for i in 0..record.right {
-        let argument = read_record(in words, wrapping_add(start, i));
+        let argument = read_record(in words, start +% i);
         let floating = vector_float_width(argument.extra);
         if argument.op != CALL_ARGUMENT
             || argument.left >= limit
@@ -1580,13 +1568,13 @@ fn prepare_sysv_call(
     arguments: u64,
     allow_relocations: bool,
     inout reads: ChunkSeq[u64],
-    inout frame: FrameLayout
+    inout frame.{floating, indirect_calls, outgoing}: FrameLayout
 ) -> bool {
     let tail_call = record.op == TAIL_CALL;
-    let value = wrapping_add(arguments, index);
+    let value = arguments +% index;
     let indirect = indirect_call(record.extra);
     let fp_arguments = record.extra & ~INDIRECT_CALL;
-    let gp_arguments = wrapping_sub(record.right, fp_arguments);
+    let gp_arguments = record.right -% fp_arguments;
     if (!indirect && !allow_relocations)
         || fp_arguments > XMM_ARGUMENTS
         || fp_arguments > record.right
@@ -1596,7 +1584,7 @@ fn prepare_sysv_call(
         || (!indirect
             && record.left >= LIBCALL_TARGET_BASE
             && (record.op != CALL
-                || wrapping_sub(record.left, LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
+                || (record.left -% LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
                 || record.right != MEMORY_CALL_ARGUMENTS
                 || fp_arguments != 0))
     {
@@ -1605,15 +1593,15 @@ fn prepare_sysv_call(
     frame.floating = frame.floating || fp_arguments != 0;
     frame.indirect_calls = frame.indirect_calls || indirect;
     if gp_arguments > ARGUMENTS {
-        let slots = wrapping_sub(gp_arguments, ARGUMENTS);
+        let slots = gp_arguments -% ARGUMENTS;
         // Keep the explicit slots aligned after the outgoing area.
-        let bytes = align_up(wrapping_mul(slots, SPILL_SLOT_BYTES), STACK_ALIGNMENT);
+        let bytes = align_up(slots *% SPILL_SLOT_BYTES, STACK_ALIGNMENT);
         if bytes > frame.outgoing {
             frame.outgoing = bytes;
         }
     }
-    let start = wrapping_sub(index, record.right);
-    let limit = wrapping_add(arguments, start);
+    let start = index -% record.right;
+    let limit = arguments +% start;
     if indirect {
         if record.left >= limit || float_value(in words, arguments, record.left) {
             return false;
@@ -1621,7 +1609,7 @@ fn prepare_sysv_call(
         first_read_backwards(inout reads, record.left, value);
     }
     for i in 0..record.right {
-        let argument = read_record(in words, wrapping_add(start, i));
+        let argument = read_record(in words, start +% i);
         if argument.op != CALL_ARGUMENT
             || argument.left >= limit
             || float_value(in words, arguments, argument.left) != (i >= gp_arguments)
@@ -1648,7 +1636,7 @@ fn find_last_reads(
     windows_abi: bool,
     inout frame: FrameLayout
 ) -> Option[ChunkSeq[u64]] {
-    let values = wrapping_add(arguments, count);
+    let values = arguments +% count;
     let mut reads = ChunkSeq::with_capacity[u64](values);
     for i in 0..values {
         reads.push(NEVER_READ);
@@ -1667,8 +1655,8 @@ fn find_last_reads(
     let mut block_end = values;
     let mut entry_end = values;
     for reverse_index in 0..count {
-        let index = wrapping_sub(wrapping_sub(count, 1), reverse_index);
-        let value = wrapping_add(arguments, index);
+        let index = (count -% 1) -% reverse_index;
+        let value = arguments +% index;
         let record = read_record(in words, index);
         let tail_call = record.op == TAIL_CALL;
         let bit_operation = is_scalar_bit_operation(record.op);
@@ -1712,11 +1700,11 @@ fn find_last_reads(
             || record.op == CALL_FLOAT_PAIR
         {
             frame.floating = true;
-            let entry_start = wrapping_add(frame.slots.len(), if labeled { 1 } else { 0 });
+            let entry_start = frame.slots.len() +% (if labeled { 1 } else { 0 });
             if record.op == FLOAT_ARGUMENT {
                 let valid = if windows_abi {
                     // Floating argument registers are allowed to have gaps in Win64.
-                    let previous = read_record(in words, wrapping_sub(index, 1));
+                    let previous = read_record(in words, index -% 1);
                     record.right == 0
                         && record.left < WIN64_ARGUMENTS
                         && record.left < arguments
@@ -1725,7 +1713,7 @@ fn find_last_reads(
                                 && previous.op == FLOAT_ARGUMENT
                                 && previous.left < record.left))
                 } else {
-                    record.left < XMM_ARGUMENTS && index == wrapping_add(entry_start, record.left)
+                    record.left < XMM_ARGUMENTS && index == (entry_start +% record.left)
                 };
                 if !valid {
                     return Option::None;
@@ -1757,7 +1745,7 @@ fn find_last_reads(
             }
             frame.floating = true;
         }
-        let last = last_read(in reads, value);
+        let last = last_read(in reads.as_slice(), value);
         let live = last != NEVER_READ || live_overflow_flag(in reads, value, record.op);
         if bit_operation {
             let hardware = record.op == POPULATION_COUNT && record.right == X86_HARDWARE_POPCOUNT;
@@ -1975,26 +1963,24 @@ fn find_last_reads(
             }
         }
         if is_checked_arithmetic(record.op)
-            && (wrapping_add(index, 1) == count
-                || read_record(in words, wrapping_add(index, 1)).op != OVERFLOW_FLAG)
+            && ((index +% 1) == count || read_record(in words, index +% 1).op != OVERFLOW_FLAG)
         {
             return Option::None;
         }
         if record.op == OVERFLOW_FLAG
-            && (index == 0
-                || !is_checked_arithmetic(read_record(in words, wrapping_sub(index, 1)).op))
+            && (index == 0 || !is_checked_arithmetic(read_record(in words, index -% 1).op))
         {
             return Option::None;
         }
         let carry = consumes_carry(record.op);
         if carry {
             if index < CHECKED_ARITHMETIC_RECORDS
-                || record.extra != wrapping_sub(value, 1)
-                || read_record(in words, wrapping_sub(index, 1)).op != OVERFLOW_FLAG
+                || record.extra != (value -% 1)
+                || read_record(in words, index -% 1).op != OVERFLOW_FLAG
             {
                 return Option::None;
             }
-            let low = read_record(in words, wrapping_sub(index, CHECKED_ARITHMETIC_RECORDS));
+            let low = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
             let expected = if record.op == ADD_CARRY {
                 UNSIGNED_ADD_OVERFLOW
             } else {
@@ -2014,12 +2000,12 @@ fn find_last_reads(
             return Option::None;
         }
         if is_pair_call(record.op)
-            && (reverse_index == 0 || read_record(in words, wrapping_add(index, 1)).op != CALL_HIGH)
+            && (reverse_index == 0 || read_record(in words, index +% 1).op != CALL_HIGH)
         {
             return Option::None;
         }
         if record.op == CALL_HIGH
-            && (index == 0 || !is_pair_call(read_record(in words, wrapping_sub(index, 1)).op))
+            && (index == 0 || !is_pair_call(read_record(in words, index -% 1).op))
         {
             return Option::None;
         }
@@ -2027,7 +2013,7 @@ fn find_last_reads(
             if pending_arguments == 0 || last != NEVER_READ {
                 return Option::None;
             }
-            pending_arguments = wrapping_sub(pending_arguments, 1);
+            pending_arguments = pending_arguments -% 1;
             continue;
         }
         if is_stack_operation(record.op) {
@@ -2076,8 +2062,7 @@ fn find_last_reads(
         {
             return Option::None;
         }
-        let arm = arms.try_get(wrapping_sub(depth, 1))
-            .unwrap_or(BranchArm { start: NO_VALUE, end: values });
+        let arm = arms.try_get(depth -% 1).unwrap_or(BranchArm { start: NO_VALUE, end: values });
         if record.op == EARLY_RETURN {
             if (record.left != TRAP_VALUE && (record.left == NO_VALUE) != (return_arity == 0))
                 || record.extra < arguments
@@ -2092,12 +2077,12 @@ fn find_last_reads(
             } else {
                 let _ = arms.try_set(depth, nested);
             }
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if record.op == BRANCH_ZERO {
             if depth == 0 || arm.start != value {
                 return Option::None;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else if depth != 0 && (value <= arm.start || last > arm.end) {
             // A definition in this arm cannot reach past its return.
             return Option::None;
@@ -2194,7 +2179,7 @@ fn find_last_reads(
     }
     if labeled {
         for argument in 0..arguments {
-            if last_read(in reads, argument) >= entry_end {
+            if last_read(in reads.as_slice(), argument) >= entry_end {
                 return Option::None;
             }
         }
@@ -2202,7 +2187,7 @@ fn find_last_reads(
     Option::Some(reads)
 }
 
-fn assigned(in locations: ChunkSeq[Location], value: u64) -> Location {
+fn assigned(in locations: Slice[Location], value: u64) -> Location {
     match locations.try_get(value) {
         Option::Some(location) => location,
         Option::None => Location::NoHome,
@@ -2246,10 +2231,10 @@ fn dying_register(
     operand: u64,
     current: u64
 ) -> u8 {
-    if last_read(in reads, operand) != current {
+    if last_read(in reads.as_slice(), operand) != current {
         return UNASSIGNED;
     }
-    match assigned(in locations, operand) {
+    match assigned(in locations.as_slice(), operand) {
         Location::Register(reg) => reg,
         _ => UNASSIGNED,
     }
@@ -2257,15 +2242,15 @@ fn dying_register(
 
 fn win64_stack_argument_offset(position: u64) -> u64 {
     // Positions 0 through 3 account for the caller's shadow space.
-    wrapping_add(RETURN_ADDRESS_BYTES, wrapping_mul(position, SPILL_SLOT_BYTES))
+    (RETURN_ADDRESS_BYTES +% (position *% SPILL_SLOT_BYTES))
 }
 
 fn callee_save_end(start: u64, gp_bytes: u64, xmm_bytes: u64) -> u64 {
-    let gp_end = wrapping_add(start, gp_bytes);
+    let gp_end = start +% gp_bytes;
     if xmm_bytes == 0 {
         gp_end
     } else {
-        wrapping_add(align_up(gp_end, VECTOR_SLOT_BYTES), xmm_bytes)
+        align_up(gp_end, VECTOR_SLOT_BYTES) +% xmm_bytes
     }
 }
 
@@ -2282,7 +2267,7 @@ fn allocate(
     spills: bool,
     windows_abi: bool
 ) -> Option[Allocation] {
-    let mut locations = ChunkSeq::with_capacity[Location](wrapping_add(arguments, count));
+    let mut locations = ChunkSeq::with_capacity[Location](arguments +% count);
     // Incoming stack arguments materialize through the same scratch bank
     // as allocator spills, even when every result fits in a register.
     let register_arguments = if windows_abi {
@@ -2345,7 +2330,7 @@ fn allocate(
     } else {
         REGISTER_CODES
     };
-    let spill_base = wrapping_add(frame.outgoing, if frame.used { frame.size } else { 0 });
+    let spill_base = frame.outgoing +% (if frame.used { frame.size } else { 0 });
     let slot_bytes = if frame.vectors {
         VECTOR_SLOT_BYTES
     } else {
@@ -2364,7 +2349,7 @@ fn allocate(
                 arg_register(argument)
             };
             locations.push(Location::Register(reg));
-            if last_read(in reads, argument) != NEVER_READ {
+            if last_read(in reads.as_slice(), argument) != NEVER_READ {
                 used = used | register_bit(reg);
             }
         } else {
@@ -2374,9 +2359,9 @@ fn allocate(
     }
 
     for index in 0..count {
-        let value = wrapping_add(arguments, index);
+        let value = arguments +% index;
         let record = read_record(in words, index);
-        let end = last_read(in reads, value);
+        let end = last_read(in reads.as_slice(), value);
         let result_live = end != NEVER_READ;
         if !emits_instruction(
             in record,
@@ -2397,7 +2382,7 @@ fn allocate(
                     dying_register(in reads, in locations, record.left, value)
                 );
             }
-            let start = wrapping_sub(index, record.right);
+            let start = index -% record.right;
             for i in 0..record.right {
                 let operand = call_argument(in words, start, i);
                 used = without_register(
@@ -2437,7 +2422,7 @@ fn allocate(
             let mut slots: u64 = 0;
             for reg in 0..register_codes {
                 if (saved & register_bit(wrapping_u8(reg))) != 0 {
-                    slots = wrapping_add(slots, 1);
+                    slots = slots +% 1;
                 }
             }
             if slots > save_slots {
@@ -2456,7 +2441,7 @@ fn allocate(
         let right = compatible_register(right, floating);
         let third = compatible_register(third, floating);
         let register = if record.op == FLOAT_ARGUMENT {
-            wrapping_add(XMM0, wrapping_u8(record.left))
+            XMM0 +% wrapping_u8(record.left)
         } else if atomic && (used & register_bit(RAX)) == 0 {
             RAX
         } else if atomic && right != UNASSIGNED && right != left {
@@ -2481,8 +2466,8 @@ fn allocate(
             find_register(used)
         };
         if record.op == CONSTANT {
-            let next = wrapping_add(index, 1);
-            let fold_store = if next < count && end == wrapping_add(value, 1) {
+            let next = index +% 1;
+            let fold_store = if next < count && end == (value +% 1) {
                 let consumer = read_record(in words, next);
                 immediate_store_consumer(in consumer, value, record.left)
             } else {
@@ -2501,12 +2486,12 @@ fn allocate(
         let mut preserved = UNASSIGNED;
         if record.op == LOAD && result_live {
             if next_call <= index {
-                next_call = wrapping_add(index, 1);
+                next_call = index +% 1;
                 while next_call < count && !is_call(read_record(in words, next_call).op) {
-                    next_call = wrapping_add(next_call, 1);
+                    next_call = next_call +% 1;
                 }
             }
-            if next_call < count && end > wrapping_add(arguments, next_call) {
+            if next_call < count && end > (arguments +% next_call) {
                 preserved = find_callee_saved_register(used);
             }
         }
@@ -2548,9 +2533,9 @@ fn allocate(
                     break;
                 }
             }
-            let offset = wrapping_add(spill_base, wrapping_mul(slot, slot_bytes));
+            let offset = spill_base +% (slot *% slot_bytes);
             if slot == spill_ends.len() {
-                if aligned_frame_size(wrapping_add(offset, slot_bytes)) > frame.limit {
+                if aligned_frame_size(offset +% slot_bytes) > frame.limit {
                     return Option::None;
                 }
                 spill_ends.push(end);
@@ -2561,33 +2546,24 @@ fn allocate(
         };
         locations.push(location);
     }
-    let mut stack_end = wrapping_add(spill_base, wrapping_mul(spill_ends.len(), slot_bytes));
-    let save_bytes = wrapping_mul(save_slots, slot_bytes);
+    let mut stack_end = spill_base +% (spill_ends.len() *% slot_bytes);
+    let save_bytes = save_slots *% slot_bytes;
     let xmm_saves = callee_save_mask & WIN64_NONVOLATILE_XMM_MASK;
     let gp_saves = callee_save_mask & ~xmm_saves;
-    let callee_gp_bytes = wrapping_mul(
-        widen_u64(count_ones_u64(widen_u64(gp_saves))),
-        SPILL_SLOT_BYTES
-    );
-    let callee_xmm_bytes = wrapping_mul(
-        widen_u64(count_ones_u64(widen_u64(xmm_saves))),
-        VECTOR_SLOT_BYTES
-    );
+    let callee_gp_bytes = widen_u64(count_ones_u64(widen_u64(gp_saves))) *% SPILL_SLOT_BYTES;
+    let callee_xmm_bytes = widen_u64(count_ones_u64(widen_u64(xmm_saves))) *% VECTOR_SLOT_BYTES;
     let mut local_frame = frame.outgoing;
     let mut save_frame = stack_end;
-    let mut callee_save_frame = wrapping_add(stack_end, save_bytes);
+    let mut callee_save_frame = stack_end +% save_bytes;
     if save_slots != 0
         && !fits_signed_byte(wrapping_u32(save_frame))
         && fits_signed_byte(wrapping_u32(frame.outgoing))
     {
         // Save slots are reused at each call. Keep them in short reach of RSP
         // when large locals would otherwise require wider displacements.
-        let shifted_local_frame = align_up(
-            wrapping_add(frame.outgoing, save_bytes),
-            STACK_ALIGNMENT
-        );
-        let shift = wrapping_sub(shifted_local_frame, frame.outgoing);
-        let shifted_callee_save = wrapping_add(stack_end, shift);
+        let shifted_local_frame = align_up(frame.outgoing +% save_bytes, STACK_ALIGNMENT);
+        let shift = shifted_local_frame -% frame.outgoing;
+        let shifted_callee_save = stack_end +% shift;
         if aligned_frame_size(callee_save_end(
             shifted_callee_save,
             callee_gp_bytes,
@@ -2599,10 +2575,10 @@ fn allocate(
             save_frame = frame.outgoing;
             callee_save_frame = shifted_callee_save;
             if spills {
-                for value in arguments..wrapping_add(arguments, count) {
-                    match assigned(in locations, value) {
+                for value in arguments..(arguments +% count) {
+                    match assigned(in locations.as_slice(), value) {
                         Location::Spill(offset) => {
-                            let shifted = wrapping_u32(wrapping_add(widen_u64(offset), shift));
+                            let shifted = wrapping_u32(widen_u64(offset) +% shift);
                             let _ = locations.try_set(value, Location::Spill(shifted));
                         },
                         _ => {},
@@ -2611,10 +2587,7 @@ fn allocate(
             }
         }
     }
-    let callee_save_xmm_frame = align_up(
-        wrapping_add(callee_save_frame, callee_gp_bytes),
-        VECTOR_SLOT_BYTES
-    );
+    let callee_save_xmm_frame = align_up(callee_save_frame +% callee_gp_bytes, VECTOR_SLOT_BYTES);
     stack_end = callee_save_end(callee_save_frame, callee_gp_bytes, callee_xmm_bytes);
     let size = if stack_end == 0 && !has_calls {
         0
@@ -2625,24 +2598,24 @@ fn allocate(
         return Option::None;
     }
     for argument in register_arguments..arguments {
-        let slot = wrapping_sub(argument, register_arguments);
+        let slot = argument -% register_arguments;
         let incoming = if windows_abi {
             win64_stack_argument_offset(argument)
         } else {
-            wrapping_add(RETURN_ADDRESS_BYTES, wrapping_mul(slot, SPILL_SLOT_BYTES))
+            RETURN_ADDRESS_BYTES +% (slot *% SPILL_SLOT_BYTES)
         };
-        let offset = wrapping_add(size, incoming);
+        let offset = size +% incoming;
         let _ = locations.try_set(argument, Location::Spill(wrapping_u32(offset)));
     }
     Option::Some(Allocation {
-        locations: locations,
+        locations,
         frame_size: wrapping_u32(size),
-        saved_masks: saved_masks,
-        local_frame: local_frame,
-        save_frame: save_frame,
-        callee_save_frame: callee_save_frame,
-        callee_save_xmm_frame: callee_save_xmm_frame,
-        callee_save_mask: callee_save_mask
+        saved_masks,
+        local_frame,
+        save_frame,
+        callee_save_frame,
+        callee_save_xmm_frame,
+        callee_save_mask
     })
 }
 
@@ -2703,7 +2676,7 @@ fn emit_store_value(
 
 fn operation(in record: Record, destination: u8, source: u8) -> Instruction {
     let width = record.extra;
-    let count = wrapping_u8(record.right & wrapping_sub(width, 1));
+    let count = wrapping_u8(record.right & (width -% 1));
     match record.op {
         ADD | UNSIGNED_ADD_OVERFLOW | SIGNED_ADD_OVERFLOW =>
             Instruction::Binary(ADD_RM_R64, destination, source, width),
@@ -2828,7 +2801,7 @@ fn emit_frame_leave(
 
 fn call_register(index: u64, floating: bool) -> u8 {
     if floating {
-        wrapping_add(XMM0, wrapping_u8(index))
+        XMM0 +% wrapping_u8(index)
     } else {
         arg_register(index)
     }
@@ -2843,9 +2816,9 @@ fn call_destination(
     match registers {
         CallRegisters::SystemV(floating) => call_register(index, floating),
         CallRegisters::Windows => {
-            let argument = read_record(in words, wrapping_add(start, index));
+            let argument = read_record(in words, start +% index);
             if argument.extra != 0 {
-                wrapping_add(XMM0, wrapping_u8(index))
+                XMM0 +% wrapping_u8(index)
             } else {
                 win64_arg_register(index)
             }
@@ -2863,11 +2836,11 @@ fn protect_call_target(
     in registers: CallRegisters
 ) -> u8 {
     // Stack arguments have already used the scratch register for any reloads.
-    let home = assigned(in locations, target_value);
+    let home = assigned(in locations.as_slice(), target_value);
     let target = materialize(inout r#out, in home, THIRD_SCRATCH);
     for i in 0..register_arguments {
         if call_destination(in words, start, i, in registers) == target {
-            let input = assigned(in locations, call_argument(in words, start, i));
+            let input = assigned(in locations.as_slice(), call_argument(in words, start, i));
             if !in_register(in input, target) {
                 emit(inout r#out, in Instruction::Move(THIRD_SCRATCH, target));
                 return THIRD_SCRATCH;
@@ -2888,7 +2861,7 @@ fn move_call_arguments(
 ) {
     let mut homes = ChunkSeq::with_capacity[Location](arguments);
     for i in 0..arguments {
-        let home = assigned(in locations, call_argument(in words, start, i));
+        let home = assigned(in locations.as_slice(), call_argument(in words, start, i));
         homes.push(
             if in_register(in home, call_destination(in words, start, i, in registers)) {
                 Location::NoHome
@@ -2901,7 +2874,7 @@ fn move_call_arguments(
         let mut needed: u32 = 0;
         let mut first = arguments;
         for i in 0..arguments {
-            match assigned(in homes, i) {
+            match assigned(in homes.as_slice(), i) {
                 Location::NoHome => continue,
                 Location::Register(reg) => {
                     needed = needed | register_bit(reg);
@@ -2917,7 +2890,7 @@ fn move_call_arguments(
         }
         let mut ready = arguments;
         for i in first..arguments {
-            let home = assigned(in homes, i);
+            let home = assigned(in homes.as_slice(), i);
             match home {
                 Location::NoHome => continue,
                 _ => {},
@@ -2929,7 +2902,7 @@ fn move_call_arguments(
             }
         }
         if ready < arguments {
-            let home = assigned(in homes, ready);
+            let home = assigned(in homes.as_slice(), ready);
             move_return(
                 inout r#out,
                 in home,
@@ -2941,7 +2914,7 @@ fn move_call_arguments(
             // form register cycles. Preserve the displaced destination.
             let destination = call_destination(in words, start, first, in registers);
             let floating = is_xmm(destination);
-            let source = match assigned(in homes, first) {
+            let source = match assigned(in homes.as_slice(), first) {
                 Location::Register(reg) => reg,
                 _ => return,
             };
@@ -2958,8 +2931,8 @@ fn move_call_arguments(
                 source
             };
             let _ = homes.try_set(first, Location::NoHome);
-            for i in wrapping_add(first, 1)..arguments {
-                let home = assigned(in homes, i);
+            for i in (first +% 1)..arguments {
+                let home = assigned(in homes.as_slice(), i);
                 if !floating && in_register(in home, source) {
                     let _ = homes.try_set(i, Location::Register(destination));
                 } else if in_register(in home, destination) {
@@ -2979,8 +2952,8 @@ fn emit_tail_call(
     inout relocations: ChunkSeq[u64],
     inout cfi: ChunkSeq[u64]
 ) {
-    let start = wrapping_sub(index, record.right);
-    let gp = wrapping_sub(record.right, record.extra);
+    let start = index -% record.right;
+    let gp = record.right -% record.extra;
     move_call_arguments(
         inout output,
         in words,
@@ -2993,7 +2966,7 @@ fn emit_tail_call(
         inout output,
         in words,
         in allocation.locations,
-        wrapping_add(start, gp),
+        start +% gp,
         record.extra,
         in CallRegisters::SystemV(true)
     );
@@ -3093,7 +3066,7 @@ fn preserve_registers(
             if !restoring {
                 cfi_event(inout cfi, EVENT_SAVE, r#out.len(), widen_u64(reg), slot);
             }
-            slot = wrapping_add(slot, slot_bytes);
+            slot = slot +% slot_bytes;
         }
     }
 }
@@ -3126,17 +3099,17 @@ fn emit_win64_prologue(
         if (saved & register_bit(reg)) != 0 {
             let (slot, slot_index, width, opcode, register) = if is_xmm(reg) {
                 let slot = xmm_slot;
-                xmm_slot = wrapping_add(xmm_slot, VECTOR_SLOT_BYTES);
+                xmm_slot = xmm_slot +% VECTOR_SLOT_BYTES;
                 (
                     slot,
                     wrapping_shr_u64(slot, trailing_zeros_u64(VECTOR_SLOT_BYTES)),
                     VECTOR_BITS,
                     WIN64_UNWIND_SAVE_XMM128,
-                    wrapping_sub(reg, XMM0)
+                    reg -% XMM0
                 )
             } else {
                 let slot = gp_slot;
-                gp_slot = wrapping_add(gp_slot, SPILL_SLOT_BYTES);
+                gp_slot = gp_slot +% SPILL_SLOT_BYTES;
                 (slot, slot / SPILL_SLOT_BYTES, QWORD_BITS, WIN64_UNWIND_SAVE_NONVOL, reg)
             };
             emit(inout r#out, in Instruction::Store(reg, RSP, wrapping_u32(slot), width));
@@ -3155,13 +3128,13 @@ fn emit_win64_prologue(
     }
     let small = size <= WIN64_UNWIND_SMALL_LIMIT;
     // SAVE_NONVOL and a scaled ALLOC_LARGE each consume two 16-bit slots.
-    let nodes = wrapping_add(wrapping_mul(saves.len(), 2), if small { 1 } else { 2 });
+    let nodes = (saves.len() *% 2) +% (if small { 1 } else { 2 });
     unwind.push(WIN64_UNWIND_VERSION);
     unwind.push(wrapping_u8(r#out.len()));
     unwind.push(wrapping_u8(nodes));
     unwind.push(0);
     for i in 0..saves.len() {
-        let save = match saves.try_get(wrapping_sub(wrapping_sub(saves.len(), 1), i)) {
+        let save = match saves.try_get((saves.len() -% 1) -% i) {
             Option::Some(save) => save,
             Option::None => return false,
         };
@@ -3172,7 +3145,7 @@ fn emit_win64_prologue(
     unwind.push(stack_end);
     let frame_slots = size / SPILL_SLOT_BYTES;
     if small {
-        let slots_minus_one = wrapping_u8(wrapping_sub(frame_slots, 1));
+        let slots_minus_one = wrapping_u8(frame_slots -% 1);
         unwind.push(
             wrapping_shl_u8(slots_minus_one, WIN64_UNWIND_INFO_SHIFT) | WIN64_UNWIND_ALLOC_SMALL
         );
@@ -3190,8 +3163,8 @@ fn emit_fixed_arithmetic(
     in record: Record,
     in result: Location
 ) {
-    let left = assigned(in allocation.locations, record.left);
-    let right = assigned(in allocation.locations, record.right);
+    let left = assigned(in allocation.locations.as_slice(), record.left);
+    let right = assigned(in allocation.locations.as_slice(), record.right);
     let mut rhs = materialize(inout r#out, in right, THIRD_SCRATCH);
     if rhs == RAX || rhs == RDX {
         emit(inout r#out, in Instruction::Move(THIRD_SCRATCH, rhs));
@@ -3216,9 +3189,9 @@ fn emit_atomic_cas(
     in record: Record,
     in result: Location
 ) {
-    let address = assigned(in allocation.locations, record.left);
-    let new_value = assigned(in allocation.locations, record.extra);
-    let expected = assigned(in allocation.locations, record.right);
+    let address = assigned(in allocation.locations.as_slice(), record.left);
+    let new_value = assigned(in allocation.locations.as_slice(), record.extra);
+    let expected = assigned(in allocation.locations.as_slice(), record.right);
     let mut base = materialize(inout r#out, in address, THIRD_SCRATCH);
     if base == RAX {
         emit(inout r#out, in Instruction::Move(THIRD_SCRATCH, base));
@@ -3230,7 +3203,7 @@ fn emit_atomic_cas(
         replacement = RIGHT_SCRATCH;
     }
     move_return(inout r#out, in expected, RAX);
-    let width = wrapping_shl_u64(BYTE_BITS, wrapping_u32(wrapping_sub(record.op, ATOMIC_CAS_BYTE)));
+    let width = wrapping_shl_u64(BYTE_BITS, wrapping_u32(record.op -% ATOMIC_CAS_BYTE));
     emit(
         inout r#out,
         in Instruction::X86Atomic(AtomicMemory::CompareExchange, replacement, base, width)
@@ -3247,8 +3220,8 @@ fn emit_atomic_update(
     in record: Record,
     in result: Location
 ) {
-    let address = assigned(in allocation.locations, record.left);
-    let input = assigned(in allocation.locations, record.right);
+    let address = assigned(in allocation.locations.as_slice(), record.left);
+    let input = assigned(in allocation.locations.as_slice(), record.right);
     let mut base = materialize(inout r#out, in address, THIRD_SCRATCH);
     if base == RAX || base == RDX {
         emit(inout r#out, in Instruction::Move(THIRD_SCRATCH, base));
@@ -3280,7 +3253,7 @@ fn emit_call(
 ) -> Option[u64] {
     let indirect = indirect_call(record.extra);
     let fp_arguments = record.extra & ~INDIRECT_CALL;
-    let arguments = wrapping_sub(record.right, fp_arguments);
+    let arguments = record.right -% fp_arguments;
     let register_arguments = if arguments > ARGUMENTS {
         ARGUMENTS
     } else {
@@ -3289,9 +3262,9 @@ fn emit_call(
     // Stack arguments start at the current RSP before the call. Copy them
     // before the register moves can overwrite one of their sources.
     for i in register_arguments..arguments {
-        let home = assigned(in allocation.locations, call_argument(in words, start, i));
+        let home = assigned(in allocation.locations.as_slice(), call_argument(in words, start, i));
         let register = materialize(inout r#out, in home, THIRD_SCRATCH);
-        let offset = wrapping_mul(wrapping_sub(i, register_arguments), SPILL_SLOT_BYTES);
+        let offset = (i -% register_arguments) *% SPILL_SLOT_BYTES;
         emit(inout r#out, in Instruction::Store(register, RSP, wrapping_u32(offset), QWORD_BITS));
     }
     let target = if indirect {
@@ -3318,7 +3291,7 @@ fn emit_call(
         );
     }
     if fp_arguments != 0 {
-        let float_start = wrapping_add(start, arguments);
+        let float_start = start +% arguments;
         move_call_arguments(
             inout r#out,
             in words,
@@ -3372,15 +3345,15 @@ fn emit_win64_call(
         WIN64_ARGUMENTS
     };
     for i in registers..record.right {
-        let argument = read_record(in words, wrapping_add(start, i));
-        let home = assigned(in allocation.locations, argument.left);
+        let argument = read_record(in words, start +% i);
+        let home = assigned(in allocation.locations.as_slice(), argument.left);
         let (scratch, width) = if argument.extra == 0 {
             (THIRD_SCRATCH, QWORD_BITS)
         } else {
             (WIN64_XMM_RIGHT_SCRATCH, argument.extra)
         };
         let source = materialize_width(inout r#out, in home, scratch, width);
-        let offset = wrapping_u32(wrapping_mul(i, SPILL_SLOT_BYTES));
+        let offset = wrapping_u32(i *% SPILL_SLOT_BYTES);
         emit(inout r#out, in Instruction::Store(source, RSP, offset, width));
     }
     let indirect = indirect_call(record.extra);
@@ -3428,9 +3401,9 @@ fn emit_call_relocation(
     windows_abi: bool,
     inout relocations: ChunkSeq[u64]
 ) {
-    let start = wrapping_sub(index, record.right);
+    let start = index -% record.right;
     let high = if is_pair_call(record.op) {
-        assigned(in allocation.locations, wrapping_add(value, 1))
+        assigned(in allocation.locations.as_slice(), value +% 1)
     } else {
         Location::NoHome
     };
@@ -3448,7 +3421,7 @@ fn emit_call_relocation(
                 relocations.push(offset);
                 if record.left >= LIBCALL_TARGET_BASE {
                     relocations.push(PLT_LIBCALL);
-                    relocations.push(wrapping_sub(record.left, LIBCALL_TARGET_BASE));
+                    relocations.push(record.left -% LIBCALL_TARGET_BASE);
                 } else {
                     relocations.push(
                         if record.extra == WIN64_REFERENCE_CALL {
@@ -3469,7 +3442,7 @@ fn emit_call_relocation(
             relocations.push(offset);
             if record.left >= LIBCALL_TARGET_BASE {
                 relocations.push(PLT_LIBCALL);
-                relocations.push(wrapping_sub(record.left, LIBCALL_TARGET_BASE));
+                relocations.push(record.left -% LIBCALL_TARGET_BASE);
             } else {
                 relocations.push(PLT_CALL);
                 relocations.push(record.left);
@@ -3777,7 +3750,7 @@ fn emit_bit_mix(
     let width = record.extra;
     let instruction = match record.op {
         ROTATE_RIGHT => {
-            let amount = record.right & wrapping_sub(width, 1);
+            let amount = record.right & (width -% 1);
             if amount == 0 {
                 return;
             }
@@ -3918,16 +3891,16 @@ fn encode_block_pass(
     if words.len() < HEADER_WORDS {
         return ChunkSeq::new[u8]();
     }
-    let body_words = wrapping_sub(words.len(), HEADER_WORDS);
+    let body_words = words.len() -% HEADER_WORDS;
     let count = body_words / RECORD_WORDS;
     let argument_word = word_at(in words, ARGUMENT_COUNT);
     let windows_abi = (argument_word & WINDOWS_ABI) != 0;
     let arguments = argument_word & ~WINDOWS_ABI;
     let result = word_at(in words, RETURN_VALUE);
-    if wrapping_mul(count, RECORD_WORDS) != body_words
+    if (count *% RECORD_WORDS) != body_words
         || arguments > MAX_ARGUMENTS
         || (windows_abi && allow_relocations && !windows_frames)
-        || (result != NO_VALUE && result >= wrapping_add(arguments, count))
+        || (result != NO_VALUE && result >= (arguments +% count))
     {
         return ChunkSeq::new[u8]();
     }
@@ -3948,7 +3921,7 @@ fn encode_block_pass(
         if first.right != frame.slots.len() {
             return ChunkSeq::new[u8]();
         }
-        frame.home_slot = wrapping_sub(first.right, 1);
+        frame.home_slot = first.right -% 1;
         let home = frame.slots.try_get(frame.home_slot).unwrap_or(FrameSlot { offset: 0, size: 0 });
         let count = home.size / SPILL_SLOT_BYTES;
         // Windows keeps CFG homes on the stack until the encoder can save XMM homes.
@@ -3963,7 +3936,7 @@ fn encode_block_pass(
     let tail = if count == 0 {
         Record { op: CONSTANT, left: 0, right: 0, extra: 0 }
     } else {
-        read_record(in words, wrapping_sub(count, 1))
+        read_record(in words, count -% 1)
     };
     let second = if tail.op == RETURN_PAIR {
         tail.left
@@ -4023,7 +3996,7 @@ fn encode_block_pass(
     // In a vector frame the allocator reserves full-width caller-save
     // slots for live volatile XMM registers. Win64's nonvolatile XMM
     // registers are saved separately by the unwindable prologue.
-    if windows_abi && !windows_frames && (paired || frame.slots.len() != 0) {
+    if windows_abi && !windows_frames && (paired || !frame.slots.is_empty()) {
         return ChunkSeq::new[u8]();
     }
     if frame.floating
@@ -4041,7 +4014,7 @@ fn encode_block_pass(
     }
     if optimize {
         let folded = optimize_scalar_block(in words, in reads, arguments, count);
-        if folded.len() != 0 {
+        if !folded.is_empty() {
             let mut folded_relocations = ChunkSeq::new[u64]();
             let mut folded_unwind = ChunkSeq::new[u8]();
             let mut folded_cfi = ChunkSeq::new[u64]();
@@ -4054,7 +4027,7 @@ fn encode_block_pass(
                 inout folded_unwind,
                 inout folded_cfi
             );
-            if output.len() != 0 {
+            if !output.is_empty() {
                 relocations.extend(in folded_relocations.as_slice());
                 unwind.extend(in folded_unwind.as_slice());
                 cfi.extend(in folded_cfi.as_slice());
@@ -4130,10 +4103,10 @@ fn encode_block_pass(
     }
 
     for index in 0..count {
-        let value = wrapping_add(arguments, index);
+        let value = arguments +% index;
         let record = read_record(in words, index);
-        let result_live = last_read(in reads, value) != NEVER_READ;
-        match assigned(in allocation.locations, value) {
+        let result_live = last_read(in reads.as_slice(), value) != NEVER_READ;
+        match assigned(in allocation.locations.as_slice(), value) {
             Location::Rematerialized(_) => continue,
             _ => (),
         };
@@ -4163,7 +4136,7 @@ fn encode_block_pass(
             if record.left == 0 {
                 return ChunkSeq::new[u8]();
             }
-            let next = read_record(in words, wrapping_add(index, 1));
+            let next = read_record(in words, index +% 1);
             if next.op == BLOCK_LABEL && next.left == record.left {
                 continue;
             }
@@ -4172,39 +4145,37 @@ fn encode_block_pass(
             continue;
         }
         if record.op == BRANCH_TABLE {
-            let home = assigned(in allocation.locations, record.left);
+            let home = assigned(in allocation.locations.as_slice(), record.left);
             let source = materialize(inout output, in home, RIGHT_SCRATCH);
             if !emit_jump_table(inout output, source, wrapping_u32(record.right)) {
                 return ChunkSeq::new[u8]();
             }
             let base = output.len();
             for case in 0..record.right {
-                let target = read_record(in words, wrapping_add(wrapping_add(index, 1), case));
+                let target = read_record(in words, (index +% 1) +% case);
                 let offset = emit_jump_table_entry(inout output);
-                table_fixups.push(TableFixup { target: target.left, offset: offset, base: base });
+                table_fixups.push(TableFixup { target: target.left, offset, base });
             }
             let offset = emit_jump_table_entry(inout output);
-            table_fixups.push(TableFixup { target: record.extra, offset: offset, base: base });
+            table_fixups.push(TableFixup { target: record.extra, offset, base });
             continue;
         }
-        if (is_comparison(record.op) || record.op == OVERFLOW_FLAG)
-            && wrapping_add(index, 1) < count
-        {
-            let next = read_record(in words, wrapping_add(index, 1));
+        if (is_comparison(record.op) || record.op == OVERFLOW_FLAG) && (index +% 1) < count {
+            let next = read_record(in words, index +% 1);
             if flags_feed_branch(in reads, value, in next)
                 || (record.op == OVERFLOW_FLAG
                     && consumes_carry(next.op)
                     && next.extra == value
-                    && last_read(in reads, value) == wrapping_add(value, 1))
+                    && last_read(in reads.as_slice(), value) == (value +% 1))
             {
                 continue;
             }
         }
         if is_conditional_branch(record.op) {
             let comparison = if index != 0 {
-                let previous = read_record(in words, wrapping_sub(index, 1));
+                let previous = read_record(in words, index -% 1);
                 if (is_comparison(previous.op) || previous.op == OVERFLOW_FLAG)
-                    && flags_feed_branch(in reads, wrapping_sub(value, 1), in record)
+                    && flags_feed_branch(in reads, value -% 1, in record)
                 {
                     Option::Some(previous)
                 } else {
@@ -4216,10 +4187,7 @@ fn encode_block_pass(
             let instruction = match comparison {
                 Option::Some(compare) => {
                     if compare.op == OVERFLOW_FLAG {
-                        let arithmetic = read_record(
-                            in words,
-                            wrapping_sub(index, CHECKED_ARITHMETIC_RECORDS)
-                        );
+                        let arithmetic = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
                         // Result moves and fixed-register restores preserve the flags.
                         Instruction::BranchWithFlags(
                             overflow_condition(arithmetic.op) ^ INVERT_CONDITION
@@ -4228,7 +4196,7 @@ fn encode_block_pass(
                         // The branch skips the true arm when the comparison is false.
                         let cc = condition_code(compare.extra) ^ INVERT_CONDITION;
                         let width = comparison_width(compare.op);
-                        let home = assigned(in allocation.locations, compare.left);
+                        let home = assigned(in allocation.locations.as_slice(), compare.left);
                         let lhs = materialize(inout output, in home, LEFT_SCRATCH);
                         if is_immediate_comparison(compare.op) {
                             Instruction::BranchCompareImmediate(
@@ -4238,14 +4206,14 @@ fn encode_block_pass(
                                 width
                             )
                         } else {
-                            let home = assigned(in allocation.locations, compare.right);
+                            let home = assigned(in allocation.locations.as_slice(), compare.right);
                             let rhs = materialize(inout output, in home, RIGHT_SCRATCH);
                             Instruction::BranchCompare(lhs, rhs, cc, width)
                         }
                     }
                 },
                 Option::None => {
-                    let home = assigned(in allocation.locations, record.left);
+                    let home = assigned(in allocation.locations.as_slice(), record.left);
                     Instruction::BranchZero(materialize(inout output, in home, LEFT_SCRATCH))
                 },
             };
@@ -4266,7 +4234,7 @@ fn encode_block_pass(
             } else {
                 let _ = branch_ends.try_set(branch_depth, output.len());
             }
-            branch_depth = wrapping_add(branch_depth, 1);
+            branch_depth = branch_depth +% 1;
             continue;
         }
         if record.op == TAIL_CALL {
@@ -4287,7 +4255,7 @@ fn encode_block_pass(
                 Option::Some(saved) => saved,
                 Option::None => return ChunkSeq::new[u8](),
             };
-            let home = assigned(in allocation.locations, value);
+            let home = assigned(in allocation.locations.as_slice(), value);
             let slot_bytes = if frame.vectors {
                 VECTOR_SLOT_BYTES
             } else {
@@ -4328,7 +4296,7 @@ fn encode_block_pass(
                 true,
                 inout ignored_events
             );
-            clobber_index = wrapping_add(clobber_index, 1);
+            clobber_index = clobber_index +% 1;
             continue;
         }
         if record.op == TRAP {
@@ -4343,9 +4311,9 @@ fn encode_block_pass(
             if record.left == TRAP_VALUE {
                 emit(inout output, in Instruction::Trap);
             } else {
-                let low = assigned(in allocation.locations, record.left);
+                let low = assigned(in allocation.locations.as_slice(), record.left);
                 let high = if paired {
-                    assigned(in allocation.locations, record.right)
+                    assigned(in allocation.locations.as_slice(), record.right)
                 } else {
                     Location::NoHome
                 };
@@ -4354,7 +4322,7 @@ fn encode_block_pass(
             if record.op == BLOCK_RETURN {
                 continue;
             }
-            branch_depth = wrapping_sub(branch_depth, 1);
+            branch_depth = branch_depth -% 1;
             let offset = branch_ends.try_get(branch_depth).unwrap_or(0);
             if !patch_forward_branch(inout output, offset) {
                 return ChunkSeq::new[u8]();
@@ -4362,8 +4330,8 @@ fn encode_block_pass(
             continue;
         }
         if is_store(record.op) {
-            let address = assigned(in allocation.locations, record.left);
-            let source = assigned(in allocation.locations, record.right);
+            let address = assigned(in allocation.locations.as_slice(), record.left);
+            let source = assigned(in allocation.locations.as_slice(), record.right);
             let base = materialize(inout output, in address, LEFT_SCRATCH);
             let scratch = if float_right(record.op) {
                 XMM_RIGHT_SCRATCH
@@ -4381,7 +4349,7 @@ fn encode_block_pass(
             continue;
         }
         if is_stack_store(record.op) {
-            let source = assigned(in allocation.locations, record.left);
+            let source = assigned(in allocation.locations.as_slice(), record.left);
             let promoted = promoted_home(in frame, in record);
             if promoted != UNASSIGNED {
                 move_return(inout output, in source, promoted);
@@ -4414,7 +4382,7 @@ fn encode_block_pass(
             QWORD_BITS
         };
         let left = if reads_left(in record) {
-            let location = assigned(in allocation.locations, record.left);
+            let location = assigned(in allocation.locations.as_slice(), record.left);
             materialize_width(
                 inout output,
                 in location,
@@ -4433,7 +4401,7 @@ fn encode_block_pass(
             continue;
         }
         let right = if has_right {
-            let location = assigned(in allocation.locations, record.right);
+            let location = assigned(in allocation.locations.as_slice(), record.right);
             let scratch = if record.op == FLOAT_SELECT {
                 XMM_LEFT_SCRATCH
             } else if float_right(record.op) {
@@ -4453,7 +4421,7 @@ fn encode_block_pass(
         let conditional = record.op == SELECT || record.op == FLOAT_SELECT;
         let fma = is_fused_float(record.op);
         let third = if conditional || fma {
-            let location = assigned(in allocation.locations, record.extra);
+            let location = assigned(in allocation.locations.as_slice(), record.extra);
             materialize_width(
                 inout output,
                 in location,
@@ -4473,7 +4441,7 @@ fn encode_block_pass(
         } else {
             UNASSIGNED
         };
-        let home = assigned(in allocation.locations, value);
+        let home = assigned(in allocation.locations.as_slice(), value);
         if is_atomic_rmw(record.op) {
             emit_atomic(inout output, in record, in home, left, right, result_live);
             continue;
@@ -4495,10 +4463,7 @@ fn encode_block_pass(
                 in Instruction::Load(
                     destination,
                     RSP,
-                    wrapping_add(
-                        frame_size,
-                        wrapping_u32(win64_stack_argument_offset(record.left))
-                    ),
+                    frame_size +% wrapping_u32(win64_stack_argument_offset(record.left)),
                     record.extra
                 )
             );
@@ -4583,7 +4548,7 @@ fn encode_block_pass(
             };
             emit(inout output, in instruction);
         } else if record.op == OVERFLOW_FLAG {
-            let arithmetic = read_record(in words, wrapping_sub(index, 1));
+            let arithmetic = read_record(in words, index -% 1);
             emit(
                 inout output,
                 in Instruction::SetCondition(destination, overflow_condition(arithmetic.op))
@@ -4651,9 +4616,9 @@ fn encode_block_pass(
         }
         return output;
     }
-    let low = assigned(in allocation.locations, result);
+    let low = assigned(in allocation.locations.as_slice(), result);
     let high = if paired {
-        assigned(in allocation.locations, second)
+        assigned(in allocation.locations.as_slice(), second)
     } else {
         Location::NoHome
     };

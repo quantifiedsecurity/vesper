@@ -1,4 +1,5 @@
 //! Transfers between native values and their packed word-cell layout.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/native-backend::scalar::{CONSTANT, FLOAT_LOAD, LOAD, NO_VALUE};
 use @vesper/place-ir::{InstRow, Op};
@@ -30,14 +31,14 @@ pub fn store_fields(in fields: ChunkSeq[u64], address: u64, block: u64, inout m:
         if value == NO_VALUE {
             return false;
         }
-        m.store_addressed(address, value, kind, wrapping_mul(index, HOME_BYTES));
+        m.store_addressed(address, value, kind, index *% HOME_BYTES);
     }
     true
 }
 
 pub fn load_product(in low: L, arg: u64, address: u64, block: u64, inout m: Function) -> bool {
-    let mut fields = ChunkSeq::new[u64]();
-    if !product_cells(in low, arg, in m, inout fields) {
+    let mut fields = take_vector[u64](inout m.work.words);
+    if !product_cells(in low, arg, inout m, inout fields) {
         return false;
     }
     for i in 0..fields.len() {
@@ -45,19 +46,32 @@ pub fn load_product(in low: L, arg: u64, address: u64, block: u64, inout m: Func
         let kind = m.value_kind(field);
         if field != NO_VALUE && kind != ScalarKind::Unit {
             let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
-            let value = m.record(op, address, wrapping_mul(i, HOME_BYTES), abi_width(kind));
+            let value = m.record(op, address, i *% HOME_BYTES, abi_width(kind));
             if !m.define(field, block, value) {
                 return false;
             }
         }
     }
+    return_vector(inout m.work.words, sink fields);
     true
 }
 
 // The native result buffer is a sequence of word cells. Struct fields use
 // declaration order even when initializers appeared in a different order.
-pub fn product_cells(in low: L, root: u64, in m: Function, inout fields: ChunkSeq[u64]) -> bool {
-    let mut pending = ChunkSeq::new[u64]();
+pub fn product_cells(in low: L, root: u64, inout m: Function, inout fields: ChunkSeq[u64]) -> bool {
+    let mut pending = take_vector[u64](inout m.work.words);
+    let ok = collect_cells(in low, root, in m, inout fields, inout pending);
+    return_vector(inout m.work.words, sink pending);
+    ok
+}
+
+fn collect_cells(
+    in low: L,
+    root: u64,
+    in m: Function,
+    inout fields: ChunkSeq[u64],
+    inout pending: ChunkSeq[u64]
+) -> bool {
     pending.push(root);
     loop {
         let value = match pending.pop() {
@@ -82,7 +96,7 @@ pub fn product_cells(in low: L, root: u64, in m: Function, inout fields: ChunkSe
             fields.push(NO_VALUE);
         }
         for i in 0..count {
-            let member = product_field(in low, product, wrapping_sub(count, inc(i)), in m);
+            let member = product_field(in low, product, count -% inc(i), in m);
             if member == NO_VALUE {
                 return false;
             }
@@ -96,9 +110,7 @@ pub fn product_cells(in low: L, root: u64, in m: Function, inout fields: ChunkSe
 
 pub fn struct_member(in low: L, inst: InstRow, name: u32) -> u64 {
     let count = low.program.op(add(inst.a, DATA_FIELD_COUNT));
-    if inst.op != Op::Data
-        || inst.n != add(DATA_HEADER_WORDS, wrapping_mul(count, DATA_FIELD_WORDS))
-    {
+    if inst.op != Op::Data || inst.n != add(DATA_HEADER_WORDS, count *% DATA_FIELD_WORDS) {
         return NO_VALUE;
     }
     let mut at = add(inst.a, DATA_HEADER_WORDS);
@@ -118,7 +130,7 @@ pub fn supported_struct(in low: L, inst: InstRow, in m: Function) -> bool {
     let count = w(variant.fc);
     if n32(low.program.op(inst.a)) != adt.name
         || low.program.op(add(inst.a, DATA_FIELD_COUNT)) != count
-        || inst.n != add(DATA_HEADER_WORDS, wrapping_mul(count, DATA_FIELD_WORDS))
+        || inst.n != add(DATA_HEADER_WORDS, count *% DATA_FIELD_WORDS)
     {
         return false;
     }
@@ -140,7 +152,7 @@ pub fn enum_data_variant(in low: L, inst: InstRow, in m: Function) -> Option[Enu
     };
     let count = w(shape.variant.fc);
     if low.program.op(add(inst.a, DATA_FIELD_COUNT)) != count
-        || inst.n != add(DATA_HEADER_WORDS, wrapping_mul(count, DATA_FIELD_WORDS))
+        || inst.n != add(DATA_HEADER_WORDS, count *% DATA_FIELD_WORDS)
     {
         return Option::None;
     }

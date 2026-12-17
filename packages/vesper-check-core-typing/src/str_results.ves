@@ -9,7 +9,7 @@
 // written by @vesper/check-regions-seqs (`strings_check_world`), in its
 // order beside the signature rules.
 
-use @vesper/check-data::util::{n32, w};
+use @vesper/check-data::util::{n32, w, work_vectors, take_vector, return_vector};
 use self::exprs::{Ck, Ex, fn_index, match_guard};
 use self::methods::{is_str};
 use self::opfacts::{arm_at, children, function_body};
@@ -74,7 +74,7 @@ fn static_tail(in ck: Ck, e: u32, name: u32, inout r#out: StrResults) {
     if ex.kind == E_STRING || ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE {
         return;
     }
-    r#out.rows.push(StrResult { name: name, start: ex.start, end: ex.end });
+    r#out.rows.push(StrResult { name, start: ex.start, end: ex.end });
 }
 
 // The arms of a `match` in `static_tail`. Or-pattern alternatives share
@@ -108,10 +108,15 @@ fn str_call(in ck: Ck, ex: Ex) -> bool {
 
 // `strings::returns`: the value of every `return` in `body` outside a
 // closure, in the order of a preorder walk, through `static_tail`.
-fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
-    let mut pending = ChunkSeq::new[u32]();
+fn returns(
+    in ck: Ck,
+    body: u32,
+    name: u32,
+    inout r#out: StrResults,
+    inout pending: ChunkSeq[u32],
+    inout kids: ChunkSeq[u32]
+) {
     pending.push(body);
-    let mut kids = ChunkSeq::new[u32]();
     loop {
         let id = match pending.pop() {
             Option::Some(id) => id,
@@ -136,7 +141,7 @@ fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
             if i == 0 {
                 break;
             }
-            i = wrapping_sub(i, 1);
+            i = i -% 1;
             match kids.try_get(i) {
                 Option::Some(kid) => pending.push(kid),
                 Option::None => {},
@@ -148,6 +153,7 @@ fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
 // `strings::static_result` over every function whose result is `Str` (an
 // effect operation has no body).
 pub fn str_results(in ck: Ck) -> StrResults {
+    let mut work = work_vectors();
     let mut r#out = StrResults { rows: ChunkSeq::new[StrResult](), unknown: false };
     for i in 0..ck.fns.len() {
         let sig = ck.fsig(n32(i));
@@ -160,7 +166,11 @@ pub fn str_results(in ck: Ck) -> StrResults {
             return r#out;
         }
         static_tail(in ck, body, sig.name, inout r#out);
-        returns(in ck, body, sig.name, inout r#out);
+        let mut pending = take_vector[u32](inout work.ids);
+        let mut kids = take_vector[u32](inout work.ids);
+        returns(in ck, body, sig.name, inout r#out, inout pending, inout kids);
+        return_vector[u32](inout work.ids, sink pending);
+        return_vector[u32](inout work.ids, sink kids);
         if r#out.unknown {
             return r#out;
         }

@@ -157,11 +157,11 @@ pub struct R {
     buf: String
 }
 
-fn u64_at(in seq: ChunkSeq[u64], i: u64) -> u64 {
+fn u64_at(in seq: Slice[u64], i: u64) -> u64 {
     seq.try_get(i).unwrap_or(0)
 }
 
-fn u8_at(in seq: ChunkSeq[u8], i: u64) -> u8 {
+fn u8_at(in seq: Slice[u8], i: u64) -> u8 {
     seq.try_get(i).unwrap_or(0)
 }
 
@@ -186,16 +186,16 @@ fn r_new(
 ) -> R {
     let mut rows_copy = ChunkSeq::with_capacity[u64](len_rows.len());
     for i in 0..len_rows.len() {
-        rows_copy.push(u64_at(in len_rows, i));
+        rows_copy.push(u64_at(in len_rows.as_slice(), i));
     }
     let mut lens_copy = ChunkSeq::with_capacity[u64](lens.len());
     for i in 0..lens.len() {
-        lens_copy.push(u64_at(in lens, i));
+        lens_copy.push(u64_at(in lens.as_slice(), i));
     }
     R {
-        state: state,
-        ast: ast,
-        pass2: pass2,
+        state,
+        ast,
+        pass2,
         len_rows: rows_copy,
         lens: lens_copy,
         has_err: false,
@@ -220,7 +220,7 @@ fn r_new(
 // ---------------------------------------------------------------- symbols
 
 // The bytes of AST symbol `sym`, into `r.bytes`.
-fn load_bytes(inout r: R, sym: u32) {
+fn load_bytes(inout r.{bytes, ast.names}: R, sym: u32) {
     r.bytes.truncate(0);
     if sym == NONE {
         return;
@@ -243,24 +243,24 @@ fn sym_is(in r: R, sym: u32, in text: Str) -> bool {
 }
 
 // Appends AST symbol `sym` to the output text of `r.s`.
-fn put_sym(inout r: R, sym: u32) {
+fn put_sym(inout r.{ast.names, bytes, r#state.r#out}: R, sym: u32) {
     load_bytes(inout r, sym);
     for i in 0..r.bytes.len() {
-        r.state.r#out.push(u8_at(in r.bytes, i));
+        r.state.r#out.push(u8_at(in r.bytes.as_slice(), i));
     }
 }
 
 // Appends S symbol `sym` to `r.buf`.
-fn buf_name(inout r: R, sym: u32) {
+fn buf_name(inout r.{buf, state}: R, sym: u32) {
     let lo = r.state.start(sym);
     let hi = r.state.end(sym);
     for i in lo..hi {
-        r.buf.push_char(wrapping_u32(widen_u64(u8_at(in r.state.text, i))));
+        r.buf.push_char(wrapping_u32(widen_u64(u8_at(in r.state.text.as_slice(), i))));
     }
 }
 
 // The AST symbol of `r.buf`, which it then clears.
-fn intern_buf(inout r: R) -> u32 {
+fn intern_buf(inout r.{ast.names, buf}: R) -> u32 {
     let sym = r.ast.names.intern(in r.buf).id();
     r.buf = String::new();
     sym
@@ -268,18 +268,18 @@ fn intern_buf(inout r: R) -> u32 {
 
 // Whether AST symbol `sym` names a generated extern-type handle
 // (`Generated::is_handle`).
-fn is_handle(inout r: R, sym: u32) -> bool {
+fn is_handle(inout r.{ast.names, bytes, handle_of, r#state}: R, sym: u32) -> bool {
     if sym == NONE {
         return false;
     }
     let index = w(sym);
     if index < r.handle_of.len() {
-        let cached = u8_at(in r.handle_of, index);
+        let cached = u8_at(in r.handle_of.as_slice(), index);
         if cached != 0 {
             return cached == 2;
         }
     } else {
-        r.handle_of.resize(wrapping_add(index, 1), 0);
+        r.handle_of.resize(index +% 1, 0);
     }
     load_bytes(inout r, sym);
     let mut yes = false;
@@ -295,31 +295,31 @@ fn is_handle(inout r: R, sym: u32) -> bool {
 // `Rewriter::foreign_path`: the library row and the byte offset of the
 // symbol after the first `::` of name `name`, or NONE64 when the part before
 // it is not an imported library.
-fn foreign_path(inout r: R, name: u32) -> (u64, u64) {
+fn foreign_path(inout r.{ast.names, bytes, path_of, r#state}: R, name: u32) -> (u64, u64) {
     if name == NONE {
         return (NONE64, 0);
     }
     let index = w(name);
     if index < r.path_of.len() {
-        let cached = u64_at(in r.path_of, index);
+        let cached = u64_at(in r.path_of.as_slice(), index);
         if cached == 1 {
             return (NONE64, 0);
         }
         if cached != 0 {
-            return (wrapping_sub(cached & 4294967295, 2), cached >> 32);
+            return ((cached & 4294967295) -% 2, cached >> 32);
         }
     } else {
-        r.path_of.resize(wrapping_add(index, 1), 0);
+        r.path_of.resize(index +% 1, 0);
     }
     load_bytes(inout r, name);
     let n = r.bytes.len();
     let mut at = NONE64;
     for i in 1..n {
         if at == NONE64
-            && u8_at(in r.bytes, wrapping_sub(i, 1)) == 58
-            && u8_at(in r.bytes, i) == 58
+            && u8_at(in r.bytes.as_slice(), i -% 1) == 58
+            && u8_at(in r.bytes.as_slice(), i) == 58
         {
-            at = wrapping_sub(i, 1);
+            at = i -% 1;
         }
     }
     let mut lib = NONE64;
@@ -334,13 +334,13 @@ fn foreign_path(inout r: R, name: u32) -> (u64, u64) {
         let ok = r.path_of.try_set(index, 1);
         return (NONE64, 0);
     }
-    let sym = wrapping_add(at, 2);
-    let ok = r.path_of.try_set(index, wrapping_add(lib, 2) | (sym << 32));
+    let sym = at +% 2;
+    let ok = r.path_of.try_set(index, (lib +% 2) | (sym << 32));
     (lib, sym)
 }
 
 // Whether AST symbol `sym` names an imported library.
-fn is_library(inout r: R, sym: u32) -> bool {
+fn is_library(inout r.{ast.names, bytes, r#state}: R, sym: u32) -> bool {
     load_bytes(inout r, sym);
     for li in 0..r.state.libs.len() {
         if r.state.spells(r.state.lib(li).name, in r.bytes[0..r.bytes.len()]) {
@@ -354,7 +354,7 @@ fn is_library(inout r: R, sym: u32) -> bool {
 
 // Records an error at `start..end`. The first error by span wins, and of
 // equal spans the first one raised (`finish`'s stable sort).
-fn raise(inout r: R, kind: u8, msg: u32, start: u32, end: u32) {
+fn raise(inout r.{err, has_err}: R, kind: u8, msg: u32, start: u32, end: u32) {
     let span_start = w(start);
     let span_end = w(end);
     if r.has_err
@@ -363,15 +363,21 @@ fn raise(inout r: R, kind: u8, msg: u32, start: u32, end: u32) {
         return;
     }
     r.has_err = true;
-    r.err = Err { kind: kind, msg: msg, has_span: true, start: span_start, end: span_end };
+    r.err = Err { kind, msg, has_span: true, start: span_start, end: span_end };
 }
 
 // The S symbol of the output text from `mark`, which it then drops.
-fn message(inout r: R, mark: u64) -> u32 {
+fn message(inout r.{r#state}: R, mark: u64) -> u32 {
     r.state.intern_tail(mark)
 }
 
-fn handle_misuse(inout r: R, name: u32, in what: Str, start: u32, end: u32) {
+fn handle_misuse(
+    inout r.{ast.names, bytes, err, has_err, r#state}: R,
+    name: u32,
+    in what: Str,
+    start: u32,
+    end: u32
+) {
     let mark = r.state.r#out.len();
     r.state.put(in "extern type ");
     put_sym(inout r, name);
@@ -594,7 +600,7 @@ fn effects(inout r: R, row_id: u32, start: u32, end: u32) {
         let name = intern_buf(inout r);
         let ok2 = r.ast.effect_nodes.set(
             idx_from_raw[EffectNode](effect_id),
-            EffectNode { label: effect.label, name: name, args: 0 }
+            EffectNode { label: effect.label, name, args: 0 }
         );
     }
 }
@@ -622,7 +628,7 @@ fn ty(inout r: R, type_id: u32, start: u32, end: u32) {
     } else if node.kind == T_FUNCTION {
         let param_count = list_len(in r.ast, node.a) >> 1;
         for i in 0..param_count {
-            ty(inout r, list_at(in r.ast, node.a, wrapping_add(i << 1, 1)), start, end);
+            ty(inout r, list_at(in r.ast, node.a, (i << 1) +% 1), start, end);
         }
         ty(inout r, node.b, start, end);
         effects(inout r, node.c, start, end);
@@ -729,7 +735,7 @@ fn expr(inout r: R, expr_id: u32) {
         }
         let pair_count = list_len(in r.ast, node.b) >> 1;
         for i in 0..pair_count {
-            expr(inout r, list_at(in r.ast, node.b, wrapping_add(i << 1, 1)));
+            expr(inout r, list_at(in r.ast, node.b, (i << 1) +% 1));
         }
     } else if expr_kind == E_BLOCK {
         for i in 0..list_len(in r.ast, node.a) {
@@ -765,7 +771,7 @@ fn expr(inout r: R, expr_id: u32) {
         let pair_count = list_len(in r.ast, node.b) >> 1;
         for i in 0..pair_count {
             pattern(inout r, list_at(in r.ast, node.b, i << 1));
-            expr(inout r, list_at(in r.ast, node.b, wrapping_add(i << 1, 1)));
+            expr(inout r, list_at(in r.ast, node.b, (i << 1) +% 1));
         }
     } else if expr_kind == E_FOR {
         pattern(inout r, node.a);
@@ -860,7 +866,7 @@ fn pattern(inout r: R, pat_id: u32) {
         }
         let pair_count = list_len(in r.ast, node.b) >> 1;
         for i in 0..pair_count {
-            pattern(inout r, list_at(in r.ast, node.b, wrapping_add(i << 1, 1)));
+            pattern(inout r, list_at(in r.ast, node.b, (i << 1) +% 1));
         }
     } else if node.kind == P_TUPLE {
         for i in 0..list_len(in r.ast, node.a) {
@@ -873,12 +879,12 @@ fn pattern(inout r: R, pat_id: u32) {
 
 // The constant row of library `lib` whose symbol is `sym`'s bytes from `at`,
 // or NONE64.
-fn const_row(inout r: R, lib: u64, at: u64, sym: u32) -> u64 {
+fn const_row(inout r.{ast.names, bytes, r#state}: R, lib: u64, at: u64, sym: u32) -> u64 {
     load_bytes(inout r, sym);
     let lib_row = r.state.lib(lib);
     let n = r.bytes.len();
     for i in 0..lib_row.const_count {
-        let ci = wrapping_add(lib_row.const_start, i);
+        let ci = lib_row.const_start +% i;
         if r.state.spells(r.state.const_row(ci).name, in r.bytes[at..n]) {
             return ci;
         }
@@ -886,7 +892,7 @@ fn const_row(inout r: R, lib: u64, at: u64, sym: u32) -> u64 {
     NONE64
 }
 
-fn const_fn_sym(inout r: R, lib: u64, cname: u32) -> u32 {
+fn const_fn_sym(inout r.{ast.names, buf, r#state}: R, lib: u64, cname: u32) -> u32 {
     r.buf.push_str(in "const$FfiConst$");
     let lib_name = r.state.lib(lib).name;
     buf_name(inout r, lib_name);
@@ -897,11 +903,11 @@ fn const_fn_sym(inout r: R, lib: u64, cname: u32) -> u32 {
 
 // The function row of library `lib` whose symbol is `r.bytes[at..]`, or
 // NONE64 (`LibraryDescriptor::function`).
-fn function_row(inout r: R, lib: u64, at: u64) -> u64 {
+fn function_row(in r: R, lib: u64, at: u64) -> u64 {
     let lib_row = r.state.lib(lib);
     let n = r.bytes.len();
     for i in 0..lib_row.fun_count {
-        let fi = wrapping_add(lib_row.fun_start, i);
+        let fi = lib_row.fun_start +% i;
         if r.state.spells(r.state.fun(fi).sym, in r.bytes[at..n]) {
             return fi;
         }
@@ -914,8 +920,8 @@ fn arity_row(in r: R, start: u32, end: u32) -> u64 {
     let n = r.len_rows.len() >> 2;
     for i in 0..n {
         let row = i << 2;
-        if u64_at(in r.len_rows, row) == w(start)
-            && u64_at(in r.len_rows, wrapping_add(row, 1)) == w(end)
+        if u64_at(in r.len_rows.as_slice(), row) == w(start)
+            && u64_at(in r.len_rows.as_slice(), row +% 1) == w(end)
         {
             return row;
         }
@@ -929,7 +935,7 @@ fn same_vector(in r: R, a: u64, n: u64, b: u64, m: u64) -> bool {
         return false;
     }
     for i in 0..n {
-        if u64_at(in r.lens, wrapping_add(a, i)) != u64_at(in r.inst_lens, wrapping_add(b, i)) {
+        if u64_at(in r.lens.as_slice(), a +% i) != u64_at(in r.inst_lens.as_slice(), b +% i) {
             return false;
         }
     }
@@ -941,14 +947,14 @@ fn use_vector(inout r: R, lib: u64, fi: u64, a: u64, n: u64) {
     let inst_count = r.insts.len() >> 2;
     for i in 0..inst_count {
         let row = i << 2;
-        if u64_at(in r.insts, row) == lib
-            && u64_at(in r.insts, wrapping_add(row, 1)) == fi
+        if u64_at(in r.insts.as_slice(), row) == lib
+            && u64_at(in r.insts.as_slice(), row +% 1) == fi
             && same_vector(
                 in r,
                 a,
                 n,
-                u64_at(in r.insts, wrapping_add(row, 2)),
-                u64_at(in r.insts, wrapping_add(row, 3))
+                u64_at(in r.insts.as_slice(), row +% 2),
+                u64_at(in r.insts.as_slice(), row +% 3)
             )
         {
             return;
@@ -959,7 +965,7 @@ fn use_vector(inout r: R, lib: u64, fi: u64, a: u64, n: u64) {
     r.insts.push(r.inst_lens.len());
     r.insts.push(n);
     for i in 0..n {
-        r.inst_lens.push(u64_at(in r.lens, wrapping_add(a, i)));
+        r.inst_lens.push(u64_at(in r.lens.as_slice(), a +% i));
     }
 }
 
@@ -976,7 +982,7 @@ fn call(
     expr_id: u32
 ) -> u32 {
     load_bytes(inout r, sym);
-    let fi = function_row(inout r, lib, at);
+    let fi = function_row(in r, lib, at);
     let lib_row = r.state.lib(lib);
     if fi == NONE64 {
         let mark = r.state.r#out.len();
@@ -984,7 +990,7 @@ fn call(
         r.state.put_name(lib_row.name);
         r.state.put(in "' declares no function '");
         for i in at..r.bytes.len() {
-            r.state.r#out.push(u8_at(in r.bytes, i));
+            r.state.r#out.push(u8_at(in r.bytes.as_slice(), i));
         }
         r.state.put(in "'");
         let msg = message(inout r, mark);
@@ -1008,7 +1014,7 @@ fn call(
         r.direct_calls.push(expr_id);
     }
     for j in 0..func.param_count {
-        let p = wrapping_add(func.param_start, j);
+        let p = func.param_start +% j;
         if r.state.par(p).tag == P_FUNCTION && j < list_len(in r.ast, args) {
             let ai = list_at(in r.ast, args, j);
             if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](ai)) {
@@ -1029,7 +1035,7 @@ fn call(
             let head = r.sites.len();
             let mut count: u64 = 0;
             for j in 0..shape.param_count {
-                let shape_param = r.state.sp(wrapping_add(shape.param_start, j));
+                let shape_param = r.state.sp(shape.param_start +% j);
                 if !shape_param.slice {
                     continue;
                 }
@@ -1038,7 +1044,7 @@ fn call(
                     r.sites.push(w(end));
                     r.sites.push(0);
                 }
-                count = wrapping_add(count, 1);
+                count = count +% 1;
                 let arg = match r.ast.args.get(idx_from_raw[ArgNode](list_at(in r.ast, args, j))) {
                     Option::Some(v) => v,
                     Option::None =>
@@ -1052,7 +1058,7 @@ fn call(
                 r.sites.push(if shape_param.in_place { 1 } else { 0 });
             }
             if count > 0 {
-                let ok = r.sites.try_set(wrapping_add(head, 2), count);
+                let ok = r.sites.try_set(head +% 2, count);
             }
         }
         buf_name(inout r, func.sym);
@@ -1062,8 +1068,8 @@ fn call(
     let mut len_start: u64 = 0;
     let mut len_count: u64 = 0;
     if row != NONE64 {
-        len_start = u64_at(in r.len_rows, wrapping_add(row, 2));
-        len_count = u64_at(in r.len_rows, wrapping_add(row, 3));
+        len_start = u64_at(in r.len_rows.as_slice(), row +% 2);
+        len_count = u64_at(in r.len_rows.as_slice(), row +% 3);
     }
     if len_count != slice_count(in r.state, shape) {
         // Arity mismatch: the checker reports it against the base op.
@@ -1078,7 +1084,7 @@ fn call(
     r.calls.push(r.call_lens.len());
     r.calls.push(len_count);
     for i in 0..len_count {
-        r.call_lens.push(u64_at(in r.lens, wrapping_add(len_start, i)));
+        r.call_lens.push(u64_at(in r.lens.as_slice(), len_start +% i));
     }
     use_vector(inout r, lib, fi, len_start, len_count);
     let mark = r.state.r#out.len();
@@ -1090,7 +1096,7 @@ fn call(
 
 // ---------------------------------------------------------------- output
 
-fn put_kind(inout state: S, kind: u8) {
+fn put_kind(inout state.{r#out}: S, kind: u8) {
     if kind == K_DUPLICATE {
         state.put(in "DuplicateLibrary");
     } else if kind == K_COLLISION {
@@ -1149,7 +1155,7 @@ fn put_lengths(inout state: S, in lens: ChunkSeq[u64], len_start: u64, len_count
         if i > 0 {
             state.put(in ",");
         }
-        let len = u64_at(in lens, wrapping_add(len_start, i));
+        let len = u64_at(in lens.as_slice(), len_start +% i);
         if len == NONE64 {
             state.put(in "s");
         } else {
@@ -1159,7 +1165,7 @@ fn put_lengths(inout state: S, in lens: ChunkSeq[u64], len_start: u64, len_count
     state.put(in "]");
 }
 
-fn put_flag(inout state: S, flag: bool) {
+fn put_flag(inout state.{r#out}: S, flag: bool) {
     if flag {
         state.put(in "1");
     } else {
@@ -1176,8 +1182,8 @@ fn vector_cmp(in r: R, left_start: u64, left_len: u64, right_start: u64, right_l
         right_len
     };
     for i in 0..common {
-        let left = u64_at(in r.inst_lens, wrapping_add(left_start, i));
-        let right = u64_at(in r.inst_lens, wrapping_add(right_start, i));
+        let left = u64_at(in r.inst_lens.as_slice(), left_start +% i);
+        let right = u64_at(in r.inst_lens.as_slice(), right_start +% i);
         if left < right {
             return -1;
         }
@@ -1200,24 +1206,24 @@ fn vector_cmp(in r: R, left_start: u64, left_len: u64, right_start: u64, right_l
 fn inst_less(in r: R, i: u64, j: u64) -> bool {
     let left_row = i << 2;
     let right_row = j << 2;
-    let left_lib = r.state.lib(u64_at(in r.insts, left_row)).name;
-    let right_lib = r.state.lib(u64_at(in r.insts, right_row)).name;
+    let left_lib = r.state.lib(u64_at(in r.insts.as_slice(), left_row)).name;
+    let right_lib = r.state.lib(u64_at(in r.insts.as_slice(), right_row)).name;
     let lib_order = r.state.name_cmp(left_lib, right_lib);
     if lib_order != 0 {
         return lib_order < 0;
     }
-    let left_sym = r.state.fun(u64_at(in r.insts, wrapping_add(left_row, 1))).sym;
-    let right_sym = r.state.fun(u64_at(in r.insts, wrapping_add(right_row, 1))).sym;
+    let left_sym = r.state.fun(u64_at(in r.insts.as_slice(), left_row +% 1)).sym;
+    let right_sym = r.state.fun(u64_at(in r.insts.as_slice(), right_row +% 1)).sym;
     let sym_order = r.state.name_cmp(left_sym, right_sym);
     if sym_order != 0 {
         return sym_order < 0;
     }
     vector_cmp(
         in r,
-        u64_at(in r.insts, wrapping_add(left_row, 2)),
-        u64_at(in r.insts, wrapping_add(left_row, 3)),
-        u64_at(in r.insts, wrapping_add(right_row, 2)),
-        u64_at(in r.insts, wrapping_add(right_row, 3))
+        u64_at(in r.insts.as_slice(), left_row +% 2),
+        u64_at(in r.insts.as_slice(), left_row +% 3),
+        u64_at(in r.insts.as_slice(), right_row +% 2),
+        u64_at(in r.insts.as_slice(), right_row +% 3)
     )
         < 0
 }
@@ -1237,14 +1243,14 @@ fn sorted_inst_rows(in r: R) -> ChunkSeq[u64] {
             if j == 0 {
                 break;
             }
-            let key = u64_at(in order, j);
-            let prev = u64_at(in order, wrapping_sub(j, 1));
+            let key = u64_at(in order.as_slice(), j);
+            let prev = u64_at(in order.as_slice(), j -% 1);
             if !inst_less(in r, key, prev) {
                 break;
             }
             let ok = order.try_set(j, prev);
-            let ok2 = order.try_set(wrapping_sub(j, 1), key);
-            j = wrapping_sub(j, 1);
+            let ok2 = order.try_set(j -% 1, key);
+            j = j -% 1;
         }
     }
     order
@@ -1269,61 +1275,65 @@ fn report(inout r: R) {
                 break;
             }
             r.state.put(in "site");
-            put_span(inout r.state, u64_at(in r.sites, i), u64_at(in r.sites, wrapping_add(i, 1)));
+            put_span(
+                inout r.state,
+                u64_at(in r.sites.as_slice(), i),
+                u64_at(in r.sites.as_slice(), i +% 1)
+            );
             r.state.nl();
-            let arg_count = u64_at(in r.sites, wrapping_add(i, 2));
-            i = wrapping_add(i, 3);
+            let arg_count = u64_at(in r.sites.as_slice(), i +% 2);
+            i = i +% 3;
             for j in 0..arg_count {
                 r.state.put(in " slice");
                 put_span(
                     inout r.state,
-                    u64_at(in r.sites, i),
-                    u64_at(in r.sites, wrapping_add(i, 1))
+                    u64_at(in r.sites.as_slice(), i),
+                    u64_at(in r.sites.as_slice(), i +% 1)
                 );
                 r.state.put(in " ");
-                r.state.put_display(n32(u64_at(in r.sites, wrapping_add(i, 2))));
+                r.state.put_display(n32(u64_at(in r.sites.as_slice(), i +% 2)));
                 r.state.put(in " nullable=");
-                put_flag(inout r.state, u64_at(in r.sites, wrapping_add(i, 3)) == 1);
+                put_flag(inout r.state, u64_at(in r.sites.as_slice(), i +% 3) == 1);
                 r.state.put(in " in_place=");
-                put_flag(inout r.state, u64_at(in r.sites, wrapping_add(i, 4)) == 1);
+                put_flag(inout r.state, u64_at(in r.sites.as_slice(), i +% 4) == 1);
                 r.state.nl();
-                i = wrapping_add(i, 5);
+                i = i +% 5;
             }
         }
     } else {
         let inst_count = r.insts.len() >> 2;
         let order = sorted_inst_rows(in r);
         for i in 0..inst_count {
-            let row = u64_at(in order, i) << 2;
+            let row = u64_at(in order.as_slice(), i) << 2;
             r.state.put(in "instance ");
-            let lib_name = r.state.lib(u64_at(in r.insts, row)).name;
+            let lib_name = r.state.lib(u64_at(in r.insts.as_slice(), row)).name;
             r.state.put_q(lib_name);
             r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.insts, wrapping_add(row, 1))).sym;
+            let fn_sym = r.state.fun(u64_at(in r.insts.as_slice(), row +% 1)).sym;
             r.state.put_q(fn_sym);
             r.state.put(in " ");
             put_lengths(
                 inout r.state,
                 in r.inst_lens,
-                u64_at(in r.insts, wrapping_add(row, 2)),
-                u64_at(in r.insts, wrapping_add(row, 3))
+                u64_at(in r.insts.as_slice(), row +% 2),
+                u64_at(in r.insts.as_slice(), row +% 3)
             );
             r.state.nl();
         }
         let call_count = r.calls.len() / 6;
         for i in 0..call_count {
-            let row = wrapping_mul(i, 6);
+            let row = i *% 6;
             r.state.put(in "call");
             put_span(
                 inout r.state,
-                u64_at(in r.calls, row),
-                u64_at(in r.calls, wrapping_add(row, 1))
+                u64_at(in r.calls.as_slice(), row),
+                u64_at(in r.calls.as_slice(), row +% 1)
             );
             r.state.put(in " ");
-            let lib = r.state.lib(u64_at(in r.calls, wrapping_add(row, 2)));
+            let lib = r.state.lib(u64_at(in r.calls.as_slice(), row +% 2));
             r.state.put_q(lib.name);
             r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.calls, wrapping_add(row, 3))).sym;
+            let fn_sym = r.state.fun(u64_at(in r.calls.as_slice(), row +% 3)).sym;
             r.state.put_q(fn_sym);
             if lib.handler == H_MPK {
                 r.state.put(in " isolated(mpk) ");
@@ -1333,8 +1343,8 @@ fn report(inout r: R) {
             put_lengths(
                 inout r.state,
                 in r.call_lens,
-                u64_at(in r.calls, wrapping_add(row, 4)),
-                u64_at(in r.calls, wrapping_add(row, 5))
+                u64_at(in r.calls.as_slice(), row +% 4),
+                u64_at(in r.calls.as_slice(), row +% 5)
             );
             r.state.nl();
         }
@@ -1375,7 +1385,7 @@ fn read_case(in bytes: Slice[u8], inout state: S) -> Case {
             }
         }
     }
-    Case { has_pass2: has_pass2, len_rows: len_rows, lens: lens }
+    Case { has_pass2, len_rows, lens }
 }
 
 // One case: reads the libraries and the pass 2 lengths from `bytes`, then runs
@@ -1459,12 +1469,12 @@ fn used_instances(in r: R) -> ChunkSeq[Inst] {
     let order = sorted_inst_rows(in r);
     let mut insts = ChunkSeq::new[Inst]();
     for i in 0..order.len() {
-        let row = u64_at(in order, i) << 2;
+        let row = u64_at(in order.as_slice(), i) << 2;
         insts.push(Inst {
-            lib: r.state.lib(u64_at(in r.insts, row)).name,
-            sym: r.state.fun(u64_at(in r.insts, wrapping_add(row, 1))).sym,
-            a: u64_at(in r.insts, wrapping_add(row, 2)),
-            n: u64_at(in r.insts, wrapping_add(row, 3))
+            lib: r.state.lib(u64_at(in r.insts.as_slice(), row)).name,
+            sym: r.state.fun(u64_at(in r.insts.as_slice(), row +% 1)).sym,
+            a: u64_at(in r.insts.as_slice(), row +% 2),
+            n: u64_at(in r.insts.as_slice(), row +% 3)
         });
     }
     insts
@@ -1824,7 +1834,7 @@ pub fn decline_name(decline: u64) -> Str {
     } else if reason == DECLINE_PINNED {
         "unported-pinned"
     } else if reason == DECLINE_CALLBACK {
-        "unported-callback"
+        "retained callback thread affinity could not be proven (E0832)"
     } else if reason == DECLINE_DROP {
         "unported-drop"
     } else if reason == DECLINE_COLLISION {
@@ -1846,8 +1856,6 @@ const SITE_ARG_WORDS: u64 = 5;
 fn unported_reason(unported: u64) -> u64 {
     if unported == UNPORTED_PINNED {
         DECLINE_PINNED
-    } else if unported == UNPORTED_CALLBACK {
-        DECLINE_CALLBACK
     } else {
         DECLINE_DROP
     }
@@ -1865,7 +1873,7 @@ fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
 
 // The state of the libraries of `texts`, or why the Vesper port cannot check
 // a package that imports them.
-fn bridge_state(in texts: ChunkSeq[ChunkSeq[u8]]) -> (S, u64) {
+fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
     let mut state = s_new();
     for i in 0..texts.len() {
         let encoded = match texts.try_get(i) {
@@ -1892,7 +1900,7 @@ fn bridge_state(in texts: ChunkSeq[ChunkSeq[u8]]) -> (S, u64) {
 // or "" for libraries it can (the module is not looked at yet, so a caller
 // can decline before it copies one).
 pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> u64 {
-    let (_state, reason) = bridge_state(in texts);
+    let (_state, reason) = bridge_state(in texts.as_slice());
     reason
 }
 
@@ -1913,14 +1921,13 @@ fn first_pass(
     inout len_rows: ChunkSeq[u64],
     inout lens: ChunkSeq[u64]
 ) -> FirstPass {
-    let mut scratch = String::new();
-    let probe = ast_clone_in_heap(in ast, inout scratch);
+    let probe = ast_clone_in_heap(in ast);
     let mut r1 = r_new(sink state, sink probe, false, in len_rows, in lens);
     module(inout r1);
     if r1.has_err {
         return FirstPass::PassDeclined(DECLINE_REWRITE);
     }
-    if r1.sites.len() == 0 {
+    if r1.sites.is_empty() {
         let untouched = r1.state;
         return FirstPass::PassMade(untouched);
     }
@@ -1954,21 +1961,21 @@ pub enum BridgeLowered {
 // The state type for the tree of words `rows` holds at `at` (advancing it):
 // a named type, a tuple, or none for a type the checker does not name.
 fn read_type_tree(inout state: S, in rows: TypeRows, inout at: u64) -> u32 {
-    let tag = u64_at(in rows.words, at);
-    at = wrapping_add(at, 1);
+    let tag = u64_at(in rows.words.as_slice(), at);
+    at = at +% 1;
     if tag != TYPE_ROW_NAMED && tag != TYPE_ROW_TUPLE {
         return NONE;
     }
     let mut name = NONE;
     if tag == TYPE_ROW_NAMED {
-        let start = u64_at(in rows.words, at);
-        let len = u64_at(in rows.words, wrapping_add(at, 1));
-        at = wrapping_add(at, 2);
+        let start = u64_at(in rows.words.as_slice(), at);
+        let len = u64_at(in rows.words.as_slice(), at +% 1);
+        at = at +% 2;
         let text = rows.text.as_slice();
-        name = state.intern(in text[start..wrapping_add(start, len)]);
+        name = state.intern(in text[start..(start +% len)]);
     }
-    let count = u64_at(in rows.words, at);
-    at = wrapping_add(at, 1);
+    let count = u64_at(in rows.words.as_slice(), at);
+    at = at +% 1;
     let mut args = ChunkSeq::new[u32]();
     let mut known = true;
     for i in 0..count {
@@ -2005,19 +2012,19 @@ fn slice_lengths(
         if at >= sites.len() {
             break;
         }
-        let count = u64_at(in sites, wrapping_add(at, 2));
-        at = wrapping_add(at, 3);
+        let count = u64_at(in sites.as_slice(), at +% 2);
+        at = at +% 3;
         for i in 0..count {
-            spans.push(u64_at(in sites, at));
-            spans.push(u64_at(in sites, wrapping_add(at, 1)));
-            at = wrapping_add(at, SITE_ARG_WORDS);
+            spans.push(u64_at(in sites.as_slice(), at));
+            spans.push(u64_at(in sites.as_slice(), at +% 1));
+            at = at +% SITE_ARG_WORDS;
         }
     }
     let mut why: u64 = 0;
     let rows = match expression_type_rows_why(in source, in probe, in spans, inout why) {
         Option::Some(r) => r,
         Option::None => {
-            return wrapping_add(DECLINE_SLICE_TYPES, wrapping_mul(why, DECLINE_KIND_RANGE));
+            return DECLINE_SLICE_TYPES +% (why *% DECLINE_KIND_RANGE);
         },
     };
     let mut at_site: u64 = 0;
@@ -2026,21 +2033,21 @@ fn slice_lengths(
         if at_site >= sites.len() {
             break;
         }
-        let call_start = u64_at(in sites, at_site);
-        let call_end = u64_at(in sites, wrapping_add(at_site, 1));
-        let count = u64_at(in sites, wrapping_add(at_site, 2));
-        at_site = wrapping_add(at_site, 3);
+        let call_start = u64_at(in sites.as_slice(), at_site);
+        let call_end = u64_at(in sites.as_slice(), at_site +% 1);
+        let count = u64_at(in sites.as_slice(), at_site +% 2);
+        at_site = at_site +% 3;
         len_rows.push(call_start);
         len_rows.push(call_end);
         len_rows.push(lens.len());
         len_rows.push(count);
         for i in 0..count {
-            let arg_start = u64_at(in sites, at_site);
-            let arg_end = u64_at(in sites, wrapping_add(at_site, 1));
-            let element = n32(u64_at(in sites, wrapping_add(at_site, 2)));
-            let nullable = u64_at(in sites, wrapping_add(at_site, 3)) == 1;
-            let in_place = u64_at(in sites, wrapping_add(at_site, 4)) == 1;
-            at_site = wrapping_add(at_site, SITE_ARG_WORDS);
+            let arg_start = u64_at(in sites.as_slice(), at_site);
+            let arg_end = u64_at(in sites.as_slice(), at_site +% 1);
+            let element = n32(u64_at(in sites.as_slice(), at_site +% 2));
+            let nullable = u64_at(in sites.as_slice(), at_site +% 3) == 1;
+            let in_place = u64_at(in sites.as_slice(), at_site +% 4) == 1;
+            at_site = at_site +% SITE_ARG_WORDS;
             let ty = read_type_tree(inout state, in rows, inout at_type);
             let mut err = no_err();
             let n = slice_length(
@@ -2076,7 +2083,7 @@ pub fn bridge_lower(
     in source: Str,
     sink ast: Ast
 ) -> BridgeLowered {
-    let (built, reason) = bridge_state(in texts);
+    let (built, reason) = bridge_state(in texts.as_slice());
     if reason != DECLINE_NONE {
         return BridgeLowered::BridgeDeclined(reason);
     }
@@ -2119,14 +2126,14 @@ pub fn ffi_rewrite_count(in input: Str, in source: Str) -> u64 {
 
 fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let n = text.len();
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(n >> 3, 2));
+    let mut r#out = ChunkSeq::with_capacity[u64]((n >> 3) +% 2);
     r#out.push(n);
     let mut word: u64 = 0;
     let mut filled: u32 = 0;
     for i in 0..n {
-        let byte = widen_u64(u8_at(in text, i));
-        word = word | wrapping_shl_u64(byte, wrapping_mul(filled, 8));
-        filled = wrapping_add(filled, 1);
+        let byte = widen_u64(u8_at(in text.as_slice(), i));
+        word = word | wrapping_shl_u64(byte, filled *% 8);
+        filled = filled +% 1;
         if filled == 8 {
             r#out.push(word);
             word = 0;
@@ -2246,7 +2253,7 @@ pub fn ffi_buffer_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
         push_dec(inout r#out, widen_u64(walk.err_end));
         r#out.push(32);
         for i in 0..walk.msg.len() {
-            r#out.push(u8_at(in walk.msg, i));
+            r#out.push(u8_at(in walk.msg.as_slice(), i));
         }
         r#out.push(10);
     } else {
@@ -2259,5 +2266,5 @@ fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= 10 {
         push_dec(inout r#out, value / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % 10, 48)));
+    r#out.push(wrapping_u8((value % 10) +% 48));
 }

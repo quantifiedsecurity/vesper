@@ -35,7 +35,7 @@ pub struct Reader {
 impl Reader {
     pub fn word(inout self, in bytes: Slice[u8]) -> u64 {
         let value = bytes.try_read_u64_le(self.pos).unwrap_or(0);
-        self.pos = wrapping_add(self.pos, WORD_BYTES);
+        self.pos = self.pos +% WORD_BYTES;
         value
     }
 
@@ -359,6 +359,7 @@ pub struct Cx {
     report: Report,
     failed: bool,
     error_text: ChunkSeq[u8],
+    emission_words: ChunkSeq[u64],
     // `Names` of native_verifiers.rs: func id -> symbol + 1, symbol ->
     // func id + 1, defined func ids; and key -> emitted function + 1.
     by_id: ChunkSeq[u64],
@@ -377,10 +378,10 @@ fn read_strings(inout reader: Reader, in bytes: Slice[u8], inout names: Names) {
     for i in 0..count {
         let len = reader.word(in bytes);
         let start = reader.pos;
-        let sym = names.intern(in bytes[start..wrapping_add(start, len)]);
+        let sym = names.intern(in bytes[start..(start +% len)]);
         // Strings are padded to whole words.
-        let words = wrapping_add(len, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES;
-        reader.pos = wrapping_add(start, wrapping_mul(words, WORD_BYTES));
+        let words = (len +% (WORD_BYTES -% 1)) / WORD_BYTES;
+        reader.pos = start +% (words *% WORD_BYTES);
     }
 }
 
@@ -423,7 +424,7 @@ fn read_policy(inout reader: Reader, in bytes: Slice[u8]) -> Policy {
     policy.rt_has_allowed = reader.word(in bytes) == 1;
     let (rt_allowed_at, rt_allowed_count) = reader.list(in bytes, inout policy.list_pool);
     for k in 0..rt_allowed_count {
-        policy.rt_allowed.push(g(in policy.list_pool, wrapping_add(rt_allowed_at, k)));
+        policy.rt_allowed.push(g(in policy.list_pool, rt_allowed_at +% k));
     }
     let symbol_count = reader.word(in bytes);
     for i in 0..symbol_count {
@@ -447,12 +448,12 @@ fn read_policy(inout reader: Reader, in bytes: Slice[u8]) -> Policy {
     policy.df_has_functions = reader.word(in bytes) == 1;
     let (df_fn_at, df_fn_count) = reader.list(in bytes, inout policy.list_pool);
     for k in 0..df_fn_count {
-        policy.df_functions.push(g(in policy.list_pool, wrapping_add(df_fn_at, k)));
+        policy.df_functions.push(g(in policy.list_pool, df_fn_at +% k));
     }
     policy.df_allow_fma = reader.word(in bytes) == 1;
     let (df_allowed_at, df_allowed_count) = reader.list(in bytes, inout policy.list_pool);
     for k in 0..df_allowed_count {
-        policy.df_allowed_calls.push(g(in policy.list_pool, wrapping_add(df_allowed_at, k)));
+        policy.df_allowed_calls.push(g(in policy.list_pool, df_allowed_at +% k));
     }
     policy.df_has_reduction = reader.word(in bytes) == 1;
     policy.df_reduction_order = reader.word(in bytes);
@@ -469,37 +470,41 @@ fn read_ext(inout reader: Reader, in bytes: Slice[u8], inout pool: ChunkSeq[u64]
 }
 
 // One emitted function: its header row and its CLIF tables.
-fn read_fn(inout ctx: Cx, inout reader: Reader, in bytes: Slice[u8]) {
+fn read_fn(
+    inout ctx.{blocks, code, fns, insts, pool, vals}: Cx,
+    inout reader: Reader,
+    in bytes: Slice[u8]
+) {
     let base = ctx.fns.len();
-    ctx.fns.resize(wrapping_add(base, FW), 0);
-    st(inout ctx.fns, wrapping_add(base, F_KEY), reader.word(in bytes));
-    st(inout ctx.fns, wrapping_add(base, F_SOURCE), reader.word(in bytes));
-    st(inout ctx.fns, wrapping_add(base, F_SYMBOL), reader.word(in bytes));
-    st(inout ctx.fns, wrapping_add(base, F_ID), reader.word(in bytes));
-    st(inout ctx.fns, wrapping_add(base, F_OPTIMIZED), reader.word(in bytes));
+    ctx.fns.resize(base +% FW, 0);
+    st(inout ctx.fns, base +% F_KEY, reader.word(in bytes));
+    st(inout ctx.fns, base +% F_SOURCE, reader.word(in bytes));
+    st(inout ctx.fns, base +% F_SYMBOL, reader.word(in bytes));
+    st(inout ctx.fns, base +% F_ID, reader.word(in bytes));
+    st(inout ctx.fns, base +% F_OPTIMIZED, reader.word(in bytes));
     let (inlined_at, inlined_count) = reader.list(in bytes, inout ctx.pool);
-    st(inout ctx.fns, wrapping_add(base, F_INLINED), inlined_at);
-    st(inout ctx.fns, wrapping_add(base, wrapping_add(F_INLINED, 1)), inlined_count);
+    st(inout ctx.fns, base +% F_INLINED, inlined_at);
+    st(inout ctx.fns, base +% (F_INLINED +% 1), inlined_count);
     let callee_count = reader.word(in bytes);
-    st(inout ctx.fns, wrapping_add(base, F_CALLEES), ctx.pool.len());
-    st(inout ctx.fns, wrapping_add(base, wrapping_add(F_CALLEES, 1)), callee_count);
+    st(inout ctx.fns, base +% F_CALLEES, ctx.pool.len());
+    st(inout ctx.fns, base +% (F_CALLEES +% 1), callee_count);
     for k in 0..callee_count {
         ctx.pool.push(reader.word(in bytes));
         ctx.pool.push(reader.word(in bytes));
     }
     let (bound_at, bound_count) = reader.list(in bytes, inout ctx.pool);
-    st(inout ctx.fns, wrapping_add(base, F_BOUND), bound_at);
-    st(inout ctx.fns, wrapping_add(base, wrapping_add(F_BOUND, 1)), bound_count);
+    st(inout ctx.fns, base +% F_BOUND, bound_at);
+    st(inout ctx.fns, base +% (F_BOUND +% 1), bound_count);
     let inst_err = reader.word(in bytes);
-    st(inout ctx.fns, wrapping_add(base, F_INST_ERR), inst_err);
+    st(inout ctx.fns, base +% F_INST_ERR, inst_err);
     if inst_err == 1 {
-        st(inout ctx.fns, wrapping_add(base, F_INST_MSG), reader.word(in bytes));
+        st(inout ctx.fns, base +% F_INST_MSG, reader.word(in bytes));
     } else {
-        st(inout ctx.fns, wrapping_add(base, F_SRET), reader.word(in bytes));
-        st(inout ctx.fns, wrapping_add(base, F_SRET_MSG), reader.word(in bytes));
+        st(inout ctx.fns, base +% F_SRET, reader.word(in bytes));
+        st(inout ctx.fns, base +% F_SRET_MSG, reader.word(in bytes));
         let fn_param_count = reader.word(in bytes);
-        st(inout ctx.fns, wrapping_add(base, F_PARAMS), ctx.pool.len());
-        st(inout ctx.fns, wrapping_add(base, wrapping_add(F_PARAMS, 1)), fn_param_count);
+        st(inout ctx.fns, base +% F_PARAMS, ctx.pool.len());
+        st(inout ctx.fns, base +% (F_PARAMS +% 1), fn_param_count);
         for k in 0..fn_param_count {
             ctx.pool.push(reader.word(in bytes));
             ctx.pool.push(reader.word(in bytes));
@@ -508,42 +513,42 @@ fn read_fn(inout ctx: Cx, inout reader: Reader, in bytes: Slice[u8]) {
     }
     // `verify_function`: 0, 1 and its error, 2 when the detfloat verifier
     // does not audit the function.
-    st(inout ctx.fns, wrapping_add(base, F_VERIFY_ERR), reader.word(in bytes));
-    st(inout ctx.fns, wrapping_add(base, F_VERIFY_MSG), reader.word(in bytes));
+    st(inout ctx.fns, base +% F_VERIFY_ERR, reader.word(in bytes));
+    st(inout ctx.fns, base +% F_VERIFY_MSG, reader.word(in bytes));
     // The machine code: 0 and the code, 1 and its error, 2 when the ISA
     // failed, 3 when the stack verifier does not reach it.
     let status = reader.word(in bytes);
-    st(inout ctx.fns, wrapping_add(base, F_COMPILE), status);
+    st(inout ctx.fns, base +% F_COMPILE, status);
     if status == 0 {
-        st(inout ctx.fns, wrapping_add(base, F_CODE_LEN), reader.word(in bytes));
+        st(inout ctx.fns, base +% F_CODE_LEN, reader.word(in bytes));
         let (code_at, code_words) = reader.list(in bytes, inout ctx.code);
-        st(inout ctx.fns, wrapping_add(base, F_CODE_AT), code_at);
-        st(inout ctx.fns, wrapping_add(base, F_FRAME_SIZE), reader.word(in bytes));
+        st(inout ctx.fns, base +% F_CODE_AT, code_at);
+        st(inout ctx.fns, base +% F_FRAME_SIZE, reader.word(in bytes));
         let (libcalls_at, libcall_count) = reader.list(in bytes, inout ctx.pool);
-        st(inout ctx.fns, wrapping_add(base, F_LIBCALLS), libcalls_at);
-        st(inout ctx.fns, wrapping_add(base, wrapping_add(F_LIBCALLS, 1)), libcall_count);
+        st(inout ctx.fns, base +% F_LIBCALLS, libcalls_at);
+        st(inout ctx.fns, base +% (F_LIBCALLS +% 1), libcall_count);
     } else if status == 1 {
-        st(inout ctx.fns, wrapping_add(base, F_COMPILE_MSG), reader.word(in bytes));
+        st(inout ctx.fns, base +% F_COMPILE_MSG, reader.word(in bytes));
     }
     // CLIF
-    st(inout ctx.fns, wrapping_add(base, F_NAME), reader.word(in bytes));
+    st(inout ctx.fns, base +% F_NAME, reader.word(in bytes));
     let value_count = reader.word(in bytes);
-    st(inout ctx.fns, wrapping_add(base, F_VALS), ctx.vals.len() / VW);
-    st(inout ctx.fns, wrapping_add(base, F_NVALS), value_count);
+    st(inout ctx.fns, base +% F_VALS, ctx.vals.len() / VW);
+    st(inout ctx.fns, base +% F_NVALS, value_count);
     for k in 0..value_count {
         ctx.vals.push(reader.word(in bytes));
         ctx.vals.push(reader.word(in bytes));
         ctx.vals.push(reader.word(in bytes));
     }
     let (slots_at, slot_count) = reader.list(in bytes, inout ctx.pool);
-    st(inout ctx.fns, wrapping_add(base, F_SLOTS), slots_at);
-    st(inout ctx.fns, wrapping_add(base, wrapping_add(F_SLOTS, 1)), slot_count);
+    st(inout ctx.fns, base +% F_SLOTS, slots_at);
+    st(inout ctx.fns, base +% (F_SLOTS +% 1), slot_count);
     let block_count = reader.word(in bytes);
     let block_base = ctx.blocks.len() / BW;
     let inst_base = ctx.insts.len() / IW;
-    st(inout ctx.fns, wrapping_add(base, F_BLOCKS), block_base);
-    st(inout ctx.fns, wrapping_add(base, F_NBLOCKS), block_count);
-    st(inout ctx.fns, wrapping_add(base, F_INSTS), inst_base);
+    st(inout ctx.fns, base +% F_BLOCKS, block_base);
+    st(inout ctx.fns, base +% F_NBLOCKS, block_count);
+    st(inout ctx.fns, base +% F_INSTS, inst_base);
     for blk in 0..block_count {
         let (block_param_at, block_param_count) = reader.list(in bytes, inout ctx.pool);
         let block_inst_count = reader.word(in bytes);
@@ -553,44 +558,44 @@ fn read_fn(inout ctx: Cx, inout reader: Reader, in bytes: Slice[u8]) {
         ctx.blocks.push(block_inst_count);
         for k in 0..block_inst_count {
             let row = ctx.insts.len();
-            ctx.insts.resize(wrapping_add(row, IW), 0);
-            st(inout ctx.insts, wrapping_add(row, I_ENT), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_OP), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_FLAGS), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_FMT), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_OPNAME), reader.word(in bytes));
+            ctx.insts.resize(row +% IW, 0);
+            st(inout ctx.insts, row +% I_ENT, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_OP, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_FLAGS, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_FMT, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_OPNAME, reader.word(in bytes));
             let (args_at, arg_count) = reader.list(in bytes, inout ctx.pool);
-            st(inout ctx.insts, wrapping_add(row, I_ARGS), args_at);
-            st(inout ctx.insts, wrapping_add(row, wrapping_add(I_ARGS, 1)), arg_count);
+            st(inout ctx.insts, row +% I_ARGS, args_at);
+            st(inout ctx.insts, row +% (I_ARGS +% 1), arg_count);
             let (results_at, result_count) = reader.list(in bytes, inout ctx.pool);
-            st(inout ctx.insts, wrapping_add(row, I_RESULTS), results_at);
-            st(inout ctx.insts, wrapping_add(row, wrapping_add(I_RESULTS, 1)), result_count);
-            st(inout ctx.insts, wrapping_add(row, I_SLOT), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_IMM), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_COND), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_CONST_LEN), reader.word(in bytes));
+            st(inout ctx.insts, row +% I_RESULTS, results_at);
+            st(inout ctx.insts, row +% (I_RESULTS +% 1), result_count);
+            st(inout ctx.insts, row +% I_SLOT, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_IMM, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_COND, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_CONST_LEN, reader.word(in bytes));
             let (const_at, const_words) = reader.list(in bytes, inout ctx.pool);
-            st(inout ctx.insts, wrapping_add(row, I_CONST), const_at);
-            st(inout ctx.insts, wrapping_add(row, wrapping_add(I_CONST, 1)), const_words);
+            st(inout ctx.insts, row +% I_CONST, const_at);
+            st(inout ctx.insts, row +% (I_CONST +% 1), const_words);
             let call_kind = reader.word(in bytes);
-            st(inout ctx.insts, wrapping_add(row, I_CALL), call_kind);
+            st(inout ctx.insts, row +% I_CALL, call_kind);
             if call_kind != 0 {
                 let (call_args_at, call_arg_count) = reader.list(in bytes, inout ctx.pool);
-                st(inout ctx.insts, wrapping_add(row, I_CARGS), call_args_at);
-                st(inout ctx.insts, wrapping_add(row, wrapping_add(I_CARGS, 1)), call_arg_count);
-                st(inout ctx.insts, wrapping_add(row, I_SIG_FLOAT), reader.word(in bytes));
+                st(inout ctx.insts, row +% I_CARGS, call_args_at);
+                st(inout ctx.insts, row +% (I_CARGS +% 1), call_arg_count);
+                st(inout ctx.insts, row +% I_SIG_FLOAT, reader.word(in bytes));
                 if call_kind == 1 {
                     let ext_at = read_ext(inout reader, in bytes, inout ctx.pool);
-                    st(inout ctx.insts, wrapping_add(row, I_EXT), ext_at);
+                    st(inout ctx.insts, row +% I_EXT, ext_at);
                 }
             }
             if reader.word(in bytes) == 1 {
                 let ext_at = read_ext(inout reader, in bytes, inout ctx.pool);
-                st(inout ctx.insts, wrapping_add(row, I_DATA_EXT), wrapping_add(ext_at, 1));
+                st(inout ctx.insts, row +% I_DATA_EXT, ext_at +% 1);
             }
             let dest_count = reader.word(in bytes);
-            st(inout ctx.insts, wrapping_add(row, I_DESTS), ctx.pool.len());
-            st(inout ctx.insts, wrapping_add(row, wrapping_add(I_DESTS, 1)), dest_count);
+            st(inout ctx.insts, row +% I_DESTS, ctx.pool.len());
+            st(inout ctx.insts, row +% (I_DESTS +% 1), dest_count);
             for d in 0..dest_count {
                 ctx.pool.push(reader.word(in bytes));
                 let block_arg_count = reader.word(in bytes);
@@ -600,26 +605,26 @@ fn read_fn(inout ctx: Cx, inout reader: Reader, in bytes: Slice[u8]) {
                     ctx.pool.push(reader.word(in bytes));
                 }
             }
-            st(inout ctx.insts, wrapping_add(row, I_HAS_LOC), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_LOC), reader.word(in bytes));
-            st(inout ctx.insts, wrapping_add(row, I_BLOCK), blk);
+            st(inout ctx.insts, row +% I_HAS_LOC, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_LOC, reader.word(in bytes));
+            st(inout ctx.insts, row +% I_BLOCK, blk);
         }
     }
-    let inst_count = wrapping_sub(ctx.insts.len() / IW, inst_base);
-    st(inout ctx.fns, wrapping_add(base, F_NINSTS), inst_count);
+    let inst_count = (ctx.insts.len() / IW) -% inst_base;
+    st(inout ctx.fns, base +% F_NINSTS, inst_count);
     let entity_count = reader.word(in bytes);
-    st(inout ctx.fns, wrapping_add(base, F_NUM_INSTS), entity_count);
+    st(inout ctx.fns, base +% F_NUM_INSTS, entity_count);
     // entity -> layout row + 1 (global row)
     let entity_map = ctx.pool.len();
-    ctx.pool.resize(wrapping_add(entity_map, entity_count), 0);
+    ctx.pool.resize(entity_map +% entity_count, 0);
     for k in 0..inst_count {
-        let row = wrapping_add(inst_base, k);
-        let ent = g(in ctx.insts, wrapping_add(wrapping_mul(row, IW), I_ENT));
+        let row = inst_base +% k;
+        let ent = g(in ctx.insts, (row *% IW) +% I_ENT);
         if ent < entity_count {
-            st(inout ctx.pool, wrapping_add(entity_map, ent), wrapping_add(row, 1));
+            st(inout ctx.pool, entity_map +% ent, row +% 1);
         }
     }
-    st(inout ctx.fns, wrapping_add(base, F_ENTS), entity_map);
+    st(inout ctx.fns, base +% F_ENTS, entity_map);
 }
 
 // A build can add functions as they are emitted. Share the same tables
@@ -633,12 +638,12 @@ pub fn new_context(
     canonical_nan: bool
 ) -> Cx {
     Cx {
-        names: names,
-        mode: mode,
-        requested: requested,
-        file: file,
-        source: source,
-        canonical_nan: canonical_nan,
+        names,
+        mode,
+        requested,
+        file,
+        source,
+        canonical_nan,
         world_fns: ChunkSeq::new[u64](),
         world_by_name: ChunkSeq::new[u64](),
         pool: ChunkSeq::new[u64](),
@@ -660,6 +665,7 @@ pub fn new_context(
         report: report_new(),
         failed: false,
         error_text: ChunkSeq::new[u8](),
+        emission_words: ChunkSeq::new[u64](),
         by_id: ChunkSeq::new[u64](),
         by_name: ChunkSeq::new[u64](),
         defined: ChunkSeq::new[u64](),
@@ -672,20 +678,23 @@ pub fn new_context(
 // An internally generated read_fn record, including its CLIF section.
 // Refuse a length mismatch rather than interpreting the next record as
 // part of this one.
-pub fn append_function(inout ctx: Cx, in words: Slice[u64]) -> bool {
+pub fn append_function(
+    inout ctx.{blocks, code, fn_count, fns, insts, pool, vals}: Cx,
+    in words: Slice[u64]
+) -> bool {
     let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(wrapping_mul(words.len(), WORD_BYTES), 0);
+    bytes.resize(words.len() *% WORD_BYTES, 0);
     let mut at: u64 = 0;
     for word in words {
         bytes.try_write_u64_le(at, word);
-        at = wrapping_add(at, WORD_BYTES);
+        at = at +% WORD_BYTES;
     }
     let mut reader = Reader { pos: 0 };
     read_fn(inout ctx, inout reader, in bytes.as_slice());
     if reader.pos != bytes.len() {
         return false;
     }
-    ctx.fn_count = wrapping_add(ctx.fn_count, 1);
+    ctx.fn_count = ctx.fn_count +% 1;
     true
 }
 
@@ -710,7 +719,7 @@ pub fn read_input(in bytes: Slice[u8]) -> Cx {
         let (param_at, param_count) = reader.list(in bytes, inout ctx.pool);
         ctx.world_fns.push(param_at);
         ctx.world_fns.push(param_count);
-        put_at(inout ctx.world_by_name, name, wrapping_add(i, 1));
+        put_at(inout ctx.world_by_name, name, i +% 1);
     }
     if mode == MODE_CAPABILITIES {
         let ct_count = reader.word(in bytes);
@@ -778,11 +787,11 @@ pub fn policy_new() -> Policy {
 // ----- accessors -------------------------------------------------------------
 
 pub fn fw(in ctx: Cx, func: u64, field: u64) -> u64 {
-    g(in ctx.fns, wrapping_add(wrapping_mul(func, FW), field))
+    g(in ctx.fns, (func *% FW) +% field)
 }
 
 pub fn iw(in ctx: Cx, row: u64, field: u64) -> u64 {
-    g(in ctx.insts, wrapping_add(wrapping_mul(row, IW), field))
+    g(in ctx.insts, (row *% IW) +% field)
 }
 
 pub fn pw(in ctx: Cx, i: u64) -> u64 {
@@ -790,23 +799,19 @@ pub fn pw(in ctx: Cx, i: u64) -> u64 {
 }
 
 pub fn wfw(in ctx: Cx, row: u64, field: u64) -> u64 {
-    g(in ctx.world_fns, wrapping_add(wrapping_mul(row, WFW), field))
+    g(in ctx.world_fns, (row *% WFW) +% field)
 }
 
 // The world function named `sym` (row), or NONE.
 pub fn world_fn(in ctx: Cx, sym: u64) -> u64 {
     let entry = g(in ctx.world_by_name, sym);
-    if entry == 0 {
-        NONE
-    } else {
-        wrapping_sub(entry, 1)
-    }
+    if entry == 0 { NONE } else { entry -% 1 }
 }
 
 // Value `v` of function `func`: the alias-resolved value, the type word and the
 // defining instruction entity + 1.
 pub fn val(in ctx: Cx, func: u64, v: u64, field: u64) -> u64 {
-    g(in ctx.vals, wrapping_add(wrapping_mul(wrapping_add(fw(in ctx, func, F_VALS), v), VW), field))
+    g(in ctx.vals, ((fw(in ctx, func, F_VALS) +% v) *% VW) +% field)
 }
 
 // The global layout row of entity `ent` of function `func`, or NONE.
@@ -814,26 +819,19 @@ pub fn ent_row(in ctx: Cx, func: u64, ent: u64) -> u64 {
     if ent >= fw(in ctx, func, F_NUM_INSTS) {
         return NONE;
     }
-    let entry = g(in ctx.pool, wrapping_add(fw(in ctx, func, F_ENTS), ent));
-    if entry == 0 {
-        NONE
-    } else {
-        wrapping_sub(entry, 1)
-    }
+    let entry = g(in ctx.pool, fw(in ctx, func, F_ENTS) +% ent);
+    if entry == 0 { NONE } else { entry -% 1 }
 }
 
 // The i-th argument of instruction row `row`.
 pub fn arg(in ctx: Cx, row: u64, i: u64) -> u64 {
-    g(in ctx.pool, wrapping_add(iw(in ctx, row, I_ARGS), i))
+    g(in ctx.pool, iw(in ctx, row, I_ARGS) +% i)
 }
 
 pub fn nargs(in ctx: Cx, row: u64) -> u64 {
-    iw(in ctx, row, wrapping_add(I_ARGS, 1))
+    iw(in ctx, row, I_ARGS +% 1)
 }
 
 pub fn block_row(in ctx: Cx, func: u64, blk: u64, field: u64) -> u64 {
-    g(
-        in ctx.blocks,
-        wrapping_add(wrapping_mul(wrapping_add(fw(in ctx, func, F_BLOCKS), blk), BW), field)
-    )
+    g(in ctx.blocks, ((fw(in ctx, func, F_BLOCKS) +% blk) *% BW) +% field)
 }

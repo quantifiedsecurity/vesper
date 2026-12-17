@@ -7,9 +7,8 @@ use @vesper/tool-kit::{byte_at, push_decimal};
 use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
 use @vesper-std/fs::{IoError, canonicalize_path, error_text, is_file_path};
 use @vesper-std/process::{
-    ProcChild, ProcCommand, arg as proc_arg, arg_bytes as proc_bytes, capture, close_input,
-    command_path, inherit, output_stream, pipe_input, read_wait, release, send_input, spawn,
-    stderr_stream, stdio, stdout_stream, wait
+    ProcChild, ProcCommand, arg as proc_arg, arg_bytes as proc_bytes, capture, command_path,
+    inherit, output_stream, read_wait, release, spawn, stderr_stream, stdio, stdout_stream
 };
 
 // The variable `vesper <tool>` sets to its own path.
@@ -83,12 +82,12 @@ fn compiler_name() -> ChunkSeq[u8] {
 fn candidate(in dir: Slice[u8], in relative: Str) -> ChunkSeq[u8] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     path.extend(in dir);
-    if dir.len() != 0 {
+    if !dir.is_empty() {
         path.push(SEPARATOR);
     }
     let rel = relative.as_bytes();
     // The relative path ends in the name: replace that by the suffixed one.
-    path.extend(in rel[0..wrapping_sub(rel.len(), COMPILER_NAME_LEN)]);
+    path.extend(in rel[0..(rel.len() -% COMPILER_NAME_LEN)]);
     let name = compiler_name();
     path.extend(in name.as_slice());
     path
@@ -145,7 +144,7 @@ fn beside(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
 pub fn locate() -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
     match var_bytes(COMPILER_ENV) {
         Option::Some(path) => {
-            if path.len() != 0 {
+            if !path.is_empty() {
                 return Option::Some(path);
             }
         },
@@ -190,16 +189,16 @@ pub fn locate() -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
                 if i == list.len() || byte_at(in list.as_slice(), i) == list_separator {
                     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
                     path.extend(in list[from..i]);
-                    if path.len() != 0 {
+                    if !path.is_empty() {
                         path.push(SEPARATOR);
                     }
                     path.extend(in name.as_slice());
                     if is_file_path(in path.as_slice()) {
                         return Option::Some(path);
                     }
-                    from = wrapping_add(i, 1);
+                    from = i +% 1;
                 }
-                i = wrapping_add(i, 1);
+                i = i +% 1;
             }
         },
         Option::None => (),
@@ -220,6 +219,7 @@ pub linear struct Compiler {
     child: ProcChild,
     stream: u64,
     pending: ChunkSeq[u8],
+    request: ChunkSeq[u8],
     start: u64,
 }
 
@@ -238,18 +238,20 @@ pub fn text_of(in message: Str) -> ChunkSeq[u8] {
 fn failed_line(in message: Slice[u8]) -> Line {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.extend(in message);
-    Line { ok: false, text: text }
+    Line { ok: false, text }
 }
 
 fn io_failure(e: IoError) -> Line eff [Ffi[StdFs]] {
     let mut text = text_of(in SERVE_PREFIX);
     let detail = error_text(e);
     text.extend(in detail.as_slice());
-    Line { ok: false, text: text }
+    Line { ok: false, text }
 }
 
 // The next line the service wrote (without its line feed).
-pub fn receive(inout c: Compiler) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
+pub fn receive(
+    inout c.{pending, start, stream}: Compiler
+) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
     loop {
         let mut end = c.start;
         let mut found = false;
@@ -261,17 +263,17 @@ pub fn receive(inout c: Compiler) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
                 found = true;
                 break;
             }
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         if found {
             let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
             text.extend(in c.pending[c.start..end]);
-            c.start = wrapping_add(end, 1);
+            c.start = end +% 1;
             if c.start >= c.pending.len() {
                 c.pending.clear();
                 c.start = 0;
             }
-            return Line { ok: true, text: text };
+            return Line { ok: true, text };
         }
         // Drop what earlier lines consumed, then read more.
         if c.start >= COMPACT_AT {
@@ -282,11 +284,11 @@ pub fn receive(inout c: Compiler) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
         }
         let at = c.pending.len();
         let stream = c.stream;
-        c.pending.resize(wrapping_add(at, READ_CHUNK), 0);
+        c.pending.resize(at +% READ_CHUNK, 0);
         match read_wait(stream, inout c.pending[at..c.pending.len()], WAIT_FOREVER) {
             Result::Ok(n) => {
                 if n > READ_END {
-                    c.pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                    c.pending.truncate(at +% wrapping_u64(n));
                 } else {
                     c.pending.truncate(at);
                     if c.start < at {
@@ -295,7 +297,7 @@ pub fn receive(inout c: Compiler) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
                         text.extend(in c.pending[c.start..at]);
                         c.pending.clear();
                         c.start = 0;
-                        return Line { ok: true, text: text };
+                        return Line { ok: true, text };
                     }
                     return failed_line(in STOPPED.as_bytes());
                 }
@@ -309,27 +311,42 @@ pub fn receive(inout c: Compiler) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
     failed_line(in STOPPED.as_bytes())
 }
 
-// Send `request` and its line feed.
-pub fn send(inout c: Compiler, in request: Slice[u8]) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.extend(in request);
-    bytes.push(LINE_FEED);
-    let mut sent: u64 = 0;
-    loop {
-        if sent >= bytes.len() {
-            break;
+// Unix writes may drain captured streams while Windows writes through
+// an existing handle. Borrow the whole transport for one request line.
+trait RequestSink {
+    fn send_line(inout self, in request: Slice[u8]) -> Line eff [Ffi[StdFs], Ffi[StdProcess]];
+}
+
+impl RequestSink for ProcChild {
+    fn send_line(inout self, in request: Slice[u8]) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        bytes.extend(in request);
+        bytes.push(LINE_FEED);
+        let mut sent: u64 = 0;
+        loop {
+            if sent >= bytes.len() {
+                break;
+            }
+            match self.send_input(in bytes[sent..bytes.len()], SEND_MILLIS) {
+                Result::Ok(n) => {
+                    if n == 0 {
+                        return failed_line(in STDIN_CLOSED.as_bytes());
+                    }
+                    sent = sent +% n;
+                },
+                Result::Err(e) => return io_failure(e),
+            }
         }
-        match send_input(inout c.child, in bytes[sent..bytes.len()], SEND_MILLIS) {
-            Result::Ok(n) => {
-                if n == 0 {
-                    return failed_line(in STDIN_CLOSED.as_bytes());
-                }
-                sent = wrapping_add(sent, n);
-            },
-            Result::Err(e) => return io_failure(e),
-        }
+        Line { ok: true, text: ChunkSeq::new[u8]() }
     }
-    Line { ok: true, text: ChunkSeq::new[u8]() }
+}
+
+// Send `request` and its line feed.
+pub fn send(
+    inout c.{child}: Compiler,
+    in request: Slice[u8]
+) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
+    c.child.send_line(in request)
 }
 
 // What one request got back: a line of JSON, a transport failure, or the
@@ -348,7 +365,10 @@ pub struct Answer {
 // One request and its answer line. A request the compiler could not read is
 // an `error` member of the line; a panic in the compiler is `Panicked` with
 // its message, as Rust's `ask` panics with it.
-pub fn ask(inout c: Compiler, in request: Slice[u8]) -> Answer eff [Ffi[StdFs], Ffi[StdProcess]] {
+pub fn ask(
+    inout c.{child, pending, start, stream}: Compiler,
+    in request: Slice[u8]
+) -> Answer eff [Ffi[StdFs], Ffi[StdProcess]] {
     let sent = send(inout c, in request);
     if !sent.ok {
         return Answer { kind: Reply::Broken, text: sent.text };
@@ -402,16 +422,17 @@ pub fn start(
     let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_decimal(inout digits, fuel);
     proc_bytes(inout command, in digits.as_slice());
-    pipe_input(inout command);
+    command.pipe_input();
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), inherit());
     match spawn(sink command) {
         Result::Ok(child) => {
             let stream = output_stream(in child);
             let mut service = Compiler {
-                child: child,
-                stream: stream,
+                child,
+                stream,
                 pending: ChunkSeq::new[u8](),
+                request: digits,
                 start: 0,
             };
             let ready = receive(inout service);
@@ -443,10 +464,10 @@ pub fn start(
 }
 
 // Close the request stream (which ends the service's loop) and wait for it.
-pub fn finish(sink c: Compiler) eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let Compiler { child, stream, pending, start } = c;
+pub fn finish(sink c: Compiler) eff [Ffi[StdProcess]] {
+    let Compiler { child, stream, pending, request, start } = c;
     let mut child = child;
-    close_input(inout child);
-    let _ = wait(inout child);
+    child.close_input();
+    let _ = child.wait();
     release(sink child);
 }

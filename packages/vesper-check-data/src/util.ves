@@ -2,11 +2,42 @@
 // 2^32 and uses wrapping_* (checked `+` is a Fail effect).
 
 pub fn inc(value: u64) -> u64 {
-    wrapping_add(value, 1)
+    value +% 1
+}
+
+// Per-pass work vectors. Removing the entire vector before descending
+// keeps recursive calls independent. Only empty vectors are retained.
+pub struct WorkVectors {
+    ids: ChunkSeq[ChunkSeq[u32]],
+    words: ChunkSeq[ChunkSeq[u64]],
+    bytes: ChunkSeq[ChunkSeq[u8]],
+    flags: ChunkSeq[ChunkSeq[bool]]
+}
+
+pub fn work_vectors() -> WorkVectors {
+    WorkVectors {
+        ids: ChunkSeq::new[ChunkSeq[u32]](),
+        words: ChunkSeq::new[ChunkSeq[u64]](),
+        bytes: ChunkSeq::new[ChunkSeq[u8]](),
+        flags: ChunkSeq::new[ChunkSeq[bool]]()
+    }
+}
+
+pub fn take_vector[T](inout pool: ChunkSeq[ChunkSeq[T]]) -> ChunkSeq[T] {
+    match pool.pop() {
+        Option::Some(values) => values,
+        Option::None => ChunkSeq::new[T](),
+    }
+}
+
+pub fn return_vector[T](inout pool: ChunkSeq[ChunkSeq[T]], sink values: ChunkSeq[T]) {
+    let mut buf = values;
+    buf.clear();
+    pool.push(sink buf);
 }
 
 pub fn add(a: u64, b: u64) -> u64 {
-    wrapping_add(a, b)
+    a +% b
 }
 
 pub fn w(value: u32) -> u64 {
@@ -23,8 +54,8 @@ pub fn same_bytes(in left: Slice[u8], in right: Slice[u8]) -> bool {
 
 pub fn bytes_at(in text: Slice[u8], start: u64, in expected: Slice[u8]) -> bool {
     start <= text.len()
-        && expected.len() <= wrapping_sub(text.len(), start)
-        && text[start..wrapping_add(start, expected.len())].eq(in expected)
+        && expected.len() <= (text.len() -% start)
+        && text[start..(start +% expected.len())].eq(in expected)
 }
 
 pub fn u32_at(in seq: ChunkSeq[u32], i: u64) -> u32 {
@@ -61,7 +92,7 @@ pub fn copy_seq[T: mod copy](in seq: ChunkSeq[T]) -> ChunkSeq[T] {
 // FNV-1a over a 64-bit word: the digest every census task folds its
 // results into, matched bit for bit by the Rust harness.
 pub fn fold(hash: u64, word: u64) -> u64 {
-    wrapping_mul(hash ^ word, 1099511628211)
+    (hash ^ word) *% 1099511628211
 }
 
 pub fn fold_bytes(seed: u64, in bytes: Slice[u8]) -> u64 {
@@ -76,16 +107,68 @@ pub fn fold_bytes(seed: u64, in bytes: Slice[u8]) -> u64 {
     fold(hash, 255)
 }
 
+const DECIMAL_RADIX: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_MINUS: u8 = 45;
+const DECIMAL_LIMB_COUNT: u64 = 4;
+const DECIMAL_LIMB_BITS: u32 = 32;
+const DECIMAL_LIMB_MASK: u64 = 4294967295;
+const SIGN_SHIFT: u32 = 63;
+
 pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
-    if value >= 10 {
-        push_decimal(inout r#out, value / 10);
+    if value >= DECIMAL_RADIX {
+        push_decimal(inout r#out, value / DECIMAL_RADIX);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % 10, 48)));
+    r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL_RADIX));
+}
+
+// Long division in base 2^32. Carry is below ten, so each dividend fits
+// in a word. Emit remainders on return, at most 39 digits for 128 bits.
+fn append_limbs(inout dst: ChunkSeq[u8], inout limbs: [u64; DECIMAL_LIMB_COUNT]) {
+    let mut rem: u64 = 0;
+    let mut nonzero = false;
+    for i in 0..limbs.len() {
+        let dividend = (rem << DECIMAL_LIMB_BITS) +% limbs[i];
+        let quotient = dividend / DECIMAL_RADIX;
+        rem = dividend % DECIMAL_RADIX;
+        limbs[i] = quotient;
+        if quotient != 0 {
+            nonzero = true;
+        }
+    }
+    if nonzero {
+        append_limbs(inout dst, inout limbs);
+    }
+    dst.push(ASCII_ZERO +% wrapping_u8(rem));
+}
+
+pub fn push_u128_decimal(inout dst: ChunkSeq[u8], hi: u64, lo: u64) {
+    if hi == 0 {
+        push_decimal(inout dst, lo);
+        return;
+    }
+    let mut limbs: [u64; DECIMAL_LIMB_COUNT] = [
+        hi >> DECIMAL_LIMB_BITS,
+        hi & DECIMAL_LIMB_MASK,
+        lo >> DECIMAL_LIMB_BITS,
+        lo & DECIMAL_LIMB_MASK
+    ];
+    append_limbs(inout dst, inout limbs);
+}
+
+pub fn push_i128_decimal(inout dst: ChunkSeq[u8], hi: u64, lo: u64) {
+    if hi >> SIGN_SHIFT == 0 {
+        push_u128_decimal(inout dst, hi, lo);
+    } else {
+        dst.push(ASCII_MINUS);
+        let borrow: u64 = if lo == 0 { 0 } else { 1 };
+        push_u128_decimal(inout dst, (0u64 -% hi) -% borrow, 0u64 -% lo);
+    }
 }
 
 pub fn push_signed(inout r#out: ChunkSeq[u8], value: i64) {
     if value < 0 {
-        r#out.push(45);
+        r#out.push(ASCII_MINUS);
         push_decimal(inout r#out, wrapping_u64(wrapping_neg_i64(value)));
     } else {
         push_decimal(inout r#out, wrapping_u64(value));
@@ -93,7 +176,7 @@ pub fn push_signed(inout r#out: ChunkSeq[u8], value: i64) {
 }
 
 pub fn inc32(value: u32) -> u32 {
-    wrapping_add(value, 1)
+    value +% 1
 }
 
 // `u32::MAX`: an absent index or symbol in every table.
@@ -154,40 +237,49 @@ const HEAP_PROFILE_TOP_SITES: u64 = 40;
 const HEAP_PROFILE_RECORD_WORDS: u64 = 2;
 const HEAP_PROFILE_SITE_WORD: u64 = 2;
 
+copy struct SiteCount {
+    site: u64,
+    count: u64
+}
+
 pub fn heap_profile_text() -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     let records = stage2_heap_profile_word(0);
     if records == 0 {
         return text;
     }
-    let mut sites = ChunkSeq::new[u64]();
-    let mut counts = ChunkSeq::new[u64]();
+    // Each record contributes at most one distinct site. Count in order
+    // of first occurrence to preserve the tie break among equally hot sites.
+    let empty = SiteCount { site: 0, count: 0 };
+    let mut sites = ChunkSeq::new[SiteCount]();
+    sites.resize(records, empty);
+    let mut used: u64 = 0;
     for i in 0..records {
-        let site = stage2_heap_profile_word(wrapping_add(
-            wrapping_mul(i, HEAP_PROFILE_RECORD_WORDS),
-            HEAP_PROFILE_SITE_WORD
-        ));
+        let site = stage2_heap_profile_word(
+            (i *% HEAP_PROFILE_RECORD_WORDS) +% HEAP_PROFILE_SITE_WORD
+        );
         let mut found = false;
-        for k in 0..sites.len() {
-            if sites.try_get(k).unwrap_or(0) == site {
-                let _ = counts.try_set(k, wrapping_add(counts.try_get(k).unwrap_or(0), 1));
+        for k in 0..used {
+            let current = sites.try_get(k).unwrap_or(empty);
+            if current.site == site {
+                let _ = sites.try_set(k, SiteCount { site, count: current.count +% 1 });
                 found = true;
                 break;
             }
         }
         if !found {
-            sites.push(site);
-            counts.push(1);
+            let _ = sites.try_set(used, SiteCount { site, count: 1 });
+            used = used +% 1;
         }
     }
     text.extend(in "peak_mib=".as_bytes());
-    push_decimal(inout text, wrapping_mul(records, HEAP_PROFILE_SAMPLE_MIB));
+    push_decimal(inout text, records *% HEAP_PROFILE_SAMPLE_MIB);
     text.push(10);
     for _ in 0..HEAP_PROFILE_TOP_SITES {
         let mut best: u64 = 0;
         let mut best_count: u64 = 0;
-        for k in 0..sites.len() {
-            let count = counts.try_get(k).unwrap_or(0);
+        for k in 0..used {
+            let count = sites.try_get(k).unwrap_or(empty).count;
             if count > best_count {
                 best_count = count;
                 best = k;
@@ -197,11 +289,11 @@ pub fn heap_profile_text() -> ChunkSeq[u8] {
             break;
         }
         text.extend(in "site=".as_bytes());
-        push_decimal(inout text, sites.try_get(best).unwrap_or(0));
+        push_decimal(inout text, sites.try_get(best).unwrap_or(empty).site);
         text.extend(in " mib=".as_bytes());
-        push_decimal(inout text, wrapping_mul(best_count, HEAP_PROFILE_SAMPLE_MIB));
+        push_decimal(inout text, best_count *% HEAP_PROFILE_SAMPLE_MIB);
         text.push(10);
-        let _ = counts.try_set(best, 0);
+        let _ = sites.try_set(best, empty);
     }
     text
 }
@@ -225,13 +317,13 @@ pub fn put_text_words(inout r#out: ChunkSeq[u64], in bytes: Slice[u8]) {
     r#out.push(n);
     let full_words = n / PACKED_WORD_BYTES;
     for j in 0..full_words {
-        let word = match bytes.try_read_u64_le(wrapping_mul(j, PACKED_WORD_BYTES)) {
+        let word = match bytes.try_read_u64_le(j *% PACKED_WORD_BYTES) {
             Option::Some(word) => word,
             Option::None => 0,
         };
         r#out.push(word);
     }
-    let tail_start = wrapping_mul(full_words, PACKED_WORD_BYTES);
+    let tail_start = full_words *% PACKED_WORD_BYTES;
     if tail_start < n {
         let mut word: u64 = 0;
         let mut byte_index: u64 = 0;
@@ -241,7 +333,7 @@ pub fn put_text_words(inout r#out: ChunkSeq[u64], in bytes: Slice[u8]) {
                 Option::None => 0,
             };
             word = word | wrapping_shl_u64(byte, wrapping_u32(byte_index << 3));
-            byte_index = wrapping_add(byte_index, 1);
+            byte_index = byte_index +% 1;
         }
         r#out.push(word);
     }
@@ -317,8 +409,7 @@ pub fn stable_name_order(in names: Slice[u8], in offsets: Slice[u64], count: u64
             }
             base = end;
         }
-        order.clear();
-        order.extend(in merged.as_slice());
+        swap(inout order, inout merged);
         width = width +% width;
     }
     order

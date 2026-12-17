@@ -484,34 +484,26 @@ fn ops_new(inout names: Names, inout tables: Tables) -> Ops {
         set_by_symbol(inout kinds, kind_name, kind);
         // Register each integer conversion spelling.
         let widen = intern_kind(inout names, inout scratch, in "widen_", kind);
-        set_by_symbol(inout conversions, widen, wrapping_add(wrapping_mul(CONV_WIDEN, 16), kind));
+        set_by_symbol(inout conversions, widen, (CONV_WIDEN *% 16) +% kind);
         let narrow = intern_kind(inout names, inout scratch, in "narrow_", kind);
-        set_by_symbol(inout conversions, narrow, wrapping_add(wrapping_mul(CONV_NARROW, 16), kind));
+        set_by_symbol(inout conversions, narrow, (CONV_NARROW *% 16) +% kind);
         let wrapping = intern_kind(inout names, inout scratch, in "wrapping_", kind);
-        set_by_symbol(
-            inout conversions,
-            wrapping,
-            wrapping_add(wrapping_mul(CONV_WRAPPING, 16), kind)
-        );
+        set_by_symbol(inout conversions, wrapping, (CONV_WRAPPING *% 16) +% kind);
         let clamping_cast = intern_kind(inout names, inout scratch, in "saturating$", kind);
-        set_by_symbol(
-            inout conversions,
-            clamping_cast,
-            wrapping_add(wrapping_mul(CONV_SATURATING, 16), kind)
-        );
+        set_by_symbol(inout conversions, clamping_cast, (CONV_SATURATING *% 16) +% kind);
         let mut op: u32 = 1;
         loop {
             if op > BIT_OP_COUNT {
                 break;
             }
             let bit_name = intern_kind(inout names, inout scratch, bit_prefix(op), kind);
-            set_by_symbol(inout bit_builtins, bit_name, wrapping_add(wrapping_mul(op, 16), kind));
-            op = wrapping_add(op, 1);
+            set_by_symbol(inout bit_builtins, bit_name, (op *% 16) +% kind);
+            op = op +% 1;
         }
         let saturating = intern_kind(inout names, inout scratch, in "saturating_", kind);
         mark(inout float_flags, saturating, FLOAT_INTRINSIC);
-        set_by_symbol(inout float_ops, saturating, wrapping_add(FOP_SAT_BASE, kind));
-        kind = wrapping_add(kind, 1);
+        set_by_symbol(inout float_ops, saturating, FOP_SAT_BASE +% kind);
+        kind = kind +% 1;
     }
     let sqrt_sym = intern(inout names, in "sqrt");
     mark(inout float_flags, sqrt_sym, FLOAT_INTRINSIC | FLOAT_MATH);
@@ -597,7 +589,7 @@ fn ops_new(inout names: Names, inout tables: Tables) -> Ops {
         put(inout spelled, in atomic_method_name(code));
         let method = names.intern(in spelled.as_slice());
         set_by_symbol(inout atomic_ops, method, code);
-        code = wrapping_add(code, 1);
+        code = code +% 1;
     }
     tables.atomic_ops = atomic_ops;
     Ops {
@@ -708,6 +700,11 @@ impl Ops {
 
 // The decisions of one program.
 pub struct Gen {
+    // Nested instructions borrow independent buffers. Finished work is
+    // reused until the next heap rewind, when respine drops these caches.
+    free_words: ChunkSeq[ChunkSeq[u64]],
+    inline_types: ChunkSeq[u32],
+    text: ChunkSeq[u8],
     ctx: Ctx,
     tables: Tables,
     ops: Ops,
@@ -818,6 +815,19 @@ pub struct Gen {
 }
 
 impl Gen {
+    fn take_words(inout self.{free_words}) -> ChunkSeq[u64] {
+        match self.free_words.pop() {
+            Option::Some(buffer) => buffer,
+            Option::None => ChunkSeq::new[u64](),
+        }
+    }
+
+    fn recycle_words(inout self.{free_words}, sink buffer: ChunkSeq[u64]) {
+        let mut reusable = buffer;
+        reusable.clear();
+        self.free_words.push(sink reusable);
+    }
+
     // `IntegerKind::from_type`: a literal's default kind, or the kind the
     // type's name spells.
     fn kind_of(in self, ty: u32) -> u32 {
@@ -833,7 +843,7 @@ impl Gen {
 
     // The Cranelift lane of a value of type `ty` (`native::scalar` of the
     // defaulted type).
-    fn lane(inout self, ty: u32) -> u8 {
+    fn lane(inout self.{ctx.types, ops.f32_, ops.f64_, tables.kinds}, ty: u32) -> u8 {
         let defaulted = default_type(inout self.ctx.types, ty);
         let name = self.ctx.types.name(defaulted);
         if name == self.ops.f32_ {
@@ -877,7 +887,7 @@ impl Gen {
         if value < self.value_types.len() {
             let stored = u32_at(in self.value_types, value);
             if stored != 0 {
-                return wrapping_sub(stored, 1);
+                return stored -% 1;
             }
         }
         NONE32
@@ -888,12 +898,12 @@ impl Gen {
         ty != NONE32 && self.ctx.types.name(ty) == self.ops.never
     }
 
-    fn name(inout self, symbol: u32) {
+    fn name(inout self.{r#out, ctx.names}, symbol: u32) {
         self.ctx.names.write(symbol, inout self.r#out);
     }
 
     // The values of `func` (Rust's `f.values`), from its header's (value, type) words.
-    fn load_values(inout self, func: FnRow) {
+    fn load_values(inout self.{value_types, program}, func: FnRow) {
         self.value_types.clear();
         let end = add(func.ha, func.hn);
         let mut i = func.ha;
@@ -907,7 +917,7 @@ impl Gen {
                 if value >= self.value_types.len() {
                     self.value_types.resize(inc(value), 0);
                 }
-                let ok = self.value_types.try_set(value, wrapping_add(ty, 1));
+                let ok = self.value_types.try_set(value, ty +% 1);
                 i = add(i, 2);
             } else {
                 i = inc(i);
@@ -916,7 +926,13 @@ impl Gen {
     }
 
     // `Codegen::binary`'s instruction for `op` on lanes `lhs_lane` and `rhs_lane`.
-    fn binary(inout self, op: u32, lhs_lane: u8, rhs_lane: u8, unsigned: bool) {
+    fn binary(
+        inout self.{ctx.names, r#out, ops},
+        op: u32,
+        lhs_lane: u8,
+        rhs_lane: u8,
+        unsigned: bool
+    ) {
         if lhs_lane != rhs_lane {
             put(inout self.r#out, in "error mismatch");
             return;
@@ -1376,7 +1392,7 @@ impl Gen {
     // alone (no integer kind, or a one-word 64-bit one), the kind of a
     // narrow one, or NONE32 when the port does not emit it (a 128-bit kind,
     // or a type that may name a generic parameter, which `ty` substitutes).
-    fn coerce_word(inout self, ty: u32) -> u32 {
+    fn coerce_word(inout self.{ctx.types, ops.bool_, tables.kinds}, ty: u32) -> u32 {
         if ty == NONE32 {
             return 0;
         }
@@ -1424,7 +1440,7 @@ impl Gen {
 
     // Pushes one plan record: site, request code and its immediates.
     fn record(
-        inout self,
+        inout self.{plan},
         func_index: u64,
         block_index: u64,
         inst_index: u64,
@@ -1442,7 +1458,7 @@ impl Gen {
 
     // The plan of `Op::Constant`: `expr_at`'s `Literal` arm and `coerce`.
     fn plan_constant(
-        inout self,
+        inout self.{ctx.types, ops.bool_, plan, tables.kinds, ctx.world, ops.f64_, program},
         func_index: u64,
         block_index: u64,
         inst_index: u64,
@@ -1716,8 +1732,8 @@ fn split_entries(in words: ChunkSeq[u64], functions: u64) -> ChunkSeq[u64] {
             }
         }
         at = add(inc(at), u64_at(in words, at));
-        at = add(inc(at), wrapping_mul(FIELD_HOME_WORDS, u64_at(in words, at)));
-        at = add(inc(at), wrapping_mul(PLACE_HOME_WORDS, u64_at(in words, at)));
+        at = add(inc(at), FIELD_HOME_WORDS *% u64_at(in words, at));
+        at = add(inc(at), PLACE_HOME_WORDS *% u64_at(in words, at));
     }
     r#out
 }
@@ -1773,6 +1789,7 @@ fn read_gen_with_options(
     let mut reader = Reader { pos: 0 };
     let mut ctx = read_ctx_given(inout reader, in bytes, in given);
     let mut program = read_program_sized(inout reader, in bytes, in ctx);
+    let mut free_words = ChunkSeq::new[ChunkSeq[u64]]();
     // The handler facts (#2657), when the input has them.
     let mut handlers = read_handler_facts(
         inout reader,
@@ -1781,7 +1798,7 @@ fn read_gen_with_options(
         program.fn_count()
     );
     // The foreign-call facts (#2751), when the input has them.
-    let foreign = if foreign_bytes.len() == 0 {
+    let foreign = if foreign_bytes.is_empty() {
         read_foreign_facts(inout reader, in bytes, inout ctx.names)
     } else {
         let mut at = Reader { pos: 0 };
@@ -1792,7 +1809,8 @@ fn read_gen_with_options(
                 inout at,
                 in foreign_bytes,
                 inout ctx.names,
-                in program
+                in program,
+                inout free_words
             );
         }
         found
@@ -1860,20 +1878,23 @@ fn read_gen_with_options(
     }
     (
         Gen {
-            ctx: ctx,
-            tables: tables,
-            ops: ops,
+            free_words,
+            inline_types: ChunkSeq::new[u32](),
+            text: ChunkSeq::new[u8](),
+            ctx,
+            tables,
+            ops,
             layouts: layouts_new(),
-            program: program,
+            program,
             value_types: ChunkSeq::new[u32](),
             r#out: ChunkSeq::new[u8](),
             plan: ChunkSeq::new[u64](),
-            enums: enums,
+            enums,
             fi: 0,
-            handlers: handlers,
-            nested: nested,
-            inline_by_name: inline_by_name,
-            fn_by_name: fn_by_name,
+            handlers,
+            nested,
+            inline_by_name,
+            fn_by_name,
             fn_env: ChunkSeq::new[u64](),
             fn_lane: false,
             site_target: 0,
@@ -1881,7 +1902,7 @@ fn read_gen_with_options(
             tmc: ChunkSeq::new[u64](),
             tmc_flag: 0,
             hstack: ChunkSeq::new[u64](),
-            foreign: foreign,
+            foreign,
             foreign_first: ChunkSeq::new[u64](),
             bound_cont: NO_LOCAL,
             nested_depth: 0,
@@ -1898,12 +1919,12 @@ fn read_gen_with_options(
             drop_depth: 0,
             why: WHY_NONE,
             fused: ChunkSeq::new[u64](),
-            view_spans: view_spans,
+            view_spans,
             view_locals: ChunkSeq::new[u64](),
             plan_from: ChunkSeq::new[u64](),
             plan_to: ChunkSeq::new[u64](),
-            splits: splits,
-            split_at: split_at,
+            splits,
+            split_at,
             sp: splits_new(),
             session_active: false,
             session_effects: ChunkSeq::new[u32](),
@@ -2003,7 +2024,7 @@ fn nested_entries_of(
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..program.fn_count() {
         let insts = nested_call_insts(in program, in names, in handlers, in inline, in fns, fi);
-        if insts.len() == 0 {
+        if insts.is_empty() {
             continue;
         }
         nested.push(NESTED_CALLS_ENTRY | fi);
@@ -2025,8 +2046,8 @@ pub fn codegen_scalar_body_plan_prefix_why(
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let codegen = read_gen_with(in bytes, BodyFacts::Calls, in foreign);
     let nested = nested_entries(in codegen);
-    let mut whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut plans = body_plans_why(sink codegen, inout whys);
+    let (initial, whys) = body_plans_why(sink codegen, true);
+    let mut plans = initial;
     plans.extend(in nested.as_slice());
     (plans, whys)
 }
@@ -2099,7 +2120,7 @@ pub fn codegen_scalar_session_plan(
     let from = u64_at(in codegen.plan_from, entry_fi);
     codegen.why = WHY_NONE;
     codegen.body(entry_fi, from, inout words);
-    let ok = words.len() != 0;
+    let ok = !words.is_empty();
     (ok, words, codegen.why)
 }
 
@@ -2152,15 +2173,15 @@ pub fn codegen_scalar_body_plan_bytes_with_homes_given(
 
 fn finish_body_plans(sink codegen: Gen) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let nested = nested_entries(in codegen);
-    let mut whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut plans = body_plans_why(sink codegen, inout whys);
+    let (initial, whys) = body_plans_why(sink codegen, true);
+    let mut plans = initial;
     plans.extend(in nested.as_slice());
     (plans, whys)
 }
 
 fn body_plans(sink codegen: Gen) -> ChunkSeq[u64] {
-    let mut whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    body_plans_why(sink codegen, inout whys)
+    let (plans, _) = body_plans_why(sink codegen, false);
+    plans
 }
 
 // Room kept ahead in the tables a function's plan or body grows, so that
@@ -2224,7 +2245,7 @@ fn layouts_fit(in g: Gen, reserved_at: u64) -> bool {
     g.layouts.peak() <= add(reserved_at, LAYOUT_ROWS_RESERVE)
 }
 
-fn keep_layout_room(inout g: Gen, reserved_at: u64) -> u64 {
+fn keep_layout_room(inout g.{layouts}: Gen, reserved_at: u64) -> u64 {
     let rows = g.layouts.rows();
     if g.layouts.peak() <= add(reserved_at, LAYOUT_ROWS_RESERVE / 2) {
         return reserved_at;
@@ -2233,7 +2254,8 @@ fn keep_layout_room(inout g: Gen, reserved_at: u64) -> u64 {
     rows
 }
 
-fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64] {
+fn body_plans_why(sink codegen: Gen, report: bool) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut whys = ChunkSeq::new[u64]();
     let mut codegen = codegen;
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let count = codegen.program.fn_count();
@@ -2243,7 +2265,9 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
     let mut freeing = stage2_heap_mark() != 0;
     codegen.plan_from.reserve(count);
     codegen.plan_to.reserve(count);
-    whys.reserve(count);
+    if report {
+        whys.reserve(count);
+    }
     let mut layout_rows = codegen.layouts.rows();
     let mut plan_room = codegen.plan.len();
     let mut types_room = codegen.value_types.len();
@@ -2259,7 +2283,7 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
     // The hole `respine` rebuilds the records in, before each reset.
     let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let hole_end = if freeing {
-        hole.reserve(wrapping_mul(RESPINE_HALF_BYTES, 2));
+        hole.reserve(RESPINE_HALF_BYTES *% 2);
         stage2_heap_mark()
     } else {
         0
@@ -2278,16 +2302,13 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
                 && layouts_fit(in codegen, layout_rows)
                 && same_footprint(before, footprint(in codegen))
             {
-                let at = wrapping_sub(
-                    hole_end,
-                    wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
-                );
+                let at = hole_end -% ((2 -% half) *% RESPINE_HALF_BYTES);
                 let outside = stage2_heap_swap(at);
                 respine(inout codegen);
                 let rebuilt = stage2_heap_swap(outside);
                 freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
                 stage2_heap_reset(mark);
-                half = wrapping_sub(1, half);
+                half = 1 -% half;
             } else if !fits {
                 codegen.plan.reserve(PLAN_WORDS_RESERVE);
                 plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
@@ -2300,7 +2321,7 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
     }
     let mut out_room: u64 = 0;
     if freeing {
-        let estimate = wrapping_mul(count, BODY_WORDS_PER_FUNCTION);
+        let estimate = count *% BODY_WORDS_PER_FUNCTION;
         let body_room = if estimate > BODY_WORDS_RESERVE {
             estimate
         } else {
@@ -2325,25 +2346,24 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
                 && layouts_fit(in codegen, layout_rows)
                 && same_footprint(before, footprint(in codegen))
             {
-                let at = wrapping_sub(
-                    hole_end,
-                    wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
-                );
+                let at = hole_end -% ((2 -% half) *% RESPINE_HALF_BYTES);
                 let outside = stage2_heap_swap(at);
                 respine(inout codegen);
                 let rebuilt = stage2_heap_swap(outside);
                 freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
                 stage2_heap_reset(mark);
-                half = wrapping_sub(1, half);
+                half = 1 -% half;
             } else if !fits {
                 r#out.reserve(BODY_WORDS_RESERVE);
                 out_room = add(r#out.len(), BODY_WORDS_RESERVE);
             }
             layout_rows = keep_layout_room(inout codegen, layout_rows);
         }
-        whys.push(codegen.why);
+        if report {
+            whys.push(codegen.why);
+        }
     }
-    r#out
+    (r#out, whys)
 }
 
 // `codegen_scalar_body_plan_bytes` of a string (the differential's entry,

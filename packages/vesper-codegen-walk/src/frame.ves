@@ -199,25 +199,25 @@ fn caps_new() -> Caps {
     }
 }
 
-fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn at64(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn at8(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn at8(in s: Slice[u8], i: u64) -> u8 {
     s.try_get(i).unwrap_or(0)
 }
 
 impl Caps {
     // The byte order of keys i and j (Rust `str` order): -1, 0 or 1.
     fn cmp(in self, i: u64, j: u64) -> i32 {
-        let a = at64(in self.ka, i);
-        let an = wrapping_sub(at64(in self.ke, i), a);
-        let b = at64(in self.ka, j);
-        let bn = wrapping_sub(at64(in self.ke, j), b);
+        let a = at64(in self.ka.as_slice(), i);
+        let an = at64(in self.ke.as_slice(), i) -% a;
+        let b = at64(in self.ka.as_slice(), j);
+        let bn = at64(in self.ke.as_slice(), j) -% b;
         let n = if an < bn { an } else { bn };
         for k in 0..n {
-            let x = at8(in self.text, add(a, k));
-            let y = at8(in self.text, add(b, k));
+            let x = at8(in self.text.as_slice(), add(a, k));
+            let y = at8(in self.text.as_slice(), add(b, k));
             if x < y {
                 return -1;
             }
@@ -253,41 +253,32 @@ impl Caps {
                 return;
             }
         }
+        // Keep the handful of identities in key order.
+        let mut j = n;
+        while j > 0 && self.cmp(j -% 1, j) > 0 {
+            let prev = j -% 1;
+            let _ = self.ka.try_set(j, at64(in self.ka.as_slice(), prev));
+            let _ = self.ke.try_set(j, at64(in self.ke.as_slice(), prev));
+            let _ = self.ia.try_set(j, at64(in self.ia.as_slice(), prev));
+            let _ = self.ie.try_set(j, at64(in self.ie.as_slice(), prev));
+            let _ = self.ka.try_set(prev, key_a);
+            let _ = self.ke.try_set(prev, key_e);
+            let _ = self.ia.try_set(prev, id_a);
+            let _ = self.ie.try_set(prev, id_e);
+            j = prev;
+        }
     }
 
     // The `K <key> <identity>` lines, in key order.
     fn write(in self, inout o: ChunkSeq[u8]) {
-        let n = self.ka.len();
-        let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-        for i in 0..n {
-            order.push(i);
-        }
-        // Insertion sort: a function has a handful of identities.
-        for i in 1..n {
-            let mut j = i;
-            loop {
-                if j == 0 {
-                    break;
-                }
-                let x = at64(in order, wrapping_sub(j, 1));
-                let y = at64(in order, j);
-                if self.cmp(x, y) <= 0 {
-                    break;
-                }
-                let ok1 = order.try_set(wrapping_sub(j, 1), y);
-                let ok2 = order.try_set(j, x);
-                j = wrapping_sub(j, 1);
-            }
-        }
-        for k in 0..n {
-            let i = at64(in order, k);
+        for i in 0..self.ka.len() {
             put(inout o, "K ");
-            for b in at64(in self.ka, i)..at64(in self.ke, i) {
-                o.push(at8(in self.text, b));
+            for b in at64(in self.ka.as_slice(), i)..at64(in self.ke.as_slice(), i) {
+                o.push(at8(in self.text.as_slice(), b));
             }
             o.push(32);
-            for b in at64(in self.ia, i)..at64(in self.ie, i) {
-                o.push(at8(in self.text, b));
+            for b in at64(in self.ia.as_slice(), i)..at64(in self.ie.as_slice(), i) {
+                o.push(at8(in self.text.as_slice(), b));
             }
             o.push(10);
         }
@@ -454,7 +445,7 @@ pub fn frame_plan(
     operands_only: bool,
     pass_trace: bool,
     trace_host: bool,
-    inout o: ChunkSeq[u8],
+    inout line: ChunkSeq[u8],
     inout err: Errs,
     inout plain: bool
 ) -> bool {
@@ -466,7 +457,7 @@ pub fn frame_plan(
     if !result.ok {
         return false;
     }
-    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let begin = line.len();
     put(inout line, "trace=");
     bit(inout line, pass_trace);
     put(inout line, " fail=");
@@ -495,6 +486,7 @@ pub fn frame_plan(
         let p = f.param(i);
         let l = layout_facts(inout ls, inout t, inout names, in wd, p.ty, inout err);
         if !l.ok {
+            line.truncate(begin);
             return false;
         }
         put(inout line, "P ");
@@ -502,6 +494,7 @@ pub fn frame_plan(
         if p.pass == TyPass::Inout && !l.aggregate {
             let v = scalar(in t, in names, in d, k, info, p.ty, inout err);
             if v == V_NONE {
+                line.truncate(begin);
                 return false;
             }
             put(inout line, " load ");
@@ -534,7 +527,6 @@ pub fn frame_plan(
         plain = false;
     }
     caps.write(inout line);
-    o.extend(in line.as_slice());
     true
 }
 
@@ -607,6 +599,11 @@ pub fn frames_bytes(in b: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // The plans of every task of the input; `gates` adds the `G` lines.
+struct TaskBuffers {
+    roots: ChunkSeq[u32],
+    words: ChunkSeq[u64],
+}
+
 fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in b);
@@ -616,6 +613,7 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
     let facts = program_facts(in c.names, in d, in p);
     let mut ls = layouts_new();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut buffers = TaskBuffers { roots: ChunkSeq::new[u32](), words: ChunkSeq::new[u64]() };
     for ti in 0..d.tasks.len() {
         let task = d.task(ti);
         if task.more_roots {
@@ -630,15 +628,15 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
             put(inout o, " 0\n");
         }
         // The roots: the entry, then a library's other exports.
-        let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        roots.push(task.entry);
+        buffers.roots.clear();
+        buffers.roots.push(task.entry);
         if task.library {
             let mut tj = add(ti, 1);
             loop {
                 if tj >= d.tasks.len() || !d.task(tj).more_roots {
                     break;
                 }
-                roots.push(d.task(tj).entry);
+                buffers.roots.push(d.task(tj).entry);
                 tj = add(tj, 1);
             }
         }
@@ -652,14 +650,15 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
             in d,
             in facts,
             k,
-            in roots,
+            in buffers.roots,
             trace_ok
         );
         let mut err = Errs { text: ChunkSeq::new[u8]() };
         // An entry passes `compile_entry`'s checks; a library compiles
         // every export as a standalone instance.
         let checked = if task.library {
-            found.err.len() != 0 || all_roots_found(in c.names, in found, in roots, inout err)
+            !found.err.is_empty()
+                || all_roots_found(in c.names, in found, in buffers.roots, inout err)
         } else {
             check_entry_traced(
                 inout c.types,
@@ -675,7 +674,7 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
         // signature that refuses stops the build before any frame.
         let mut scratch: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let declared = checked
-            && found.err.len() == 0
+            && found.err.is_empty()
             && declare_roots(
                 inout ls,
                 inout c.types,
@@ -684,7 +683,7 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
                 in d,
                 k,
                 in found,
-                in roots,
+                in buffers.roots,
                 task.optimize,
                 inout scratch,
                 inout err
@@ -698,7 +697,7 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
                 let f = concrete(inout c.types, inout c.names, in d, x.name, in vars);
                 let mut abi = default_abi();
                 if task.optimize
-                    && !is_root(in roots, x.key)
+                    && !is_root(in buffers.roots, x.key)
                     && !internal(
                         inout ls,
                         inout c.types,
@@ -775,12 +774,12 @@ fn plan_tasks(in b: Slice[u8], gates: bool) -> ChunkSeq[u64] {
         if ok {
             // The type table of the `V` lines (check-layout's stream: 1,
             // the names, the types), as decimal words.
-            let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            table.finish(inout words);
+            buffers.words.clear();
+            table.finish(inout buffers.words);
             put(inout o, "W");
-            for j in 0..words.len() {
+            for j in 0..buffers.words.len() {
                 put(inout o, " ");
-                push_decimal(inout o, u64_at(in words, j));
+                push_decimal(inout o, u64_at(in buffers.words, j));
             }
             o.push(10);
         }

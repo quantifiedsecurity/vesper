@@ -57,7 +57,7 @@ fn safe_code(in code: Slice[u8], arch: u16) -> bool {
             return false;
         }
         for i in 0..(code.len() / ARM_WORD_BYTES) {
-            let instruction = code.try_read_u32_le(wrapping_mul(i, ARM_WORD_BYTES)).unwrap_or(0);
+            let instruction = code.try_read_u32_le(i *% ARM_WORD_BYTES).unwrap_or(0);
             if (instruction & MSR_MASK) == MSR_POR {
                 return false;
             }
@@ -65,11 +65,11 @@ fn safe_code(in code: Slice[u8], arch: u16) -> bool {
         return true;
     }
     for i in 0..code.len() {
-        if code.try_get(i).unwrap_or(0) != EXTENDED || wrapping_add(i, MODRM_AT) >= code.len() {
+        if code.try_get(i).unwrap_or(0) != EXTENDED || (i +% MODRM_AT) >= code.len() {
             continue;
         }
-        let op = code.try_get(wrapping_add(i, 1)).unwrap_or(0);
-        let mode = code.try_get(wrapping_add(i, MODRM_AT)).unwrap_or(0);
+        let op = code.try_get(i +% 1).unwrap_or(0);
+        let mode = code.try_get(i +% MODRM_AT).unwrap_or(0);
         if op == SYSTEM && mode == WRPKRU {
             return false;
         }
@@ -84,7 +84,7 @@ fn safe_code(in code: Slice[u8], arch: u16) -> bool {
 }
 
 fn fits(start: u64, size: u64, limit: u64) -> bool {
-    start <= limit && size <= wrapping_sub(limit, start)
+    start <= limit && size <= (limit -% start)
 }
 
 // None for a refused input. Some(false) for an ordinary data-only object.
@@ -99,34 +99,32 @@ fn inspect_elf(in elf: Slice[u8], arch: u16) -> Option[bool] {
     let table = elf.try_read_u64_le(SECTIONS_AT).unwrap_or(INVALID);
     let count = widen_u64(elf.try_read_u16_le(SECTION_COUNT_AT).unwrap_or(0));
     let names = widen_u64(elf.try_read_u16_le(NAMES_INDEX_AT).unwrap_or(0));
-    if names >= count || !fits(table, wrapping_mul(count, SECTION_BYTES), elf.len()) {
+    if names >= count || !fits(table, count *% SECTION_BYTES, elf.len()) {
         return Option::None;
     }
-    let strings = wrapping_add(table, wrapping_mul(names, SECTION_BYTES));
-    let start = elf.try_read_u64_le(wrapping_add(strings, DATA_AT)).unwrap_or(INVALID);
-    let size = elf.try_read_u64_le(wrapping_add(strings, DATA_SIZE)).unwrap_or(INVALID);
+    let strings = table +% (names *% SECTION_BYTES);
+    let start = elf.try_read_u64_le(strings +% DATA_AT).unwrap_or(INVALID);
+    let size = elf.try_read_u64_le(strings +% DATA_SIZE).unwrap_or(INVALID);
     if !fits(start, size, elf.len()) {
         return Option::None;
     }
     let mut text = false;
     for i in 0..count {
-        let s = wrapping_add(table, wrapping_mul(i, SECTION_BYTES));
+        let s = table +% (i *% SECTION_BYTES);
         let name = widen_u64(elf.try_read_u32_le(s).unwrap_or(0));
-        if name >= size
-            || begins(in elf[wrapping_add(start, name)..wrapping_add(start, size)], in LTO)
-        {
+        if name >= size || begins(in elf[(start +% name)..(start +% size)], in LTO) {
             return Option::None;
         }
-        let flags = elf.try_read_u64_le(wrapping_add(s, SECTION_FLAGS)).unwrap_or(0);
+        let flags = elf.try_read_u64_le(s +% SECTION_FLAGS).unwrap_or(0);
         if (flags & EXECUTABLE) == 0 {
             continue;
         }
-        let offset = elf.try_read_u64_le(wrapping_add(s, DATA_AT)).unwrap_or(INVALID);
-        let n = elf.try_read_u64_le(wrapping_add(s, DATA_SIZE)).unwrap_or(INVALID);
+        let offset = elf.try_read_u64_le(s +% DATA_AT).unwrap_or(INVALID);
+        let n = elf.try_read_u64_le(s +% DATA_SIZE).unwrap_or(INVALID);
         if !fits(offset, n, elf.len())
             || (flags & COMPRESSED) != 0
-            || elf.try_read_u32_le(wrapping_add(s, SECTION_TYPE)).unwrap_or(0) == NO_BYTES
-            || !safe_code(in elf[offset..wrapping_add(offset, n)], arch)
+            || elf.try_read_u32_le(s +% SECTION_TYPE).unwrap_or(0) == NO_BYTES
+            || !safe_code(in elf[offset..(offset +% n)], arch)
         {
             return Option::None;
         }
@@ -158,7 +156,7 @@ pub fn inspect_archive(in caller: Slice[u8], in bytes: Slice[u8], in pin: Slice[
         if !fits(pos, MEMBER_SIZE, bytes.len()) {
             return false;
         }
-        let start = wrapping_add(pos, MEMBER_SIZE);
+        let start = pos +% MEMBER_SIZE;
         let header = bytes[pos..start];
         let trailer = TRAILER;
         if !header[trailer..MEMBER_SIZE].eq(in END_MEMBER.as_bytes()) {
@@ -169,7 +167,7 @@ pub fn inspect_archive(in caller: Slice[u8], in bytes: Slice[u8], in pin: Slice[
             if end == TRAILER || header.try_get(end).unwrap_or(SPACE) == SPACE {
                 break;
             }
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         let size_at = SIZE_FIELD;
         let size = match parse_u64(in header[size_at..end]) {
@@ -179,7 +177,7 @@ pub fn inspect_archive(in caller: Slice[u8], in bytes: Slice[u8], in pin: Slice[
         if !fits(start, size, bytes.len()) {
             return false;
         }
-        let stop = wrapping_add(start, size);
+        let stop = start +% size;
         if !begins(in header, in AR_SYMBOLS)
             && !begins(in header, in AR_LONG_NAMES)
             && !begins(in header, in AR_SYMBOLS64)
@@ -189,6 +187,6 @@ pub fn inspect_archive(in caller: Slice[u8], in bytes: Slice[u8], in pin: Slice[
                 Option::None => return false,
             }
         }
-        pos = wrapping_add(stop, size & 1);
+        pos = stop +% (size & 1);
     }
 }

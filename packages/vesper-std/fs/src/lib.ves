@@ -101,7 +101,7 @@ pub fn raise_io[T](word: u64) -> T eff [Fail[IoError]] {
 
 pub fn raise_kind[T](kind: u32) -> T eff [Fail[IoError]] {
     Fail::raise(IoError {
-        kind: kind,
+        kind,
         os: 0,
     })
 }
@@ -179,7 +179,7 @@ pub fn read_path_limit(
     // did not grow ends at the same `read` that finds its end; a file that
     // grew is read on to its end (or the limit).
     let n = os_file_len(fd);
-    let first = if n < limit { wrapping_add(n, 1) } else { limit };
+    let first = if n < limit { n +% 1 } else { limit };
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     buf.resize(first, 0);
     let got = os_read(fd, inout buf, 0, inout err);
@@ -190,11 +190,11 @@ pub fn read_path_limit(
             if at >= limit {
                 break;
             }
-            let room = wrapping_sub(limit, at);
+            let room = limit -% at;
             let step: u64 = if room < 4096 { room } else { 4096 };
-            buf.resize(wrapping_add(at, step), 0);
+            buf.resize(at +% step, 0);
             let m = os_read(fd, inout buf, at, inout err);
-            buf.truncate(wrapping_add(at, m));
+            buf.truncate(at +% m);
             if m == 0 || err != 0 {
                 break;
             }
@@ -221,7 +221,7 @@ pub fn open_reader(in path: Slice[u8]) -> Reader eff [Ffi[StdFs], Fail[IoError]]
     if fd < 0 {
         return raise_io(err);
     }
-    Reader { fd: fd }
+    Reader { fd }
 }
 
 // The next `max` bytes of the file, fewer only at its end, in `buf` (which
@@ -297,6 +297,8 @@ pub fn write_stderr(in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     write_stream(STDERR_FD, in data);
 }
 
+const DECIMAL_RADIX: u64 = 10;
+const ASCII_ZERO: u64 = 48;
 const STDERR_FD: i32 = 2;
 
 pub fn stderr_accepts_ansi() -> bool eff [Ffi[StdFs]] {
@@ -340,14 +342,14 @@ fn push_hex(inout r#out: ChunkSeq[u8], n: u64) {
     loop {
         let d = wrapping_u8(wrapping_shr_u64(n, wrapping_u32(shift)) & 15);
         if d < 10 {
-            r#out.push(wrapping_add(d, 48));
+            r#out.push(d +% 48);
         } else {
-            r#out.push(wrapping_add(d, 87));
+            r#out.push(d +% 87);
         }
         if shift == 0 {
             break;
         }
-        shift = wrapping_sub(shift, 4);
+        shift = shift -% 4;
     }
 }
 
@@ -395,7 +397,7 @@ fn replace_path_inner(
     let mut fd: i32 = -1;
     loop {
         temp.truncate(0);
-        if temporary.len() != 0 {
+        if !temporary.is_empty() {
             temp.extend(in temporary);
         } else {
             temp.extend(in path[0..cut]);
@@ -414,10 +416,10 @@ fn replace_path_inner(
         if fd >= 0 {
             break;
         }
-        if temporary.len() != 0 || os_word_kind(err) != already_exists() || n >= 4294967295 {
+        if !temporary.is_empty() || os_word_kind(err) != already_exists() || n >= 4294967295 {
             return raise_io(err);
         }
-        n = wrapping_add(n, 1);
+        n = n +% 1;
     }
     staged = true;
     let failed = os_write(fd, in data, inout err);
@@ -511,15 +513,15 @@ pub fn read_nofollow_limit(
             if at >= limit {
                 break;
             }
-            let room = wrapping_sub(limit, at);
+            let room = limit -% at;
             let step: u64 = if room < 65536 { room } else { 65536 };
-            buf.resize(wrapping_add(at, step), 0);
+            buf.resize(at +% step, 0);
             let m = os_read(fd, inout buf, at, inout err);
-            buf.truncate(wrapping_add(at, m));
+            buf.truncate(at +% m);
             if m < step || err != 0 {
                 break;
             }
-            at = wrapping_add(at, m);
+            at = at +% m;
         }
     }
     os_close(fd);
@@ -528,7 +530,7 @@ pub fn read_nofollow_limit(
     }
     Opened {
         bytes: buf,
-        id: id,
+        id,
     }
 }
 
@@ -771,22 +773,23 @@ fn os_error_suffix(inout r#out: ChunkSeq[u8], os: u32) {
     let mut n = widen_u64(os);
     if os >= 2147483648 {
         r#out.push(45);
-        n = wrapping_sub(4294967296, n);
+        n = 4294967296 -% n;
     }
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut place: u64 = 1;
+    while place <= n / DECIMAL_RADIX {
+        place = place *% DECIMAL_RADIX;
+    }
     loop {
-        digits.push(wrapping_u8(wrapping_add(48, n % 10)));
-        n = n / 10;
-        if n == 0 {
+        let mut digit: u64 = 0;
+        while n >= place {
+            n = n -% place;
+            digit = digit +% 1;
+        }
+        r#out.push(wrapping_u8(ASCII_ZERO +% digit));
+        if place == 1 {
             break;
         }
-    }
-    let len = digits.len();
-    for i in 0..len {
-        match digits.try_get(wrapping_sub(wrapping_sub(len, 1), i)) {
-            Option::Some(d) => r#out.push(d),
-            Option::None => (),
-        }
+        place = place / DECIMAL_RADIX;
     }
     r#out.push(41);
 }

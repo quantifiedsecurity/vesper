@@ -18,10 +18,7 @@ use self::{
 use self::util::{add, inc, mnode, mprop, tnode};
 use self::sim::{flag_off};
 
-pub copy enum WinUiStageFault {
-    View(ViewFault),
-    Backend(BackendFault)
-}
+pub use self::backend_faults::{WinUiStageFault};
 
 pub copy enum WinUiChildEdit {
     Insert {
@@ -237,53 +234,55 @@ fn input_property(in prepared: Prepared, patch: Op) -> Option[MProp] {
     prepared.m.props.try_get(index)
 }
 
-fn encode_patch(inout words: ChunkSeq[u64], patch: Op, in prepared: Prepared) -> bool {
-    let start = words.len();
+fn emit_word(inout words: Slice[u64], inout at: u64, value: u64) {
+    words.try_set(at, value);
+    at = inc(at);
+}
+
+fn encode_patch(inout words: Slice[u64], start: u64, patch: Op, in prepared: Prepared) -> bool {
+    let mut at = start;
     let session = prepared.session;
-    words.push(patch.tag);
+    emit_word(inout words, inout at, patch.tag);
     if patch.tag == OpTag::SetRoot {
-        words.push(patch.a);
-        words.push(session);
-        words.push(patch.b);
+        emit_word(inout words, inout at, patch.a);
+        emit_word(inout words, inout at, session);
+        emit_word(inout words, inout at, patch.b);
     } else {
-        words.push(session);
-        words.push(patch.a);
+        emit_word(inout words, inout at, session);
+        emit_word(inout words, inout at, patch.a);
         if patch.tag == OpTag::Create {
-            words.push(patch.b);
+            emit_word(inout words, inout at, patch.b);
         } else if patch.tag == OpTag::BindSlot || patch.tag == OpTag::UnbindSlot {
-            words.push(patch.b);
-            words.push(session);
-            words.push(patch.c);
+            emit_word(inout words, inout at, patch.b);
+            emit_word(inout words, inout at, session);
+            emit_word(inout words, inout at, patch.c);
         } else if patch.tag == OpTag::Subscribe {
-            words.push(patch.b);
-            words.push(patch.c);
-            words.push(session);
-            words.push(patch.d);
+            emit_word(inout words, inout at, patch.b);
+            emit_word(inout words, inout at, patch.c);
+            emit_word(inout words, inout at, session);
+            emit_word(inout words, inout at, patch.d);
         } else if patch.tag == OpTag::RemoveChild
             || patch.tag == OpTag::InsertChild
             || patch.tag == OpTag::MoveChild
         {
-            words.push(session);
-            words.push(patch.b);
-            words.push(patch.c);
+            emit_word(inout words, inout at, session);
+            emit_word(inout words, inout at, patch.b);
+            emit_word(inout words, inout at, patch.c);
             if patch.tag == OpTag::MoveChild {
-                words.push(patch.d);
+                emit_word(inout words, inout at, patch.d);
             }
         }
     }
     if patch.tag == OpTag::BindSlot || patch.tag == OpTag::SetSlot {
         match input_property(in prepared, patch) {
             Option::Some(value) => {
-                words.push(value.tag);
-                words.push(value.payload);
-                words.push(value.tstart);
-                words.push(value.tlen);
+                emit_word(inout words, inout at, value.tag);
+                emit_word(inout words, inout at, value.payload);
+                words.try_set(at, value.tstart);
+                words.try_set(inc(at), value.tlen);
             },
             Option::None => return false,
         }
-    }
-    while words.len() < add(start, PATCH_WORDS) {
-        words.push(0);
     }
     true
 }
@@ -296,11 +295,14 @@ pub fn winui_stage_prepared(
         Option::Some(fault) => return Result::Err(WinUiStageFault::View(fault)),
         Option::None => (),
     }
-    let mut words = ChunkSeq::new[u64]();
+    // Every encoded patch occupies PATCH_WORDS, including zero padding.
+    let count = prepared.ops.len() *% PATCH_WORDS;
+    let mut words = ChunkSeq::with_capacity[u64](count);
+    words.resize(count, 0);
     for i in 0..prepared.ops.len() {
         match prepared.ops.try_get(i) {
             Option::Some(patch) => {
-                if !encode_patch(inout words, patch, in prepared) {
+                if !encode_patch(inout words.as_slice_mut(), i *% PATCH_WORDS, patch, in prepared) {
                     return Result::Err(WinUiStageFault::View(ViewFault::PropertyType {
                         key: tnode(in prepared.tree.nodes, patch.d).key,
                         property: patch.b
@@ -417,7 +419,10 @@ pub fn winui_stage(
 
 // The host publishes only after its native transaction succeeds, while still
 // on the UI thread and before delivering any events collected during replay.
-pub fn winui_publish(inout published: Recorder, in staged: Recorder) -> Option[BackendFault] {
+pub fn winui_publish(
+    inout published.{has_reject, lim, reject, st}: Recorder,
+    in staged: Recorder
+) -> Option[BackendFault] {
     if !staged.st.has_session
         || (published.st.has_session && published.st.session != staged.st.session)
     {

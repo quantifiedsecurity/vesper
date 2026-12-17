@@ -29,7 +29,9 @@
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{add, inc, n32, push_decimal, push_signed, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, push_decimal, push_signed, return_vector, take_vector, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, default_type, substitute, TyKind, TyPass};
 use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, span_row, vector_words};
@@ -182,8 +184,8 @@ pub struct Env {
 fn read_text(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -> u32 {
     let len = reader.word(in bytes);
     let start = reader.pos;
-    let name = names.intern(in bytes[start..wrapping_add(start, len)]);
-    reader.pos = wrapping_add(start, wrapping_mul(wrapping_add(len, 7) / 8, 8));
+    let name = names.intern(in bytes[start..(start +% len)]);
+    reader.pos = start +% (((len +% 7) / 8) *% 8);
     name
 }
 
@@ -239,7 +241,22 @@ fn read_env_facts(
     in bytes: Slice[u8],
     inout names: Names,
     functions: u64,
-    inout e: Env
+    inout e.{
+        ca,
+        cflag,
+        cl_a,
+        cl_lent,
+        cl_n,
+        cu,
+        cua,
+        cun,
+        fns,
+        free,
+        free_a,
+        free_n,
+        ret,
+        views
+    }: Env
 ) {
     let fn_count = reader.word(in bytes);
     for i in 0..fn_count {
@@ -259,7 +276,7 @@ fn read_env_facts(
     for i in 0..view_count {
         let start = reader.word(in bytes);
         let end = reader.word(in bytes);
-        e.views.push(SpanRow { start: start, end: end, ty: 0 });
+        e.views.push(SpanRow { start, end, ty: 0 });
     }
     for f in 0..functions {
         e.free_a.push(e.free.len());
@@ -320,7 +337,7 @@ impl Env {
         find_span(in self.views, start, end) < self.views.len()
     }
 
-    fn digit(inout self, inout names: Names, i: u64) -> u32 {
+    fn digit(inout self.{digits}, inout names: Names, i: u64) -> u32 {
         loop {
             if self.digits.len() > i {
                 break;
@@ -338,7 +355,7 @@ impl Env {
 
 // `Layout::of(world, ty)`: the layout id, or NONE32 when it is refused.
 // Layouts are cached by type id, so each type is built once.
-fn lay(inout e: Env, inout c: Ctx, ty: u32) -> u32 {
+fn lay(inout e.{lcache, ls}: Env, inout c.{names, types, world}: Ctx, ty: u32) -> u32 {
     if ty == NONE32 {
         return NONE32;
     }
@@ -347,19 +364,19 @@ fn lay(inout e: Env, inout c: Ctx, ty: u32) -> u32 {
         return NONE32;
     }
     if cached != LC_UNKNOWN {
-        return wrapping_sub(cached, LC_BASE);
+        return cached -% LC_BASE;
     }
     let layout = layout_of(inout e.ls, inout c.types, inout c.names, in c.world, ty);
     let entry = if layout == NONE32 {
         LC_REFUSED
     } else {
-        wrapping_add(layout, LC_BASE)
+        layout +% LC_BASE
     };
     set_by_symbol(inout e.lcache, ty, entry);
     layout
 }
 
-fn aggregate(inout e: Env, inout c: Ctx, ty: u32) -> bool {
+fn aggregate(inout e.{lcache, ls}: Env, inout c.{names, types, world}: Ctx, ty: u32) -> bool {
     let layout = lay(inout e, inout c, ty);
     layout != NONE32 && e.ls.aggregate(layout)
 }
@@ -455,7 +472,7 @@ fn on_stack(in seen: ChunkSeq[u32], item: u32) -> bool {
 fn pop32(inout seen: ChunkSeq[u32]) {
     let n = seen.len();
     if n > 0 {
-        seen.truncate(wrapping_sub(n, 1));
+        seen.truncate(n -% 1);
     }
 }
 
@@ -553,14 +570,18 @@ fn is_wide_name(in c: Ctx, name: u32) -> bool {
 
 // `fip::needs_drop`.
 pub fn needs_drop(inout c: Ctx, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    drop_visit(inout c, ty, inout seen, false)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = drop_visit(inout c, ty, inout seen, false);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // `fip::may_need_drop`.
 fn may_need_drop(inout c: Ctx, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    drop_visit(inout c, ty, inout seen, true)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = drop_visit(inout c, ty, inout seen, true);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // `fip::type_contains_box`: `seen` holds the ADT names on the walk.
@@ -608,8 +629,10 @@ fn box_visit(inout c: Ctx, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
 }
 
 pub fn contains_box(inout c: Ctx, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    box_visit(inout c, ty, inout seen)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = box_visit(inout c, ty, inout seen);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // `fip::elem_needs_drop`.
@@ -665,8 +688,10 @@ fn recursive_visit(inout c: Ctx, ty0: u32, inout seen: ChunkSeq[u32]) -> bool {
 }
 
 pub fn type_is_recursive(inout c: Ctx, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    recursive_visit(inout c, ty, inout seen)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = recursive_visit(inout c, ty, inout seen);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // The drop facts of `ty` as five digits (`needs_drop`, `may_need_drop`,
@@ -909,10 +934,10 @@ fn split_walk(inout e: Env, inout c: Ctx, layout: u32, base: i64, inout r#out: L
                 inout e,
                 inout c,
                 field.layout,
-                wrapping_add(base, widen_i64(field.offset)),
+                base +% widen_i64(field.offset),
                 inout r#out
             );
-            let depth = wrapping_sub(r#out.stack.len(), 1);
+            let depth = r#out.stack.len() -% 1;
             r#out.stack.truncate(depth);
             if !ok {
                 return false;
@@ -948,7 +973,7 @@ pub fn short_name(inout names: Names, name: u32) -> u32 {
         if i >= n {
             break;
         }
-        if names.byte(name, i) == 58 && names.byte(name, wrapping_sub(i, 1)) == 58 {
+        if names.byte(name, i) == 58 && names.byte(name, i -% 1) == 58 {
             cut = inc(i);
         }
         i = inc(i);
@@ -974,7 +999,13 @@ const NO_FIELD: FieldAt = FieldAt { ty: NONE32, offset: 0 };
 
 // `field_type` / `field_home`: field `field` of `ty`, of variant `variant`
 // (NONE32 for none) for an enum.
-fn field_at(inout e: Env, inout c: Ctx, ty: u32, variant: u32, field: u32) -> FieldAt {
+fn field_at(
+    inout e.{lcache, ls}: Env,
+    inout c.{names, types, world}: Ctx,
+    ty: u32,
+    variant: u32,
+    field: u32
+) -> FieldAt {
     let layout = lay(inout e, inout c, ty);
     if layout == NONE32 {
         return NO_FIELD;
@@ -1100,23 +1131,19 @@ pub fn syms_new() -> Syms {
 impl Syms {
     fn local_of(in self, sym: u32) -> u64 {
         let entry = u32_at(in self.local, w(sym));
-        if entry == 0 {
-            NONE32_64
-        } else {
-            w(wrapping_sub(entry, 1))
-        }
+        if entry == 0 { NONE32_64 } else { w(entry -% 1) }
     }
 
     fn has(in self, sym: u32, bit: u32) -> bool {
         (u32_at(in self.flags, w(sym)) & bit) != 0
     }
 
-    fn set_local(inout self, sym: u32, i: u64) {
-        set_by_symbol(inout self.local, sym, wrapping_add(n32(i), 1));
+    fn set_local(inout self.{local, touched}, sym: u32, i: u64) {
+        set_by_symbol(inout self.local, sym, n32(i) +% 1);
         self.touched.push(sym);
     }
 
-    fn flag(inout self, sym: u32, bit: u32) {
+    fn flag(inout self.{flags, touched}, sym: u32, bit: u32) {
         let old = u32_at(in self.flags, w(sym));
         set_by_symbol(inout self.flags, sym, old | bit);
         self.touched.push(sym);
@@ -1183,7 +1210,7 @@ impl G {
         }
     }
 
-    fn set_home(inout self, v: u32, home: Home) {
+    fn set_home(inout self.{ha, hb, hc, hk}, v: u32, home: Home) {
         set8(inout self.hk, w(v), home.kind);
         set64(inout self.ha, w(v), home.a);
         set64(inout self.hb, w(v), home.b);
@@ -1279,7 +1306,7 @@ fn arg_count(in p: Program, list_at: u64) -> u64 {
 }
 
 fn arg_word(list_at: u64, j: u64, slot: u64) -> u64 {
-    add(add(inc(list_at), wrapping_mul(j, 4)), slot)
+    add(add(inc(list_at), j *% 4), slot)
 }
 
 // Where an instruction's argument list starts, or NONE when it has none.
@@ -1325,7 +1352,7 @@ fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
     } else if op == Op::Data {
         let n = p.op(inc(operands));
         for i in 0..n {
-            r#out.push(n32(p.op(add(add(operands, 3), wrapping_mul(i, 2)))));
+            r#out.push(n32(p.op(add(add(operands, 3), i *% 2))));
         }
     } else if op == Op::Call || op == Op::Tiled || op == Op::Seq || op == Op::Fip {
         let at = inc(operands);
@@ -1345,7 +1372,7 @@ fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
 // tokens and the outgoing token.
 fn block_params_at(in p: Program, header_at: u64) -> u64 {
     let incoming_count = p.op(inc(header_at));
-    add(add(header_at, 2), add(wrapping_mul(incoming_count, 2), 1))
+    add(add(header_at, 2), add(incoming_count *% 2, 1))
 }
 
 fn successors(in p: Program, bi: u64, inout r#out: ChunkSeq[u32]) {
@@ -1368,15 +1395,20 @@ fn successors(in p: Program, bi: u64, inout r#out: ChunkSeq[u32]) {
 }
 
 // The graph of function `fi`, with its locals in `syms`.
-pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
+pub fn graph_of(
+    in p: Program,
+    inout c.{types}: Ctx,
+    inout syms.{flags, local, touched}: Syms,
+    fi: u64
+) -> G {
     let func = p.function(fi);
     let first = p.block(func.b0);
-    let last = p.block(add(func.b0, wrapping_sub(func.bc, 1)));
+    let last = p.block(add(func.b0, func.bc -% 1));
     let i0 = first.i0;
     let ni = if func.bc == 0 {
         0
     } else {
-        wrapping_sub(add(last.i0, last.ic), i0)
+        add(last.i0, last.ic) -% i0
     };
     // The header: params, result, effects, bounds, captures, values,
     // locals (ir_words.rs).
@@ -1396,7 +1428,7 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
     let result = default_type(inout c.types, n32(p.op(at)));
     at = add(at, 2);
     let nbounds = p.op(at);
-    at = add(inc(at), wrapping_mul(nbounds, 2));
+    at = add(inc(at), nbounds *% 2);
     let ncap = p.op(at);
     at = inc(at);
     for i in 0..ncap {
@@ -1405,13 +1437,13 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
     }
     let nvals = p.op(at);
     let values_at = inc(at);
-    at = add(values_at, wrapping_mul(nvals, 2));
+    at = add(values_at, nvals *% 2);
     let nlocals = p.op(at);
     let locals_at = inc(at);
     // The largest value id.
     let mut top: u64 = 0;
     for i in 0..nvals {
-        let v = p.op(add(values_at, wrapping_mul(i, 2)));
+        let v = p.op(add(values_at, i *% 2));
         if v > top {
             top = v;
         }
@@ -1424,7 +1456,7 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
         let start = ops.len();
         push_operands(in p, ii, inout ops);
         oa.push(start);
-        on.push(wrapping_sub(ops.len(), start));
+        on.push(ops.len() -% start);
         let dest = w(p.inst(ii).dest);
         if dest > top {
             top = dest;
@@ -1455,7 +1487,7 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
             }
         }
         ta.push(start);
-        tn.push(wrapping_sub(tv.len(), start));
+        tn.push(tv.len() -% start);
         let params_at = block_params_at(in p, blk.ha);
         let n = p.op(params_at);
         pa.push(params.len());
@@ -1476,29 +1508,29 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
     }
     let nv = inc(top);
     let mut g = G {
-        fi: fi,
+        fi,
         name: func.name,
         b0: func.b0,
         nb: func.bc,
-        i0: i0,
-        ni: ni,
-        result: result,
+        i0,
+        ni,
+        result,
         nested: false,
-        nv: nv,
+        nv,
         vty: filled32(nv, NONE32),
         uses: filled32(nv, 0),
         def_b: filled32(nv, NONE32),
         def_i: filled32(nv, NONE32),
         param_b: filled32(nv, NONE32),
-        oa: oa,
-        on: on,
+        oa,
+        on,
         opv: ops,
-        ta: ta,
-        tn: tn,
-        tv: tv,
-        pa: pa,
-        pn: pn,
-        params: params,
+        ta,
+        tn,
+        tv,
+        pa,
+        pn,
+        params,
         qa: ChunkSeq::new[u64](),
         qn: ChunkSeq::new[u64](),
         preds: ChunkSeq::new[u32](),
@@ -1514,23 +1546,23 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
         hc: filled64(nv, 0),
     };
     for i in 0..nvals {
-        let v = p.op(add(values_at, wrapping_mul(i, 2)));
-        let value_ty = n32(p.op(add(inc(values_at), wrapping_mul(i, 2))));
+        let v = p.op(add(values_at, i *% 2));
+        let value_ty = n32(p.op(add(inc(values_at), i *% 2)));
         set32(inout g.vty, v, value_ty);
     }
     for i in 0..nlocals {
-        let sym = n32(p.op(add(locals_at, wrapping_mul(i, 2))));
+        let sym = n32(p.op(add(locals_at, i *% 2)));
         g.lsym.push(sym);
-        g.lty.push(n32(p.op(add(inc(locals_at), wrapping_mul(i, 2)))));
+        g.lty.push(n32(p.op(add(inc(locals_at), i *% 2))));
         syms.set_local(sym, i);
     }
     for i in 0..g.opv.len() {
         let v = w(u32_at(in g.opv, i));
-        set32(inout g.uses, v, wrapping_add(u32_at(in g.uses, v), 1));
+        set32(inout g.uses, v, u32_at(in g.uses, v) +% 1);
     }
     for i in 0..g.tv.len() {
         let v = w(u32_at(in g.tv, i));
-        set32(inout g.uses, v, wrapping_add(u32_at(in g.uses, v), 1));
+        set32(inout g.uses, v, u32_at(in g.uses, v) +% 1);
     }
     // Definitions and block parameters.
     for b in 0..func.bc {
@@ -1546,8 +1578,8 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
         }
     }
     // Predecessors, in block order (an edge per target occurrence).
-    let mut succ: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut succ_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut succ = take_vector[u32](inout c.types.work.ids);
+    let mut succ_start = take_vector[u64](inout c.types.work.words);
     let mut count: ChunkSeq[u64] = filled64(func.bc, 0);
     for b in 0..func.bc {
         succ_start.push(succ.len());
@@ -1581,7 +1613,7 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
     }
     // Blocks on a cycle: a block reachable from one of its successors.
     let mut seen: ChunkSeq[u8] = filled8(func.bc, 0);
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut stack = take_vector[u32](inout c.types.work.ids);
     for b in 0..func.bc {
         for i in 0..func.bc {
             set8(inout seen, i, 0);
@@ -1596,8 +1628,8 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
             if n == 0 || on_cycle {
                 break;
             }
-            let reached = w(u32_at(in stack, wrapping_sub(n, 1)));
-            stack.truncate(wrapping_sub(n, 1));
+            let reached = w(u32_at(in stack, n -% 1));
+            stack.truncate(n -% 1);
             if reached == b {
                 on_cycle = true;
             } else if u8_at(in seen, reached) == 0 {
@@ -1611,6 +1643,9 @@ pub fn graph_of(in p: Program, inout c: Ctx, inout syms: Syms, fi: u64) -> G {
             set8(inout g.cyclic, b, 1);
         }
     }
+    return_vector(inout c.types.work.ids, sink stack);
+    return_vector(inout c.types.work.ids, sink succ);
+    return_vector(inout c.types.work.words, sink succ_start);
     g
 }
 
@@ -1635,9 +1670,18 @@ fn place_parts(inout names: Names, place: u32, inout r#out: ChunkSeq[u32]) {
 }
 
 fn place_root(inout names: Names, place: u32) -> u32 {
-    let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    place_parts(inout names, place, inout parts);
-    u32_at(in parts, 0)
+    if !has_dot(in names, place) {
+        return place;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..names.size(place) {
+        let byte = names.byte(place, i);
+        if byte == 46 {
+            return names.intern(in text.as_slice());
+        }
+        text.push(byte);
+    }
+    place
 }
 
 fn has_dot(in names: Names, place: u32) -> bool {
@@ -1652,7 +1696,7 @@ fn has_dot(in names: Names, place: u32) -> bool {
 // ----- plan --------------------------------------------------------------------
 
 // The defaulted type of value `v`, or NONE32.
-fn vtype(in g: G, inout c: Ctx, v: u32) -> u32 {
+fn vtype(in g: G, inout c.{types}: Ctx, v: u32) -> u32 {
     let ty = g.value_type(v);
     if ty == NONE32 {
         NONE32
@@ -1681,9 +1725,27 @@ fn def_candidate(in p: Program, in e: Env, in g: G, v: u32) -> bool {
 }
 
 // `Graph::place_type`.
-fn place_type(inout e: Env, inout c: Ctx, in g: G, in syms: Syms, place: u32) -> u32 {
-    let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn place_type(
+    inout e.{lcache, ls}: Env,
+    inout c.{names, types, world}: Ctx,
+    in g: G,
+    in syms: Syms,
+    place: u32
+) -> u32 {
+    let mut parts = take_vector[u32](inout c.types.work.ids);
     place_parts(inout c.names, place, inout parts);
+    let result = parts_type(inout e, inout c, in g, in syms, in parts);
+    return_vector(inout c.types.work.ids, sink parts);
+    result
+}
+
+fn parts_type(
+    inout e.{lcache, ls}: Env,
+    inout c.{names, types, world}: Ctx,
+    in g: G,
+    in syms: Syms,
+    in parts: ChunkSeq[u32]
+) -> u32 {
     let li = syms.local_of(u32_at(in parts, 0));
     if li == NONE32_64 {
         return NONE32;
@@ -1749,7 +1811,7 @@ fn pass_through(
             && p.op(inc(inst.a)) == 0
             && p.op(add(inst.a, 2)) == TyPass::Sink
         {
-            return Through { found: true, k: k, read: inst.dest };
+            return Through { found: true, k, read: inst.dest };
         }
     }
     NO_THROUGH
@@ -1774,7 +1836,7 @@ fn consumer_home(
     depth: u64
 ) -> Home {
     let blk = p.block(add(g.b0, b));
-    let base = wrapping_sub(blk.i0, g.i0);
+    let base = blk.i0 -% g.i0;
     let mut k = start;
     let mut found = false;
     loop {
@@ -1793,8 +1855,8 @@ fn consumer_home(
         if inst.op == Op::Data {
             let n = p.op(inc(operands));
             for j in 0..n {
-                if n32(p.op(add(add(operands, 3), wrapping_mul(j, 2)))) == id {
-                    let fname = n32(p.op(add(add(operands, 2), wrapping_mul(j, 2))));
+                if n32(p.op(add(add(operands, 3), j *% 2))) == id {
+                    let fname = n32(p.op(add(add(operands, 2), j *% 2)));
                     let inst_ty = default_type(inout c.types, inst.ty);
                     let field = field_at(inout e, inout c, inst_ty, n32(p.op(operands)), fname);
                     if field.ty == NONE32 || field.ty != own {
@@ -1865,7 +1927,7 @@ fn consumer_home(
             if g.split_local(in syms, root) {
                 return NO_HOME;
             }
-            return Home { kind: H_PLACE, a: w(place), b: b, c: k };
+            return Home { kind: H_PLACE, a: w(place), b, c: k };
         }
         return NO_HOME;
     }
@@ -1928,9 +1990,12 @@ fn param_home(
     if g.uses_of(pv) != 1 || vtype(in g, inout c, pv) != own {
         return NO_HOME;
     }
-    let mut built: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut through: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if !sources(inout e, inout c, in p, in g, pv, depth, inout built, inout through) {
+    let mut built = take_vector[u32](inout c.types.work.ids);
+    let mut through = take_vector[u32](inout c.types.work.ids);
+    let ok = sources(inout e, inout c, in p, in g, pv, depth, inout built, inout through);
+    return_vector(inout c.types.work.ids, sink built);
+    return_vector(inout c.types.work.ids, sink through);
+    if !ok {
         return NO_HOME;
     }
     consumer_home(inout e, inout c, in p, in g, in syms, target, 0, pv, own, depth)
@@ -2033,7 +2098,13 @@ fn quiet(in e: Env, callee: u32, obs: bool) -> bool {
 }
 
 // `Graph::scalar_local`.
-fn scalar_local(inout e: Env, inout c: Ctx, in g: G, in syms: Syms, name: u32) -> bool {
+fn scalar_local(
+    inout e.{lcache, ls}: Env,
+    inout c.{names, types, world}: Ctx,
+    in g: G,
+    in syms: Syms,
+    name: u32
+) -> bool {
     let li = syms.local_of(name);
     if li == NONE32_64 {
         return false;
@@ -2044,7 +2115,12 @@ fn scalar_local(inout e: Env, inout c: Ctx, in g: G, in syms: Syms, name: u32) -
     layout != NONE32 && !e.ls.aggregate(layout) && c.types.kind(raw) != TyKind::Fn
 }
 
-fn value_aggregate(inout e: Env, inout c: Ctx, in g: G, v: u32) -> bool {
+fn value_aggregate(
+    inout e.{lcache, ls}: Env,
+    inout c.{names, types, world}: Ctx,
+    in g: G,
+    v: u32
+) -> bool {
     let ty = vtype(in g, inout c, v);
     ty != NONE32 && aggregate(inout e, inout c, ty)
 }
@@ -2052,7 +2128,7 @@ fn value_aggregate(inout e: Env, inout c: Ctx, in g: G, v: u32) -> bool {
 // `window_ok`'s `fresh`.
 fn fresh(
     inout e: Env,
-    inout c: Ctx,
+    inout c.{names, types, world}: Ctx,
     in p: Program,
     in g: G,
     in members: ChunkSeq[u8],
@@ -2064,7 +2140,13 @@ fn fresh(
 }
 
 // `window_ok`'s `scalar_args` of the argument list at word `at`.
-fn scalar_args(inout e: Env, inout c: Ctx, in p: Program, in g: G, at: u64) -> bool {
+fn scalar_args(
+    inout e.{lcache, ls}: Env,
+    inout c.{names, types, world}: Ctx,
+    in p: Program,
+    in g: G,
+    at: u64
+) -> bool {
     for j in 0..arg_count(in p, at) {
         if p.op(arg_word(at, j, 2)) != 0 || p.op(arg_word(at, j, 0)) == TyPass::Inout {
             return false;
@@ -2097,7 +2179,7 @@ fn arith_action(in e: Env, in p: Program, ii: u64) -> bool {
 // value in `call`).
 fn window_ok(
     inout e: Env,
-    inout c: Ctx,
+    inout c.{names, types, world}: Ctx,
     in p: Program,
     in g: G,
     in syms: Syms,
@@ -2173,7 +2255,7 @@ fn window_ok(
                         in p,
                         in g,
                         in members,
-                        n32(p.op(add(add(operands, 3), wrapping_mul(j, 2))))
+                        n32(p.op(add(add(operands, 3), j *% 2)))
                     ) {
                         ok = false;
                     }
@@ -2245,7 +2327,13 @@ fn group_less(in names: Names, x: Group, y: Group) -> bool {
 }
 
 // One pass of `drop_unsafe_places`; true when it should run again.
-fn drop_unsafe_once(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms) -> bool {
+fn drop_unsafe_once(
+    inout e: Env,
+    inout c.{names, types, world}: Ctx,
+    in p: Program,
+    inout g: G,
+    in syms: Syms
+) -> bool {
     let mut retry = false;
     let mut groups: ChunkSeq[Group] = ChunkSeq::new[Group]();
     for v in 0..g.nv {
@@ -2284,14 +2372,14 @@ fn drop_unsafe_once(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
             }
         }
         groups.push(new_group);
-        let mut j = wrapping_sub(groups.len(), 1);
+        let mut j = groups.len() -% 1;
         loop {
             if j <= at {
                 break;
             }
-            let prev = groups.try_get(wrapping_sub(j, 1)).unwrap_or(new_group);
+            let prev = groups.try_get(j -% 1).unwrap_or(new_group);
             let ok = groups.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok = groups.try_set(at, new_group);
     }
@@ -2387,9 +2475,14 @@ pub fn in_place(in g: G, home: Home) -> bool {
 }
 
 // `Graph::mentions`: how often each local is named.
-fn count_mentions(inout c: Ctx, in p: Program, inout g: G, in syms: Syms) {
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn count_mentions(
+    inout c.{names, types.work.ids}: Ctx,
+    in p: Program,
+    inout g.{mentions, i0, ni}: G,
+    in syms: Syms
+) {
+    let mut bound = take_vector[u32](inout c.types.work.ids);
+    let mut names = take_vector[u32](inout c.types.work.ids);
     for k in 0..g.ni {
         let inst = p.inst(add(g.i0, k));
         let operands = inst.a;
@@ -2420,7 +2513,7 @@ fn count_mentions(inout c: Ctx, in p: Program, inout g: G, in syms: Syms) {
             for j in 0..arg_count(in p, at) {
                 let root = p.op(arg_word(at, j, 2));
                 if root != 0 {
-                    names.push(n32(wrapping_sub(root, 1)));
+                    names.push(n32(root -% 1));
                 }
             }
         } else if op == Op::Closure || op == Op::Handle {
@@ -2431,14 +2524,14 @@ fn count_mentions(inout c: Ctx, in p: Program, inout g: G, in syms: Syms) {
             };
             let capture_count = p.op(at);
             for j in 0..capture_count {
-                names.push(n32(p.op(add(inc(at), wrapping_mul(j, 2)))));
-                names.push(n32(p.op(add(add(at, 2), wrapping_mul(j, 2)))));
+                names.push(n32(p.op(add(inc(at), j *% 2))));
+                names.push(n32(p.op(add(add(at, 2), j *% 2))));
             }
             if op == Op::Closure {
-                at = add(inc(at), wrapping_mul(capture_count, 2));
+                at = add(inc(at), capture_count *% 2);
                 let nm = p.op(at);
                 for j in 0..nm {
-                    names.push(n32(p.op(add(inc(at), wrapping_mul(j, 2)))));
+                    names.push(n32(p.op(add(inc(at), j *% 2))));
                 }
             }
         }
@@ -2449,6 +2542,8 @@ fn count_mentions(inout c: Ctx, in p: Program, inout g: G, in syms: Syms) {
             }
         }
     }
+    return_vector(inout c.types.work.ids, sink bound);
+    return_vector(inout c.types.work.ids, sink names);
 }
 
 // `native_aggregates::plan`.
@@ -2469,7 +2564,7 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
     count_mentions(inout c, in p, inout g, in syms);
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
-        let base = wrapping_sub(blk.i0, g.i0);
+        let base = blk.i0 -% g.i0;
         for at in 0..blk.ic {
             let ii = add(blk.i0, at);
             let inst = p.inst(ii);
@@ -2527,8 +2622,8 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
             if home.kind == H_NONE {
                 continue;
             }
-            let mut built: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let mut through: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut built = take_vector[u32](inout c.types.work.ids);
+            let mut through = take_vector[u32](inout c.types.work.ids);
             if sources(inout e, inout c, in p, in g, pv, 0, inout built, inout through) {
                 for i in 0..built.len() {
                     g.set_home(u32_at(in built, i), home);
@@ -2537,6 +2632,8 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
                     g.set_home(u32_at(in through, i), home);
                 }
             }
+            return_vector(inout c.types.work.ids, sink built);
+            return_vector(inout c.types.work.ids, sink through);
         }
     }
     // The read of a pass-through local shares the home of its value.
@@ -2627,7 +2724,7 @@ impl Reads {
     fn add(inout self, li: u64, in path: ChunkSeq[u32], from: u64) {
         let id = self.ra.len();
         self.ra.push(self.rs.len());
-        self.rn.push(wrapping_sub(path.len(), from));
+        self.rn.push(path.len() -% from);
         for i in from..path.len() {
             self.rs.push(u32_at(in path, i));
         }
@@ -2723,7 +2820,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
     let mut memory: ChunkSeq[u8] = filled8(nl, 0);
     let mut fields: ChunkSeq[u8] = filled8(nl, 0);
     let mut reads = reads_new(nl);
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut path = take_vector[u32](inout c.types.work.ids);
     let mut has_closure = false;
     for k in 0..g.ni {
         let inst = p.inst(add(g.i0, k));
@@ -2759,7 +2856,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
             for j in 0..arg_count(in p, at) {
                 let root = p.op(arg_word(at, j, 2));
                 if p.op(arg_word(at, j, 0)) == TyPass::Inout && root != 0 {
-                    mark_memory(in syms, inout memory, n32(wrapping_sub(root, 1)));
+                    mark_memory(in syms, inout memory, n32(root -% 1));
                 }
             }
         } else if op == Op::Seq || op == Op::Fip || op == Op::Tiled {
@@ -2767,7 +2864,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
             for j in 0..arg_count(in p, at) {
                 let root = p.op(arg_word(at, j, 2));
                 if root != 0 {
-                    mark_memory(in syms, inout memory, n32(wrapping_sub(root, 1)));
+                    mark_memory(in syms, inout memory, n32(root -% 1));
                 }
             }
         } else if op == Op::Closure || op == Op::Handle {
@@ -2779,13 +2876,13 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
             };
             let capture_count = p.op(at);
             for j in 0..capture_count {
-                mark_memory(in syms, inout memory, n32(p.op(add(inc(at), wrapping_mul(j, 2)))));
-                mark_memory(in syms, inout memory, n32(p.op(add(add(at, 2), wrapping_mul(j, 2)))));
+                mark_memory(in syms, inout memory, n32(p.op(add(inc(at), j *% 2))));
+                mark_memory(in syms, inout memory, n32(p.op(add(add(at, 2), j *% 2))));
             }
-            at = add(inc(at), wrapping_mul(capture_count, 2));
+            at = add(inc(at), capture_count *% 2);
             let nm = p.op(at);
             for j in 0..nm {
-                mark_memory(in syms, inout memory, n32(p.op(add(inc(at), wrapping_mul(j, 2)))));
+                mark_memory(in syms, inout memory, n32(p.op(add(inc(at), j *% 2))));
             }
         }
     }
@@ -2804,7 +2901,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
                 set8(inout views, w(inst.dest), 1);
             }
         }
-        let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut bound = take_vector[u32](inout c.types.work.ids);
         for k in 0..g.ni {
             let inst = p.inst(add(g.i0, k));
             if inst.op == Op::Bind && u8_at(in views, p.op(inst.a)) != 0 {
@@ -2815,6 +2912,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
                 }
             }
         }
+        return_vector(inout c.types.work.ids, sink bound);
     }
     let mut cs = Cands {
         la: filled64(nl, 0),
@@ -2856,10 +2954,10 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
     }
     let mut in_memory: ChunkSeq[u64] = filled64(nl, 0);
     let mut split: ChunkSeq[u64] = filled64(nl, 0);
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut bound = take_vector[u32](inout c.types.work.ids);
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
-        let base = wrapping_sub(blk.i0, g.i0);
+        let base = blk.i0 -% g.i0;
         let weight = if u8_at(in g.cyclic, b) != 0 {
             LOOP_WEIGHT
         } else {
@@ -2910,7 +3008,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
                         path.push(p.path_name(path_id, i));
                     }
                     let n = words_under(in cs, li, in path, 0, path.len());
-                    set64(inout split, li, add(u64_at(in split, li), wrapping_mul(weight, n)));
+                    set64(inout split, li, add(u64_at(in split, li), weight *% n));
                 }
             } else if inst.op == Op::Write {
                 let place = n32(p.op(operands));
@@ -2939,14 +3037,10 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
                         continue;
                     }
                     let live = live_words(in cs, in reads, li);
-                    set64(inout split, li, add(u64_at(in split, li), wrapping_mul(weight, live)));
+                    set64(inout split, li, add(u64_at(in split, li), weight *% live));
                     if element {
                         let n = u64_at(in cs.ln, li);
-                        set64(
-                            inout in_memory,
-                            li,
-                            add(u64_at(in in_memory, li), wrapping_mul(weight, n))
-                        );
+                        set64(inout in_memory, li, add(u64_at(in in_memory, li), weight *% n));
                     }
                 }
             }
@@ -2957,6 +3051,8 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
             set8(inout g.split, li, 1);
         }
     }
+    return_vector(inout c.types.work.ids, sink path);
+    return_vector(inout c.types.work.ids, sink bound);
     reads
 }
 
@@ -3030,12 +3126,19 @@ fn holds_visit(inout c: Ctx, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
 }
 
 pub fn holds_sequence(inout c: Ctx, ty: u32) -> bool {
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    holds_visit(inout c, ty, inout seen)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = holds_visit(inout c, ty, inout seen);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // `fip::is_box_pattern` of the pattern at word `pattern`.
-fn box_pattern(inout e: Env, inout c: Ctx, in p: Program, pattern: u64) -> bool {
+fn box_pattern(
+    inout e.{digits, s_box_box}: Env,
+    inout c.{names, world.box_active, world.k.box_}: Ctx,
+    in p: Program,
+    pattern: u64
+) -> bool {
     if !c.world.box_active || p.op(pattern) != Pat::Constructor {
         return false;
     }
@@ -3112,16 +3215,30 @@ fn mark_sym(in syms: Syms, inout set: ChunkSeq[u8], sym: u32) {
     }
 }
 
-fn mark_bound(in p: Program, in syms: Syms, inout set: ChunkSeq[u8], pattern: u64) {
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn mark_bound(
+    inout c.{types.work.ids}: Ctx,
+    in p: Program,
+    in syms: Syms,
+    inout set: ChunkSeq[u8],
+    pattern: u64
+) {
+    let mut names = take_vector[u32](inout c.types.work.ids);
     pattern_binds(in p, pattern, inout names);
     for i in 0..names.len() {
         mark_sym(in syms, inout set, u32_at(in names, i));
     }
+    return_vector(inout c.types.work.ids, sink names);
 }
 
 // `fip::borrowed_scrutinees`, by value id.
-fn borrowed_scrutinees(in e: Env, in p: Program, in g: G, in syms: Syms) -> ChunkSeq[u8] {
+fn borrowed_scrutinees(
+    inout c.{types.work.ids}: Ctx,
+    in e: Env,
+    in p: Program,
+    in g: G,
+    in syms: Syms
+) -> ChunkSeq[u8] {
+    let mut bound = take_vector[u32](inout c.types.work.ids);
     let mut matched = filled8(g.nv, 0);
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
@@ -3172,7 +3289,7 @@ fn borrowed_scrutinees(in e: Env, in p: Program, in g: G, in syms: Syms) -> Chun
             } else if inst.op == Op::Bind {
                 let v = p.op(operands);
                 if v < g.nv && u8_at(in r#out, v) != 0 {
-                    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                    bound.clear();
                     pattern_binds(in p, inc(operands), inout bound);
                     for i in 0..bound.len() {
                         let li = syms.local_of(u32_at(in bound, i));
@@ -3188,6 +3305,7 @@ fn borrowed_scrutinees(in e: Env, in p: Program, in g: G, in syms: Syms) -> Chun
             break;
         }
     }
+    return_vector(inout c.types.work.ids, sink bound);
     r#out
 }
 
@@ -3251,7 +3369,7 @@ pub fn seq_drop_plan(
         return plan;
     }
     let mut refused = filled8(nl, 0);
-    let borrowed = borrowed_scrutinees(in e, in p, in g, in syms);
+    let borrowed = borrowed_scrutinees(inout c, in e, in p, in g, in syms);
     let defs = def_insts(in p, in g);
     let mut closure: u64 = u64_at(in e.cl_a, g.fi);
     let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -3288,7 +3406,7 @@ pub fn seq_drop_plan(
                 || (w(v) < g.nv && u8_at(in borrowed, w(v)) != 0)
                 || (p.op(pattern) != Pat::Bind && pattern_has_box(inout e, inout c, in p, pattern))
             {
-                mark_bound(in p, in syms, inout refused, pattern);
+                mark_bound(inout c, in p, in syms, inout refused, pattern);
             }
         } else if op == Op::Closure {
             let ci = closure;
@@ -3301,8 +3419,8 @@ pub fn seq_drop_plan(
             let used_start = u64_at(in e.cua, ci);
             let used_count = u64_at(in e.cun, ci);
             for j in 0..capture_count {
-                let name = n32(p.op(add(inc(at), wrapping_mul(j, 2))));
-                let slot = n32(p.op(add(add(at, 2), wrapping_mul(j, 2))));
+                let name = n32(p.op(add(inc(at), j *% 2)));
+                let slot = n32(p.op(add(add(at, 2), j *% 2)));
                 let mut used = false;
                 for i in 0..used_count {
                     if u32_at(in e.cu, add(used_start, i)) == name {
@@ -3314,22 +3432,22 @@ pub fn seq_drop_plan(
                     mark_sym(in syms, inout refused, slot);
                 }
             }
-            let mt = add(inc(at), wrapping_mul(capture_count, 2));
+            let mt = add(inc(at), capture_count *% 2);
             for j in 0..p.op(mt) {
-                mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), wrapping_mul(j, 2)))));
+                mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), j *% 2))));
             }
         } else if op == Op::Handle {
             let at = add(operands, 3);
             let capture_count = p.op(at);
             for j in 0..capture_count {
-                let slot = n32(p.op(add(add(at, 2), wrapping_mul(j, 2))));
+                let slot = n32(p.op(add(add(at, 2), j *% 2)));
                 if plan_kind(in plan, in syms, slot) == SD_STR {
                     mark_sym(in syms, inout refused, slot);
                 }
             }
-            let mt = add(inc(at), wrapping_mul(capture_count, 2));
+            let mt = add(inc(at), capture_count *% 2);
             for j in 0..p.op(mt) {
-                mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), wrapping_mul(j, 2)))));
+                mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), j *% 2))));
             }
         }
     }
@@ -3354,7 +3472,13 @@ pub fn seq_drop_plan(
 // with capacity zero, so a local bound directly to one needs no drop if
 // every read borrows it and no write, closure or handler can replace or
 // grow it.
-fn static_string_local(inout c: Ctx, in p: Program, in g: G, in syms: Syms, name: u32) -> bool {
+fn static_string_local(
+    inout c.{names, types.work.ids}: Ctx,
+    in p: Program,
+    in g: G,
+    in syms: Syms,
+    name: u32
+) -> bool {
     let mut bound = false;
     for bi in 0..g.nb {
         let blk = p.block(add(g.b0, bi));
@@ -3375,7 +3499,7 @@ fn static_string_local(inout c: Ctx, in p: Program, in g: G, in syms: Syms, name
                 return false;
             }
             if inst.op == Op::Bind {
-                let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut names = take_vector[u32](inout c.types.work.ids);
                 pattern_binds(in p, inc(operands), inout names);
                 let mut named = false;
                 for i in 0..names.len() {
@@ -3383,6 +3507,7 @@ fn static_string_local(inout c: Ctx, in p: Program, in g: G, in syms: Syms, name
                         named = true;
                     }
                 }
+                return_vector(inout c.types.work.ids, sink names);
                 if named {
                     if bound || p.op(inc(operands)) != Pat::Bind || p.op(operands) != literal {
                         return false;
@@ -3403,7 +3528,7 @@ fn static_string_local(inout c: Ctx, in p: Program, in g: G, in syms: Syms, name
 // The local indices a closure (lent or not) or handler leaves out of
 // `replace_drops`' candidates.
 fn closure_refusals(
-    inout e: Env,
+    in e: Env,
     in p: Program,
     in syms: Syms,
     ii: u64,
@@ -3425,8 +3550,8 @@ fn closure_refusals(
     let used_start = u64_at(in e.cua, ci);
     let used_count = u64_at(in e.cun, ci);
     for j in 0..capture_count {
-        let name = n32(p.op(add(inc(at), wrapping_mul(j, 2))));
-        let slot = n32(p.op(add(add(at, 2), wrapping_mul(j, 2))));
+        let name = n32(p.op(add(inc(at), j *% 2)));
+        let slot = n32(p.op(add(add(at, 2), j *% 2)));
         let mut used = inst.op == Op::Handle;
         if !used {
             for i in 0..used_count {
@@ -3440,9 +3565,9 @@ fn closure_refusals(
             mark_sym(in syms, inout r#out, slot);
         }
     }
-    let mt = add(inc(at), wrapping_mul(capture_count, 2));
+    let mt = add(inc(at), capture_count *% 2);
     for j in 0..p.op(mt) {
-        mark_sym(in syms, inout r#out, n32(p.op(add(inc(mt), wrapping_mul(j, 2)))));
+        mark_sym(in syms, inout r#out, n32(p.op(add(inc(mt), j *% 2))));
     }
 }
 
@@ -3462,7 +3587,7 @@ fn replace_moves(inout c: Ctx, in p: Program, ii: u64) -> bool {
 // One instruction's effect on the maybe-moved candidates (by candidate
 // index, `cidx` by local index).
 fn replace_step(
-    inout c: Ctx,
+    inout c.{names, types.work.ids}: Ctx,
     in p: Program,
     in e: Env,
     in syms: Syms,
@@ -3487,7 +3612,7 @@ fn replace_step(
             }
         }
     } else if inst.op == Op::Bind {
-        let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut names = take_vector[u32](inout c.types.work.ids);
         pattern_binds(in p, inc(operands), inout names);
         for i in 0..names.len() {
             let li = syms.local_of(u32_at(in names, i));
@@ -3495,13 +3620,14 @@ fn replace_step(
                 set8(inout state, add(base, u64_at(in cidx, li)), 0);
             }
         }
+        return_vector(inout c.types.work.ids, sink names);
     }
 }
 
 // `fip::replace_drops` of a top-level graph: the (block, index) of every
 // write that frees what it replaces, as 1 by graph instruction.
 pub fn replace_drops(
-    inout e: Env,
+    in e: Env,
     inout c: Ctx,
     in p: Program,
     in g: G,
@@ -3549,7 +3675,7 @@ pub fn replace_drops(
             if op == Op::Closure {
                 closure = inc(closure);
             }
-            closure_refusals(inout e, in p, in syms, ii, ci, inout refused);
+            closure_refusals(in e, in p, in syms, ii, ci, inout refused);
         }
     }
     let mut cand_count: u64 = 0;
@@ -3573,7 +3699,7 @@ pub fn replace_drops(
     let nb = g.nb;
     let width = if cand_count == 0 { 1 } else { cand_count };
     // exit states, nb x width, and whether each was computed
-    let mut exit = filled8(wrapping_mul(nb, width), 0);
+    let mut exit = filled8(nb *% width, 0);
     let mut known = filled8(nb, 0);
     let mut state = filled8(width, 0);
     loop {
@@ -3587,7 +3713,7 @@ pub fn replace_drops(
                     replace_step(inout c, in p, in e, in syms, in cidx, ii, inout state, 0);
                 }
             }
-            let base = wrapping_mul(b, width);
+            let base = b *% width;
             let mut same = u8_at(in known, b) != 0;
             for j in 0..width {
                 if u8_at(in exit, add(base, j)) != u8_at(in state, j) {
@@ -3620,7 +3746,7 @@ pub fn replace_drops(
                     if u8_at(in borrowed, li) != 0
                         || (ci != NONE32_64 && u8_at(in state, ci) == 0)
                     {
-                        set8(inout r#out, wrapping_sub(ii, g.i0), 1);
+                        set8(inout r#out, ii -% g.i0, 1);
                     }
                 }
             }
@@ -3648,7 +3774,7 @@ fn replace_entry(
     for i in 0..u64_at(in g.qn, b) {
         let pred = w(u32_at(in g.preds, add(pred_start, i)));
         if u8_at(in known, pred) != 0 {
-            let base = wrapping_mul(pred, width);
+            let base = pred *% width;
             for j in 0..width {
                 if u8_at(in exit, add(base, j)) != 0 {
                     set8(inout state, j, 1);
@@ -3689,7 +3815,7 @@ fn uses_new(nv: u64) -> Uses {
 }
 
 impl Uses {
-    fn add_borrow(inout self, v: u64, b: u64, i: u64) {
+    fn add_borrow(inout self.{bh, eb, ei, ej, enext, ev}, v: u64, b: u64, i: u64) {
         let entry = self.eb.len();
         self.eb.push(b);
         self.ei.push(i);
@@ -3699,7 +3825,7 @@ impl Uses {
         set64(inout self.bh, v, entry);
     }
 
-    fn add_jump(inout self, v: u64, b: u64, k: u64) {
+    fn add_jump(inout self.{eb, ei, ej, enext, ev, jh}, v: u64, b: u64, k: u64) {
         let entry = self.eb.len();
         self.eb.push(b);
         self.ei.push(k);
@@ -3730,7 +3856,7 @@ fn sole_jump(in uses: Uses, v: u64) -> bool {
 }
 
 // Whether the defaulted type is a scalar name with no arguments.
-fn scalar_result(inout e: Env, inout c: Ctx, ty: u32) -> bool {
+fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
     let defaulted = default_type(inout c.types, ty);
     let node = c.types.node(defaulted);
     node.kind == TyKind::Named
@@ -3742,7 +3868,7 @@ fn scalar_result(inout e: Env, inout c: Ctx, ty: u32) -> bool {
 // where it is dropped after instruction `index` of `block`, or at the
 // block's entry (`AT_ENTRY`).
 pub fn temporary_drops(
-    inout e: Env,
+    in e: Env,
     inout c: Ctx,
     in p: Program,
     in g: G,
@@ -3754,7 +3880,7 @@ pub fn temporary_drops(
 ) {
     let nv = g.nv;
     let nl = g.lsym.len();
-    let borrowed = borrowed_scrutinees(in e, in p, in g, in syms);
+    let borrowed = borrowed_scrutinees(inout c, in e, in p, in g, in syms);
     let defs = def_insts(in p, in g);
     // Locals bound to a borrow own nothing; neither do the names a
     // borrowed match binds.
@@ -3773,7 +3899,7 @@ pub fn temporary_drops(
             mark_sym(in syms, inout borrow_bound, n32(p.op(add(pattern, 3))));
         }
         if w(v) < nv && u8_at(in borrowed, w(v)) != 0 {
-            mark_bound(in p, in syms, inout borrow_bound, pattern);
+            mark_bound(inout c, in p, in syms, inout borrow_bound, pattern);
         }
     }
     // The fip call slots (the trailer's first table).
@@ -3782,7 +3908,7 @@ pub fn temporary_drops(
     if func.tn > 0 {
         let slot_count = p.op(func.ta);
         for i in 0..slot_count {
-            let v = p.op(add(inc(func.ta), wrapping_mul(i, 5)));
+            let v = p.op(add(inc(func.ta), i *% 5));
             if v < nv {
                 set8(inout slot, v, 1);
             }
@@ -3792,8 +3918,8 @@ pub fn temporary_drops(
     let mut def_b = filled64(nv, NONE32_64);
     let mut def_i = filled64(nv, NONE32_64);
     let mut produced = filled8(nv, 0);
-    let mut ops: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut borrows: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut ops = take_vector[u32](inout c.types.work.ids);
+    let mut borrows = take_vector[u32](inout c.types.work.ids);
     for b in 0..g.nb {
         for k in 0..u64_at(in g.pn, b) {
             let pv = w(g.param(b, k));
@@ -3857,7 +3983,7 @@ pub fn temporary_drops(
                         borrows.push(n32(p.op(arg_word(at, j, 1))));
                     }
                 }
-            } else if inst.op == Op::Seq && scalar_result(inout e, inout c, inst.ty) {
+            } else if inst.op == Op::Seq && scalar_result(in e, inout c, inst.ty) {
                 let at = inc(operands);
                 for j in 0..arg_count(in p, at) {
                     if p.op(arg_word(at, j, 0)) == 0 && p.op(arg_word(at, j, 2)) == 0 {
@@ -4005,6 +4131,8 @@ pub fn temporary_drops(
         drop_insts.push(last);
         drop_values.push(n32(v));
     }
+    return_vector(inout c.types.work.ids, sink ops);
+    return_vector(inout c.types.work.ids, sink borrows);
 }
 
 fn put_seq_drop(inout o: ChunkSeq[u8], kind: u8) {
@@ -4092,7 +4220,7 @@ fn shapes_new() -> Shapes {
     }
 }
 
-fn i32_at(in seq: ChunkSeq[i32], i: u64) -> i32 {
+fn i32_at(in seq: Slice[i32], i: u64) -> i32 {
     seq.try_get(i).unwrap_or(0)
 }
 
@@ -4161,7 +4289,7 @@ impl Shapes {
                 let fy = add(u64_at(in self.fa, vy), j);
                 if u32_at(in self.fname, fx) != u32_at(in self.fname, fy)
                     || u64_at(in self.fword, fx) != u64_at(in self.fword, fy)
-                    || i32_at(in self.foff, fx) != i32_at(in self.foff, fy)
+                    || i32_at(in self.foff.as_slice(), fx) != i32_at(in self.foff.as_slice(), fy)
                 {
                     return false;
                 }
@@ -4171,8 +4299,8 @@ impl Shapes {
     }
 
     // Drops the shape being built (the last one) and its rows.
-    fn pop_last(inout self) {
-        let last = wrapping_sub(self.wa.len(), 1);
+    fn pop_last(inout self.{fa, fname, fnum, foff, fword, va, vn, vname, wa, wn, wt}) {
+        let last = self.wa.len() -% 1;
         self.wt.truncate(u64_at(in self.wa, last));
         let first_variant = u64_at(in self.va, last);
         if first_variant < self.vname.len() {
@@ -4212,13 +4340,13 @@ fn enum_shape(inout e: Env, inout c: Ctx, inout sh: Shapes, ty0: u32) -> u64 {
         return NONE32_64;
     }
     if cached != SC_UNKNOWN {
-        return w(wrapping_sub(cached, SC_BASE));
+        return w(cached -% SC_BASE);
     }
     let shape = shape_build(inout e, inout c, inout sh, ty);
     let entry = if shape == NONE32_64 {
         SC_NONE
     } else {
-        wrapping_add(n32(shape), SC_BASE)
+        n32(shape) +% SC_BASE
     };
     set_by_symbol(inout sh.cache, ty, entry);
     shape
@@ -4261,7 +4389,7 @@ fn shape_build(inout e: Env, inout c: Ctx, inout sh: Shapes, ty: u32) -> u64 {
             words = inc(words);
         }
     }
-    set64(inout sh.wn, shape, wrapping_sub(words, 1));
+    set64(inout sh.wn, shape, words -% 1);
     if words > MAX_ENUM_WORDS {
         sh.pop_last();
         return NONE32_64;
@@ -4277,7 +4405,13 @@ fn shape_build(inout e: Env, inout c: Ctx, inout sh: Shapes, ty: u32) -> u64 {
 
 // Whether the pattern at word `pattern` is a constructor whose fields only bind
 // or ignore fields of variant `name` of shape `shape` (`word_fields`).
-fn word_fields(inout c: Ctx, in p: Program, in sh: Shapes, shape: u64, pattern: u64) -> bool {
+fn word_fields(
+    inout c.{names}: Ctx,
+    in p: Program,
+    in sh: Shapes,
+    shape: u64,
+    pattern: u64
+) -> bool {
     let body = add(pattern, 3);
     let short = short_name(inout c.names, n32(p.op(body)));
     let variant = sh.variant(shape, short);
@@ -4327,7 +4461,7 @@ fn label_has(in p: Program, in names: Names, pool: u64, in text: Str) -> bool {
     if n < text_bytes.len() {
         return false;
     }
-    for start in 0..inc(wrapping_sub(n, text_bytes.len())) {
+    for start in 0..inc(n -% text_bytes.len()) {
         let mut all = true;
         for i in 0..text_bytes.len() {
             if all && names.byte(label, add(start, i)) != u8_at_slice(in text_bytes, i) {
@@ -4355,7 +4489,7 @@ fn hoisted_wide_total_read(access: u64) -> bool {
     if access < HOISTED_WIDE_ACCESS {
         return false;
     }
-    let code = wrapping_sub(access, HOISTED_WIDE_ACCESS);
+    let code = access -% HOISTED_WIDE_ACCESS;
     code / WIDE_TOTAL_STEP != 0 && (code % WIDE_TOTAL_STEP) / WIDE_WRITE_STEP == 0
 }
 
@@ -4404,7 +4538,7 @@ fn ban_args(in p: Program, in syms: Syms, inout banned: ChunkSeq[u8], at: u64) {
     for j in 0..arg_count(in p, at) {
         let root = p.op(arg_word(at, j, 2));
         if root != 0 {
-            ban(in syms, inout banned, n32(wrapping_sub(root, 1)));
+            ban(in syms, inout banned, n32(root -% 1));
         }
     }
 }
@@ -4468,10 +4602,16 @@ fn mentions_box_anywhere(inout c: Ctx, in g: G) -> bool {
 
 // Marks the locals of `g` that an instruction, or the graph's free list,
 // keeps in memory.
-fn memory_locals(inout c: Ctx, in e: Env, in p: Program, in g: G, in syms: Syms) -> ChunkSeq[u8] {
+fn memory_locals(
+    inout c.{names, types.work.ids}: Ctx,
+    in e: Env,
+    in p: Program,
+    in g: G,
+    in syms: Syms
+) -> ChunkSeq[u8] {
     let nl = g.lsym.len();
     let mut banned: ChunkSeq[u8] = filled8(nl, 0);
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut bound = take_vector[u32](inout c.types.work.ids);
     for k in 0..g.ni {
         let inst = p.inst(add(g.i0, k));
         let operands = inst.a;
@@ -4505,13 +4645,13 @@ fn memory_locals(inout c: Ctx, in e: Env, in p: Program, in g: G, in syms: Syms)
             };
             let capture_count = p.op(at);
             for j in 0..capture_count {
-                ban(in syms, inout banned, n32(p.op(add(inc(at), wrapping_mul(j, 2)))));
-                ban(in syms, inout banned, n32(p.op(add(add(at, 2), wrapping_mul(j, 2)))));
+                ban(in syms, inout banned, n32(p.op(add(inc(at), j *% 2))));
+                ban(in syms, inout banned, n32(p.op(add(add(at, 2), j *% 2))));
             }
-            at = add(inc(at), wrapping_mul(capture_count, 2));
+            at = add(inc(at), capture_count *% 2);
             let nm = p.op(at);
             for j in 0..nm {
-                ban(in syms, inout banned, n32(p.op(add(inc(at), wrapping_mul(j, 2)))));
+                ban(in syms, inout banned, n32(p.op(add(inc(at), j *% 2))));
             }
         }
     }
@@ -4519,6 +4659,7 @@ fn memory_locals(inout c: Ctx, in e: Env, in p: Program, in g: G, in syms: Syms)
     for i in 0..u64_at(in e.free_n, g.fi) {
         ban(in syms, inout banned, u32_at(in e.free, add(free_start, i)));
     }
+    return_vector(inout c.types.work.ids, sink bound);
     banned
 }
 
@@ -4597,7 +4738,7 @@ fn value_uses(in g: G) -> ValueUses {
 // into words, and of every local such a value is bound from or read into,
 // until nothing changes.
 fn drop_unsplittable(
-    inout c: Ctx,
+    inout c.{names, types}: Ctx,
     in p: Program,
     in g: G,
     in syms: Syms,
@@ -4608,8 +4749,8 @@ fn drop_unsplittable(
     in uses: ValueUses,
     ret: u64
 ) {
-    let mut drop_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut drop_locals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut drop_values = take_vector[u32](inout c.types.work.ids);
+    let mut drop_locals = take_vector[u64](inout c.types.work.words);
     loop {
         drop_values.clear();
         drop_locals.clear();
@@ -4618,7 +4759,7 @@ fn drop_unsplittable(
             if shape1 == 0 {
                 continue;
             }
-            let shape = wrapping_sub(shape1, 1);
+            let shape = shape1 -% 1;
             let ok = value_def_ok(
                 inout c,
                 in p,
@@ -4666,7 +4807,7 @@ fn drop_unsplittable(
                 }
             }
         }
-        if drop_values.len() == 0 && drop_locals.len() == 0 {
+        if drop_values.is_empty() && drop_locals.is_empty() {
             break;
         }
         for i in 0..drop_values.len() {
@@ -4676,6 +4817,8 @@ fn drop_unsplittable(
             set64(inout cl, u64_at(in drop_locals, i), 0);
         }
     }
+    return_vector(inout c.types.work.ids, sink drop_values);
+    return_vector(inout c.types.work.words, sink drop_locals);
 }
 
 // Whether the kept values are worth their words: only a value that some
@@ -4827,7 +4970,7 @@ fn scalar_plan(
         if shape1 == 0 {
             continue;
         }
-        let shape = wrapping_sub(shape1, 1);
+        let shape = shape1 -% 1;
         set64(inout wa, v, ws.len());
         let mut variant = NONE32_64;
         let mut data: u64 = 0;
@@ -4849,10 +4992,8 @@ fn scalar_plan(
                     let name = u32_at(in sh.fname, field);
                     let n = p.op(inc(data));
                     for j in 0..n {
-                        if id == NONE32_64
-                            && n32(p.op(add(add(data, 2), wrapping_mul(j, 2)))) == name
-                        {
-                            id = p.op(add(add(data, 3), wrapping_mul(j, 2)));
+                        if id == NONE32_64 && n32(p.op(add(add(data, 2), j *% 2))) == name {
+                            id = p.op(add(add(data, 3), j *% 2));
                         }
                     }
                 }
@@ -4866,12 +5007,12 @@ fn scalar_plan(
     }
     Plan {
         ok: true,
-        cv: cv,
-        cl: cl,
-        wa: wa,
-        ws: ws,
-        first: first,
-        next: next,
+        cv,
+        cl,
+        wa,
+        ws,
+        first,
+        next,
     }
 }
 
@@ -4880,7 +5021,7 @@ fn scalar_plan(
 // `enumret` lines of src/native_aggregate_decisions.rs; nothing when the
 // graph keeps its enums in memory.
 fn put_scalar_enums(
-    inout c: Ctx,
+    in c: Ctx,
     in p: Program,
     in g: G,
     in sh: Shapes,
@@ -4895,7 +5036,7 @@ fn put_scalar_enums(
         if shape1 == 0 {
             continue;
         }
-        let shape = wrapping_sub(shape1, 1);
+        let shape = shape1 -% 1;
         put(inout o, "enum v");
         push_decimal(inout o, v);
         let words_start = u64_at(in plan.wa, v);
@@ -4950,7 +5091,7 @@ fn put_scalar_enums(
 fn def_index(in p: Program, in g: G, v: u32) -> u64 {
     let b = w(u32_at(in g.def_b, w(v)));
     let blk = p.block(add(g.b0, b));
-    add(wrapping_sub(blk.i0, g.i0), w(u32_at(in g.def_i, w(v))))
+    add(blk.i0 -% g.i0, w(u32_at(in g.def_i, w(v))))
 }
 
 // The index of `v` among the parameters of block `b`.
@@ -4965,7 +5106,7 @@ fn param_index(in g: G, b: u64, v: u32) -> u64 {
 
 // Whether `v`'s definition keeps shape `shape` (`def_ok`).
 fn value_def_ok(
-    inout c: Ctx,
+    inout c.{names, types}: Ctx,
     in p: Program,
     in g: G,
     in syms: Syms,
@@ -4996,7 +5137,7 @@ fn value_def_ok(
                 let name = u32_at(in sh.fname, add(first_field, i));
                 let mut found = false;
                 for j in 0..n {
-                    if n32(p.op(add(add(operands, 2), wrapping_mul(j, 2)))) == name {
+                    if n32(p.op(add(add(operands, 2), j *% 2))) == name {
                         found = true;
                     }
                 }
@@ -5025,7 +5166,7 @@ fn value_def_ok(
                     }
                 }
             }
-            let types_at = add(inc(at), wrapping_mul(nargs, 4));
+            let types_at = add(inc(at), nargs *% 4);
             let type_count = p.op(types_at);
             let cap = p.op(add(inc(types_at), type_count));
             return cap == 0 && u8_at(in call_ok, def_inst) != 0;
@@ -5064,7 +5205,7 @@ fn value_def_ok(
 
 // Whether every use of `v` keeps shape `shape` (`uses_ok`).
 fn value_uses_ok(
-    inout c: Ctx,
+    inout c.{names}: Ctx,
     in p: Program,
     in g: G,
     in syms: Syms,
@@ -5178,12 +5319,13 @@ fn function_decisions(
             o.push(45);
         }
         o.push(10);
-        let mut facts: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if drop_facts(inout c, local_ty, inout facts) {
-            put(inout o, "drops ");
-            c.names.write(u32_at(in g.lsym, li), inout o);
-            o.extend(in facts.as_slice());
+        let begin = o.len();
+        put(inout o, "drops ");
+        c.names.write(u32_at(in g.lsym, li), inout o);
+        if drop_facts(inout c, local_ty, inout o) {
             o.push(10);
+        } else {
+            o.truncate(begin);
         }
     }
     for v in 0..g.nv {
@@ -5191,12 +5333,13 @@ fn function_decisions(
         if value_ty == NONE32 {
             continue;
         }
-        let mut facts: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if drop_facts(inout c, value_ty, inout facts) {
-            put(inout o, "vdrops v");
-            push_decimal(inout o, v);
-            o.extend(in facts.as_slice());
+        let begin = o.len();
+        put(inout o, "vdrops v");
+        push_decimal(inout o, v);
+        if drop_facts(inout c, value_ty, inout o) {
             o.push(10);
+        } else {
+            o.truncate(begin);
         }
     }
     let seq_drops = seq_drop_plan(inout e, inout c, in p, in g, in syms);
@@ -5210,11 +5353,11 @@ fn function_decisions(
             o.push(10);
         }
     }
-    let replaced = replace_drops(inout e, inout c, in p, in g, in syms);
+    let replaced = replace_drops(in e, inout c, in p, in g, in syms);
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
         for i in 0..blk.ic {
-            if u8_at(in replaced, add(wrapping_sub(blk.i0, g.i0), i)) != 0 {
+            if u8_at(in replaced, add(blk.i0 -% g.i0, i)) != 0 {
                 put(inout o, "replace ");
                 push_decimal(inout o, b);
                 o.push(32);
@@ -5223,11 +5366,11 @@ fn function_decisions(
             }
         }
     }
-    let mut temp_blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut temp_insts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut temp_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut temp_blocks = take_vector[u64](inout c.types.work.words);
+    let mut temp_insts = take_vector[u64](inout c.types.work.words);
+    let mut temp_values = take_vector[u32](inout c.types.work.ids);
     temporary_drops(
-        inout e,
+        in e,
         inout c,
         in p,
         in g,
@@ -5251,6 +5394,9 @@ fn function_decisions(
         push_decimal(inout o, w(u32_at(in temp_values, temp)));
         o.push(10);
     }
+    return_vector(inout c.types.work.words, sink temp_blocks);
+    return_vector(inout c.types.work.words, sink temp_insts);
+    return_vector(inout c.types.work.ids, sink temp_values);
     let reads = split_locals(inout e, inout c, in p, inout g, in syms);
     for li in 0..g.lsym.len() {
         if u8_at(in g.split, li) == 0 {
@@ -5304,7 +5450,7 @@ fn function_decisions(
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
         for at in 1..blk.ic {
-            let first = p.inst(add(blk.i0, wrapping_sub(at, 1)));
+            let first = p.inst(add(blk.i0, at -% 1));
             let second = p.inst(add(blk.i0, at));
             if first.op != Op::Read || second.op != Op::Bind {
                 continue;
@@ -5325,7 +5471,7 @@ fn function_decisions(
         }
     }
     let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
-    put_scalar_enums(inout c, in p, in g, in sh, in plan, inout o);
+    put_scalar_enums(in c, in p, in g, in sh, in plan, inout o);
     syms.reset();
 }
 
@@ -5377,7 +5523,7 @@ fn values_word(in p: Program, ha: u64) -> u64 {
     }
     at = add(at, 2);
     let nb = p.op(at);
-    at = add(inc(at), wrapping_mul(nb, 2));
+    at = add(inc(at), nb *% 2);
     let nc = p.op(at);
     add(inc(at), nc)
 }
@@ -5396,19 +5542,19 @@ fn word_ty(in sh: Shapes, shape: u64, word: u64, t_u64: u32) -> u32 {
     if word == 0 {
         t_u64
     } else {
-        u32_at(in sh.wt, add(u64_at(in sh.wa, shape), wrapping_sub(word, 1)))
+        u32_at(in sh.wt, add(u64_at(in sh.wa, shape), word -% 1))
     }
 }
 
 // The tag of variant `name` (a constructor's name symbol) of shape `shape`, or
 // NONE32_64.
-fn variant_tag(inout c: Ctx, in sh: Shapes, shape: u64, name: u32) -> u64 {
+fn variant_tag(inout c.{names}: Ctx, in sh: Shapes, shape: u64, name: u32) -> u64 {
     let short = short_name(inout c.names, name);
     let variant = sh.variant(shape, short);
     if variant == NONE32_64 {
         NONE32_64
     } else {
-        wrapping_sub(variant, u64_at(in sh.va, shape))
+        variant -% u64_at(in sh.va, shape)
     }
 }
 
@@ -5416,28 +5562,28 @@ fn variant_tag(inout c: Ctx, in sh: Shapes, shape: u64, name: u32) -> u64 {
 fn derived_row(inst: InstRow, dest: u64, ty: u32, op: u8, a: u64, n: u64, span: bool) -> InstRow {
     InstRow {
         dest: n32(dest),
-        ty: ty,
+        ty,
         s0: if span { inst.s0 } else { 0 },
         s1: if span { inst.s1 } else { 0 },
         has_token: inst.has_token,
         tin: inst.tin,
         tout: inst.tout,
         fallible: 0,
-        op: op,
-        a: a,
-        n: n
+        op,
+        a,
+        n
     }
 }
 
 // The word of value `v`, or `v` itself when it is not kept as words.
-fn push_expanded(inout p: Program, in sh: Shapes, in plan: Plan, v: u64, inout n: u64) {
+fn push_expanded(inout p.{ops, tags}: Program, in sh: Shapes, in plan: Plan, v: u64, inout n: u64) {
     let shape1 = u64_at(in plan.cv, v);
     if shape1 == 0 {
         p.put(v, Tag::Value);
         n = inc(n);
         return;
     }
-    let shape = wrapping_sub(shape1, 1);
+    let shape = shape1 -% 1;
     let words_start = u64_at(in plan.wa, v);
     for word in 0..sh.words(shape) {
         p.put(u64_at(in plan.ws, add(words_start, word)), Tag::Value);
@@ -5447,14 +5593,13 @@ fn push_expanded(inout p: Program, in sh: Shapes, in plan: Plan, v: u64, inout n
 
 // The rewritten instructions of the instruction at program row `ii`.
 fn rewrite_inst(
-    inout c: Ctx,
+    inout c.{names, types, world.k.bool_}: Ctx,
     inout p: Program,
     in sh: Shapes,
     in plan: Plan,
     ii: u64,
     t_u64: u32,
     t_unit: u32,
-    inout fresh: ChunkSeq[u64],
     inout next: u64,
     inout rows: ChunkSeq[InstRow]
 ) {
@@ -5463,7 +5608,7 @@ fn rewrite_inst(
     let dest = w(inst.dest);
     let dest_shape1 = u64_at(in plan.cv, dest);
     if inst.op == Op::Data && dest_shape1 != 0 {
-        let shape = wrapping_sub(dest_shape1, 1);
+        let shape = dest_shape1 -% 1;
         let tag = variant_tag(inout c, in sh, shape, n32(p.op(operands)));
         let variant = add(u64_at(in sh.va, shape), tag);
         let words_start = u64_at(in plan.wa, dest);
@@ -5488,7 +5633,7 @@ fn rewrite_inst(
         return;
     }
     if inst.op == Op::Read && dest_shape1 != 0 {
-        let shape = wrapping_sub(dest_shape1, 1);
+        let shape = dest_shape1 -% 1;
         let root = n32(p.op(operands));
         let pass = p.op(add(operands, 2));
         let words_start = u64_at(in plan.wa, dest);
@@ -5507,14 +5652,14 @@ fn rewrite_inst(
     }
     if inst.op == Op::Bind && u64_at(in plan.cv, p.op(operands)) != 0 {
         let value = p.op(operands);
-        let shape = wrapping_sub(u64_at(in plan.cv, value), 1);
+        let shape = u64_at(in plan.cv, value) -% 1;
         let words_start = u64_at(in plan.wa, value);
         let pattern = inc(operands);
         // The bindings: (name, value, span start, end).
-        let mut bind_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut bind_values: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut span_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut bind_names = take_vector[u32](inout c.types.work.ids);
+        let mut bind_values = take_vector[u64](inout c.types.work.words);
+        let mut span_starts = take_vector[u64](inout c.types.work.words);
+        let mut span_ends = take_vector[u64](inout c.types.work.words);
         let kind = p.op(pattern);
         if kind == Pat::Bind {
             let bound_name = n32(p.op(add(pattern, 3)));
@@ -5544,9 +5689,8 @@ fn rewrite_inst(
                 at = pattern_end(in p, sub);
             }
         }
-        if bind_names.len() == 0 {
+        if bind_names.is_empty() {
             rows.push(derived_row(inst, dest, inst.ty, Op::Unit, p.ops.len(), 0, false));
-            return;
         }
         for j in 0..bind_names.len() {
             let bind_dest = if j == 0 {
@@ -5554,7 +5698,6 @@ fn rewrite_inst(
             } else {
                 let fresh_id = next;
                 next = inc(next);
-                fresh.push(fresh_id);
                 fresh_id
             };
             let at = p.ops.len();
@@ -5565,6 +5708,10 @@ fn rewrite_inst(
             p.put(w(u32_at(in bind_names, j)), Tag::Name);
             rows.push(derived_row(inst, bind_dest, inst.ty, Op::Bind, at, 5, true));
         }
+        return_vector(inout c.types.work.ids, sink bind_names);
+        return_vector(inout c.types.work.words, sink bind_values);
+        return_vector(inout c.types.work.words, sink span_starts);
+        return_vector(inout c.types.work.words, sink span_ends);
         return;
     }
     rows.push(inst);
@@ -5572,7 +5719,7 @@ fn rewrite_inst(
 
 // The rewrite of graph `g` by `plan` (`scalar_enums`' new `FunctionIr`).
 fn rewrite_scalar_enums(
-    inout c: Ctx,
+    inout c.{names, types, world.k.bool_}: Ctx,
     inout p: Program,
     in g: G,
     in syms: Syms,
@@ -5588,7 +5735,6 @@ fn rewrite_scalar_enums(
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let t_unit = c.types.tuple(in none);
     let mut next = plan.next;
-    let mut fresh: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut blocks: ChunkSeq[BlockRow] = ChunkSeq::new[BlockRow]();
     let mut rows: ChunkSeq[InstRow] = ChunkSeq::new[InstRow]();
     for b in 0..func.bc {
@@ -5603,7 +5749,6 @@ fn rewrite_scalar_enums(
                 add(block.i0, i),
                 t_u64,
                 t_unit,
-                inout fresh,
                 inout next,
                 inout rows
             );
@@ -5619,7 +5764,7 @@ fn rewrite_scalar_enums(
         // The header: tokens as they are, then the parameters' words.
         let ha = p.ops.len();
         let incoming_count = p.op(inc(block.ha));
-        let params_at = add(add(block.ha, 2), wrapping_mul(incoming_count, 2));
+        let params_at = add(add(block.ha, 2), incoming_count *% 2);
         for word_at in block.ha..inc(params_at) {
             copy_word(inout p, word_at);
         }
@@ -5631,7 +5776,7 @@ fn rewrite_scalar_enums(
             push_expanded(inout p, in sh, in plan, v, inout param_words);
         }
         let ok = p.ops.try_set(param_words_at, param_words);
-        let hn = wrapping_sub(p.ops.len(), ha);
+        let hn = p.ops.len() -% ha;
         let mut ta = block.ta;
         let mut tn = block.tn;
         if block.term == Term::Jump {
@@ -5645,10 +5790,10 @@ fn rewrite_scalar_enums(
                 push_expanded(inout p, in sh, in plan, v, inout arg_words);
             }
             let ok2 = p.ops.try_set(arg_words_at, arg_words);
-            tn = wrapping_sub(p.ops.len(), ta);
+            tn = p.ops.len() -% ta;
         } else if block.term == Term::Match && u64_at(in plan.cv, p.op(block.ta)) != 0 {
             let v = p.op(block.ta);
-            let shape = wrapping_sub(u64_at(in plan.cv, v), 1);
+            let shape = u64_at(in plan.cv, v) -% 1;
             let arms = p.op(inc(block.ta));
             ta = p.ops.len();
             p.put(u64_at(in plan.ws, u64_at(in plan.wa, v)), Tag::Value);
@@ -5677,17 +5822,9 @@ fn rewrite_scalar_enums(
                 copy_word(inout p, pattern);
                 pattern = inc(pattern);
             }
-            tn = wrapping_sub(p.ops.len(), ta);
+            tn = p.ops.len() -% ta;
         }
-        blocks.push(BlockRow {
-            ha: ha,
-            hn: hn,
-            i0: i0,
-            ic: rows.len(),
-            term: block.term,
-            ta: ta,
-            tn: tn
-        });
+        blocks.push(BlockRow { ha, hn, i0, ic: rows.len(), term: block.term, ta, tn });
     }
     let b0 = p.blocks.len();
     for i in 0..blocks.len() {
@@ -5709,7 +5846,7 @@ fn rewrite_scalar_enums(
     for v in 0..g.nv {
         let shape1 = u64_at(in plan.cv, v);
         if shape1 != 0 {
-            let shape = wrapping_sub(shape1, 1);
+            let shape = shape1 -% 1;
             for word in 0..sh.words(shape) {
                 if u64_at(in plan.ws, add(u64_at(in plan.wa, v), word)) >= plan.first {
                     nfresh = inc(nfresh);
@@ -5717,14 +5854,14 @@ fn rewrite_scalar_enums(
             }
         }
     }
-    p.put(add(add(value_count, nfresh), fresh.len()), Tag::Raw);
-    for i in 0..wrapping_mul(value_count, 2) {
+    p.put(add(add(value_count, nfresh), next -% plan.next), Tag::Raw);
+    for i in 0..(value_count *% 2) {
         copy_word(inout p, add(inc(values_at), i));
     }
     for v in 0..g.nv {
         let shape1 = u64_at(in plan.cv, v);
         if shape1 != 0 {
-            let shape = wrapping_sub(shape1, 1);
+            let shape = shape1 -% 1;
             for word in 0..sh.words(shape) {
                 let id = u64_at(in plan.ws, add(u64_at(in plan.wa, v), word));
                 if id >= plan.first {
@@ -5734,17 +5871,17 @@ fn rewrite_scalar_enums(
             }
         }
     }
-    for i in 0..fresh.len() {
-        p.put(u64_at(in fresh, i), Tag::Value);
+    for id in plan.next..next {
+        p.put(id, Tag::Value);
         p.put(w(t_unit), Tag::Type);
     }
-    let locals_at = add(inc(values_at), wrapping_mul(value_count, 2));
+    let locals_at = add(inc(values_at), value_count *% 2);
     let nl = p.op(locals_at);
     let nl_at = p.ops.len();
     p.put(0, Tag::Raw);
     let mut count: u64 = 0;
     for i in 0..nl {
-        let at = add(inc(locals_at), wrapping_mul(i, 2));
+        let at = add(inc(locals_at), i *% 2);
         let li = syms.local_of(n32(p.op(at)));
         if li != NONE32_64 && u64_at(in plan.cl, li) != 0 {
             continue;
@@ -5756,7 +5893,7 @@ fn rewrite_scalar_enums(
     for li in 0..g.lsym.len() {
         let shape1 = u64_at(in plan.cl, li);
         if shape1 != 0 {
-            let shape = wrapping_sub(shape1, 1);
+            let shape = shape1 -% 1;
             for word in 0..sh.words(shape) {
                 let local = word_local(inout c.names, u32_at(in g.lsym, li), word);
                 p.put(w(local), Tag::Name);
@@ -5766,10 +5903,10 @@ fn rewrite_scalar_enums(
         }
     }
     let ok = p.ops.try_set(nl_at, count);
-    let hn = wrapping_sub(p.ops.len(), ha);
+    let hn = p.ops.len() -% ha;
     let ok2 = p.fns.try_set(
         g.fi,
-        FnRow { name: func.name, ha: ha, hn: hn, b0: b0, bc: func.bc, ta: func.ta, tn: func.tn }
+        FnRow { name: func.name, ha, hn, b0, bc: func.bc, ta: func.ta, tn: func.tn }
     );
 }
 
@@ -5851,7 +5988,7 @@ impl EnumWords {
     // The `k`-th word value of value `v` of function `fi` (`count` > k).
     pub fn word(in self, fi: u64, v: u64, k: u64) -> u64 {
         let at = add(u64_at(in self.base, fi), v);
-        u64_at(in self.words, add(wrapping_sub(u64_at(in self.start, at), 1), k))
+        u64_at(in self.words, add(u64_at(in self.start, at) -% 1, k))
     }
 
     // How many words function `fi` returns its result as (0: in memory).
@@ -5935,7 +6072,7 @@ fn enum_words_of(
     inout p: Program,
     inout syms: Syms,
     inout sh: Shapes,
-    inout r#out: EnumWords,
+    inout r#out.{base, count, nv, ret, start, words}: EnumWords,
     fi: u64
 ) {
     r#out.base.push(r#out.start.len());
@@ -5962,7 +6099,7 @@ fn enum_words_of(
             r#out.start.push(0);
             r#out.count.push(0);
         } else {
-            let n = sh.words(wrapping_sub(shape1, 1));
+            let n = sh.words(shape1 -% 1);
             r#out.start.push(inc(r#out.words.len()));
             r#out.count.push(n);
             let at = u64_at(in plan.wa, v);

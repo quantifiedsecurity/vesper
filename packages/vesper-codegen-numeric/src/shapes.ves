@@ -79,7 +79,7 @@ pub fn elem_mask(elem: u32) -> u64 {
     if elem_bits(elem) == 64 {
         18446744073709551615
     } else {
-        wrapping_sub(wrapping_shl_u64(1, elem_bits(elem)), 1)
+        wrapping_shl_u64(1, elem_bits(elem)) -% 1
     }
 }
 
@@ -127,12 +127,12 @@ pub fn mask_chunk_ty(elem: u32) -> u32 {
 
 // `Shape::new`: a shape of 128, 256 or 512 bits.
 pub fn shape_valid(elem: u32, lanes: u32) -> bool {
-    let bits = wrapping_mul(elem_bits(elem), lanes);
+    let bits = elem_bits(elem) *% lanes;
     bits == 128 || bits == 256 || bits == 512
 }
 
 pub fn shape_bits(elem: u32, lanes: u32) -> u32 {
-    wrapping_mul(elem_bits(elem), lanes)
+    elem_bits(elem) *% lanes
 }
 
 pub fn shape_bytes(elem: u32, lanes: u32) -> u32 {
@@ -203,7 +203,7 @@ pub fn profile_fixed_bits(profile: u32) -> u32 {
 
 // `cranelift_requirements`, written as `arch flag,flag`, or `-` when
 // Cranelift 0.125 cannot target the profile.
-fn put_requirements(inout r#out: ChunkSeq[u8], profile: u32) {
+fn put_requirements(inout r#out: PackedReport, profile: u32) {
     if profile == P_BASELINE128 {
         put(inout r#out, "any");
     } else if profile == P_AVX2 {
@@ -444,15 +444,15 @@ fn vec_intrinsic(op_index: u32) -> u32 {
     } else if op_index == 1 {
         intr(I_FROM, 0)
     } else if op_index <= 12 {
-        intr(I_BINARY, wrapping_sub(op_index, 2))
+        intr(I_BINARY, op_index -% 2)
     } else if op_index == 13 {
         intr(I_NOT, 0)
     } else if op_index <= 16 {
-        intr(I_UNARY, wrapping_sub(op_index, 14))
+        intr(I_UNARY, op_index -% 14)
     } else if op_index == 17 {
         intr(I_MUL_ADD, 0)
     } else if op_index <= 21 {
-        intr(I_CONVERT, wrapping_sub(op_index, 18))
+        intr(I_CONVERT, op_index -% 18)
     } else if op_index == 22 {
         intr(I_LOAD, 0)
     } else if op_index == 23 {
@@ -460,13 +460,13 @@ fn vec_intrinsic(op_index: u32) -> u32 {
     } else if op_index == 24 {
         intr(I_STORE_MASKED, 0)
     } else if op_index <= 26 {
-        intr(I_SHIFT, wrapping_sub(op_index, 25))
+        intr(I_SHIFT, op_index -% 25)
     } else if op_index <= 32 {
-        intr(I_COMPARE, wrapping_sub(op_index, 27))
+        intr(I_COMPARE, op_index -% 27)
     } else if op_index == 33 {
         intr(I_SELECT, 0)
     } else if op_index <= 39 {
-        intr(I_REDUCE, wrapping_sub(op_index, 34))
+        intr(I_REDUCE, op_index -% 34)
     } else if op_index == 40 {
         intr(I_EXTRACT, 0)
     } else if op_index == 41 {
@@ -508,7 +508,7 @@ fn mask_intrinsic(op_index: u32) -> u32 {
         intr(I_MASK_BINARY, op_index)
     } else if op_index <= 7 {
         // not, count, bitmask, any, all
-        intr(wrapping_add(I_MASK_NOT, wrapping_sub(op_index, 3)), 0)
+        intr(I_MASK_NOT +% (op_index -% 3), 0)
     } else if op_index == 8 {
         intr(I_IN_BOUNDS, 0)
     } else {
@@ -523,13 +523,13 @@ pub fn intrinsic_lookup(in name: Slice[u8]) -> u32 {
     let n = name.len();
     let mut cut: u64 = n;
     if n >= 2 {
-        for i in 0..wrapping_sub(n, 1) {
+        for i in 0..(n -% 1) {
             if cut == n {
                 let first_byte = match name.try_get(i) {
                     Some(v) => v,
                     None => 0,
                 };
-                let second_byte = match name.try_get(wrapping_add(i, 1)) {
+                let second_byte = match name.try_get(i +% 1) {
                     Some(v) => v,
                     None => 0,
                 };
@@ -543,7 +543,7 @@ pub fn intrinsic_lookup(in name: Slice[u8]) -> u32 {
         return I_NONE;
     }
     let space = name[0..cut];
-    let op = name[wrapping_add(cut, 2)..n];
+    let op = name[(cut +% 2)..n];
     let vvec = bytes_eq(in space, "VVec");
     let vmask = bytes_eq(in space, "VMask");
     if vvec {
@@ -674,7 +674,7 @@ fn reduce_name(op: u32) -> Str {
 }
 
 // The intrinsic as Rust's `{:?}` writes it (`Binary(Add)`).
-fn put_intrinsic(inout r#out: ChunkSeq[u8], intrinsic: u32) {
+fn put_intrinsic(inout r#out: PackedReport, intrinsic: u32) {
     let family = family_of(intrinsic);
     let op = op_of(intrinsic);
     if family == I_SPLAT {
@@ -857,31 +857,61 @@ pub fn lane_error(intrinsic: u32, elem: u32) -> Str {
 // the profiles, the conversions of every valid shape and, for each line of
 // `input` (an intrinsic path), its lookup and properties.
 
-fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+// Stream the report into its length-prefixed little-endian words.
+const REPORT_BYTE_BITS: u32 = 8;
+const REPORT_WORD_BITS: u32 = 64;
+struct PackedReport {
+    words: ChunkSeq[u64],
+    pending: u64,
+    shift: u32,
+    len: u64,
+}
+
+impl PackedReport {
+    fn push(inout self, byte: u8) {
+        self.pending = self.pending | wrapping_shl_u64(widen_u64(byte), self.shift);
+        self.shift = self.shift +% REPORT_BYTE_BITS;
+        self.len = self.len +% 1;
+        if self.shift == REPORT_WORD_BITS {
+            self.words.push(self.pending);
+            self.pending = 0;
+            self.shift = 0;
+        }
+    }
+
+    fn extend(inout self, in bytes: Slice[u8]) {
+        for i in 0..bytes.len() {
+            self.push(bytes.try_get(i).unwrap_or(0));
+        }
+    }
+}
+
+fn put(inout r#out: PackedReport, in text: Str) {
     r#out.extend(in text.as_bytes());
 }
 
-fn put_u64(inout r#out: ChunkSeq[u8], value: u64) {
+fn put_u64(inout r#out: PackedReport, value: u64) {
     if value >= 10 {
         put_u64(inout r#out, value / 10);
     }
-    r#out.push(wrapping_add(48, wrapping_u8(value % 10)));
+    r#out.push(48 +% wrapping_u8(value % 10));
 }
 
-fn put_bool(inout r#out: ChunkSeq[u8], flag: bool) {
+fn put_bool(inout r#out: PackedReport, flag: bool) {
     put(inout r#out, if flag { "1" } else { "0" });
 }
 
-fn sp(inout r#out: ChunkSeq[u8]) {
+fn sp(inout r#out: PackedReport) {
     r#out.push(32);
 }
 
-fn nl(inout r#out: ChunkSeq[u8]) {
+fn nl(inout r#out: PackedReport) {
     r#out.push(10);
 }
 
 pub fn vector_decisions(in input: Str) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut r#out = PackedReport { words: ChunkSeq::new[u64](), pending: 0, shift: 0, len: 0 };
+    r#out.words.push(0);
     for elem in 0..ELEMS {
         put(inout r#out, "elem ");
         put(inout r#out, elem_name(elem));
@@ -954,7 +984,7 @@ pub fn vector_decisions(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let n = bytes.len();
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(n, 1) {
+    for i in 0..(n +% 1) {
         let at_end = i == n;
         let byte = if at_end {
             10
@@ -968,13 +998,17 @@ pub fn vector_decisions(in input: Str) -> ChunkSeq[u64] {
             if i > start {
                 put_lookup(inout r#out, in bytes[start..i]);
             }
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
-    pack(in r#out)
+    if r#out.shift != 0 {
+        r#out.words.push(r#out.pending);
+    }
+    let _ = r#out.words.try_set(0, r#out.len);
+    r#out.words
 }
 
-fn put_lookup(inout r#out: ChunkSeq[u8], in name: Slice[u8]) {
+fn put_lookup(inout r#out: PackedReport, in name: Slice[u8]) {
     put(inout r#out, "intrinsic ");
     r#out.extend(in name);
     sp(inout r#out);
@@ -997,7 +1031,7 @@ fn put_lookup(inout r#out: ChunkSeq[u8], in name: Slice[u8]) {
         }
         for elem in 0..ELEMS {
             let err = lane_error(intrinsic, elem);
-            if err.len() != 0 {
+            if !err.is_empty() {
                 put(inout r#out, " | ");
                 put(inout r#out, elem_name(elem));
                 put(inout r#out, ": ");
@@ -1006,30 +1040,4 @@ fn put_lookup(inout r#out: ChunkSeq[u8], in name: Slice[u8]) {
         }
     }
     nl(inout r#out);
-}
-
-// `[len, little-endian words...]`.
-fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
-    let n = text.len();
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(n >> 3, 2));
-    r#out.push(n);
-    let mut word: u64 = 0;
-    let mut byte_count: u32 = 0;
-    for i in 0..n {
-        let byte = match text.try_get(i) {
-            Some(v) => widen_u64(v),
-            None => 0,
-        };
-        word = word | wrapping_shl_u64(byte, wrapping_mul(byte_count, 8));
-        byte_count = wrapping_add(byte_count, 1);
-        if byte_count == 8 {
-            r#out.push(word);
-            word = 0;
-            byte_count = 0;
-        }
-    }
-    if byte_count != 0 {
-        r#out.push(word);
-    }
-    r#out
 }

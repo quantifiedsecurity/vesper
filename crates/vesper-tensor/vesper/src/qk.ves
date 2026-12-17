@@ -3,7 +3,7 @@
 // `quantize_row_q4_K_ref`, `make_qkx2_quants` and `dequantize_row_q4_K`.
 // Every operation is FP32 in the C source's order, without fused
 // multiply-add, so the bytes equal llama.cpp's.
-use self::num::{encode_fp16, decode_fp16, half_at, is_finite, u64_zero};
+use self::num::{encode_fp16, decode_fp16, half_at, is_finite, is_zero, u64_zero};
 use self::ocp::{nearest_int};
 
 // Q4_K block layout (GGML `block_q4_K`): binary16 `d` at 0 and `dmin` at 2,
@@ -123,7 +123,8 @@ pub fn make_qkx2(
     if min > 0.0 {
         min = 0.0;
     }
-    if max == min {
+    // A zero-width interval has only one representable level.
+    if max <= min {
         for i in 0..n {
             l.set(i, 0);
         }
@@ -217,7 +218,7 @@ pub fn quantize_block(
             w.set(i, to_bits_f32(av_x + abs(f(in x, sub + i))));
         }
         let lo = SUB * j;
-        let (sb, mb) = make_qkx2_quants_split(in x[sub..sub + SUB], inout w, inout s, lo);
+        let (sb, mb) = make_qkx2_quants_split(in x[sub..sub + SUB], in w, inout s, lo);
         w.set(W_SCALES + j, sb);
         w.set(W_MINS + j, mb);
         let scale = from_bits_f32(sb);
@@ -263,7 +264,7 @@ pub fn quantize_block(
     for j in u64_zero()..8 {
         let (sc, m) = scale_min(j, in s[(S_PACKED)..S_PACKED_END]);
         let d = d_all * widen_f32(sc);
-        if d != 0.0 {
+        if !is_zero(d) {
             let dm = dmin_all * widen_f32(m);
             for ii in u64_zero()..32 {
                 let q = clamp_i32(nearest_int((f(in x, at + SUB * j + ii) + dm) / d), 0, Q4_MAX);
@@ -294,7 +295,7 @@ fn min_u8(a: u8, b: u8) -> u8 {
 // `s[S_LAUX..S_PACKED]`.
 fn make_qkx2_quants_split(
     in sub: Slice[u32],
-    inout w: Slice[u32],
+    in w: Slice[u32],
     inout s: Slice[u8],
     lo: u64
 ) -> (u32, u32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {

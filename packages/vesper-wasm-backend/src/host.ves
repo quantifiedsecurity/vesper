@@ -35,9 +35,7 @@
 // `cabi_realloc` took from the heap.
 
 use @vesper/check-data::util::{add, inc};
-use self::enc::{
-    ABI_MEMORY, OP_I32_ADD, Code, HEAP_MEMORY, ValTy, code_for, code_new, function_bytes, vt
-};
+use self::enc::{ABI_MEMORY, OP_I32_ADD, Code, HEAP_MEMORY, ValTy, code_for, code_new, uleb, vt};
 use self::err::{WErr, werr};
 use self::module::{Builder};
 use self::preview3::{AsyncIo, async_io, async_imports};
@@ -419,6 +417,7 @@ pub fn op_index(in name: Slice[u8], lib: u8, in passes: ChunkSeq[u8]) -> u64 eff
 // The WASI functions the shims call, as import indices (NONE32 when the
 // library that needs them is absent), and the static areas.
 pub struct Host {
+    builder_heap: bool,
     p3: AsyncIo,
     command_status_global: u32,
     i_receipt: u32,
@@ -500,7 +499,7 @@ pub struct Host {
 const FS_IO_CHUNK: i64 = 16777216;
 
 // `out = min(len - done, FS_IO_CHUNK)`: the bytes the next call moves.
-fn io_chunk(inout asm: A, len: u32, done: u32, r#out: u32) {
+fn io_chunk(inout asm.{code.bytes, code.count}: A, len: u32, done: u32, r#out: u32) {
     asm.get(len);
     asm.get(done);
     asm.op(OP_I64_SUB);
@@ -523,7 +522,19 @@ const THREADED_DATA_START: u64 = 4096;
 
 // On a wide heap, reserve the window after the host's static areas: it and
 // they are what memory 1 mirrors around a host call.
-pub fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
+pub fn abi_window(
+    inout host.{
+        abi_base,
+        abi_lo_global,
+        abi_top,
+        mirror_end_global,
+        ret_global,
+        worker_returns,
+        ret_area
+    }: Host,
+    inout builder: Builder,
+    wide: bool
+) {
     let workers = builder.worker_count();
     if workers != 0 {
         host.ret_global = builder.global(wrapping_i64(host.ret_area));
@@ -533,9 +544,9 @@ pub fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
     }
     // Keep worker return records disjoint in the shared heap. The payload
     // starts after them at the same offset in each private memory 1.
-    let records = wrapping_mul(workers, RET_AREA_BYTES);
+    let records = workers *% RET_AREA_BYTES;
     host.worker_returns = builder.reserve_gap(records);
-    host.abi_base = wrapping_add(host.worker_returns, records);
+    host.abi_base = host.worker_returns +% records;
     host.abi_top = builder.global(wrapping_i64(host.abi_base));
     if workers != 0 {
         host.abi_lo_global = builder.global(wrapping_i64(THREADED_DATA_START));
@@ -559,6 +570,7 @@ const NAMES: u64 = 1024;
 
 pub fn host_none() -> Host {
     Host {
+        builder_heap: false,
         p3: async_io(false),
         command_status_global: NONE32,
         i_receipt: NONE32,
@@ -793,7 +805,7 @@ pub fn host_new(
                     host.i_receipt = builder.import(
                         in RECEIPT_INTERFACE.as_bytes(),
                         in "check".as_bytes(),
-                        in i32s(wrapping_mul(RECEIPT_INPUTS, LIST_WORDS)),
+                        in i32s(RECEIPT_INPUTS *% LIST_WORDS),
                         in i32s(1)
                     );
                 } else if code == HOST_FOREIGN {
@@ -975,9 +987,9 @@ pub fn host_new(
         let ok = misc.try_set(24, 46);
         host.misc = builder.data(in misc);
         host.err_table = builder.data(in error_table());
-        host.preopen_table = builder.data(in zeros(add(8, wrapping_mul(NPRE, 24))));
+        host.preopen_table = builder.data(in zeros(add(8, NPRE *% 24)));
         host.names = builder.data(in zeros(NAMES));
-        host.slots = builder.data(in zeros(wrapping_mul(NSLOT, SLOT)));
+        host.slots = builder.data(in zeros(NSLOT *% SLOT));
     }
     abi_window(inout host, inout builder, wide);
     for _i in 0..N_FNS {
@@ -986,7 +998,10 @@ pub fn host_new(
     host
 }
 
-fn import_stdout_stream(inout host: Host, inout builder: Builder) eff [Fail[WErr]] {
+fn import_stdout_stream(
+    inout host.{i_drop_out_stream, i_write_stream}: Host,
+    inout builder: Builder
+) eff [Fail[WErr]] {
     host.i_write_stream = imp(
         inout builder,
         5,
@@ -1007,17 +1022,15 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
     }
     let mut params = ChunkSeq::new[ValTy]();
     let mut results = ChunkSeq::new[ValTy]();
-    let mut counts = ChunkSeq::new[u32]();
     let first = add(DISPATCH_HEAD, arity);
     for _ in 0..first {
         params.push(vt(VT_I64));
     }
     results.push(vt(VT_I64));
-    counts.push(DISPATCH_LOCALS);
     if host.stdin_slot != NONE32 {
         let function = builder.declare(in params, in results);
         host.stdin_slot = builder.table_slot(function);
-        let mut a = asm(first, abi_wide(in host));
+        let mut a = asm(first, in host);
         emit_stdin(inout a, in host, builder.heap_global, true);
         builder.define(function, in a.body());
     }
@@ -1030,17 +1043,12 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
             let (code, locals) = stdout_dispatch(in host, first, alloc);
             // A wide heap's host calls take locals of their own (`A::icall`,
             // `A::stage_arg`).
-            let mut stdout_counts = ChunkSeq::new[u32]();
             let narrow = if abi_wide(in host) {
                 1
             } else {
                 STDOUT_I32_LOCALS
             };
-            stdout_counts.push(narrow);
-            stdout_counts.push(wrapping_sub(locals, narrow));
-            let mut types = i32s(1);
-            types.push(vt(VT_I64));
-            builder.define(function, in function_bytes(in stdout_counts, in types, in code));
+            builder.define(function, in dispatch_body(narrow, locals -% narrow, in code));
         }
     }
     if host.clock_slot != NONE32 {
@@ -1049,22 +1057,41 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
         let mut code = code_new();
         code.call(host.i_clock);
         code.op(OP_END);
-        let empty = ChunkSeq::new[u32]();
-        builder.define(function, in function_bytes(in empty, in results, in code));
+        builder.define(function, in dispatch_body(0, 0, in code));
     }
     if host.trace.current_ctx != NONE32 {
         let function = builder.declare(in params, in results);
         host.trace_slot = builder.table_slot(function);
         let code = trace_dispatch(host.trace, first, alloc);
-        builder.define(function, in function_bytes(in counts, in results, in code));
+        builder.define(function, in dispatch_body(0, DISPATCH_LOCALS, in code));
     }
+}
+
+// A stdout dispatcher always declares both runs, even when its second
+// run has zero locals. The other shims use only an optional i64 run.
+const STDOUT_LOCAL_RUNS: u64 = 2;
+fn dispatch_body(narrow: u32, wide: u32, in code: Code) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    if narrow != 0 {
+        uleb(inout result, STDOUT_LOCAL_RUNS);
+        uleb(inout result, widen_u64(narrow));
+        result.push(VT_I32);
+    } else {
+        result.push(if wide == 0 { 0 } else { 1 });
+    }
+    if narrow != 0 || wide != 0 {
+        uleb(inout result, widen_u64(wide));
+        result.push(VT_I64);
+    }
+    result.extend(in code.bytes.as_slice());
+    result
 }
 
 // The dispatcher's code and how many locals it uses past its parameters.
 fn stdout_dispatch(in host: Host, first: u64, alloc: u32) -> (Code, u32) {
     let wide = abi_wide(in host);
     let addr_add = if wide { OP_I64_ADD } else { OP_I32_ADD };
-    let mut a = asm(first, wide);
+    let mut a = asm(first, in host);
     let handle_id = a.loc();
     let result = a.loc();
     let address = a.loc();
@@ -1136,7 +1163,7 @@ fn stdout_dispatch(in host: Host, first: u64, alloc: u32) -> (Code, u32) {
     a.icall(in host, host.i_drop_out_stream);
     a.k(0);
     a.end();
-    let locals = wrapping_sub(a.next_local, a.params);
+    let locals = a.next_local -% a.params;
     (a.code, locals)
 }
 
@@ -1166,7 +1193,7 @@ pub fn active(in host: Host) -> bool {
 // static host records. Variable payloads stay in canonical memory. `abi_call` copies that span over before the call and back after it,
 // then frees what the host allocated there (`cabi_realloc`), keeping what
 // was staged before the call. `saved` is a spare `i64` local.
-pub fn abi_call(inout code: Code, in host: Host, func: u32, saved: u32) {
+pub fn abi_call(inout code.{bytes, count}: Code, in host: Host, func: u32, saved: u32) {
     code.global_get(host.abi_top);
     code.set(saved);
     window_lo32(inout code, in host);
@@ -1184,7 +1211,7 @@ pub fn abi_call(inout code: Code, in host: Host, func: u32, saved: u32) {
 
 // The first mirrored address as an `i64`: `DATA_START`, or in a threaded module
 // the instance's own (`abi_lo_global`).
-fn window_lo(inout code: Code, in host: Host) {
+fn window_lo(inout code.{bytes, count}: Code, in host: Host) {
     if abi_per_thread(in host) {
         code.global_get(host.abi_lo_global);
     } else {
@@ -1193,7 +1220,7 @@ fn window_lo(inout code: Code, in host: Host) {
 }
 
 // The same address as the `i32` the canonical ABI's memory takes.
-fn window_lo32(inout code: Code, in host: Host) {
+fn window_lo32(inout code.{bytes, count}: Code, in host: Host) {
     if abi_per_thread(in host) {
         code.global_get(host.abi_lo_global);
         code.op(OP_I32_WRAP_I64);
@@ -1204,7 +1231,7 @@ fn window_lo32(inout code: Code, in host: Host) {
 
 // The mirrored span's length, as `memory.copy` between the two memories
 // takes it (`i32`).
-fn window_span(inout code: Code, in host: Host) {
+fn window_span(inout code.{bytes, count}: Code, in host: Host) {
     if abi_per_thread(in host) {
         code.global_get(host.mirror_end_global);
     } else {
@@ -1215,7 +1242,7 @@ fn window_span(inout code: Code, in host: Host) {
     code.op(OP_I32_WRAP_I64);
 }
 
-pub fn abi_reset_code(inout code: Code, in host: Host) {
+pub fn abi_reset_code(inout code.{bytes, count}: Code, in host: Host) {
     code.u64_const(host.abi_base);
     code.global_set(host.abi_top);
 }
@@ -1225,7 +1252,7 @@ const ABI_ADDRESS_SPACE: u64 = 4294967296;
 const ABI_PAGE_SHIFT: i64 = 16;
 const ABI_PAGE_MASK: i64 = 65535;
 
-fn required_pages(inout code: Code, in host: Host) {
+fn required_pages(inout code.{bytes, count}: Code, in host: Host) {
     code.global_get(host.abi_top);
     code.i64_const(ABI_PAGE_MASK);
     code.op(OP_I64_ADD);
@@ -1233,7 +1260,7 @@ fn required_pages(inout code: Code, in host: Host) {
     code.op(OP_I64_SHR_U);
 }
 
-pub fn ensure_window(inout code: Code, in host: Host) {
+pub fn ensure_window(inout code.{bytes, count}: Code, in host: Host) {
     code.global_get(host.abi_top);
     code.u64_const(ABI_ADDRESS_SPACE);
     code.op(OP_I64_GT_U);
@@ -1261,7 +1288,7 @@ pub fn ensure_window(inout code: Code, in host: Host) {
 
 // Reserve n bytes in the canonical window. Keep addresses at full width
 // until the checked allocation is used as a memory32 pointer.
-pub fn abi_alloc(inout code: Code, in host: Host, n: u32, dst: u32) {
+pub fn abi_alloc(inout code.{bytes, count}: Code, in host: Host, n: u32, dst: u32) {
     // Reject a wide length before alignment or addition could wrap.
     code.get(n);
     code.u64_const(ABI_ADDRESS_SPACE);
@@ -1282,7 +1309,7 @@ pub fn abi_alloc(inout code: Code, in host: Host, n: u32, dst: u32) {
 }
 
 // Stage a host argument directly in canonical memory.
-pub fn abi_stage(inout code: Code, in host: Host, src: u32, n: u32, dst: u32) {
+pub fn abi_stage(inout code.{bytes, count}: Code, in host: Host, src: u32, n: u32, dst: u32) {
     abi_alloc(inout code, in host, n, dst);
     code.get(dst);
     code.op(OP_I32_WRAP_I64);
@@ -1300,61 +1327,63 @@ struct A {
     next_local: u32,
 }
 
-fn asm(params: u64, wide: bool) -> A {
-    A { code: code_for(wide), params: wrapping_u32(params), next_local: wrapping_u32(params) }
+fn asm(params: u64, in host: Host) -> A {
+    let mut code = code_for(abi_wide(in host));
+    code.configure_heap(abi_wide(in host), host.builder_heap);
+    A { code, params: wrapping_u32(params), next_local: wrapping_u32(params) }
 }
 
 impl A {
-    fn loc(inout self) -> u32 {
+    fn loc(inout self.{next_local}) -> u32 {
         let local = self.next_local;
-        self.next_local = wrapping_add(self.next_local, 1);
+        self.next_local = self.next_local +% 1;
         local
     }
 
-    fn get(inout self, local: u32) {
+    fn get(inout self.{code.bytes, code.count}, local: u32) {
         self.code.get(local);
     }
 
-    fn set(inout self, local: u32) {
+    fn set(inout self.{code.bytes, code.count}, local: u32) {
         self.code.set(local);
     }
 
-    fn k(inout self, value: i64) {
+    fn k(inout self.{code.bytes, code.count}, value: i64) {
         self.code.i64_const(value);
     }
 
-    fn ku(inout self, value: u64) {
+    fn ku(inout self.{code.bytes, code.count}, value: u64) {
         self.code.u64_const(value);
     }
 
-    fn op(inout self, opcode: u8) {
+    fn op(inout self.{code.bytes, code.count}, opcode: u8) {
         self.code.op(opcode);
     }
 
     // local `local` = constant `value`
-    fn setk(inout self, local: u32, value: i64) {
+    fn setk(inout self.{code.bytes, code.count}, local: u32, value: i64) {
         self.code.i64_const(value);
         self.code.set(local);
     }
 
     // local `local` as an `i32` operand
-    fn w32(inout self, local: u32) {
+    fn w32(inout self.{code.bytes, code.count}, local: u32) {
         self.code.get(local);
         self.code.op(OP_I32_WRAP_I64);
     }
 
-    fn i32k(inout self, value: u64) {
+    fn i32k(inout self.{code.bytes, code.count}, value: u64) {
         self.code.i32_const(wrapping_i64(value));
     }
 
     // local `local` as a memory instruction's address (`Code::addr`)
-    fn waddr(inout self, local: u32) {
+    fn waddr(inout self.{code}, local: u32) {
         self.code.get(local);
         self.code.addr();
     }
 
     // A host call: on a wide heap through the window (`abi_call`).
-    fn icall(inout self, in host: Host, func: u32) {
+    fn icall(inout self.{code, next_local}, in host: Host, func: u32) {
         if !self.code.is_wide() {
             self.code.call(func);
             return;
@@ -1364,7 +1393,7 @@ impl A {
     }
 
     // Empty the window (a shim's entry, and after each chunk a loop moves).
-    fn abi_reset(inout self, in host: Host) {
+    fn abi_reset(inout self.{code}, in host: Host) {
         if self.code.is_wide() {
             abi_reset_code(inout self.code, in host);
         }
@@ -1372,7 +1401,7 @@ impl A {
 
     // On a wide heap, copy the `n` bytes at local `src` into the window and
     // point `src` at the copy, so a host call can read them.
-    fn stage(inout self, in host: Host, src: u32, n: u32) {
+    fn stage(inout self.{code, next_local}, in host: Host, src: u32, n: u32) {
         if !self.code.is_wide() {
             return;
         }
@@ -1384,7 +1413,7 @@ impl A {
 
     // The `i32` address of the `n` bytes at `base + off` for a host call:
     // on a wide heap, a copy in the window (`stage`).
-    fn chunk_arg(inout self, in host: Host, base: u32, off: u32, n: u32) {
+    fn chunk_arg(inout self.{code, next_local}, in host: Host, base: u32, off: u32, n: u32) {
         self.code.get(base);
         self.code.get(off);
         self.code.op(OP_I64_ADD);
@@ -1400,7 +1429,7 @@ impl A {
 
     // Local `src` as the `i32` address of its `n` bytes for a host call:
     // on a wide heap, a copy in the window.
-    fn stage_arg(inout self, in host: Host, src: u32, n: u32) {
+    fn stage_arg(inout self.{code, next_local}, in host: Host, src: u32, n: u32) {
         if !self.code.is_wide() {
             self.w32(src);
             return;
@@ -1413,7 +1442,7 @@ impl A {
     }
 
     // an `i64` load of width `op` at `base + off` (a local base)
-    fn ldw(inout self, base: u32, off: u64, op: u8) {
+    fn ldw(inout self.{code}, base: u32, off: u64, op: u8) {
         self.waddr(base);
         self.code.mem(
             op,
@@ -1428,20 +1457,20 @@ impl A {
         );
     }
 
-    fn ld(inout self, base: u32, off: u64) {
+    fn ld(inout self.{code}, base: u32, off: u64) {
         self.ldw(base, off, OP_I64_LOAD);
     }
 
-    fn ld32(inout self, base: u32, off: u64) {
+    fn ld32(inout self.{code}, base: u32, off: u64) {
         self.ldw(base, off, OP_I64_LOAD32_U);
     }
 
-    fn ld8(inout self, base: u32, off: u64) {
+    fn ld8(inout self.{code}, base: u32, off: u64) {
         self.ldw(base, off, OP_I64_LOAD8_U);
     }
 
     // loads at a static address
-    fn lda(inout self, addr: u64, op: u8) {
+    fn lda(inout self.{code}, addr: u64, op: u8) {
         self.code.addr_const(0);
         self.code.mem(
             op,
@@ -1457,7 +1486,7 @@ impl A {
     }
 
     // store local `value` at `base + off`
-    fn st(inout self, base: u32, off: u64, value: u32) {
+    fn st(inout self.{code}, base: u32, off: u64, value: u32) {
         self.waddr(base);
         self.code.get(value);
         self.code.mem(OP_I64_STORE, 3, off);
@@ -1465,62 +1494,62 @@ impl A {
 
     // store the `i64` on the stack top... at `base + off`: pushes the
     // address first, so the value is computed by `f` after it.
-    fn st_begin(inout self, base: u32) {
+    fn st_begin(inout self.{code}, base: u32) {
         self.waddr(base);
     }
 
-    fn st_end(inout self, off: u64) {
+    fn st_end(inout self.{code.bytes, code.count}, off: u64) {
         self.code.mem(OP_I64_STORE, 3, off);
     }
 
-    fn st8_end(inout self, off: u64) {
+    fn st8_end(inout self.{code.bytes, code.count}, off: u64) {
         self.code.mem(OP_I64_STORE8, 0, off);
     }
 
-    fn sta_begin(inout self) {
+    fn sta_begin(inout self.{code}) {
         self.code.addr_const(0);
     }
 
     // store constant `value` at `base + off`
-    fn stk(inout self, base: u32, off: u64, value: i64) {
+    fn stk(inout self.{code}, base: u32, off: u64, value: i64) {
         self.waddr(base);
         self.code.i64_const(value);
         self.code.mem(OP_I64_STORE, 3, off);
     }
 
-    fn call(inout self, func: u32) {
+    fn call(inout self.{code.bytes, code.count}, func: u32) {
         self.code.call(func);
     }
 
-    fn open(inout self, opcode: u8) {
+    fn open(inout self.{code.bytes, code.count}, opcode: u8) {
         self.code.open(opcode);
     }
 
-    fn end(inout self) {
+    fn end(inout self.{code.bytes, code.count}) {
         self.code.op(OP_END);
     }
 
-    fn br(inout self, depth: u32) {
+    fn br(inout self.{code.bytes, code.count}, depth: u32) {
         self.code.br(depth);
     }
 
-    fn br_if(inout self, depth: u32) {
+    fn br_if(inout self.{code.bytes, code.count}, depth: u32) {
         self.code.br_if(depth);
     }
 
     // `return local x`
-    fn ret(inout self, local: u32) {
+    fn ret(inout self.{code.bytes, code.count}, local: u32) {
         self.code.get(local);
         self.code.op(OP_RETURN);
     }
 
-    fn retk(inout self, value: i64) {
+    fn retk(inout self.{code.bytes, code.count}, value: i64) {
         self.code.i64_const(value);
         self.code.op(OP_RETURN);
     }
 
     // x = x + local y / + constant
-    fn addk(inout self, local: u32, delta: i64) {
+    fn addk(inout self.{code.bytes, code.count}, local: u32, delta: i64) {
         self.code.get(local);
         self.code.i64_const(delta);
         self.code.op(OP_I64_ADD);
@@ -1528,18 +1557,18 @@ impl A {
     }
 
     // local x = view's address / length
-    fn view_addr(inout self, view: u32, dest: u32) {
+    fn view_addr(inout self.{code}, view: u32, dest: u32) {
         self.code.view_base(view);
         self.code.set(dest);
     }
 
-    fn view_len(inout self, view: u32, dest: u32) {
+    fn view_len(inout self.{code}, view: u32, dest: u32) {
         self.code.view_count(view);
         self.code.set(dest);
     }
 
     // memory.copy(dst, src, n) of locals
-    fn copy(inout self, dst: u32, src: u32, n: u32) {
+    fn copy(inout self.{code}, dst: u32, src: u32, n: u32) {
         self.waddr(dst);
         self.waddr(src);
         self.waddr(n);
@@ -1548,22 +1577,15 @@ impl A {
 
     // The view length's shift (`Code::view_shift`), for code that decodes
     // or packs a view by hand.
-    fn vshift(inout self) {
+    fn vshift(inout self.{code}) {
         self.code.i64_const(self.code.view_shift());
     }
 
     fn body(in self) -> ChunkSeq[u8] {
-        let mut counts = ChunkSeq::new[u32]();
-        let mut types = ChunkSeq::new[ValTy]();
-        let n = wrapping_sub(self.next_local, self.params);
-        if n > 0 {
-            counts.push(n);
-            types.push(vt(VT_I64));
-        }
-        let mut code = code_for(self.code.is_wide());
-        code.extend(in self.code);
-        code.op(OP_END);
-        function_bytes(in counts, in types, in code)
+        let n = self.next_local -% self.params;
+        let mut result = dispatch_body(0, n, in self.code);
+        result.push(OP_END);
+        result
     }
 }
 
@@ -1590,18 +1612,18 @@ fn params_of(op_code: u64) -> u64 {
 }
 
 // The function of shim or helper `op_code`, declared and defined on first use.
-pub fn host_fn(inout builder: Builder, inout host: Host, op_code: u64) -> u32 eff [Fail[WErr]] {
+pub fn host_fn(inout builder: Builder, inout host: Host, op_code: u64) -> u32 {
     let cached = match host.fns.try_get(op_code) {
         Option::Some(entry) => entry,
         Option::None => 0,
     };
     if cached != 0 {
-        return wrapping_sub(cached, 1);
+        return cached -% 1;
     }
     let n_params = params_of(op_code);
     let func = builder.declare(in i64s(n_params), in i64s(1));
     let ok = host.fns.try_set(op_code, inc32(func));
-    let mut body_asm = asm(n_params, abi_wide(in host));
+    let mut body_asm = asm(n_params, in host);
     if op_code < N_OPS {
         body_asm.abi_reset(in host);
     }
@@ -1611,11 +1633,11 @@ pub fn host_fn(inout builder: Builder, inout host: Host, op_code: u64) -> u32 ef
 }
 
 fn inc32(x: u32) -> u32 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 // The body of `op_code`; it leaves the result on the stack (or returns).
-fn emit(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) eff [Fail[WErr]] {
+fn emit(inout builder: Builder, inout host: Host, inout asm.{code, next_local}: A, op_code: u64) {
     if op_code == PROC_READ {
         emit_stdin(inout asm, in host, builder.heap_global, false);
     } else if op_code == H_ERR {
@@ -1683,22 +1705,22 @@ fn unit_error(in h: Host) -> u64 {
 }
 
 impl A {
-    fn from32(inout self, dst: u32) {
+    fn from32(inout self.{code.bytes, code.count}, dst: u32) {
         self.op(OP_I64_EXTEND_I32_U);
         self.set(dst);
     }
 
-    fn canonical_word(inout self, addr: u64) {
+    fn canonical_word(inout self.{code}, addr: u64) {
         self.i32k(addr);
         self.code.cabi_mem(OP_I64_LOAD32_U, P3_ALIGN_WORD, 0);
     }
 
-    fn canonical_byte(inout self, addr: u64) {
+    fn canonical_byte(inout self.{code}, addr: u64) {
         self.i32k(addr);
         self.code.cabi_mem(OP_I64_LOAD8_U, 0, 0);
     }
 
-    fn detach(inout self, in h: Host, handle_id: u32) {
+    fn detach(inout self.{code.bytes, code.count}, in h: Host, handle_id: u32) {
         self.w32(handle_id);
         self.i32k(0);
         self.call(h.p3.join);
@@ -1707,7 +1729,7 @@ impl A {
     // The timer is started only after stream.read has blocked. If both
     // complete, cancel-read returns the actual count and the bytes win.
     // Detach both waitables before cancellation or destruction.
-    fn complete_io(inout self, in h: Host, handle_id: u32, timeout: u32) -> u32 {
+    fn complete_io(inout self.{code, next_local}, in h: Host, handle_id: u32, timeout: u32) -> u32 {
         let status = self.loc();
         self.from32(status);
         self.get(status);
@@ -1817,7 +1839,7 @@ impl A {
 
     // Read the operation's terminal result after releasing the stream.
     // This distinguishes EOF from a producer error, including short I/O.
-    fn finish_io(inout self, in h: Host, future: u32, fs: bool) {
+    fn finish_io(inout self.{code, next_local}, in h: Host, future: u32, fs: bool) {
         self.w32(future);
         self.i32k(h.ret_area);
         self.call(if fs { h.p3.fs_read } else { h.p3.cli_read });
@@ -1835,7 +1857,7 @@ impl A {
 
     // Stream buffers live only in memory 1. Grow before handing a pointer to
     // the host, and reuse the same range after each completed transfer.
-    fn stream_buffer(inout self, in h: Host, n: u32) {
+    fn stream_buffer(inout self.{code, next_local}, in h: Host, n: u32) {
         if self.code.is_wide() {
             self.abi_reset(in h);
             let base = self.loc();
@@ -1843,7 +1865,14 @@ impl A {
         }
     }
 
-    fn read_bytes(inout self, in h: Host, stream: u32, addr: u32, n: u32, timeout: u32) -> u32 {
+    fn read_bytes(
+        inout self.{code, next_local},
+        in h: Host,
+        stream: u32,
+        addr: u32,
+        n: u32,
+        timeout: u32
+    ) -> u32 {
         self.stream_buffer(in h, n);
         self.w32(stream);
         if self.code.is_wide() {
@@ -1871,7 +1900,16 @@ impl A {
 // stream.new packs the readable end in the low word and the writable
 // end in the high word. Transfer ownership of the former to WASI. Finish
 // even a failed write by closing our end and consuming the future.
-fn write3(inout a: A, in h: Host, func: u32, addr: u32, len: u32, desc: u32, off: u32, done: u32) {
+fn write3(
+    inout a.{code, next_local}: A,
+    in h: Host,
+    func: u32,
+    addr: u32,
+    len: u32,
+    desc: u32,
+    off: u32,
+    done: u32
+) {
     let stream = a.loc();
     let future = a.loc();
     let n = a.loc();
@@ -1944,7 +1982,7 @@ fn write3(inout a: A, in h: Host, func: u32, addr: u32, len: u32, desc: u32, off
 }
 
 fn stdout3(in h: Host, first: u64) -> ChunkSeq[u8] {
-    let mut a = asm(first, abi_wide(in h));
+    let mut a = asm(first, in h);
     let arg = wrapping_u32(DISPATCH_HEAD);
     let addr = a.loc();
     let len = a.loc();
@@ -1970,7 +2008,15 @@ const FILE_ERROR_ARG: u32 = 2;
 
 // read-via-stream takes a file offset. Keep the reader for all short
 // reads of this buffer, then advance the slot by the bytes delivered.
-fn file_read3(inout a: A, in h: Host, desc: u32, buf: u32, len: u32, done: u32, error_fn: u32) {
+fn file_read3(
+    inout a.{code, next_local}: A,
+    in h: Host,
+    desc: u32,
+    buf: u32,
+    len: u32,
+    done: u32,
+    error_fn: u32
+) {
     let stream = a.loc();
     let future = a.loc();
     let dest = a.loc();
@@ -2025,7 +2071,7 @@ fn file_read3(inout a: A, in h: Host, desc: u32, buf: u32, len: u32, done: u32, 
     a.get(done);
 }
 
-fn stdin3(inout a: A, in h: Host, dest: u32, limit: u32, single: bool) {
+fn stdin3(inout a.{code, next_local}: A, in h: Host, dest: u32, limit: u32, single: bool) {
     let stream = a.loc();
     let future = a.loc();
     if single {
@@ -2071,7 +2117,7 @@ fn stdin3(inout a: A, in h: Host, dest: u32, limit: u32, single: bool) {
 // Poll the stream and the timer together. Prefer data when both are ready.
 // The pollables must be dropped before their parent stream. Keep the two
 // input handles outside the result record in the ABI scratch area.
-fn wait_stdin(inout a: A, in host: Host, heap: u32, saved: u32, stream: u32) {
+fn wait_stdin(inout a.{code, next_local}: A, in host: Host, heap: u32, saved: u32, stream: u32) {
     let input = a.loc();
     let timer = a.loc();
     let results = a.loc();
@@ -2134,7 +2180,7 @@ fn wait_stdin(inout a: A, in host: Host, heap: u32, saved: u32, stream: u32) {
 
 // Stdin::read_byte and StdProcess::read_wait use the same blocking read.
 // The latter receives the address of the caller's mutable view in local 0.
-fn emit_stdin(inout a: A, in host: Host, heap: u32, single: bool) {
+fn emit_stdin(inout a.{code, next_local}: A, in host: Host, heap: u32, single: bool) {
     let handle_id = a.loc();
     let data = a.loc();
     let size = a.loc();
@@ -2226,7 +2272,7 @@ fn emit_stdin(inout a: A, in host: Host, heap: u32, single: bool) {
 }
 
 // H_ERR(code) -> the error word of WASI `error-code` `code`.
-fn emit_err(inout asm: A, in host: Host) {
+fn emit_err(inout asm.{code}: A, in host: Host) {
     // 0.3 removed would-block after access. The final other case maps
     // past the table and takes the normal unknown-error path.
     if host.p3.enabled {
@@ -2251,7 +2297,7 @@ fn emit_err(inout asm: A, in host: Host) {
 }
 
 // H_PREOPENS() -> 0: read the preopens into the table once.
-fn emit_preopens(inout asm: A, in host: Host) {
+fn emit_preopens(inout asm.{code, next_local}: A, in host: Host) {
     let list_addr = asm.loc();
     let list_len = asm.loc();
     let i = asm.loc();
@@ -2360,7 +2406,7 @@ fn emit_preopens(inout asm: A, in host: Host) {
 
 // H_RESOLVE(path view) -> the preopen's descriptor, -1 when none fits, -2
 // for a NUL byte, -3 when the preopens overflowed the table; the relative path's view goes to misc[8].
-fn emit_resolve(inout asm: A, in host: Host, preopens_fn: u32) {
+fn emit_resolve(inout asm.{code, next_local}: A, in host: Host, preopens_fn: u32) {
     let path_addr = asm.loc();
     let path_len = asm.loc();
     let i = asm.loc();
@@ -2450,7 +2496,7 @@ fn emit_resolve(inout asm: A, in host: Host, preopens_fn: u32) {
 }
 
 fn absolute(
-    inout asm: A,
+    inout asm.{code, next_local}: A,
     in host: Host,
     path_addr: u32,
     path_len: u32,
@@ -2557,7 +2603,15 @@ fn absolute(
     asm.set(path_len);
 }
 
-fn relative(inout asm: A, in host: Host, i: u32, count: u32, best: u32, slot: u32, name_addr: u32) {
+fn relative(
+    inout asm.{code}: A,
+    in host: Host,
+    i: u32,
+    count: u32,
+    best: u32,
+    slot: u32,
+    name_addr: u32
+) {
     // relative: the preopen named ".", else the first
     asm.setk(i, 0);
     asm.open(OP_BLOCK);
@@ -2604,7 +2658,7 @@ fn relative(inout asm: A, in host: Host, i: u32, count: u32, best: u32, slot: u3
     asm.end();
 }
 
-fn strip(inout asm: A, in host: Host, path_addr: u32, path_len: u32, best: u32) {
+fn strip(inout asm.{code}: A, in host: Host, path_addr: u32, path_len: u32, best: u32) {
     // strip leading "/" and "./"; "." alone is empty
     asm.open(OP_BLOCK);
     asm.open(OP_LOOP);
@@ -2657,7 +2711,7 @@ fn strip(inout asm: A, in host: Host, path_addr: u32, path_len: u32, best: u32) 
 }
 
 // eq = 1 when bytes x[0..n] == y[0..n] (locals), else 0.
-fn prefix_eq(inout asm: A, x: u32, y: u32, n: u32, eq: u32, canonical: bool) {
+fn prefix_eq(inout asm.{code, next_local}: A, x: u32, y: u32, n: u32, eq: u32, canonical: bool) {
     let j = asm.loc();
     let lhs_at = asm.loc();
     let rhs_at = asm.loc();
@@ -2697,13 +2751,13 @@ fn prefix_eq(inout asm: A, x: u32, y: u32, n: u32, eq: u32, canonical: bool) {
 
 impl A {
     // `if` with an `i32` result
-    fn open_i32(inout self) {
+    fn open_i32(inout self.{code.bytes, code.count}) {
         self.code.open_result(OP_IF, vt(VT_I32));
     }
 }
 
 // H_SLOT() -> a free slot's address, or 0.
-fn emit_slot(inout asm: A, in host: Host) {
+fn emit_slot(inout asm.{code, next_local}: A, in host: Host) {
     let slot = asm.loc();
     let i = asm.loc();
     asm.setk(i, 0);
@@ -2732,7 +2786,7 @@ fn emit_slot(inout asm: A, in host: Host) {
 }
 
 // H_COPYOUT(src, n, view) -> n: copy when it fits (the shim's `copy_out`).
-fn emit_copyout(inout asm: A) {
+fn emit_copyout(inout asm.{code, next_local}: A) {
     let dest_addr = asm.loc();
     asm.get(1);
     asm.code.view_count(2);
@@ -2746,7 +2800,7 @@ fn emit_copyout(inout asm: A) {
 
 // H_KIND(descriptor-type) -> the shim's kind: 1 file, 2 dir, 3 symlink,
 // 4 other.
-fn emit_kind(inout asm: A) {
+fn emit_kind(inout asm.{code.bytes, code.count}: A) {
     asm.k(1);
     asm.k(2);
     asm.k(3);
@@ -2766,11 +2820,11 @@ fn emit_kind(inout asm: A) {
 }
 
 // Store error word `word_val` (a local) through the `inout u64` cell `err`.
-fn put_err(inout asm: A, err: u32, word_val: u32) {
+fn put_err(inout asm.{code}: A, err: u32, word_val: u32) {
     asm.st(err, 0, word_val);
 }
 
-fn put_errk(inout asm: A, err: u32, word_val: i64) {
+fn put_errk(inout asm.{code}: A, err: u32, word_val: i64) {
     asm.stk(err, 0, word_val);
 }
 
@@ -2779,10 +2833,10 @@ fn put_errk(inout asm: A, err: u32, word_val: i64) {
 fn put_wasi_err(
     inout builder: Builder,
     inout host: Host,
-    inout asm: A,
+    inout asm.{code}: A,
     err: u32,
     addr: u64
-) eff [Fail[WErr]] {
+) {
     let err_fn = host_fn(inout builder, inout host, H_ERR);
     asm.st_begin(err);
     asm.lda(addr, OP_I64_LOAD8_U);
@@ -2791,7 +2845,7 @@ fn put_wasi_err(
 }
 
 // The result discriminant at ret_area[0] is nonzero (`i32` on the stack).
-fn failed(inout asm: A, in host: Host) {
+fn failed(inout asm.{code}: A, in host: Host) {
     asm.lda(host.ret_area, OP_I64_LOAD8_U);
     asm.op(OP_I64_EQZ);
     asm.op(OP_I32_EQZ);
@@ -2803,14 +2857,14 @@ fn failed(inout asm: A, in host: Host) {
 fn resolve(
     inout builder: Builder,
     inout host: Host,
-    inout asm: A,
+    inout asm.{code, next_local}: A,
     path: u32,
     err: u32,
     fail: i64,
     desc: u32,
     rel_addr: u32,
     rel_len: u32
-) eff [Fail[WErr]] {
+) {
     let resolve_fn = host_fn(inout builder, inout host, H_RESOLVE);
     asm.get(path);
     asm.call(resolve_fn);
@@ -2854,9 +2908,9 @@ const P_UNLINK: u64 = P_RMDIR + 1;
 fn emit_path_op(
     inout builder: Builder,
     inout host: Host,
-    inout asm: A,
+    inout asm.{code, next_local}: A,
     op_code: u64
-) eff [Fail[WErr]] {
+) {
     let desc = asm.loc();
     let rel_addr = asm.loc();
     let rel_len = asm.loc();
@@ -2887,12 +2941,12 @@ fn emit_path_op(
 impl A {
     // Environment calls take only a return pointer. Read their lists in
     // canonical memory and copy just the requested bytes into the guest.
-    fn canonical_field(inout self, entry: u32, offset: u64) {
+    fn canonical_field(inout self.{code}, entry: u32, offset: u64) {
         self.w32(entry);
         self.code.cabi_mem(OP_I64_LOAD32_U, P3_ALIGN_WORD, offset);
     }
 
-    fn copy_from_canonical(inout self, dest: u32, src: u32, n: u32) {
+    fn copy_from_canonical(inout self.{code}, dest: u32, src: u32, n: u32) {
         if self.code.is_wide() {
             self.get(dest);
             self.w32(src);
@@ -2904,7 +2958,12 @@ impl A {
     }
 }
 
-fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) eff [Fail[WErr]] {
+fn emit_env(
+    inout builder: Builder,
+    inout host: Host,
+    inout asm.{code, next_local}: A,
+    op_code: u64
+) {
     if op_code == ENV_OS {
         asm.k(0);
         return;
@@ -3080,14 +3139,19 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
 }
 
 // The descriptor of handle (slot) `slot` into local `desc`.
-fn slot_desc(inout asm: A, slot: u32, off: u64, desc: u32) {
+fn slot_desc(inout asm.{code}: A, slot: u32, off: u64, desc: u32) {
     asm.ld(slot, off);
     asm.k(1);
     asm.op(OP_I64_SUB);
     asm.set(desc);
 }
 
-fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) eff [Fail[WErr]] {
+fn emit_fs(
+    inout builder: Builder,
+    inout host: Host,
+    inout asm.{code, next_local}: A,
+    op_code: u64
+) {
     if op_code == FS_REMOVE_FILE || op_code == FS_REMOVE_DIR || op_code == FS_CREATE_DIR {
         let path: u32 = 0;
         let flag: u32 = 1;
@@ -3750,7 +3814,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.set(name_len);
     }
     asm.get(name_len);
-    asm.ku(wrapping_sub(SLOT, 48));
+    asm.ku(SLOT -% 48);
     asm.op(OP_I64_GT_U);
     asm.open(OP_IF);
     asm.retk(-1);
@@ -3799,7 +3863,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
 // the shim.
 // The file slot's position after a write that stopped early: the bytes
 // already written still move it, as natively.
-fn keep_pos(inout asm: A, off: u32, done: u32) {
+fn keep_pos(inout asm.{code}: A, off: u32, done: u32) {
     asm.st_begin(0);
     asm.get(off);
     asm.get(done);
@@ -3807,7 +3871,7 @@ fn keep_pos(inout asm: A, off: u32, done: u32) {
     asm.st_end(8);
 }
 
-fn create_dir_all(inout builder: Builder, inout host: Host, inout asm: A) eff [Fail[WErr]] {
+fn create_dir_all(inout builder: Builder, inout host: Host, inout asm.{code, next_local}: A) {
     let desc = asm.loc();
     let rel_addr = asm.loc();
     let rel_len = asm.loc();

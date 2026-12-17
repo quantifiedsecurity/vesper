@@ -181,7 +181,7 @@ pub struct Edits {
     texts: ChunkSeq[u8]
 }
 
-fn g64(in v: ChunkSeq[u64], i: u64) -> u64 {
+fn g64(in v: Slice[u64], i: u64) -> u64 {
     v.try_get(i).unwrap_or(0)
 }
 
@@ -193,7 +193,12 @@ fn put_edits(inout o: ChunkSeq[u8], in e: Edits) {
             o.push(COMMA);
         }
         put(inout o, in "{\"newText\":");
-        put_json(inout o, in e.texts.as_slice(), g64(in e.text_at, k), g64(in e.text_len, k));
+        put_json(
+            inout o,
+            in e.texts.as_slice(),
+            g64(in e.text_at.as_slice(), k),
+            g64(in e.text_len.as_slice(), k)
+        );
         put(inout o, in ",\"range\":");
         let r = match e.ranges.try_get(k) {
             Option::Some(r) => r,
@@ -208,7 +213,7 @@ fn put_edits(inout o: ChunkSeq[u8], in e: Edits) {
     o.push(CLOSE_BRACKET);
 }
 
-fn put_hex(inout o: ChunkSeq[u8], in digest: ChunkSeq[u8]) {
+fn put_hex(inout o: ChunkSeq[u8], in digest: Slice[u8]) {
     o.push(QUOTE);
     for i in 0..digest.len() {
         let x = digest.try_get(i).unwrap_or(0);
@@ -220,16 +225,16 @@ fn put_hex(inout o: ChunkSeq[u8], in digest: ChunkSeq[u8]) {
 
 fn hex(d: u8) -> u8 {
     if d < HEX_DIGITS {
-        wrapping_add(d, DIGIT_ZERO)
+        d +% DIGIT_ZERO
     } else {
-        wrapping_add(d, HEX_LETTER_BASE)
+        d +% HEX_LETTER_BASE
     }
 }
 
 // `identity_json`.
 fn put_identity(inout o: ChunkSeq[u8], in uri: Str, version: i64, in digest: ChunkSeq[u8]) {
     put(inout o, in "{\"source_blake3\":");
-    put_hex(inout o, in digest);
+    put_hex(inout o, in digest.as_slice());
     put(inout o, in ",\"uri\":");
     put_json(inout o, in uri.as_bytes(), 0, uri.len());
     put(inout o, in ",\"version\":");
@@ -285,13 +290,13 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     }
     let mut k: u64 = 0;
     loop {
-        if wrapping_add(k, 8) > a.len() {
+        if (k +% 8) > a.len() {
             break;
         }
         if a.try_read_u64_le(k) != b.try_read_u64_le(k) {
             return false;
         }
-        k = wrapping_add(k, 8);
+        k = k +% 8;
     }
     loop {
         if k >= a.len() {
@@ -300,7 +305,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
         if a.try_get(k) != b.try_get(k) {
             return false;
         }
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
 }
 
@@ -356,7 +361,7 @@ fn recovery(
     }
     let mut bytes: u64 = 0;
     for k in 0..n {
-        bytes = wrapping_add(bytes, g64(in words, wrapping_add(wrapping_mul(k, EDIT_WORDS), 2)));
+        bytes = bytes +% g64(in words.as_slice(), (k *% EDIT_WORDS) +% 2);
     }
     if bytes > ACTION_SOURCE_BYTES {
         put(inout o, in "E formatting unavailable: format edit byte limit");
@@ -369,10 +374,10 @@ fn recovery(
     let mut shift: i64 = 0;
     let mut previous_end: u64 = 0;
     for k in 0..n {
-        let w0 = wrapping_mul(k, EDIT_WORDS);
-        let start = g64(in words, w0);
-        let end = g64(in words, wrapping_add(w0, 1));
-        let len = g64(in words, wrapping_add(w0, 2));
+        let w0 = k *% EDIT_WORDS;
+        let start = g64(in words.as_slice(), w0);
+        let end = g64(in words.as_slice(), w0 +% 1);
+        let len = g64(in words.as_slice(), w0 +% 2);
         if start < previous_end
             || start > end
             || end > src.len()
@@ -390,14 +395,11 @@ fn recovery(
                 return;
             }
         }
-        let at = wrapping_u64(wrapping_add(wrapping_i64(start), shift));
+        let at = wrapping_u64(wrapping_i64(start) +% shift);
         e.text_at.push(e.texts.len());
         e.text_len.push(len);
-        e.texts.extend(in output[at..wrapping_add(at, len)]);
-        shift = wrapping_add(
-            shift,
-            wrapping_sub(wrapping_i64(len), wrapping_i64(wrapping_sub(end, start)))
-        );
+        e.texts.extend(in output[at..(at +% len)]);
+        shift = shift +% (wrapping_i64(len) -% wrapping_i64(end -% start));
         previous_end = end;
     }
     put_formatting(inout o, in e, in uri, version, in digest, true, formatted);
@@ -427,7 +429,7 @@ pub fn formatting_answer(
             return;
         }
     };
-    if uri.len() == 0 || uri.len() > ACTION_URI_BYTES {
+    if uri.is_empty() || uri.len() > ACTION_URI_BYTES {
         put(inout o, in "E invalid action document: URI byte limit");
         return;
     }
@@ -435,7 +437,7 @@ pub fn formatting_answer(
         put(inout o, in "E invalid action document: source exceeds 128 KiB");
         return;
     }
-    let d = Doc { lines: lines, max_work: l.max_work };
+    let d = Doc { lines, max_work: l.max_work };
     let mut digest: ChunkSeq[u8] = ChunkSeq::new();
     digest_bytes(blake3(in src.as_bytes()), inout digest);
     if has_expected

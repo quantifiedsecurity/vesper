@@ -10,6 +10,7 @@
 // sets live in pools, and its `Captures` map the matcher's words
 // (matcher.ves `match_rule_encoded`) read in place.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/front::lex::{
     lex_raw, lex_sugar_raw_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end,
     trivia_kind
@@ -20,6 +21,8 @@ use @vesper/front::kinds::{
     k_star, k_state, k_upper, k_with
 };
 
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
 const NONE: u64 = 18446744073709551615;
 
 // Part kinds and the row width (kind, then up to seven words).
@@ -50,15 +53,15 @@ pub fn w64(in seq: ChunkSeq[u64], i: u64) -> u64 {
 }
 
 pub fn inc(x: u64) -> u64 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 pub fn add(a: u64, b: u64) -> u64 {
-    wrapping_add(a, b)
+    a +% b
 }
 
 pub fn sub(a: u64, b: u64) -> u64 {
-    wrapping_sub(a, b)
+    a -% b
 }
 
 fn push_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
@@ -121,7 +124,7 @@ pub fn caps_read(sink words: ChunkSeq[u64]) -> Caps {
         cr.push(efirst);
         cr.push(extent_count);
     }
-    Caps { words: words, rows: cr, value_offsets: voff, extent_offsets: eoff }
+    Caps { words, rows: cr, value_offsets: voff, extent_offsets: eoff }
 }
 
 pub fn cap_count(in caps: Caps) -> u64 {
@@ -129,7 +132,7 @@ pub fn cap_count(in caps: Caps) -> u64 {
 }
 
 pub fn cap_at(in caps: Caps, cap: u64, field: u64) -> u64 {
-    w64(in caps.rows, add(wrapping_mul(cap, 7), field))
+    w64(in caps.rows, add(cap *% 7, field))
 }
 
 const VALUE_END: u64 = 1;
@@ -267,18 +270,18 @@ fn tt_len(in toks: Tt) -> u64 {
 }
 
 fn tt_kind(in toks: Tt, i: u64) -> u8 {
-    match toks.tokens.try_get(wrapping_mul(i, 3)) {
+    match toks.tokens.try_get(i *% 3) {
         Option::Some(k) => wrapping_u8(widen_u64(k)),
         Option::None => k_eof(),
     }
 }
 
 fn tt_s(in toks: Tt, i: u64) -> u64 {
-    w32(in toks.tokens, inc(wrapping_mul(i, 3)))
+    w32(in toks.tokens, inc(i *% 3))
 }
 
 fn tt_e(in toks: Tt, i: u64) -> u64 {
-    w32(in toks.tokens, add(wrapping_mul(i, 3), 2))
+    w32(in toks.tokens, add(i *% 3, 2))
 }
 
 fn next(in toks: Tt, i: u64) -> u64 {
@@ -296,6 +299,7 @@ fn next(in toks: Tt, i: u64) -> u64 {
 // lists (part ids) and the pool of repetition name sets (start, end
 // pairs into the template), and the refusal.
 struct Tx {
+    scratch: WorkVectors,
     failed: bool,
     msg: ChunkSeq[u8],
     parts: ChunkSeq[u64],
@@ -303,7 +307,7 @@ struct Tx {
     name_sets: ChunkSeq[u64]
 }
 
-fn tx_fail(inout parsed: Tx, in text: Slice[u8]) {
+fn tx_fail(inout parsed.{failed, msg}: Tx, in text: Slice[u8]) {
     if !parsed.failed {
         parsed.failed = true;
         parsed.msg.clear();
@@ -312,11 +316,11 @@ fn tx_fail(inout parsed: Tx, in text: Slice[u8]) {
 }
 
 fn part_at(in parsed: Tx, part: u64, field: u64) -> u64 {
-    w64(in parsed.parts, add(wrapping_mul(part, PW), field))
+    w64(in parsed.parts, add(part *% PW, field))
 }
 
 fn push_part(
-    inout parsed: Tx,
+    inout parsed.{parts}: Tx,
     kind: u64,
     a: u64,
     b: u64,
@@ -400,7 +404,7 @@ fn parse(
         tx_fail(inout parsed, in "template repetition nesting limit exceeded".as_bytes());
         return 0;
     }
-    let mut ids = ChunkSeq::new[u64]();
+    let mut ids = take_vector[u64](inout parsed.scratch.words);
     let mut tok = start;
     loop {
         if tok >= end {
@@ -451,7 +455,7 @@ fn parse(
             }
             // The body's hole names and its repetitions' names, sorted
             // and without duplicates (a `BTreeSet`).
-            let mut names = ChunkSeq::new[u64]();
+            let mut names = take_vector[u64](inout parsed.scratch.words);
             for j in 0..(body & 4294967295) {
                 let part = w64(in parsed.child_lists, add(body >> 32, j));
                 let kind = part_at(in parsed, part, 0);
@@ -506,6 +510,7 @@ fn parse(
                 parsed.name_sets.try_set(inc(add(first, at << 1)), name_end);
                 count = inc(count);
             }
+            return_vector[u64](inout parsed.scratch.words, sink names);
             tok = next(in toks, inc(tok));
             let mut sep_start: u64 = 0;
             let mut sep_end: u64 = 0;
@@ -577,13 +582,16 @@ fn parse(
     for j in 0..ids.len() {
         parsed.child_lists.push(w64(in ids, j));
     }
-    (first << 32) | ids.len()
+    let ids_result = (first << 32) | ids.len();
+    return_vector[u64](inout parsed.scratch.words, sink ids);
+    ids_result
 }
 
 // The skeleton: the template source with markers, the holes (rows of
 // capture, value, operand start, operand end), the slots (rows of hole,
 // start, end), the step budget, the byte limit and the refusal.
 pub struct Sk {
+    scratch: WorkVectors,
     src: ChunkSeq[u8],
     holes: ChunkSeq[u64],
     slots: ChunkSeq[u64],
@@ -603,7 +611,7 @@ pub fn hole_count(in skeleton: Sk) -> u64 {
 }
 
 pub fn hole_field(in skeleton: Sk, hole: u64, field: u64) -> u64 {
-    w64(in skeleton.holes, add(wrapping_mul(hole, HOLE_WORDS), field))
+    w64(in skeleton.holes, add(hole *% HOLE_WORDS, field))
 }
 
 pub fn hole_cap(in skeleton: Sk, hole: u64) -> u64 {
@@ -614,7 +622,7 @@ pub fn hole_value(in skeleton: Sk, hole: u64) -> u64 {
     hole_field(in skeleton, hole, HOLE_VALUE_INDEX)
 }
 
-pub fn sk_fail(inout skeleton: Sk, in text: Slice[u8]) {
+pub fn sk_fail(inout skeleton.{failed, msg}: Sk, in text: Slice[u8]) {
     if !skeleton.failed {
         skeleton.failed = true;
         skeleton.msg.clear();
@@ -624,7 +632,7 @@ pub fn sk_fail(inout skeleton: Sk, in text: Slice[u8]) {
 
 // `bounded`'s check: false (and the refusal) when `n` more bytes would
 // pass the limit.
-pub fn room(inout skeleton: Sk, n: u64) -> bool {
+pub fn room(inout skeleton.{failed, msg, max_bytes, src}: Sk, n: u64) -> bool {
     let left = if skeleton.src.len() > skeleton.max_bytes {
         0
     } else {
@@ -650,33 +658,20 @@ fn hole_message(
 }
 
 pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
-    let mut digits = ChunkSeq::new[u8]();
-    let mut rest = value;
-    loop {
-        digits.push(wrapping_u8(add(48, rest % 10)));
-        rest = rest / 10;
-        if rest == 0 {
-            break;
-        }
+    if value >= DECIMAL_RADIX {
+        push_decimal(inout r#out, value / DECIMAL_RADIX);
     }
-    let mut j = digits.len();
-    loop {
-        if j == 0 {
-            break;
-        }
-        j = sub(j, 1);
-        r#out.push(b8(in digits, j));
-    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL_RADIX));
 }
 
 // `operand_span(text)`: the operand inside grouping parentheses, as a
 // start << 32 | end.
-fn operand_span(in text: ChunkSeq[u8]) -> u64 {
+fn operand_span(in text: ChunkSeq[u8], inout work.{bytes, words}: WorkVectors) -> u64 {
     let mut diags = diags_new();
     let raw = lex_raw(in text.as_slice(), inout diags);
-    let mut kinds = ChunkSeq::new[u8]();
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
+    let mut kinds = take_vector[u8](inout work.bytes);
+    let mut starts = take_vector[u64](inout work.words);
+    let mut ends = take_vector[u64](inout work.words);
     for i in 0..raw.kind.len() {
         let kind = b8(in raw.kind, i);
         if !trivia_kind(kind) && kind != k_eof() {
@@ -687,21 +682,19 @@ fn operand_span(in text: ChunkSeq[u8]) -> u64 {
     }
     let n = kinds.len();
     // Open parentheses (index, tuple) and each one's closing index.
-    let mut open = ChunkSeq::new[u64]();
+    let mut open = take_vector[u64](inout work.words);
     let mut last = ChunkSeq::new[u64]();
-    for i in 0..n {
-        last.push(NONE);
-    }
+    last.resize(n, NONE);
     for i in 0..n {
         let kind = b8(in kinds, i);
         if kind == k_l_paren() {
             open.push(i);
             open.push(0);
         } else if kind == k_comma() {
-            if open.len() != 0 {
+            if !open.is_empty() {
                 open.try_set(sub(open.len(), 1), 1);
             }
-        } else if kind == k_r_paren() && open.len() != 0 {
+        } else if kind == k_r_paren() && !open.is_empty() {
             let open_index = w64(in open, sub(open.len(), 2));
             let tuple = w64(in open, sub(open.len(), 1));
             open.truncate(sub(open.len(), 2));
@@ -719,11 +712,16 @@ fn operand_span(in text: ChunkSeq[u8]) -> u64 {
         lo = inc(lo);
         hi = sub(hi, 1);
     }
-    if hi > lo {
+    let result = if hi > lo {
         (w64(in starts, lo) << 32) | w64(in ends, sub(hi, 1))
     } else {
         text.len()
-    }
+    };
+    return_vector[u8](inout work.bytes, sink kinds);
+    return_vector[u64](inout work.words, sink starts);
+    return_vector[u64](inout work.words, sink ends);
+    return_vector[u64](inout work.words, sink open);
+    result
 }
 
 pub fn value_text(
@@ -780,7 +778,7 @@ fn emit(
             let sequence = part_at(in parsed, part, 3) == 1;
             let cap = find_cap(in caps, in template, name_start, name_end);
             if cap == NONE {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout skeleton.scratch.bytes);
                 hole_message(
                     inout message,
                     in "undefined template hole ".as_bytes(),
@@ -789,6 +787,7 @@ fn emit(
                     name_end
                 );
                 sk_fail(inout skeleton, in message.as_slice());
+                return_vector[u8](inout skeleton.scratch.bytes, sink message);
                 return;
             }
             let seq_sort = sort_in(in caps, cap, in "stmts".as_bytes())
@@ -798,7 +797,7 @@ fn emit(
             if seq_sort && !sequence
                 || sequence && !seq_sort && !sort_in(in caps, cap, in "scope".as_bytes())
             {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout skeleton.scratch.bytes);
                 hole_message(
                     inout message,
                     in "wrong splice syntax for ".as_bytes(),
@@ -812,6 +811,7 @@ fn emit(
                     message.push(wrapping_u8(w64(in caps.words, add(inc(sort), sort_byte))));
                 }
                 sk_fail(inout skeleton, in message.as_slice());
+                return_vector[u8](inout skeleton.scratch.bytes, sink message);
                 return;
             }
             let mut depth = indices.len();
@@ -822,7 +822,7 @@ fn emit(
                     break;
                 }
                 if extent_find(in caps, cap, in indices, depth) != NONE || depth == 0 {
-                    let mut message = ChunkSeq::new[u8]();
+                    let mut message = take_vector[u8](inout skeleton.scratch.bytes);
                     hole_message(
                         inout message,
                         in "unbound repetition depth for ".as_bytes(),
@@ -831,6 +831,7 @@ fn emit(
                         name_end
                     );
                     sk_fail(inout skeleton, in message.as_slice());
+                    return_vector[u8](inout skeleton.scratch.bytes, sink message);
                     return;
                 }
                 depth = sub(depth, 1);
@@ -852,13 +853,13 @@ fn emit(
                     in invocation,
                     in tail
                 );
-                let operand = operand_span(in text);
+                let operand = operand_span(in text, inout skeleton.scratch);
                 skeleton.holes.push(cap);
                 skeleton.holes.push(value_index);
                 skeleton.holes.push(operand >> 32);
                 skeleton.holes.push(operand & 4294967295);
             }
-            let mut marker = ChunkSeq::new[u8]();
+            let mut marker = take_vector[u8](inout skeleton.scratch.bytes);
             marker.extend(in mark.as_slice());
             push_decimal(inout marker, id);
             let start = skeleton.src.len();
@@ -866,6 +867,7 @@ fn emit(
                 return;
             }
             skeleton.src.extend(in marker.as_slice());
+            return_vector[u8](inout skeleton.scratch.bytes, sink marker);
             skeleton.slots.push(id);
             skeleton.slots.push(start);
             skeleton.slots.push(skeleton.src.len());
@@ -877,7 +879,7 @@ fn emit(
                 let name_end = w64(in parsed.name_sets, inc(add(first, name << 1)));
                 let cap = find_cap(in caps, in template, name_start, name_end);
                 if cap == NONE {
-                    let mut message = ChunkSeq::new[u8]();
+                    let mut message = take_vector[u8](inout skeleton.scratch.bytes);
                     hole_message(
                         inout message,
                         in "undefined template hole ".as_bytes(),
@@ -886,6 +888,7 @@ fn emit(
                         name_end
                     );
                     sk_fail(inout skeleton, in message.as_slice());
+                    return_vector[u8](inout skeleton.scratch.bytes, sink message);
                     return;
                 }
                 let extent = extent_find(in caps, cap, in indices, indices.len());
@@ -979,11 +982,12 @@ pub fn skeleton_run(
         max_bytes << 2
     };
     let mut skeleton = Sk {
+        scratch: work_vectors(),
         src: ChunkSeq::new[u8](),
         holes: ChunkSeq::new[u64](),
         slots: ChunkSeq::new[u64](),
-        steps: steps,
-        max_bytes: max_bytes,
+        steps,
+        max_bytes,
         failed: false,
         msg: ChunkSeq::new[u8]()
     };
@@ -1001,14 +1005,12 @@ pub fn skeleton_run(
         } else {
             diags.text.len()
         };
-        let mut message = ChunkSeq::new[u8]();
-        for j in w32(in diags.at, 0)..end {
-            message.push(b8(in diags.text, j));
-        }
-        sk_fail(inout skeleton, in message.as_slice());
+        let bytes = diags.text.as_slice();
+        sk_fail(inout skeleton, in bytes[w32(in diags.at, 0)..end]);
+
         return skeleton;
     }
-    if diags.code.len() != 0 {
+    if !diags.code.is_empty() {
         sk_fail(inout skeleton, in "invalid token in sugar template".as_bytes());
         return skeleton;
     }
@@ -1019,6 +1021,7 @@ pub fn skeleton_run(
         toks.tokens.push(wrapping_u32(token_end(in raw, i)));
     }
     let mut parsed = Tx {
+        scratch: work_vectors(),
         failed: false,
         msg: ChunkSeq::new[u8](),
         parts: ChunkSeq::new[u64](),
@@ -1030,7 +1033,7 @@ pub fn skeleton_run(
         sk_fail(inout skeleton, in parsed.msg.as_slice());
         return skeleton;
     }
-    let mut indices = ChunkSeq::new[u64]();
+    let mut indices = take_vector[u64](inout parsed.scratch.words);
     emit(
         in template,
         in parsed,
@@ -1042,6 +1045,7 @@ pub fn skeleton_run(
         inout skeleton,
         inout indices
     );
+    return_vector[u64](inout parsed.scratch.words, sink indices);
     skeleton
 }
 

@@ -108,7 +108,7 @@ pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
     false
 }
 
-fn nominal(in declarations: ChunkSeq[Declaration], name: u32) -> Option[u64] {
+fn nominal(in declarations: Slice[Declaration], name: u32) -> Option[u64] {
     for i in 0..declarations.len() {
         match declarations.try_get(i) {
             Option::Some(decl) => if decl.name == name {
@@ -133,7 +133,7 @@ fn tag(in declaration: Declaration, name: u32) -> Option[(u64, Variant)] {
 }
 
 fn mask(width: u64) -> u64 {
-    wrapping_sub(shl(1, wrapping_u32(width)), 1)
+    shl(1, wrapping_u32(width)) -% 1
 }
 
 fn read_decl(
@@ -146,11 +146,11 @@ fn read_decl(
         return Option::None;
     }
     let name = symbol(inout p, k_upper())?;
-    if nominal(in declarations, name) != Option::None || !take(inout p, k_l_brace()) {
+    if nominal(in declarations.as_slice(), name) != Option::None || !take(inout p, k_l_brace()) {
         return Option::None;
     }
     let mut value = Declaration {
-        name: name,
+        name,
         variants: ChunkSeq::new[Variant](),
         cardinality: 0,
         width: 0
@@ -164,23 +164,17 @@ fn read_decl(
         if payload && (!take_word(inout p, in src, in BOOLEAN) || !take(inout p, k_r_paren())) {
             return Option::None;
         }
-        value
-            .variants
-            .push(Variant { name: constructor, first: value.cardinality, payload: payload });
-        value
-            .cardinality = wrapping_add(
-                value.cardinality,
-                if payload { BOOLEAN_VALUES } else { 1 }
-            );
+        value.variants.push(Variant { name: constructor, first: value.cardinality, payload });
+        value.cardinality = value.cardinality +% (if payload { BOOLEAN_VALUES } else { 1 });
         if !take(inout p, k_comma()) {
             break;
         }
     }
-    if value.variants.len() == 0 || !take(inout p, k_r_brace()) {
+    if value.variants.is_empty() || !take(inout p, k_r_brace()) {
         return Option::None;
     }
     while shl(1, wrapping_u32(value.width)) < value.cardinality {
-        value.width = wrapping_add(value.width, 1);
+        value.width = value.width +% 1;
     }
     Option::Some(value)
 }
@@ -188,7 +182,7 @@ fn read_decl(
 fn binding(in env: Environment, name: u32) -> Option[Binding] {
     let mut i = env.bindings.len();
     while i != 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match env.bindings.try_get(i) {
             Option::Some(b) => if b.name == name {
                 return Option::Some(b);
@@ -203,11 +197,7 @@ fn row_value(assignment: u64, offset: u64, width: u64) -> u64 {
     wrapping_shr_u64(assignment, wrapping_u32(offset)) & mask(width)
 }
 
-fn admissible(
-    in env: Environment,
-    in declarations: ChunkSeq[Declaration],
-    assignment: u64
-) -> bool {
+fn admissible(in env: Environment, in declarations: Slice[Declaration], assignment: u64) -> bool {
     for b in env.bindings {
         if let BindingValue::ProofEnumParameter(nominal_type, offset) = b.value {
             match declarations.try_get(nominal_type) {
@@ -245,12 +235,12 @@ fn formals(
             (BindingValue::ProofBooleanParameter(env.bits), 1)
         } else {
             let type_name = symbol(inout p, k_upper())?;
-            let nominal_type = nominal(in declarations, type_name)?;
-            let layout_width = declaration_width(in declarations, nominal_type)?;
+            let nominal_type = nominal(in declarations.as_slice(), type_name)?;
+            let layout_width = declaration_width(in declarations.as_slice(), nominal_type)?;
             (BindingValue::ProofEnumParameter(nominal_type, env.bits), layout_width)
         };
-        env.bindings.push(Binding { name: name, value: value });
-        env.bits = wrapping_add(env.bits, width);
+        env.bindings.push(Binding { name, value });
+        env.bits = env.bits +% width;
         if env.bits > MAX_BOOLEAN_PARAMETERS {
             return Option::None;
         }
@@ -263,7 +253,7 @@ fn formals(
     }
     env.rows = shl(1, wrapping_u32(env.bits));
     for row in 0..env.rows {
-        if admissible(in env, in declarations, row) {
+        if admissible(in env, in declarations.as_slice(), row) {
             env.domain = env.domain | shl(1, wrapping_u32(row));
         }
     }
@@ -275,7 +265,7 @@ fn constructor_head(
     in declarations: ChunkSeq[Declaration]
 ) -> Option[(u64, u64, Variant)] {
     let name = symbol(inout p, k_upper())?;
-    let nominal_type = nominal(in declarations, name)?;
+    let nominal_type = nominal(in declarations.as_slice(), name)?;
     if !take(inout p, k_colon_colon()) {
         return Option::None;
     }
@@ -290,7 +280,7 @@ fn constructor_head(
 }
 
 fn declaration_variant_count(
-    in declarations: ChunkSeq[Declaration],
+    in declarations: Slice[Declaration],
     nominal_type: u64
 ) -> Option[u64] {
     match declarations.try_get(nominal_type) {
@@ -299,7 +289,7 @@ fn declaration_variant_count(
     }
 }
 
-fn declaration_width(in declarations: ChunkSeq[Declaration], nominal_type: u64) -> Option[u64] {
+fn declaration_width(in declarations: Slice[Declaration], nominal_type: u64) -> Option[u64] {
     match declarations.try_get(nominal_type) {
         Option::Some(d) => Option::Some(d.width),
         Option::None => Option::None,
@@ -335,17 +325,15 @@ fn term(
             0
         };
         return Option::Some(Term {
-            nominal_type: nominal_type,
+            nominal_type,
             value: TermValue::ProofEnumConstructor(variant.first, payload)
         });
     }
     let name = symbol(inout p, k_lower())?;
     let b = binding(in env, name)?;
     match b.value {
-        BindingValue::ProofEnumParameter(nominal_type, offset) => Option::Some(Term {
-            nominal_type: nominal_type,
-            value: TermValue::ProofEnumInput(offset)
-        }),
+        BindingValue::ProofEnumParameter(nominal_type, offset) =>
+            Option::Some(Term { nominal_type, value: TermValue::ProofEnumInput(offset) }),
         _ => Option::None,
     }
 }
@@ -353,8 +341,7 @@ fn term(
 fn term_value(t: Term, row: u64, width: u64) -> u64 {
     match t.value {
         TermValue::ProofEnumInput(offset) => row_value(row, offset, width),
-        TermValue::ProofEnumConstructor(first, payload) =>
-            wrapping_add(first, row_value(payload, row, 1)),
+        TermValue::ProofEnumConstructor(first, payload) => first +% row_value(payload, row, 1),
     }
 }
 
@@ -367,7 +354,7 @@ fn equality(
     if left.nominal_type != right.nominal_type {
         return Option::None;
     }
-    let width = declaration_width(in declarations, left.nominal_type)?;
+    let width = declaration_width(in declarations.as_slice(), left.nominal_type)?;
     let mut result = 0u64;
     for row in 0..env.rows {
         if term_value(left, row, width) == term_value(right, row, width) {
@@ -385,7 +372,7 @@ fn pattern_rows(in env: Environment, subject: Term, width: u64, variant: Variant
         let bit = shl(1, wrapping_u32(row));
         if value == variant.first {
             guard = guard | bit;
-        } else if variant.payload && value == wrapping_add(variant.first, 1) {
+        } else if variant.payload && value == (variant.first +% 1) {
             guard = guard | bit;
             payload = payload | bit;
         }
@@ -393,15 +380,19 @@ fn pattern_rows(in env: Environment, subject: Term, width: u64, variant: Variant
     (guard & env.domain, payload & env.domain)
 }
 
-fn bind_payload(inout p: Parser, in src: Slice[u8], inout env: Environment, rows: u64) -> bool {
+fn bind_payload(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout env.{bindings}: Environment,
+    rows: u64
+) -> bool {
     if !take(inout p, k_l_paren()) {
         return false;
     }
     if !take_word(inout p, in src, in WILDCARD) {
         match symbol(inout p, k_lower()) {
             Option::Some(name) =>
-                env.bindings
-                    .push(Binding { name: name, value: BindingValue::ProofBooleanCapture(rows) }),
+                env.bindings.push(Binding { name, value: BindingValue::ProofBooleanCapture(rows) }),
             Option::None => return false,
         }
     }
@@ -416,8 +407,11 @@ fn matched(
     depth: u64
 ) -> Option[u64] {
     let subject = term(inout p, in src, inout env, in declarations, depth)?;
-    let layout_width = declaration_width(in declarations, subject.nominal_type)?;
-    let variant_count = declaration_variant_count(in declarations, subject.nominal_type)?;
+    let layout_width = declaration_width(in declarations.as_slice(), subject.nominal_type)?;
+    let variant_count = declaration_variant_count(
+        in declarations.as_slice(),
+        subject.nominal_type
+    )?;
     if !take(inout p, k_l_brace()) {
         return Option::None;
     }
@@ -442,7 +436,7 @@ fn matched(
         result = result | (guard & fact);
         seen = seen | bit;
         let comma = take(inout p, k_comma());
-        if !comma && wrapping_add(i, 1) != variant_count {
+        if !comma && (i +% 1) != variant_count {
             return Option::None;
         }
     }
@@ -462,7 +456,7 @@ fn atom(
     if depth >= MAX_DEPTH {
         return Option::None;
     }
-    let nested = wrapping_add(depth, 1);
+    let nested = depth +% 1;
     if take(inout p, k_bang()) {
         let value = boolean(atom(inout p, in src, inout env, in declarations, nested)?)?;
         return Option::Some(Expression::ProofBooleanExpression(env.domain ^ value));
@@ -509,7 +503,7 @@ fn atom(
                 Option::Some(Expression::ProofBooleanExpression(rows)),
             BindingValue::ProofEnumParameter(nominal_type, offset) => Option::Some(
                 Expression::ProofNominalExpression(Term {
-                    nominal_type: nominal_type,
+                    nominal_type,
                     value: TermValue::ProofEnumInput(offset)
                 })
             ),
@@ -561,14 +555,7 @@ fn expression(
             return Option::Some(value);
         }
         advance(inout p);
-        let right = expression(
-            inout p,
-            in src,
-            inout env,
-            in declarations,
-            wrapping_add(rank, 1),
-            wrapping_add(depth, 1)
-        )?;
+        let right = expression(inout p, in src, inout env, in declarations, rank +% 1, depth +% 1)?;
         let table = if equality {
             let equal = equal_values(in env, in declarations, value, right)?;
             if k == k_ne() {
@@ -645,12 +632,12 @@ fn proof(
             Option::None => return invalid,
         };
         if post {
-            goals.push(Postcondition { table: table, start: start, end: p.last_end });
+            goals.push(Postcondition { table, start, end: p.last_end });
         } else {
             required = required & table;
         }
     }
-    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+    if goals.is_empty() || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
         return invalid;
     }
     for goal in goals {
@@ -662,7 +649,7 @@ fn proof(
             inout receipts
         );
         if status != VERIFIED {
-            return Report { status: status, start: goal.start, end: goal.end };
+            return Report { status, start: goal.start, end: goal.end };
         }
     }
     unlocated(VERIFIED)
@@ -700,7 +687,7 @@ pub fn check(
             Option::None => return invalid,
         }
     }
-    if declarations.len() == 0 || !declarations_typed(in src[..p.last_end]) {
+    if declarations.is_empty() || !declarations_typed(in src[..p.last_end]) {
         return invalid;
     }
     let mut erased = ChunkSeq::new[u8]();

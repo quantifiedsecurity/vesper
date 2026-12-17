@@ -35,6 +35,7 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::{pack_text};
 use @vesper/lean-syntax::{LeanError, render_module};
 use @vesper/check-data::names::{names_new};
+use @vesper/check-data::util::{take_vector};
 use self::build::{
     B, D_NAMESPACE, D_NONCOMPUTABLE_SECTION, D_OPTION, K_DECREASING, K_DEF, K_PARTIAL, K_STRUCTURAL,
     builder
@@ -44,6 +45,7 @@ use self::input::{effects_from_lowering, read_effects};
 use self::fn_input::{Fns, fns_from_lowering, format_fns_summary, read_calls, read_fns};
 use self::closure_lift::{format_lifted_closures, lift_closures};
 use self::emit::{X, extract, LOOP_REFUSAL};
+use self::ty::{REGION_SEQ_REFUSAL};
 use self::head::{recursive_structs};
 use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast as read_lower_ast};
@@ -102,7 +104,7 @@ fn head(in input: Str) -> B {
 
 // `import Std`, the unused-variable option and `namespace Vesper` up to
 // the declaration count (a hole, returned).
-fn module_header(inout lean_builder: B) -> u64 {
+fn module_header(inout lean_builder.{names, words}: B) -> u64 {
     lean_builder.w(1);
     lean_builder.w(1);
     lean_builder.text(in "Std");
@@ -133,18 +135,12 @@ fn head_decls(
     in_i64(inout lean_builder);
     divergence(inout lean_builder);
     let mut decl_count = PRELUDE_DECLARATIONS;
-    decl_count = wrapping_add(
-        decl_count,
-        adt_groups(inout lean_builder, in types, in world, in needs)
-    );
-    decl_count = wrapping_add(
-        decl_count,
-        effect_classes(inout lean_builder, in types, in world, in effects)
-    );
-    decl_count = wrapping_add(decl_count, effect_lifts(inout lean_builder, in effects));
+    decl_count = decl_count +% adt_groups(inout lean_builder, in types, in world, in needs);
+    decl_count = decl_count +% effect_classes(inout lean_builder, in types, in world, in effects);
+    decl_count = decl_count +% effect_lifts(inout lean_builder, in effects);
     if has_fail_model(in lean_builder, in effects) {
         fail_models(inout lean_builder);
-        decl_count = wrapping_add(decl_count, FAIL_MODEL_DECLARATIONS);
+        decl_count = decl_count +% FAIL_MODEL_DECLARATIONS;
     }
     decl_count
 }
@@ -228,6 +224,44 @@ fn render_part(
 
 const ST_NONE: u64 = 0;
 const ST_ERROR: u64 = 1;
+const ST_SKIP: u64 = 3;
+
+copy struct FunctionResult {
+    name: u32,
+    status: u64,
+    start: u64,
+    end: u64
+}
+
+struct FunctionBatch {
+    rows: ChunkSeq[FunctionResult],
+    words: ChunkSeq[u64],
+    errors: ChunkSeq[u8]
+}
+
+fn batch() -> FunctionBatch {
+    FunctionBatch {
+        rows: ChunkSeq::new[FunctionResult](),
+        words: ChunkSeq::new[u64](),
+        errors: ChunkSeq::new[u8]()
+    }
+}
+
+fn record(inout b: FunctionBatch, in lean: B, name: u32, status: u64, at: u64, n: u64) {
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if status == ST_ERROR {
+        start = b.errors.len();
+        b.errors.extend(in lean.err.as_slice());
+        end = b.errors.len();
+    } else if status == ST_OK {
+        start = b.words.len();
+        b.words.extend(in lean.words[at..add(at, n)]);
+        end = b.words.len();
+    }
+    b.rows.push(FunctionResult { name, status, start, end });
+}
+
 const ST_OK: u64 = 2;
 
 // Per source function with IR (name order), `fn <name>` and what
@@ -251,21 +285,15 @@ pub fn extract_cfg_functions(in input: Str) -> ChunkSeq[u64] {
     }
     let fip = world.box_active;
     let env = X {
-        program: program,
-        world: world,
-        fns: fns,
-        fip: fip,
+        program,
+        world,
+        fns,
+        fip,
         recursive_structs: rec,
         fn_by_name: by_name,
         fuel_family: ChunkSeq::new[u32]()
     };
-    // per function: name, status, words[wa..wz] or errs[wa..wz]
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut status: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut all: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut errs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut results = batch();
     for i in 0..env.program.fn_count() {
         let row = env.program.function(i);
         let sig_index = env.fns.find(row.name);
@@ -279,62 +307,20 @@ pub fn extract_cfg_functions(in input: Str) -> ChunkSeq[u64] {
             let mut count: u64 = 0;
             let taken = extract(inout lean_builder, inout types, in env, i, inout count);
             lean_builder.fill(count_at, count);
-            names.push(row.name);
-            if !taken {
-                status.push(ST_NONE);
-                starts.push(0);
-                ends.push(0);
+            let status = if !taken {
+                ST_NONE
             } else if lean_builder.failed {
-                status.push(ST_ERROR);
-                starts.push(errs.len());
-                errs.extend(in lean_builder.err.as_slice());
-                ends.push(errs.len());
+                ST_ERROR
             } else {
-                status.push(ST_OK);
-                starts.push(all.len());
-                for k in 0..lean_builder.words.len() {
-                    all.push(u64_at(in lean_builder.words, k));
-                }
-                ends.push(all.len());
-            }
+                ST_OK
+            };
+            record(inout results, in lean_builder, row.name, status, 0, lean_builder.words.len());
         }
     }
-    let pool = match String::from_utf8(in lean_builder.names.text.as_slice()) {
-        Option::Some(s) => s,
-        Option::None => String::new(),
-    };
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for k in 0..names.len() {
-        put(inout r#out, in "fn ");
-        lean_builder.names.write(u32_at(in names, k), inout r#out);
-        put(inout r#out, in "\n");
-        let fn_status = u64_at(in status, k);
-        let start = u64_at(in starts, k);
-        let end = u64_at(in ends, k);
-        if fn_status == ST_NONE {
-            put(inout r#out, in "none\n");
-        } else if fn_status == ST_ERROR {
-            put(inout r#out, in "error: ");
-            put_part(inout r#out, in errs.as_slice(), start, end);
-            put(inout r#out, in "\n");
-        } else {
-            let rendered = render_part(in all.as_slice(), start, end, in pool.as_str());
-            match rendered {
-                Result::Ok(text) => r#out.extend(in text.as_bytes()),
-                Result::Err(printer_err) => {
-                    put(inout r#out, in "error: ");
-                    put(inout r#out, in printer_error(printer_err));
-                    put(inout r#out, in "\n");
-                },
-            }
-        }
-    }
-    pack_text(in r#out)
+    render_batch(in lean_builder, in results)
 }
 
 // ----- part 3: the structured extractor ----------------------------------------------
-
-const ST_SKIP: u64 = 3;
 
 // Per source function with IR (name order), `fn <name>` and what
 // `lean::structured_function_nodes` gives: `none` (the CFG extractor's, or
@@ -360,28 +346,22 @@ pub fn extract_structured_functions(in input: Str) -> ChunkSeq[u64] {
     let fip = world.box_active;
     let infer = types.infer;
     let env = X {
-        program: program,
-        world: world,
-        fns: fns,
-        fip: fip,
+        program,
+        world,
+        fns,
+        fip,
         recursive_structs: rec,
         fn_by_name: by_name,
         fuel_family: ChunkSeq::new[u32]()
     };
     let fip_ast = ast.fip;
-    let ctx = Y { env: env, ast: ast, fip: fip_ast, infer: infer };
+    let ctx = Y { env, ast, fip: fip_ast, infer };
     let mut gen = gen_new();
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut status: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut all: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut errs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut results = batch();
     for i in 0..ctx.ast.fns.len() {
         let func = ctx.ast.function(i);
         let program_entry = u32_at(in ctx.env.fn_by_name, widen_u64(func.name));
         if program_entry != 0 {
-            names.push(func.name);
             lean_builder.words.clear();
             lean_builder.failed = false;
             lean_builder.err.clear();
@@ -391,7 +371,7 @@ pub fn extract_structured_functions(in input: Str) -> ChunkSeq[u64] {
                 inout lean_builder,
                 inout types,
                 in ctx.env,
-                wrapping_sub(widen_u64(program_entry), 1),
+                widen_u64(program_entry) -% 1,
                 inout count
             );
             lean_builder.words.clear();
@@ -399,54 +379,51 @@ pub fn extract_structured_functions(in input: Str) -> ChunkSeq[u64] {
             lean_builder.err.clear();
             lean_builder.quiet = 0;
             if taken {
-                status.push(ST_NONE);
-                starts.push(0);
-                ends.push(0);
+                record(inout results, in lean_builder, func.name, ST_NONE, 0, 0);
             } else {
                 gen.reset();
-                let def_term = function(inout lean_builder, inout types, in ctx, inout gen, i);
-                if gen.skip {
-                    status.push(ST_SKIP);
-                    starts.push(0);
-                    ends.push(0);
+                let term = function(inout lean_builder, inout types, in ctx, inout gen, i);
+                let status = if gen.skip {
+                    ST_SKIP
                 } else if lean_builder.failed {
-                    status.push(ST_ERROR);
-                    starts.push(errs.len());
-                    errs.extend(in lean_builder.err.as_slice());
-                    ends.push(errs.len());
+                    ST_ERROR
                 } else {
-                    status.push(ST_OK);
-                    starts.push(all.len());
-                    for k in 0..def_term.n {
-                        all.push(u64_at(in lean_builder.words, add(def_term.a, k)));
-                    }
-                    ends.push(all.len());
-                }
+                    ST_OK
+                };
+                record(inout results, in lean_builder, func.name, status, term.a, term.n);
             }
         }
     }
+    render_batch(in lean_builder, in results)
+}
+
+fn render_batch(in lean_builder: B, in results: FunctionBatch) -> ChunkSeq[u64] {
     let pool = match String::from_utf8(in lean_builder.names.text.as_slice()) {
         Option::Some(s) => s,
         Option::None => String::new(),
     };
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for k in 0..names.len() {
+    let mut r#out = ChunkSeq::new[u8]();
+    for k in 0..results.rows.len() {
+        let row = match results.rows.try_get(k) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
         put(inout r#out, in "fn ");
-        lean_builder.names.write(u32_at(in names, k), inout r#out);
+        lean_builder.names.write(row.name, inout r#out);
         put(inout r#out, in "\n");
-        let fn_status = u64_at(in status, k);
-        let start = u64_at(in starts, k);
-        let end = u64_at(in ends, k);
+        let fn_status = row.status;
+        let start = row.start;
+        let end = row.end;
         if fn_status == ST_NONE {
             put(inout r#out, in "none\n");
         } else if fn_status == ST_SKIP {
             put(inout r#out, in "skip\n");
         } else if fn_status == ST_ERROR {
             put(inout r#out, in "error: ");
-            put_part(inout r#out, in errs.as_slice(), start, end);
+            put_part(inout r#out, in results.errors.as_slice(), start, end);
             put(inout r#out, in "\n");
         } else {
-            let rendered = render_part(in all.as_slice(), start, end, in pool.as_str());
+            let rendered = render_part(in results.words.as_slice(), start, end, in pool.as_str());
             match rendered {
                 Result::Ok(text) => r#out.extend(in text.as_bytes()),
                 Result::Err(printer_err) => {
@@ -552,8 +529,8 @@ pub fn extract_marked_text(in input: Slice[u8], in markers: MacroMarkers) -> (bo
         }
         if is_err {
             let mut end = r#out.len();
-            if end > plen && r#out.try_get(wrapping_sub(end, 1)).unwrap_or(0) == NEWLINE_BYTE {
-                end = wrapping_sub(end, 1);
+            if end > plen && r#out.try_get(end -% 1).unwrap_or(0) == NEWLINE_BYTE {
+                end = end -% 1;
             }
             let mut msg = ChunkSeq::new[u8]();
             for i in plen..end {
@@ -595,8 +572,8 @@ fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> C
         sink low.program,
         sink fns,
         sink ast,
-        sink effects,
-        sink all_contracts,
+        in effects,
+        in all_contracts,
         full,
         true,
         in markers
@@ -622,8 +599,8 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         sink program,
         sink fns,
         sink ast,
-        sink effects,
-        sink all_contracts,
+        in effects,
+        in all_contracts,
         full,
         false,
         in markers
@@ -636,8 +613,8 @@ fn module_bytes_core(
     sink program: Program,
     sink fns: Fns,
     sink ast: Ast,
-    sink effects: Effects,
-    sink all_contracts: Contracts,
+    in effects: Effects,
+    in all_contracts: Contracts,
     full: bool,
     from_lowering: bool,
     in markers: MacroMarkers
@@ -651,6 +628,27 @@ fn module_bytes_core(
     }
     let world = input_ctx.world;
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // A local owner may never appear in the signature. Catch it before
+    // either extractor can treat its operations as pure array updates.
+    for i in 0..program.fn_count() {
+        let f = program.function(i);
+        for b in 0..f.bc {
+            let block = program.block(add(f.b0, b));
+            for j in 0..block.ic {
+                let inst = program.inst(add(block.i0, j));
+                if types.name(inst.ty) == world.k.region_seq {
+                    put(inout r#out, in "error: ");
+                    put(inout r#out, in REGION_SEQ_REFUSAL);
+                    put(inout r#out, in " at bytes ");
+                    push_decimal(inout r#out, inst.s0);
+                    put(inout r#out, in "..");
+                    push_decimal(inout r#out, inst.s1);
+                    put(inout r#out, in "\n");
+                    return r#out;
+                }
+            }
+        }
+    }
     // the head
     let needs = instance_needs(in lean_builder, in types, in world, in program, in fns);
     let head_count = head_decls(inout lean_builder, in types, in world, in effects, in needs);
@@ -658,10 +656,7 @@ fn module_bytes_core(
         put_error(inout r#out, in lean_builder.err.as_slice());
         return r#out;
     }
-    let mut head_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..lean_builder.words.len() {
-        head_words.push(u64_at(in lean_builder.words, k));
-    }
+    let head_words = replace(inout lean_builder.words, sink ChunkSeq::new[u64]());
     let rec = recursive_structs(in lean_builder, in types, in world);
     let mut by_name: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..program.fn_count() {
@@ -670,16 +665,16 @@ fn module_bytes_core(
     let fip = world.box_active;
     let infer = types.infer;
     let env = X {
-        program: program,
-        world: world,
-        fns: fns,
-        fip: fip,
+        program,
+        world,
+        fns,
+        fip,
         recursive_structs: rec,
         fn_by_name: by_name,
         fuel_family: ChunkSeq::new[u32]()
     };
     let fip_ast = ast.fip;
-    let mut ctx = Y { env: env, ast: ast, fip: fip_ast, infer: infer };
+    let mut ctx = Y { env, ast, fip: fip_ast, infer };
     let mut gen = gen_new();
     let mut defs = defs_new();
     let fn_count = ctx.ast.fns.len();
@@ -714,7 +709,7 @@ fn module_bytes_core(
                 inout lean_builder,
                 inout types,
                 in ctx.env,
-                wrapping_sub(widen_u64(program_entry), 1),
+                widen_u64(program_entry) -% 1,
                 inout count
             );
         }
@@ -724,7 +719,7 @@ fn module_bytes_core(
                 return r#out;
             }
             lean_builder.fill(count_at, count);
-            if !take_module(inout lean_builder, inout defs, i) {
+            if !take_module(in lean_builder, inout defs, i) {
                 put(
                     inout r#out,
                     in "error: Lean CFG extractor returned a non-function declaration\n"
@@ -752,33 +747,31 @@ fn module_bytes_core(
                 words.push(u64_at(in lean_builder.words, add(def_term.a, k)));
             }
             lean_builder.words = words;
-            let ok = take_module(inout lean_builder, inout defs, i);
+            let ok = take_module(in lean_builder, inout defs, i);
         }
     }
-    let mut family: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let exec = order(inout lean_builder, in defs, 0, K_PARTIAL, inout family);
+    let exec = order(in lean_builder, in defs, 0, K_PARTIAL, true);
     // the total companions of the recursive family
     gen.fuel = true;
     for i in 0..fn_count {
-        if u32_at(in family, i) != 0 {
+        if u32_at(in exec.reachable, i) != 0 {
             set_by_symbol(inout gen.family, ctx.ast.function(i).name, 1);
             set_by_symbol(inout ctx.env.fuel_family, ctx.ast.function(i).name, 1);
         }
     }
-    let mut status: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut status = ChunkSeq::with_capacity[u64](fn_count);
+    status.resize(fn_count, TOTAL);
     // per function: its companion definition index, or NONE
-    let mut companion: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut companion = ChunkSeq::with_capacity[u64](fn_count);
+    companion.resize(fn_count, NONE);
     let mut reasons: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut reason_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut reason_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut reason_starts = ChunkSeq::with_capacity[u64](fn_count);
+    reason_starts.resize(fn_count, 0);
+    let mut reason_ends = ChunkSeq::with_capacity[u64](fn_count);
+    reason_ends.resize(fn_count, 0);
     let mut companion_defs = defs_new();
     for i in 0..fn_count {
-        reason_starts.push(0);
-        reason_ends.push(0);
-        companion.push(NONE);
-        if u32_at(in family, i) == 0 {
-            status.push(TOTAL);
-        } else {
+        if u32_at(in exec.reachable, i) != 0 {
             lean_builder.words.clear();
             lean_builder.failed = false;
             lean_builder.err.clear();
@@ -802,18 +795,18 @@ fn module_bytes_core(
                         inout lean_builder,
                         inout types,
                         in ctx.env,
-                        wrapping_sub(widen_u64(entry), 1),
+                        widen_u64(entry) -% 1,
                         inout count
                     );
                     if taken && !lean_builder.failed {
                         lean_builder.fill(count_at, count);
                         let start = companion_defs.defs.len();
-                        if !take_module(inout lean_builder, inout companion_defs, i) {
+                        if !take_module(in lean_builder, inout companion_defs, i) {
                             put(inout r#out, in "error: invalid CFG fuel module\n");
                             return r#out;
                         }
                         let ok = companion.try_set(i, start);
-                        status.push(FUEL);
+                        status.try_set(i, FUEL);
                         continue;
                     }
                     if !lean_builder.failed {
@@ -822,7 +815,7 @@ fn module_bytes_core(
                 }
             }
             if lean_builder.failed {
-                status.push(PARTIAL);
+                status.try_set(i, PARTIAL);
                 let ok1 = reason_starts.try_set(i, reasons.len());
                 reasons.extend(in lean_builder.err.as_slice());
                 let ok2 = reason_ends.try_set(i, reasons.len());
@@ -831,22 +824,23 @@ fn module_bytes_core(
                 lean_builder.failed = false;
                 lean_builder.err.clear();
             } else {
-                status.push(FUEL);
+                status.try_set(i, FUEL);
                 let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 for k in 0..def_term.n {
                     words.push(u64_at(in lean_builder.words, add(def_term.a, k)));
                 }
                 lean_builder.words = words;
                 let ok1 = companion.try_set(i, companion_defs.defs.len());
-                let ok = take_module(inout lean_builder, inout companion_defs, i);
+                let ok = take_module(in lean_builder, inout companion_defs, i);
             }
         }
     }
     // a companion that calls a missing companion cannot elaborate
-    let mut fuel_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut fuel_syms = ChunkSeq::with_capacity[u32](fn_count);
+    fuel_syms.resize(fn_count, 0);
     for i in 0..fn_count {
         let fuel_sym = lean_builder.joined(in "", ctx.ast.function(i).name, in "$fuel");
-        fuel_syms.push(fuel_sym);
+        fuel_syms.try_set(i, fuel_sym);
     }
     loop {
         let mut found = false;
@@ -861,7 +855,7 @@ fn module_bytes_core(
             if u64_at(in companion, i) != NONE && !found {
                 for j in 0..fn_count {
                     if !found
-                        && u32_at(in family, j) != 0
+                        && u32_at(in exec.reachable, j) != 0
                         && u64_at(in companion, j) == NONE
                         && references_symbol(
                             in lean_builder,
@@ -900,12 +894,11 @@ fn module_bytes_core(
             }
         }
     }
-    let mut unused: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let fuel_ordered = order(inout lean_builder, in kept, 0, K_DEF, inout unused);
+    let fuel_ordered = order(in lean_builder, in kept, 0, K_DEF, false);
     // the contracts
-    let mut contract_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut contract_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut contract_err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut contract_words = take_vector[u64](inout lean_builder.work.words);
+    let mut contract_names = take_vector[u32](inout lean_builder.work.ids);
+    let mut contract_err = take_vector[u8](inout lean_builder.work.bytes);
     if !contracts(
         inout lean_builder,
         inout types,
@@ -922,7 +915,7 @@ fn module_bytes_core(
         put_error(inout r#out, in contract_err.as_slice());
         return r#out;
     }
-    let contract_count = wrapping_mul(contract_names.len(), 2);
+    let contract_count = contract_names.len() *% 2;
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     // the module
     lean_builder.words.clear();
@@ -984,7 +977,7 @@ fn module_bytes_core(
         inout lean_builder,
         in defs,
         in exec,
-        in family,
+        in exec.reachable,
         true,
         NONE
     );
@@ -1012,30 +1005,33 @@ fn module_bytes_core(
     }
     // the omitted executable definitions, sorted
     put(inout r#out, in "-- omitted\n");
-    let mut omitted: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut omitted = fuel_syms;
+    omitted.resize(defs.defs.len(), 0);
+    let mut omitted_count: u64 = 0;
     for k in 0..defs.defs.len() {
         let def = match defs.defs.try_get(k) {
             Option::Some(v) => v,
             Option::None => break,
         };
-        if u32_at(in family, def.owner) != 0 {
-            let mut pos = omitted.len();
-            omitted.push(def.key);
+        if u32_at(in exec.reachable, def.owner) != 0 {
+            let mut pos = omitted_count;
+            omitted.try_set(pos, def.key);
+            omitted_count = inc(omitted_count);
             loop {
                 if pos == 0 {
                     break;
                 }
-                let prev = u32_at(in omitted, wrapping_sub(pos, 1));
+                let prev = u32_at(in omitted, pos -% 1);
                 if !sym_less(in lean_builder, def.key, prev) {
                     break;
                 }
                 let o1 = omitted.try_set(pos, prev);
-                let o2 = omitted.try_set(wrapping_sub(pos, 1), def.key);
-                pos = wrapping_sub(pos, 1);
+                let o2 = omitted.try_set(pos -% 1, def.key);
+                pos = pos -% 1;
             }
         }
     }
-    for k in 0..omitted.len() {
+    for k in 0..omitted_count {
         put(inout r#out, in "Vesper.");
         lean_builder.names.write(u32_at(in omitted, k), inout r#out);
         put(inout r#out, in "\n");

@@ -29,6 +29,7 @@
 // so the checker's diagnostics can be compared on worlds that are not
 // clean.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{
     AdtNode, Ast, ConfNode, ExprNode, FieldNode, ItemNode, TraitNode, VariantNode, expr_at, list_at,
     list_len, none, pat_at, type_at
@@ -270,11 +271,11 @@ struct Ae {
     bodies: u64
 }
 
-fn push(inout ae: Ae, x: u64) {
+fn push(inout ae.{r#out}: Ae, x: u64) {
     ae.r#out.push(x);
 }
 
-fn span(inout ae: Ae, start: u32, end: u32, shift: u32) {
+fn span(inout ae.{r#out}: Ae, start: u32, end: u32, shift: u32) {
     ae.r#out.push(add(widen_u64(start), widen_u64(shift)));
     ae.r#out.push(add(widen_u64(end), widen_u64(shift)));
 }
@@ -353,7 +354,7 @@ fn conf_node(in a: Ast, i: u32) -> ConfNode {
 // ---------------------------------------------------------------- text
 
 // The bytes of `s`.
-fn text_bytes(in s: String) -> ChunkSeq[u8] {
+fn text_bytes(in s: Str) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     let mut i: u64 = 0;
     loop {
@@ -366,7 +367,7 @@ fn text_bytes(in s: String) -> ChunkSeq[u8] {
     r#out
 }
 
-fn bytes_start_with(in t: ChunkSeq[u8], in prefix: Str) -> bool {
+fn bytes_start_with(in t: Slice[u8], in prefix: Str) -> bool {
     let p = prefix.as_bytes();
     let n = p.len();
     if t.len() < n {
@@ -383,7 +384,7 @@ fn bytes_start_with(in t: ChunkSeq[u8], in prefix: Str) -> bool {
 fn bytes_are(in t: ChunkSeq[u8], in s: Str) -> bool {
     let b = s.as_bytes();
     let n = b.len();
-    t.len() == n && bytes_start_with(in t, s)
+    t.len() == n && bytes_start_with(in t.as_slice(), s)
 }
 
 fn text_is(in t: String, in s: Str) -> bool {
@@ -409,17 +410,24 @@ fn order_at(i: u64) -> Str {
 // `ORDER_COUNT`.
 fn order_index(in t: String) -> u64 {
     let bytes = text_bytes(in t);
-    if !bytes_start_with(in bytes, ORDER_PREFIX) {
+    if !bytes_start_with(in bytes.as_slice(), ORDER_PREFIX) {
         return ORDER_COUNT;
     }
     let prefix = ORDER_PREFIX.as_bytes();
     let from = prefix.len();
-    let mut rest = ChunkSeq::new[u8]();
-    for i in from..bytes.len() {
-        rest.push(bytes.try_get(i).unwrap_or(0));
-    }
     for i in 0..ORDER_COUNT {
-        if bytes_are(in rest, order_at(i)) {
+        let expected = order_at(i).as_bytes();
+        if expected.len() != bytes.len() -% from {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..expected.len() {
+            if expected.try_get(j).unwrap_or(0) != bytes.try_get(from +% j).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
             return i;
         }
     }
@@ -428,7 +436,7 @@ fn order_index(in t: String) -> u64 {
 
 // The symbol a `Name` expression writes: its name, or the mutant's
 // rewrite of a literal order (`atomic_mutant` 1 to 5).
-fn name_expr(inout ctx: Ctx, in a: Ast, sym: u32, rewrite: u64) -> u64 {
+fn name_expr(inout ctx.{names}: Ctx, in a: Ast, sym: u32, rewrite: u64) -> u64 {
     if rewrite == 0 || rewrite > NON_LITERAL {
         return name(inout ctx, in a, sym);
     }
@@ -442,7 +450,7 @@ fn name_expr(inout ctx: Ctx, in a: Ast, sym: u32, rewrite: u64) -> u64 {
     }
     let mut rotated = String::new();
     rotated.push_str(in ORDER_PREFIX);
-    rotated.push_str(in order_at(wrapping_add(i, rewrite) % ORDER_COUNT));
+    rotated.push_str(in order_at((i +% rewrite) % ORDER_COUNT));
     widen_u64(name_str(inout ctx, in rotated.as_str()))
 }
 
@@ -462,14 +470,14 @@ copy struct EffectOps {
     has_op: bool,
 }
 
-fn ops_in(in a: Ast, node: u32, in op: String) -> EffectOps {
+fn ops_in(in a: Ast, node: u32, in op: Str) -> EffectOps {
     let d = effect_decl_node(in a, node);
     let n = list_len(in a, d.ops);
     let mut found = false;
     for i in 0..n {
         let f = fn_node(in a, list_at(in a, d.ops, i));
         let t = name_text(in a, f.name);
-        if text_is(in t, op.as_str()) {
+        if text_is(in t, op) {
             found = true;
         }
     }
@@ -498,8 +506,8 @@ fn effect_ops(in w: Collected, e: Entry, in op: String) -> EffectOps {
     }
 }
 
-fn world_effect(in w: Collected, in effect: String, in op: String) -> EffectOps {
-    match w.c.effects.keys.lookup(in effect.as_str()) {
+fn world_effect(in w: Collected, in effect: Str, in op: String) -> EffectOps {
+    match w.c.effects.keys.lookup(in effect) {
         Option::Some(sym) => effect_ops(in w, entry_at(in w.c.effects, sym.id()), in op),
         Option::None => EffectOps { declared: false, ops: 0, has_op: false },
     }
@@ -526,7 +534,7 @@ fn worker_row(in w: Collected, in a: Ast, effects: u32, world: bool) -> bool {
             return false;
         }
         let t = name_text(in a, e.name);
-        let foreign = bytes_start_with(in text_bytes(in t), FOREIGN_PREFIX);
+        let foreign = bytes_start_with(in text_bytes(in t).as_slice(), FOREIGN_PREFIX);
         let mut alloc = false;
         if text_is(in t, ALLOC_EFFECT) {
             let d = world_effect(in w, in t, in no_op);
@@ -571,8 +579,8 @@ fn hint_in(inout ctx: Ctx, in a: Ast, x: Entry, i: u64) -> u32 {
     ty(inout ctx, in a, type_at(in a, t).b)
 }
 
-fn arg_hint(inout ctx: Ctx, in w: Collected, in callee: String, i: u64) -> u32 {
-    let x = match w.c.functions.keys.lookup(in callee.as_str()) {
+fn arg_hint(inout ctx: Ctx, in w: Collected, in callee: Str, i: u64) -> u32 {
+    let x = match w.c.functions.keys.lookup(in callee) {
         Option::Some(sym) => entry_at(in w.c.functions, sym.id()),
         Option::None => return NONE32,
     };
@@ -988,11 +996,7 @@ fn handle(
     kid(inout ae, inout ctx, in w, in a, n.d, shift, env);
     let ret = clause_node(in a, list_at(in a, n.e, 0));
     kid(inout ae, inout ctx, in w, in a, ret.body, shift, env);
-    let ops = if clauses == 0 {
-        0
-    } else {
-        wrapping_sub(clauses, 1)
-    };
+    let ops = if clauses == 0 { 0 } else { clauses -% 1 };
     push(inout ae, ops);
     for i in 1..clauses {
         let c = clause_node(in a, list_at(in a, n.e, i));
@@ -1100,6 +1104,17 @@ fn fn_list(inout ae: Ae, inout ctx: Ctx, in w: Collected, list: u32, env: Env) {
 // and the types of every variant's fields; a function; an effect's,
 // trait's or conformance's functions; an `impl`'s type and methods.
 fn module_items(inout ae: Ae, inout ctx: Ctx, in w: Collected) {
+    let mut types = take_vector[u64](inout ctx.types.work.words);
+    module_items_with_buffers(inout ae, inout ctx, in w, inout types);
+    return_vector[u64](inout ctx.types.work.words, sink types);
+}
+
+fn module_items_with_buffers(
+    inout ae: Ae,
+    inout ctx: Ctx,
+    in w: Collected,
+    inout types: ChunkSeq[u64]
+) {
     let env = Env { world: false, rewrite: 0 };
     let count = w.s.module.m_items.len();
     push(inout ae, count);
@@ -1109,7 +1124,7 @@ fn module_items(inout ae: Ae, inout ctx: Ctx, in w: Collected) {
             let d = adt_node(in w.s.module, item.node);
             push(inout ae, I_ADT);
             push(inout ae, name(inout ctx, in w.s.module, d.name));
-            let mut types = ChunkSeq::new[u64]();
+            types.clear();
             for v in 0..list_len(in w.s.module, d.variants) {
                 let variant = variant_node(in w.s.module, list_at(in w.s.module, d.variants, v));
                 for f in 0..list_len(in w.s.module, variant.fields) {
@@ -1188,11 +1203,11 @@ pub fn atomics_section(inout ctx: Ctx, in w: Collected, mutant: u64) -> AtomicsS
     push(inout ae, flag(p.atomic));
     push(inout ae, flag(p.workers));
     let rewrite = if mutant > atomics_cell() {
-        wrapping_sub(mutant, atomics_cell())
+        mutant -% atomics_cell()
     } else {
         0
     };
-    let env = Env { world: true, rewrite: rewrite };
+    let env = Env { world: true, rewrite };
     let functions = sorted_keys(in w.c.functions);
     push(inout ae, functions.len());
     for i in 0..functions.len() {
@@ -1220,7 +1235,7 @@ fn is_cell(in ctx: Ctx, atomic: u32, t: u64) -> bool {
 fn value_type(in p: Program, values: u64, v: u64) -> Option[u64] {
     let n = p.op(values);
     for i in 0..n {
-        let at = add(inc(values), wrapping_mul(i, PAIR_WORDS));
+        let at = add(inc(values), i *% PAIR_WORDS);
         if p.op(at) == v {
             return Option::Some(p.op(add(at, PAIR_SECOND)));
         }
@@ -1255,13 +1270,37 @@ fn ir_function(
     cell: bool,
     inout r#out: ChunkSeq[u64]
 ) -> bool {
+    let mut param_pairs = take_vector[u64](inout ctx.types.work.words);
+    let mut insts = take_vector[u64](inout ctx.types.work.words);
+    let checked = ir_function_with_buffers(
+        inout ctx,
+        in p,
+        fi,
+        cell,
+        inout r#out,
+        inout param_pairs,
+        inout insts
+    );
+    return_vector[u64](inout ctx.types.work.words, sink param_pairs);
+    return_vector[u64](inout ctx.types.work.words, sink insts);
+    checked
+}
+
+fn ir_function_with_buffers(
+    inout ctx: Ctx,
+    in p: Program,
+    fi: u64,
+    cell: bool,
+    inout r#out: ChunkSeq[u64],
+    inout param_pairs: ChunkSeq[u64],
+    inout insts: ChunkSeq[u64]
+) -> bool {
     let f = p.function(fi);
     let atomic = ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
     let cell_sym = name_str(inout ctx, CELL_FIELD);
     let params = f.ha;
     let np = p.op(params);
     let mut pos = inc(params);
-    let mut param_pairs = ChunkSeq::new[u64]();
     param_pairs.push(np);
     for i in 0..np {
         let k = p.op(add(pos, PARAM_COUNT));
@@ -1272,30 +1311,29 @@ fn ir_function(
     }
     pos = add(pos, RESULT_AND_EFFECTS);
     let bounds = p.op(pos);
-    pos = add(inc(pos), wrapping_mul(bounds, PAIR_WORDS));
+    pos = add(inc(pos), bounds *% PAIR_WORDS);
     let linear = p.op(pos);
     let values = add(inc(pos), linear);
     let nv = p.op(values);
-    let locals = add(inc(values), wrapping_mul(nv, PAIR_WORDS));
+    let locals = add(inc(values), nv *% PAIR_WORDS);
     let nl = p.op(locals);
     r#out.push(w(f.name));
     r#out.push(nl);
-    for i in 0..wrapping_mul(nl, PAIR_WORDS) {
+    for i in 0..(nl *% PAIR_WORDS) {
         r#out.push(p.op(add(inc(locals), i)));
     }
     r#out.extend(in param_pairs.as_slice());
     r#out.push(nv);
     let mut ordered = true;
     for i in 0..nv {
-        let at = add(inc(values), wrapping_mul(i, PAIR_WORDS));
-        if i != 0 && p.op(at) <= p.op(wrapping_sub(at, PAIR_WORDS)) {
+        let at = add(inc(values), i *% PAIR_WORDS);
+        if i != 0 && p.op(at) <= p.op(at -% PAIR_WORDS) {
             ordered = false;
         }
         r#out.push(p.op(at));
         r#out.push(p.op(add(at, PAIR_SECOND)));
     }
     // The parameter pairs in program operand form, for `root_type`.
-    let mut insts = ChunkSeq::new[u64]();
     let mut count: u64 = 0;
     for bi in 0..f.bc {
         let bk = p.block(add(f.b0, bi));
@@ -1308,7 +1346,9 @@ fn ir_function(
                 if p.path(path).n != 0 {
                     segment = inc(w(p.path_name(path, 0)));
                 }
-                if cell && root_is_cell(in ctx, in p, atomic, locals, in param_pairs, root) {
+                if cell
+                    && root_is_cell(in ctx, in p, atomic, locals, in param_pairs.as_slice(), root)
+                {
                     segment = inc(w(cell_sym));
                 }
                 insts.push(IR_READ);
@@ -1322,7 +1362,14 @@ fn ir_function(
                 if cell {
                     let root = place_root(in ctx.names, n32(place));
                     if root != NONE32
-                        && root_is_cell(in ctx, in p, atomic, locals, in param_pairs, w(root))
+                        && root_is_cell(
+                            in ctx,
+                            in p,
+                            atomic,
+                            locals,
+                            in param_pairs.as_slice(),
+                            w(root)
+                        )
                     {
                         let mut text = ChunkSeq::new[u8]();
                         ctx.names.write(root, inout text);
@@ -1369,12 +1416,12 @@ fn root_is_cell(
     in p: Program,
     atomic: u32,
     locals: u64,
-    in params: ChunkSeq[u64],
+    in params: Slice[u64],
     root: u64
 ) -> bool {
     let nl = p.op(locals);
     for i in 0..nl {
-        let at = add(inc(locals), wrapping_mul(i, PAIR_WORDS));
+        let at = add(inc(locals), i *% PAIR_WORDS);
         if p.op(at) == root {
             return is_cell(in ctx, atomic, p.op(add(at, PAIR_SECOND)));
         }
@@ -1384,7 +1431,7 @@ fn root_is_cell(
         Option::None => 0,
     };
     for i in 0..np {
-        let at = inc(wrapping_mul(i, PAIR_WORDS));
+        let at = inc(i *% PAIR_WORDS);
         let name_word = match params.try_get(at) {
             Option::Some(x) => x,
             Option::None => 0,
@@ -1405,11 +1452,12 @@ fn root_is_cell(
 // values are in id order.
 pub fn ir_section(inout ctx: Ctx, in p: Program, cell: bool, inout r#out: ChunkSeq[u64]) -> bool {
     let n = p.fn_count();
-    let mut names = ChunkSeq::with_capacity[u32](n);
+    let mut names = take_vector[u32](inout ctx.types.work.ids);
     for fi in 0..n {
         names.push(p.function(fi).name);
     }
     let order = sorted_syms(in ctx.names, in names);
+    return_vector[u32](inout ctx.types.work.ids, sink names);
     r#out.push(n);
     let mut ordered = true;
     for k in 0..order.len() {

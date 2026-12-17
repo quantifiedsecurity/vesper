@@ -3,7 +3,7 @@
 // parts a butt-capped, miter-joined stroke of lines and quads reaches are
 // ported: the round join a collinear-control quad would need is replaced by
 // the miter join, a case the wave never produces.
-use self::fixed::at_f32;
+use self::fixed::{at_f32, finite, is_zero, same_value};
 use self::redge::find_unit_quad_roots;
 use self::rpath::{
     RPath, VERB_LINE, VERB_MOVE, VERB_QUAD, path_close, path_line_to, path_move_to, path_quad_to,
@@ -47,7 +47,7 @@ struct Pt {
 }
 
 fn pt(x: f32, y: f32) -> Pt {
-    Pt { x: x, y: y }
+    Pt { x, y }
 }
 
 fn pt_zero() -> Pt {
@@ -139,13 +139,9 @@ fn dist_sqd(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     dx * dx + dy * dy
 }
 
-fn finite(v: f32) -> bool {
-    v == v && v - v == 0.0
-}
-
 // `Point::can_normalize`.
 fn can_normalize(x: f32, y: f32) -> bool {
-    finite(x) && finite(y) && (x != 0.0 || y != 0.0)
+    finite(x) && finite(y) && (!is_zero(x) || !is_zero(y))
 }
 
 // `set_point_length`: the vector (x, y) scaled to `length`, in doubles;
@@ -157,7 +153,7 @@ fn scaled_to(x: f32, y: f32, length: f32, inout ok: bool) -> Pt {
     let dscale = nearest_f32(widen_f64(length) / dmag);
     let nx = x * dscale;
     let ny = y * dscale;
-    if finite(nx) == false || finite(ny) == false || (nx == 0.0 && ny == 0.0) {
+    if finite(nx) == false || finite(ny) == false || (is_zero(nx) && is_zero(ny)) {
         ok = false;
         return pt_zero();
     }
@@ -199,7 +195,9 @@ fn eval_quad(in q: Quad, t: f32) -> Pt {
 
 // `eval_quad_tangent_at`.
 fn eval_quad_tangent(in q: Quad, t: f32) -> Pt {
-    if (t == 0.0 && q.x0 == q.x1 && q.y0 == q.y1) || (t == 1.0 && q.x1 == q.x2 && q.y1 == q.y2) {
+    if (is_zero(t) && same_value(q.x0, q.x1) && same_value(q.y0, q.y1))
+        || (same_value(t, 1.0) && same_value(q.x1, q.x2) && same_value(q.y1, q.y2))
+    {
         return pt(q.x2 - q.x0, q.y2 - q.y0);
     }
     let bx = q.x1 - q.x0;
@@ -239,7 +237,7 @@ fn quad_in_line(in q: Quad) -> bool {
     let mut outer2: u64 = 0;
     let mut index: u64 = 0;
     while index < 2 {
-        let mut inner = wrapping_add(index, 1);
+        let mut inner = index +% 1;
         while inner < 3 {
             let dx = abs(quad_coord(in q, inner, true) - quad_coord(in q, index, true));
             let dy = abs(quad_coord(in q, inner, false) - quad_coord(in q, index, false));
@@ -252,9 +250,9 @@ fn quad_in_line(in q: Quad) -> bool {
                 outer2 = inner;
                 pt_max = test_max;
             }
-            inner = wrapping_add(inner, 1);
+            inner = inner +% 1;
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     // The XOR of the indices is 3, so the missing one is outer1 ^ outer2 ^ 3.
     let mid = (outer1 ^ outer2) ^ 3;
@@ -304,7 +302,7 @@ fn check_quad_linear(in q: Quad, inout rx: f32, inout ry: f32) -> u64 {
         return REDUCTION_QUAD;
     }
     let t = quad_max_curvature(in q);
-    if t == 0.0 || t == 1.0 {
+    if is_zero(t) || same_value(t, 1.0) {
         return REDUCTION_LINE;
     }
     let p = eval_quad(in q, t);
@@ -374,7 +372,7 @@ fn clamp01(v: f32) -> f32 {
 
 // --------------------------------------------------------- QuadConstruct
 
-fn qc_init(inout c: Qc, start: f32, end: f32) -> bool {
+fn qc_init(inout c.{end_set, end_t, mid_t, start_set, start_t}: Qc, start: f32, end: f32) -> bool {
     c.start_t = start;
     c.mid_t = clamp01((start + end) * HALF);
     c.end_t = end;
@@ -383,7 +381,10 @@ fn qc_init(inout c: Qc, start: f32, end: f32) -> bool {
     c.start_t < c.mid_t && c.mid_t < c.end_t
 }
 
-fn qc_init_with_start(inout c: Qc, in parent: Qc) -> bool {
+fn qc_init_with_start(
+    inout c.{end_set, end_t, mid_t, q.x0, q.y0, start_set, start_t, tsx, tsy}: Qc,
+    in parent: Qc
+) -> bool {
     if qc_init(inout c, parent.start_t, parent.mid_t) == false {
         return false;
     }
@@ -395,7 +396,10 @@ fn qc_init_with_start(inout c: Qc, in parent: Qc) -> bool {
     true
 }
 
-fn qc_init_with_end(inout c: Qc, in parent: Qc) -> bool {
+fn qc_init_with_end(
+    inout c.{end_set, end_t, mid_t, q.x2, q.y2, start_set, start_t, tex, tey}: Qc,
+    in parent: Qc
+) -> bool {
     if qc_init(inout c, parent.mid_t, parent.end_t) == false {
         return false;
     }
@@ -409,7 +413,7 @@ fn qc_init_with_end(inout c: Qc, in parent: Qc) -> bool {
 
 // ---------------------------------------------------------- path building
 
-fn side_line(inout s: Stroker, to_outer: bool, x: f32, y: f32) {
+fn side_line(inout s.{inner, outer}: Stroker, to_outer: bool, x: f32, y: f32) {
     if to_outer {
         path_line_to(inout s.outer, x, y);
     } else {
@@ -422,7 +426,7 @@ fn last_pt(in p: RPath) -> Pt {
     if n == 0 {
         return pt_zero();
     }
-    pt(at_f32(in p.xs, wrapping_sub(n, 1)), at_f32(in p.ys, wrapping_sub(n, 1)))
+    pt(at_f32(in p.xs, n -% 1), at_f32(in p.ys, n -% 1))
 }
 
 fn set_last_pt(inout p: RPath, x: f32, y: f32) {
@@ -431,11 +435,11 @@ fn set_last_pt(inout p: RPath, x: f32, y: f32) {
         path_move_to(inout p, x, y);
         return;
     }
-    let ok_x = p.xs.try_set(wrapping_sub(n, 1), x);
-    let ok_y = p.ys.try_set(wrapping_sub(n, 1), y);
+    let ok_x = p.xs.try_set(n -% 1, x);
+    let ok_y = p.ys.try_set(n -% 1, y);
 }
 
-fn side_set_last(inout s: Stroker, to_outer: bool, x: f32, y: f32) {
+fn side_set_last(inout s.{inner, outer}: Stroker, to_outer: bool, x: f32, y: f32) {
     if to_outer {
         set_last_pt(inout s.outer, x, y);
     } else {
@@ -445,23 +449,23 @@ fn side_set_last(inout s: Stroker, to_outer: bool, x: f32, y: f32) {
 
 // `PathBuilder::reverse_path_to`: the last contour of `other` backwards.
 fn reverse_path_to(inout dest: RPath, in other: RPath) {
-    if other.verbs.len() == 0 {
+    if other.verbs.is_empty() {
         return;
     }
-    let mut at = wrapping_sub(other.xs.len(), 1);
+    let mut at = other.xs.len() -% 1;
     let mut v = other.verbs.len();
     while v > 0 {
-        v = wrapping_sub(v, 1);
+        v = v -% 1;
         let verb = other.verbs.try_get(v).unwrap_or(VERB_MOVE);
         if verb == VERB_MOVE {
             break;
         }
         if verb == VERB_LINE {
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
             path_line_to(inout dest, at_f32(in other.xs, at), at_f32(in other.ys, at));
         } else if verb == VERB_QUAD {
-            let c = wrapping_sub(at, 1);
-            let e = wrapping_sub(at, 2);
+            let c = at -% 1;
+            let e = at -% 2;
             at = e;
             path_quad_to(
                 inout dest,
@@ -494,14 +498,21 @@ fn dot_to_angle_type(d: f32) -> u64 {
 }
 
 // `handle_inner_join`.
-fn inner_join(inout s: Stroker, to_outer: bool, pvx: f32, pvy: f32, ax: f32, ay: f32) {
+fn inner_join(
+    inout s.{inner, outer}: Stroker,
+    to_outer: bool,
+    pvx: f32,
+    pvy: f32,
+    ax: f32,
+    ay: f32
+) {
     side_line(inout s, to_outer == false, pvx, pvy);
     side_line(inout s, to_outer == false, pvx - ax, pvy - ay);
 }
 
 // `miter_joiner` (no clip): `curr_is_line` as the segment that follows.
 fn miter_join(
-    inout s: Stroker,
+    inout s.{inner, outer, inv_miter_limit, prev_is_line, radius}: Stroker,
     bx_in: f32,
     by_in: f32,
     pvx: f32,
@@ -546,7 +557,7 @@ fn miter_join(
     let mut midx: f32 = 0.0;
     let mut midy: f32 = 0.0;
     let mut mitered = false;
-    if dot_prod == 0.0 && s.inv_miter_limit <= ROOT_2_OVER_2 {
+    if is_zero(dot_prod) && s.inv_miter_limit <= ROOT_2_OVER_2 {
         midx = (bx + ax) * radius;
         midy = (by + ay) * radius;
         mitered = true;
@@ -620,7 +631,25 @@ fn segment_normal(
 }
 
 fn pre_join_to(
-    inout s: Stroker,
+    inout s.{
+        first_nx,
+        first_ny,
+        first_outer_x,
+        first_outer_y,
+        first_unx,
+        first_uny,
+        inner,
+        inv_miter_limit,
+        outer,
+        prev_is_line,
+        radius,
+        prev_unx,
+        prev_uny,
+        prev_x,
+        prev_y,
+        res_scale,
+        segment_count
+    }: Stroker,
     px: f32,
     py: f32,
     curr_is_line: bool,
@@ -663,7 +692,15 @@ fn pre_join_to(
     true
 }
 
-fn post_join_to(inout s: Stroker, px: f32, py: f32, nx: f32, ny: f32, ux: f32, uy: f32) {
+fn post_join_to(
+    inout s.{prev_nx, prev_ny, prev_unx, prev_uny, prev_x, prev_y, segment_count}: Stroker,
+    px: f32,
+    py: f32,
+    nx: f32,
+    ny: f32,
+    ux: f32,
+    uy: f32
+) {
     s.prev_x = px;
     s.prev_y = py;
     s.prev_unx = ux;
@@ -674,10 +711,35 @@ fn post_join_to(inout s: Stroker, px: f32, py: f32, nx: f32, ny: f32, ux: f32, u
 }
 
 fn add_i32(a: i32, b: i32) -> i32 {
-    wrapping_add(a, b)
+    a +% b
 }
 
-fn line_to(inout s: Stroker, px: f32, py: f32) {
+fn line_to(
+    inout s.{
+        first_nx,
+        first_ny,
+        first_outer_x,
+        first_outer_y,
+        first_unx,
+        first_uny,
+        inner,
+        inv_miter_limit,
+        outer,
+        prev_is_line,
+        prev_nx,
+        prev_ny,
+        prev_unx,
+        prev_uny,
+        prev_x,
+        prev_y,
+        radius,
+        res_scale,
+        segment_count,
+        inv_res_scale
+    }: Stroker,
+    px: f32,
+    py: f32
+) {
     let tol = NEARLY_ZERO * s.inv_res_scale;
     if abs(s.prev_x - px) <= tol && abs(s.prev_y - py) <= tol {
         return;
@@ -694,8 +756,8 @@ fn line_to(inout s: Stroker, px: f32, py: f32) {
     post_join_to(inout s, px, py, nx, ny, ux, uy);
 }
 
-fn add_degenerate_line(inout s: Stroker, in c: Qc) {
-    side_line(inout s, s.axis == AXIS_OUTER, c.q.x2, c.q.y2);
+fn add_degenerate_line(inout s.{inner, outer, axis}: Stroker, in c: Qc) {
+    side_line(inout s, same_value(s.axis, AXIS_OUTER), c.q.x2, c.q.y2);
 }
 
 // `quad_perp_ray`: the curve point at t, the perpendicular stroke point and
@@ -712,7 +774,7 @@ struct Ray {
 fn quad_perp_ray(in s: Stroker, in q: Quad, t: f32) -> Ray {
     let tp = eval_quad(in q, t);
     let mut d = eval_quad_tangent(in q, t);
-    if d.x == 0.0 && d.y == 0.0 {
+    if is_zero(d.x) && is_zero(d.y) {
         d = pt(q.x2 - q.x0, q.y2 - q.y0);
     }
     let mut ok = false;
@@ -722,11 +784,14 @@ fn quad_perp_ray(in s: Stroker, in q: Quad, t: f32) -> Ray {
     }
     let onx = tp.x + s.axis * v.y;
     let ony = tp.y - s.axis * v.x;
-    Ray { tpx: tp.x, tpy: tp.y, onx: onx, ony: ony, tgx: onx + v.x, tgy: ony + v.y }
+    Ray { tpx: tp.x, tpy: tp.y, onx, ony, tgx: onx + v.x, tgy: ony + v.y }
 }
 
 // `intersect_ray` for the control point of a quad stroke.
-fn intersect_ray(in s: Stroker, inout c: Qc) -> u64 {
+fn intersect_ray(
+    in s: Stroker,
+    inout c.{opposite, q.x1, q.y1, q.x0, q.x2, q.y0, q.y2, tex, tey, tsx, tsy}: Qc
+) -> u64 {
     let sx = c.q.x0;
     let sy = c.q.y0;
     let ex = c.q.x2;
@@ -736,7 +801,7 @@ fn intersect_ray(in s: Stroker, inout c: Qc) -> u64 {
     let blx = c.tex - ex;
     let bly = c.tey - ey;
     let denom = cross(alx, aly, blx, bly);
-    if denom == 0.0 || finite(denom) == false {
+    if is_zero(denom) || finite(denom) == false {
         c.opposite = dot(alx, aly, blx, bly) < 0.0;
         return RESULT_DEGENERATE;
     }
@@ -808,7 +873,7 @@ fn stroke_close_enough(in s: Stroker, in c: Qc, r0x: f32, r0y: f32, r1x: f32, r1
     RESULT_SPLIT
 }
 
-fn compare_quad_quad(inout s: Stroker, in quad: Quad, inout c: Qc) -> u64 {
+fn compare_quad_quad(in s: Stroker, in quad: Quad, inout c: Qc) -> u64 {
     if c.start_set == false {
         let r = quad_perp_ray(in s, in quad, c.start_t);
         c.q.x0 = r.onx;
@@ -834,9 +899,9 @@ fn compare_quad_quad(inout s: Stroker, in quad: Quad, inout c: Qc) -> u64 {
 }
 
 fn quad_stroke(inout s: Stroker, in quad: Quad, inout c: Qc) -> bool {
-    let result = compare_quad_quad(inout s, in quad, inout c);
+    let result = compare_quad_quad(in s, in quad, inout c);
     if result == RESULT_QUAD {
-        let to_outer = s.axis == AXIS_OUTER;
+        let to_outer = same_value(s.axis, AXIS_OUTER);
         if to_outer {
             path_quad_to(inout s.outer, c.q.x1, c.q.y1, c.q.x2, c.q.y2);
         } else {
@@ -861,7 +926,7 @@ fn quad_stroke(inout s: Stroker, in quad: Quad, inout c: Qc) -> bool {
     if quad_stroke(inout s, in quad, inout half) == false {
         return false;
     }
-    s.depth = wrapping_sub(s.depth, 1);
+    s.depth = s.depth -% 1;
     true
 }
 
@@ -873,7 +938,7 @@ fn stroke_side(inout s: Stroker, in quad: Quad, axis: f32) {
 }
 
 fn quad_to(inout s: Stroker, x1: f32, y1: f32, x2: f32, y2: f32) {
-    let quad = Quad { x0: s.prev_x, y0: s.prev_y, x1: x1, y1: y1, x2: x2, y2: y2 };
+    let quad = Quad { x0: s.prev_x, y0: s.prev_y, x1, y1, x2, y2 };
     let mut rx: f32 = 0.0;
     let mut ry: f32 = 0.0;
     let kind = check_quad_linear(in quad, inout rx, inout ry);
@@ -924,7 +989,7 @@ fn quad_to(inout s: Stroker, x1: f32, y1: f32, x2: f32, y2: f32) {
 
 // `finish_contour(false, ..)` with butt caps: the end cap, the inner side
 // backwards, the start cap.
-fn finish_contour(inout s: Stroker) {
+fn finish_contour(inout s.{inner, outer, segment_count, first_outer_x, first_outer_y}: Stroker) {
     if s.segment_count > 0 {
         let end = last_pt(in s.inner);
         path_line_to(inout s.outer, end.x, end.y);
@@ -941,7 +1006,7 @@ fn stroke_path(in src: RPath, res_scale: f32) -> RPath {
     let mut s = Stroker {
         radius: STROKE_WIDTH * HALF,
         inv_miter_limit: 1.0 / MITER_LIMIT,
-        res_scale: res_scale,
+        res_scale,
         inv_res_scale: 1.0 / (res_scale * RES_SCALE_QUALITY),
         inv_res_scale_sq: 0.0,
         first_nx: 0.0,
@@ -979,21 +1044,21 @@ fn stroke_path(in src: RPath, res_scale: f32) -> RPath {
             s.first_y = at_f32(in src.ys, at);
             s.prev_x = s.first_x;
             s.prev_y = s.first_y;
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         } else if verb == VERB_LINE {
             line_to(inout s, at_f32(in src.xs, at), at_f32(in src.ys, at));
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         } else if verb == VERB_QUAD {
             quad_to(
                 inout s,
                 at_f32(in src.xs, at),
                 at_f32(in src.ys, at),
-                at_f32(in src.xs, wrapping_add(at, 1)),
-                at_f32(in src.ys, wrapping_add(at, 1))
+                at_f32(in src.xs, at +% 1),
+                at_f32(in src.ys, at +% 1)
             );
-            at = wrapping_add(at, 2);
+            at = at +% 2;
         }
-        v = wrapping_add(v, 1);
+        v = v +% 1;
     }
     finish_contour(inout s);
     s.outer

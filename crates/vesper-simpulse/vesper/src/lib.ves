@@ -181,25 +181,19 @@ pub struct Kernel {
 const MAX_U64: u64 = 18446744073709551615;
 
 fn at(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn atb(in s: Slice[bool], i: u64) -> bool {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => false,
-    }
+    s.try_get(i).unwrap_or(false)
 }
 
 fn inc(x: u64) -> u64 {
-    wrapping_add(x, 1)
+    x +% 1
 }
 
 fn dec(x: u64) -> u64 {
-    wrapping_sub(x, 1)
+    x -% 1
 }
 
 // `a % b` for `b > 0`.
@@ -207,28 +201,23 @@ fn rem(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
-    handle Fail[RuntimeError] in {
-        a % b
-    } with {
-        return v => v,
-        raise(e, k) => 0,
-    }
+    a % b
 }
 
 fn ok(value: u64) -> Ret {
-    Ret { code: Code::Ok, value: value }
+    Ret { code: Code::Ok, value }
 }
 
 fn err(code: u64, value: u64) -> Ret {
-    Ret { code: code, value: value }
+    Ret { code, value }
 }
 
 fn ev(kind: u64, task: u64, completion: u64, a: u64, b: u64) -> Ev {
-    Ev { kind: kind, task: task, completion: completion, a: a, b: b, rk: 0, rv: 0 }
+    Ev { kind, task, completion, a, b, rk: 0, rv: 0 }
 }
 
 fn ev_io(kind: u64, task: u64, completion: u64, a: u64, b: u64, rk: u64, rv: u64) -> Ev {
-    Ev { kind: kind, task: task, completion: completion, a: a, b: b, rk: rk, rv: rv }
+    Ev { kind, task, completion, a, b, rk, rv }
 }
 
 // SplitMix64 increment and finalizer multipliers.
@@ -240,8 +229,8 @@ enum SplitMix: u64 {
 
 fn random(seedv: u64) -> u64 {
     let mut z = seedv;
-    z = wrapping_mul(z ^ (z >> 30), SplitMix::Mul1);
-    z = wrapping_mul(z ^ (z >> 27), SplitMix::Mul2);
+    z = (z ^ (z >> 30)) *% SplitMix::Mul1;
+    z = (z ^ (z >> 27)) *% SplitMix::Mul2;
     z ^ (z >> 31)
 }
 
@@ -249,7 +238,7 @@ fn random(seedv: u64) -> u64 {
 // Fenwick trees of 0/1 counts, 1-based (`t[0]` is unused).
 
 fn low_bit(i: u64) -> u64 {
-    i & wrapping_sub(0, i)
+    i & (0 -% i)
 }
 
 fn fen_new() -> ChunkSeq[u64] {
@@ -266,8 +255,8 @@ fn fen_prefix(in t: Slice[u64], pos: u64) -> u64 {
         if i == 0 {
             break sum;
         }
-        sum = wrapping_add(sum, at(in t, i));
-        i = wrapping_sub(i, low_bit(i));
+        sum = sum +% at(in t, i);
+        i = i -% low_bit(i);
     }
 }
 
@@ -280,20 +269,17 @@ fn fen_add(inout t: ChunkSeq[u64], pos: u64, d: u64) {
             break;
         }
         let v = at(in t.as_slice(), i);
-        t.try_set(i, wrapping_add(v, d));
-        i = wrapping_add(i, low_bit(i));
+        t.try_set(i, v +% d);
+        i = i +% low_bit(i);
     }
 }
 
 // Append a position holding `v`.
 fn fen_push(inout t: ChunkSeq[u64], v: u64) {
     let i = t.len();
-    let below = wrapping_sub(i, low_bit(i));
-    let covered = wrapping_sub(
-        fen_prefix(in t.as_slice(), dec(i)),
-        fen_prefix(in t.as_slice(), below)
-    );
-    t.push(wrapping_add(v, covered));
+    let below = i -% low_bit(i);
+    let covered = fen_prefix(in t.as_slice(), dec(i)) -% fen_prefix(in t.as_slice(), below);
+    t.push(v +% covered);
 }
 
 // The position of the one of rank `rank` (0 is the first), for
@@ -305,7 +291,7 @@ fn fen_select(in t: Slice[u64], rank: u64) -> u64 {
         if step > (n >> 1) {
             break;
         }
-        step = wrapping_add(step, step);
+        step = step +% step;
     }
     let mut pos: u64 = 0;
     let mut rest = rank;
@@ -313,12 +299,12 @@ fn fen_select(in t: Slice[u64], rank: u64) -> u64 {
         if step == 0 {
             break;
         }
-        let next = wrapping_add(pos, step);
+        let next = pos +% step;
         if next <= n {
             let v = at(in t, next);
             if v <= rest {
                 pos = next;
-                rest = wrapping_sub(rest, v);
+                rest = rest -% v;
             }
         }
         step = step >> 1;
@@ -336,9 +322,9 @@ fn empty_kernel(seed: u64, replay: bool, sink expected: ChunkSeq[Ev]) -> Kernel 
         running: 0,
         finished_n: 0,
         pending_n: 0,
-        replay: replay,
+        replay,
         cursor: 0,
-        expected: expected,
+        expected,
         r#out: ChunkSeq::new[Ev](),
         batch: ChunkSeq::new[Ev](),
         mismatch: ev(EvKind::Spawn, 0, 0, 0, 0),
@@ -417,7 +403,7 @@ impl Kernel {
 
     // The batch matches the journal from the cursor on (always true while
     // recording); on a mismatch, the index and the event are kept.
-    fn batch_fault(inout self) -> Ret {
+    fn batch_fault(inout self.{mismatch, batch, cursor, expected, replay}) -> Ret {
         if !self.replay {
             return ok(0);
         }
@@ -427,7 +413,7 @@ impl Kernel {
             if i >= n {
                 break ok(0);
             }
-            let index = wrapping_add(self.cursor, i);
+            let index = self.cursor +% i;
             let actual = match self.batch.try_get(i) {
                 Option::Some(e) => e,
                 Option::None => ev(EvKind::Spawn, 0, 0, 0, 0),
@@ -449,21 +435,21 @@ impl Kernel {
 // Updates.
 
 impl Kernel {
-    fn begin(inout self) {
+    fn begin(inout self.{batch, r#out}) {
         self.r#out.clear();
         self.batch.clear();
     }
 
-    fn one(inout self, e: Ev) {
+    fn one(inout self.{batch}, e: Ev) {
         self.batch.clear();
         self.batch.push(e);
     }
 
     // Commit the checked batch.
-    fn commit(inout self) {
+    fn commit(inout self.{cursor, r#out, batch, replay}) {
         let n = self.batch.len();
         if self.replay {
-            self.cursor = wrapping_add(self.cursor, n);
+            self.cursor = self.cursor +% n;
         } else {
             for i in 0..n {
                 match self.batch.try_get(i) {
@@ -474,7 +460,21 @@ impl Kernel {
         }
     }
 
-    fn set_state(inout self, task: u64, to: u64) {
+    fn set_state(
+        inout self.{
+            cand_total,
+            f_cand,
+            f_ready,
+            finished_n,
+            in_cand,
+            in_ready,
+            ready_total,
+            t_seen,
+            t_state
+        },
+        task: u64,
+        to: u64
+    ) {
         let i = dec(task);
         self.mark(task, to == State::Ready);
         if to == State::Finished {
@@ -485,26 +485,32 @@ impl Kernel {
 
     // Make `task` runnable or not in the dispatch trees; it is a candidate
     // when runnable and not yet dispatched this round.
-    fn mark(inout self, task: u64, ready: bool) {
+    fn mark(
+        inout self.{cand_total, f_cand, f_ready, in_cand, in_ready, ready_total, t_seen},
+        task: u64,
+        ready: bool
+    ) {
         let i = dec(task);
         if ready != atb(in self.in_ready.as_slice(), i) {
             self.in_ready.try_set(i, ready);
             let d = if ready { 1 } else { MAX_U64 };
             fen_add(inout self.f_ready, task, d);
-            self.ready_total = wrapping_add(self.ready_total, d);
+            self.ready_total = self.ready_total +% d;
         }
         let cand = ready && !atb(in self.t_seen.as_slice(), i);
         if cand != atb(in self.in_cand.as_slice(), i) {
             self.in_cand.try_set(i, cand);
             let d = if cand { 1 } else { MAX_U64 };
             fen_add(inout self.f_cand, task, d);
-            self.cand_total = wrapping_add(self.cand_total, d);
+            self.cand_total = self.cand_total +% d;
         }
     }
 
     // A new round: no task has been dispatched in it. Every runnable task
     // was dispatched in the last one, so only those need a look.
-    fn new_round(inout self) {
+    fn new_round(
+        inout self.{cand_total, f_cand, f_ready, in_cand, in_ready, ready_total, seen_list, t_seen}
+    ) {
         let n = self.seen_list.len();
         for j in 0..n {
             let task = at(in self.seen_list.as_slice(), j);
@@ -517,7 +523,19 @@ impl Kernel {
     }
 
     // Undo the tentative wake-ups of a rejected dispatch.
-    fn unwake_due(inout self) {
+    fn unwake_due(
+        inout self.{
+            cand_total,
+            f_cand,
+            f_ready,
+            in_cand,
+            in_ready,
+            ready_total,
+            t_seen,
+            due,
+            p_task
+        }
+    ) {
         let n = self.due.len();
         for i in 0..n {
             let c = at(in self.due.as_slice(), i);
@@ -526,7 +544,14 @@ impl Kernel {
         }
     }
 
-    fn set_wake(inout self, task: u64, wake: u64, completion: u64, rk: u64, rv: u64) {
+    fn set_wake(
+        inout self.{t_wake, t_wake_completion, t_wake_rk, t_wake_rv},
+        task: u64,
+        wake: u64,
+        completion: u64,
+        rk: u64,
+        rv: u64
+    ) {
         let i = dec(task);
         self.t_wake.try_set(i, wake);
         self.t_wake_completion.try_set(i, completion);
@@ -534,7 +559,7 @@ impl Kernel {
         self.t_wake_rv.try_set(i, rv);
     }
 
-    fn heap_swap(inout self, a: u64, b: u64) {
+    fn heap_swap(inout self.{h_completion, h_time}, a: u64, b: u64) {
         let ta = at(in self.h_time.as_slice(), a);
         let ca = at(in self.h_completion.as_slice(), a);
         let tb = at(in self.h_time.as_slice(), b);
@@ -577,7 +602,7 @@ impl Kernel {
         self.h_completion.truncate(last);
         let mut i: u64 = 0;
         loop {
-            let l = inc(wrapping_add(i, i));
+            let l = inc(i +% i);
             if l >= last {
                 break;
             }
@@ -597,7 +622,7 @@ impl Kernel {
     // Drop stale entries at the top; the earliest live deadline, if any.
     fn heap_top(inout self) -> Option[u64] {
         loop {
-            if self.h_time.len() == 0 {
+            if self.h_time.is_empty() {
                 break Option::None;
             }
             let c = at(in self.h_completion.as_slice(), 0);
@@ -734,7 +759,7 @@ pub fn kernel_is_complete(in k: Kernel) -> bool {
 // Journal events not yet consumed by a replay (0 while recording).
 pub fn kernel_unconsumed(in k: Kernel) -> u64 {
     if k.replay {
-        wrapping_sub(k.expected.len(), k.cursor)
+        k.expected.len() -% k.cursor
     } else {
         0
     }
@@ -745,7 +770,33 @@ pub fn kernel_mismatch(in k: Kernel) -> Ev {
     k.mismatch
 }
 
-pub fn kernel_spawn(inout k: Kernel) -> Ret {
+pub fn kernel_spawn(
+    inout k.{
+        batch,
+        cand_total,
+        cursor,
+        expected,
+        f_cand,
+        f_ready,
+        in_cand,
+        in_ready,
+        mismatch,
+        next_task,
+        r#out,
+        ready_total,
+        replay,
+        t_cancel,
+        t_completion,
+        t_deadline,
+        t_seen,
+        t_state,
+        t_wake,
+        t_wake_completion,
+        t_wake_rk,
+        t_wake_rv,
+        now
+    }: Kernel
+) -> Ret {
     k.begin();
     let task = k.next_task;
     if task == MAX_U64 {
@@ -816,7 +867,7 @@ pub fn kernel_finish(inout k: Kernel, task: u64, own: bool) -> Ret {
 
 pub fn kernel_sleep(inout k: Kernel, task: u64, own: bool, duration_ns: u64) -> Ret {
     k.begin();
-    let deadline = wrapping_add(k.now, duration_ns);
+    let deadline = k.now +% duration_ns;
     if deadline < k.now {
         return err(Code::ClockOverflow, 0);
     }
@@ -837,7 +888,7 @@ pub fn kernel_schedule_io(
     rv: u64
 ) -> Ret {
     k.begin();
-    let deadline = wrapping_add(k.now, delay_ns);
+    let deadline = k.now +% delay_ns;
     if deadline < k.now {
         return err(Code::ClockOverflow, 0);
     }
@@ -968,10 +1019,10 @@ pub fn kernel_next_task(inout k: Kernel) -> Next {
     let mut rng = k.rng;
     let mut selected: u64 = 0;
     if count > 0 {
-        let threshold = rem(wrapping_sub(0, count), count);
+        let threshold = rem(0 -% count, count);
         let mut index: u64 = 0;
         loop {
-            rng = wrapping_add(rng, SplitMix::Gamma);
+            rng = rng +% SplitMix::Gamma;
             let value = random(rng);
             if value >= threshold {
                 index = rem(value, count);
@@ -1070,16 +1121,16 @@ pub struct Workers {
 }
 
 fn empty_pick(worker: u64) -> Dispatch {
-    Dispatch { task: 0, worker: worker, victim: worker, stolen: 0, pinned: false }
+    Dispatch { task: 0, worker, victim: worker, stolen: 0, pinned: false }
 }
 
 fn local_queue(worker: u64) -> u64 {
-    inc(wrapping_mul(worker, QUEUES_PER_WORKER))
+    inc(worker *% QUEUES_PER_WORKER)
 }
 
 pub fn workers_new(seed: u64, count: u64) -> Workers {
     let mut w = Workers {
-        chooser: wrapping_add(seed, SplitMix::Gamma),
+        chooser: seed +% SplitMix::Gamma,
         streams: ChunkSeq::new[u64](),
         ticks: ChunkSeq::new[u64](),
         streak: ChunkSeq::new[u64](),
@@ -1095,8 +1146,8 @@ pub fn workers_new(seed: u64, count: u64) -> Workers {
     w.parked.push(0);
     let n = if count > MAX_WORKERS { 0 } else { count };
     for i in 0..n {
-        let stream = seed ^ wrapping_mul(inc(i), STREAM_MIX);
-        w.streams.push(wrapping_add(stream, SplitMix::Gamma));
+        let stream = seed ^ (inc(i) *% STREAM_MIX);
+        w.streams.push(stream +% SplitMix::Gamma);
         w.ticks.push(0);
         w.streak.push(0);
         w.lifo.push(0);
@@ -1109,7 +1160,7 @@ pub fn workers_new(seed: u64, count: u64) -> Workers {
     w
 }
 
-fn enqueue(inout w: Workers, q: u64, task: u64) {
+fn enqueue(inout w.{heads, links, sizes, tails}: Workers, q: u64, task: u64) {
     let tail = at(in w.tails.as_slice(), q);
     if tail == 0 {
         w.heads.try_set(q, task);
@@ -1121,7 +1172,7 @@ fn enqueue(inout w: Workers, q: u64, task: u64) {
     w.sizes.try_set(q, inc(size));
 }
 
-fn dequeue(inout w: Workers, q: u64) -> u64 {
+fn dequeue(inout w.{heads, links, sizes, tails}: Workers, q: u64) -> u64 {
     let task = at(in w.heads.as_slice(), q);
     if task != 0 {
         let next = at(in w.links.as_slice(), task);
@@ -1136,8 +1187,8 @@ fn dequeue(inout w: Workers, q: u64) -> u64 {
     task
 }
 
-pub fn workers_inject(inout w: Workers) -> u64 {
-    if w.streams.len() == 0 {
+pub fn workers_inject(inout w.{heads, links, parked, sizes, tails, streams}: Workers) -> u64 {
+    if w.streams.is_empty() {
         return 0;
     }
     let id = w.links.len();
@@ -1147,7 +1198,12 @@ pub fn workers_inject(inout w: Workers) -> u64 {
     id
 }
 
-pub fn workers_spawn(inout w: Workers, worker: u64, pinned: bool, use_slot: bool) -> u64 {
+pub fn workers_spawn(
+    inout w.{heads, lifo, links, parked, sizes, tails, streams}: Workers,
+    worker: u64,
+    pinned: bool,
+    use_slot: bool
+) -> u64 {
     if worker >= w.streams.len() {
         return 0;
     }
@@ -1169,7 +1225,7 @@ pub fn workers_spawn(inout w: Workers, worker: u64, pinned: bool, use_slot: bool
     id
 }
 
-pub fn workers_park(inout w: Workers) -> bool {
+pub fn workers_park(inout w.{current, parked}: Workers) -> bool {
     let job = w.current;
     if job.task == 0 {
         return false;
@@ -1184,7 +1240,7 @@ pub fn workers_park(inout w: Workers) -> bool {
     true
 }
 
-pub fn workers_wake(inout w: Workers, task: u64) -> bool {
+pub fn workers_wake(inout w.{heads, links, parked, sizes, tails}: Workers, task: u64) -> bool {
     if task >= w.parked.len() {
         return false;
     }
@@ -1197,7 +1253,10 @@ pub fn workers_wake(inout w: Workers, task: u64) -> bool {
     true
 }
 
-pub fn workers_retire(inout w: Workers, runnable: bool) -> bool {
+pub fn workers_retire(
+    inout w.{current, heads, links, sizes, tails}: Workers,
+    runnable: bool
+) -> bool {
     let job = w.current;
     if job.task == 0 {
         return false;
@@ -1210,14 +1269,14 @@ pub fn workers_retire(inout w: Workers, runnable: bool) -> bool {
     true
 }
 
-fn steal(inout w: Workers, me: u64) -> Dispatch {
+fn steal(inout w.{heads, links, sizes, streams, tails}: Workers, me: u64) -> Dispatch {
     let n = w.streams.len();
     if n > 1 {
-        let state = wrapping_add(at(in w.streams.as_slice(), me), SplitMix::Gamma);
+        let state = at(in w.streams.as_slice(), me) +% SplitMix::Gamma;
         w.streams.try_set(me, state);
         let start = rem(random(state), n);
         for k in 0..n {
-            let victim = rem(wrapping_add(start, k), n);
+            let victim = rem(start +% k, n);
             let q = local_queue(victim);
             let size = at(in w.sizes.as_slice(), q);
             if victim != me && size > 0 {
@@ -1232,20 +1291,17 @@ fn steal(inout w: Workers, me: u64) -> Dispatch {
                     let extra = dequeue(inout w, q);
                     enqueue(inout w, local_queue(me), extra);
                 }
-                return Dispatch {
-                    task: first,
-                    worker: me,
-                    victim: victim,
-                    stolen: count,
-                    pinned: false
-                };
+                return Dispatch { task: first, worker: me, victim, stolen: count, pinned: false };
             }
         }
     }
     empty_pick(me)
 }
 
-fn pick(inout w: Workers, me: u64) -> Dispatch {
+fn pick(
+    inout w.{heads, lifo, links, sizes, streak, streams, tails, ticks}: Workers,
+    me: u64
+) -> Dispatch {
     let tick = inc(at(in w.ticks.as_slice(), me));
     w.ticks.try_set(me, tick);
     let mut job = empty_pick(me);
@@ -1290,11 +1346,13 @@ fn pick(inout w: Workers, me: u64) -> Dispatch {
 
 // One seeded worker attempt, including idle picks. A successful dispatch
 // must be retired before the next attempt.
-pub fn workers_next(inout w: Workers) -> Dispatch {
-    if w.current.task != 0 || w.streams.len() == 0 {
+pub fn workers_next(
+    inout w.{chooser, current, heads, lifo, links, sizes, streak, streams, tails, ticks}: Workers
+) -> Dispatch {
+    if w.current.task != 0 || w.streams.is_empty() {
         return empty_pick(0);
     }
-    w.chooser = wrapping_add(w.chooser, SplitMix::Gamma);
+    w.chooser = w.chooser +% SplitMix::Gamma;
     let me = rem(random(w.chooser), w.streams.len());
     let job = pick(inout w, me);
     w.current = job;

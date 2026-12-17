@@ -76,7 +76,7 @@ use @vesper/driver::cli::cli_help;
 use @vesper/cli-commands::tool::{measure_tee};
 use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
 use @vesper/exe-builder::object::{
-    BuildStats, LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, build_stats,
+    BuildStats, Built, LINK_SUFFIX, OBJECT_BUILT, OBJECT_FAILED, STEP_IO, beside, build_stats,
     object_from_request_with_origin, park_request_optimized, parked_text
 };
 use @vesper-std/env::{current_exe_bytes, os_name, var_bytes};
@@ -86,6 +86,8 @@ use @vesper/msvc::{
 };
 use self::single::{package_new, package_new_lib, package_remove};
 use self::wasm::{build_wasm_package};
+use @vesper/stage2-native::{entry_object, hosted_target};
+use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
 use @vesper-std/fs::{
     IoError, arch_name, create_new, error_text, is_file_path, metadata_path, read_path, remove_file,
     stderr_accepts_ansi, write_path, write_stderr, write_stdout
@@ -96,7 +98,7 @@ use @vesper-std/terminal::{
 };
 use @vesper-std/process::{
     ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
-    stderr_stream, stdio, stdout_stream, success, wait
+    stderr_stream, stdio, stdout_stream, success
 };
 use self::root_directives::{root_directives};
 use self::bridge_inspect::{inspect_archive};
@@ -157,7 +159,7 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
     let mode = resolve_ui_mode(
         in cli.as_slice(),
         in configured.as_slice(),
-        no_color.len() != 0,
+        !no_color.is_empty(),
         in term.as_slice(),
         tty,
         o.json
@@ -178,11 +180,11 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
         }
     };
     BuildUi {
-        mode: mode,
+        mode,
         depth: color_depth(in term.as_slice(), in colorterm.as_slice(), tty),
         dawn: eq(in theme.as_slice(), in DAWN)
             || (tty && light_background(in background.as_slice())),
-        columns: columns,
+        columns,
         hud: new_hud(),
     }
 }
@@ -231,12 +233,12 @@ pub fn build_metric(
     }
 }
 
-pub fn park_build_frame(inout ui: BuildUi) {
+pub fn park_build_frame(inout ui.{hud.rows}: BuildUi) {
     park_hud(inout ui.hud);
 }
 
 // Join the redraw before the caller can report an error or spawn a linker.
-fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal], Ffi[CodegenProgress]] {
+fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal]] {
     if let UiMode::VizLive = ui.mode {
         let mut packet: ChunkSeq[u8] = ChunkSeq::new[u8]();
         render_codegen_frames(inout ui.hud, ui.depth, ui.dawn, inout packet);
@@ -248,9 +250,9 @@ fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal], Ffi[
 }
 
 fn end_codegen_progress(
-    inout ui: BuildUi,
+    inout ui.{columns, hud.rows}: BuildUi,
     started: bool
-) eff [Ffi[StdTerminal], Ffi[CodegenProgress]] {
+) eff [Ffi[StdTerminal]] {
     if started {
         let cursor = stop_progress();
         if cursor != 0 {
@@ -295,7 +297,7 @@ pub fn build_function_diagnostic(
         Option::None => return false,
     };
     let report = report_function_failure(in text.as_str(), in file, in origin, in message, dawn);
-    if report.len() == 0 {
+    if report.is_empty() {
         return false;
     }
     park_build_frame(inout ui);
@@ -323,7 +325,7 @@ fn build_codegen_metrics(
 }
 
 fn build_bridge_metrics(inout ui: BuildUi, in plan: Slice[u8]) eff [Ffi[StdFs], Ffi[StdTerminal]] {
-    if !build_enabled(in ui) || plan.len() == 0 {
+    if !build_enabled(in ui) || plan.is_empty() {
         return;
     }
     let mut at = 0;
@@ -335,11 +337,11 @@ fn build_bridge_metrics(inout ui: BuildUi, in plan: Slice[u8]) eff [Ffi[StdFs], 
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_LIB) {
-            libraries = wrapping_add(libraries, 1);
+            libraries = libraries +% 1;
         } else if starts_with(in line, in PLAN_OBJECT) {
-            objects = wrapping_add(objects, 1);
+            objects = objects +% 1;
         }
     }
     let event = Event::BuildVizLink;
@@ -587,7 +589,7 @@ fn not_yet_str(in what: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 }
 
 // The host's triple, or empty for a host with no native target.
-pub fn host_triple() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+pub fn host_triple() -> ChunkSeq[u8] {
     let arch = arch_name();
     let os = os_name();
     host_triple_of(in os.as_bytes(), in arch.as_bytes())
@@ -685,9 +687,9 @@ fn ends_with(in s: Slice[u8], in suffix: Str) -> bool {
     if s.len() < p.len() {
         return false;
     }
-    let at = wrapping_sub(s.len(), p.len());
+    let at = s.len() -% p.len();
     for i in 0..p.len() {
-        if byte_of(in s, wrapping_add(at, i)) != byte_of(in p, i) {
+        if byte_of(in s, at +% i) != byte_of(in p, i) {
             return false;
         }
     }
@@ -701,7 +703,7 @@ fn line_end(in plan: Slice[u8], at: u64) -> u64 {
         if i >= plan.len() || byte_of(in plan, i) == NEWLINE_BYTE {
             return i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -744,7 +746,7 @@ fn is_pulse_session(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if eq(in line, in PLAN_PULSE_SESSION) {
             return true;
         }
@@ -760,8 +762,8 @@ fn has_vsys_plan(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
-        if line.len() != 0 && !eq(in line, in PLAN_PULSE_SESSION) {
+        at = end +% 1;
+        if !line.is_empty() && !eq(in line, in PLAN_PULSE_SESSION) {
             return true;
         }
     }
@@ -770,7 +772,7 @@ fn has_vsys_plan(in plan: Slice[u8]) -> bool {
 
 fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     if let Option::Some(env_path) = var_bytes(in PULSE_RUNTIME_ENV) {
-        if env_path.len() != 0 {
+        if !env_path.is_empty() {
             return env_path;
         }
     }
@@ -789,7 +791,7 @@ fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     for i in 0..exe.len() {
         let b = exe.try_get(i).unwrap_or(0);
         if b == SLASH_BYTE || (windows_host && b == BACKSLASH_BYTE) {
-            dir_end = wrapping_add(i, 1);
+            dir_end = i +% 1;
         }
     }
     let mut r#out = ChunkSeq::new[u8]();
@@ -809,17 +811,17 @@ fn missing_pulse_runtime_error(in runtime: Slice[u8]) -> u64 eff [Ffi[StdFs], Fa
 }
 
 fn contains_bytes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
-    if needle.len() == 0 {
+    if needle.is_empty() {
         return true;
     }
     if haystack.len() < needle.len() {
         return false;
     }
-    let limit = wrapping_add(wrapping_sub(haystack.len(), needle.len()), 1);
+    let limit = haystack.len() -% needle.len() +% 1;
     for i in 0..limit {
         let mut matched = true;
         for j in 0..needle.len() {
-            if byte_of(in haystack, wrapping_add(i, j)) != byte_of(in needle, j) {
+            if byte_of(in haystack, i +% j) != byte_of(in needle, j) {
                 matched = false;
                 break;
             }
@@ -842,7 +844,7 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
         ""
     };
     let mut m = ChunkSeq::new[u8]();
-    if sym.len() != 0 {
+    if !sym.is_empty() {
         m.extend(in PULSE_MISSING_SYM_PREFIX.as_bytes());
         m.extend(in sym.as_bytes());
         m.extend(in PULSE_MISSING_SYM_SEP.as_bytes());
@@ -885,7 +887,7 @@ fn link_pulse_session(
             return pulse_link_error(in text.as_slice());
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let diag = child_stderr(in child);
     release(sink child);
     match waited {
@@ -913,9 +915,9 @@ fn link_pulse_session_windows(
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let mut program = windows_linker(in linker, windows_host);
     let lib_set = has_lib_env();
-    let need_msvc = windows_host && (!lib_set || program.len() == 0);
+    let need_msvc = windows_host && (!lib_set || program.is_empty());
     let tools = find_msvc_if(need_msvc);
-    if program.len() == 0 {
+    if program.is_empty() {
         if tools.found {
             program.extend(in tools.link.as_slice());
         } else {
@@ -927,15 +929,17 @@ fn link_pulse_session_windows(
     let all = arguments.as_slice();
     let mut command: ProcCommand = command_path(in program.as_slice());
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(all.len(), 1) {
+    for i in 0..(all.len() +% 1) {
         if i == all.len() || byte_of(in all, i) == NUL {
             arg_bytes(inout command, in all[start..i]);
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
-    if tools.found && !lib_set {
-        apply_library_environment(inout command, in tools);
-    }
+    let mut command = if tools.found && !lib_set {
+        apply_library_environment(sink command, in tools)
+    } else {
+        command
+    };
     arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
     arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
     arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
@@ -958,7 +962,7 @@ fn link_pulse_session_windows(
             return pulse_link_error(in text.as_slice());
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let diag = child_stderr(in child);
     release(sink child);
     match waited {
@@ -983,11 +987,11 @@ fn trimmed_len(in text: Slice[u8]) -> u64 {
         if n == 0 {
             break;
         }
-        let b = byte_of(in text, wrapping_sub(n, 1));
+        let b = byte_of(in text, n -% 1);
         if b != NEWLINE_BYTE && b != SPACE_BYTE && b != RETURN_BYTE && b != TAB_BYTE {
             break;
         }
-        n = wrapping_sub(n, 1);
+        n = n -% 1;
     }
     n
 }
@@ -1019,7 +1023,7 @@ fn run_package_assembler(
         Result::Ok(child) => child,
         Result::Err(e) => return (assembler_not_invoked(in assembler, e), path, false),
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let diagnostics = child_stderr(in child);
     release(sink child);
     match waited {
@@ -1051,7 +1055,7 @@ fn masm_package_object(
     let path = package_object_path(in object, index);
     let mut assembler: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut llvm_ml = false;
-    if tools.found && tools.bin.len() != 0 {
+    if tools.found && !tools.bin.is_empty() {
         let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
         candidate.extend(in tools.bin.as_slice());
         candidate.extend(in MSVC_ML64.as_bytes());
@@ -1059,7 +1063,7 @@ fn masm_package_object(
             assembler.extend(in candidate.as_slice());
         }
     }
-    if assembler.len() == 0 {
+    if assembler.is_empty() {
         assembler.extend(in LLVM_ML.as_bytes());
         llvm_ml = true;
     }
@@ -1090,7 +1094,7 @@ fn package_object(
     }
     path = package_object_path(in object, index);
     let mut command: ProcCommand = command_path(in linker);
-    if target_flag.len() != 0 {
+    if !target_flag.is_empty() {
         arg_bytes(inout command, in target_flag);
     }
     if ends_with(in file, in C_SOURCE_SUFFIX) {
@@ -1123,9 +1127,11 @@ fn package_object_cl(
     out_flag.extend(in path.as_slice());
     arg_bytes(inout command, in out_flag.as_slice());
     arg_bytes(inout command, in file);
-    if apply_environment {
-        apply_compile_environment(inout command, in tools);
-    }
+    let command = if apply_environment {
+        apply_compile_environment(sink command, in tools)
+    } else {
+        command
+    };
     run_package_assembler(sink command, in compiler, in file, sink path)
 }
 
@@ -1186,8 +1192,8 @@ fn find_in_link_search(
             Option::Some(dir) => {
                 let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 candidate.extend(in dir.as_slice());
-                if dir.len() != 0 {
-                    let last = byte_of(in dir.as_slice(), wrapping_sub(dir.len(), 1));
+                if !dir.is_empty() {
+                    let last = byte_of(in dir.as_slice(), dir.len() -% 1);
                     if last != SLASH_BYTE && last != BACKSLASH_BYTE {
                         candidate.push(SLASH_BYTE);
                     }
@@ -1222,24 +1228,24 @@ fn static_input(in plan: Slice[u8], in name: Slice[u8]) -> bool {
     let mut at: u64 = 0;
     let mut found = false;
     let start = PLAN_LIB.len();
-    let stop = wrapping_add(start, name.len());
+    let stop = start +% name.len();
     loop {
         if at >= plan.len() {
             return found;
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        if line.len() == wrapping_add(stop, PLAN_MODE_BYTES)
+        if line.len() == (stop +% PLAN_MODE_BYTES)
             && starts_with(in line, in PLAN_LIB)
             && line[start..stop].eq(in name)
             && byte_of(in line, stop) == SPACE_BYTE
         {
-            if byte_of(in line, wrapping_add(stop, 1)) != PLAN_STATIC {
+            if byte_of(in line, stop +% 1) != PLAN_STATIC {
                 return false;
             }
             found = true;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
 }
 
@@ -1261,9 +1267,9 @@ fn bridge_inputs(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_GATE) {
-            if source.len() == 0 {
+            if source.is_empty() {
                 source.extend(in include_str("data/bridge_linux.c").as_bytes());
             }
             let start = PLAN_GATE.len();
@@ -1278,7 +1284,7 @@ fn bridge_inputs(
                 if byte_of(in line, space) == SPACE_BYTE {
                     break;
                 }
-                space = wrapping_add(space, 1);
+                space = space +% 1;
             }
             let mut name = ChunkSeq::new[u8]();
             let start = PLAN_PIN.len();
@@ -1293,7 +1299,7 @@ fn bridge_inputs(
                 Option::Some(path) => path,
                 Option::None => return false,
             };
-            let pin = line[wrapping_add(space, 1)..line.len()];
+            let pin = line[(space +% 1)..line.len()];
             let bytes = handle Fail[IoError] in {
                 read_path(in path.as_slice())
             } with {
@@ -1317,10 +1323,10 @@ fn bridge_inputs(
             }
             compiled.push(sink frozen);
             pins.push(sink name);
-            verified = wrapping_add(verified, 1);
+            verified = verified +% 1;
         }
     }
-    if source.len() == 0 {
+    if source.is_empty() {
         return verified == 0;
     }
     let gate = beside(in object, in BRIDGE_SUFFIX);
@@ -1356,7 +1362,7 @@ fn link(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if !starts_with(in line, in PLAN_OBJECT) {
             continue;
         }
@@ -1369,14 +1375,14 @@ fn link(
         } else {
             package_object(in linker, in object, in file, in NO_TARGET_FLAG.as_bytes(), index)
         };
-        index = wrapping_add(index, 1);
+        index = index +% 1;
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
             copy.extend(in made.as_slice());
             compiled.push(sink copy);
         }
         if status != EXIT_OK {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return status;
         }
         package_objects.push(sink made);
@@ -1384,17 +1390,17 @@ fn link(
     let mut pins = ChunkSeq::new[ChunkSeq[u8]]();
     let pin_start = compiled.len();
     if !bridge_inputs(in object, in plan, in o, inout compiled, inout pins) {
-        remove_all(in compiled);
+        remove_all(in compiled.as_slice());
         return error(in PIN_FAILED.as_bytes());
     }
     let mut command: ProcCommand = command_path(in linker);
     arg_bytes(inout command, in object);
-    let gate_index = wrapping_add(pin_start, pins.len());
+    let gate_index = pin_start +% pins.len();
     if let Option::Some(gate) = compiled.try_get(gate_index) {
         arg_bytes(inout command, in gate.as_slice());
         arg_bytes(inout command, in BRIDGE_WRAP.as_bytes());
         arg_bytes(inout command, in BRIDGE_SCRIPT_FLAG.as_bytes());
-        if let Option::Some(layout) = compiled.try_get(wrapping_add(gate_index, 1)) {
+        if let Option::Some(layout) = compiled.try_get(gate_index +% 1) {
             arg_bytes(inout command, in layout.as_slice());
         }
     }
@@ -1427,20 +1433,20 @@ fn link(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
-        if !starts_with(in line, in PLAN_LIB) || line.len() <= wrapping_add(PLAN_LIB.len(), 1) {
+        at = end +% 1;
+        if !starts_with(in line, in PLAN_LIB) || line.len() <= (PLAN_LIB.len() +% 1) {
             continue;
         }
         libraries = true;
         // `lib <name> <s|d>`: the mode is the last byte after a space.
         let name_at = PLAN_LIB.len();
-        let name = line[name_at..wrapping_sub(line.len(), PLAN_MODE_BYTES)];
-        let statically = byte_of(in line, wrapping_sub(line.len(), 1)) == PLAN_STATIC;
+        let name = line[name_at..line.len() -% PLAN_MODE_BYTES];
+        let statically = byte_of(in line, line.len() -% 1) == PLAN_STATIC;
         let mut pinned = false;
         for i in 0..pins.len() {
             if let Option::Some(key) = pins.try_get(i) {
                 if name.eq(in key.as_slice()) {
-                    if let Option::Some(path) = compiled.try_get(wrapping_add(pin_start, i)) {
+                    if let Option::Some(path) = compiled.try_get(pin_start +% i) {
                         arg_bytes(inout command, in path.as_slice());
                         pinned = true;
                     }
@@ -1482,13 +1488,13 @@ fn link(
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return not_invoked(in linker, e);
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     release(sink child);
-    remove_all(in compiled);
+    remove_all(in compiled.as_slice());
     match waited {
         Result::Ok(status) => {
             if success(status) {
@@ -1510,7 +1516,7 @@ fn plan_has_c_source(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in C_SOURCE_SUFFIX) {
             return true;
         }
@@ -1526,7 +1532,7 @@ fn plan_has_masm(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in MASM_SUFFIX) {
             return true;
         }
@@ -1613,9 +1619,9 @@ fn link_windows(
     } else {
         ChunkSeq::new[u8]()
     };
-    let c_without_clang = windows_host && plan_has_c_source(in plan) && clang.len() == 0;
+    let c_without_clang = windows_host && plan_has_c_source(in plan) && clang.is_empty();
     let need_msvc = windows_host
-        && (!lib_set || program.len() == 0 || plan_has_masm(in plan) || c_without_clang);
+        && (!lib_set || program.is_empty() || plan_has_masm(in plan) || c_without_clang);
     let tools = find_msvc_if(need_msvc);
     let use_cl = c_without_clang && (tools.found || lib_set);
     let cl_program = if tools.found {
@@ -1625,7 +1631,7 @@ fn link_windows(
     } else {
         str_bytes(in MSVC_COMPILER)
     };
-    if program.len() == 0 {
+    if program.is_empty() {
         if tools.found {
             program.extend(in tools.link.as_slice());
         } else {
@@ -1646,7 +1652,7 @@ fn link_windows(
         }
         let plan_end = line_end(in plan, plan_at);
         let plan_line = plan[plan_at..plan_end];
-        plan_at = wrapping_add(plan_end, 1);
+        plan_at = plan_end +% 1;
         if !starts_with(in plan_line, in PLAN_OBJECT) {
             continue;
         }
@@ -1673,29 +1679,31 @@ fn link_windows(
                 index
             )
         };
-        index = wrapping_add(index, 1);
+        index = index +% 1;
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
             copy.extend(in made.as_slice());
             compiled.push(sink copy);
         }
         if status != EXIT_OK {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return status;
         }
         package_objects.push(sink made);
     }
     let mut command: ProcCommand = command_path(in program.as_slice());
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(all.len(), 1) {
+    for i in 0..(all.len() +% 1) {
         if i == all.len() || byte_of(in all, i) == NUL {
             arg_bytes(inout command, in all[start..i]);
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
-    if tools.found && !lib_set {
-        apply_library_environment(inout command, in tools);
-    }
+    let mut command = if tools.found && !lib_set {
+        apply_library_environment(sink command, in tools)
+    } else {
+        command
+    };
     // Each dynamic or static `.vsys` library (`<name>.lib`), skipping `c`/`m`
     // which are already provided by the static MSVC runtime.
     let mut needs_rust_sys = false;
@@ -1706,12 +1714,12 @@ fn link_windows(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
-        if !starts_with(in line, in PLAN_LIB) || line.len() <= wrapping_add(PLAN_LIB.len(), 1) {
+        at = end +% 1;
+        if !starts_with(in line, in PLAN_LIB) || line.len() <= (PLAN_LIB.len() +% 1) {
             continue;
         }
         let name_at = PLAN_LIB.len();
-        let lib_name = line[name_at..wrapping_sub(line.len(), 2)];
+        let lib_name = line[name_at..line.len() -% 2];
         if eq(in lib_name, in LIB_C) || eq(in lib_name, in LIB_M) {
             continue;
         }
@@ -1745,13 +1753,13 @@ fn link_windows(
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return not_invoked(in program.as_slice(), e);
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     release(sink child);
-    remove_all(in compiled);
+    remove_all(in compiled.as_slice());
     match waited {
         Result::Ok(status) => {
             if success(status) {
@@ -1771,7 +1779,7 @@ fn link_windows(
 }
 
 // Remove each of `paths`, quietly (the package objects compiled for a link).
-fn remove_all(in paths: ChunkSeq[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
+fn remove_all(in paths: Slice[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
     for i in 0..paths.len() {
         match paths.try_get(i) {
             Option::Some(p) => remove_quietly(in p.as_slice()),
@@ -1816,7 +1824,7 @@ pub fn apply_target_features(
     if has(in o, slot_target_features()) {
         let list = value(in o, slot_target_features());
         let extra = feature_flags(in triple, in list.as_slice());
-        if extra.len() != 0 {
+        if !extra.is_empty() {
             let req = parked_text(in object);
             match request_with_flags(in req.as_slice(), in extra.as_slice()) {
                 Option::Some(rewritten) => {
@@ -1882,7 +1890,6 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 pub fn run_build(
     in args: Args
 ) -> u64 eff [
-    Ffi[HybridDriver],
     Ffi[StdFs],
     Ffi[StdEnv],
     Ffi[StdProcess],
@@ -1913,7 +1920,7 @@ pub fn run_build(
     };
     if failed_io {
         build_progress(inout ui, Event::BuildVizFailed);
-        Fail::raise(IoError { kind: kind, os: os });
+        Fail::raise(IoError { kind, os });
     }
     build_progress(
         inout ui,
@@ -1930,7 +1937,6 @@ fn build_package(
     in o: Options,
     inout ui: BuildUi
 ) -> u64 eff [
-    Ffi[HybridDriver],
     Ffi[StdFs],
     Ffi[StdTerminal],
     Ffi[StdEnv],
@@ -1955,7 +1961,7 @@ fn build_package(
         return wrapping_u64(build_wasm_package(in o, in input.as_slice(), in manifest.as_slice()));
     }
     let what = declined(in o);
-    if what.len() != 0 {
+    if !what.is_empty() {
         return not_yet(in what.as_slice());
     }
     if !is_package(in input.as_slice()) {
@@ -2012,7 +2018,7 @@ pub fn build_single(
     Fail[IoError]
 ] {
     let what = declined(in o);
-    if what.len() != 0 {
+    if !what.is_empty() {
         return not_yet(in what.as_slice());
     }
     let root = match package_new(in scratch, in source) {
@@ -2022,6 +2028,38 @@ pub fn build_single(
     let status = build_executable(in o, in root.as_slice(), false, false, in source, inout ui);
     package_remove(in root.as_slice());
     status
+}
+
+// Regions are built-in handlers, not user-defined effect clauses. Use the
+// same layout-aware backend as hosted object emission, while keeping the
+// executable's front checks, target selection and normal linker.
+fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> Built eff [Ffi[StdFs]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if let Option::Some(dir) = String::from_utf8(in root) {
+        if let Option::Some(path) = String::from_utf8(in object) {
+            let (code, size) = entry_object(
+                in dir.as_str(),
+                in path.as_str(),
+                in ENTRY,
+                target,
+                inout bytes
+            );
+            if code == 0 && size != 0 && size == bytes.len() {
+                let wrote = rewrite_request(in object, in bytes.as_slice());
+                return Built {
+                    reason: if wrote { OBJECT_BUILT } else { STEP_IO },
+                    error: ChunkSeq::new[u8]()
+                };
+            }
+            let sidecar = beside(in object, in DIAGNOSTIC_SUFFIX);
+            let message = parked_text(in sidecar.as_slice());
+            remove_quietly(in sidecar.as_slice());
+            if !message.is_empty() {
+                return Built { reason: OBJECT_FAILED, error: message };
+            }
+        }
+    }
+    Built { reason: OBJECT_FAILED, error: str_bytes(in ENTRY_FAILED) }
 }
 
 // The executable of the package at `root` for the parsed options `o`
@@ -2051,7 +2089,7 @@ fn build_executable(
     } else {
         host_triple()
     };
-    if triple.len() == 0 {
+    if triple.is_empty() {
         return not_yet_str(in NOT_YET_HOST);
     }
     // A package's manifest picks the Windows subsystem; any other build links
@@ -2092,16 +2130,23 @@ fn build_executable(
     let mut tee_vsys_checked = false;
     if tee_package {
         if let Option::Some(graph) = discover_package_graph(in root) {
-            if discovered_vsys_paths(in graph).len() != 0 {
+            if !discovered_vsys_paths(in graph).is_empty() {
                 return error(in VSYS_EXCLUSIVE.as_bytes());
             }
             tee_vsys_checked = true;
         }
     }
+    let mut region_entry = false;
     let reason = if schema {
         park_schema_request(in root, in triple.as_slice(), in object.as_slice(), optimized)
     } else {
-        park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
+        park_request_optimized(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            optimized,
+            inout region_entry
+        )
     };
     if tee_package && !tee_vsys_checked && reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
@@ -2140,7 +2185,16 @@ fn build_executable(
     let mut stats = build_stats();
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
-    let (built, origin) = object_from_request_with_origin(in object.as_slice(), inout stats);
+    let hosted = if region_entry && !has(in o, slot_target_features()) {
+        hosted_target(in triple.as_slice())
+    } else {
+        Option::None
+    };
+    let (built, origin) = match hosted {
+        Option::Some(target) =>
+            (region_object(in root, in object.as_slice(), target), ChunkSeq::new[u8]()),
+        Option::None => object_from_request_with_origin(in object.as_slice(), inout stats),
+    };
     end_codegen_progress(inout ui, progress);
     if built.reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
@@ -2150,7 +2204,7 @@ fn build_executable(
             m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
             return error(in m.as_slice());
         }
-        if !package && origin.len() != 0 {
+        if !package && !origin.is_empty() {
             let file = value(in o, slot_input());
             if build_function_diagnostic(
                 inout ui,
@@ -2164,7 +2218,10 @@ fn build_executable(
         }
         return error(in built.error.as_slice());
     }
-    build_codegen_metrics(inout ui, in stats);
+    // Only the module backend reports per-function codegen statistics.
+    if hosted.is_none() {
+        build_codegen_metrics(inout ui, in stats);
+    }
     build_file_size(inout ui, Event::BuildVizCodegen, in object.as_slice(), in "object bytes");
     // The host decides how a static library links, as `link_executable`'s
     // `cfg!(target_os = "macos")` does, even for another target.
@@ -2257,7 +2314,7 @@ fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL_BASE {
         push_dec(inout r#out, value / DECIMAL_BASE);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+    r#out.push(wrapping_u8((value % DECIMAL_BASE) +% DIGIT_ZERO));
 }
 
 // `vesper: build --lib: <what>` on stderr.
@@ -2342,11 +2399,11 @@ fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
 fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
     let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
     lib_job_checks(in o, inout checks);
-    if checks.len() != 0 {
+    if !checks.is_empty() {
         return Option::Some(error(in checks.as_slice()));
     }
     let what = declined(in o);
-    if what.len() != 0 {
+    if !what.is_empty() {
         return Option::Some(not_yet(in what.as_slice()));
     }
     Option::None
@@ -2356,7 +2413,7 @@ fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
 fn build_lib(
     in o: Options,
     inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     // The Rust CLI loads the input before it checks the library flags.
     let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
@@ -2400,14 +2457,14 @@ pub fn lib_tensor(
     instances: bool,
     in scratch: Slice[u8],
     inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     if o.optimize != o.ast_optimize {
         return lib_tensor_declined();
     }
     let parsed = lower_source(in text).ast;
     if !o.optimize {
         // `--no-opt`: no optimizer runs, so there is no recheck either.
-        return lib_tensor_unoptimized(in o, in text, instances, in scratch, sink parsed, inout ui);
+        return lib_tensor_unoptimized(in o, in text, instances, in scratch, in parsed, inout ui);
     }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
@@ -2456,9 +2513,9 @@ fn lib_tensor_unoptimized(
     in text: Str,
     instances: bool,
     in scratch: Slice[u8],
-    sink parsed: Ast,
+    in parsed: Ast,
     inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     match tensor_module_of(in parsed) {
         TensorModule::TensorElaborated(_) => {},
         TensorModule::TensorUnsupported => return lib_tensor_declined(),
@@ -2487,7 +2544,7 @@ pub fn build_lib_single(
     in source: Slice[u8],
     in scratch: Slice[u8],
     inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     build_lib_single_with(in o, in source, in scratch, in NO_TENSOR_SOURCE.as_bytes(), inout ui)
 }
 
@@ -2502,7 +2559,7 @@ fn build_lib_single_with(
     in scratch: Slice[u8],
     in tensor_source: Slice[u8],
     inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     if let Option::Some(status) = lib_refused(in o) {
         return status;
     }
@@ -2532,13 +2589,13 @@ fn build_lib_at(
     in tensor_source: Slice[u8],
     in single_source: Slice[u8],
     inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
         host_triple()
     };
-    if triple.len() == 0 {
+    if triple.is_empty() {
         return not_yet_str(in NOT_YET_HOST);
     }
     let name = if has(in o, slot_lib_name()) {
@@ -2553,7 +2610,7 @@ fn build_lib_at(
     // The `abi` directive of another file of the package (Rust reads it with
     // a warning), or the refusal of any other directive outside the root module.
     let directives = root_directives(in input);
-    if directives.refusal.len() != 0 {
+    if !directives.refusal.is_empty() {
         return error(in directives.refusal.as_slice());
     }
     // Step 1: the interface and the binding, and the interface parked at
@@ -2594,7 +2651,7 @@ fn build_lib_at(
     if exported == widen_u64(DECLINE_REFUSED) {
         let refusal = parked_refusal(in object.as_slice());
         remove_lib_outputs(in o);
-        if refusal.len() != 0 {
+        if !refusal.is_empty() {
             return error(in refusal.as_slice());
         }
     }

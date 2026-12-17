@@ -11,11 +11,12 @@
 // never overwritten: the parser may share them, so a rewrite of a type
 // allocates new nodes (copy on write) and repoints the owner.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/ast::{
-    Ast, ListRef, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode,
-    EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode,
-    ImplNode, TraitNode, AssocDeclNode, TraitRefNode, ConfNode, ItemNode, BoundNode, list_len,
-    list_at, expr_at, pat_at, type_at
+    Ast, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode, EffectsNode,
+    EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode, ImplNode,
+    TraitNode, AssocDeclNode, TraitRefNode, ConfNode, ItemNode, BoundNode, list_len, list_at,
+    expr_at, pat_at, type_at
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -48,6 +49,7 @@ pub copy struct K {
 
 // The state of one run over a module.
 pub struct D {
+    vectors: WorkVectors,
     ast: Ast,
     // check-data names and types, for type equality, Display and Debug.
     names: Names,
@@ -110,7 +112,7 @@ pub struct D {
     boxed: ChunkSeq[u32]
 }
 
-fn intern(inout ast: Ast, in text: Str) -> u32 {
+fn intern(inout ast.{names}: Ast, in text: Str) -> u32 {
     ast.names.intern(in text).id()
 }
 
@@ -138,23 +140,24 @@ pub fn d_new(sink ast: Ast, base: u64) -> D {
     let mut names = names_new();
     let types = types_new(inout names);
     let mut ctx = D {
+        vectors: work_vectors(),
         ast: module,
-        names: names,
-        types: types,
+        names,
+        types,
         sym_map: ChunkSeq::new[u32](),
         type_map: ChunkSeq::new[u32](),
         diags: diags_new(),
         buf: String::new(),
         scratch: ChunkSeq::new[u8](),
         stack: ChunkSeq::new[u32](),
-        known: known,
+        known,
         t_infer: 0,
         t_i64: 0,
         t_bool: 0,
         t_f64: 0,
         t_string: 0,
-        base: base,
-        next_span: wrapping_add(base, base & 1),
+        base,
+        next_span: base +% (base & 1),
         origin_start: 0,
         origin_end: 0,
         origins: ChunkSeq::new[u64](),
@@ -206,7 +209,7 @@ pub fn n32(value: u64) -> u32 {
 }
 
 pub fn inc(value: u64) -> u64 {
-    wrapping_add(value, 1)
+    value +% 1
 }
 
 pub fn u32_at(in seq: ChunkSeq[u32], i: u64) -> u32 {
@@ -259,23 +262,14 @@ pub fn la(in ctx: D, list: u32, i: u64) -> u32 {
 }
 
 // A new list of `words` (list 0 is the shared empty list).
-pub fn mk_list(inout ctx: D, in words: ChunkSeq[u32]) -> u32 {
-    let n = words.len();
-    if n == 0 {
-        return 0;
-    }
-    let first = n32(ctx.ast.pool.len());
-    for i in 0..n {
-        ctx.ast.pool.push(u32_at(in words, i));
-    }
-    let list = ctx.ast.lists.alloc(ListRef { first: first, len: n32(n) });
-    list.raw()
+pub fn mk_list(inout ctx.{ast.lists, ast.pool}: D, in words: ChunkSeq[u32]) -> u32 {
+    ctx.ast.append_list(in words.as_slice())
 }
 
-pub fn list1(inout ctx: D, word: u32) -> u32 {
-    let mut words = ChunkSeq::new[u32]();
-    words.push(word);
-    mk_list(inout ctx, in words)
+pub fn list1(inout ctx.{ast.list_spare, ast.lists, ast.pool}: D, word: u32) -> u32 {
+    let words_mark = ctx.ast.list_mark();
+    ctx.ast.list_word(word);
+    ctx.ast.finish_list(words_mark)
 }
 
 // The words of list `list`.
@@ -292,35 +286,43 @@ pub fn ex(in ctx: D, expr: u32) -> ExprNode {
     expr_at(in ctx.ast, expr)
 }
 
-pub fn set_ex(inout ctx: D, expr: u32, row: ExprNode) {
+pub fn set_ex(inout ctx.{ast.exprs}: D, expr: u32, row: ExprNode) {
     let ok = ctx.ast.exprs.set(idx_from_raw[ExprNode](expr), row);
 }
 
-pub fn new_ex(inout ctx: D, row: ExprNode) -> u32 {
+pub fn new_ex(inout ctx.{ast.exprs}: D, row: ExprNode) -> u32 {
     ctx.ast.exprs.alloc(row).raw()
 }
 
 pub fn exn(kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> ExprNode {
-    ExprNode { kind: kind, start: start, end: end, a: a, b: b, c: c, d: NONE, e: NONE }
+    ExprNode { kind, start, end, a, b, c, d: NONE, e: NONE }
 }
 
 pub fn pt(in ctx: D, pat: u32) -> PatNode {
     pat_at(in ctx.ast, pat)
 }
 
-pub fn new_pat(inout ctx: D, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> u32 {
-    ctx.ast.pats.alloc(PatNode { kind: kind, start: start, end: end, a: a, b: b, c: c }).raw()
+pub fn new_pat(
+    inout ctx.{ast.pats}: D,
+    kind: u8,
+    start: u32,
+    end: u32,
+    a: u32,
+    b: u32,
+    c: u32
+) -> u32 {
+    ctx.ast.pats.alloc(PatNode { kind, start, end, a, b, c }).raw()
 }
 
 pub fn ty(in ctx: D, ast_ty: u32) -> TypeNode {
     type_at(in ctx.ast, ast_ty)
 }
 
-pub fn new_type(inout ctx: D, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
-    ctx.ast.types.alloc(TypeNode { kind: kind, a: a, b: b, c: c, d: d }).raw()
+pub fn new_type(inout ctx.{ast.types}: D, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    ctx.ast.types.alloc(TypeNode { kind, a, b, c, d }).raw()
 }
 
-pub fn named(inout ctx: D, name: u32, args: u32) -> u32 {
+pub fn named(inout ctx.{ast.types}: D, name: u32, args: u32) -> u32 {
     new_type(inout ctx, 1, name, args, 0, 0)
 }
 
@@ -331,11 +333,11 @@ pub fn stmt_at(in ctx: D, stmt: u32) -> StmtNode {
     )
 }
 
-pub fn set_stmt(inout ctx: D, stmt: u32, row: StmtNode) {
+pub fn set_stmt(inout ctx.{ast.stmts}: D, stmt: u32, row: StmtNode) {
     let ok = ctx.ast.stmts.set(idx_from_raw[StmtNode](stmt), row);
 }
 
-pub fn new_stmt(inout ctx: D, row: StmtNode) -> u32 {
+pub fn new_stmt(inout ctx.{ast.stmts}: D, row: StmtNode) -> u32 {
     ctx.ast.stmts.alloc(row).raw()
 }
 
@@ -367,11 +369,11 @@ pub fn param_at(in ctx: D, param: u32) -> ParamNode {
     )
 }
 
-pub fn set_param(inout ctx: D, param: u32, row: ParamNode) {
+pub fn set_param(inout ctx.{ast.params}: D, param: u32, row: ParamNode) {
     let ok = ctx.ast.params.set(idx_from_raw[ParamNode](param), row);
 }
 
-pub fn new_param(inout ctx: D, row: ParamNode) -> u32 {
+pub fn new_param(inout ctx.{ast.params}: D, row: ParamNode) -> u32 {
     ctx.ast.params.alloc(row).raw()
 }
 
@@ -381,8 +383,8 @@ pub fn effects_at(in ctx: D, effects: u32) -> EffectsNode {
         .get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: NONE })
 }
 
-pub fn new_effects(inout ctx: D, instances: u32, tail: u32) -> u32 {
-    ctx.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+pub fn new_effects(inout ctx.{ast.effects}: D, instances: u32, tail: u32) -> u32 {
+    ctx.ast.effects.alloc(EffectsNode { instances, tail }).raw()
 }
 
 pub fn effect_at(in ctx: D, effect: u32) -> EffectNode {
@@ -391,8 +393,8 @@ pub fn effect_at(in ctx: D, effect: u32) -> EffectNode {
         .get_or(idx_from_raw[EffectNode](effect), EffectNode { label: NONE, name: NONE, args: 0 })
 }
 
-pub fn new_effect(inout ctx: D, label: u32, name: u32, args: u32) -> u32 {
-    ctx.ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args }).raw()
+pub fn new_effect(inout ctx.{ast.effect_nodes}: D, label: u32, name: u32, args: u32) -> u32 {
+    ctx.ast.effect_nodes.alloc(EffectNode { label, name, args }).raw()
 }
 
 pub fn generic_at(in ctx: D, generic: u32) -> GenericNode {
@@ -402,8 +404,8 @@ pub fn generic_at(in ctx: D, generic: u32) -> GenericNode {
     )
 }
 
-pub fn new_generic(inout ctx: D, name: u32, bound: u8) -> u32 {
-    ctx.ast.generics.alloc(GenericNode { name: name, bound: bound, row: false }).raw()
+pub fn new_generic(inout ctx.{ast.generics}: D, name: u32, bound: u8) -> u32 {
+    ctx.ast.generics.alloc(GenericNode { name, bound, row: false }).raw()
 }
 
 pub fn field_at(in ctx: D, field: u32) -> FieldNode {
@@ -413,7 +415,7 @@ pub fn field_at(in ctx: D, field: u32) -> FieldNode {
     )
 }
 
-pub fn set_field(inout ctx: D, field: u32, row: FieldNode) {
+pub fn set_field(inout ctx.{ast.fields}: D, field: u32, row: FieldNode) {
     let ok = ctx.ast.fields.set(idx_from_raw[FieldNode](field), row);
 }
 
@@ -459,7 +461,7 @@ pub fn fn_at(in ctx: D, func: u32) -> FnNode {
     )
 }
 
-pub fn set_fn(inout ctx: D, func: u32, row: FnNode) {
+pub fn set_fn(inout ctx.{ast.fns}: D, func: u32, row: FnNode) {
     let ok = ctx.ast.fns.set(idx_from_raw[FnNode](func), row);
 }
 
@@ -476,7 +478,7 @@ pub fn impl_at(in ctx: D, impl_: u32) -> ImplNode {
         .get_or(idx_from_raw[ImplNode](impl_), ImplNode { ty: NONE, generics: 0, methods: 0 })
 }
 
-pub fn set_impl(inout ctx: D, impl_: u32, row: ImplNode) {
+pub fn set_impl(inout ctx.{ast.impls}: D, impl_: u32, row: ImplNode) {
     let ok = ctx.ast.impls.set(idx_from_raw[ImplNode](impl_), row);
 }
 
@@ -501,7 +503,7 @@ pub fn trait_ref_at(in ctx: D, trait_ref: u32) -> TraitRefNode {
     )
 }
 
-pub fn set_trait_ref(inout ctx: D, trait_ref: u32, row: TraitRefNode) {
+pub fn set_trait_ref(inout ctx.{ast.trait_refs}: D, trait_ref: u32, row: TraitRefNode) {
     let ok = ctx.ast.trait_refs.set(idx_from_raw[TraitRefNode](trait_ref), row);
 }
 
@@ -523,7 +525,7 @@ pub fn conf_at(in ctx: D, conf: u32) -> ConfNode {
     )
 }
 
-pub fn set_conf(inout ctx: D, conf: u32, row: ConfNode) {
+pub fn set_conf(inout ctx.{ast.confs}: D, conf: u32, row: ConfNode) {
     let ok = ctx.ast.confs.set(idx_from_raw[ConfNode](conf), row);
 }
 
@@ -531,42 +533,33 @@ pub fn item_at(in ctx: D, item: u32) -> ItemNode {
     ctx.ast.items.get_or(idx_from_raw[ItemNode](item), ItemNode { kind: 0, node: NONE })
 }
 
-pub fn new_item(inout ctx: D, kind: u8, node: u32) -> u32 {
-    ctx.ast.items.alloc(ItemNode { kind: kind, node: node }).raw()
+pub fn new_item(inout ctx.{ast.items}: D, kind: u8, node: u32) -> u32 {
+    ctx.ast.items.alloc(ItemNode { kind, node }).raw()
 }
 
 pub fn new_bound(
-    inout ctx: D,
+    inout ctx.{ast.bounds}: D,
     param: u32,
     trait_ref: u32,
     start: u32,
     end: u32,
     owner: u32
 ) -> u32 {
-    ctx.ast
-        .bounds
-        .alloc(BoundNode {
-            param: param,
-            trait_ref: trait_ref,
-            start: start,
-            end: end,
-            owner: owner
-        })
-        .raw()
+    ctx.ast.bounds.alloc(BoundNode { param, trait_ref, start, end, owner }).raw()
 }
 
 // ---------------------------------------------------------------- symbols
 
-pub fn intern_buf(inout ctx: D) -> u32 {
+pub fn intern_buf(inout ctx.{ast.names, buf}: D) -> u32 {
     ctx.ast.names.intern(in ctx.buf).id()
 }
 
-pub fn intern_str(inout ctx: D, in text: Str) -> u32 {
+pub fn intern_str(inout ctx.{ast.names}: D, in text: Str) -> u32 {
     ctx.ast.names.intern(in text).id()
 }
 
 // Appends symbol `sym` to `ctx.buf`.
-pub fn buf_sym(inout ctx: D, sym: u32) {
+pub fn buf_sym(inout ctx.{buf, ast.names}: D, sym: u32) {
     if sym == NONE {
         return;
     }
@@ -577,17 +570,17 @@ pub fn buf_decimal(inout ctx: D, value: u64) {
     if value >= 10 {
         buf_decimal(inout ctx, value / 10);
     }
-    ctx.buf.push_char(wrapping_u32(wrapping_add(value % 10, 48)));
+    ctx.buf.push_char(wrapping_u32((value % 10) +% 48));
 }
 
 pub fn sym_len(in ast: Ast, sym: u32) -> u64 {
     let (text_start, text_end) = ast.names.span(symbol_from_id(sym));
-    wrapping_sub(text_end, text_start)
+    (text_end -% text_start)
 }
 
 pub fn sym_byte(in ast: Ast, sym: u32, i: u64) -> u8 {
     let (text_start, text_end) = ast.names.span(symbol_from_id(sym));
-    ast.names.text_byte(wrapping_add(text_start, i)).unwrap_or(0)
+    ast.names.text_byte(text_start +% i).unwrap_or(0)
 }
 
 // Byte order of two symbols' texts (`String`'s `Ord`): -1, 0 or 1.
@@ -597,16 +590,16 @@ pub fn sym_cmp(in ast: Ast, left: u32, right: u32) -> i64 {
     }
     let (left_start, left_end) = ast.names.span(symbol_from_id(left));
     let (right_start, right_end) = ast.names.span(symbol_from_id(right));
-    let left_len = wrapping_sub(left_end, left_start);
-    let right_len = wrapping_sub(right_end, right_start);
+    let left_len = left_end -% left_start;
+    let right_len = right_end -% right_start;
     let n = if left_len < right_len {
         left_len
     } else {
         right_len
     };
     for i in 0..n {
-        let left_byte = ast.names.text_byte(wrapping_add(left_start, i)).unwrap_or(0);
-        let right_byte = ast.names.text_byte(wrapping_add(right_start, i)).unwrap_or(0);
+        let left_byte = ast.names.text_byte(left_start +% i).unwrap_or(0);
+        let right_byte = ast.names.text_byte(right_start +% i).unwrap_or(0);
         if left_byte < right_byte {
             return -1;
         }
@@ -633,19 +626,19 @@ pub fn sort_syms(in ast: Ast, inout syms: ChunkSeq[u32]) {
             if j == 0 {
                 break;
             }
-            let prev = u32_at(in syms, wrapping_sub(j, 1));
+            let prev = u32_at(in syms, j -% 1);
             if sym_cmp(in ast, prev, sym) <= 0 {
                 break;
             }
             let ok = syms.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok = syms.try_set(j, sym);
     }
     let mut kept: u64 = 0;
     for i in 0..n {
         let sym = u32_at(in syms, i);
-        if kept == 0 || u32_at(in syms, wrapping_sub(kept, 1)) != sym {
+        if kept == 0 || u32_at(in syms, kept -% 1) != sym {
             let ok = syms.try_set(kept, sym);
             kept = inc(kept);
         }
@@ -660,10 +653,10 @@ pub fn sym_ends_with(in ast: Ast, sym: u32, in suffix: Str) -> bool {
     if suffix_bytes.len() > n {
         return false;
     }
-    let offset = wrapping_sub(n, suffix_bytes.len());
+    let offset = n -% suffix_bytes.len();
     for i in 0..suffix_bytes.len() {
         let byte = suffix_bytes.try_get(i).unwrap_or(0);
-        if sym_byte(in ast, sym, wrapping_add(offset, i)) != byte {
+        if sym_byte(in ast, sym, offset +% i) != byte {
             return false;
         }
     }
@@ -673,15 +666,15 @@ pub fn sym_ends_with(in ast: Ast, sym: u32, in suffix: Str) -> bool {
 // ---------------------------------------------------------------- types as ids
 
 // The check-data symbol of AST symbol `sym`.
-pub fn nsym(inout ctx: D, sym: u32) -> u32 {
+pub fn nsym(inout ctx.{ast.names, buf, names, sym_map}: D, sym: u32) -> u32 {
     let entry = table_get(in ctx.sym_map, sym);
     if entry != 0 {
-        return wrapping_sub(entry, 1);
+        return entry -% 1;
     }
     ctx.buf.clear();
     buf_sym(inout ctx, sym);
     let data_sym = ctx.names.intern(in ctx.buf.as_bytes());
-    table_set(inout ctx.sym_map, sym, wrapping_add(data_sym, 1));
+    table_set(inout ctx.sym_map, sym, data_sym +% 1);
     data_sym
 }
 
@@ -689,7 +682,7 @@ pub fn nsym(inout ctx: D, sym: u32) -> u32 {
 pub fn tid(inout ctx: D, ast_ty: u32) -> u32 {
     let entry = table_get(in ctx.type_map, ast_ty);
     if entry != 0 {
-        return wrapping_sub(entry, 1);
+        return entry -% 1;
     }
     let node = ty(in ctx, ast_ty);
     let mut id: u32 = ctx.types.infer;
@@ -698,10 +691,11 @@ pub fn tid(inout ctx: D, ast_ty: u32) -> u32 {
         let list = if node.kind == 1 { node.b } else { node.a };
         let arg_count = ll(in ctx, list);
         let mut args = ChunkSeq::with_capacity[u32](arg_count);
+        args.resize(arg_count, 0);
         for j in 0..arg_count {
             let arg = la(in ctx, list, j);
             let arg_id = tid(inout ctx, arg);
-            args.push(arg_id);
+            let _ = args.try_set(j, arg_id);
         }
         if node.kind == 1 {
             let name = nsym(inout ctx, node.a);
@@ -712,13 +706,15 @@ pub fn tid(inout ctx: D, ast_ty: u32) -> u32 {
     } else if node.kind == 3 {
         let len = ll(in ctx, node.a) / 2;
         let mut items = ChunkSeq::with_capacity[u32](len);
+        items.resize(len, 0);
         let mut passes = ChunkSeq::with_capacity[u8](len);
+        passes.resize(len, 0);
         for j in 0..len {
-            let pass = la(in ctx, node.a, wrapping_mul(j, 2));
-            let param_ty = la(in ctx, node.a, inc(wrapping_mul(j, 2)));
-            passes.push(wrapping_u8(pass));
+            let pass = la(in ctx, node.a, j *% 2);
+            let param_ty = la(in ctx, node.a, inc(j *% 2));
+            let _ = passes.try_set(j, wrapping_u8(pass));
             let param_id = tid(inout ctx, param_ty);
-            items.push(param_id);
+            let _ = items.try_set(j, param_id);
         }
         let result_id = tid(inout ctx, node.b);
         let row = rid(inout ctx, node.c);
@@ -729,7 +725,7 @@ pub fn tid(inout ctx: D, ast_ty: u32) -> u32 {
     } else if node.kind == 6 {
         id = ctx.types.literal(false, 0);
     }
-    table_set(inout ctx.type_map, ast_ty, wrapping_add(id, 1));
+    table_set(inout ctx.type_map, ast_ty, id +% 1);
     id
 }
 
@@ -738,7 +734,7 @@ pub fn rid(inout ctx: D, effects: u32) -> u32 {
     let effects_row = effects_at(in ctx, effects);
     let n = ll(in ctx, effects_row.instances);
     let mut effect_nodes = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout ctx.vectors.ids);
     for j in 0..n {
         let effect = effect_at(in ctx, la(in ctx, effects_row.instances, j));
         let arg_start = n32(args.len());
@@ -751,17 +747,19 @@ pub fn rid(inout ctx: D, effects: u32) -> u32 {
         let label = if effect.label == NONE {
             0
         } else {
-            wrapping_add(nsym(inout ctx, effect.label), 1)
+            nsym(inout ctx, effect.label) +% 1
         };
         let name = nsym(inout ctx, effect.name);
-        effect_nodes.push(EffNode { label: label, name: name, a: arg_start, n: n32(arg_count) });
+        effect_nodes.push(EffNode { label, name, a: arg_start, n: n32(arg_count) });
     }
     let tail = if effects_row.tail == NONE {
         0
     } else {
-        wrapping_add(nsym(inout ctx, effects_row.tail), 1)
+        nsym(inout ctx, effects_row.tail) +% 1
     };
-    ctx.types.mk_row(in effect_nodes, in args, tail)
+    let args_result = ctx.types.mk_row(in effect_nodes, in args, tail);
+    return_vector[u32](inout ctx.vectors.ids, sink args);
+    args_result
 }
 
 pub fn teq(inout ctx: D, a: u32, b: u32) -> bool {
@@ -926,7 +924,7 @@ pub fn mentions_name(in ctx: D, ast_ty: u32, name: u32, bare: bool) -> bool {
     } else if node.kind == 3 {
         let len = ll(in ctx, node.a) / 2;
         for i in 0..len {
-            if mentions_name(in ctx, la(in ctx, node.a, inc(wrapping_mul(i, 2))), name, bare) {
+            if mentions_name(in ctx, la(in ctx, node.a, inc(i *% 2)), name, bare) {
                 return true;
             }
         }
@@ -962,7 +960,7 @@ pub fn boxed_traits(in ctx: D, ast_ty: u32, inout r#out: ChunkSeq[u32]) {
     } else if node.kind == 3 {
         let len = ll(in ctx, node.a) / 2;
         for i in 0..len {
-            boxed_traits(in ctx, la(in ctx, node.a, inc(wrapping_mul(i, 2))), inout r#out);
+            boxed_traits(in ctx, la(in ctx, node.a, inc(i *% 2)), inout r#out);
         }
         boxed_traits(in ctx, node.b, inout r#out);
         effects_boxed(in ctx, node.c, inout r#out);
@@ -998,7 +996,7 @@ pub fn mentions_fn_object(in ctx: D, ast_ty: u32) -> bool {
     } else if node.kind == 3 {
         let len = ll(in ctx, node.a) / 2;
         for i in 0..len {
-            if mentions_fn_object(in ctx, la(in ctx, node.a, inc(wrapping_mul(i, 2)))) {
+            if mentions_fn_object(in ctx, la(in ctx, node.a, inc(i *% 2))) {
                 return true;
             }
         }
@@ -1027,7 +1025,7 @@ pub fn contains_infer(in ctx: D, ast_ty: u32) -> bool {
 
 // `dyn_fn::mentions_any`: a bare name of `names` (no effect rows).
 pub fn mentions_any(in ctx: D, ast_ty: u32, in names: ChunkSeq[u32]) -> bool {
-    if names.len() == 0 {
+    if names.is_empty() {
         return false;
     }
     let node = ty(in ctx, ast_ty);
@@ -1051,7 +1049,7 @@ pub fn mentions_any(in ctx: D, ast_ty: u32, in names: ChunkSeq[u32]) -> bool {
     } else if node.kind == 3 {
         let len = ll(in ctx, node.a) / 2;
         for i in 0..len {
-            if mentions_any(in ctx, la(in ctx, node.a, inc(wrapping_mul(i, 2))), in names) {
+            if mentions_any(in ctx, la(in ctx, node.a, inc(i *% 2)), in names) {
                 return true;
             }
         }
@@ -1083,6 +1081,44 @@ fn effect_types(in ctx: D, effects: u32, start: u32, end: u32, inout r#out: Chun
 // with the span to report it at, as (type, start, end) triples. With
 // `skip_box`, the type argument of `Box::new[dyn Trait](x)` is left out
 // (`dyn_trait::bare_dyn_type`).
+// Reuse the type-span list while inspecting methods in a module.
+pub struct TypeScan {
+    function_objects: bool,
+    spans: ChunkSeq[u32]
+}
+
+pub fn type_scan(function_objects: bool) -> TypeScan {
+    TypeScan { function_objects, spans: ChunkSeq::new[u32]() }
+}
+
+pub fn scan_function(in ctx: D, inout scan.{spans, function_objects}: TypeScan, func: u32) -> bool {
+    scan.spans.clear();
+    fn_types(in ctx, func, false, inout scan.spans);
+    for i in 0..(scan.spans.len() / TYPE_SPAN_WORDS) {
+        let id = u32_at(in scan.spans, i *% TYPE_SPAN_WORDS);
+        let found = if scan.function_objects {
+            mentions_fn_object(in ctx, id)
+        } else {
+            mentions_dyn(in ctx, id)
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn scan_methods(in ctx: D, inout scan: TypeScan, list: u32) -> bool {
+    for i in 0..ll(in ctx, list) {
+        if scan_function(in ctx, inout scan, la(in ctx, list, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+const TYPE_SPAN_WORDS: u64 = 3;
+
 pub fn fn_types(in ctx: D, func: u32, skip_box: bool, inout r#out: ChunkSeq[u32]) {
     let node = fn_at(in ctx, func);
     for i in 0..ll(in ctx, node.params) {
@@ -1112,7 +1148,7 @@ fn expr_types(in ctx: D, expr: u32, skip_box: bool, inout r#out: ChunkSeq[u32]) 
     } else if kind == 4 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            expr_types(in ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), skip_box, inout r#out);
+            expr_types(in ctx, la(in ctx, node.b, inc(i *% 2)), skip_box, inout r#out);
         }
     } else if kind == 5 {
         for i in 0..ll(in ctx, node.a) {
@@ -1160,7 +1196,7 @@ fn expr_types(in ctx: D, expr: u32, skip_box: bool, inout r#out: ChunkSeq[u32]) 
         expr_types(in ctx, node.a, skip_box, inout r#out);
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            expr_types(in ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), skip_box, inout r#out);
+            expr_types(in ctx, la(in ctx, node.b, inc(i *% 2)), skip_box, inout r#out);
         }
     } else if kind == 17 {
         expr_types(in ctx, node.a, skip_box, inout r#out);
@@ -1213,7 +1249,7 @@ pub fn pattern_names(in ctx: D, pat: u32, inout r#out: ChunkSeq[u32]) {
     } else if node.kind == 5 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            pattern_names(in ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), inout r#out);
+            pattern_names(in ctx, la(in ctx, node.b, inc(i *% 2)), inout r#out);
         }
     }
 }
@@ -1250,12 +1286,7 @@ fn free_walk(in ctx: D, expr: u32, inout bound: ChunkSeq[u32], inout r#out: Chun
     } else if kind == 4 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            free_walk(
-                in ctx,
-                la(in ctx, node.b, inc(wrapping_mul(i, 2))),
-                inout bound,
-                inout r#out
-            );
+            free_walk(in ctx, la(in ctx, node.b, inc(i *% 2)), inout bound, inout r#out);
         }
     } else if kind == 5 {
         let mark = bound.len();
@@ -1296,13 +1327,8 @@ fn free_walk(in ctx: D, expr: u32, inout bound: ChunkSeq[u32], inout r#out: Chun
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
             let mark = bound.len();
-            pattern_names(in ctx, la(in ctx, node.b, wrapping_mul(i, 2)), inout bound);
-            free_walk(
-                in ctx,
-                la(in ctx, node.b, inc(wrapping_mul(i, 2))),
-                inout bound,
-                inout r#out
-            );
+            pattern_names(in ctx, la(in ctx, node.b, i *% 2), inout bound);
+            free_walk(in ctx, la(in ctx, node.b, inc(i *% 2)), inout bound, inout r#out);
             bound.truncate(mark);
         }
     } else if kind == 15 {
@@ -1343,10 +1369,11 @@ fn free_walk(in ctx: D, expr: u32, inout bound: ChunkSeq[u32], inout r#out: Chun
 }
 
 // `check::free_names`, sorted by text.
-pub fn free_names(in ctx: D, expr: u32) -> ChunkSeq[u32] {
-    let mut bound = ChunkSeq::new[u32]();
+pub fn free_names(inout ctx: D, expr: u32) -> ChunkSeq[u32] {
+    let mut bound = take_vector[u32](inout ctx.vectors.ids);
     let mut r#out = ChunkSeq::new[u32]();
     free_walk(in ctx, expr, inout bound, inout r#out);
+    return_vector[u32](inout ctx.vectors.ids, sink bound);
     sort_syms(in ctx.ast, inout r#out);
     r#out
 }
@@ -1361,7 +1388,7 @@ pub fn put_u64(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= 10 {
         put_u64(inout r#out, value / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % 10, 48)));
+    r#out.push(wrapping_u8((value % 10) +% 48));
 }
 
 pub fn put_sym(in ast: Ast, inout r#out: ChunkSeq[u8], sym: u32) {
@@ -1378,21 +1405,21 @@ pub fn put_sym(in ast: Ast, inout r#out: ChunkSeq[u8], sym: u32) {
 }
 
 // Starts a diagnostic with `code`; returns where its message starts.
-pub fn diag_open(inout ctx: D, in code: Str) -> (u64, u64) {
+pub fn diag_open(inout ctx.{diags.text}: D, in code: Str) -> (u64, u64) {
     let code_start = ctx.diags.open(in code);
     (code_start, ctx.diags.text.len())
 }
 
-pub fn diag_close(inout ctx: D, diag: (u64, u64), start: u32, end: u32) {
+pub fn diag_close(inout ctx.{diags}: D, diag: (u64, u64), start: u32, end: u32) {
     let (code_start, msg_start) = diag;
     ctx.diags.close(code_start, msg_start, in "", w(start), w(end));
 }
 
-pub fn dput(inout ctx: D, in text: Str) {
+pub fn dput(inout ctx.{diags.text}: D, in text: Str) {
     ctx.diags.text.extend(in text.as_bytes());
 }
 
-pub fn dsym(inout ctx: D, sym: u32) {
+pub fn dsym(inout ctx.{diags.text, ast}: D, sym: u32) {
     put_sym(in ctx.ast, inout ctx.diags.text, sym);
 }
 
@@ -1401,12 +1428,12 @@ pub fn dtype(inout ctx: D, ast_ty: u32) {
     display(in ctx.types, in ctx.names, id, inout ctx.diags.text);
 }
 
-pub fn ddec(inout ctx: D, value: u64) {
+pub fn ddec(inout ctx.{diags.text}: D, value: u64) {
     put_u64(inout ctx.diags.text, value);
 }
 
 // A diagnostic whose message is one text.
-pub fn diag_text(inout ctx: D, in code: Str, in msg: Str, start: u32, end: u32) {
+pub fn diag_text(inout ctx.{diags}: D, in code: Str, in msg: Str, start: u32, end: u32) {
     let diag = diag_open(inout ctx, in code);
     dput(inout ctx, in msg);
     diag_close(inout ctx, diag, start, end);

@@ -160,7 +160,7 @@ fn keep_stage(
     live: bool,
     tight: bool
 ) -> (ChunkSeq[u8], bool) {
-    if !live || wrapping_add(bytes.len(), HOLE_SLACK_BYTES) > wrapping_sub(to, from) {
+    if !live || (bytes.len() +% HOLE_SLACK_BYTES) > (to -% from) {
         return (bytes, false);
     }
     let outside = stage2_heap_swap(from);
@@ -187,11 +187,9 @@ fn keep_stage(
 // `Walk::All` ends with, since a calls input reads back as the state it was
 // written from.
 fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
-    let size = wrapping_add(input.len(), wrapping_mul(HOLE_SLACK_BYTES, STAGE_HOLE_SLACKS));
-    let wire_size = wrapping_add(
-        wrapping_mul(input.len(), WIRE_HOLE_INPUT_FACTOR),
-        wrapping_mul(HOLE_SLACK_BYTES, STAGE_HOLE_SLACKS)
-    );
+    let size = input.len() +% (HOLE_SLACK_BYTES *% STAGE_HOLE_SLACKS);
+    let wire_size = (input.len() *% WIRE_HOLE_INPUT_FACTOR)
+        +% (HOLE_SLACK_BYTES *% STAGE_HOLE_SLACKS);
     // Only the first hole is reserved while the first segment runs, which
     // needs the room; the second is reserved once that segment's heap is freed.
     let a_from = stage2_heap_mark();
@@ -288,7 +286,7 @@ pub fn library_walk_selected_observed(
     // 4 GiB memory (#2735). Between passes the state is written into a
     // hole reserved here and read back past it, which drops every
     // temporary before (`compact`).
-    let factor = if wrapping_mul(input.len(), HOLE_INPUT_FACTOR) > HOLE_CAP_BYTES {
+    let factor = if (input.len() *% HOLE_INPUT_FACTOR) > HOLE_CAP_BYTES {
         HOLE_BIG_INPUT_FACTOR
     } else {
         HOLE_INPUT_FACTOR
@@ -356,7 +354,7 @@ fn library_walk_segment_holed(
     if segment == Walk::Hoist && optimize && stage2_heap_mark() != NO_HEAP_MARK {
         return library_hoist_kept(in input, NO_HEAP_MARK);
     }
-    let size = wrapping_add(wrapping_mul(input.len(), factor), HOLE_SLACK_BYTES);
+    let size = (input.len() *% factor) +% HOLE_SLACK_BYTES;
     let mut reserved: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // The inliner's segment compacts nothing.
     let mut hole_end = if stage2_heap_mark() != 0 && segment != Walk::Inline {
@@ -365,17 +363,13 @@ fn library_walk_segment_holed(
     } else {
         0
     };
-    let mut hole_start = if hole_end != 0 {
-        wrapping_sub(hole_end, size)
-    } else {
-        0
-    };
+    let mut hole_start = if hole_end != 0 { hole_end -% size } else { 0 };
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in input);
     let mut p = read_program(inout r, in input, in c);
     let mut calls = read_calls(inout r, in input, in c);
     let rest = r.pos;
-    if selected.len() != 0 {
+    if !selected.is_empty() {
         if p.fn_count() != selected.len() {
             return (Status::InlineMismatch, ChunkSeq::new[u8](), rest);
         }
@@ -384,7 +378,7 @@ fn library_walk_segment_holed(
             if selected.try_get(i).unwrap_or(0) != 0 {
                 let f = p.function(i);
                 let _ = p.fns.try_set(kept, f);
-                kept = wrapping_add(kept, 1);
+                kept = kept +% 1;
             }
         }
         p.fns.truncate(kept);
@@ -576,12 +570,12 @@ pub fn library_inline_input(in input: Slice[u8], optimize: bool) -> ChunkSeq[u8]
     if !optimize || c.world.box_active {
         return ChunkSeq::new[u8]();
     }
-    inline_input_bytes(inout p, inout c.names, inout c.types, in c.world, in calls)
+    inline_input_bytes(in p, inout c.names, inout c.types, in c.world, in calls)
 }
 
 pub fn library_inline_words(in inliner_input: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if inliner_input.len() == 0 {
+    if inliner_input.is_empty() {
         return r#out;
     }
     let words = inline_for_program_words(in inliner_input);
@@ -597,7 +591,7 @@ pub fn library_inline_apply(
     let (status, words) = library_inline_apply_words(in input, optimize, in words_bytes);
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if status == Status::Ok {
-        if words.len() == 0 {
+        if words.is_empty() {
             bytes.extend(in input);
         } else {
             words_into(in words, inout bytes);
@@ -620,7 +614,7 @@ pub fn library_inline_apply_words(
     let mut p = read_program(inout r, in input, in c0);
     let program_end = r.pos;
     let mut calls = read_calls(inout r, in input, in c0);
-    let read_bytes = wrapping_sub(stage2_heap_mark(), base);
+    let read_bytes = stage2_heap_mark() -% base;
     if !optimize || c0.world.box_active {
         return (Status::Ok, ChunkSeq::new[u64]());
     }
@@ -628,7 +622,7 @@ pub fn library_inline_apply_words(
     // Reserve their measured size as well as the updated program's size and
     // extra room for types and names interned during inlining.
     let non_program_words = if base != NO_HEAP_MARK {
-        wrapping_add(program_start, wrapping_sub(r.pos, program_end)) / WORD_BYTES
+        (program_start +% (r.pos -% program_end)) / WORD_BYTES
     } else {
         0
     };
@@ -641,7 +635,7 @@ pub fn library_inline_apply_words(
     // passes the limit the state is compacted (`keep_applied`). The limit
     // leaves room for the encoding a compaction and the answer take, at
     // first guessed from the first read, then measured.
-    let mut reserve = wrapping_mul(input.len(), ENCODE_RESERVE_FACTOR);
+    let mut reserve = input.len() *% ENCODE_RESERVE_FACTOR;
     let mut limit = inline_limit(base, reserve);
     loop {
         if at.state != ApplyState::Running {
@@ -670,13 +664,13 @@ pub fn library_inline_apply_words(
         calls = kcalls;
         tables = kt;
         at = ka;
-        reserve = wrapping_add(encoding, encoding / RESERVE_SLACK_SHARE);
+        reserve = encoding +% (encoding / RESERVE_SLACK_SHARE);
         limit = inline_limit(base, reserve);
     }
     if at.state == ApplyState::Mismatch {
         return (Status::InlineMismatch, ChunkSeq::new[u64]());
     }
-    let hint = wrapping_add(calls_input_hint(in p), non_program_words);
+    let hint = calls_input_hint(in p) +% non_program_words;
     (Status::Ok, calls_input_words(in c, in p, in calls, hint))
 }
 
@@ -695,7 +689,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
         same.extend(in input);
         return (Status::Ok, same, rest);
     }
-    let read_bytes = wrapping_sub(stage2_heap_mark(), base);
+    let read_bytes = stage2_heap_mark() -% base;
     let mut c = c0;
     let mut p = p0;
     let mut calls = calls0;
@@ -714,7 +708,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
         c = kc;
         p = kp;
         calls = kcalls;
-        reserve = wrapping_add(encoding, encoding / HOIST_RESERVE_SLACK_SHARE);
+        reserve = encoding +% (encoding / HOIST_RESERVE_SLACK_SHARE);
         limit = hoist_limit(reset_to, reserve);
     }
     let n = p.fn_count();
@@ -746,7 +740,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
         c = kc;
         p = kp;
         calls = kcalls;
-        reserve = wrapping_add(encoding, encoding / HOIST_RESERVE_SLACK_SHARE);
+        reserve = encoding +% (encoding / HOIST_RESERVE_SLACK_SHARE);
         limit = hoist_limit(reset_to, reserve);
     }
     (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p)), rest)
@@ -759,7 +753,7 @@ fn keep_fits(base: u64, read_bytes: u64) -> bool {
         return false;
     }
     let top = stage2_heap_mark();
-    wrapping_add(read_bytes, read_bytes / READ_SLACK_SHARE) < wrapping_sub(top, base)
+    (read_bytes +% (read_bytes / READ_SLACK_SHARE)) < (top -% base)
 }
 
 // Keep the encoded state below the reader's scratch space. A compiler-sized
@@ -768,7 +762,7 @@ fn keep_fits(base: u64, read_bytes: u64) -> bool {
 fn keep_state(in c: Ctx, in p: Program, in calls: Calls, base: u64) -> (Ctx, Program, Calls, u64) {
     let top = stage2_heap_mark();
     let bytes = calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p));
-    let encoding = wrapping_sub(stage2_heap_mark(), top);
+    let encoding = stage2_heap_mark() -% top;
     // If the encoding outgrew the old state, keep_stage leaves the cursor
     // above the original bytes. Neither read can overwrite its own input.
     let (kept, _moved) = keep_stage(sink bytes, base, top, top, true, true);
@@ -786,7 +780,7 @@ const ENCODE_RESERVE_FACTOR: u64 = 5;
 // the state's calls input, and then their bytes. `ENCODE_RESERVE_FACTOR` times
 // the input's bytes is more than a compiler-sized walk file leaves.
 fn encode_reserve(in p: Program) -> u64 {
-    wrapping_mul(wrapping_mul(calls_input_hint(in p), WORD_BYTES), ENCODE_COPIES)
+    (calls_input_hint(in p) *% WORD_BYTES) *% ENCODE_COPIES
 }
 
 const ENCODE_COPIES: u64 = 2;
@@ -831,17 +825,13 @@ fn limit_stepped(base: u64, reserve: u64, max_step: u64) -> u64 {
     }
     let now = stage2_heap_mark();
     let memory = stage2_memory_bytes();
-    let left = if now < memory {
-        wrapping_sub(memory, now)
-    } else {
-        0
-    };
-    if left < wrapping_add(reserve, MIN_APPLY_STEP_BYTES) {
+    let left = if now < memory { memory -% now } else { 0 };
+    if left < (reserve +% MIN_APPLY_STEP_BYTES) {
         return 0;
     }
-    let room = wrapping_sub(left, reserve);
+    let room = left -% reserve;
     let step = if room < max_step { room } else { max_step };
-    wrapping_add(now, step)
+    (now +% step)
 }
 
 // Reconstructing the inliner's program also appends a full set of opaque
@@ -856,8 +846,8 @@ fn inline_limit(base: u64, reserve: u64) -> u64 {
     if memory <= reserve {
         return 0;
     }
-    let end = wrapping_sub(memory, reserve);
-    if end <= wrapping_add(stage2_heap_mark(), MIN_APPLY_STEP_BYTES) {
+    let end = memory -% reserve;
+    if end <= (stage2_heap_mark() +% MIN_APPLY_STEP_BYTES) {
         return 0;
     }
     end
@@ -879,9 +869,9 @@ fn keep_applied(
     non_program_words: u64
 ) -> (Ctx, Program, Calls, ApplyTables, ApplyAt, u64) {
     let top = stage2_heap_mark();
-    let hint = wrapping_add(calls_input_hint(in p), non_program_words);
+    let hint = calls_input_hint(in p) +% non_program_words;
     let kept = calls_input_bytes_sized(in c, in p, in calls, hint);
-    let encoding = wrapping_sub(stage2_heap_mark(), top);
+    let encoding = stage2_heap_mark() -% top;
     let high_tables = apply_tables_kept(in tables);
     let high_at = apply_at_kept(in at);
     let high_templates = templates_of(in p, in tables);
@@ -913,8 +903,8 @@ fn encode_kept(sink c0: Ctx, in p: Program, in calls: Calls, m: u64) -> (Ctx, Ap
     let top = stage2_heap_mark();
     let high = ctx_kept(in c);
     let high_tables = apply_tables_kept(in tables);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if need > wrapping_sub(top, m) {
+    let need = stage2_heap_mark() -% top;
+    if need > (top -% m) {
         return (high, high_tables);
     }
     // The copy down writes only below `top`, where the high copy starts.
@@ -954,7 +944,7 @@ fn calls_input_bytes(in c: Ctx, in p: Program, in calls: Calls) -> ChunkSeq[u8] 
 fn calls_input_bytes_sized(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u8] {
     if words == 0 {
         let o = calls_input_words(in c, in p, in calls, words);
-        let size = wrapping_mul(o.len(), WORD_BYTES);
+        let size = o.len() *% WORD_BYTES;
         let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](size);
         words_into(in o, inout r#out);
         return r#out;
@@ -962,7 +952,7 @@ fn calls_input_bytes_sized(in c: Ctx, in p: Program, in calls: Calls, words: u64
     // Section by section: each section's words go through one scratch
     // buffer into the bytes, so only the largest section's words are live
     // beside the bytes, not the whole input's (#2931).
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(words, WORD_BYTES));
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](words *% WORD_BYTES);
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_names(inout o, in c.names);
     flush_words(inout o, inout r#out);
@@ -1000,14 +990,14 @@ fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> C
 // copied as it grows, which on a compiler-sized program took GiBs (#2931).
 fn calls_input_hint(in p: Program) -> u64 {
     // The pool's and the paths' counts, and each pool row's two words.
-    let mut n = wrapping_add(wrapping_mul(p.pool.len(), POOL_ROW_WORDS), SECTION_COUNT_WORDS);
+    let mut n = (p.pool.len() *% POOL_ROW_WORDS) +% SECTION_COUNT_WORDS;
     for i in 0..p.paths.len() {
-        n = wrapping_add(n, wrapping_add(p.path(i).n, 1));
+        n = n +% (p.path(i).n +% 1);
     }
     for fi in 0..p.fn_count() {
-        n = wrapping_add(n, fn_section_words(in p, fi));
+        n = n +% fn_section_words(in p, fi);
     }
-    wrapping_add(wrapping_add(n, n / OTHER_SECTIONS_SHARE), OTHER_SECTIONS_WORDS)
+    ((n +% (n / OTHER_SECTIONS_SHARE)) +% OTHER_SECTIONS_WORDS)
 }
 
 // Section words: the pool, path and function counts.
@@ -1026,12 +1016,12 @@ const OTHER_SECTIONS_WORDS: u64 = 1048576;
 
 fn fn_section_words(in p: Program, fi: u64) -> u64 {
     let f = p.function(fi);
-    let mut n = wrapping_add(wrapping_add(FN_FIXED_WORDS, f.hn), f.tn);
+    let mut n = (FN_FIXED_WORDS +% f.hn) +% f.tn;
     for bi in 0..f.bc {
-        let bk = p.block(wrapping_add(f.b0, bi));
-        n = wrapping_add(n, wrapping_add(wrapping_add(BLOCK_FIXED_WORDS, bk.hn), bk.tn));
+        let bk = p.block(f.b0 +% bi);
+        n = n +% ((BLOCK_FIXED_WORDS +% bk.hn) +% bk.tn);
         for k in 0..bk.ic {
-            n = wrapping_add(n, wrapping_add(INST_FIXED_WORDS, p.inst(wrapping_add(bk.i0, k)).n));
+            n = n +% (INST_FIXED_WORDS +% p.inst(bk.i0 +% k).n);
         }
     }
     n
@@ -1042,10 +1032,9 @@ fn fn_section_words(in p: Program, fi: u64) -> u64 {
 // nothing here, and a compiler-sized program has tens of millions, #2931).
 fn words_into(in o: ChunkSeq[u64], inout r#out: ChunkSeq[u8]) {
     let at = r#out.len();
-    r#out.resize(wrapping_add(at, wrapping_mul(o.len(), WORD_BYTES)), 0);
+    r#out.resize(at +% (o.len() *% WORD_BYTES), 0);
     for i in 0..o.len() {
-        let _ok = r#out
-            .try_write_u64_le(wrapping_add(at, wrapping_mul(i, WORD_BYTES)), u64_at(in o, i));
+        let _ok = r#out.try_write_u64_le(at +% (i *% WORD_BYTES), u64_at(in o, i));
     }
 }
 
@@ -1075,18 +1064,14 @@ fn budget_mark(hole_end: u64) -> u64 {
     }
     let now = stage2_heap_mark();
     let memory = stage2_memory_bytes();
-    let left = if now < memory {
-        wrapping_sub(memory, now)
-    } else {
-        0
-    };
+    let left = if now < memory { memory -% now } else { 0 };
     let room = left / BUDGET_SHARE_OF_LEFT;
     let budget = if room < COMPACT_BUDGET_BYTES {
         room
     } else {
         COMPACT_BUDGET_BYTES
     };
-    wrapping_add(now, budget)
+    (now +% budget)
 }
 
 // Stage 2's memory where its heap limit is unknown: a wasm32 memory's
@@ -1137,19 +1122,19 @@ fn compact(
     }
     // An encoding bigger than the hole is not kept, so the hole's words
     // bound what it needs.
-    let hole_words = wrapping_sub(hole_end, hole_start) / WORD_BYTES;
+    let hole_words = (hole_end -% hole_start) / WORD_BYTES;
     // The words are sized by what the state needs, not by the whole hole: a
     // buffer the size of a compiler-sized program's hole (a GiB) is more
     // than it needs, and this runs while the heap is at its fullest. The
     // state encodes to about the words it was read from (`state_words`, the
     // input's), so an estimate that is short only makes the buffer grow.
-    let mut words = wrapping_add(state_words, state_words / STATE_WORDS_SLACK_SHARE);
+    let mut words = state_words +% (state_words / STATE_WORDS_SLACK_SHARE);
     if words > hole_words {
         words = hole_words;
     }
     let bytes = calls_input_bytes_sized(in c, in p, in calls, words);
     let size = bytes.len();
-    if wrapping_add(size, HOLE_SLACK_BYTES) > wrapping_sub(hole_end, hole_start) {
+    if (size +% HOLE_SLACK_BYTES) > (hole_end -% hole_start) {
         return Compaction::TooBig;
     }
     let outside = stage2_heap_swap(hole_start);
@@ -1170,7 +1155,7 @@ fn compact(
 
 // The pipeline through `stage` over the first lowering `p`: the status.
 fn run(
-    inout c: Ctx,
+    inout c.{names, types, world}: Ctx,
     inout p: Program,
     in calls: Calls,
     stage: u64,
@@ -1217,7 +1202,7 @@ fn run(
 // `run` up to the inliner (no `Box` prelude): widths, then the optimizer
 // and token threading.
 fn run_optimize(
-    inout c: Ctx,
+    inout c.{names, types, world}: Ctx,
     inout p: Program,
     in calls: Calls,
     stage: u64,
@@ -1234,7 +1219,7 @@ fn run_optimize(
 
 // `run`'s inliner; token threading runs again after it.
 fn run_inline(
-    inout c: Ctx,
+    inout c.{names, types, world}: Ctx,
     inout p: Program,
     in calls: Calls,
     stage: u64,
@@ -1263,7 +1248,7 @@ fn run_inline(
 // (optimized, unless the caller threads them: `tokens` false), or
 // `fip_reuse_pass` alone: the status.
 fn optimize_step(
-    inout c: Ctx,
+    inout c.{names, types, world}: Ctx,
     inout p: Program,
     in calls: Calls,
     optimize: bool,
@@ -1320,7 +1305,7 @@ pub fn library_inline_input_text(in input: Str) -> ChunkSeq[u64] {
         return refused(st);
     }
     let mut r#out = refused(Status::Ok);
-    let words = inline_input_words(inout p, inout c.names, inout c.types, in c.world, in calls);
+    let words = inline_input_words(in p, inout c.names, inout c.types, in c.world, in calls);
     r#out.extend(in words.as_slice());
     r#out
 }

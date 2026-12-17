@@ -143,7 +143,10 @@ pub struct LibraryLink {
 // The libraries' descriptors as words: a count, then per library its
 // handler tier, the byte length of its canonical descriptor and the bytes
 // (padded to whole words).
-pub fn read_libraries(inout machine: M, in words: Slice[u64]) {
+pub fn read_libraries(
+    inout machine.{foreign_host, fs, link_names, link_starts, link_static}: M,
+    in words: Slice[u64]
+) {
     let count = u64_at_slice(in words, 0);
     let mut at: u64 = 1;
     for i in 0..count {
@@ -154,14 +157,13 @@ pub fn read_libraries(inout machine: M, in words: Slice[u64]) {
         for j in 0..len {
             let word = u64_at_slice(in words, add(at, j / WORD_BYTES));
             bytes.push(wrapping_u8(
-                wrapping_shr_u64(word, wrapping_u32(wrapping_mul(j % WORD_BYTES, BYTE_BITS)))
-                    & BYTE_MASK
+                wrapping_shr_u64(word, wrapping_u32((j % WORD_BYTES) *% BYTE_BITS)) & BYTE_MASK
             ));
         }
         at = add(at, add(len, WORD_ROUND) / WORD_BYTES);
         read_library(in bytes.as_slice(), 0, len, handler, inout machine.fs);
         let link = library_link(in bytes.as_slice(), 0, len);
-        if machine.link_starts.len() == 0 {
+        if machine.link_starts.is_empty() {
             machine.link_starts.push(0);
         }
         machine.link_names.extend(in link.name.as_slice());
@@ -237,7 +239,7 @@ pub fn call_is_indirect(in machine: M, call: ForeignCall) -> bool {
 }
 
 // Fails the run with the host's error `text`.
-pub fn fail_foreign(inout machine: M, in text: ChunkSeq[u8]) {
+pub fn fail_foreign(inout machine.{failed, message}: M, in text: ChunkSeq[u8]) {
     host_failure(inout machine, in text);
 }
 
@@ -268,7 +270,7 @@ pub fn library_link(in bytes: Slice[u8], start: u64, end: u64) -> LibraryLink {
 }
 
 fn spells_slice(in bytes: Slice[u8], start: u64, end: u64, in text: Slice[u8]) -> bool {
-    if wrapping_sub(end, start) != text.len() {
+    if (end -% start) != text.len() {
         return false;
     }
     bytes[start..end].eq(in text)
@@ -276,14 +278,14 @@ fn spells_slice(in bytes: Slice[u8], start: u64, end: u64, in text: Slice[u8]) -
 
 // ----- names -------------------------------------------------------------------
 
-fn name_of(inout machine: M, in text: Str) -> u32 {
+fn name_of(inout machine.{ctx.names}: M, in text: Str) -> u32 {
     machine.ctx.names.intern(in text.as_bytes())
 }
 
 // Whether the machine's name `sym` spells the descriptor's name `desc`.
 fn names_agree(in machine: M, sym: u32, desc: u32) -> bool {
     let start = machine.ctx.names.start(sym);
-    let size = wrapping_sub(machine.ctx.names.end(sym), start);
+    let size = machine.ctx.names.end(sym) -% start;
     if size != machine.fs.size(desc) {
         return false;
     }
@@ -321,7 +323,7 @@ fn find_library(in machine: M, effect: u32) -> u64 {
     let end = machine.ctx.names.end(effect);
     for i in 0..machine.fs.libs.len() {
         let lib = machine.fs.lib(i);
-        if machine.fs.size(lib.name) != wrapping_sub(end, start) {
+        if machine.fs.size(lib.name) != (end -% start) {
             continue;
         }
         if machine
@@ -350,7 +352,7 @@ fn find_function(in machine: M, lib: u64, op: u32) -> u64 {
     for i in 0..row.fun_count {
         let index = add(row.fun_start, i);
         let fun = machine.fs.fun(index);
-        if machine.fs.size(fun.sym) != wrapping_sub(end, start) {
+        if machine.fs.size(fun.sym) != (end -% start) {
             continue;
         }
         if machine
@@ -375,7 +377,7 @@ fn qualified(in machine: M, lib: Lib, fun: Fun, in rest: Str) -> ChunkSeq[u8] {
     r#out
 }
 
-fn fail_bytes(inout machine: M, in text: ChunkSeq[u8]) {
+fn fail_bytes(inout machine.{failed, message}: M, in text: ChunkSeq[u8]) {
     if !machine.failed {
         machine.failed = true;
         machine.message.clear();
@@ -441,7 +443,7 @@ fn uses_floats(in machine: M, fun: Fun) -> bool {
 // ----- source values -> C ------------------------------------------------------
 
 // The integer word of a scalar, bool or enum-less value (`eval_host::int`).
-fn int_word(inout machine: M, value: Val) -> u64 {
+fn int_word(inout machine.{failed, message}: M, value: Val) -> u64 {
     if value.tag == T_BOOL || value.tag <= K_I32 {
         return value.payload;
     }
@@ -492,9 +494,7 @@ fn scalar_val(code: u8, raw: u64) -> Val {
 // `width` little-endian bytes of `word` appended to `buf`.
 fn push_le(inout buf: ChunkSeq[u8], word: u64, width: u64) {
     for k in 0..width {
-        buf.push(wrapping_u8(
-            wrapping_shr_u64(word, wrapping_u32(wrapping_mul(k, BYTE_BITS))) & BYTE_MASK
-        ));
+        buf.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(k *% BYTE_BITS)) & BYTE_MASK));
     }
 }
 
@@ -503,9 +503,9 @@ fn push_le(inout buf: ChunkSeq[u8], word: u64, width: u64) {
 fn set_word(inout buf: ChunkSeq[u8], at: u64, word: u64, width: u64, big: bool) {
     for k in 0..width {
         let shift = if big {
-            wrapping_mul(wrapping_sub(wrapping_sub(width, 1), k), BYTE_BITS)
+            ((width -% 1) -% k) *% BYTE_BITS
         } else {
-            wrapping_mul(k, BYTE_BITS)
+            k *% BYTE_BITS
         };
         let ok = buf.try_set(
             add(at, k),
@@ -520,9 +520,9 @@ fn get_word(in buf: ChunkSeq[u8], at: u64, width: u64, big: bool) -> u64 {
     for k in 0..width {
         let byte = widen_u64(u8_at(in buf, add(at, k)));
         let shift = if big {
-            wrapping_mul(wrapping_sub(wrapping_sub(width, 1), k), BYTE_BITS)
+            ((width -% 1) -% k) *% BYTE_BITS
         } else {
-            wrapping_mul(k, BYTE_BITS)
+            k *% BYTE_BITS
         };
         word = word | wrapping_shl_u64(byte, wrapping_u32(shift));
     }
@@ -615,8 +615,7 @@ fn encode_struct(
         if field.kind == F_PAD {
             continue;
         }
-        let desc_text = desc_bytes(in machine, field.name);
-        let name = machine.ctx.names.intern(in desc_text.as_slice());
+        let name = descriptor_name(inout machine, field.name);
         let index = field_index(in machine, aggregate, name);
         if index == NONE64 {
             fail(inout machine, "wire struct value lacks a field");
@@ -630,7 +629,7 @@ fn encode_struct(
         } else if field.kind == F_BYTES {
             let items = elements(inout machine, field_value);
             for k in 0..items.len() {
-                let byte = int_word(inout machine, val_in(in items, k));
+                let byte = int_word(inout machine, val_in(in items.as_slice(), k));
                 let ok = buf.try_set(add(at, k), wrapping_u8(byte & BYTE_MASK));
             }
         } else {
@@ -645,7 +644,7 @@ fn encode_struct(
     }
 }
 
-fn val_in(in items: ChunkSeq[Val], i: u64) -> Val {
+fn val_in(in items: Slice[Val], i: u64) -> Val {
     match items.try_get(i) {
         Option::Some(v) => v,
         Option::None => unit(),
@@ -674,12 +673,28 @@ fn encode_pointee(
     }
 }
 
+// Intern the descriptor spelling without a temporary byte buffer.
+fn descriptor_name(inout machine.{ctx.names, fs}: M, desc: u32) -> u32 {
+    let start = machine.fs.start(desc);
+    let end = machine.fs.end(desc);
+    if start < end && end <= machine.fs.text.len() {
+        return machine.ctx.names.intern(in machine.fs.text[start..end]);
+    }
+    machine.ctx.names.intern(in "".as_bytes())
+}
+
+copy struct DecodedField {
+    name: u32,
+    value: Val,
+}
+
 // The source value of wire struct row `row` read from `buf` at `base`
 // (`decode_struct`): its fields in declaration order, padding left out.
 fn decode_struct(inout machine: M, lib: u64, row: u64, in buf: ChunkSeq[u8], base: u64) -> Val {
     let ws = machine.fs.ws(row);
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut values: ChunkSeq[Val] = ChunkSeq::new[Val]();
+    // Nested values append their own kids while decoding. Keep each
+    // field together until all the children are complete.
+    let mut fields = ChunkSeq::with_capacity[DecodedField](ws.field_count);
     for i in 0..ws.field_count {
         let field = machine.fs.wf(add(ws.field_start, i));
         if field.kind == F_PAD {
@@ -706,15 +721,16 @@ fn decode_struct(inout machine: M, lib: u64, row: u64, in buf: ChunkSeq[u8], bas
                 value = decode_struct(inout machine, lib, inner, in buf, at);
             }
         }
-        let desc_text = desc_bytes(in machine, field.name);
-        names.push(machine.ctx.names.intern(in desc_text.as_slice()));
-        values.push(value);
+        let name = descriptor_name(inout machine, field.name);
+        fields.push(DecodedField { name, value });
     }
-    let desc_text = desc_bytes(in machine, ws.name);
-    let ctor = machine.ctx.names.intern(in desc_text.as_slice());
+    let ctor = descriptor_name(inout machine, ws.name);
     let kid_start = machine.kids.len();
-    for i in 0..names.len() {
-        push_kid(inout machine, u32_at(in names, i), val_in(in values, i));
+    for i in 0..fields.len() {
+        match fields.try_get(i) {
+            Option::Some(field) => push_kid(inout machine, field.name, field.value),
+            Option::None => {},
+        }
     }
     make(inout machine, T_DATA, ctor, kid_start)
 }
@@ -743,7 +759,11 @@ fn integer_val(bits: u64, signed: bool, raw: u64) -> Val {
 
 // A new buffer, zero-filled to `len` bytes (at least one word's worth is not
 // needed: the host rounds), written by C when `written`; returns its index.
-fn new_buffer(inout call: ForeignCall, len: u64, written: bool) -> u64 {
+fn new_buffer(
+    inout call.{buf_data, buf_ends, buf_starts, buf_written}: ForeignCall,
+    len: u64,
+    written: bool
+) -> u64 {
     let index = call.buf_starts.len();
     let start = call.buf_data.len();
     let end = add(start, len);
@@ -759,12 +779,12 @@ fn buffer_start(in call: ForeignCall, index: u64) -> u64 {
     u64_at(in call.buf_starts, index)
 }
 
-fn push_word(inout call: ForeignCall, word: u64) {
+fn push_word(inout call.{word_bufs, words}: ForeignCall, word: u64) {
     call.words.push(word);
     call.word_bufs.push(NONE64);
 }
 
-fn push_address(inout call: ForeignCall, buffer: u64) {
+fn push_address(inout call.{word_bufs, words}: ForeignCall, buffer: u64) {
     call.words.push(0);
     call.word_bufs.push(buffer);
 }
@@ -773,7 +793,7 @@ fn push_address(inout call: ForeignCall, buffer: u64) {
 // supported hosts are little-endian. Preserve the code units (even lone
 // surrogates), and report the first zero's element index, not a byte offset.
 fn marshal_string(
-    inout machine: M,
+    inout machine.{failed, message}: M,
     inout call: ForeignCall,
     index: u64,
     in items: ChunkSeq[Val],
@@ -781,11 +801,11 @@ fn marshal_string(
 ) {
     let wide = tag == P_CWSTR;
     let width = if wide { UTF16_UNIT_BYTES } else { 1 };
-    let size = wrapping_mul(inc(items.len()), width);
+    let size = inc(items.len()) *% width;
     let buffer = new_buffer(inout call, size, false);
     let mut at = buffer_start(in call, buffer);
     for k in 0..items.len() {
-        let raw = int_word(inout machine, val_in(in items, k));
+        let raw = int_word(inout machine, val_in(in items.as_slice(), k));
         let word = if wide {
             widen_u64(wrapping_u16(raw))
         } else {
@@ -954,16 +974,16 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
                 let items = elements(inout machine, payload);
                 let size = pointee_size(in machine, lib, par);
                 let written = par.access == A_INOUT;
-                let buffer = new_buffer(inout call, wrapping_mul(items.len(), size), written);
+                let buffer = new_buffer(inout call, items.len() *% size, written);
                 let start = buffer_start(in call, buffer);
                 for k in 0..items.len() {
                     encode_pointee(
                         inout machine,
                         lib,
                         par,
-                        val_in(in items, k),
+                        val_in(in items.as_slice(), k),
                         inout call.buf_data,
-                        add(start, wrapping_mul(k, size))
+                        add(start, k *% size)
                     );
                 }
                 set_param(inout call, i, buffer, items.len());
@@ -1008,20 +1028,20 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
     call
 }
 
-fn set_param(inout call: ForeignCall, index: u64, buffer: u64, len: u64) {
+fn set_param(inout call.{param_bufs, param_lens}: ForeignCall, index: u64, buffer: u64, len: u64) {
     let ok = call.param_bufs.try_set(index, buffer);
     let ok2 = call.param_lens.try_set(index, len);
 }
 
 // Fails the run with a host error.
-fn host_failure(inout machine: M, in text: ChunkSeq[u8]) {
+fn host_failure(inout machine.{failed, message}: M, in text: ChunkSeq[u8]) {
     fail_bytes(inout machine, in text);
 }
 
 // ----- C -> source values ------------------------------------------------------
 
 // `Err(ForeignInvalid { raw })`.
-fn invalid_val(inout machine: M, raw: u64) -> Val {
+fn invalid_val(inout machine.{ctx.names, heap, kid_names, kids, zero_sym}: M, raw: u64) -> Val {
     let field = name_of(inout machine, INVALID_FIELD);
     let ctor = name_of(inout machine, INVALID_TYPE);
     let kid_start = machine.kids.len();
@@ -1031,7 +1051,11 @@ fn invalid_val(inout machine: M, raw: u64) -> Val {
 }
 
 // `Ok(value)` or `Err(value)`.
-fn result_val(inout machine: M, ok: bool, value: Val) -> Val {
+fn result_val(
+    inout machine.{ctx.names, heap, kid_names, kids, zero_sym}: M,
+    ok: bool,
+    value: Val
+) -> Val {
     let ctor = if ok {
         name_of(inout machine, OK_NAME)
     } else {
@@ -1042,13 +1066,13 @@ fn result_val(inout machine: M, ok: bool, value: Val) -> Val {
     make(inout machine, T_DATA, ctor, kid_start)
 }
 
-fn some_val(inout machine: M, value: Val) -> Val {
+fn some_val(inout machine.{heap, kid_names, kids, some_sym, zero_sym}: M, value: Val) -> Val {
     let kid_start = machine.kids.len();
     push_kid(inout machine, machine.zero_sym, value);
     make(inout machine, T_DATA, machine.some_sym, kid_start)
 }
 
-fn none_val(inout machine: M) -> Val {
+fn none_val(inout machine.{heap, kids, none_sym}: M) -> Val {
     let kid_start = machine.kids.len();
     make(inout machine, T_DATA, machine.none_sym, kid_start)
 }
@@ -1239,7 +1263,7 @@ pub fn answer_foreign_call(inout machine: M, in call: ForeignCall) {
                         call.lib,
                         par,
                         in call.buf_data,
-                        add(base, wrapping_mul(k, size))
+                        add(base, k *% size)
                     );
                     set_item(inout machine, view, k, element);
                 }
@@ -1251,7 +1275,7 @@ pub fn answer_foreign_call(inout machine: M, in call: ForeignCall) {
                         call.lib,
                         par,
                         in call.buf_data,
-                        add(base, wrapping_mul(k, size))
+                        add(base, k *% size)
                     );
                     push_kid(inout machine, machine.zero_sym, element);
                 }
@@ -1305,7 +1329,7 @@ fn decode_pointee(inout machine: M, lib: u64, par: Par, in buf: ChunkSeq[u8], at
 }
 
 // Resumes the stopped operation with `value`.
-fn deliver(inout machine: M, value: Val) {
+fn deliver(inout machine.{control, foreign_wait, ret_value}: M, value: Val) {
     machine.ret_value = value;
     machine.control = self::machine::C_RET;
     machine.foreign_wait = false;

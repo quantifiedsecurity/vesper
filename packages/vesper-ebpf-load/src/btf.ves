@@ -102,9 +102,7 @@ fn btf_new() -> Btf {
 
 fn push32(inout r#out: ChunkSeq[u8], v: u64) {
     for i in 0..U32_BYTES {
-        r#out.push(wrapping_u8(
-            wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, BYTE_BITS))) & BYTE_MASK
-        ));
+        r#out.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK));
     }
 }
 
@@ -115,14 +113,14 @@ fn string_end(in strings: Slice[u8], offset: u64) -> u64 {
         if end >= strings.len() || strings.try_get(end).unwrap_or(0) == 0 {
             break;
         }
-        end = wrapping_add(end, 1);
+        end = end +% 1;
     }
     end
 }
 
 // `str`: the offset of `bytes`, added once; the empty string is 0.
-fn btf_str(inout btf: Btf, in bytes: Slice[u8]) -> u64 {
-    if bytes.len() == 0 {
+fn btf_str(inout btf.{str_offsets, strings}: Btf, in bytes: Slice[u8]) -> u64 {
+    if bytes.is_empty() {
         return 0;
     }
     for k in 0..btf.str_offsets.len() {
@@ -139,19 +137,25 @@ fn btf_str(inout btf: Btf, in bytes: Slice[u8]) -> u64 {
     offset
 }
 
-fn btf_word(inout btf: Btf, v: u64) {
+fn btf_word(inout btf.{types}: Btf, v: u64) {
     push32(inout btf.types, v);
 }
 
 // `header`: a type header; the new type's id.
-fn btf_header(inout btf: Btf, name: u64, kind: u64, vlen: u64, size_or_type: u64) -> u64 {
+fn btf_header(
+    inout btf.{count, types}: Btf,
+    name: u64,
+    kind: u64,
+    vlen: u64,
+    size_or_type: u64
+) -> u64 {
     btf_word(inout btf, name);
     btf_word(
         inout btf,
         wrapping_shl_u64(kind, wrapping_u32(INFO_KIND_SHIFT)) | (vlen & INFO_VLEN_MASK)
     );
     btf_word(inout btf, size_or_type);
-    btf.count = wrapping_add(btf.count, 1);
+    btf.count = btf.count +% 1;
     btf.count
 }
 
@@ -159,7 +163,7 @@ fn btf_int(inout btf: Btf, in name: Str, size: u64, signed: bool) -> u64 {
     let name_off = btf_str(inout btf, in name.as_bytes());
     let id = btf_header(inout btf, name_off, KIND_INT, 0, size);
     let encoding = if signed { INT_SIGNED_ENCODING } else { 0 };
-    btf_word(inout btf, encoding | wrapping_mul(size, BYTE_BITS));
+    btf_word(inout btf, encoding | (size *% BYTE_BITS));
     id
 }
 
@@ -185,10 +189,10 @@ fn btf_finish(in btf: Btf) -> ChunkSeq[u8] {
 fn field_count(in prog: Prog, m: u64, ring: bool) -> u64 {
     let mut n = 2;
     if !ring {
-        n = wrapping_add(n, 2);
+        n = n +% 2;
     }
     if prog.map_word(m, 6) != 0 {
-        n = wrapping_add(n, 1);
+        n = n +% 1;
     }
     n
 }
@@ -196,11 +200,7 @@ fn field_count(in prog: Prog, m: u64, ring: bool) -> u64 {
 fn field_name(k: u64, ring: bool) -> Str {
     // the names in `map_fields` order, with `key_size` and `value_size`
     // skipped for a ring buffer
-    let at = if ring && k >= 1 {
-        wrapping_add(k, 2)
-    } else {
-        k
-    };
+    let at = if ring && k >= 1 { k +% 2 } else { k };
     if at == 0 {
         "type"
     } else if at == 1 {
@@ -215,13 +215,9 @@ fn field_name(k: u64, ring: bool) -> Str {
 }
 
 fn field_value(in prog: Prog, m: u64, k: u64, ring: bool) -> u64 {
-    let at = if ring && k >= 1 {
-        wrapping_add(k, 2)
-    } else {
-        k
-    };
+    let at = if ring && k >= 1 { k +% 2 } else { k };
     // the words after the name span: kernel type, key, value, max, flags
-    prog.map_word(m, wrapping_add(at, 2)) & U32_MASK
+    prog.map_word(m, at +% 2) & U32_MASK
 }
 
 // The start of `build`: the `.maps` types.
@@ -257,7 +253,7 @@ fn maps_types(inout btf: Btf, in prog: Prog) {
             }
             member_types.push(ptr_ty);
         }
-        let size = wrapping_mul(MAP_MEMBER_BYTES, n);
+        let size = MAP_MEMBER_BYTES *% n;
         let mut member_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..n {
             member_names.push(btf_str(inout btf, in field_name(k, ring).as_bytes()));
@@ -266,7 +262,7 @@ fn maps_types(inout btf: Btf, in prog: Prog) {
         for k in 0..n {
             btf_word(inout btf, word(in member_names, k));
             btf_word(inout btf, word(in member_types, k));
-            btf_word(inout btf, wrapping_mul(k, MAP_MEMBER_BITS));
+            btf_word(inout btf, k *% MAP_MEMBER_BITS);
         }
         let name = prog.pool[prog.map_word(m, 0)..prog.map_word(m, 1)];
         let var_name = btf_str(inout btf, in name);
@@ -275,7 +271,7 @@ fn maps_types(inout btf: Btf, in prog: Prog) {
         vars.push(var_ty);
         vars.push(at);
         vars.push(size);
-        at = wrapping_add(at, size);
+        at = at +% size;
     }
     let var_count = vars.len() / 3;
     if var_count > 0 {
@@ -301,7 +297,7 @@ fn subprog_starts(in prog: Prog) -> ChunkSeq[u64] {
         let local_call = insn.code == JMP_CALL && insn.src == PSEUDO_CALL;
         let func_load = insn.code == LD_IMM64 && insn.src == PSEUDO_FUNC;
         if local_call || func_load {
-            let target = wrapping_add(wrapping_add(wrapping_i64(pc), 1), widen_i64(insn.imm));
+            let target = (wrapping_i64(pc) +% 1) +% widen_i64(insn.imm);
             if target >= 0 && target < wrapping_i64(n) {
                 insert_sorted(inout starts, wrapping_u64(target));
             }
@@ -328,9 +324,9 @@ fn insert_sorted(inout seq: ChunkSeq[u64], value: u64) {
         if k <= at {
             break;
         }
-        let prev = word(in seq, wrapping_sub(k, 1));
+        let prev = word(in seq, k -% 1);
         let _ok = seq.try_set(k, prev);
-        k = wrapping_sub(k, 1);
+        k = k -% 1;
     }
     let _ok = seq.try_set(at, value);
 }
@@ -339,7 +335,7 @@ fn insert_sorted(inout seq: ChunkSeq[u64], value: u64) {
 // name that is empty or starts with a digit gets a leading one.
 fn c_identifier(in name: Slice[u8], inout r#out: ChunkSeq[u8]) {
     let first = name.try_get(0).unwrap_or(0);
-    if name.len() == 0 || (first >= ASCII_ZERO && first <= ASCII_NINE) {
+    if name.is_empty() || (first >= ASCII_ZERO && first <= ASCII_NINE) {
         r#out.push(ASCII_UNDERSCORE);
     }
     for i in 0..name.len() {
@@ -408,7 +404,7 @@ fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) {
 // each, the strings offsets into `core_strs`.
 fn line_words_at(in prog: Prog) -> u64 {
     let funcs = word(in prog.core, 1);
-    wrapping_add(2, wrapping_mul(funcs, FUNC_WORDS))
+    (2 +% (funcs *% FUNC_WORDS))
 }
 
 pub fn program_btf(in prog: Prog) -> ProgBtf {
@@ -428,10 +424,10 @@ pub fn program_btf(in prog: Prog) -> ProgBtf {
         let first = line_words_at(in prog);
         let count = word(in prog.core, first);
         for i in 0..count {
-            let at = wrapping_add(wrapping_add(first, 1), wrapping_mul(i, LINE_WORDS));
+            let at = (first +% 1) +% (i *% LINE_WORDS);
             let slot = word(in prog.core, at);
-            let line = word(in prog.core, wrapping_add(at, 3));
-            let col = word(in prog.core, wrapping_add(at, 4));
+            let line = word(in prog.core, at +% 3);
+            let col = word(in prog.core, at +% 4);
             if col > LINE_COL_MASK || line >= LINE_LIMIT {
                 put(inout r#out.error, "BTF: line info ");
                 put_u64(inout r#out.error, line);
@@ -440,8 +436,8 @@ pub fn program_btf(in prog: Prog) -> ProgBtf {
                 put(inout r#out.error, " out of range");
                 return r#out;
             }
-            let file_at = word(in prog.core, wrapping_add(at, 1));
-            let text_at = word(in prog.core, wrapping_add(at, 2));
+            let file_at = word(in prog.core, at +% 1);
+            let text_at = word(in prog.core, at +% 2);
             let file_end = string_end(in prog.core_strs.as_slice(), file_at);
             let text_end = string_end(in prog.core_strs.as_slice(), text_at);
             lines.push(slot);

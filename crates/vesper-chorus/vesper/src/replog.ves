@@ -110,7 +110,7 @@ fn node_log_len(in rp: ReplogCore, i: u64) -> u64 {
 }
 
 fn node_log_get(in rp: ReplogCore, i: u64, idx: u64) -> RaftEntry {
-    ge_log(in rp.log_pool, wrapping_add(sw(in rp.nd_log_off, i), idx))
+    ge_log(in rp.log_pool, sw(in rp.nd_log_off, i) +% idx)
 }
 
 fn node_last_index(in rp: ReplogCore, i: u64) -> u64 {
@@ -122,43 +122,43 @@ fn node_last_term(in rp: ReplogCore, i: u64) -> u64 {
     if n == 0 {
         0
     } else {
-        node_log_get(in rp, i, wrapping_sub(n, 1)).term
+        node_log_get(in rp, i, n -% 1).term
     }
 }
 
-fn node_log_push(inout rp: ReplogCore, i: u64, e: RaftEntry) {
+fn node_log_push(
+    inout rp.{log_pool, nd_log_cap, nd_log_len, nd_log_off}: ReplogCore,
+    i: u64,
+    e: RaftEntry
+) {
     let off = sw(in rp.nd_log_off, i);
     let len = sw(in rp.nd_log_len, i);
     let cap = sw(in rp.nd_log_cap, i);
     if len == cap {
-        let new_cap = if cap == 0 {
-            INIT_LOG_CAP
-        } else {
-            wrapping_mul(cap, 2)
-        };
+        let new_cap = if cap == 0 { INIT_LOG_CAP } else { cap *% 2 };
         let new_off = rp.log_pool.len();
-        rp.log_pool.resize(wrapping_add(new_off, new_cap), RaftEntry { term: 0, cmd: 0 });
+        rp.log_pool.resize(new_off +% new_cap, RaftEntry { term: 0, cmd: 0 });
         for k in 0..len {
-            let cur_e = ge_log(in rp.log_pool, wrapping_add(off, k));
-            let _ = rp.log_pool.try_set(wrapping_add(new_off, k), cur_e);
+            let cur_e = ge_log(in rp.log_pool, off +% k);
+            let _ = rp.log_pool.try_set(new_off +% k, cur_e);
         }
         setw(inout rp.nd_log_off, i, new_off);
         setw(inout rp.nd_log_cap, i, new_cap);
-        let _ = rp.log_pool.try_set(wrapping_add(new_off, len), e);
+        let _ = rp.log_pool.try_set(new_off +% len, e);
         setw(inout rp.nd_log_len, i, inc(len));
     } else {
-        let _ = rp.log_pool.try_set(wrapping_add(off, len), e);
+        let _ = rp.log_pool.try_set(off +% len, e);
         setw(inout rp.nd_log_len, i, inc(len));
     }
 }
 
-fn node_log_truncate(inout rp: ReplogCore, i: u64, new_len: u64) {
+fn node_log_truncate(inout rp.{nd_log_len}: ReplogCore, i: u64, new_len: u64) {
     if new_len < sw(in rp.nd_log_len, i) {
         setw(inout rp.nd_log_len, i, new_len);
     }
 }
 
-fn next_chan(inout rp: ReplogCore) -> u64 {
+fn next_chan(inout rp.{next_channel}: ReplogCore) -> u64 {
     let c = inc(rp.next_channel);
     rp.next_channel = c;
     c
@@ -182,10 +182,10 @@ pub fn replog_new(
     partition_per_mille: u64
 ) -> ReplogCore {
     let mut rp = ReplogCore {
-        n: n,
-        max_batch: max_batch,
-        proposals_per_round: proposals_per_round,
-        partition_per_mille: partition_per_mille,
+        n,
+        max_batch,
+        proposals_per_round,
+        partition_per_mille,
         rng: seed ^ SEED_REPLOG_XOR,
         next_channel: 0,
         next_cmd: 0,
@@ -211,15 +211,15 @@ pub fn replog_new(
         proposals: 0,
         partitioned_links: 0
     };
-    rp.log_pool.resize(wrapping_mul(n, INIT_LOG_CAP), RaftEntry { term: 0, cmd: 0 });
+    rp.log_pool.resize(n *% INIT_LOG_CAP, RaftEntry { term: 0, cmd: 0 });
     rp.next_idx.resize(n, 0);
     rp.matched_idx.resize(n, 0);
-    rp.blocked.resize(wrapping_mul(n, n), false);
+    rp.blocked.resize(n *% n, false);
     for i in 0..n {
         rp.nd_term.push(0);
         rp.nd_voted_for.push(none());
         rp.nd_commit.push(0);
-        rp.nd_log_off.push(wrapping_mul(i, INIT_LOG_CAP));
+        rp.nd_log_off.push(i *% INIT_LOG_CAP);
         rp.nd_log_len.push(0);
         rp.nd_log_cap.push(INIT_LOG_CAP);
     }
@@ -247,7 +247,10 @@ pub fn replog_recover_node(
     rp
 }
 
-pub fn replog_partition(inout rp: ReplogCore, on: bool) {
+pub fn replog_partition(
+    inout rp.{blocked, partitioned_links, rng, n, partition_per_mille}: ReplogCore,
+    on: bool
+) {
     let n = rp.n;
     let pp = rp.partition_per_mille;
     for s in 0..n {
@@ -259,12 +262,16 @@ pub fn replog_partition(inout rp: ReplogCore, on: bool) {
             if block {
                 rp.partitioned_links = inc(rp.partitioned_links);
             }
-            let _ = rp.blocked.try_set(wrapping_add(wrapping_mul(s, n), d), block);
+            let _ = rp.blocked.try_set((s *% n) +% d, block);
         }
     }
 }
 
-pub fn replog_start_elect(inout rp: ReplogCore, c: u64, term: u64) -> bool {
+pub fn replog_start_elect(
+    inout rp.{elections, nd_term, nd_voted_for}: ReplogCore,
+    c: u64,
+    term: u64
+) -> bool {
     rp.elections = inc(rp.elections);
     if sw(in rp.nd_term, c) >= term {
         return false;
@@ -305,16 +312,16 @@ pub fn replog_on_vote_req(inout rp: ReplogCore, v: u64, in r: WireVoteReq) -> Re
     if grant {
         setw(inout rp.nd_voted_for, v, cand);
     }
-    ReplogVoteDec { grant: grant, term: vterm }
+    ReplogVoteDec { grant, term: vterm }
 }
 
-pub fn replog_on_vote_fault(inout rp: ReplogCore) {
+pub fn replog_on_vote_fault(inout rp.{rpc_faults}: ReplogCore) {
     rp.rpc_faults = inc(rp.rpc_faults);
 }
 
 // Returns `true` if `resp_term > term` (candidate stepped down).
 pub fn replog_on_vote_resp(
-    inout rp: ReplogCore,
+    inout rp.{nd_term, nd_voted_for, votes_denied, votes_granted}: ReplogCore,
     c: u64,
     term: u64,
     granted: bool,
@@ -334,7 +341,21 @@ pub fn replog_on_vote_resp(
 }
 
 pub fn replog_finish_elect(
-    inout rp: ReplogCore,
+    inout rp.{
+        checker.checks,
+        checker.has_violation,
+        checker.leader_ht,
+        checker.leader_mask,
+        checker.leader_nodes,
+        checker.leader_terms,
+        checker.v_a,
+        checker.v_b,
+        checker.v_c,
+        checker.v_kind,
+        checker.v_time,
+        elections_won,
+        n
+    }: ReplogCore,
     now_ns: u64,
     c: u64,
     term: u64,
@@ -356,13 +377,37 @@ pub fn replog_begin_lead(inout rp: ReplogCore, l: u64) {
     }
 }
 
-pub fn replog_propose(inout rp: ReplogCore, l: u64, cmd: u64) {
+pub fn replog_propose(
+    inout rp.{log_pool, nd_log_cap, nd_log_len, nd_log_off, proposals, nd_term}: ReplogCore,
+    l: u64,
+    cmd: u64
+) {
     let term = sw(in rp.nd_term, l);
-    node_log_push(inout rp, l, RaftEntry { term: term, cmd: cmd });
+    node_log_push(inout rp, l, RaftEntry { term, cmd });
     rp.proposals = inc(rp.proposals);
 }
 
-pub fn replog_propose_round(inout rp: ReplogCore, now_ns: u64, l: u64) {
+pub fn replog_propose_round(
+    inout rp.{
+        checker.checks,
+        checker.has_violation,
+        checker.v_a,
+        checker.v_b,
+        checker.v_c,
+        checker.v_kind,
+        checker.v_time,
+        log_pool,
+        nd_log_cap,
+        nd_log_len,
+        nd_log_off,
+        nd_term,
+        next_cmd,
+        proposals,
+        proposals_per_round
+    }: ReplogCore,
+    now_ns: u64,
+    l: u64
+) {
     for _ in 0..rp.proposals_per_round {
         let cmd = inc(rp.next_cmd);
         rp.next_cmd = cmd;
@@ -390,13 +435,13 @@ pub fn replog_prep_append(inout rp: ReplogCore, l: u64, f: u64) -> ReplogAppPrep
     } else {
         raw_ni
     };
-    let prev = wrapping_sub(ni, 1);
+    let prev = ni -% 1;
     let prev_term = if prev == 0 {
         0
     } else {
-        node_log_get(in rp, l, wrapping_sub(prev, 1)).term
+        node_log_get(in rp, l, prev -% 1).term
     };
-    let avail = wrapping_sub(log_len, prev);
+    let avail = log_len -% prev;
     let count = if avail < rp.max_batch {
         avail
     } else {
@@ -407,16 +452,16 @@ pub fn replog_prep_append(inout rp: ReplogCore, l: u64, f: u64) -> ReplogAppPrep
     ReplogAppPrep {
         channel: ch,
         header: WireHeader {
-            term: term,
+            term,
             leader_id: wrapping_u32(l),
             follower_slot: wrapping_u32(f),
             prev_log_index: prev,
             prev_log_term: prev_term,
             leader_commit: sw(in rp.nd_commit, l)
         },
-        entry_off: wrapping_add(log_off, prev),
+        entry_off: log_off +% prev,
         entry_len: count,
-        sent_last: wrapping_add(prev, count)
+        sent_last: prev +% count
     }
 }
 
@@ -438,13 +483,12 @@ pub fn replog_on_append_req(
         }
         let p = h.prev_log_index;
         let cur_len = node_log_len(in rp, f);
-        let ok = p == 0
-            || (p <= cur_len && node_log_get(in rp, f, wrapping_sub(p, 1)).term == h.prev_log_term);
+        let ok = p == 0 || (p <= cur_len && node_log_get(in rp, f, p -% 1).term == h.prev_log_term);
         if ok {
             let ec = entries.len();
             for k in 0..ec {
                 let e = ge_slice(in entries, k);
-                let idx = wrapping_add(p, k);
+                let idx = p +% k;
                 let ll = node_log_len(in rp, f);
                 if idx < ll {
                     if node_log_get(in rp, f, idx).term != e.term {
@@ -457,7 +501,7 @@ pub fn replog_on_append_req(
                     changed = true;
                 }
             }
-            match_index = wrapping_add(p, ec);
+            match_index = p +% ec;
             let c = if h.leader_commit < match_index {
                 h.leader_commit
             } else {
@@ -474,16 +518,29 @@ pub fn replog_on_append_req(
         ack: WireAck {
             follower_id: wrapping_u32(f),
             term: sw(in rp.nd_term, f),
-            match_index: match_index,
-            accepted: accepted
+            match_index,
+            accepted
         },
-        changed: changed,
-        committed: committed
+        changed,
+        committed
     }
 }
 
 pub fn replog_check_follower(
-    inout rp: ReplogCore,
+    inout rp.{
+        checker.checks,
+        checker.committed,
+        checker.has_violation,
+        checker.v_a,
+        checker.v_b,
+        checker.v_c,
+        checker.v_kind,
+        checker.v_time,
+        log_pool,
+        nd_commit,
+        nd_log_len,
+        nd_log_off
+    }: ReplogCore,
     now_ns: u64,
     f: u64,
     changed: bool,
@@ -512,7 +569,7 @@ pub fn replog_check_follower(
     }
 }
 
-pub fn replog_on_append_fault(inout rp: ReplogCore) {
+pub fn replog_on_append_fault(inout rp.{rpc_faults}: ReplogCore) {
     rp.rpc_faults = inc(rp.rpc_faults);
 }
 
@@ -525,7 +582,7 @@ fn replog_advance_commit(inout rp: ReplogCore, now_ns: u64, l: u64) {
         if idx <= commit {
             break;
         }
-        if node_log_get(in rp, l, wrapping_sub(idx, 1)).term == term {
+        if node_log_get(in rp, l, idx -% 1).term == term {
             let mut count: u64 = 1;
             for p in 0..rp.n {
                 if p != l && sw(in rp.matched_idx, p) >= idx {
@@ -546,7 +603,7 @@ fn replog_advance_commit(inout rp: ReplogCore, now_ns: u64, l: u64) {
                 return;
             }
         }
-        idx = wrapping_sub(idx, 1);
+        idx = idx -% 1;
     }
 }
 
@@ -584,11 +641,7 @@ pub fn replog_on_append_resp(
     } else {
         rp.rejected = inc(rp.rejected);
         let cur_ni = sw(in rp.next_idx, f);
-        let next_ni = if cur_ni <= 1 {
-            1
-        } else {
-            wrapping_sub(cur_ni, 1)
-        };
+        let next_ni = if cur_ni <= 1 { 1 } else { cur_ni -% 1 };
         setw(inout rp.next_idx, f, next_ni);
     }
     replog_advance_commit(inout rp, now_ns, l);
@@ -608,8 +661,8 @@ pub fn replog_converged(in rp: ReplogCore, l: u64) -> bool {
         if i != l {
             let i_off = sw(in rp.nd_log_off, i);
             for k in 0..l_len {
-                let a = ge_log(in rp.log_pool, wrapping_add(i_off, k));
-                let b = ge_log(in rp.log_pool, wrapping_add(l_off, k));
+                let a = ge_log(in rp.log_pool, i_off +% k);
+                let b = ge_log(in rp.log_pool, l_off +% k);
                 if a.term != b.term || a.cmd != b.cmd {
                     return false;
                 }
@@ -627,7 +680,7 @@ pub fn replog_digest(in rp: ReplogCore, datagrams: u64, dropped: u64) -> u64 {
         let off = sw(in rp.nd_log_off, i);
         let len = sw(in rp.nd_log_len, i);
         for k in 0..len {
-            let e = ge_log(in rp.log_pool, wrapping_add(off, k));
+            let e = ge_log(in rp.log_pool, off +% k);
             digest = mix_fnv(digest, e.term);
             digest = mix_fnv(digest, e.cmd);
         }

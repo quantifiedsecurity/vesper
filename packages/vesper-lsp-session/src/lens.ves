@@ -111,7 +111,7 @@ pub fn put_word(inout o: ChunkSeq[u8], value: u64) {
     }
 }
 
-fn put_words(inout o: ChunkSeq[u8], in words: ChunkSeq[u64]) {
+fn put_words(inout o: ChunkSeq[u8], in words: Slice[u64]) {
     for i in 0..words.len() {
         put_word(inout o, words.try_get(i).unwrap_or(0));
     }
@@ -119,11 +119,11 @@ fn put_words(inout o: ChunkSeq[u8], in words: ChunkSeq[u64]) {
 
 fn starts_with(in text: Slice[u8], at: u64, in prefix: Str) -> bool {
     let p = prefix.as_bytes();
-    if wrapping_add(at, p.len()) > text.len() {
+    if (at +% p.len()) > text.len() {
         return false;
     }
     for i in 0..p.len() {
-        if text.try_get(wrapping_add(at, i)) != p.try_get(i) {
+        if text.try_get(at +% i) != p.try_get(i) {
             return false;
         }
     }
@@ -190,7 +190,7 @@ fn request_input(
     in diagnostics: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
-    o.extend(in lens.prefix.as_slice());
+    put_words(inout o, in lens.prefix.as_slice());
     put_word(inout o, status);
     // The repaired regions, then the diagnostics' spans (those of the repaired
     // text, which the regions absorb), no cursors, binding or member queries,
@@ -210,23 +210,23 @@ fn request_input(
     put_index_limits(inout o);
     put_word(inout o, uri.len());
     put_word(inout o, text.len());
-    put_words(inout o, in extras);
+    put_words(inout o, in extras.as_slice());
     // The completion positions, the hover positions, the inlay ranges.
     if kind == KIND_COMPLETION {
         put_word(inout o, 1);
-        put_words(inout o, in positions);
+        put_words(inout o, in positions.as_slice());
     } else {
         put_word(inout o, 0);
     }
     if kind == KIND_HOVER {
         put_word(inout o, 1);
-        put_words(inout o, in positions);
+        put_words(inout o, in positions.as_slice());
     } else {
         put_word(inout o, 0);
     }
     if kind == KIND_INLAY {
         put_word(inout o, 1);
-        put_words(inout o, in positions);
+        put_words(inout o, in positions.as_slice());
     } else {
         put_word(inout o, 0);
     }
@@ -247,21 +247,19 @@ fn row_span(in dump: Slice[u8], tag: u8, inout start: u64, inout end: u64) -> bo
         if dump.try_get(at) == Option::Some(NEWLINE) {
             break;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
-    at = wrapping_add(at, 1);
-    if dump.try_get(at) != Option::Some(tag)
-        || dump.try_get(wrapping_add(at, 1)) != Option::Some(TAB)
-    {
+    at = at +% 1;
+    if dump.try_get(at) != Option::Some(tag) || dump.try_get(at +% 1) != Option::Some(TAB) {
         return false;
     }
-    let from = wrapping_add(at, 2);
+    let from = at +% 2;
     let mut stop = from;
     loop {
         if stop >= dump.len() || dump.try_get(stop) == Option::Some(NEWLINE) {
             break;
         }
-        stop = wrapping_add(stop, 1);
+        stop = stop +% 1;
     }
     start = from;
     end = stop;
@@ -291,10 +289,10 @@ fn answer_of(
     result.truncate(0);
     if starts_with(in dump, start, in ERROR_OPEN) {
         unavailable = starts_with(in dump, start, in UNAVAILABLE_OPEN);
-        let object_start = wrapping_add(start, ERROR_OPEN.len());
+        let object_start = start +% ERROR_OPEN.len();
         if unavailable {
-            let data_at = wrapping_add(object_start, UNAVAILABLE_HEAD.len());
-            let data_end = wrapping_sub(wrapping_sub(end, 1), UNAVAILABLE_TAIL.len());
+            let data_at = object_start +% UNAVAILABLE_HEAD.len();
+            let data_end = (end -% 1) -% UNAVAILABLE_TAIL.len();
             if data_end < data_at {
                 return Answer::AnsDeclined;
             }
@@ -306,16 +304,16 @@ fn answer_of(
         }
         // The row is `{"error":` object `}`.
         let mut at = object_start;
-        let stop = wrapping_sub(end, 1);
+        let stop = end -% 1;
         while at < stop {
             if starts_with(in dump, at, in NULL_DATA) {
-                at = wrapping_add(at, NULL_DATA.len());
+                at = at +% NULL_DATA.len();
             } else {
                 match dump.try_get(at) {
                     Option::Some(b) => result.push(b),
                     Option::None => return Answer::AnsDeclined,
                 }
-                at = wrapping_add(at, 1);
+                at = at +% 1;
             }
         }
         return Answer::AnsError;
@@ -334,7 +332,7 @@ fn lens_answer(
     in positions: ChunkSeq[u64],
     inout result: ChunkSeq[u8]
 ) -> u64 {
-    let text_end = wrapping_add(found.text_at, found.text_len);
+    let text_end = found.text_at +% found.text_len;
     let bytes = docs[found.text_at..text_end];
     let empty = editor_lens_empty();
     let first = request_input(
@@ -386,7 +384,7 @@ fn lens_answer(
         let repaired = match repaired_view(in text.as_str(), inout reason) {
             Option::Some(r) => r,
             Option::None => {
-                if reason.len() == 0 {
+                if reason.is_empty() {
                     let answer = check_snapshot(inout result, in uri, found.version, in bytes);
                     if answer == Answer::AnsResult {
                         return Answer::AnsDeclined;
@@ -579,11 +577,11 @@ pub fn poison_of(in text: Str, in uri: Slice[u8]) -> Option[Poison] {
     let repaired = match repaired_view(in text, inout reason) {
         Option::Some(r) => r,
         Option::None => {
-            if reason.len() == 0 {
+            if reason.is_empty() {
                 return Option::None;
             }
             let metadata = unavailable_lens(in reason.as_slice());
-            return Option::Some(Poison { diagnostics: ChunkSeq::new[u8](), metadata: metadata });
+            return Option::Some(Poison { diagnostics: ChunkSeq::new[u8](), metadata });
         },
     };
     let view = repaired.text.as_str();
@@ -685,9 +683,9 @@ fn poison_rows(
             },
             Option::None => return Option::None,
         }
-        tab = wrapping_add(tab, 1);
+        tab = tab +% 1;
     }
-    let mut stop = wrapping_add(tab, 1);
+    let mut stop = tab +% 1;
     loop {
         match dump.try_get(stop) {
             Option::Some(b) => {
@@ -697,16 +695,16 @@ fn poison_rows(
             },
             Option::None => return Option::None,
         }
-        stop = wrapping_add(stop, 1);
+        stop = stop +% 1;
     }
     let mut diagnostics = ChunkSeq::new[u8]();
     // `[` objects `]`.
-    if wrapping_sub(tab, ROW_POISON_PREFIX) > 2 {
-        diagnostics.extend(in dump[wrapping_add(ROW_POISON_PREFIX, 1)..wrapping_sub(tab, 1)]);
+    if (tab -% ROW_POISON_PREFIX) > 2 {
+        diagnostics.extend(in dump[(ROW_POISON_PREFIX +% 1)..(tab -% 1)]);
     }
     let mut metadata = ChunkSeq::new[u8]();
-    metadata.extend(in dump[wrapping_add(tab, 1)..stop]);
-    Option::Some(Poison { diagnostics: diagnostics, metadata: metadata })
+    metadata.extend(in dump[(tab +% 1)..stop]);
+    Option::Some(Poison { diagnostics, metadata })
 }
 
 // The outstanding linear obligations at the hover position (`obligation_text`):
@@ -776,7 +774,7 @@ pub fn obligation_text_view(
     if !row_span(in dump, ROW_HOVER, inout start, inout end) {
         return OBLIGATIONS_DECLINED;
     }
-    if wrapping_sub(end, start) == NULL_ROW.len() && starts_with(in dump, start, in NULL_ROW) {
+    if (end -% start) == NULL_ROW.len() && starts_with(in dump, start, in NULL_ROW) {
         return OBLIGATIONS_NONE;
     }
     text.extend(in dump[start..end]);

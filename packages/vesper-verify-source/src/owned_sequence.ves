@@ -1,6 +1,7 @@
 // Each owned sequence starts with its entry-state view, or the empty view for
 // a fresh allocation. A push appends exactly one symbolic argument and leaves
 // every other owned root unaffected. No equality law on element types is needed.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{Parser, Report, erase_span, kind, spells, take_word, unlocated, words};
 use self::pact_contract::symbol;
 use @vesper/check-lower-input::lowered_from_source;
@@ -38,10 +39,10 @@ fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let sym = ident(inout p, in src)?;
-    Option::Some(Name { sym: sym, start: start, end: end })
+    Option::Some(Name { sym, start, end })
 }
 
-fn has(in values: ChunkSeq[u32], id: u32) -> bool {
+fn has(in values: Slice[u32], id: u32) -> bool {
     for v in values {
         if v == id {
             return true;
@@ -50,7 +51,7 @@ fn has(in values: ChunkSeq[u32], id: u32) -> bool {
     false
 }
 
-fn index(in roots: ChunkSeq[Root], name: u32) -> Option[u64] {
+fn index(in roots: Slice[Root], name: u32) -> Option[u64] {
     for i in 0..roots.len() {
         if let Option::Some(r) = roots.try_get(i) {
             if r.name == name {
@@ -91,13 +92,13 @@ pub fn check(
     if !words(inout p, in src, in ": mod copy ] (") {
         return Option::None;
     }
-    let mut values = ChunkSeq::new[u32]();
+    let mut values = take_vector[u32](inout p.work.ids);
     let mut roots = ChunkSeq::new[Root]();
     while kind(in p) != @vesper/front::kinds::k_r_paren() {
         let owner = take_word(inout p, in src, in "inout");
         let id = ident(inout p, in src)?;
-        if has(in values, id)
-            || index(in roots, id) != Option::None
+        if has(in values.as_slice(), id)
+            || index(in roots.as_slice(), id) != Option::None
             || !take_word(inout p, in src, in ":")
         {
             return Option::None;
@@ -141,7 +142,7 @@ pub fn check(
     let mut target: Option[u64] = Option::None;
     if !take_word(inout p, in src, in "result") {
         let id = ident(inout p, in src)?;
-        target = Option::Some(index(in roots, id)?);
+        target = Option::Some(index(in roots.as_slice(), id)?);
     } else if !returns {
         return Option::None;
     }
@@ -158,18 +159,18 @@ pub fn check(
             return Option::None;
         }
         let id = ident(inout p, in src)?;
-        prefix = Option::Some(index(in roots, id)?);
+        prefix = Option::Some(index(in roots.as_slice(), id)?);
         if !words(inout p, in src, in ". view ( ) )") {
             return Option::None;
         }
     }
-    let mut expected = ChunkSeq::new[u32]();
+    let mut expected = take_vector[u32](inout p.work.ids);
     while take_word(inout p, in src, in ".") {
         if !take_word(inout p, in src, in APPENDED) || !take_word(inout p, in src, in "(") {
             return Option::None;
         }
         let value = ident(inout p, in src)?;
-        if !has(in values, value) || !take_word(inout p, in src, in ")") {
+        if !has(in values.as_slice(), value) || !take_word(inout p, in src, in ")") {
             return Option::None;
         }
         expected.push(value);
@@ -185,8 +186,8 @@ pub fn check(
             let mutable = take_word(inout p, in src, in "mut");
             let slot = placed(inout p, in src)?;
             let id = slot.sym;
-            if index(in roots, id) != Option::None
-                || has(in values, id)
+            if index(in roots.as_slice(), id) != Option::None
+                || has(in values.as_slice(), id)
                 || !words(inout p, in src, in "= ChunkSeq :: new")
                 || !type_arg(inout p, in src, ty)
                 || !words(inout p, in src, in "( ) ;")
@@ -197,7 +198,7 @@ pub fn check(
             events.push(Operation::Reserve(slot));
         } else {
             let receiver = placed(inout p, in src)?;
-            let owner = index(in roots, receiver.sym)?;
+            let owner = index(in roots.as_slice(), receiver.sym)?;
             if spells(in p, in src, in "}") {
                 // An inout parameter is borrowed. Moving it out would leave
                 // the caller's root uninitialized at function exit.
@@ -236,7 +237,7 @@ pub fn check(
                 return Option::None;
             }
             let value = placed(inout p, in src)?;
-            if !has(in values, value.sym) || !words(inout p, in src, in ") ;") {
+            if !has(in values.as_slice(), value.sym) || !words(inout p, in src, in ") ;") {
                 return Option::None;
             }
             match roots.try_get_mut(owner) {
@@ -259,6 +260,7 @@ pub fn check(
             }
         }
     }
+    return_vector[u32](inout p.work.ids, sink values);
     if !take_word(inout p, in src, in "}")
         || kind(in p) != k_eof()
         || returns != (returned != Option::None)
@@ -301,10 +303,11 @@ pub fn check(
         },
         Option::None => return Option::None,
     };
+    return_vector[u32](inout p.work.ids, sink expected);
     // Distinct entry roots may have different lengths. For equal prefixes,
     // different lengths or unequal generic arguments witness inequality.
     if !equal {
-        return Option::Some(Report { status: REFUTED, start: start, end: end });
+        return Option::Some(Report { status: REFUTED, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());

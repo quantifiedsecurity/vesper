@@ -83,7 +83,7 @@ pub struct Db {
 }
 
 // Word `i` of `s`, or 0 past its end.
-fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn word_at(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -120,7 +120,7 @@ pub fn db_new(nq: u64, sink eq: ChunkSeq[u64], sink oracle: Oracle) -> Db {
 
 // A new input (salsa's `Input::new`): its value counts as changed in the
 // current revision, which does not advance.
-pub fn input_new(inout db: Db) -> u64 {
+pub fn input_new(inout db.{in_changed, in_state, memo_of, nq, revision}: Db) -> u64 {
     let row = db.in_changed.len();
     db.in_changed.push(db.revision);
     db.in_state.push(0);
@@ -132,13 +132,13 @@ pub fn input_new(inout db: Db) -> u64 {
 
 // An input setter: a new revision, in which this input changed. Setters
 // do not compare values.
-pub fn input_set(inout db: Db, row: u64) {
+pub fn input_set(inout db.{in_changed, in_state, revision}: Db, row: u64) {
     db.revision = db.revision +% 1;
     set_word(inout db.in_changed, row, db.revision);
-    set_word(inout db.in_state, row, word_at(in db.in_state, row) +% 1);
+    set_word(inout db.in_state, row, word_at(in db.in_state.as_slice(), row) +% 1);
 }
 
-fn note(inout db: Db, kind: u64, q: u64, f: u64) {
+fn note(inout db.{log}: Db, kind: u64, q: u64, f: u64) {
     db.log.push(kind);
     db.log.push(q);
     db.log.push(f);
@@ -158,9 +158,9 @@ fn lookup(in o: Oracle, f: u64, q: u64, s: u64) -> u64 {
         }
         let mid = lo +% ((hi -% lo) >> 1);
         let k = mid *% Key::Words;
-        let mid_row = word_at(in o.keys, k +% Key::Row);
-        let mid_query = word_at(in o.keys, k +% Key::Query);
-        let mid_state = word_at(in o.keys, k +% Key::State);
+        let mid_row = word_at(in o.keys.as_slice(), k +% Key::Row);
+        let mid_query = word_at(in o.keys.as_slice(), k +% Key::Query);
+        let mid_state = word_at(in o.keys.as_slice(), k +% Key::State);
         if mid_row == f && mid_query == q && mid_state == s {
             return mid;
         }
@@ -179,7 +179,7 @@ fn lookup(in o: Oracle, f: u64, q: u64, s: u64) -> u64 {
 // equals the old one.
 fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
     note(inout db, Log::Execute, q, f);
-    let recorded = lookup(in db.oracle, f, q, word_at(in db.in_state, f));
+    let recorded = lookup(in db.oracle, f, q, word_at(in db.in_state.as_slice(), f));
     let mut fingerprint: u64 = 0;
     let mut changed: u64 = FIRST_REVISION;
     // Reads fetch (and may execute) other queries, which add their own
@@ -188,19 +188,19 @@ fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
     if recorded == NONE {
         note(inout db, Log::Missing, q, f);
     } else {
-        let at = word_at(in db.oracle.at, recorded);
-        fingerprint = word_at(in db.oracle.data, at +% Recorded::Fingerprint);
-        let reads = word_at(in db.oracle.data, at +% Recorded::Reads);
+        let at = word_at(in db.oracle.at.as_slice(), recorded);
+        fingerprint = word_at(in db.oracle.data.as_slice(), at +% Recorded::Fingerprint);
+        let reads = word_at(in db.oracle.data.as_slice(), at +% Recorded::Reads);
         for i in 0..reads {
             let e = (at +% Recorded::First) +% (i *% Read::Words);
-            let tag = word_at(in db.oracle.data, e +% Read::Tag);
-            let read_row = word_at(in db.oracle.data, e +% Read::Row);
-            let read_query = word_at(in db.oracle.data, e +% Read::Query);
+            let tag = word_at(in db.oracle.data.as_slice(), e +% Read::Tag);
+            let read_row = word_at(in db.oracle.data.as_slice(), e +% Read::Row);
+            let read_query = word_at(in db.oracle.data.as_slice(), e +% Read::Query);
             if tag == Edge::Input {
-                changed = max64(changed, word_at(in db.in_changed, read_row));
+                changed = max64(changed, word_at(in db.in_changed.as_slice(), read_row));
             } else {
                 let read_memo = fetch_memo(inout db, read_query, read_row);
-                changed = max64(changed, word_at(in db.m_changed, read_memo));
+                changed = max64(changed, word_at(in db.m_changed.as_slice(), read_memo));
             }
             reads_of.push(tag);
             reads_of.push(read_row);
@@ -210,13 +210,15 @@ fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
     let start = db.edges.len();
     let len = reads_of.len();
     for i in 0..len {
-        db.edges.push(word_at(in reads_of, i));
+        db.edges.push(word_at(in reads_of.as_slice(), i));
     }
     let mut row = m;
     if m == NONE {
         row = memo_new(inout db, q, f);
-    } else if word_at(in db.eq, q) == 1 && word_at(in db.m_fingerprint, m) == fingerprint {
-        changed = word_at(in db.m_changed, m);
+    } else if word_at(in db.eq.as_slice(), q) == 1
+        && word_at(in db.m_fingerprint.as_slice(), m) == fingerprint
+    {
+        changed = word_at(in db.m_changed.as_slice(), m);
     }
     set_word(inout db.m_verified, row, db.revision);
     set_word(inout db.m_changed, row, changed);
@@ -243,19 +245,19 @@ fn memo_new(inout db: Db, q: u64, f: u64) -> u64 {
 // was verified; the first changed one stops the walk. An unchanged memo is
 // marked verified (salsa's `DidValidateMemoizedValue`).
 fn deep_verify(inout db: Db, q: u64, f: u64, m: u64) -> bool {
-    let verified = word_at(in db.m_verified, m);
-    let at = word_at(in db.m_edges_at, m);
-    let n = word_at(in db.m_edges_len, m);
+    let verified = word_at(in db.m_verified.as_slice(), m);
+    let at = word_at(in db.m_edges_at.as_slice(), m);
+    let n = word_at(in db.m_edges_len.as_slice(), m);
     let mut i: u64 = 0;
     loop {
         if i >= n {
             break;
         }
-        let tag = word_at(in db.edges, at +% (i +% Read::Tag));
-        let read_row = word_at(in db.edges, at +% (i +% Read::Row));
-        let read_query = word_at(in db.edges, at +% (i +% Read::Query));
+        let tag = word_at(in db.edges.as_slice(), at +% (i +% Read::Tag));
+        let read_row = word_at(in db.edges.as_slice(), at +% (i +% Read::Row));
+        let read_query = word_at(in db.edges.as_slice(), at +% (i +% Read::Query));
         let changed = if tag == Edge::Input {
-            word_at(in db.in_changed, read_row) > verified
+            word_at(in db.in_changed.as_slice(), read_row) > verified
         } else {
             changed_after(inout db, read_query, read_row, verified)
         };
@@ -272,25 +274,25 @@ fn deep_verify(inout db: Db, q: u64, f: u64, m: u64) -> bool {
 // `maybe_changed_after`: whether query q on row f changed after `rev`,
 // verifying (and if need be executing) it first.
 fn changed_after(inout db: Db, q: u64, f: u64, rev: u64) -> bool {
-    let m = word_at(in db.memo_of, slot(in db, q, f));
+    let m = word_at(in db.memo_of.as_slice(), slot(in db, q, f));
     if m == NONE {
         return true;
     }
-    if word_at(in db.m_verified, m) == db.revision {
-        return word_at(in db.m_changed, m) > rev;
+    if word_at(in db.m_verified.as_slice(), m) == db.revision {
+        return word_at(in db.m_changed.as_slice(), m) > rev;
     }
     if deep_verify(inout db, q, f, m) {
-        return word_at(in db.m_changed, m) > rev;
+        return word_at(in db.m_changed.as_slice(), m) > rev;
     }
     let row = execute(inout db, q, f, m);
-    word_at(in db.m_changed, row) > rev
+    word_at(in db.m_changed.as_slice(), row) > rev
 }
 
 // `fetch`: the memo row of query q on row f, current in this revision.
 fn fetch_memo(inout db: Db, q: u64, f: u64) -> u64 {
-    let m = word_at(in db.memo_of, slot(in db, q, f));
+    let m = word_at(in db.memo_of.as_slice(), slot(in db, q, f));
     if m != NONE {
-        if word_at(in db.m_verified, m) == db.revision {
+        if word_at(in db.m_verified.as_slice(), m) == db.revision {
             return m;
         }
         if deep_verify(inout db, q, f, m) {
@@ -303,13 +305,13 @@ fn fetch_memo(inout db: Db, q: u64, f: u64) -> u64 {
 // The fingerprint of query q on row f's current value.
 pub fn fetch(inout db: Db, q: u64, f: u64) -> u64 {
     let m = fetch_memo(inout db, q, f);
-    word_at(in db.m_fingerprint, m)
+    word_at(in db.m_fingerprint.as_slice(), m)
 }
 
 pub fn db_log(in db: Db) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity(db.log.len());
     for i in 0..db.log.len() {
-        r#out.push(word_at(in db.log, i));
+        r#out.push(word_at(in db.log.as_slice(), i));
     }
     r#out
 }
@@ -330,8 +332,8 @@ pub fn oracle_push(inout o: Oracle, f: u64, q: u64, s: u64, fp: u64) -> u64 {
 }
 
 // Adds a read to the result whose read count is at `count_at`.
-pub fn oracle_read(inout o: Oracle, count_at: u64, tag: u64, f: u64, q: u64) {
-    let n = word_at(in o.data, count_at);
+pub fn oracle_read(inout o.{data}: Oracle, count_at: u64, tag: u64, f: u64, q: u64) {
+    let n = word_at(in o.data.as_slice(), count_at);
     set_word(inout o.data, count_at, n +% 1);
     o.data.push(tag);
     o.data.push(f);

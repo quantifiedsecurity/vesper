@@ -100,23 +100,36 @@ pub fn auditor_new() -> Auditor {
     }
 }
 
-pub fn auditor_opened(inout a: Auditor) {
+pub fn auditor_opened(inout a.{opened}: Auditor) {
     a.opened = a.opened +% 1;
 }
 
-pub fn auditor_closed(inout a: Auditor) {
+pub fn auditor_closed(inout a.{closed}: Auditor) {
     a.closed = a.closed +% 1;
 }
 
-pub fn auditor_faulted(inout a: Auditor) {
+pub fn auditor_faulted(inout a.{faulted}: Auditor) {
     a.faulted = a.faulted +% 1;
 }
 
-pub fn auditor_dup(inout a: Auditor) {
+pub fn auditor_dup(inout a.{duplicates_discarded}: Auditor) {
     a.duplicates_discarded = a.duplicates_discarded +% 1;
 }
 
-pub fn auditor_leak(inout a: Auditor, channel: u64, in role: Str, in state: Str) {
+pub fn auditor_leak(
+    inout a.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+    channel: u64,
+    in role: Str,
+    in state: Str
+) {
     a.leaked = a.leaked +% 1;
     a.leak_chan.push(channel);
     let ro = a.txt.len();
@@ -350,7 +363,15 @@ fn write_expected(in m: Mon, inout out_b: ChunkSeq[u8]) {
 }
 
 fn write_violation(inout m: Mon, send: bool, peer: u64, in label: Slice[u8], in pty: Slice[u8]) {
-    let mut ea = ChunkSeq::new[u8]();
+    begin_violation(inout m, send);
+    m.err_b.extend(in label);
+    push_str_to(inout m.err_b, "(");
+    m.err_b.extend(in pty);
+    end_violation(inout m, send, peer);
+}
+
+fn begin_violation(inout m: Mon, send: bool) {
+    let mut ea = replace(inout m.err_a, ChunkSeq::new[u8]());
     write_expected(in m, inout ea);
     m.err_a = ea;
     m.err_b.clear();
@@ -359,9 +380,9 @@ fn write_violation(inout m: Mon, send: bool, peer: u64, in label: Slice[u8], in 
     } else {
         push_str_to(inout m.err_b, "receive ");
     }
-    m.err_b.extend(in label);
-    push_str_to(inout m.err_b, "(");
-    m.err_b.extend(in pty);
+}
+
+fn end_violation(inout m: Mon, send: bool, peer: u64) {
     if send {
         push_str_to(inout m.err_b, ") to ");
     } else {
@@ -380,53 +401,42 @@ fn m_unfold(in m: Mon, id: u64) -> u64 {
 // BFS over reachable nodes in `c` starting from `start`, ensuring `c.lu` is
 // populated for every reachable node before packing into `Mon`.
 fn pre_unfold(inout c: C, start: u64) {
-    let n0 = c.lt.len();
-    let mut seen: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](n0);
-    let mut q: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in 0..n0 {
-        seen.push(false);
-    }
-    q.push(start);
+    // Reuse the exploration queue and state builder during monitor packing.
+    c.sb.clear();
+    c.sb.resize(c.lt.len(), 0);
+    c.work.clear();
+    c.work.push(start);
     let mut qi: u64 = 0;
     loop {
-        if qi >= q.len() {
+        if qi >= c.work.len() {
             break;
         }
-        let id = sw(in q, qi);
+        let id = sw(in c.work, qi);
         qi = inc(qi);
-        if id < seen.len() {
-            let already = match seen.try_get(id) {
-                Option::Some(v) => v,
-                Option::None => false,
-            };
-            if already {
+        if id < c.sb.len() {
+            if sw(in c.sb, id) != 0 {
                 continue;
             }
-            let _ = seen.try_set(id, true);
+            let _ = c.sb.try_set(id, 1);
         }
         let u = unfold(inout c, id);
-        // `unfold` may allocate new nodes; extend `seen` to cover them.
-        loop {
-            if seen.len() >= c.lt.len() {
-                break;
-            }
-            seen.push(false);
-        }
+        // Unfold can intern new nodes. Give each a fresh visited flag.
+        c.sb.resize(c.lt.len(), 0);
         if u != id {
-            q.push(u);
+            c.work.push(u);
         }
         let tag = lt(in c, id);
         if tag == LTag::Send || tag == LTag::Recv {
             let nx = ld(in c, id);
-            q.push(nx);
+            c.work.push(nx);
         } else if tag == LTag::Action || tag == LTag::Rec {
             let nx = lb(in c, id);
-            q.push(nx);
+            c.work.push(nx);
         } else if tag == LTag::Select || tag == LTag::Offer {
             let n = lkn(in c, id);
             for i in 0..n {
                 let nx = lbr(in c, id, i, Br::Next);
-                q.push(nx);
+                c.work.push(nx);
             }
         }
     }
@@ -485,7 +495,7 @@ fn pack_from_c(inout c: C, start: u64, role_sym: u64) -> Mon {
     m
 }
 
-fn copy_c_errors_to_mon(in c: C, inout m: Mon) {
+fn copy_c_errors_to_mon(in c: C, inout m.{err_words, sy_len, sy_off, sy_txt}: Mon) {
     let ns = c.sy_off.len();
     for i in 0..ns {
         let o = sw(in c.sy_off, i);
@@ -657,7 +667,7 @@ pub fn mon_expected(inout m: Mon) {
     m.err_a = ea;
 }
 
-pub fn mon_role_bytes(inout m: Mon) {
+pub fn mon_role_bytes(inout m.{err_a, role_sym, sy_len, sy_off, sy_txt}: Mon) {
     m.err_a.clear();
     let rsym = m.role_sym;
     let off = sw(in m.sy_off, rsym);
@@ -773,21 +783,13 @@ fn step_syms(inout m: Mon, send: bool, peer: u64, lsym: u64, psym: u64) -> u64 {
         m.cur = m_unfold(in m, found_next);
         return StepErr::Ok;
     }
-    let lo = sw(in m.sy_off, lsym);
-    let ll = sw(in m.sy_len, lsym);
-    let po = sw(in m.sy_off, psym);
-    let pl = sw(in m.sy_len, psym);
-    let mut lb = ChunkSeq::new[u8]();
-    for i in 0..ll {
-        let b = sb(in m.sy_txt, add(lo, i));
-        lb.push(b);
-    }
-    let mut pb = ChunkSeq::new[u8]();
-    for i in 0..pl {
-        let b = sb(in m.sy_txt, add(po, i));
-        pb.push(b);
-    }
-    write_violation(inout m, send, peer, in lb.as_slice(), in pb.as_slice());
+    begin_violation(inout m, send);
+    let mut message = replace(inout m.err_b, ChunkSeq::new[u8]());
+    push_sym_to(in m, lsym, inout message);
+    push_str_to(inout message, "(");
+    push_sym_to(in m, psym, inout message);
+    m.err_b = message;
+    end_violation(inout m, send, peer);
     StepErr::Violation
 }
 
@@ -826,14 +828,14 @@ pub fn mon_ep_send(inout m: Mon, in to_name: Str, in label: Str, in payload: Str
         return EpSendOut { status: EpSendStatus::UnknownRole, peer: 0, seq: 0 };
     }
     if step_slice(inout m, true, peer, in label.as_bytes(), in payload.as_bytes()) != StepErr::Ok {
-        return EpSendOut { status: EpSendStatus::ProtocolViolation, peer: peer, seq: 0 };
+        return EpSendOut { status: EpSendStatus::ProtocolViolation, peer, seq: 0 };
     }
     let seq = sw(in m.send_seq, peer);
     if seq == MAX_U64 {
-        return EpSendOut { status: EpSendStatus::NetClosed, peer: peer, seq: 0 };
+        return EpSendOut { status: EpSendStatus::NetClosed, peer, seq: 0 };
     }
     setw(inout m.send_seq, peer, inc(seq));
-    EpSendOut { status: EpSendStatus::Ok, peer: peer, seq: seq }
+    EpSendOut { status: EpSendStatus::Ok, peer, seq }
 }
 
 fn reorder_find(in m: Mon, peer: u64, seq: u64) -> u64 {
@@ -847,7 +849,7 @@ fn reorder_find(in m: Mon, peer: u64, seq: u64) -> u64 {
     none()
 }
 
-fn reorder_remove(inout m: Mon, idx: u64) {
+fn reorder_remove(inout m.{reorder}: Mon, idx: u64) {
     let n = m.reorder.len() / REORDER_STRIDE;
     let last = n -% 1;
     if idx != last {
@@ -871,7 +873,7 @@ pub fn mon_ep_pre_recv(inout m: Mon, in from_name: Str) -> EpPreRecvOut {
     let want = sw(in m.recv_seq, peer);
     let idx = reorder_find(in m, peer, want);
     if idx == none() {
-        return EpPreRecvOut { status: EpPreRecvStatus::NeedTransport, peer: peer, slot: 0 };
+        return EpPreRecvOut { status: EpPreRecvStatus::NeedTransport, peer, slot: 0 };
     }
     let base = idx *% REORDER_STRIDE;
     let slot = sw(in m.reorder, add(base, 2));
@@ -880,9 +882,9 @@ pub fn mon_ep_pre_recv(inout m: Mon, in from_name: Str) -> EpPreRecvOut {
     reorder_remove(inout m, idx);
     setw(inout m.recv_seq, peer, inc(want));
     if step_syms(inout m, false, peer, lsym, psym) != StepErr::Ok {
-        return EpPreRecvOut { status: EpPreRecvStatus::ProtocolViolation, peer: peer, slot: slot };
+        return EpPreRecvOut { status: EpPreRecvStatus::ProtocolViolation, peer, slot };
     }
-    EpPreRecvOut { status: EpPreRecvStatus::Hit, peer: peer, slot: slot }
+    EpPreRecvOut { status: EpPreRecvStatus::Hit, peer, slot }
 }
 
 pub fn mon_ep_on_frame(

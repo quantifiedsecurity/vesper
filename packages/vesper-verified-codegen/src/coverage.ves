@@ -23,15 +23,15 @@ struct Reader {
 impl Reader {
     fn word(inout self, in input: Slice[u8]) -> u64 {
         let value = input.try_read_u64_le(self.offset).unwrap_or(0);
-        self.offset = wrapping_add(self.offset, WORD_BYTES);
+        self.offset = self.offset +% WORD_BYTES;
         value
     }
 
     fn text(inout self, in input: Slice[u8]) -> Text {
         let len = self.word(in input);
         let start = self.offset;
-        self.offset = wrapping_add(start, len);
-        Text { start: start, end: self.offset }
+        self.offset = start +% len;
+        Text { start, end: self.offset }
     }
 }
 
@@ -44,11 +44,13 @@ copy struct Detail {
     construct: u64,
     text: Text,
     count: u64,
+    next: u64,
 }
 
 struct Dictionary {
     constructs: ChunkSeq[Construct],
     details: ChunkSeq[Detail],
+    heads: ChunkSeq[u64],
 }
 
 impl Dictionary {
@@ -61,7 +63,7 @@ impl Dictionary {
     fn detail(in self, index: u64) -> Detail {
         self.details
             .try_get(index)
-            .unwrap_or(Detail { construct: 0, text: Text { start: 0, end: 0 }, count: 0 })
+            .unwrap_or(Detail { construct: 0, text: Text { start: 0, end: 0 }, count: 0, next: 0 })
     }
 }
 
@@ -75,11 +77,11 @@ fn dictionary(in input: Slice[u8], inout reader: Reader) -> Dictionary {
         let count = reader.word(in input);
         for index in 0..count {
             let text = reader.text(in input);
-            details.push(Detail { construct: construct, text: text, count: 0 });
+            details.push(Detail { construct, text, count: 0, next: 0 });
         }
-        constructs.push(Construct { name: name, details_end: details.len() });
+        constructs.push(Construct { name, details_end: details.len() });
     }
-    Dictionary { constructs: constructs, details: details }
+    Dictionary { constructs, details, heads: ChunkSeq::new[u64]() }
 }
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -116,7 +118,7 @@ fn aligned_count(inout r#out: ChunkSeq[u8], count: u64) {
         if rest == 0 {
             break;
         }
-        digits = wrapping_add(digits, 1);
+        digits = digits +% 1;
         rest = rest / 10;
     }
     for column in digits..DETAIL_WIDTH {
@@ -125,42 +127,39 @@ fn aligned_count(inout r#out: ChunkSeq[u8], count: u64) {
     put_decimal(inout r#out, count);
 }
 
-fn details(inout r#out: ChunkSeq[u8], in input: Slice[u8], in dict: Dictionary, max_count: u64) {
+fn details(inout r#out: ChunkSeq[u8], in input: Slice[u8], inout dict: Dictionary, max_count: u64) {
     // Bucket by frequency. Reverse insertion preserves dictionary order
     // within each bucket. The links store one-based detail indices.
-    let mut heads = ChunkSeq::with_capacity[u64](wrapping_add(max_count, 1));
-    for count in 0..wrapping_add(max_count, 1) {
-        heads.push(0);
-    }
-    let mut next = ChunkSeq::with_capacity[u64](dict.details.len());
+    dict.heads.resize(max_count +% 1, 0);
     let mut index = dict.details.len();
     loop {
         if index == 0 {
             break;
         }
-        let detail = dict.detail(wrapping_sub(index, 1));
-        next.push(heads.try_get(detail.count).unwrap_or(0));
-        let updated = heads.try_set(detail.count, index);
-        index = wrapping_sub(index, 1);
+        let mut detail = dict.detail(index -% 1);
+        detail.next = dict.heads.try_get(detail.count).unwrap_or(0);
+        let _ = dict.details.try_set(index -% 1, detail);
+        let updated = dict.heads.try_set(detail.count, index);
+        index = index -% 1;
     }
     let mut count = max_count;
     loop {
         if count == 0 {
             break;
         }
-        let mut link = heads.try_get(count).unwrap_or(0);
+        let mut link = dict.heads.try_get(count).unwrap_or(0);
         loop {
             if link == 0 {
                 break;
             }
-            let detail = dict.detail(wrapping_sub(link, 1));
+            let detail = dict.detail(link -% 1);
             put(inout r#out, in "  ");
             aligned_count(inout r#out, count);
             r#out.push(SPACE);
             detail_text(inout r#out, in input, in dict, detail);
-            link = next.try_get(wrapping_sub(dict.details.len(), link)).unwrap_or(0);
+            link = detail.next;
         }
-        count = wrapping_sub(count, 1);
+        count = count -% 1;
     }
 }
 
@@ -172,48 +171,31 @@ pub fn coverage_listing(in input: Slice[u8]) -> ChunkSeq[u8] {
     let mut complete_ok: u64 = 0;
     let mut refusal_count: u64 = 0;
     let mut max_count: u64 = 0;
-    let mut body = ChunkSeq::with_capacity[u8](input.len());
+    // Count first, then replay the records into the final output buffer.
+    let records = reader.offset;
     for function in 0..function_count {
-        let name = reader.text(in input);
-        let rows = reader.word(in input);
+        let _ = reader.text(in input);
+        let _ = reader.word(in input);
         let own_count = reader.word(in input);
-        put_text(inout body, in input, name);
         if own_count == 0 {
-            own_ok = wrapping_add(own_ok, 1);
-        } else {
-            put(inout body, in ":\n");
+            own_ok = own_ok +% 1;
         }
-        refusal_count = wrapping_add(refusal_count, own_count);
+        refusal_count = refusal_count +% own_count;
         for refusal in 0..own_count {
             let index = reader.word(in input);
             let mut detail = dict.detail(index);
-            detail.count = wrapping_add(detail.count, 1);
+            detail.count = detail.count +% 1;
             if detail.count > max_count {
                 max_count = detail.count;
             }
             let updated = dict.details.try_set(index, detail);
-            put(inout body, in "  ");
-            detail_text(inout body, in input, in dict, detail);
         }
         let callee_count = reader.word(in input);
         if callee_count == 0 && own_count == 0 {
-            complete_ok = wrapping_add(complete_ok, 1);
-            put(inout body, in ": ok, ");
-            put_decimal(inout body, rows);
-            put(inout body, in " rows\n");
+            complete_ok = complete_ok +% 1;
         }
-        if callee_count > 0 {
-            if own_count == 0 {
-                put(inout body, in ":\n");
-            }
-            put(inout body, in "  calls refused: ");
-            for callee in 0..callee_count {
-                if callee != 0 {
-                    put(inout body, in ", ");
-                }
-                put_text(inout body, in input, reader.text(in input));
-            }
-            body.push(NEWLINE);
+        for callee in 0..callee_count {
+            let _ = reader.text(in input);
         }
     }
 
@@ -227,7 +209,7 @@ pub fn coverage_listing(in input: Slice[u8]) -> ChunkSeq[u8] {
         let entry = dict.construct(construct);
         let mut count: u64 = 0;
         for index in start..entry.details_end {
-            count = wrapping_add(count, dict.detail(index).count);
+            count = count +% dict.detail(index).count;
         }
         put(inout r#out, in "  ");
         put_text(inout r#out, in input, entry.name);
@@ -235,8 +217,41 @@ pub fn coverage_listing(in input: Slice[u8]) -> ChunkSeq[u8] {
         start = entry.details_end;
     }
     put(inout r#out, in "by detail:\n");
-    details(inout r#out, in input, in dict, max_count);
+    details(inout r#out, in input, inout dict, max_count);
     r#out.push(NEWLINE);
-    r#out.extend(in body.as_slice());
+    reader.offset = records;
+    for function in 0..function_count {
+        let name = reader.text(in input);
+        let rows = reader.word(in input);
+        let own_count = reader.word(in input);
+        put_text(inout r#out, in input, name);
+        if own_count != 0 {
+            put(inout r#out, in ":\n");
+        }
+        for refusal in 0..own_count {
+            let detail = dict.detail(reader.word(in input));
+            put(inout r#out, in "  ");
+            detail_text(inout r#out, in input, in dict, detail);
+        }
+        let callee_count = reader.word(in input);
+        if callee_count == 0 && own_count == 0 {
+            put(inout r#out, in ": ok, ");
+            put_decimal(inout r#out, rows);
+            put(inout r#out, in " rows\n");
+        }
+        if callee_count > 0 {
+            if own_count == 0 {
+                put(inout r#out, in ":\n");
+            }
+            put(inout r#out, in "  calls refused: ");
+            for callee in 0..callee_count {
+                if callee != 0 {
+                    put(inout r#out, in ", ");
+                }
+                put_text(inout r#out, in input, reader.text(in input));
+            }
+            r#out.push(NEWLINE);
+        }
+    }
     r#out
 }

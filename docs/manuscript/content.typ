@@ -288,6 +288,8 @@ These six invariants describe the intended lookahead properties; the current pro
 === 2.2 Normative LL(2) Surface Grammar
 <ch-2-2>
 
+The expression `r.seq[T]()` uses the ordinary generic method call syntax. The receiver must resolve to a live region capability for the built-in constructor to apply. The result type `RegionSeq[r, T]` names that capability first. For a function declaring `[r: Region]`, the call `enqueue[scratch: Region](inout work, node)` supplies the actual capability explicitly. Section 13 defines the lifetime and storage rules.
+
 The normative surface grammar below is machine-verified to be unambiguous LL(2) (zero `FIRST_2`/`FOLLOW_2` conflicts, zero undefined, unreachable, or unproductive nonterminals) by `crates/vesper-syntax/src/ll2_grammar.rs`. Key LL(2) disambiguations factored into the grammar include: `PackageRoot` (`@pkg/sub`) as a single root token disjoint from `@index`; `BracketType` left-factoring `[T; N]` vs `[T as Trait]::Assoc`; `NonEffType` in return positions so trailing `eff [...]` attaches to the enclosing function; `HeaderExpr` excluding bare struct literals before `{`; `LetInitExpr` excluding bare `if` before `let ... else`; comma-separated `MatchArm`/`OpClause` lists; `RefinePat` in `is` refinements; and requiring a `Block` body when a closure specifies `-> T` or `eff [...]`.
 
 ```text
@@ -4447,6 +4449,50 @@ Three invariants follow from `[T-RegionAlloc]` and `[T-RegionScope]`:
 A dereference `*box` reads a copy payload through the box's allocating capability. The capability identity survives source label shadowing and calls to functions that declare the region in their effect row. Standalone Stage 2 Wasm charges each payload its native layout size with a minimum of eight bytes. It uses the region's allocation and watermark order to account for `take`, `commit`, and `rewind`. Copy reads snapshot the payload, and a stale handle or an allocation past capacity traps.
 
 
+*Bounded region sequences (proposed for owner review).* `r.seq[T]()` constructs an empty affine owner of type `RegionSeq[r, T]` with zero length and zero capacity. The descriptor consumes no region bytes or allocation records. Its backing storage comes exclusively from the bounded region identified by `r`. There is no conversion to or from an owned `ChunkSeq[T]`.
+
+`T` must be copyable. Every capability in the concrete element type, including hidden capture dependencies, must remain valid throughout the lifetime of `r`. This condition is checked again when an abstract type is instantiated or a value is erased. An inner region's reference cannot be stored in an outer region's sequence.
+
+```
+fn enqueue[r: Region](inout work: RegionSeq[r, u32], node: u32)
+    -> bool eff [r: Region] {
+    if work.try_reserve_exact(1) {
+        work.push(node);
+        true
+    } else {
+        false
+    }
+}
+
+fn example() -> bool {
+    region scratch(cap = 24) {
+        let mut work = scratch.seq[u32]();
+        work.reserve_exact(6);
+        enqueue[scratch: Region](inout work, 42)
+    }
+}
+```
+
+The example demonstrates explicit brand substitution and a fallible append. For repeated appends, reserving a proven bound once avoids repeated exact growth.
+
+Use the existing explicit region argument syntax. This revision introduces no argument-based brand inference. Distinct formal region parameters require distinct actual capabilities. Two disjoint sequences from the same region can be lent to a helper declaring one formal region shared by both parameters. The usual place-disjointness checks apply independently. A name shadowing `r` does not acquire its identity.
+
+Every operation on a sequence, including construction, reads, view creation, mutation, moves and implicit disposal, requires the live capability and contributes `r: Region` to the observed row. Scope cleanup precedes discharge of that effect. This rule grants no general heap authority. The current core's ambient heap operations remain a separate issue. A function receiving only a slice need not name the owner's region. The loan at the call site keeps the owner and brand live.
+
+*Containment.* The free capabilities of a closure value include the union of the free capabilities of all captured places, transitively, in addition to those in its signature and observed row. Compute this set before discarding unused captures or simplifying the body. Moving a descriptor into a discard binding does not erase its brand. Apply the same rule to the concrete payload of a trait object, including a boxed object, and to generic or existential packaging.
+
+A coercion, interface or storage location unable to retain these dependencies must reject the value. In particular, an unbranded function or object type cannot hide a branded capture. An effect handler cannot discharge a value dependency. A closure that reads only `work.len()` and one that merely consumes `work` are both subject to this rule.
+
+On leaving the region, its brand must be absent from the result and every surviving place, including outer fields, output loans, handler state and captured environments. A sequence may move between local owners within its brand. It cannot be pinned, exported as an owned ABI value or sent to another task.
+
+A generator cannot yield across an active region boundary. An operation cannot capture a continuation across that boundary unless resumption is guaranteed immediate, tail and single-use. A potentially aborting effect, including an open row without a sufficient non-abort guarantee, cannot cross a live exclusive loan of the sequence (E0402). Existing restrictions on region exits remain in force.
+
+*Checkpoint exclusion.* For each brand separately, a live sequence and an outstanding watermark are mutually exclusive. A sequence is live from construction, including while empty, until its last owner is consumed or dropped and all dependent loans have ended. A move or swap transfers this obligation. A watermark remains outstanding through moves until commit or rewind. Reject `r.checkpoint()` while any sequence of `r` is live and reject `r.seq[T]()` while any watermark of `r` is outstanding. Existing restrictions on other region allocations still apply.
+
+This rule applies across calls, including callbacks. For each formal region, a checked callable interface records whether execution may create a sequence and whether it may take a checkpoint. These are independent conservative facts, including transitive calls and implicit executions. At a call, substitute actual brands and reject a possible checkpoint for a brand with a live sequence, or possible sequence construction for a brand with an outstanding watermark. Check the callee's own intervening lifetimes within its body. Compute recursive summaries to a fixed point. An unavailable summary permits both operations for each accessible brand, including brands reached through captures or callbacks. An interface cannot erase a restriction through indirect dispatch. A borrow ending at the call does not end the caller's ownership obligation.
+
+A helper that only appends to its argument can therefore run with another live sequence of the same brand. A helper that takes a checkpoint cannot run under those conditions, even if it receives no sequence argument. Use a separate nested region for per-iteration work while keeping an accumulator live in the outer region.
+
 === 13.3 Two-Tier Hardware-Sympathetic Allocator (ShardSlab and VirtualArena)
 <ch-12-3>
 Strata splits runtime memory management into two tiers, both implemented in `@vesper/alloc` over `.vsys` OS virtual-memory syscalls.
@@ -4454,6 +4500,23 @@ Strata splits runtime memory management into two tiers, both implemented in `@ve
 *Tier 1: ShardSlab (Core-Local Heap Backing `eff [Alloc]`).* Each *Vesper Pulse* worker shard owns private 64 KiB slabs partitioned into 48 size classes (`8 B` to `16 KiB`). Same-core allocation and deallocation run a 3-instruction intrusive freelist pop or push with no atomic `LOCK` instructions. When a `portable` fiber migrates across cores and drops an `affine` object, it pushes the pointer onto a cache-line-aligned remote free queue targeting the originating core (in the style of `snmalloc`) so cross-socket coherency traffic amortizes across 64-slot batches. Network and storage buffers shared with `io_uring` (*Vesper Pulse*) and sandboxed C libraries (*Vesper Bridge*) allocate from a dedicated MPK Domain-1 `DmaSlab` backed by 2 MiB hugepages pre-registered with `IORING_REGISTER_BUFFERS`.
 
 *Tier 2: VirtualArena (Contiguous Regions Backing `eff [r: Region]`).* Each arena reserves a contiguous virtual address range (`mmap(MAP_NORESERVE)`) backed by lazy `4 KiB` or `2 MiB` physical page faults and `MADV_FREE` recycling on reset. Tip collections grow contiguously in place with no `memcpy` reallocation and no heap fragmentation. Because the active `Region` state pointer sits in the pinned `vmctx` register (`r15` on `x86_64`, `x28` on `AArch64`), Stage 4 (`packages/vesper-egraph`) fuses sequential bump allocations inside a basic block into one limit check and one pointer addition.
+
+*Sequence buffer accounting.* Define the maximum region payload alignment as 64 bytes. The usable base must meet that alignment, with any backing-store adjustment outside the advertised capacity. Reject a sequence element layout requiring greater alignment. Compute all offsets from zero relative to the usable base. Physical addresses never enter the fit calculation.
+
+The existing word rounding for ordinary region slots does not apply to sequence buffers. Ordinary slots retain their existing size charge and must begin at a suitably aligned offset, at least word-aligned, even after a byte-sized buffer. Charge any intervening padding to the shared cursor. `r.used()` returns this cursor in bytes. Capacity and layout arithmetic use mathematical integers before conversion to target representations.
+
+Let `L` be the initialized length, `C` the current capacity and `R` the required length. Lengths and counts are exposed as `u64`. The portable maximum element count is `u32::MAX` for this revision. A push requires `L + 1`. An extension or reservation of `n` elements requires `L + n`. If `R <= C`, make no allocation and preserve capacity. Otherwise apply these rules in order.
+
+1. Reject a required length above the portable maximum. For a zero-sized element, set logical capacity to `R` on growth. Never change the cursor, allocation count or tip identity for a zero-sized buffer.
+2. For nonzero element stride, choose `K = max(R, 2 * C)` for `push`, `extend`, `extend_from_slice` and `reserve`. Choose `K = R` for `reserve_exact` and `try_reserve_exact`. Reject a capacity above the portable maximum. The byte size is `K * stride(T)`, using the target array layout.
+3. If this buffer owns the most recent allocation and ends at the cursor, extend it in place. Charge only the increase in byte size. Preserve its allocation record and serial. Otherwise start at the cursor rounded up to the element alignment, charge the padding and the entire new buffer, and consume one fresh allocation record and serial. The region's existing allocation limit of 1,048,576 records applies across ordinary slots and sequence buffers. A displaced buffer remains charged. An empty descriptor owns no tip.
+4. Check all limits and obtain required storage before publishing any change. For relocation, transfer only the initialized prefix. Keep other live allocations at their original addresses. A descriptor drop does not reclaim bytes or records. Region reclamation follows the existing region rules.
+
+Each region has a budget of 4,398,046,511,104 distinct serials shared by fresh allocations and checkpoints. Rewinding restores the saved cursor and record count without restoring spent serials. Extending the current tip can still succeed when the serial or record budget is exhausted.
+
+An unrepresentable request, exhausted byte or record budget, serial exhaustion or synchronous failure to obtain metadata or backing bytes is a region storage failure. A trapping operation reports the region fault, executable status 70. `try_reserve_exact(n)` returns `false` on any such failure and `true` on success. On failure it preserves length, capacity, contents, cursor, tip, record count and serial as they stood after evaluating the arguments. Effects of argument evaluation remain observable. The guarantee excludes failure to enter the region, asynchronous page commitment failure and termination by the host. Neither reservation form raises `Fail`. Existing indexing failures retain their own semantics. Heap sequence exhaustion retains status 71.
+
+For a four-byte `u32` stride, a full four-element buffer at the tip of a 24-byte region cannot double. `try_reserve_exact(2)` succeeds and raises usage from 16 to 24 bytes. In a fresh region, two successive four-element reservations occupy 32 bytes. Pushing a fifth element into the full first buffer now requires a fresh 32-byte range, bringing usage to 64 bytes. A 63-byte budget cannot satisfy that push. Identical target layouts and successful backing provisioning give identical fit decisions across engines.
 
 === 13.4 Zero-RC Functional-But-In-Place (`@fip`) Constructor Reuse
 <ch-12-4>
@@ -4567,6 +4630,10 @@ fn compact_log_segment[P: IsaProfile](
     })
 }
 ```
+
+*Bounded sequence operations.* The initial surface consists of `len`, `is_empty`, `get`, `try_get`, `set`, `try_set`, ordinary and checked indexing, iteration, `as_slice`, `as_slice_mut`, interval views, `push`, `pop`, `reserve`, `reserve_exact`, `try_reserve_exact`, `extend`, `extend_from_slice`, `truncate` and `clear`. The two extension spellings are equivalent. Corresponding copy-element `ChunkSeq` operations supply evaluation order, bounds and element semantics. A reservation counts *additional* elements and never changes length. Shrinking or clearing retains capacity. Refilling to the previous length requires no growth.
+
+Shared call conversion to `in Slice[T]`, explicit mutable views and bound shared views follow the existing slice rules. A loan covers initialized elements only. While it is live, its owner cannot be moved, replaced, resized or reserved, even when capacity suffices. A source slice cannot alias an extension's destination. Disjoint sequences in the same region remain independently usable. Existing fixed-size block operations and byte scans are available through suitable slices. This revision adds no direct sequence-specific block methods, `resize`, `extend_from_within`, freeze or ownership conversion.
 
 === 13.6 Self-Hosted Runtime Core (`@vesper/alloc`)
 <ch-12-6>
@@ -5808,7 +5875,7 @@ Stylus uses the lossless concrete syntax tree to retain comments, blank lines, a
 Rust's `cargo clippy` runs on HIR and MIR without modal kinds, disjoint field-tree projections, or lexical effect rows, so it cannot flag over-broad struct borrows, redundant heap authority, or sub-optimal modal bounds. Vesper Lint queries the checked HIR and place-capability state directly to report five substructural systems lints:
 
 + *Projection Narrowing (`overbroad_inout_projection`):* Detects when `fn update(inout shard: WorkerShard)` mutates only `shard.metrics` and reads `shard.config`, offering a 1-click autofix to narrow the signature to `inout shard.{metrics}, in shard.{config}: WorkerShard`. That narrowing opens caller-side `[T-CallProj]` parallelism (#link(<ch-4>)[Chapter 4]) as a Minor-compatible SemVer evolution (`[SV-Fn]`, #link(<ch-11-2>)[Section 12.2]).
-+ *Zero-Heap Arena Demotion (`demote_alloc_to_region`):* Detects functions requesting global `eff [Alloc]` whose allocations never escape the return type, rewriting heap containers into a stack-bounded `Region::scoped` `VirtualArena` (#link(<ch-12-2>)[Section 13.2]) and removing `Alloc` from `eff [...]`.
++ *Arena demotion (`demote_alloc_to_region`).* An empty return and output-loan escape set identifies a candidate for bounded storage. The diagnostic alone proves neither a capacity bound nor preservation of failure behavior. Remove an allocation effect only when no operation still requires it and the interface permits the change.
 + *Unused Capability and Over-Restrictive Mode Bounds (`unused_effect_capability`, `overly_restrictive_mode`):* Flags declared effects in `eff [...]` never performed in the body and generic bounds like `[T: mod copy]` where `T` is consumed at most once (relaxable to `[T: mod linear]`).
 + *FIP Constructor Pairing (`missed_fip_opportunity`):* Queries Stage 4's `ReuseSlot` analysis (#link(<ch-12-4>)[Section 13.4]) when reordering an owned `match` unpack before a same-sized constructor allows `@fip` zero-allocation in-place reuse.
 + *Cancel-Point Proximity and Secret Hygiene (`early_cancel_checkpoint`, `unredacted_pii_boundary`):* Hoists `Cancel::check()?` above `Mode::Linear` acquisitions (#link(<ch-14-2>)[Section 15.2]) and guards `@pii` / Vault `Sec*` values (#link(<ch-31-4>)[Section 34.4] and #link(<ch-27-2>)[Section 30.2]).
@@ -5879,6 +5946,8 @@ fn filter_ids_unoptimized(
     count
 }
 ```
+
+The existing straight-line, constant-capacity rewrite is eligible only when every push fits without growth and the original reservation, operand evaluation order, cleanup and failure behavior are preserved. A sequence that may grow receives advice for manual review. Replacing heap exhaustion with an earlier region fault changes observable behavior, even if all successful results agree.
 
 === 19.4 Lean 4 Comment-Token Conservation and Autofix SemVer Proofs (`vesper verify`)
 <ch-18-4>
@@ -6164,7 +6233,7 @@ Vesper Lint organizes diagnostics into six stable code families (`L01xx`–`L06x
     [`L0204`],
     [`demote_alloc_to_region`],
     [`warn`],
-    [Heap `Alloc` allocation has empty PCG return/out-loan escape set ($upright("Esc")(a) = emptyset$); suggests lexical `Region` arena demotion (`@vesper/alloc`).],
+    [A heap allocation has an empty PCG return and output-loan escape set. Report the site for bounded-storage review. Offer an edit only for a proven equivalent rewrite. Growing sequences remain warning-only in this revision.],
     [`L0205`],
     [`missed_fip_opportunity`],
     [`allow`],
@@ -6200,7 +6269,7 @@ Because narrowing a function's parameter projection or effect row alters its sta
 
 + *`ScopeSet` Hygiene, Pre-Port Budgets, and Replay Gate (`[Lint-CST-Fix]`):* Every candidate edit batch $Delta = {(s_i, e_i, r_i)}_(i=1)^k$ over source buffer $S$ must satisfy three checks:
   1. _Macro and sugar hygiene:_ Every span $s_i .. e_i$ resolves to a single unsplit, program-backed root `ScopeSet` ($upright("ScopeSet")(s_i .. e_i) = {emptyset_(upright("root"))}$) with pairwise non-overlapping byte offsets ($e_i <= s_(i+1)$), so edits cannot corrupt `sugar` or `Forge` expansions.
-  2. _SemVer variance gate (`--semver-safe`):_ On `pub` items, `--fix --semver-safe` permits body-internal repairs (such as `L0204` local region demotion or `L0302` canonicalization) and suppresses signature rewrites whenever module-interface (`mif:blake3`) signature stability is locked.
+  2. _SemVer variance gate._ On public items, `--fix --semver-safe` permits independently justified body repairs, including eligible constant-capacity L0204 repairs and L0302 canonicalization. It refuses signature changes when module-interface stability is locked. An unchanged signature supplies no proof of resource or failure equivalence. An L0204 proof must account for shared allocations, padding, displaced tip buffers, retained ranges, record limits, effects, evaluation order, cleanup and failures on each supported target. Passing sample inputs does not establish that proof.
   3. _Bounded preflight and compiler replay:_ Complexity limits (`Limits.max_type_depth` $<= 32$, checked via an explicit iterative stack prior to type encoding) and candidate byte budgets ($abs(S) - sum_i (e_i - s_i) + sum_i abs(r_i) <= B_(upright("max"))$, validated _before_ copying replacement slices across the port boundary) guard against pathological inputs. Rewritten text $S'$ is committed if and only if `check(parse(S'))` succeeds with zero new diagnostics and `stylus::format(S')` is idempotent.
 
 Consider a broker accounting routine that borrows an entire `Broker` record mutably and declares an unused `Fail[RuntimeError]` capability despite using modular wrapping arithmetic. The current `--fix` applies only the `L0102` contraction; `L0101` is reported as a diagnostic, and the narrowed signature below is the proposed `[Lint-Narrow-Proj]` rewrite, applied by hand today:

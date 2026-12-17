@@ -56,10 +56,7 @@ const SCRATCH_MARK_TEXT: Str = "$S";
 const REPO_MARK_TEXT: Str = "$R";
 
 fn byte(in d: Slice[u8], i: u64) -> u8 {
-    match d.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    d.try_get(i).unwrap_or(0)
 }
 
 // The end of the NUL-ended text starting at `at`; `at` moves past the NUL.
@@ -71,9 +68,9 @@ fn next_text(in d: Slice[u8], inout at: u64) -> (u64, u64) {
         if end >= n || byte(in d, end) == NUL {
             break;
         }
-        end = wrapping_add(end, 1);
+        end = end +% 1;
     }
-    at = wrapping_add(end, 1);
+    at = end +% 1;
     (start, end)
 }
 
@@ -82,10 +79,7 @@ fn parse_decimal(in d: Slice[u8]) -> u64 {
     for i in 0..d.len() {
         let b = byte(in d, i);
         if b >= DIGIT_ZERO && b <= DIGIT_NINE {
-            value = wrapping_add(
-                wrapping_mul(value, DECIMAL_BASE),
-                wrapping_sub(widen_u64(b), widen_u64(DIGIT_ZERO))
-            );
+            value = (value *% DECIMAL_BASE) +% (widen_u64(b) -% widen_u64(DIGIT_ZERO));
         }
     }
     value
@@ -101,24 +95,24 @@ fn expand(in arg: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
             break;
         }
         let b = byte(in arg, i);
-        let next = byte(in arg, wrapping_add(i, 1));
+        let next = byte(in arg, i +% 1);
         if b == DOLLAR && next == SCRATCH_MARK {
             buf.extend(in dir.as_bytes());
-            i = wrapping_add(i, 2);
+            i = i +% 2;
         } else if b == DOLLAR && next == REPO_MARK {
             buf.extend(in repo.as_bytes());
-            i = wrapping_add(i, 2);
+            i = i +% 2;
         } else {
             buf.push(b);
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
     }
     buf
 }
 
 fn starts_with_at(in d: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
-    let end = wrapping_add(at, needle.len());
-    needle.len() != 0 && end <= d.len() && d[at..end].eq(in needle)
+    let end = at +% needle.len();
+    !needle.is_empty() && end <= d.len() && d[at..end].eq(in needle)
 }
 
 // `data` with the directory and the repository written as `$S` and `$R`.
@@ -132,13 +126,13 @@ fn normalise(in data: Slice[u8], in dir: Str, in repo: Str) -> ChunkSeq[u8] {
         }
         if starts_with_at(in data, i, in dir.as_bytes()) {
             buf.extend(in SCRATCH_MARK_TEXT.as_bytes());
-            i = wrapping_add(i, dir.len());
+            i = i +% dir.len();
         } else if starts_with_at(in data, i, in repo.as_bytes()) {
             buf.extend(in REPO_MARK_TEXT.as_bytes());
-            i = wrapping_add(i, repo.len());
+            i = i +% repo.len();
         } else {
             buf.push(byte(in data, i));
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
     }
     buf
@@ -179,7 +173,7 @@ fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
         let (a, b) = next_text(in files, inout at);
         let (c, d) = next_text(in files, inout at);
         let size = parse_decimal(in files[c..d]);
-        let end = wrapping_add(at, size);
+        let end = at +% size;
         if end > n {
             return false;
         }
@@ -197,7 +191,7 @@ fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 }
 
 // Passes the variable `name` of this process to the command, if it is set.
-fn pass_variable(inout spec: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
     match var(in name) {
         Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
         Option::None => true,
@@ -217,7 +211,7 @@ fn command(
         Result::Ok(spec) => spec,
         Result::Err(_) => return Option::None,
     };
-    if start.eq(in REPO_MARK_TEXT.as_bytes()) && repo.len() != 0 {
+    if start.eq(in REPO_MARK_TEXT.as_bytes()) && !repo.is_empty() {
         cwd(inout spec.process, in repo);
     }
     let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
@@ -248,7 +242,7 @@ fn command(
 
 // Runs the command, feeding `stdin` when there is some.
 fn execute(sink spec: CommandSpec, in stdin: Slice[u8]) -> Option[Captured] eff [Ffi[StdProcess]] {
-    if stdin.len() == 0 {
+    if stdin.is_empty() {
         return match run(sink spec) {
             Result::Ok(output) => Option::Some(output),
             Result::Err(_) => Option::None,
@@ -397,8 +391,7 @@ pub fn replay_row(
 fn report_row(i: u64) eff [Ffi[StdFs]] {
     let mut note = ChunkSeq::new[u8]();
     note.extend(in "cli row ".as_bytes());
-    let number = decimal(i);
-    note.extend(in number.as_slice());
+    append_decimal(inout note, i);
     note.extend(in " differs\n".as_bytes());
     handle Fail[IoError] in {
         write_stderr(in note.as_slice());
@@ -408,26 +401,11 @@ fn report_row(i: u64) eff [Ffi[StdFs]] {
     }
 }
 
-fn decimal(value: u64) -> ChunkSeq[u8] {
-    let mut digits = ChunkSeq::new[u8]();
-    let mut rest = value;
-    loop {
-        digits.push(wrapping_u8(wrapping_add(rest % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
-        rest = rest / DECIMAL_BASE;
-        if rest == 0 {
-            break;
-        }
+fn append_decimal(inout note: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        append_decimal(inout note, value / DECIMAL_BASE);
     }
-    let mut text = ChunkSeq::new[u8]();
-    let mut i = digits.len();
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = wrapping_sub(i, 1);
-        text.push(byte(in digits.as_slice(), i));
-    }
-    text
+    note.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL_BASE));
 }
 
 // Replays every row of the golden; false if there are fewer than `least`. A

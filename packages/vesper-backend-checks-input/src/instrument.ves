@@ -27,7 +27,11 @@ use self::ssa::{verify_function};
 const WORD_SHIFT: u64 = 3;
 const MINUS_ONE: u64 = 0xffffffffffffffff;
 
-pub fn define_buffer(inout module: Module, in name: Str) -> Option[Instrumenter] {
+pub fn define_buffer(
+    inout module
+        .{data_bytes, data_relocs, datas, decls.data_local, error, names, symbols, format}: Module,
+    in name: Str
+) -> Option[Instrumenter] {
     let id = module.declare_data(in name.as_bytes(), LINKAGE_HIDDEN, true, false);
     if id == NONE {
         return Option::None;
@@ -55,6 +59,8 @@ pub copy struct CmpLocation {
 
 pub struct Instrumenter {
     data_id: u32,
+    blocks: ChunkSeq[u32],
+    firsts: ChunkSeq[u32],
     // Five words per site as consumed by backend-checks::coverage.
     sites: ChunkSeq[u64],
     locations: ChunkSeq[CmpLocation],
@@ -69,7 +75,9 @@ pub struct Instrumenter {
 
 pub fn instrumenter(data_id: u32) -> Instrumenter {
     Instrumenter {
-        data_id: data_id,
+        data_id,
+        blocks: ChunkSeq::new[u32](),
+        firsts: ChunkSeq::new[u32](),
         sites: ChunkSeq::new[u64](),
         locations: ChunkSeq::new[CmpLocation](),
         edges: ChunkSeq::new[EdgeSite](),
@@ -111,7 +119,13 @@ fn kind(cc: u64) -> u64 {
     }
 }
 
-fn comparison(inout inst: Instrumenter, inout f: Func, global: u32, i: u32, key: u64) {
+fn comparison(
+    inout inst.{branch_tables, locations, selects, sites}: Instrumenter,
+    inout f: Func,
+    global: u32,
+    i: u32,
+    key: u64
+) {
     let data = f.inst(i);
     let mut op = OP_COMPARE;
     let mut cc = w(data.flags);
@@ -125,7 +139,7 @@ fn comparison(inout inst: Instrumenter, inout f: Func, global: u32, i: u32, key:
         op = OP_TABLE;
         cc = CC_ULT;
         // The destinations include the default, the case count does not.
-        cases = wrapping_sub(w(f.ndests(i)), 1);
+        cases = w(f.ndests(i)) -% 1;
         imm = cases;
     } else if data.cat != Cat::Icmp && data.cat != Cat::IcmpImm {
         return;
@@ -137,16 +151,16 @@ fn comparison(inout inst: Instrumenter, inout f: Func, global: u32, i: u32, key:
         return;
     }
     let site = inst.locations.len();
-    inst.locations.push(CmpLocation { key: key, location: data.srcloc });
+    inst.locations.push(CmpLocation { key, location: data.srcloc });
     inst.sites.push(kind(cc));
     inst.sites.push(if cc >= CC_SLT && cc <= CC_SLE { 1 } else { 0 });
     inst.sites.push(bits);
     inst.sites.push(op);
     inst.sites.push(cases);
     if op == OP_SELECT {
-        inst.selects = wrapping_add(inst.selects, 1);
+        inst.selects = inst.selects +% 1;
     } else if op == OP_TABLE {
-        inst.branch_tables = wrapping_add(inst.branch_tables, 1);
+        inst.branch_tables = inst.branch_tables +% 1;
     }
     let pos = Cursor { block: data.block, before: i };
     let left = pos.widen(inout f, lhs);
@@ -173,7 +187,7 @@ fn comparison(inout inst: Instrumenter, inout f: Func, global: u32, i: u32, key:
 }
 
 fn edge_and_fuel(inout f: Func, global: u32, block: u32, label: u64) -> u32 {
-    let pos = Cursor { block: block, before: f.first_inst(block) };
+    let pos = Cursor { block, before: f.first_inst(block) };
     let base = pos.base(inout f, global);
     let prev = pos.load(inout f, base, PREV);
     let slot = pos.imm(inout f, IMM_BXOR, prev, label);
@@ -205,11 +219,12 @@ fn edge_and_fuel(inout f: Func, global: u32, block: u32, label: u64) -> u32 {
 }
 
 fn exit_block(inout f: Func, global: u32, block: u32) {
-    let pos = Cursor { block: block, before: NONE };
+    let pos = Cursor { block, before: NONE };
     let base = pos.base(inout f, global);
     let one = pos.iconst(inout f, 1);
     pos.store(inout f, one, base, EXHAUSTED);
     let mut args = ChunkSeq::new[u32]();
+    args.resize(w(f.sig.rn), NONE);
     for k in 0..w(f.sig.rn) {
         let ty = f.return_abi(n32(k)).ty;
         let cat = if ty == TY_F64 {
@@ -219,7 +234,7 @@ fn exit_block(inout f: Func, global: u32, block: u32) {
         } else {
             Cat::Iconst
         };
-        args.push(pos.literal(inout f, cat, ty, 0));
+        let _ = args.try_set(k, pos.literal(inout f, cat, ty, 0));
     }
     let types = ChunkSeq::new[u32]();
     made(inout f, row(Cat::Return, 0, 0), in args.as_slice(), in types.as_slice(), block, NONE);
@@ -247,7 +262,23 @@ fn split(inout f: Func, b: u32, first: u32, ok: u32, exit: u32) {
 impl Instrumenter {
     // Rewrite one ordinary function. Reject unsupported return types
     // before inserting any instructions.
-    pub fn rewrite(inout self, inout f: Func, key: u64, in spelling: Str) -> bool {
+    pub fn rewrite(
+        inout self.{
+            branch_tables,
+            blocks,
+            firsts,
+            edges,
+            fuel_checks,
+            functions,
+            locations,
+            selects,
+            sites,
+            data_id
+        },
+        inout f: Func,
+        key: u64,
+        in spelling: Str
+    ) -> bool {
         if !verify_function(in f) {
             return false;
         }
@@ -264,17 +295,17 @@ impl Instrumenter {
             colocated: true,
             tls: false
         });
-        self.functions = wrapping_add(self.functions, 1);
-        let mut blocks = ChunkSeq::new[u32]();
-        let mut firsts = ChunkSeq::new[u32]();
+        self.functions = self.functions +% 1;
+        self.blocks.clear();
+        self.firsts.clear();
         let mut b = f.first_block();
         loop {
             if b == NONE {
                 break;
             }
-            blocks.push(b);
+            self.blocks.push(b);
             let mut i = f.first_inst(b);
-            firsts.push(i);
+            self.firsts.push(i);
             loop {
                 if i == NONE {
                     break;
@@ -287,19 +318,14 @@ impl Instrumenter {
         }
         let exit = f.make_block();
         f.append_block(exit);
-        for k in 0..blocks.len() {
-            let block = blocks.try_get(k).unwrap_or(NONE);
-            let first = firsts.try_get(k).unwrap_or(NONE);
+        for k in 0..self.blocks.len() {
+            let block = self.blocks.try_get(k).unwrap_or(NONE);
+            let first = self.firsts.try_get(k).unwrap_or(NONE);
             let label = block_label(in spelling, k);
-            self.edges.push(EdgeSite {
-                key: key,
-                block: k,
-                label: label,
-                location: f.inst(first).srcloc
-            });
+            self.edges.push(EdgeSite { key, block: k, label, location: f.inst(first).srcloc });
             let ok = edge_and_fuel(inout f, global, block, label);
             split(inout f, block, first, ok, exit);
-            self.fuel_checks = wrapping_add(self.fuel_checks, 1);
+            self.fuel_checks = self.fuel_checks +% 1;
         }
         exit_block(inout f, global, exit);
         verify_function(in f)
@@ -307,7 +333,7 @@ impl Instrumenter {
 
     // Some(index) replaces an argument stub; None replaces the result
     // sink. These bodies use the same relocatable buffer as rewrite.
-    pub fn replace(inout self, inout f: Func, arg: Option[u64]) -> bool {
+    pub fn replace(inout self.{sinks, stubs, data_id}, inout f: Func, arg: Option[u64]) -> bool {
         if f.sig.rn != 1 || f.return_abi(0).ty != TY_I64 {
             return false;
         }
@@ -319,13 +345,17 @@ impl Instrumenter {
         b.switch_to_block(entry);
         let base = b.symbol_value(TY_I64, global);
         let mut args = ChunkSeq::new[u32]();
+        args.resize(w(f.sig.rn), NONE);
         match arg {
             Option::Some(index) => {
                 if f.sig.pn != 0 || index >= MAX_ARGS {
                     return false;
                 }
-                args.push(b.load(LD_LOAD, TY_I64, TRUSTED, base, word(wrapping_add(ARGS, index))));
-                self.stubs = wrapping_add(self.stubs, 1);
+                let _ = args.try_set(
+                    0,
+                    b.load(LD_LOAD, TY_I64, TRUSTED, base, word(ARGS +% index))
+                );
+                self.stubs = self.stubs +% 1;
             }
             Option::None => {
                 if f.sig.pn != 1 || f.param_abi(0).ty != TY_I64 {
@@ -333,8 +363,8 @@ impl Instrumenter {
                 }
                 let value = b.block_param(entry, 0);
                 b.store(ST_STORE, TRUSTED, value, base, word(RESULT));
-                args.push(b.iconst(TY_I64, 0));
-                self.sinks = wrapping_add(self.sinks, 1);
+                let _ = args.try_set(0, b.iconst(TY_I64, 0));
+                self.sinks = self.sinks +% 1;
             }
         }
         b.return_(in args.as_slice());

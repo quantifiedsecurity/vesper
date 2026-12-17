@@ -4,7 +4,7 @@ use @vesper/ast::{
     EX_UNARY, TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at,
     type_name, pat_at, GenericNode, EX_LITERAL, EX_BINARY, lit_at, LIT_INT, EffectsNode, EffectNode,
     FnNode, ClauseNode, PAT_CONSTRUCTOR, TYPE_TUPLE, TYPE_PART_I_EXPR, TYPE_NAMED, TYPE_INFER,
-    PARAM_INDEX_RANGE_NAME
+    PARAM_INDEX_RANGE_NAME, symbol_eq
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
@@ -58,7 +58,7 @@ pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
         let t = type_at(in a, n32(i));
         if t.kind == TYPE_FUNCTION {
             for parameter in 0..(list_len(in a, t.a) / FUNCTION_PARAM_WORDS) {
-                let at = wrapping_mul(parameter, FUNCTION_PARAM_WORDS);
+                let at = parameter *% FUNCTION_PARAM_WORDS;
                 if list_at(in a, t.a, at) == widen_u32(TyPass::Out) {
                     reject_out_dest(inout result, 0, 0);
                     return true;
@@ -74,8 +74,7 @@ pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
 // diagnostic pass. The probe cannot certify initialization or be run.
 pub fn output_probe(in a: Ast) -> Option[Ast] {
     let storage = a.names.lookup(in OUT_STORAGE)?.id();
-    let mut scratch = String::new();
-    let mut probe = ast_clone_in_heap(in a, inout scratch);
+    let mut probe = ast_clone_in_heap(in a);
     let marker = probe.names.intern(in OUTPUT_PROBE).id();
     for i in 0..a.exprs.len() {
         let mut e = expr_at(in a, n32(i));
@@ -224,10 +223,7 @@ fn fixed_extent(in a: Ast, ty: u32) -> u64 {
             if byte < ASCII_ZERO || byte > ASCII_NINE {
                 return NO_EXTENT;
             }
-            value = wrapping_add(
-                wrapping_mul(value, DECIMAL_BASE),
-                widen_u64(wrapping_sub(byte, ASCII_ZERO))
-            );
+            value = (value *% DECIMAL_BASE) +% widen_u64(byte -% ASCII_ZERO);
         }
         count = value;
     } else if extent.kind == TYPE_PART_I_EXPR {
@@ -333,7 +329,7 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
             if picked.try_get(at) == Option::Some(index) {
                 return false;
             }
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
         picked.push(index);
     }
@@ -447,14 +443,7 @@ fn layout(
     if fixed != none64() {
         let element = list_at(in a, shape.b, 0);
         for k in 0..fixed {
-            let _ = layout(
-                in a,
-                wrapping_add(ELEMENT_BASE, n32(k)),
-                element,
-                n32(id),
-                wrapping_add(depth, 1),
-                inout tree
-            )?;
+            let _ = layout(in a, ELEMENT_BASE +% n32(k), element, n32(id), depth +% 1, inout tree)?;
         }
         tree.limit.try_set(id, tree.leaves);
         return Option::Some(tree.leaves);
@@ -465,15 +454,15 @@ fn layout(
         for k in 0..list_len(in a, shape.a) {
             let _ = layout(
                 in a,
-                wrapping_add(ELEMENT_BASE, n32(k)),
+                ELEMENT_BASE +% n32(k),
                 list_at(in a, shape.a, k),
                 n32(id),
-                wrapping_add(depth, 1),
+                depth +% 1,
                 inout tree
             )?;
         }
         if tree.leaves == start {
-            tree.leaves = wrapping_add(tree.leaves, 1);
+            tree.leaves = tree.leaves +% 1;
         }
         tree.limit.try_set(id, tree.leaves);
         return Option::Some(tree.leaves);
@@ -508,21 +497,14 @@ fn layout(
                         child_ty = list_at(in a, args, gi);
                     }
                 }
-                let _ = layout(
-                    in a,
-                    child.name,
-                    child_ty,
-                    n32(id),
-                    wrapping_add(depth, 1),
-                    inout tree
-                )?;
+                let _ = layout(in a, child.name, child_ty, n32(id), depth +% 1, inout tree)?;
             }
         }
         break;
     }
     // Opaque types and type parameters can be written as a whole.
     if tree.leaves == start {
-        tree.leaves = wrapping_add(tree.leaves, 1);
+        tree.leaves = tree.leaves +% 1;
     }
     tree.limit.try_set(id, tree.leaves);
     Option::Some(tree.leaves)
@@ -540,7 +522,7 @@ fn storable(in a: Ast, ty: u32, depth: u64) -> bool {
     let node = type_at(in a, ty);
     if node.kind == TYPE_TUPLE {
         for i in 0..list_len(in a, node.a) {
-            if !storable(in a, list_at(in a, node.a, i), wrapping_add(depth, 1)) {
+            if !storable(in a, list_at(in a, node.a, i), depth +% 1) {
                 return false;
             }
         }
@@ -590,7 +572,7 @@ fn storable(in a: Ast, ty: u32, depth: u64) -> bool {
                     child_ty = list_at(in a, args, gi);
                 }
             }
-            if !storable(in a, child_ty, wrapping_add(depth, 1)) {
+            if !storable(in a, child_ty, depth +% 1) {
                 return false;
             }
         }
@@ -605,7 +587,7 @@ fn scalar_storage(in a: Ast, type_id: u32) -> bool {
     let words = STORABLE_SCALARS.as_bytes();
     let bytes = name.as_bytes();
     let mut start: u64 = 0;
-    for end in 0..wrapping_add(words.len(), 1) {
+    for end in 0..(words.len() +% 1) {
         if let Option::Some(c) = words.try_get(end) {
             if c != WORD_SEPARATOR {
                 continue;
@@ -614,7 +596,7 @@ fn scalar_storage(in a: Ast, type_id: u32) -> bool {
         if words[start..end].eq(in bytes) {
             return true;
         }
-        start = wrapping_add(end, 1);
+        start = end +% 1;
     }
     false
 }
@@ -673,9 +655,9 @@ fn proven_index(in a: Ast, in writes: Writes, id: u32) -> Option[u64] {
     if e.kind == EX_NAME {
         let mut k = writes.counters.len();
         while k != 0 {
-            k = wrapping_sub(k, COUNTER_WORDS);
+            k = k -% COUNTER_WORDS;
             if writes.counters.try_get(k) == Option::Some(widen_u64(e.a)) {
-                return writes.counters.try_get(wrapping_add(k, COUNTER_VALUE));
+                return writes.counters.try_get(k +% COUNTER_VALUE);
             }
         }
     }
@@ -737,7 +719,7 @@ fn same_place(in a: Ast, in writes: Writes, left: u32, right: u32) -> bool {
 
 // The direct child of `parent` named `name`.
 fn find_child(in tree: Layout, parent: u64, name: u32) -> Option[u64] {
-    for i in wrapping_add(parent, 1)..tree.names.len() {
+    for i in parent +% 1..tree.names.len() {
         if tree.parents.try_get(i) == Option::Some(n32(parent))
             && tree.names.try_get(i) == Option::Some(name)
         {
@@ -750,12 +732,12 @@ fn find_child(in tree: Layout, parent: u64, name: u32) -> Option[u64] {
 // How many element children `parent` has: zero unless it is an array.
 fn element_count(in tree: Layout, parent: u64) -> u64 {
     let mut count: u64 = 0;
-    for i in wrapping_add(parent, 1)..tree.names.len() {
+    for i in parent +% 1..tree.names.len() {
         if tree.parents.try_get(i) == Option::Some(n32(parent)) {
             if tree.names.try_get(i).unwrap_or(0) < ELEMENT_BASE {
                 return 0;
             }
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     count
@@ -773,7 +755,7 @@ fn claim_leaves(in tree: Layout, node: u64, inout writes: Writes, expr: u32) -> 
         }
         writes.initialized.try_set(i, 1);
     }
-    Option::Some(wrapping_sub(end, start))
+    Option::Some(end -% start)
 }
 
 // Before a local is complete, only an explicitly shared argument can
@@ -826,7 +808,7 @@ fn access_leaves(
     loop {
         let e = expr_at(in a, root);
         if e.kind == EX_FIELD {
-            if segments.len() >= wrapping_mul(DEPTH_LIMIT, SEGMENT_WORDS) {
+            if segments.len() >= DEPTH_LIMIT *% SEGMENT_WORDS {
                 return Option::Some(0);
             }
             segments.push(SEGMENT_FIELD);
@@ -836,7 +818,7 @@ fn access_leaves(
             continue;
         }
         if e.kind == INDEX && !tree.slice {
-            if segments.len() >= wrapping_mul(DEPTH_LIMIT, SEGMENT_WORDS) {
+            if segments.len() >= DEPTH_LIMIT *% SEGMENT_WORDS {
                 return Option::Some(0);
             }
             let range = expr_at(in a, e.b);
@@ -876,11 +858,11 @@ fn access_leaves(
     let mut high: u64 = 0;
     let mut left = segments.len() / SEGMENT_WORDS;
     while left != 0 {
-        left = wrapping_sub(left, 1);
-        let at = wrapping_mul(left, SEGMENT_WORDS);
+        left = left -% 1;
+        let at = left *% SEGMENT_WORDS;
         let kind = segments.try_get(at)?;
-        let x = segments.try_get(wrapping_add(at, 1))?;
-        let y = segments.try_get(wrapping_add(at, 2))?;
+        let x = segments.try_get(at +% 1)?;
+        let y = segments.try_get(at +% 2)?;
         if kind == SEGMENT_FIELD {
             if windowed {
                 return Option::Some(0);
@@ -895,23 +877,19 @@ fn access_leaves(
         let floor = if windowed { low } else { 0 };
         let ceiling = if windowed { high } else { size };
         if kind == SEGMENT_INDEX {
-            let position = wrapping_add(floor, x);
+            let position = floor +% x;
             if position >= ceiling || position < floor {
                 writes.invalid = expr;
                 return Option::None;
             }
-            node = match find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position))) {
+            node = match find_child(in tree, node, ELEMENT_BASE +% n32(position)) {
                 Option::Some(child) => child,
                 Option::None => return Option::Some(0),
             };
             windowed = false;
         } else {
-            let bottom = wrapping_add(floor, x);
-            let top = if y == OPEN_END {
-                ceiling
-            } else {
-                wrapping_add(floor, y)
-            };
+            let bottom = floor +% x;
+            let top = if y == OPEN_END { ceiling } else { floor +% y };
             if bottom >= top || top > ceiling || bottom < floor {
                 writes.invalid = expr;
                 return Option::None;
@@ -926,7 +904,7 @@ fn access_leaves(
         let mut nodes = ChunkSeq::new[u64]();
         if windowed {
             for position in low..high {
-                nodes.push(find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position)))?);
+                nodes.push(find_child(in tree, node, ELEMENT_BASE +% n32(position))?);
             }
         } else {
             nodes.push(node);
@@ -947,7 +925,7 @@ fn access_leaves(
         // Only the selected elements of the array, counted from the window.
         let floor = if windowed { low } else { 0 };
         let width = if windowed {
-            wrapping_sub(high, low)
+            high -% low
         } else {
             element_count(in tree, node)
         };
@@ -958,20 +936,20 @@ fn access_leaves(
                 writes.invalid = expr;
                 return Option::None;
             }
-            let position = wrapping_add(floor, index);
-            let child = find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position)))?;
-            written = wrapping_add(written, claim_leaves(in tree, child, inout writes, expr)?);
+            let position = floor +% index;
+            let child = find_child(in tree, node, ELEMENT_BASE +% n32(position))?;
+            written = written +% claim_leaves(in tree, child, inout writes, expr)?;
         }
         writes.approved.push(root);
         return Option::Some(written);
     }
     if windowed {
         for position in low..high {
-            let child = match find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position))) {
+            let child = match find_child(in tree, node, ELEMENT_BASE +% n32(position)) {
                 Option::Some(found) => found,
                 Option::None => return Option::Some(0),
             };
-            written = wrapping_add(written, claim_leaves(in tree, child, inout writes, expr)?);
+            written = written +% claim_leaves(in tree, child, inout writes, expr)?;
         }
     } else {
         written = claim_leaves(in tree, node, inout writes, expr)?;
@@ -1006,9 +984,9 @@ fn initialized_count(in bits: ChunkSeq[u8]) -> u64 {
     while i < bits.len() {
         let bit = leaf_at(in bits, i);
         if bit == 1 || bit == LEAF_FOREIGN {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     count
 }
@@ -1377,19 +1355,15 @@ fn walk_loop(
         }
         let first = proven_index(in a, in writes, range.a)?;
         let last = proven_index(in a, in writes, range.b)?;
-        let end = if range.c != 0 {
-            wrapping_add(last, 1)
-        } else {
-            last
-        };
-        if end < first || wrapping_sub(end, first) > LOOP_LIMIT {
+        let end = if range.c != 0 { last +% 1 } else { last };
+        if end < first || (end -% first) > LOOP_LIMIT {
             return Option::None;
         }
         for value in first..end {
             writes.counters.push(widen_u64(pattern.a));
             writes.counters.push(value);
             let after = walk(in a, in tree, body, current, inout writes, depth)?;
-            writes.counters.truncate(wrapping_sub(writes.counters.len(), COUNTER_WORDS));
+            writes.counters.truncate(writes.counters.len() -% COUNTER_WORDS);
             current = after;
             if !current.live {
                 break;
@@ -1404,10 +1378,10 @@ fn walk_loop(
         result = current;
         have = true;
     }
-    for k in 0..wrapping_sub(writes.breaks.len(), mark) {
-        let flow = writes.breaks.try_get(wrapping_add(mark, k))?;
-        let from = wrapping_add(bit_mark, wrapping_mul(k, width));
-        let bits = writes.break_bits.as_slice()[from..wrapping_add(from, width)];
+    for k in 0..writes.breaks.len() -% mark {
+        let flow = writes.breaks.try_get(mark +% k)?;
+        let from = bit_mark +% (k *% width);
+        let bits = writes.break_bits.as_slice()[from..(from +% width)];
         if !have {
             joined.extend(in bits);
             result = flow;
@@ -1443,12 +1417,12 @@ fn walk(
     if id == none() || !state.live {
         return Option::Some(state);
     }
-    writes.steps = wrapping_add(writes.steps, 1);
+    writes.steps = writes.steps +% 1;
     if depth > DEPTH_LIMIT || writes.steps > STEP_LIMIT {
         return Option::None;
     }
     let e = expr_at(in a, id);
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     let mut result = state;
     if e.kind == LOOP || e.kind == FOR_LOOP {
         return walk_loop(in a, in tree, e, state, inout writes, next);
@@ -1492,7 +1466,7 @@ fn walk(
         result.live = false;
         for k in 0..count {
             let arm = if e.kind == MATCH {
-                list_at(in a, e.b, wrapping_add(wrapping_mul(k, ARM_WORDS), 1))
+                list_at(in a, e.b, (k *% ARM_WORDS) +% 1)
             } else if k == 0 {
                 e.b
             } else {
@@ -1577,7 +1551,7 @@ fn walk(
         if n != 0 && tree.slice {
             return Option::None;
         }
-        result.written = wrapping_add(result.written, n);
+        result.written = result.written +% n;
     } else if e.kind == EX_CALL {
         let callee = expr_at(in a, e.a);
         // Check ordinary arguments before recording any write by the
@@ -1619,7 +1593,7 @@ fn walk(
             if n != 0 && result.pending != none() {
                 return Option::None;
             }
-            result.written = wrapping_add(result.written, n);
+            result.written = result.written +% n;
         }
         if callee.kind == EX_NAME
             && list_len(in a, e.c) == PULSE_ARMS
@@ -1683,7 +1657,7 @@ fn walk(
                 if n != 0 && result.pending != none() {
                     return Option::None;
                 }
-                result.written = wrapping_add(result.written, n);
+                result.written = result.written +% n;
             }
         }
     }
@@ -1728,7 +1702,7 @@ fn unexpected(in a: Ast, param: u32, body: ExprNode, in writes: Writes) -> Optio
             return Option::Some(Destinations::OutUnsupported);
         }
         let mut place = n32(i);
-        for j in wrapping_add(i, 1)..a.exprs.len() {
+        for j in (i +% 1)..a.exprs.len() {
             let parent = expr_at(in a, n32(j));
             if (parent.kind == EX_FIELD || parent.kind == INDEX) && parent.a == place {
                 place = n32(j);
@@ -1837,7 +1811,7 @@ fn local_destinations(
             let mut state = Flow { pending: none(), upper: none(), written: 0, live: true };
             let mut span = block;
             span.start = value.end;
-            for j in wrapping_add(si, 1)..wrapping_add(n, 1) {
+            for j in (si +% 1)..(n +% 1) {
                 let step = if j == n {
                     block.b
                 } else {
@@ -1908,7 +1882,7 @@ fn deferred(implicit: bool, sink problem: Destinations) -> Destinations {
 }
 
 // Whether any of the storage `sites` is a `let` without an initializer.
-fn implicit_storage(in a: Ast, in sites: ChunkSeq[u32]) -> bool {
+fn implicit_storage(in a: Ast, in sites: Slice[u32]) -> bool {
     for site in sites {
         if expr_at(in a, site).kind == EX_UNARY {
             return true;
@@ -1930,7 +1904,7 @@ fn crosses_boundary(in a: Ast, block: ExprNode, start: u32) -> bool {
     false
 }
 
-fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
+fn proven_destination(in a: Ast, id: u32, in proven: Slice[u32]) -> bool {
     let mut root = id;
     while expr_at(in a, root).kind == EX_FIELD || expr_at(in a, root).kind == INDEX {
         root = expr_at(in a, root).a;
@@ -2023,7 +1997,7 @@ fn binds_name(in a: Ast, id: u32, name: u32) -> bool {
         }
     } else if pat.kind == PAT_CONSTRUCTOR {
         for i in 0..(list_len(in a, pat.b) / FIELD_PATTERN_WORDS) {
-            let at = wrapping_add(wrapping_mul(i, FIELD_PATTERN_WORDS), FIELD_PATTERN_INDEX);
+            let at = (i *% FIELD_PATTERN_WORDS) +% FIELD_PATTERN_INDEX;
             if binds_name(in a, list_at(in a, pat.b, at), name) {
                 return true;
             }
@@ -2088,8 +2062,8 @@ fn bound_destination(in a: Ast, id: u32) -> bool {
         }
         if block.kind == MATCH {
             for i in 0..(list_len(in a, block.b) / ARM_WORDS) {
-                let at = wrapping_mul(i, ARM_WORDS);
-                let body = list_at(in a, block.b, wrapping_add(at, ARM_BODY_INDEX));
+                let at = i *% ARM_WORDS;
+                let body = list_at(in a, block.b, at +% ARM_BODY_INDEX);
                 if encloses(in a, body, root)
                     && binds_name(in a, list_at(in a, block.b, at), root.a)
                 {
@@ -2136,14 +2110,11 @@ fn calls_match(
     in proven: ChunkSeq[u32],
     inout occupied: u32
 ) -> bool {
-    let mut names = ChunkSeq::new[u32]();
     let mut referenced = false;
     for name in formals.names {
-        if let Option::Some(symbol) = a.names.lookup(in name.as_str()) {
-            names.push(symbol.id());
+        if a.names.lookup(in name.as_str()).is_some() {
             referenced = true;
-        } else {
-            names.push(none());
+            break;
         }
     }
     if !referenced {
@@ -2155,9 +2126,9 @@ fn calls_match(
     for i in 0..a.exprs.len() {
         let call = expr_at(in a, n32(i));
         if call.kind == EX_NAME {
-            for name in names {
-                if name == call.a && !local_callable(in a, call) {
-                    references = wrapping_add(references, 1);
+            for name in formals.names {
+                if symbol_eq(in a, call.a, in name.as_str()) && !local_callable(in a, call) {
+                    references = references +% 1;
                     break;
                 }
             }
@@ -2170,8 +2141,11 @@ fn calls_match(
             continue;
         }
         let mut matched = false;
-        for k in 0..names.len() {
-            if names.try_get(k) != Option::Some(target.a) || local_callable(in a, target) {
+        let mut index: u64 = 0;
+        for name in formals.names {
+            let k = index;
+            index = index +% 1;
+            if !symbol_eq(in a, target.a, in name.as_str()) || local_callable(in a, target) {
                 continue;
             }
             // A selector narrows the claim by the callee's own indices.
@@ -2194,7 +2168,7 @@ fn calls_match(
                         return false;
                     }
                     if formals.needs_storage.try_get(k).unwrap_or(true)
-                        && !proven_destination(in a, arg.expr, in proven)
+                        && !proven_destination(in a, arg.expr, in proven.as_slice())
                     {
                         if bound_destination(in a, arg.expr) {
                             occupied = n32(i);
@@ -2204,11 +2178,11 @@ fn calls_match(
                 },
                 Option::None => return false,
             }
-            remaining = wrapping_sub(remaining, 1);
+            remaining = remaining -% 1;
             matched = true;
         }
         if matched {
-            calls = wrapping_add(calls, 1);
+            calls = calls +% 1;
         }
     }
     // A first-class function value could lose the write-only contract
@@ -2217,19 +2191,23 @@ fn calls_match(
 }
 
 fn destination_path(in a: Ast, id: u32) -> ChunkSeq[u32] {
-    let mut fields = ChunkSeq::new[u32]();
     let mut path = ChunkSeq::new[u32]();
     let mut e = expr_at(in a, id);
     while e.kind == EX_FIELD {
-        fields.push(e.b);
+        path.push(e.b);
         e = expr_at(in a, e.a);
     }
-    if e.kind == EX_NAME {
-        path.push(e.a);
-        for i in 0..fields.len() {
-            let at = wrapping_sub(wrapping_sub(fields.len(), 1), i);
-            path.push(fields.try_get(at).unwrap_or(none()));
-        }
+    if e.kind != EX_NAME {
+        path.clear();
+        return path;
+    }
+    path.push(e.a);
+    for i in 0..(path.len() / 2) {
+        let j = path.len() -% 1 -% i;
+        let left = path.try_get(i).unwrap_or(none());
+        let right = path.try_get(j).unwrap_or(none());
+        let _ = path.try_set(i, right);
+        let _ = path.try_set(j, left);
     }
     path
 }
@@ -2248,7 +2226,7 @@ pub fn destination_conflict(in a: Ast) -> Option[u32] {
                 continue;
             }
             let path = destination_path(in a, arg.expr);
-            if path.len() == 0 {
+            if path.is_empty() {
                 continue;
             }
             for k in 0..list_len(in a, call.c) {
@@ -2257,7 +2235,7 @@ pub fn destination_conflict(in a: Ast) -> Option[u32] {
                 }
                 let other = a.args.get(idx_from_raw[ArgNode](list_at(in a, call.c, k)))?;
                 let sibling = destination_path(in a, other.expr);
-                if sibling.len() != 0 && overlaps(in path, in sibling) {
+                if !sibling.is_empty() && overlaps(in path, in sibling) {
                     return Option::Some(if j < k { other.expr } else { arg.expr });
                 }
             }
@@ -2280,12 +2258,12 @@ fn foreign_leaves(in tree: Layout, in picked: ChunkSeq[u64], inout writes: Write
         if chosen {
             continue;
         }
-        if let Option::Some(child) = find_child(in tree, 0, wrapping_add(ELEMENT_BASE, n32(k))) {
+        if let Option::Some(child) = find_child(in tree, 0, ELEMENT_BASE +% n32(k)) {
             let first = tree.first.try_get(child).unwrap_or(0);
             let limit = tree.limit.try_get(child).unwrap_or(0);
             for leaf in first..limit {
                 writes.initialized.try_set(leaf, LEAF_FOREIGN);
-                foreign = wrapping_add(foreign, 1);
+                foreign = foreign +% 1;
             }
         }
     }
@@ -2303,7 +2281,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
     for i in 0..a.params.len() {
         if let Option::Some(p) = a.params.at(i) {
             if p.pass == TyPass::Out {
-                count = wrapping_add(count, 1);
+                count = count +% 1;
             }
         }
     }
@@ -2314,7 +2292,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                 if list_len(in a, arg.projections) != 0 {
                     return Destinations::OutUnsupported;
                 }
-                actuals = wrapping_add(actuals, 1);
+                actuals = actuals +% 1;
             }
         }
     }
@@ -2342,7 +2320,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
         }
     }
     let mut occupied = none();
-    if count == 0 && actuals == 0 && storage.len() == 0 {
+    if count == 0 && actuals == 0 && storage.is_empty() {
         if !calls_match(in a, in formals, actuals, in proven, inout occupied) {
             return Destinations::OutUnsupported;
         }
@@ -2410,7 +2388,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                         return Destinations::OutIncomplete(p, body.start, body.end);
                     }
                     proven.extend(in writes.approved.as_slice());
-                    count = wrapping_sub(count, 1);
+                    count = count -% 1;
                 }
             }
         }
@@ -2418,7 +2396,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
     if count != 0 || !calls_match(in a, in formals, actuals, in proven, inout occupied) {
         // Rust reports a second write to implicit storage as an overlapping
         // initialization, and only from its source-contract pass.
-        if occupied != none() && !implicit_storage(in a, in storage) {
+        if occupied != none() && !implicit_storage(in a, in storage.as_slice()) {
             return Destinations::OutOccupied(occupied);
         }
         return Destinations::OutUnsupported;
@@ -2428,18 +2406,17 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
     if boundary {
         return Destinations::OutUnsupported;
     }
-    let mut scratch = String::new();
-    let mut lowered = ast_clone_in_heap(in a, inout scratch);
+    let mut lowered = ast_clone_in_heap(in a);
     // Preserve the first-write proof when out parameters become inout.
     // Refer to the exact place occurrence, never just its spelling.
     for i in 0..a.exprs.len() {
         let mut e = expr_at(in a, n32(i));
-        if e.kind == ASSIGN && proven_destination(in a, e.b, in proven) {
+        if e.kind == ASSIGN && proven_destination(in a, e.b, in proven.as_slice()) {
             e.d = OUT_INITIALIZE;
             lowered.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
         }
     }
-    for site in storage {
+    for site in storage.as_slice() {
         let mut value = expr_at(in a, site);
         value.kind = EX_NAME;
         value.b = none();
@@ -2469,5 +2446,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             }
         }
     }
+    storage.clear();
+    lowered.list_spare = storage;
     Destinations::OutChecked(lowered)
 }

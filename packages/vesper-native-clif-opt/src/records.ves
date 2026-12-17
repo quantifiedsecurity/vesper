@@ -41,11 +41,11 @@ const OFFSET_LIMIT: u64 = 2147483648;
 // No entry in a use list.
 const NO_USE: u64 = 18446744073709551615;
 
-fn g32(in s: ChunkSeq[u32], i: u64) -> u32 {
+fn g32(in s: Slice[u32], i: u64) -> u32 {
     s.try_get(i).unwrap_or(NONE)
 }
 
-fn g64(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn g64(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -75,7 +75,7 @@ fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
             let e = u.use_inst.len();
             u.use_inst.push(inst);
             u.next_use.push(NO_USE);
-            let last = g64(in u.tail, v);
+            let last = g64(in u.tail.as_slice(), v);
             if last == NO_USE {
                 let ok = u.head.try_set(v, e);
             } else {
@@ -90,13 +90,13 @@ fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
 // The instructions that use `v`, with one entry per occurrence.
 fn users(in u: Uses, v: u32) -> ChunkSeq[u32] {
     let mut r = ChunkSeq::new[u32]();
-    let mut e = g64(in u.head, w(v));
+    let mut e = g64(in u.head.as_slice(), w(v));
     loop {
         if e == NO_USE {
             break;
         }
         r.push(u32_at(in u.use_inst, e));
-        e = g64(in u.next_use, e);
+        e = g64(in u.next_use.as_slice(), e);
     }
     r
 }
@@ -108,7 +108,7 @@ fn returns_status(in f: Func, ret: u32, results: u64, failing: u64) -> bool {
     if n != results || n == 0 {
         return false;
     }
-    let d = f.def_inst(f.arg(ret, wrapping_sub(n, 1)));
+    let d = f.def_inst(f.arg(ret, n -% 1));
     d != NONE && f.op(d) == OP_ICONST && f.inst(w(d)).imm == failing
 }
 
@@ -129,12 +129,12 @@ pub fn forward_error_records(inout f: Func) {
         let ok = block_of.try_set(w(inst), f.inst(w(inst)).block);
         for d in 0..f.ndests(inst) {
             let to = w(f.dest_block(inst, d));
-            let ok2 = preds.try_set(to, inc(g64(in preds, to)));
+            let ok2 = preds.try_set(to, inc(g64(in preds.as_slice(), to)));
         }
     }
     for q in 0..all.len() {
         let addr = u32_at(in all, q);
-        let call_block = g32(in block_of, w(addr));
+        let call_block = g32(in block_of.as_slice(), w(addr));
         if f.op(addr) != OP_STACK_ADDR || f.inst(w(addr)).block == NONE {
             continue;
         }
@@ -165,10 +165,7 @@ pub fn forward_error_records(inout f: Func) {
             continue;
         }
         let call = u32_at(in calls, 0);
-        if row.off != 0
-            || wrapping_add(calls.len(), loads.len()) != all_users.len()
-            || loads.len() == 0
-        {
+        if row.off != 0 || (calls.len() +% loads.len()) != all_users.len() || loads.is_empty() {
             continue;
         }
         // The call passes the record once.
@@ -182,10 +179,10 @@ pub fn forward_error_records(inout f: Func) {
         if passed != 1 {
             continue;
         }
-        let error_block = g32(in block_of, w(u32_at(in loads, 0)));
+        let error_block = g32(in block_of.as_slice(), w(u32_at(in loads, 0)));
         if error_block == NONE
             || error_block == entry
-            || g64(in preds, w(error_block)) != 1
+            || g64(in preds.as_slice(), w(error_block)) != 1
             || f.nparams(error_block) != 0
             || f.inst(w(call)).block != call_block
         {
@@ -239,7 +236,9 @@ pub fn forward_error_records(inout f: Func) {
                 let offset = f.inst(w(i)).off;
                 let mut matched = false;
                 for k in 0..loaded_value.len() {
-                    if u32_at(in loaded_value, k) == value && g64(in loaded_offset, k) == offset {
+                    if u32_at(in loaded_value, k) == value
+                        && g64(in loaded_offset.as_slice(), k) == offset
+                    {
                         matched = true;
                     }
                 }
@@ -268,7 +267,7 @@ pub fn forward_error_records(inout f: Func) {
             continue;
         }
         // The whole payload, word by word, and nothing else read from it.
-        let words = wrapping_sub(size, ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
+        let words = (size -% ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
         if copied.len() != words {
             continue;
         }
@@ -276,10 +275,10 @@ pub fn forward_error_records(inout f: Func) {
         seen.resize(words, 0);
         let mut whole = true;
         for k in 0..copied.len() {
-            let off = g64(in copied, k);
-            let at = (wrapping_sub(off, ERROR_PAYLOAD_OFFSET)) / RECORD_WORD_BYTES;
+            let off = g64(in copied.as_slice(), k);
+            let at = (off -% ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
             if off < ERROR_PAYLOAD_OFFSET
-                || wrapping_sub(off, ERROR_PAYLOAD_OFFSET) % RECORD_WORD_BYTES != 0
+                || (off -% ERROR_PAYLOAD_OFFSET) % RECORD_WORD_BYTES != 0
                 || at >= words
                 || seen.try_get(at).unwrap_or(1) != 0
             {
@@ -297,7 +296,7 @@ pub fn forward_error_records(inout f: Func) {
         for k in 0..loaded_value.len() {
             let v = u32_at(in loaded_value, k);
             let uses_of_v = users(in uses, v);
-            if uses_of_v.len() == 0 {
+            if uses_of_v.is_empty() {
                 stray = true;
             }
             for j in 0..uses_of_v.len() {

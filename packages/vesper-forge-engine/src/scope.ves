@@ -98,8 +98,7 @@ pub fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 pub fn def_find(in d: Defs, in name: Slice[u8]) -> u64 {
     for i in 0..d.s.len() {
-        let have = def_name(in d, i);
-        if bytes_equal(in have.as_slice(), in name) {
+        if bytes_equal(in d.buf[field(d.s, i)..field(d.e, i)], in name) {
             return i;
         }
     }
@@ -192,24 +191,16 @@ pub fn walk_new() -> Walk {
     }
 }
 
-fn token_text(in f: Frag, in src: Slice[u8], i: u64) -> ChunkSeq[u8] {
-    let s = field(f.s, i);
-    let e = field(f.e, i);
-    let mut out_: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    out_.extend(in src[s..e]);
-    out_
-}
-
 // The resolution of a path or a binder in `Tree` columns `c`/`d`.
 pub const RES_LOCAL: u64 = 1;
 pub const RES_GLOBAL: u64 = 2;
 
 // Adds `origin` to the sorted origin set at `at` of `ops` (slot count at
 // word 2); a fourth distinct origin fails.
-fn add_origin(inout w: Walk, at: u64, origin: u64) {
-    let n = field(w.ops, wrapping_add(at, 2));
+fn add_origin(inout w.{failed, ops}: Walk, at: u64, origin: u64) {
+    let n = field(w.ops, at +% 2);
     for i in 0..n {
-        if field(w.ops, wrapping_add(wrapping_add(at, 3), i)) == origin {
+        if field(w.ops, (at +% 3) +% i) == origin {
             return;
         }
     }
@@ -217,22 +208,22 @@ fn add_origin(inout w: Walk, at: u64, origin: u64) {
         w.failed = true;
         return;
     }
-    w.ops.try_set(wrapping_add(wrapping_add(at, 3), n), origin);
-    w.ops.try_set(wrapping_add(at, 2), wrapping_add(n, 1));
+    w.ops.try_set((at +% 3) +% n, origin);
+    w.ops.try_set(at +% 2, n +% 1);
     // Keep the slots sorted.
     let mut k = n;
     loop {
         if k == 0 {
             break;
         }
-        let here = field(w.ops, wrapping_add(wrapping_add(at, 3), k));
-        let before = field(w.ops, wrapping_add(wrapping_add(at, 3), wrapping_sub(k, 1)));
+        let here = field(w.ops, (at +% 3) +% k);
+        let before = field(w.ops, (at +% 3) +% (k -% 1));
         if before <= here {
             break;
         }
-        w.ops.try_set(wrapping_add(wrapping_add(at, 3), k), before);
-        w.ops.try_set(wrapping_add(wrapping_add(at, 3), wrapping_sub(k, 1)), here);
-        k = wrapping_sub(k, 1);
+        w.ops.try_set((at +% 3) +% k, before);
+        w.ops.try_set((at +% 3) +% (k -% 1), here);
+        k = k -% 1;
     }
 }
 
@@ -243,25 +234,35 @@ pub fn path_key(in f: Frag, in src: Slice[u8], first: u64, count: u64) -> ChunkS
         if k > 0 {
             key.extend(in "::".as_bytes());
         }
-        let part = token_text(in f, in src, wrapping_add(first, wrapping_mul(k, 2)));
-        key.extend(in part.as_slice());
+        let at = first +% (k *% 2);
+        key.extend(in src[field(f.s, at)..field(f.e, at)]);
     }
     key
+}
+
+// A simple name is already contiguous. Qualified paths need a key
+// without the trivia between their components.
+fn lookup_global(in d: Defs, in f: Frag, in src: Slice[u8], first: u64, count: u64) -> u64 {
+    if count == 1 {
+        return def_find(in d, in src[field(f.s, first)..field(f.e, first)]);
+    }
+    let key = path_key(in f, in src, first, count);
+    def_find(in d, in key.as_slice())
 }
 
 // The nearest binder in scope with the token's origin and spelling.
 fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> u64 {
     let origin = field(f.origin, token);
-    let name = token_text(in f, in src, token);
+    let name = src[field(f.s, token)..field(f.e, token)];
     let mut i = w.sc_tok.len();
     loop {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if field(w.sc_org, i) == origin {
-            let other = token_text(in f, in src, field(w.sc_tok, i));
-            if bytes_equal(in other.as_slice(), in name.as_slice()) {
+            let other = field(w.sc_tok, i);
+            if bytes_equal(in src[field(f.s, other)..field(f.e, other)], in name) {
                 return field(w.sc_bid, i);
             }
         }
@@ -269,7 +270,7 @@ fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> u64 {
     NONE
 }
 
-fn note_unbound(inout w: Walk, first: u64, count: u64) {
+fn note_unbound(inout w.{unbound_count, unbound_first}: Walk, first: u64, count: u64) {
     if w.unbound_first == NONE {
         w.unbound_first = first;
         w.unbound_count = count;
@@ -283,7 +284,7 @@ fn resolve_path(
     in f: Frag,
     in src: Slice[u8],
     in d: Defs,
-    inout t: Tree,
+    inout t.{c, d, a, b}: Tree,
     n: u64,
     callee: bool
 ) -> u64 {
@@ -291,7 +292,7 @@ fn resolve_path(
     let count = field(t.b, n);
     let origin = field(f.origin, first);
     for k in 0..count {
-        let at = wrapping_add(first, wrapping_mul(k, 2));
+        let at = first +% (k *% 2);
         if field(f.origin, at) != origin || field(f.s, at) == SYNTHETIC {
             w.failed = true;
             return NONE;
@@ -308,8 +309,7 @@ fn resolve_path(
     if !callee {
         // A global used as a value is not a call target; a name that is
         // nothing at all is unbound.
-        let key = path_key(in f, in src, first, count);
-        if def_find(in d, in key.as_slice()) == NONE {
+        if lookup_global(in d, in f, in src, first, count) == NONE {
             note_unbound(inout w, first, count);
         }
         w.failed = true;
@@ -323,8 +323,7 @@ fn resolve_path(
             return NONE;
         }
     }
-    let key = path_key(in f, in src, first, count);
-    let def = def_find(in d, in key.as_slice());
+    let def = lookup_global(in d, in f, in src, first, count);
     if def == NONE {
         note_unbound(inout w, first, count);
         w.failed = true;
@@ -362,7 +361,7 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
     if kind == N_TUPLE {
         let first = field(t.c, n);
         for i in 0..field(t.d, n) {
-            walk_node(inout w, in f, in src, in d, inout t, field(t.kids, wrapping_add(first, i)));
+            walk_node(inout w, in f, in src, in d, inout t, field(t.kids, first +% i));
         }
         return;
     }
@@ -391,18 +390,11 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
         add_origin(inout w, at, field(f.origin, close));
         let path_count = field(t.b, callee);
         for k in 0..path_count {
-            add_origin(inout w, at, field(f.origin, wrapping_add(first_token, wrapping_mul(k, 2))));
+            add_origin(inout w, at, field(f.origin, first_token +% (k *% 2)));
         }
         let first_arg = field(t.d, n);
         for i in 0..field(t.e, n) {
-            walk_node(
-                inout w,
-                in f,
-                in src,
-                in d,
-                inout t,
-                field(t.kids, wrapping_add(first_arg, i))
-            );
+            walk_node(inout w, in f, in src, in d, inout t, field(t.kids, first_arg +% i));
         }
         return;
     }
@@ -410,7 +402,7 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
         let mark = w.sc_tok.len();
         let first = field(t.c, n);
         for i in 0..field(t.d, n) {
-            let s = field(t.kids, wrapping_add(first, i));
+            let s = field(t.kids, first +% i);
             if field(t.kind, s) == N_LET {
                 walk_node(inout w, in f, in src, in d, inout t, field(t.b, s));
                 let bid = w.b_tok.len();
@@ -441,7 +433,7 @@ pub fn binder_ok(in f: Frag, in src: Slice[u8], token: u64) -> bool {
     if field(f.raw, token) != widen_u64(k_lower()) {
         return false;
     }
-    let text = token_text(in f, in src, token);
+    let text = src[field(f.s, token)..field(f.e, token)];
     if text.len() == 1 && text.try_get(0).unwrap_or(0) == UNDERSCORE {
         return false;
     }
@@ -475,13 +467,18 @@ pub fn out_new() -> Out {
     }
 }
 
-fn emit(inout o: Out, in text: Slice[u8], token: u64) {
+fn emit(inout o.{failed, seg_e, seg_s, seg_tok, text}: Out, in text: Slice[u8], token: u64) {
     if token == NONE {
         o.failed = true;
         return;
     }
-    o.seg_s.push(o.text.len());
+    let start = o.text.len();
     o.text.extend(in text);
+    record_segment(inout o, start, token);
+}
+
+fn record_segment(inout o.{seg_e, seg_s, seg_tok, text}: Out, start: u64, token: u64) {
+    o.seg_s.push(start);
     o.seg_e.push(o.text.len());
     o.seg_tok.push(token);
 }
@@ -507,9 +504,7 @@ fn reserve_local(inout taken: ChunkSeq[bool], in name: Slice[u8]) {
     if name.len() <= prefix.len() || !bytes_equal(in prefix, in name[0..prefix.len()]) {
         return;
     }
-    if name.len() > wrapping_add(prefix.len(), 1)
-        && name.try_get(prefix.len()).unwrap_or(0) == DIGIT_ZERO
-    {
+    if name.len() > (prefix.len() +% 1) && name.try_get(prefix.len()).unwrap_or(0) == DIGIT_ZERO {
         return;
     }
     let mut n: u64 = 0;
@@ -518,7 +513,7 @@ fn reserve_local(inout taken: ChunkSeq[bool], in name: Slice[u8]) {
         if c < DIGIT_ZERO || c > DIGIT_NINE {
             return;
         }
-        n = wrapping_add(wrapping_mul(n, DECIMAL_BASE), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        n = (n *% DECIMAL_BASE) +% widen_u64(c -% DIGIT_ZERO);
         if n >= taken.len() {
             return;
         }
@@ -535,11 +530,9 @@ pub fn fresh_numbers(in f: Frag, in src: Slice[u8], in d: Defs, count: u64) -> C
         return nums;
     }
     // Each global or fragment token can rule out at most one candidate.
-    let limit = wrapping_add(count, wrapping_add(d.kind.len(), f.class.len()));
+    let limit = count +% (d.kind.len() +% f.class.len());
     let mut taken = ChunkSeq::new[bool]();
-    for _ in 0..limit {
-        taken.push(false);
-    }
+    taken.resize(limit, false);
     for i in 0..d.kind.len() {
         reserve_local(inout taken, in d.buf[field(d.s, i)..field(d.e, i)]);
     }
@@ -563,13 +556,13 @@ pub fn put_decimal(inout out_: ChunkSeq[u8], n: u64) {
     if n >= DECIMAL_BASE {
         put_decimal(inout out_, n / DECIMAL_BASE);
     }
-    out_.push(wrapping_add(DIGIT_ZERO, narrow_u8(n % DECIMAL_BASE)));
+    out_.push(DIGIT_ZERO +% narrow_u8(n % DECIMAL_BASE));
 }
 
 fn narrow_u8(n: u64) -> u8 {
     let mut v: u8 = 0;
     for _ in 0..n {
-        v = wrapping_add(v, 1);
+        v = v +% 1;
     }
     v
 }
@@ -603,7 +596,7 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
         let start = field(f.s, token);
         let end = field(f.e, token);
         let raw = src[start..end];
-        let mut text = ChunkSeq::new[u8]();
+        let offset = o.text.len();
         let class = field(f.class, token);
         if class == F_INT {
             let (valid, value) = integer_word(in raw, 0, raw.len());
@@ -611,7 +604,7 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
                 o.failed = true;
                 return;
             }
-            put_decimal(inout text, value);
+            put_decimal(inout o.text, value);
         } else if class == F_STR {
             let spelling = match String::from_utf8(in raw) {
                 Option::Some(value) => value,
@@ -625,11 +618,11 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
                 o.failed = true;
                 return;
             }
-            push_string_literal(inout text, in value.as_bytes());
+            push_string_literal(inout o.text, in value.as_bytes());
         } else {
-            text.extend(in raw);
+            o.text.extend(in raw);
         }
-        emit(inout o, in text.as_slice(), token);
+        record_segment(inout o, offset, token);
         return;
     }
     if kind == N_CALL {
@@ -645,15 +638,14 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
             o.failed = true;
             return;
         }
-        let callee_name = def_name(in d, def);
-        emit(inout o, in callee_name.as_slice(), first);
+        emit(inout o, in d.buf[field(d.s, def)..field(d.e, def)], first);
         emit(inout o, in "(".as_bytes(), open);
         let first_arg = field(t.d, n);
         for i in 0..field(t.e, n) {
             if i > 0 {
                 emit(inout o, in ", ".as_bytes(), open);
             }
-            emit_node(inout o, in f, in src, in d, in t, field(t.kids, wrapping_add(first_arg, i)));
+            emit_node(inout o, in f, in src, in d, in t, field(t.kids, first_arg +% i));
         }
         emit(inout o, in ")".as_bytes(), open);
         return;
@@ -672,7 +664,7 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
             if i > 0 {
                 emit(inout o, in ", ".as_bytes(), open);
             }
-            emit_node(inout o, in f, in src, in d, in t, field(t.kids, wrapping_add(first, i)));
+            emit_node(inout o, in f, in src, in d, in t, field(t.kids, first +% i));
         }
         if count == 1 {
             emit(inout o, in ",".as_bytes(), open);
@@ -689,7 +681,7 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
         emit(inout o, in "{".as_bytes(), open);
         let first = field(t.c, n);
         for i in 0..field(t.d, n) {
-            let s = field(t.kids, wrapping_add(first, i));
+            let s = field(t.kids, first +% i);
             emit(inout o, in " ".as_bytes(), open);
             if field(t.kind, s) == N_LET {
                 let binder = field(t.a, s);

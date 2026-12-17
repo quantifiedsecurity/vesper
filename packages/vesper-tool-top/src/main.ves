@@ -73,7 +73,7 @@ fn is_flag(in a: Slice[u8], flag: Str) -> bool {
     same(in a, in flag.as_bytes())
 }
 
-fn pool_push(inout snap: Snapshot, in text: Slice[u8]) -> (u64, u64) {
+fn pool_push(inout snap.{pool}: Snapshot, in text: Slice[u8]) -> (u64, u64) {
     let start = snap.pool.len();
     snap.pool.extend(in text);
     (start, snap.pool.len())
@@ -100,11 +100,13 @@ fn module_snapshot(
         error.extend(in limit.as_slice());
         return false;
     }
-    let mut utf8_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if utf8_error(in source.as_slice(), inout utf8_text) {
-        path_error(in path, in utf8_text.as_slice(), inout error);
+    let saved = error.len();
+    path_error(in path, in "".as_bytes(), inout error);
+    if utf8_error(in source.as_slice(), inout error) {
         return false;
     }
+    error.truncate(saved);
+
     let mut options = Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
     options.bytes.extend(in ENTRY_OPTION.as_bytes());
     options.ends.push(options.bytes.len());
@@ -114,7 +116,8 @@ fn module_snapshot(
     options.ends.push(options.bytes.len());
     push_decimal(inout options.bytes, fuel);
     options.ends.push(options.bytes.len());
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut message = source;
+    message.clear();
     let answer = facts(in TOP_FACTS, in path, in options, LOCAL_FACTS_NUMBER, inout message);
     let doc = match answer {
         Option::Some(d) => d,
@@ -226,8 +229,19 @@ fn module_snapshot(
     }
     fiber.eff_end = snap.effs.len();
     // The obligations, ordered by id.
-    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    let mut cursor = first_element(in doc, obligations);
+    while cursor != SEED_NONE {
+        count = count +% 1;
+        cursor = node(in doc, cursor).next;
+    }
+    let mut ids = ChunkSeq::new[u64]();
+    ids.resize(count, 0);
+    let mut starts = ChunkSeq::new[u64]();
+    starts.resize(count, 0);
+    let mut ends = ChunkSeq::new[u64]();
+    ends.resize(count, 0);
+    let mut index: u64 = 0;
     let mut o = first_element(in doc, obligations);
     loop {
         if o == SEED_NONE {
@@ -243,16 +257,18 @@ fn module_snapshot(
         let id = if serial == 18446744073709551615 {
             serial
         } else {
-            wrapping_add(serial, 1)
+            serial +% 1
         };
         let kind_start = snap.pool.len();
         match as_text(in doc, member(in doc, o, "kind")) {
             Option::Some(text) => snap.pool.extend(in text.as_slice()),
             Option::None => snap.pool.extend(in DEFAULT_OBLIGATION_KIND.as_bytes()),
         }
-        ids.push(id);
-        kinds.push(kind_start);
-        kinds.push(snap.pool.len());
+        let _ = ids.try_set(index, id);
+        let _ = starts.try_set(index, kind_start);
+        let _ = ends.try_set(index, snap.pool.len());
+        index = index +% 1;
+
         o = node(in doc, o).next;
     }
     let order = stable_order(in ids);
@@ -261,8 +277,8 @@ fn module_snapshot(
         let p = at(in order, k);
         snap.obs.push(Obligation {
             obligation_id: at(in ids, p),
-            kind_start: at(in kinds, wrapping_mul(p, 2)),
-            kind_end: at(in kinds, wrapping_add(wrapping_mul(p, 2), 1)),
+            kind_start: at(in starts, p),
+            kind_end: at(in ends, p),
             parked: false,
             has_wait_fiber: false,
             wait_fiber: 0,
@@ -318,7 +334,7 @@ fn parse_options(
     while i < count {
         let arg = argument(in args, i);
         let a = arg.as_slice();
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if is_flag(in a, FLAG_HELP_SHORT) || is_flag(in a, FLAG_HELP_LONG) {
             return Parsed::Help;
         }
@@ -364,7 +380,7 @@ fn parse_options(
                 return Parsed::Failed;
             }
             let value = argument(in args, i);
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             if is_gpu_trace {
                 o.gpu_trace = value;
                 o.has_gpu_trace = true;
@@ -419,12 +435,13 @@ fn parse_options(
             o.no_banner = true;
         } else if is_flag(in a, FLAG_JSON) {
             o.json = true;
-        } else if starts_with_byte(in a, OPTION_START) {
-            put(inout error, "unknown top option '");
-            error.extend(in a);
-            error.push(QUOTE);
-            return Parsed::Failed;
         } else {
+            if starts_with_byte(in a, OPTION_START) {
+                put(inout error, "unknown top option '");
+                error.extend(in a);
+                error.push(QUOTE);
+                return Parsed::Failed;
+            }
             if o.has_module {
                 put(inout error, "top accepts at most one .ves source path");
                 return Parsed::Failed;
@@ -528,7 +545,7 @@ fn run(
     if !o.has_trace && !o.has_chrono && !o.has_module {
         match var_bytes(TRACE_ENV) {
             Option::Some(path) => {
-                if path.len() != 0 {
+                if !path.is_empty() {
                     o.trace = path;
                     o.has_trace = true;
                 }
@@ -538,13 +555,13 @@ fn run(
     }
     let mut inputs: u64 = 0;
     if o.has_trace {
-        inputs = wrapping_add(inputs, 1);
+        inputs = inputs +% 1;
     }
     if o.has_chrono {
-        inputs = wrapping_add(inputs, 1);
+        inputs = inputs +% 1;
     }
     if o.has_module {
-        inputs = wrapping_add(inputs, 1);
+        inputs = inputs +% 1;
     }
     if inputs != 1 {
         put(inout error, NO_INPUT);
@@ -577,7 +594,7 @@ fn run(
             return false;
         }
         snap = read.snapshot;
-        if snap.source.len() == 0 {
+        if snap.source.is_empty() {
             snap.source.extend(in o.trace.as_slice());
         }
     } else if o.has_chrono {
@@ -597,11 +614,13 @@ fn run(
             return false;
         }
         let mut session: Option[ReplaySession] = Option::None;
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !open_chrono(in data.as_slice(), in o.key.as_slice(), inout session, inout text) {
-            path_error(in o.chrono.as_slice(), in text.as_slice(), inout error);
+        let saved = error.len();
+        path_error(in o.chrono.as_slice(), in "".as_bytes(), inout error);
+        if !open_chrono(in data.as_slice(), in o.key.as_slice(), inout session, inout error) {
             return false;
         }
+        error.truncate(saved);
+
         match session {
             Option::Some(s) => snap = chrono_snapshot(in s, in o.chrono.as_slice()),
             Option::None => return false,
@@ -632,7 +651,7 @@ fn run(
         let text = report_human(in snap, in report, o.no_banner);
         r#out.extend(in text.as_slice());
     }
-    if o.fail_on_cycle && report.cycle_ends.len() != 0 {
+    if o.fail_on_cycle && !report.cycle_ends.is_empty() {
         put(inout error, "wait-for deadlock detected (");
         push_decimal(inout error, report.cycle_ends.len());
         put(inout error, " cycle(s))");
@@ -647,7 +666,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let ok = run(in args, inout r#out, inout error);
     let mut status = EXIT_OK;
-    if r#out.len() != 0 && !print(in r#out.as_slice()) {
+    if !r#out.is_empty() && !print(in r#out.as_slice()) {
         status = EXIT_PANIC;
     }
     if !ok {

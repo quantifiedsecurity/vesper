@@ -3,7 +3,7 @@
 // ----------------------------------------------------------------
 
 fn clock_iss(in t: Tcb, now: u64) -> u32 {
-    wrapping_add(t.iss_base, wrapping_u32(now / ISN_TICK_NS))
+    t.iss_base +% wrapping_u32(now / ISN_TICK_NS)
 }
 
 fn ts_now(now: u64) -> u32 {
@@ -11,7 +11,65 @@ fn ts_now(now: u64) -> u32 {
     wrapping_u32(now / TS_TICK_NS)
 }
 
-fn reset_tcb(inout t: Tcb) {
+fn reset_tcb(
+    inout t.{
+        ack_now,
+        ack_pending,
+        close_reason,
+        delack_deadline,
+        dupacks,
+        fin_abs,
+        fin_received,
+        fin_requested,
+        force_retx,
+        have_irs,
+        ips,
+        last_ack_sent,
+        max_snd_wnd,
+        need_syn,
+        ooo,
+        ooo_fin,
+        passive,
+        peer_mss,
+        pending_rst,
+        persist_backoff,
+        persist_deadline,
+        probe_due,
+        rcv_adv_right,
+        rcv_isn,
+        rcv_nxt,
+        rcv_wscale,
+        read_off,
+        recovery_point,
+        released_off,
+        remote_port,
+        retries,
+        rto_deadline,
+        rtt,
+        sack_ok,
+        sent_head,
+        sent_len,
+        sent_lost,
+        sent_pipe,
+        smss,
+        snd_isn,
+        snd_nxt,
+        snd_una,
+        snd_wl1,
+        snd_wl2,
+        snd_wnd,
+        snd_wscale,
+        time_wait_deadline,
+        timed,
+        ts_ok,
+        ts_recent,
+        ts_recent_valid,
+        urgent_off,
+        write_end,
+        ws_ok,
+        cfg.rto
+    }: Tcb
+) {
     t.passive = false;
     t.remote_port = 0;
     t.ips = Option::None;
@@ -65,7 +123,26 @@ fn reset_tcb(inout t: Tcb) {
     t.close_reason = Option::None;
 }
 
-fn enter_closed(inout t: Tcb, reason: Option[CloseReason]) {
+fn enter_closed(
+    inout t.{
+        ack_now,
+        close_reason,
+        delack_deadline,
+        events,
+        need_syn,
+        ooo,
+        persist_deadline,
+        probe_due,
+        rto_deadline,
+        sent_head,
+        sent_len,
+        sent_lost,
+        sent_pipe,
+        st,
+        time_wait_deadline
+    }: Tcb,
+    reason: Option[CloseReason]
+) {
     t.st = State::Closed;
     t.close_reason = reason;
     t.events = t.events | ev_closed();
@@ -80,14 +157,17 @@ fn enter_closed(inout t: Tcb, reason: Option[CloseReason]) {
     t.probe_due = false;
 }
 
-fn enter_time_wait(inout t: Tcb, now: u64) {
+fn enter_time_wait(
+    inout t.{persist_deadline, rto_deadline, st, time_wait_deadline, cfg.time_wait_ns}: Tcb,
+    now: u64
+) {
     t.st = State::TimeWait;
     t.rto_deadline = Option::None;
     t.persist_deadline = Option::None;
     t.time_wait_deadline = Option::Some(sat_add64(now, t.cfg.time_wait_ns));
 }
 
-fn enter_established(inout t: Tcb) {
+fn enter_established(inout t.{events, st, fin_requested}: Tcb) {
     t.st = State::Established;
     t.events = t.events | ev_connected();
     if t.fin_requested {
@@ -97,7 +177,7 @@ fn enter_established(inout t: Tcb) {
 
 // Absolute right edge of the receive window (1 + read offset + ring).
 fn recv_right(in t: Tcb) -> u64 {
-    wrapping_add(wrapping_add(1, t.read_off), widen_u64(t.cfg.recv_buffer))
+    (1 +% t.read_off) +% widen_u64(t.cfg.recv_buffer)
 }
 
 fn recv_window(in t: Tcb) -> u32 {
@@ -133,7 +213,7 @@ fn pipe(in t: Tcb) -> u32 {
     p
 }
 
-fn set_send_mss(inout t: Tcb) {
+fn set_send_mss(inout t.{cmds, smss, cfg.mss, peer_mss, ts_ok}: Tcb) {
     let base = if t.peer_mss < min_send_mss() {
         min_send_mss()
     } else {
@@ -145,12 +225,31 @@ fn set_send_mss(inout t: Tcb) {
     } else {
         0
     };
-    t.smss = wrapping_sub(widen_u32(capped), ts);
+    t.smss = widen_u32(capped) -% ts;
     let m = t.smss;
     cc_cmd(inout t, CcCmd::Mss(m));
 }
 
-fn negotiate(inout t: Tcb, opts: Opts, ips: Ips) {
+fn negotiate(
+    inout t.{
+        cfg.mss,
+        cmds,
+        peer_mss,
+        rcv_wscale,
+        sack_ok,
+        smss,
+        snd_wscale,
+        ts_ok,
+        ts_recent,
+        ts_recent_valid,
+        ws_ok,
+        cfg.sack,
+        cfg.timestamps,
+        cfg.window_scale
+    }: Tcb,
+    opts: Opts,
+    ips: Ips
+) {
     t.peer_mss = match opts.mss {
         Option::Some(m) => m,
         Option::None => ips_default_mss(ips),
@@ -193,7 +292,7 @@ fn negotiate(inout t: Tcb, opts: Opts, ips: Ips) {
     set_send_mss(inout t);
 }
 
-fn queue_rst_reply(inout t: Tcb, ips_in: Ips, seg: Parsed, seq_len: u32) {
+fn queue_rst_reply(inout t.{pending_rst}: Tcb, ips_in: Ips, seg: Parsed, seq_len: u32) {
     // RFC 9293 §3.10.7.1: <SEQ=SEG.ACK><CTL=RST> if ACK is set, else
     // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>.
     let with_ack = has(seg.flags, ack_bit());
@@ -210,16 +309,26 @@ fn queue_rst_reply(inout t: Tcb, ips_in: Ips, seg: Parsed, seq_len: u32) {
     });
 }
 
-fn challenge_ack(inout t: Tcb, now: u64) {
+fn challenge_ack(
+    inout t.{
+        ack_now,
+        challenge_count,
+        challenge_window_ns,
+        stats.challenge_acks,
+        stats.challenge_acks_suppressed,
+        cfg.challenge_ack_limit
+    }: Tcb,
+    now: u64
+) {
     if sat_sub64(now, t.challenge_window_ns) >= CHALLENGE_ACK_WINDOW_NS {
         t.challenge_window_ns = now;
         t.challenge_count = 0;
     }
     if t.challenge_count < t.cfg.challenge_ack_limit {
-        t.challenge_count = wrapping_add(t.challenge_count, 1);
-        t.stats.challenge_acks = wrapping_add(t.stats.challenge_acks, 1);
+        t.challenge_count = t.challenge_count +% 1;
+        t.stats.challenge_acks = t.stats.challenge_acks +% 1;
         t.ack_now = true;
     } else {
-        t.stats.challenge_acks_suppressed = wrapping_add(t.stats.challenge_acks_suppressed, 1);
+        t.stats.challenge_acks_suppressed = t.stats.challenge_acks_suppressed +% 1;
     }
 }

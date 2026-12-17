@@ -10,6 +10,7 @@
 // The order spans are taken in is Rust's, so the two trees are equal
 // node for node, span for span.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{
     Lit, ExprNode, StmtNode, ParamNode, FnNode, TraitNode, TraitRefNode, ConfNode, AdtNode,
     VariantNode, FieldNode, ImplNode, EffectsNode, EffectNode
@@ -23,8 +24,8 @@ use self::core::{
     set_impl, trait_at, trait_ref_at, set_trait_ref, conf_at, set_conf, item_at, new_item,
     intern_buf, buf_sym, buf_decimal, sym_cmp, sort_syms, generic_at, sym_len, sym_byte,
     sym_ends_with, tid, rid, teq, effect_eq, is_infer, type_name, fn_sig, fn_kind, boxed_fn_sig,
-    any_fn_sig, mentions_fn_object, contains_infer, mentions_any, fn_types, pattern_names,
-    free_names, diag_open, diag_close, dput, dsym, dtype, ddec
+    any_fn_sig, mentions_fn_object, contains_infer, mentions_any, type_scan, scan_function,
+    scan_methods, pattern_names, free_names, diag_open, diag_close, dput, dsym, dtype, ddec
 };
 use @vesper-std/intern::{symbol_from_id};
 use @vesper-std/arena::{idx_from_raw};
@@ -39,30 +40,10 @@ const HOISTED_VALUE_PREFIX: Str = "$arg_value";
 
 // ---------------------------------------------------------------- uses_fn_objects
 
-fn fn_mentions(in ctx: D, func: u32) -> bool {
-    let mut type_spans = ChunkSeq::new[u32]();
-    fn_types(in ctx, func, false, inout type_spans);
-    let n = type_spans.len() / 3;
-    for i in 0..n {
-        if mentions_fn_object(in ctx, u32_at(in type_spans, wrapping_mul(i, 3))) {
-            return true;
-        }
-    }
-    false
-}
-
-fn fns_mention(in ctx: D, list: u32) -> bool {
-    for i in 0..ll(in ctx, list) {
-        if fn_mentions(in ctx, la(in ctx, list, i)) {
-            return true;
-        }
-    }
-    false
-}
-
 // `dyn_fn::uses_fn_objects`: whether the module writes a function-object
 // type anywhere (`for_each_type`'s positions).
 pub fn uses_fn_objects(in ctx: D) -> bool {
+    let mut scan = type_scan(true);
     for i in 0..ctx.ast.m_items.len() {
         let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
         let node = item.node;
@@ -80,16 +61,18 @@ pub fn uses_fn_objects(in ctx: D) -> bool {
                 }
             }
         } else if item.kind == 2 {
-            if fn_mentions(in ctx, node) {
+            if scan_function(in ctx, inout scan, node) {
                 return true;
             }
         } else if item.kind == 4 {
             let impl_ = impl_at(in ctx, node);
-            if mentions_fn_object(in ctx, impl_.ty) || fns_mention(in ctx, impl_.methods) {
+            if mentions_fn_object(in ctx, impl_.ty)
+                || scan_methods(in ctx, inout scan, impl_.methods)
+            {
                 return true;
             }
         } else if item.kind == 5 {
-            if fns_mention(in ctx, trait_at(in ctx, node).methods) {
+            if scan_methods(in ctx, inout scan, trait_at(in ctx, node).methods) {
                 return true;
             }
         } else if item.kind == 6 {
@@ -103,10 +86,12 @@ pub fn uses_fn_objects(in ctx: D) -> bool {
                     return true;
                 }
             }
-            if fns_mention(in ctx, conf.methods) {
+            if scan_methods(in ctx, inout scan, conf.methods) {
                 return true;
             }
-        } else if item.kind == 3 && fns_mention(in ctx, effect_decl_at(in ctx, node).ops) {
+        } else if item.kind == 3
+            && scan_methods(in ctx, inout scan, effect_decl_at(in ctx, node).ops)
+        {
             return true;
         }
     }
@@ -117,13 +102,19 @@ pub fn uses_fn_objects(in ctx: D) -> bool {
 
 // Adds method `method_name` of type `ty_name` (`insert` when `replace`, else
 // `entry().or_insert`).
-fn add_method(inout ctx: D, ty_name: u32, method_name: u32, func: u32, replace: bool) {
+fn add_method(
+    inout ctx.{method_fn, method_head, method_next, method_owner}: D,
+    ty_name: u32,
+    method_name: u32,
+    func: u32,
+    replace: bool
+) {
     let mut link = table_get(in ctx.method_head, method_name);
     loop {
         if link == 0 {
             break;
         }
-        let index = w(wrapping_sub(link, 1));
+        let index = w(link -% 1);
         if u32_at(in ctx.method_owner, index) == ty_name {
             if replace {
                 let ok = ctx.method_fn.try_set(index, func);
@@ -136,7 +127,7 @@ fn add_method(inout ctx: D, ty_name: u32, method_name: u32, func: u32, replace: 
     ctx.method_owner.push(ty_name);
     ctx.method_fn.push(func);
     ctx.method_next.push(table_get(in ctx.method_head, method_name));
-    table_set(inout ctx.method_head, method_name, wrapping_add(row, 1));
+    table_set(inout ctx.method_head, method_name, row +% 1);
 }
 
 // The method `method_name` of type `ty_name`, or NONE.
@@ -146,7 +137,7 @@ fn method(in ctx: D, ty_name: u32, method_name: u32) -> u32 {
         if link == 0 {
             return NONE;
         }
-        let index = w(wrapping_sub(link, 1));
+        let index = w(link -% 1);
         if u32_at(in ctx.method_owner, index) == ty_name {
             return u32_at(in ctx.method_fn, index);
         }
@@ -160,7 +151,7 @@ fn decls(inout ctx: D) {
         let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
         let node = item.node;
         if item.kind == 2 {
-            table_set(inout ctx.fn_by_name, fn_at(in ctx, node).name, wrapping_add(node, 1));
+            table_set(inout ctx.fn_by_name, fn_at(in ctx, node).name, node +% 1);
         } else if item.kind == 4 {
             let impl_ = impl_at(in ctx, node);
             let ty_name = tname(in ctx, impl_.ty);
@@ -184,7 +175,7 @@ fn decls(inout ctx: D) {
                 let ok = ctx.linear.try_set(w(adt.name), 1);
             }
             if !adt.is_enum {
-                table_set(inout ctx.adt_by_name, adt.name, wrapping_add(node, 1));
+                table_set(inout ctx.adt_by_name, adt.name, node +% 1);
             }
         }
     }
@@ -210,7 +201,7 @@ fn field_type(in ctx: D, struct_name: u32, name: u32) -> u32 {
     if adt_entry == 0 {
         return NONE;
     }
-    let adt = adt_at(in ctx, wrapping_sub(adt_entry, 1));
+    let adt = adt_at(in ctx, adt_entry -% 1);
     let mut r#out = NONE;
     for i in 0..ll(in ctx, adt.variants) {
         let variant = variant_at(in ctx, la(in ctx, adt.variants, i));
@@ -232,7 +223,7 @@ fn env_get(in ctx: D, name: u32) -> u32 {
         if i == 0 {
             return NONE;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if u32_at(in ctx.env_names, i) == name {
             return u32_at(in ctx.env_types, i);
         }
@@ -243,7 +234,7 @@ fn env_has(in ctx: D, name: u32) -> bool {
     env_get(in ctx, name) != NONE
 }
 
-fn env_put(inout ctx: D, name: u32, ast_ty: u32) {
+fn env_put(inout ctx.{env_names, env_types}: D, name: u32, ast_ty: u32) {
     ctx.env_names.push(name);
     ctx.env_types.push(ast_ty);
 }
@@ -252,7 +243,7 @@ fn env_mark(in ctx: D) -> u64 {
     ctx.env_names.len()
 }
 
-fn env_restore(inout ctx: D, mark: u64) {
+fn env_restore(inout ctx.{env_names, env_types}: D, mark: u64) {
     ctx.env_names.truncate(mark);
     ctx.env_types.truncate(mark);
 }
@@ -273,11 +264,12 @@ fn bind(inout ctx: D, pat: u32, ast_ty: u32) {
             bind(inout ctx, la(in ctx, node.a, i), elem_ty);
         }
     } else {
-        let mut names = ChunkSeq::new[u32]();
+        let mut names = take_vector[u32](inout ctx.vectors.ids);
         pattern_names(in ctx, pat, inout names);
         for i in 0..names.len() {
             env_put(inout ctx, u32_at(in names, i), ctx.t_infer);
         }
+        return_vector[u32](inout ctx.vectors.ids, sink names);
     }
 }
 
@@ -285,25 +277,30 @@ fn bind(inout ctx: D, pat: u32, ast_ty: u32) {
 
 // `Lowering::span`: the next synthetic span (start..start+1), recorded with the
 // current origin.
-fn span(inout ctx: D) -> u32 {
+fn span(inout ctx.{next_span, origins, origin_end, origin_start}: D) -> u32 {
     let start = ctx.next_span;
-    ctx.next_span = wrapping_add(start, 2);
+    ctx.next_span = start +% 2;
     ctx.origins.push(start);
     ctx.origins.push(w(ctx.origin_start));
     ctx.origins.push(w(ctx.origin_end));
     n32(start)
 }
 
-fn mk_expr(inout ctx: D, kind: u8, a: u32, b: u32) -> u32 {
+fn mk_expr(
+    inout ctx.{ast.exprs, next_span, origin_end, origin_start, origins}: D,
+    kind: u8,
+    a: u32,
+    b: u32
+) -> u32 {
     let start = span(inout ctx);
     new_ex(inout ctx, exn(kind, start, inc32(start), a, b, NONE))
 }
 
 fn inc32(value: u32) -> u32 {
-    wrapping_add(value, 1)
+    value +% 1
 }
 
-fn set_origin(inout ctx: D, start: u32, end: u32) {
+fn set_origin(inout ctx.{origin_end, origin_start}: D, start: u32, end: u32) {
     ctx.origin_start = start;
     ctx.origin_end = end;
 }
@@ -322,9 +319,9 @@ fn put_pass(inout r#out: ChunkSeq[u8], pass: u32) {
 
 fn hex_char(nibble: u64) -> u32 {
     if nibble < 10 {
-        wrapping_u32(wrapping_add(nibble, 48))
+        wrapping_u32(nibble +% 48)
     } else {
-        wrapping_u32(wrapping_add(nibble, 87))
+        wrapping_u32(nibble +% 87)
     }
 }
 
@@ -343,8 +340,8 @@ fn pass_of(kind: u32, in ctx: D) -> u8 {
 // `Debug` text of the signature's parameters, result and effects.
 fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
     let sig_node = ty(in ctx, sig);
-    let mut key = ChunkSeq::new[u8]();
-    let ok = put_kind(inout ctx, kind, inout key);
+    let mut key = take_vector[u8](inout ctx.vectors.bytes);
+    let ok = put_kind(in ctx, kind, inout key);
     key.push(124);
     key.push(91);
     let param_count = ll(in ctx, sig_node.a) / 2;
@@ -353,9 +350,9 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
             key.extend(in ", ".as_bytes());
         }
         key.push(40);
-        put_pass(inout key, la(in ctx, sig_node.a, wrapping_mul(i, 2)));
+        put_pass(inout key, la(in ctx, sig_node.a, i *% 2));
         key.extend(in ", ".as_bytes());
-        let param_id = tid(inout ctx, la(in ctx, sig_node.a, inc(wrapping_mul(i, 2))));
+        let param_id = tid(inout ctx, la(in ctx, sig_node.a, inc(i *% 2)));
         debug_type(in ctx.types, in ctx.names, param_id, inout key);
         key.push(41);
     }
@@ -368,8 +365,9 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
     debug_row(in ctx.types, in ctx.names, row, inout key);
     let mut hash: u64 = 14695981039346656037;
     for i in 0..key.len() {
-        hash = wrapping_mul(hash ^ widen_u64(u8_at(in key, i)), 1099511628211);
+        hash = (hash ^ widen_u64(u8_at(in key, i))) *% 1099511628211;
     }
+    return_vector[u8](inout ctx.vectors.bytes, sink key);
     ctx.buf.clear();
     ctx.buf.push_str(in "__FnObject");
     buf_sym(inout ctx, kind);
@@ -379,17 +377,15 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
         if digit == 0 {
             break;
         }
-        digit = wrapping_sub(digit, 1);
-        ctx.buf.push_char(hex_char(
-            wrapping_shr_u64(hash, wrapping_u32(wrapping_mul(digit, 4))) & 15
-        ));
+        digit = digit -% 1;
+        ctx.buf.push_char(hex_char(wrapping_shr_u64(hash, wrapping_u32(digit *% 4)) & 15));
     }
     let name = intern_buf(inout ctx);
     if contains(in ctx.trait_names, name) {
         return name;
     }
     let receiver = pass_of(kind, in ctx);
-    let mut params = ChunkSeq::new[u32]();
+    let params_mark = ctx.ast.list_mark();
     let self_param = new_param(
         inout ctx,
         ParamNode {
@@ -402,7 +398,7 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
             end: 0
         }
     );
-    params.push(self_param);
+    ctx.ast.list_word(self_param);
     for i in 0..param_count {
         ctx.buf.clear();
         ctx.buf.push_str(in "a");
@@ -412,17 +408,17 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
             inout ctx,
             ParamNode {
                 name: param_name,
-                pass: wrapping_u8(la(in ctx, sig_node.a, wrapping_mul(i, 2))),
+                pass: wrapping_u8(la(in ctx, sig_node.a, i *% 2)),
                 projections: 0,
                 projection_passes: 0,
-                ty: la(in ctx, sig_node.a, inc(wrapping_mul(i, 2))),
+                ty: la(in ctx, sig_node.a, inc(i *% 2)),
                 start: 0,
                 end: 0
             }
         );
-        params.push(param);
+        ctx.ast.list_word(param);
     }
-    let param_list = mk_list(inout ctx, in params);
+    let param_list = ctx.ast.finish_list(params_mark);
     let func = ctx.ast
         .fns
         .alloc(FnNode {
@@ -441,7 +437,7 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
     let trait_node = ctx.ast
         .traits
         .alloc(TraitNode {
-            name: name,
+            name,
             public: false,
             generics: 0,
             assoc: 0,
@@ -455,7 +451,7 @@ fn hidden_trait(inout ctx: D, kind: u32, sig: u32) -> u32 {
     name
 }
 
-fn put_kind(inout ctx: D, kind: u32, inout r#out: ChunkSeq[u8]) -> bool {
+fn put_kind(in ctx: D, kind: u32, inout r#out: ChunkSeq[u8]) -> bool {
     let (text_start, text_end) = ctx.ast.names.span(symbol_from_id(kind));
     for i in text_start..text_end {
         match ctx.ast.names.text_byte(i) {
@@ -483,6 +479,7 @@ fn erase(inout ctx: D, ast_ty: u32) -> u32 {
         let list = if node.kind == 1 { node.b } else { node.a };
         let len = ll(in ctx, list);
         let mut words = ChunkSeq::with_capacity[u32](len);
+        words.resize(len, 0);
         let mut changed = false;
         for i in 0..len {
             let elem = la(in ctx, list, i);
@@ -490,7 +487,7 @@ fn erase(inout ctx: D, ast_ty: u32) -> u32 {
             if erased != elem {
                 changed = true;
             }
-            words.push(erased);
+            let _ = words.try_set(i, erased);
         }
         if !changed {
             return ast_ty;
@@ -512,6 +509,7 @@ fn erase_sig(inout ctx: D, ast_ty: u32) -> u32 {
     let node = ty(in ctx, ast_ty);
     let len = ll(in ctx, node.a);
     let mut words = ChunkSeq::with_capacity[u32](len);
+    words.resize(len, 0);
     let mut changed = false;
     for i in 0..len {
         let word = la(in ctx, node.a, i);
@@ -520,9 +518,9 @@ fn erase_sig(inout ctx: D, ast_ty: u32) -> u32 {
             if erased != word {
                 changed = true;
             }
-            words.push(erased);
+            let _ = words.try_set(i, erased);
         } else {
-            words.push(word);
+            let _ = words.try_set(i, word);
         }
     }
     let result = erase(inout ctx, node.b);
@@ -540,6 +538,7 @@ fn erase_sig(inout ctx: D, ast_ty: u32) -> u32 {
 fn erase_list(inout ctx: D, list: u32) -> u32 {
     let len = ll(in ctx, list);
     let mut words = ChunkSeq::with_capacity[u32](len);
+    words.resize(len, 0);
     let mut changed = false;
     for i in 0..len {
         let elem = la(in ctx, list, i);
@@ -547,7 +546,7 @@ fn erase_list(inout ctx: D, list: u32) -> u32 {
         if erased != elem {
             changed = true;
         }
-        words.push(erased);
+        let _ = words.try_set(i, erased);
     }
     if changed {
         mk_list(inout ctx, in words)
@@ -570,6 +569,7 @@ fn erase_effects(inout ctx: D, effects: u32) -> u32 {
     let effects_row = effects_at(in ctx, effects);
     let len = ll(in ctx, effects_row.instances);
     let mut words = ChunkSeq::with_capacity[u32](len);
+    words.resize(len, 0);
     let mut changed = false;
     for i in 0..len {
         let effect = la(in ctx, effects_row.instances, i);
@@ -577,7 +577,7 @@ fn erase_effects(inout ctx: D, effects: u32) -> u32 {
         if erased != effect {
             changed = true;
         }
-        words.push(erased);
+        let _ = words.try_set(i, erased);
     }
     if !changed {
         return effects;
@@ -624,8 +624,8 @@ fn erase_fn(inout ctx: D, func: u32) {
                 fip: cur.fip,
                 generics: cur.generics,
                 params: cur.params,
-                result: result,
-                effects: effects,
+                result,
+                effects,
                 body: cur.body,
                 start: cur.start,
                 end: cur.end
@@ -659,7 +659,7 @@ fn erase_expr(inout ctx: D, expr: u32) {
     } else if kind == 4 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            erase_expr(inout ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))));
+            erase_expr(inout ctx, la(in ctx, node.b, inc(i *% 2)));
         }
     } else if kind == 5 {
         for i in 0..ll(in ctx, node.a) {
@@ -712,7 +712,7 @@ fn erase_expr(inout ctx: D, expr: u32) {
         erase_expr(inout ctx, node.a);
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            erase_expr(inout ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))));
+            erase_expr(inout ctx, la(in ctx, node.b, inc(i *% 2)));
         }
     } else if kind == 17 {
         erase_expr(inout ctx, node.a);
@@ -832,7 +832,7 @@ fn erase_module(inout ctx: D) {
                         public: cur.public,
                         generics: cur.generics,
                         trait_ref: cur.trait_ref,
-                        self_ty: self_ty,
+                        self_ty,
                         wheres: cur.wheres,
                         assoc: cur.assoc,
                         methods: cur.methods,
@@ -850,7 +850,7 @@ fn erase_module(inout ctx: D) {
                     TraitRefNode {
                         package: trait_ref.package,
                         name: trait_ref.name,
-                        args: args,
+                        args,
                         start: trait_ref.start,
                         end: trait_ref.end
                     }
@@ -894,18 +894,18 @@ fn type_of(in ctx: D, expr: u32) -> u32 {
 }
 
 // `name.trim_end_matches("::new")` as a symbol.
-fn trim_new(inout ctx: D, name: u32) -> u32 {
+fn trim_new(inout ctx.{buf, ast}: D, name: u32) -> u32 {
     let mut len = sym_len(in ctx.ast, name);
     loop {
         if len < 5 {
             break;
         }
-        let at = wrapping_sub(len, 5);
+        let at = len -% 5;
         if sym_byte(in ctx.ast, name, at) == 58
             && sym_byte(in ctx.ast, name, inc(at)) == 58
-            && sym_byte(in ctx.ast, name, wrapping_add(at, 2)) == 110
-            && sym_byte(in ctx.ast, name, wrapping_add(at, 3)) == 101
-            && sym_byte(in ctx.ast, name, wrapping_add(at, 4)) == 119
+            && sym_byte(in ctx.ast, name, at +% 2) == 110
+            && sym_byte(in ctx.ast, name, at +% 3) == 101
+            && sym_byte(in ctx.ast, name, at +% 4) == 119
         {
             len = at;
         } else {
@@ -965,7 +965,7 @@ fn infer(inout ctx: D, expr: u32) -> u32 {
         if !env_has(in ctx, name) {
             let fn_entry = table_get(in ctx.fn_by_name, name);
             if fn_entry != 0 {
-                let fnode = fn_at(in ctx, wrapping_sub(fn_entry, 1));
+                let fnode = fn_at(in ctx, fn_entry -% 1);
                 if ll(in ctx, fnode.generics) == 0 {
                     return fnode.result;
                 }
@@ -1035,7 +1035,7 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
         }
         let fn_entry = table_get(in ctx.fn_by_name, callee_node.a);
         if fn_entry != 0 {
-            param_types(in ctx, wrapping_sub(fn_entry, 1), 0, inout r#out);
+            param_types(in ctx, fn_entry -% 1, 0, inout r#out);
             return true;
         }
         // `n.rsplit_once("::")`.
@@ -1046,11 +1046,11 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
             if index < 2 {
                 break;
             }
-            index = wrapping_sub(index, 1);
+            index = index -% 1;
             if sym_byte(in ctx.ast, callee_node.a, index) == 58
-                && sym_byte(in ctx.ast, callee_node.a, wrapping_sub(index, 1)) == 58
+                && sym_byte(in ctx.ast, callee_node.a, index -% 1) == 58
             {
-                cut = n32(wrapping_sub(index, 1));
+                cut = n32(index -% 1);
                 break;
             }
         }
@@ -1063,7 +1063,7 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
         }
         let ty_name = lookup_buf(in ctx);
         ctx.buf.clear();
-        for j in wrapping_add(w(cut), 2)..len {
+        for j in (w(cut) +% 2)..len {
             ctx.buf.push_char(widen_u32(sym_byte(in ctx.ast, callee_node.a, j)));
         }
         let method_name = lookup_buf(in ctx);
@@ -1097,7 +1097,7 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
                 if link == 0 {
                     break;
                 }
-                let index = w(wrapping_sub(link, 1));
+                let index = w(link -% 1);
                 let ty_name = u32_at(in ctx.method_owner, index);
                 if first == NONE || sym_cmp(in ctx.ast, ty_name, first_ty) < 0 {
                     first = u32_at(in ctx.method_fn, index);
@@ -1108,21 +1108,23 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
             if first == NONE {
                 return false;
             }
-            let mut first_shape = ChunkSeq::new[u32]();
+            let mut first_shape = take_vector[u32](inout ctx.vectors.ids);
             shape(inout ctx, first, inout first_shape);
             link = table_get(in ctx.method_head, method_name);
             loop {
                 if link == 0 {
                     break;
                 }
-                let index = w(wrapping_sub(link, 1));
-                let mut other_shape = ChunkSeq::new[u32]();
+                let index = w(link -% 1);
+                let mut other_shape = take_vector[u32](inout ctx.vectors.ids);
                 shape(inout ctx, u32_at(in ctx.method_fn, index), inout other_shape);
                 if !same_words(in first_shape, in other_shape) {
                     return false;
                 }
+                return_vector[u32](inout ctx.vectors.ids, sink other_shape);
                 link = u32_at(in ctx.method_next, index);
             }
+            return_vector[u32](inout ctx.vectors.ids, sink first_shape);
             method_fn = first;
         }
         param_types(in ctx, method_fn, 1, inout r#out);
@@ -1273,9 +1275,9 @@ fn lower(inout ctx: D, expr: u32, expected: u32) {
     } else if kind == 4 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            let field = la(in ctx, node.b, wrapping_mul(i, 2));
+            let field = la(in ctx, node.b, i *% 2);
             let want = field_type(in ctx, node.a, field);
-            lower(inout ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), want);
+            lower(inout ctx, la(in ctx, node.b, inc(i *% 2)), want);
         }
     } else if kind == 5 {
         let mark = env_mark(in ctx);
@@ -1325,8 +1327,8 @@ fn lower(inout ctx: D, expr: u32, expected: u32) {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
             let mark = env_mark(in ctx);
-            bind(inout ctx, la(in ctx, node.b, wrapping_mul(i, 2)), ctx.t_infer);
-            lower(inout ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), expected);
+            bind(inout ctx, la(in ctx, node.b, i *% 2), ctx.t_infer);
+            lower(inout ctx, la(in ctx, node.b, inc(i *% 2)), expected);
             env_restore(inout ctx, mark);
         }
     } else if kind == 15 {
@@ -1388,10 +1390,7 @@ fn hoist(inout ctx: D, expr: u32, in prefix: Str, mutable: bool, inout stmts: Ch
     set_ex(inout ctx, expr, exn(X_NAME, start, inc32(start), name, NONE, NONE));
     let pat_start = span(inout ctx);
     let pat = new_pat(inout ctx, 2, pat_start, inc32(pat_start), name, NONE, NONE);
-    let stmt = new_stmt(
-        inout ctx,
-        StmtNode { kind: 1, pat: pat, ty: ctx.t_infer, value: value, mutable: mutable }
-    );
+    let stmt = new_stmt(inout ctx, StmtNode { kind: 1, pat, ty: ctx.t_infer, value, mutable });
     stmts.push(stmt);
 }
 
@@ -1401,7 +1400,7 @@ fn hoist(inout ctx: D, expr: u32, in prefix: Str, mutable: bool, inout stmts: Ch
 fn call(inout ctx: D, expr: u32) {
     let node = ex(in ctx, expr);
     let callee = node.a;
-    let mut params = ChunkSeq::new[u32]();
+    let mut params = take_vector[u32](inout ctx.vectors.ids);
     let known = callee_params(inout ctx, callee, inout params);
     let call_start = node.start;
     let call_end = node.end;
@@ -1436,7 +1435,9 @@ fn call(inout ctx: D, expr: u32) {
     set_origin(inout ctx, call_start, call_end);
     let nargs = ll(in ctx, node.c);
     let mut wants = ChunkSeq::with_capacity[u32](nargs);
+    wants.resize(nargs, 0);
     let mut lends = ChunkSeq::with_capacity[u8](nargs);
+    lends.resize(nargs, 0);
     let mut last_lend: u64 = 0;
     let mut has_lend = false;
     for i in 0..nargs {
@@ -1444,19 +1445,20 @@ fn call(inout ctx: D, expr: u32) {
         if want == NONE && known && i < params.len() {
             want = u32_at(in params, i);
         }
-        wants.push(want);
+        let _ = wants.try_set(i, want);
         let arg = arg_at(in ctx, la(in ctx, node.c, i));
         let lend = arg.pass == 1
             && ex(in ctx, arg.expr).kind == 15
             && want != NONE
             && fn_sig(in ctx, want) != NONE;
-        lends.push(if lend { 1 } else { 0 });
+        let _ = lends.try_set(i, if lend { 1 } else { 0 });
         if lend {
             last_lend = i;
             has_lend = true;
         }
     }
-    let mut hoisted = ChunkSeq::new[u32]();
+    return_vector[u32](inout ctx.vectors.ids, sink params);
+    let mut hoisted = take_vector[u32](inout ctx.vectors.ids);
     for i in 0..nargs {
         let arg = arg_at(in ctx, la(in ctx, node.c, i));
         let want = u32_at(in wants, i);
@@ -1495,9 +1497,10 @@ fn call(inout ctx: D, expr: u32) {
         let call_node = ex(in ctx, expr);
         let moved = new_ex(inout ctx, call_node);
         let start = span(inout ctx);
-        let stmt_list = mk_list(inout ctx, in hoisted);
+        let stmt_list = ctx.ast.append_list(in hoisted.as_slice());
         set_ex(inout ctx, expr, exn(5, start, inc32(start), stmt_list, moved, NONE));
     }
+    return_vector[u32](inout ctx.vectors.ids, sink hoisted);
 }
 
 fn field_name(in ctx: D, name: u32) -> u32 {
@@ -1527,7 +1530,7 @@ fn deffect_names(inout ctx: D, effects: u32) {
     }
 }
 
-fn dpass(inout ctx: D, pass: u8) {
+fn dpass(inout ctx.{diags.text}: D, pass: u8) {
     if pass == 0 {
         dput(inout ctx, in "In");
     } else if pass == 1 {
@@ -1560,8 +1563,8 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
     }
     for i in 0..param_count {
         let param = param_at(in ctx, la(in ctx, node.a, i));
-        let pass = wrapping_u8(la(in ctx, sig_node.a, wrapping_mul(i, 2)));
-        let sig_ty = la(in ctx, sig_node.a, inc(wrapping_mul(i, 2)));
+        let pass = wrapping_u8(la(in ctx, sig_node.a, i *% 2));
+        let sig_ty = la(in ctx, sig_node.a, inc(i *% 2));
         if !is_infer(in ctx, param.ty) && !teq(inout ctx, param.ty, sig_ty) {
             let diag = diag_open(inout ctx, in "E0200");
             dput(inout ctx, in "the closure's parameter '");
@@ -1652,7 +1655,7 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
     let mark = env_mark(in ctx);
     for i in 0..param_count {
         let param = param_at(in ctx, la(in ctx, node.a, i));
-        env_put(inout ctx, param.name, la(in ctx, sig_node.a, inc(wrapping_mul(i, 2))));
+        env_put(inout ctx, param.name, la(in ctx, sig_node.a, inc(i *% 2)));
     }
     let saved = ctx.result;
     ctx.result = sig_node.b;
@@ -1660,9 +1663,9 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
     ctx.result = saved;
     env_restore(inout ctx, mark);
     // Captures: the body's free names bound outside, sorted by text.
-    let free = free_names(in ctx, node.e);
-    let mut cap_names = ChunkSeq::new[u32]();
-    let mut cap_types = ChunkSeq::new[u32]();
+    let free = free_names(inout ctx, node.e);
+    let mut cap_names = take_vector[u32](inout ctx.vectors.ids);
+    let mut cap_types = take_vector[u32](inout ctx.vectors.ids);
     for i in 0..free.len() {
         let name = u32_at(in free, i);
         let mut is_param = false;
@@ -1728,11 +1731,7 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
         let mut generic = mentions_any(in ctx, cap_ty, in ctx.generics)
             || mentions_any(in ctx, sig_node.b, in ctx.generics);
         for j in 0..sig_param_count {
-            if mentions_any(
-                in ctx,
-                la(in ctx, sig_node.a, inc(wrapping_mul(j, 2))),
-                in ctx.generics
-            ) {
+            if mentions_any(in ctx, la(in ctx, sig_node.a, inc(j *% 2)), in ctx.generics) {
                 generic = true;
             }
         }
@@ -1761,7 +1760,7 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
     ctx.buf.push_str(in "_");
     buf_decimal(inout ctx, w(start));
     let struct_name = intern_buf(inout ctx);
-    let mut fields = ChunkSeq::new[u32]();
+    let fields_mark = ctx.ast.list_mark();
     for i in 0..cap_count {
         let cap_field = field_name(in ctx, u32_at(in cap_names, i));
         let field = ctx.ast
@@ -1773,9 +1772,10 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
                 temperature: 0
             })
             .raw();
-        fields.push(field);
+        ctx.ast.list_word(field);
     }
-    let field_list = mk_list(inout ctx, in fields);
+    return_vector[u32](inout ctx.vectors.ids, sink cap_types);
+    let field_list = ctx.ast.finish_list(fields_mark);
     let variant = ctx.ast
         .variants
         .alloc(VariantNode { name: struct_name, fields: field_list, named: true })
@@ -1798,7 +1798,7 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
         })
         .raw();
     let receiver = pass_of(kind, in ctx);
-    let mut method_params = ChunkSeq::new[u32]();
+    let method_params_mark = ctx.ast.list_mark();
     let self_start = span(inout ctx);
     let self_param = new_param(
         inout ctx,
@@ -1812,30 +1812,30 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             end: inc32(self_start)
         }
     );
-    method_params.push(self_param);
+    ctx.ast.list_word(self_param);
     for i in 0..param_count {
         let param = param_at(in ctx, la(in ctx, node.a, i));
         let method_param = new_param(
             inout ctx,
             ParamNode {
                 name: param.name,
-                pass: wrapping_u8(la(in ctx, sig_node.a, wrapping_mul(i, 2))),
+                pass: wrapping_u8(la(in ctx, sig_node.a, i *% 2)),
                 projections: 0,
                 projection_passes: 0,
-                ty: la(in ctx, sig_node.a, inc(wrapping_mul(i, 2))),
+                ty: la(in ctx, sig_node.a, inc(i *% 2)),
                 start: param.start,
                 end: param.end
             }
         );
-        method_params.push(method_param);
+        ctx.ast.list_word(method_param);
     }
     let body = node.e;
     let mut new_body = body;
     if receiver == 2 {
         // `FnOnce`: the object is consumed whole, binding each capture
         // under its own name (`self` as `$self`).
-        let mut from = ChunkSeq::new[u32]();
-        let mut to = ChunkSeq::new[u32]();
+        let mut from = take_vector[u32](inout ctx.vectors.ids);
+        let mut to = take_vector[u32](inout ctx.vectors.ids);
         for i in 0..cap_count {
             if u32_at(in cap_names, i) == ctx.known.self_ {
                 from.push(ctx.known.self_);
@@ -1843,7 +1843,8 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             }
         }
         substitute(inout ctx, body, in from, in to, false);
-        let mut pats = ChunkSeq::new[u32]();
+        return_vector[u32](inout ctx.vectors.ids, sink to);
+        let pats_mark = ctx.ast.list_mark();
         for i in 0..cap_count {
             let name = u32_at(in cap_names, i);
             let pat_start = span(inout ctx);
@@ -1853,10 +1854,12 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
                 name
             };
             let pat = new_pat(inout ctx, 2, pat_start, inc32(pat_start), bind_name, NONE, NONE);
-            pats.push(field_name(in ctx, name));
-            pats.push(pat);
+            let pat_word = field_name(in ctx, name);
+            ctx.ast.list_word(pat_word);
+            ctx.ast.list_word(pat);
         }
-        let pat_list = mk_list(inout ctx, in pats);
+        return_vector[u32](inout ctx.vectors.ids, sink from);
+        let pat_list = ctx.ast.finish_list(pats_mark);
         let pat_span = span(inout ctx);
         let self_expr = mk_expr(inout ctx, 2, ctx.known.self_, NONE);
         let block_start = span(inout ctx);
@@ -1871,13 +1874,14 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             exn(5, block_start, inc32(block_start), stmt_list, body, NONE)
         );
     } else {
-        let mut to = ChunkSeq::new[u32]();
+        let mut to = take_vector[u32](inout ctx.vectors.ids);
         for i in 0..cap_count {
             to.push(field_name(in ctx, u32_at(in cap_names, i)));
         }
         substitute(inout ctx, body, in cap_names, in to, true);
+        return_vector[u32](inout ctx.vectors.ids, sink to);
     }
-    let param_list = mk_list(inout ctx, in method_params);
+    let param_list = ctx.ast.finish_list(method_params_mark);
     let method_start = span(inout ctx);
     let method_fn = ctx.ast
         .fns
@@ -1913,8 +1917,8 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             model: NONE,
             public: false,
             generics: 0,
-            trait_ref: trait_ref,
-            self_ty: self_ty,
+            trait_ref,
+            self_ty,
             wheres: 0,
             assoc: 0,
             methods: method_list,
@@ -1924,14 +1928,16 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
         .raw();
     ctx.gen_adts.push(adt);
     ctx.gen_confs.push(conf);
-    let mut field_inits = ChunkSeq::new[u32]();
+    let field_inits_mark = ctx.ast.list_mark();
     for i in 0..cap_count {
         let name = u32_at(in cap_names, i);
         let field_value = mk_expr(inout ctx, 2, name, NONE);
-        field_inits.push(field_name(in ctx, name));
-        field_inits.push(field_value);
+        let field_init_word = field_name(in ctx, name);
+        ctx.ast.list_word(field_init_word);
+        ctx.ast.list_word(field_value);
     }
-    let field_init_list = mk_list(inout ctx, in field_inits);
+    return_vector[u32](inout ctx.vectors.ids, sink cap_names);
+    let field_init_list = ctx.ast.finish_list(field_inits_mark);
     set_ex(inout ctx, expr, exn(4, start, end, struct_name, field_init_list, NONE));
 }
 
@@ -1969,10 +1975,12 @@ fn subst_scoped(
     in bound: ChunkSeq[u32],
     fields: bool
 ) {
-    let mut kept_from = ChunkSeq::new[u32]();
-    let mut kept_to = ChunkSeq::new[u32]();
+    let mut kept_from = take_vector[u32](inout ctx.vectors.ids);
+    let mut kept_to = take_vector[u32](inout ctx.vectors.ids);
     map_without(in from, in to, in bound, inout kept_from, inout kept_to);
     substitute(inout ctx, expr, in kept_from, in kept_to, fields);
+    return_vector[u32](inout ctx.vectors.ids, sink kept_from);
+    return_vector[u32](inout ctx.vectors.ids, sink kept_to);
 }
 
 fn subst_opt(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u32], fields: bool) {
@@ -1984,7 +1992,7 @@ fn subst_opt(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u3
 // `Lowering::substitute`: rewrites the free uses of the map's names in
 // `expr`, to `self.field` (`fields`) or to another name.
 fn substitute(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u32], fields: bool) {
-    if from.len() == 0 {
+    if from.is_empty() {
         return;
     }
     let node = ex(in ctx, expr);
@@ -2006,13 +2014,7 @@ fn substitute(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u
     } else if kind == 4 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            substitute(
-                inout ctx,
-                la(in ctx, node.b, inc(wrapping_mul(i, 2))),
-                in from,
-                in to,
-                fields
-            );
+            substitute(inout ctx, la(in ctx, node.b, inc(i *% 2)), in from, in to, fields);
         }
     } else if kind == 5 {
         let mut cur_from = list_copy(in from);
@@ -2021,13 +2023,16 @@ fn substitute(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u
             let stmt = stmt_at(in ctx, la(in ctx, node.a, i));
             substitute(inout ctx, stmt.value, in cur_from, in cur_to, fields);
             if stmt.kind == 1 {
-                let mut bound = ChunkSeq::new[u32]();
+                let mut bound = take_vector[u32](inout ctx.vectors.ids);
                 pattern_names(in ctx, stmt.pat, inout bound);
-                let mut kept_from = ChunkSeq::new[u32]();
-                let mut kept_to = ChunkSeq::new[u32]();
+                let mut kept_from = take_vector[u32](inout ctx.vectors.ids);
+                let mut kept_to = take_vector[u32](inout ctx.vectors.ids);
                 map_without(in cur_from, in cur_to, in bound, inout kept_from, inout kept_to);
+                return_vector[u32](inout ctx.vectors.ids, sink bound);
                 cur_from = kept_from;
+                return_vector[u32](inout ctx.vectors.ids, sink kept_from);
                 cur_to = kept_to;
+                return_vector[u32](inout ctx.vectors.ids, sink kept_to);
             }
         }
         subst_opt(inout ctx, node.b, in cur_from, in cur_to, fields);
@@ -2064,23 +2069,25 @@ fn substitute(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u
         substitute(inout ctx, node.a, in from, in to, fields);
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            let mut bound = ChunkSeq::new[u32]();
-            pattern_names(in ctx, la(in ctx, node.b, wrapping_mul(i, 2)), inout bound);
+            let mut bound = take_vector[u32](inout ctx.vectors.ids);
+            pattern_names(in ctx, la(in ctx, node.b, i *% 2), inout bound);
             subst_scoped(
                 inout ctx,
-                la(in ctx, node.b, inc(wrapping_mul(i, 2))),
+                la(in ctx, node.b, inc(i *% 2)),
                 in from,
                 in to,
                 in bound,
                 fields
             );
+            return_vector[u32](inout ctx.vectors.ids, sink bound);
         }
     } else if kind == 15 {
-        let mut bound = ChunkSeq::new[u32]();
+        let mut bound = take_vector[u32](inout ctx.vectors.ids);
         for i in 0..ll(in ctx, node.a) {
             bound.push(param_at(in ctx, la(in ctx, node.a, i)).name);
         }
         subst_scoped(inout ctx, node.e, in from, in to, in bound, fields);
+        return_vector[u32](inout ctx.vectors.ids, sink bound);
     } else if kind == 16 {
         if node.b != NONE {
             substitute(inout ctx, node.c, in from, in to, fields);
@@ -2088,17 +2095,19 @@ fn substitute(inout ctx: D, expr: u32, in from: ChunkSeq[u32], in to: ChunkSeq[u
         substitute(inout ctx, node.d, in from, in to, fields);
         for i in 0..ll(in ctx, node.e) {
             let clause = clause_at(in ctx, la(in ctx, node.e, i));
-            let mut bound = ChunkSeq::new[u32]();
+            let mut bound = take_vector[u32](inout ctx.vectors.ids);
             for j in 0..ll(in ctx, clause.pats) {
                 pattern_names(in ctx, la(in ctx, clause.pats, j), inout bound);
             }
             subst_scoped(inout ctx, clause.body, in from, in to, in bound, fields);
+            return_vector[u32](inout ctx.vectors.ids, sink bound);
         }
     } else if kind == 18 {
         substitute(inout ctx, node.b, in from, in to, fields);
-        let mut bound = ChunkSeq::new[u32]();
+        let mut bound = take_vector[u32](inout ctx.vectors.ids);
         pattern_names(in ctx, node.a, inout bound);
         subst_scoped(inout ctx, node.c, in from, in to, in bound, fields);
+        return_vector[u32](inout ctx.vectors.ids, sink bound);
     } else if kind == 17 {
         substitute(inout ctx, node.a, in from, in to, fields);
     } else if kind == 19 {
@@ -2154,7 +2163,7 @@ pub fn lower_fn_objects(inout ctx: D) -> bool {
     // The hidden traits first, in name order.
     let mut order = list_copy(in ctx.trait_names);
     sort_syms(in ctx.ast, inout order);
-    let mut items = ChunkSeq::with_capacity[u32](wrapping_add(order.len(), ctx.ast.m_items.len()));
+    let mut items = ChunkSeq::with_capacity[u32](order.len() +% ctx.ast.m_items.len());
     for i in 0..order.len() {
         let name = u32_at(in order, i);
         let mut trait_node = NONE;
@@ -2187,8 +2196,8 @@ pub fn relocate(in ctx: D, start: u64, end: u64) -> (u64, u64) {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
-        if u64_at(in ctx.origins, wrapping_mul(mid, 3)) <= start {
+        let mid = lo +% ((hi -% lo) / 2);
+        if u64_at(in ctx.origins, mid *% 3) <= start {
             lo = inc(mid);
         } else {
             hi = mid;
@@ -2197,6 +2206,6 @@ pub fn relocate(in ctx: D, start: u64, end: u64) -> (u64, u64) {
     if lo == 0 {
         return (start, end);
     }
-    let at = wrapping_mul(wrapping_sub(lo, 1), 3);
-    (u64_at(in ctx.origins, inc(at)), u64_at(in ctx.origins, wrapping_add(at, 2)))
+    let at = (lo -% 1) *% 3;
+    (u64_at(in ctx.origins, inc(at)), u64_at(in ctx.origins, at +% 2))
 }

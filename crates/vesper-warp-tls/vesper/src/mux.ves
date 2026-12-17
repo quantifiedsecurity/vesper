@@ -141,7 +141,7 @@ pub fn traffic_deadline(in path: Mux, include_ack: bool) -> u64 {
     at
 }
 
-fn expire(inout path: Mux, now_ns: u64) {
+fn expire(inout path.{life.close_pending, life.expires_ns, life.phase}: Mux, now_ns: u64) {
     if path.life.expires_ns != NO_DEADLINE && now_ns >= path.life.expires_ns {
         path.life.phase = if path.life.phase == ConnectionPhase::Connected {
             ConnectionPhase::TimedOut
@@ -153,12 +153,18 @@ fn expire(inout path: Mux, now_ns: u64) {
     }
 }
 
-pub fn mux_connected(inout path: Mux, now_ns: u64) -> bool {
+pub fn mux_connected(
+    inout path.{life.close_pending, life.expires_ns, life.phase}: Mux,
+    now_ns: u64
+) -> bool {
     expire(inout path, now_ns);
     path.life.phase == ConnectionPhase::Connected
 }
 
-fn queue_close(inout path: Mux, in data: Slice[u8]) {
+fn queue_close(
+    inout path.{close_frame, life.close_pending, life.expires_ns, life.phase}: Mux,
+    in data: Slice[u8]
+) {
     path.life.phase = ConnectionPhase::Closing;
     path.life.expires_ns = NO_DEADLINE;
     path.life.close_pending = true;
@@ -234,7 +240,10 @@ fn send_close(
     size
 }
 
-fn before_receive(inout path: Mux, now_ns: u64) eff [Fail[SpaceError]] {
+fn before_receive(
+    inout path.{life.close_pending, life.expires_ns, life.phase}: Mux,
+    now_ns: u64
+) eff [Fail[SpaceError]] {
     expire(inout path, now_ns);
     if path.life.phase != ConnectionPhase::Connected
         && path.life.phase != ConnectionPhase::Closing
@@ -243,7 +252,7 @@ fn before_receive(inout path: Mux, now_ns: u64) eff [Fail[SpaceError]] {
     }
 }
 
-fn closing(inout path: Mux) eff [Fail[SpaceError]] {
+fn closing(inout path.{life.close_pending, life.phase}: Mux) eff [Fail[SpaceError]] {
     if path.life.phase == ConnectionPhase::Closing {
         path.life.close_pending = true;
         Fail::raise(SpaceError::ConnectionEnded);
@@ -458,7 +467,7 @@ pub fn mux_offer(inout path: Mux, in payload: Slice[u8]) -> bool eff [Fail[Frame
     false
 }
 
-fn release(inout path: Mux, slot: u64, delivered: bool) {
+fn release(inout path.{delivered, packets, slots, limit}: Mux, slot: u64, delivered: bool) {
     match path.slots.try_get(slot) {
         Option::Some(p) => {
             let mut value = p;
@@ -488,7 +497,10 @@ fn release(inout path: Mux, slot: u64, delivered: bool) {
     }
 }
 
-fn feedback(inout path: Mux, inout keys: OneRtt) eff [Fail[RecoveryError]] {
+fn feedback(
+    inout path.{delivered, limit, packets, probes, slots, recovery}: Mux,
+    inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt
+) eff [Fail[RecoveryError]] {
     for j in 0..path.recovery.state.n_events {
         let event = recovery_event(in path.recovery, j);
         let delivered = event.kind == EVENT_ACKED;
@@ -516,8 +528,18 @@ fn feedback(inout path: Mux, inout keys: OneRtt) eff [Fail[RecoveryError]] {
 }
 
 pub fn mux_timeout(
-    inout path: Mux,
-    inout keys: OneRtt,
+    inout path.{
+        delivered,
+        life.close_pending,
+        life.expires_ns,
+        life.phase,
+        limit,
+        packets,
+        probes,
+        recovery,
+        slots
+    }: Mux,
+    inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt,
     now_ns: u64
 ) -> TimeoutOut eff [Fail[RecoveryError]] {
     expire(inout path, now_ns);
@@ -557,7 +579,7 @@ pub fn mux_open(
 
 pub fn mux_open_prepared(
     inout path: Mux,
-    inout prepared: Prepared,
+    inout prepared.{keys, recv_block, recv_generation, rx, send_generation, tx}: Prepared,
     inout packet: Slice[u8],
     in dcid: Slice[u8],
     now_ns: u64
@@ -582,7 +604,7 @@ pub fn mux_open_prepared(
 
 fn on_open(
     inout path: Mux,
-    inout keys: OneRtt,
+    inout keys.{sealer, r#state.send_phase_acked, r#state.send_phase_first_pn}: OneRtt,
     in packet: Slice[u8],
     data: Opened,
     now_ns: u64
@@ -620,7 +642,12 @@ fn check_room(in path: Mux) eff [Fail[RecoveryError]] {
     }
 }
 
-fn record(inout path: Mux, slot: u64, pn: u64, value: Payload) eff [Fail[RecoveryError]] {
+fn record(
+    inout path.{packets, slots}: Mux,
+    slot: u64,
+    pn: u64,
+    value: Payload
+) eff [Fail[RecoveryError]] {
     for i in 0..path.packets.len() {
         match path.packets.try_get(i) {
             Option::Some(a) => {

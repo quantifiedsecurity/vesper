@@ -51,7 +51,7 @@ copy struct Reader {
 
 fn next(in b: Slice[u8], inout r: Reader) -> u64 {
     let value = b.try_read_u64_le(r.pos).unwrap_or(0);
-    r.pos = wrapping_add(r.pos, WORD_BYTES);
+    r.pos = r.pos +% WORD_BYTES;
     value
 }
 
@@ -59,7 +59,7 @@ fn next(in b: Slice[u8], inout r: Reader) -> u64 {
 fn text(in b: Slice[u8], inout r: Reader) -> u64 {
     let len = next(in b, inout r);
     let at = r.pos;
-    r.pos = wrapping_add(at, len);
+    r.pos = at +% len;
     at
 }
 
@@ -104,12 +104,12 @@ fn caps_of(in l: SpanLimits, max_name_bytes: usize) -> Caps {
         max_labels: l.max_labels,
         max_fixes: l.max_fixes,
         max_text_bytes: l.max_text_bytes,
-        max_name_bytes: max_name_bytes
+        max_name_bytes
     }
 }
 
 fn len_at(in b: Slice[u8], at: u64) -> u64 {
-    b.try_read_u64_le(wrapping_sub(at, WORD_BYTES)).unwrap_or(0)
+    b.try_read_u64_le(at -% WORD_BYTES).unwrap_or(0)
 }
 
 // The encodings the ports read, built from the failure's diagnostics at
@@ -151,14 +151,14 @@ fn encode(
         model.push(message_len);
         model.push(has_help);
         model.push(help_len);
-        model.push(wrapping_add(related, 1));
+        model.push(related +% 1);
         model.push(span_start);
         model.push(span_end);
         model.push(0);
-        put_bytes(inout pool, in b[code..wrapping_add(code, code_len)]);
-        put_bytes(inout pool, in b[message..wrapping_add(message, message_len)]);
+        put_bytes(inout pool, in b[code..(code +% code_len)]);
+        put_bytes(inout pool, in b[message..(message +% message_len)]);
         if has_help != 0 {
-            put_bytes(inout pool, in b[help..wrapping_add(help, help_len)]);
+            put_bytes(inout pool, in b[help..(help +% help_len)]);
         }
         for l in 0..related {
             let label_start = next(in b, inout r);
@@ -171,10 +171,10 @@ fn encode(
             model.push(label_start);
             model.push(label_end);
             model.push(label_len);
-            put_bytes(inout pool, in b[label..wrapping_add(label, label_len)]);
+            put_bytes(inout pool, in b[label..(label +% label_len)]);
         }
     }
-    Encoded { count: count }
+    Encoded { count }
 }
 
 // The rendering's outcome: the LSP JSON array, or the error's `Display`
@@ -321,12 +321,12 @@ fn warning(inout o: ChunkSeq[u8], in kind: Str, in reason: Slice[u8]) {
 // Whether the member key at `at` (an opening quote) is `key`.
 fn key_is(in a: Slice[u8], at: u64, in key: Str) -> bool {
     let k = key.as_bytes();
-    let end = wrapping_add(wrapping_add(at, 1), k.len());
-    if wrapping_add(end, 1) > a.len() || byte(in a, end) != Ascii::Quote {
+    let end = (at +% 1) +% k.len();
+    if (end +% 1) > a.len() || byte(in a, end) != Ascii::Quote {
         return false;
     }
     for i in 0..k.len() {
-        if byte(in a, wrapping_add(wrapping_add(at, 1), i)) != byte(in k, i) {
+        if byte(in a, (at +% 1) +% i) != byte(in k, i) {
             return false;
         }
     }
@@ -355,30 +355,30 @@ fn filtered(inout o: ChunkSeq[u8], in a: Slice[u8], related: bool, help_data: bo
         let c = byte(in a, i);
         if c == Ascii::Quote {
             // A string: jump to its closing quote, past each escape.
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             loop {
                 let at = match a[i..n].find_either(Ascii::Quote, Ascii::Backslash) {
-                    Option::Some(k) => wrapping_add(i, k),
+                    Option::Some(k) => i +% k,
                     Option::None => n,
                 };
                 if at >= n || byte(in a, at) == Ascii::Quote {
-                    i = wrapping_add(at, 1);
+                    i = at +% 1;
                     break;
                 }
-                i = wrapping_add(at, ESCAPE_BYTES);
+                i = at +% ESCAPE_BYTES;
             }
             continue;
         }
         if c == Ascii::LBracket || c == Ascii::LBrace {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if c == Ascii::RBracket || c == Ascii::RBrace {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if skipping && depth < MEMBER_DEPTH {
                 skipping = false;
                 run = i;
             }
         } else if c == Ascii::Comma && depth == MEMBER_DEPTH {
-            let at = wrapping_add(i, 1);
+            let at = i +% 1;
             let drop = (!related && key_is(in a, at, in "relatedInformation"))
                 || (!help_data && key_is(in a, at, in "data"));
             if skipping && !drop {
@@ -389,7 +389,7 @@ fn filtered(inout o: ChunkSeq[u8], in a: Slice[u8], related: bool, help_data: bo
             }
             skipping = drop;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if !skipping {
         o.extend(in a[run..n]);
@@ -405,10 +405,10 @@ const HEADER_WORDS: u64 = 16;
 // answer into `o`.
 pub fn diagnostic_payload(inout o: ChunkSeq[u8], in input: Str, start: u64) {
     let b = input.as_bytes();
-    let mut r = Reader { pos: wrapping_add(start, wrapping_mul(HEADER_WORDS, WORD_BYTES)) };
+    let mut r = Reader { pos: start +% (HEADER_WORDS *% WORD_BYTES) };
     let uri_at = text(in b, inout r);
     let src_at = text(in b, inout r);
-    let src_end = wrapping_add(src_at, len_at(in b, src_at));
+    let src_end = src_at +% len_at(in b, src_at);
     diagnostic_payload_of(inout o, in b, in input[src_at..src_end], start);
 }
 
@@ -427,7 +427,7 @@ pub fn diagnostic_payload_of(inout o: ChunkSeq[u8], in b: Slice[u8], in src: Str
     let uri_at = text(in b, inout r);
     let _src_at = text(in b, inout r);
     let tag = next(in b, inout r);
-    let uri = match String::from_utf8(in b[uri_at..wrapping_add(uri_at, len_at(in b, uri_at))]) {
+    let uri = match String::from_utf8(in b[uri_at..(uri_at +% len_at(in b, uri_at))]) {
         Option::Some(s) => s,
         Option::None => String::new(),
     };
@@ -440,7 +440,7 @@ pub fn diagnostic_payload_of(inout o: ChunkSeq[u8], in b: Slice[u8], in src: Str
             "unsupported"
         };
         let mut w = ChunkSeq::new[u8]();
-        warning(inout w, in kind, in b[reason..wrapping_add(reason, len_at(in b, reason))]);
+        warning(inout w, in kind, in b[reason..(reason +% len_at(in b, reason))]);
         put_bytes(inout o, in w.as_slice());
         put(inout o, in ",\"status\":\"analysis_unavailable\",\"kind\":\"");
         put(inout o, in kind);

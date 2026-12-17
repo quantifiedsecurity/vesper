@@ -144,7 +144,7 @@ fn request_symbol(
 }
 
 fn request_relocation(inout words: ChunkSeq[u64], section: u64, at: u64, target: u64, ty: u64) {
-    words.push(wrapping_sub(section, 1));
+    words.push(section -% 1);
     words.push(at);
     words.push(target);
     words.push(ty);
@@ -162,7 +162,7 @@ impl CoffUnwind {
     }
 
     pub fn write(in self, in object: TextObject) -> ChunkSeq[u8] {
-        let has_unwind = self.targets.len() != 0;
+        let has_unwind = !self.targets.is_empty();
         let mut words = ChunkSeq::new[u64]();
         let mut bytes = ChunkSeq::new[u8]();
         let text_relocs = object.relocations.len() / TEXT_RELOC_WORDS;
@@ -172,8 +172,8 @@ impl CoffUnwind {
         } else {
             CODE_NUMBER
         };
-        let has_readonly = object.readonly.len() != 0;
-        let readonly_number = wrapping_add(last_section, 1);
+        let has_readonly = !object.readonly.is_empty();
+        let readonly_number = last_section +% 1;
         words.push(
             if has_readonly {
                 readonly_number
@@ -183,15 +183,12 @@ impl CoffUnwind {
         );
         words.push(
             if has_unwind {
-                wrapping_add(unwind_symbol, 1)
+                unwind_symbol +% 1
             } else {
                 unwind_symbol
             }
         );
-        words.push(wrapping_add(
-            text_relocs,
-            wrapping_mul(self.targets.len(), RUNTIME_FUNCTION_FIELDS)
-        ));
+        words.push(text_relocs +% (self.targets.len() *% RUNTIME_FUNCTION_FIELDS));
         words.push(0);
         request_section(
             inout words,
@@ -220,7 +217,7 @@ impl CoffUnwind {
         if has_readonly {
             // IMAGE_SCN_ALIGN_nBYTES stores log2(n) + 1.
             let alignment = wrapping_shl_u64(
-                widen_u64(wrapping_add(trailing_zeros_u64(object.readonly_alignment), 1)),
+                widen_u64(trailing_zeros_u64(object.readonly_alignment) +% 1),
                 SCN_ALIGN_SHIFT
             );
             request_section(
@@ -240,7 +237,7 @@ impl CoffUnwind {
             };
             request_symbol(
                 inout words,
-                wrapping_add(names, symbol.name),
+                names +% symbol.name,
                 symbol.name_length,
                 symbol.offset,
                 if symbol.linkage == UNDEFINED {
@@ -276,7 +273,7 @@ impl CoffUnwind {
             );
         }
         for i in 0..text_relocs {
-            let at = wrapping_mul(i, TEXT_RELOC_WORDS);
+            let at = i *% TEXT_RELOC_WORDS;
             let relocations = object.relocations.as_slice();
             let kind = field(in relocations, at, TEXT_RELOC_KIND);
             if kind != PLT32 && kind != PC32 {
@@ -293,8 +290,8 @@ impl CoffUnwind {
         for row in 0..self.targets.len() {
             let symbol = self.targets.try_get(row).unwrap_or(object.symbols.len());
             for column in 0..RUNTIME_FUNCTION_FIELDS {
-                let cell = wrapping_add(wrapping_mul(row, RUNTIME_FUNCTION_FIELDS), column);
-                let target = if column == wrapping_sub(RUNTIME_FUNCTION_FIELDS, 1) {
+                let cell = (row *% RUNTIME_FUNCTION_FIELDS) +% column;
+                let target = if column == (RUNTIME_FUNCTION_FIELDS -% 1) {
                     unwind_symbol
                 } else {
                     symbol
@@ -302,7 +299,7 @@ impl CoffUnwind {
                 request_relocation(
                     inout words,
                     FUNCTION_TABLE_NUMBER,
-                    wrapping_mul(cell, U32_BYTES),
+                    cell *% U32_BYTES,
                     target,
                     ADDR32NB
                 );
@@ -313,11 +310,11 @@ impl CoffUnwind {
 }
 
 fn field(in words: Slice[u64], record: u64, index: u64) -> u64 {
-    word_at(in words, wrapping_add(record, index))
+    word_at(in words, record +% index)
 }
 
 fn append_inline(inout r#out: ChunkSeq[u8], in name: Slice[u8]) {
-    let end = wrapping_add(r#out.len(), INLINE_NAME_BYTES);
+    let end = r#out.len() +% INLINE_NAME_BYTES;
     r#out.extend(in name);
     pad_to(inout r#out, end);
 }
@@ -329,6 +326,14 @@ fn append_string(inout strings: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
     offset
 }
 
+// MAX_DECIMAL_OFFSET bounds recursion to seven decimal digits.
+fn append_decimal_offset(inout headers: ChunkSeq[u8], offset: u64) {
+    if offset >= DECIMAL_BASE {
+        append_decimal_offset(inout headers, offset / DECIMAL_BASE);
+    }
+    headers.push(ASCII_ZERO +% wrapping_u8(offset % DECIMAL_BASE));
+}
+
 fn section_name(
     inout headers: ChunkSeq[u8],
     inout strings: ChunkSeq[u8],
@@ -338,26 +343,13 @@ fn section_name(
         append_inline(inout headers, in name);
         return true;
     }
-    if strings.len() > MAX_DECIMAL_OFFSET
-        || !fits(strings.len(), wrapping_add(name.len(), 1), MAX_OFFSET)
-    {
+    if strings.len() > MAX_DECIMAL_OFFSET || !fits(strings.len(), name.len() +% 1, MAX_OFFSET) {
         return false;
     }
-    let mut offset = append_string(inout strings, in name);
-    let mut digits = ChunkSeq::new[u8]();
-    loop {
-        digits.push(wrapping_add(ASCII_ZERO, wrapping_u8(offset % DECIMAL_BASE)));
-        offset = offset / DECIMAL_BASE;
-        if offset == 0 {
-            break;
-        }
-    }
-    let end = wrapping_add(headers.len(), INLINE_NAME_BYTES);
+    let offset = append_string(inout strings, in name);
+    let end = headers.len() +% INLINE_NAME_BYTES;
     headers.push(STRING_REFERENCE);
-    for index in 0..digits.len() {
-        let reverse = wrapping_sub(wrapping_sub(digits.len(), 1), index);
-        headers.push(digits.try_get(reverse).unwrap_or(ASCII_ZERO));
-    }
+    append_decimal_offset(inout headers, offset);
     pad_to(inout headers, end);
     true
 }
@@ -389,9 +381,9 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     {
         return empty;
     }
-    let symbols_at = wrapping_add(REQUEST_HEADER, wrapping_mul(section_count, SECTION_WORDS));
-    let relocs_at = wrapping_add(symbols_at, wrapping_mul(symbol_count, SYMBOL_WORDS));
-    if wrapping_add(relocs_at, wrapping_mul(reloc_count, RELOC_WORDS)) != words.len() {
+    let symbols_at = REQUEST_HEADER +% (section_count *% SECTION_WORDS);
+    let relocs_at = symbols_at +% (symbol_count *% SYMBOL_WORDS);
+    if (relocs_at +% (reloc_count *% RELOC_WORDS)) != words.len() {
         return empty;
     }
     let mut strings = ChunkSeq::new[u8]();
@@ -400,7 +392,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut indices = ChunkSeq::with_capacity[u64](symbol_count);
     let mut record_index: u64 = 0;
     for index in 0..symbol_count {
-        let record = wrapping_add(symbols_at, wrapping_mul(index, SYMBOL_WORDS));
+        let record = symbols_at +% (index *% SYMBOL_WORDS);
         let name_offset = field(in words, record, NAME);
         let name_len = field(in words, record, NAME_LEN);
         let value = field(in words, record, SYMBOL_VALUE);
@@ -418,19 +410,19 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         {
             return empty;
         }
-        let aux_bytes = wrapping_mul(aux_count, SYMBOL_BYTES);
-        let count_with_aux = wrapping_add(aux_count, 1);
-        let raw_bytes = wrapping_mul(count_with_aux, SYMBOL_BYTES);
+        let aux_bytes = aux_count *% SYMBOL_BYTES;
+        let count_with_aux = aux_count +% 1;
+        let raw_bytes = count_with_aux *% SYMBOL_BYTES;
         if !fits(aux_offset, aux_bytes, bytes.len())
             || !fits(symbols.len(), raw_bytes, MAX_OFFSET)
         {
             return empty;
         }
-        let name = bytes[name_offset..wrapping_add(name_offset, name_len)];
+        let name = bytes[name_offset..(name_offset +% name_len)];
         if name_len <= INLINE_NAME_BYTES {
             append_inline(inout symbols, in name);
         } else {
-            if !fits(strings.len(), wrapping_add(name_len, 1), MAX_OFFSET) {
+            if !fits(strings.len(), name_len +% 1, MAX_OFFSET) {
                 return empty;
             }
             let offset = append_string(inout strings, in name);
@@ -442,21 +434,18 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         push16(inout symbols, wrapping_u16(ty));
         symbols.push(wrapping_u8(storage));
         symbols.push(wrapping_u8(aux_count));
-        let aux = bytes[aux_offset..wrapping_add(aux_offset, aux_bytes)];
+        let aux = bytes[aux_offset..(aux_offset +% aux_bytes)];
         symbols.extend(in aux);
         indices.push(record_index);
-        record_index = wrapping_add(record_index, count_with_aux);
+        record_index = record_index +% count_with_aux;
     }
 
-    let payload_start = wrapping_add(
-        FILE_HEADER_BYTES,
-        wrapping_mul(section_count, SECTION_HEADER_BYTES)
-    );
+    let payload_start = FILE_HEADER_BYTES +% (section_count *% SECTION_HEADER_BYTES);
     let mut headers = ChunkSeq::new[u8]();
     let mut payload = ChunkSeq::new[u8]();
     let mut next_reloc: u64 = 0;
     for index in 0..section_count {
-        let record = wrapping_add(REQUEST_HEADER, wrapping_mul(index, SECTION_WORDS));
+        let record = REQUEST_HEADER +% (index *% SECTION_WORDS);
         let name_offset = field(in words, record, NAME);
         let name_len = field(in words, record, NAME_LEN);
         let data_offset = field(in words, record, SECTION_DATA);
@@ -472,31 +461,31 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         {
             return empty;
         }
-        let name = bytes[name_offset..wrapping_add(name_offset, name_len)];
+        let name = bytes[name_offset..(name_offset +% name_len)];
         if !section_name(inout headers, inout strings, in name) {
             return empty;
         }
         let mut file_offset: u64 = 0;
         if !zero_fill && size != 0 {
             let aligned = align_up(payload.len(), FILE_ALIGNMENT);
-            file_offset = wrapping_add(payload_start, aligned);
+            file_offset = payload_start +% aligned;
             if !fits(file_offset, size, MAX_OFFSET) {
                 return empty;
             }
             pad_to(inout payload, aligned);
-            let data = bytes[data_offset..wrapping_add(data_offset, size)];
+            let data = bytes[data_offset..(data_offset +% size)];
             payload.extend(in data);
         }
         let reloc_aligned = align_up(payload.len(), FILE_ALIGNMENT);
-        let reloc_offset = wrapping_add(payload_start, reloc_aligned);
+        let reloc_offset = payload_start +% reloc_aligned;
         let first = next_reloc;
         let mut section_relocs: u64 = 0;
         for ordinal in first..reloc_count {
-            let record = wrapping_add(relocs_at, wrapping_mul(ordinal, RELOC_WORDS));
+            let record = relocs_at +% (ordinal *% RELOC_WORDS);
             if field(in words, record, RELOC_SECTION) != index {
                 break;
             }
-            section_relocs = wrapping_add(section_relocs, 1);
+            section_relocs = section_relocs +% 1;
         }
         // More relocations than the 16-bit header count holds: the count
         // saturates, the section is flagged, and a first record whose
@@ -504,12 +493,12 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         let overflow = section_relocs > MAX_U16;
         if overflow {
             pad_to(inout payload, reloc_aligned);
-            push32(inout payload, wrapping_u32(wrapping_add(section_relocs, 1)));
+            push32(inout payload, wrapping_u32(section_relocs +% 1));
             push32(inout payload, 0);
             push16(inout payload, 0);
         }
         for ordinal in first..reloc_count {
-            let record = wrapping_add(relocs_at, wrapping_mul(ordinal, RELOC_WORDS));
+            let record = relocs_at +% (ordinal *% RELOC_WORDS);
             if field(in words, record, RELOC_SECTION) != index {
                 break;
             }
@@ -520,11 +509,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             if zero_fill
                 || width == 0
                 || !fits(offset, width, size)
-                || !fits(
-                    wrapping_add(payload_start, payload.len()),
-                    RELOC_BYTES + FILE_ALIGNMENT,
-                    MAX_OFFSET
-                )
+                || !fits(payload_start +% payload.len(), RELOC_BYTES + FILE_ALIGNMENT, MAX_OFFSET)
             {
                 return empty;
             }
@@ -538,9 +523,9 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             push32(inout payload, wrapping_u32(offset));
             push32(inout payload, wrapping_u32(symbol));
             push16(inout payload, wrapping_u16(ty));
-            next_reloc = wrapping_add(next_reloc, 1);
+            next_reloc = next_reloc +% 1;
         }
-        let count = wrapping_sub(next_reloc, first);
+        let count = next_reloc -% first;
         push32(inout headers, 0);
         push32(inout headers, 0);
         push32(inout headers, wrapping_u32(size));
@@ -554,11 +539,7 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             }
         );
         push32(inout headers, 0);
-        let header_count = if overflow {
-            MAX_U16
-        } else {
-            count
-        };
+        let header_count = if overflow { MAX_U16 } else { count };
         let header_flags = if overflow {
             flags | SCN_RELOC_OVERFLOW
         } else {
@@ -571,8 +552,8 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     if next_reloc != reloc_count {
         return empty;
     }
-    let symtab_start = wrapping_add(payload_start, payload.len());
-    let strings_start = wrapping_add(symtab_start, symbols.len());
+    let symtab_start = payload_start +% payload.len();
+    let strings_start = symtab_start +% symbols.len();
     if !fits(strings_start, strings.len(), MAX_OFFSET) {
         return empty;
     }

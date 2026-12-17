@@ -23,14 +23,17 @@
 //   $o  a binary operator, by its `B_*` code
 //   $c  a constructor name, `ctor_word(qualifier, name)`
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::types::{display, TyKind, TyMode};
 use @vesper/check-data::world::{Generic};
-use self::exprs::{Ck, mode, named, place_of};
+use self::exprs::{Ck, mode, named};
 use self::ints::{Lit};
 use self::relations::{item, mk_lit};
 use self::regions::{region_cross, row_label};
 
 const NONE32: u32 = 4294967295;
+const E_NAME: u8 = 5;
+const E_FIELD: u8 = 10;
 
 // Row tags.
 const ROW_DIAGNOSTIC: Str = "D ";
@@ -102,7 +105,7 @@ fn put_decimal(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL {
         put_decimal(inout r#out, value / DECIMAL);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL, DIGIT_ZERO)));
+    r#out.push(wrapping_u8((value % DECIMAL) +% DIGIT_ZERO));
 }
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
@@ -141,7 +144,7 @@ pub fn mentions_region(in ck: Ck, ty: u32) -> bool {
         return false;
     }
     for i in 0..widen_u64(node.n) {
-        if mentions_region(in ck, item(in ck.ctx.types, wrapping_add(widen_u64(node.a), i))) {
+        if mentions_region(in ck, item(in ck.ctx.types, widen_u64(node.a) +% i)) {
             return true;
         }
     }
@@ -172,7 +175,7 @@ fn printable(in ck: Ck, ty: u32) -> bool {
     }
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
         for i in 0..widen_u64(node.n) {
-            if !printable(in ck, item(in ck.ctx.types, wrapping_add(widen_u64(node.a), i))) {
+            if !printable(in ck, item(in ck.ctx.types, widen_u64(node.a) +% i)) {
                 return false;
             }
         }
@@ -185,21 +188,18 @@ fn printable(in ck: Ck, ty: u32) -> bool {
 
 // The place an expression names, `root.field.field`; false when it names
 // none.
-fn put_place(in ck: Ck, e: u32, inout r#out: ChunkSeq[u8]) -> bool {
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let root = place_of(in ck, e, inout path);
-    if root == NONE32 {
-        return false;
+pub fn put_place(in ck: Ck, e: u32, inout r#out: ChunkSeq[u8]) -> bool {
+    let ex = ck.ex(e);
+    if ex.kind == E_NAME && ex.x != NONE32 {
+        ck.ctx.names.write(ex.x, inout r#out);
+        return true;
     }
-    ck.ctx.names.write(root, inout r#out);
-    for i in 0..path.len() {
+    if ex.kind == E_FIELD && put_place(in ck, ex.x, inout r#out) {
         r#out.push(DOT);
-        match path.try_get(i) {
-            Option::Some(sym) => ck.ctx.names.write(sym, inout r#out),
-            Option::None => {},
-        }
+        ck.ctx.names.write(ex.y, inout r#out);
+        return true;
     }
-    true
+    false
 }
 
 // A constructor name as one word: the qualifier above the name.
@@ -213,7 +213,7 @@ fn put_constructor(in ck: Ck, word: u64, inout r#out: ChunkSeq[u8]) -> bool {
         return false;
     }
     if qualifier != 0 {
-        ck.ctx.names.write(wrapping_sub(qualifier, 1), inout r#out);
+        ck.ctx.names.write(qualifier -% 1, inout r#out);
         put(inout r#out, PATH_SEPARATOR);
     }
     ck.ctx.names.write(wrapping_u32(word & LOW_HALF), inout r#out);
@@ -228,7 +228,7 @@ fn put_operator(code: u64, inout r#out: ChunkSeq[u8]) -> bool {
     for i in 0..table.len() {
         let ch = byte_at(in table, i);
         if ch == SPACE {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         } else if at == code {
             r#out.push(ch);
             found = true;
@@ -274,7 +274,7 @@ fn render(
             return false;
         }
         let value = arg_of(next, a, b, c);
-        next = wrapping_add(next, 1);
+        next = next +% 1;
         if ch == ARG_TYPE {
             let ty = wrapping_u32(value);
             if !printable(in ck, ty) {
@@ -324,11 +324,11 @@ fn render(
 
 // A `D` row: the key's code, the span and, when it renders, the message.
 fn row(inout ck: Ck, in bytes: Slice[u8], a: u64, b: u64, c: u64, start: u64, end: u64) {
-    ck.errors = wrapping_add(ck.errors, 1);
+    ck.errors = ck.errors +% 1;
     let code = code_end(in bytes);
-    let mut message = ChunkSeq::new[u8]();
+    let mut message = take_vector[u8](inout ck.work.bytes);
     let rendered = code < bytes.len()
-        && render(in ck, in bytes[wrapping_add(code, 1)..bytes.len()], a, b, c, inout message);
+        && render(in ck, in bytes[(code +% 1)..bytes.len()], a, b, c, inout message);
     put(inout ck.r#out, ROW_DIAGNOSTIC);
     ck.r#out.extend(in bytes[0..code]);
     ck.r#out.push(SPACE);
@@ -340,12 +340,13 @@ fn row(inout ck: Ck, in bytes: Slice[u8], a: u64, b: u64, c: u64, start: u64, en
         ck.r#out.extend(in message.as_slice());
     }
     ck.r#out.push(NEWLINE);
+    return_vector[u8](inout ck.work.bytes, sink message);
 }
 
 // A diagnostic the resolver reported at a trait call: `CODE START END
 // MESSAGE`, already rendered.
-pub fn reported(inout ck: Ck, in text: Slice[u8]) {
-    ck.errors = wrapping_add(ck.errors, 1);
+pub fn reported(inout ck.{errors, r#out}: Ck, in text: Slice[u8]) {
+    ck.errors = ck.errors +% 1;
     put(inout ck.r#out, ROW_DIAGNOSTIC);
     ck.r#out.extend(in text);
     ck.r#out.push(NEWLINE);
@@ -368,7 +369,7 @@ pub const ANNOTATION_LET: u64 = 0;
 pub const ANNOTATION_CLOSURE: u64 = 1;
 
 // The place where an annotation of `site` is checked (`ROW_ANNOTATION`).
-pub fn annotation_site(inout ck: Ck, start: u64, end: u64, site: u64) {
+pub fn annotation_site(inout ck.{r#out}: Ck, start: u64, end: u64, site: u64) {
     put(inout ck.r#out, ROW_ANNOTATION);
     put_decimal(inout ck.r#out, start);
     ck.r#out.push(SPACE);
@@ -379,7 +380,7 @@ pub fn annotation_site(inout ck: Ck, start: u64, end: u64, site: u64) {
 }
 
 // `Checker::related`: a label of the diagnostic before.
-pub fn related(inout ck: Ck, start: u64, end: u64, in label: Str) {
+pub fn related(inout ck.{r#out}: Ck, start: u64, end: u64, in label: Str) {
     put(inout ck.r#out, ROW_RELATED);
     put_decimal(inout ck.r#out, start);
     ck.r#out.push(SPACE);
@@ -390,7 +391,7 @@ pub fn related(inout ck: Ck, start: u64, end: u64, in label: Str) {
 }
 
 // `Checker::help`: the help of the diagnostic before.
-pub fn help(inout ck: Ck, in text: Str) {
+pub fn help(inout ck.{r#out}: Ck, in text: Str) {
     put(inout ck.r#out, ROW_HELP);
     put(inout ck.r#out, text);
     ck.r#out.push(NEWLINE);
@@ -476,7 +477,7 @@ pub fn literal_range(inout ck: Ck, value: Lit, kind: u32, start: u64, end: u64) 
 
 // `generic_bounds`' E0205 for a type above its generic's mode bound.
 pub fn bound_error(inout ck: Ck, generic: Generic, ty: u32, start: u64, end: u64) {
-    let ty_mode = mode(inout ck, ty);
+    let ty_mode = mode(in ck, ty);
     let mut message = ChunkSeq::new[u8]();
     put(inout message, "E0205 type $t has mode $m, exceeding $m bound for ");
     ck.ctx.names.write(generic.name, inout message);
@@ -509,7 +510,7 @@ fn has_prefix(in text: Slice[u8], in prefix: Str) -> bool {
 // (symbol + 1).
 fn put_source_label(in ck: Ck, label: u32, inout r#out: ChunkSeq[u8]) {
     let mut text = ChunkSeq::new[u8]();
-    ck.ctx.names.write(wrapping_sub(label, 1), inout text);
+    ck.ctx.names.write(label -% 1, inout text);
     let t = text.as_slice();
     let fncap = FNCAP_PREFIX.len();
     let cap = CAP_PREFIX.len();
@@ -546,7 +547,7 @@ fn region_display(in ck: Ck, ty: u32, inout r#out: ChunkSeq[u8]) -> bool {
     if node.kind == TyKind::Row {
         let source = ck.ctx.types.row(node.r2);
         if source.n == 0 && source.tail != 0 {
-            ck.ctx.names.write(wrapping_sub(source.tail, 1), inout r#out);
+            ck.ctx.names.write(source.tail -% 1, inout r#out);
             return true;
         }
     }
@@ -562,7 +563,7 @@ fn region_display(in ck: Ck, ty: u32, inout r#out: ChunkSeq[u8]) -> bool {
             if i > 0 {
                 put(inout r#out, LIST_SEPARATOR);
             }
-            let arg = item(in ck.ctx.types, wrapping_add(widen_u64(node.a), i));
+            let arg = item(in ck.ctx.types, widen_u64(node.a) +% i);
             if !region_display(in ck, arg, inout r#out) {
                 return false;
             }
@@ -708,7 +709,7 @@ pub fn escape_error(inout ck: Ck, label: u32, ty: u32, start: u64, end: u64) {
     if label == 0 {
         put(inout message, DEFAULT_REGION_LABEL);
     } else {
-        ck.ctx.names.write(wrapping_sub(label, 1), inout message);
+        ck.ctx.names.write(label -% 1, inout message);
     }
     put(inout message, "' escapes its block as ");
     if region_display(in ck, ty, inout message) {

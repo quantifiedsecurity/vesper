@@ -2,10 +2,10 @@
 // file and local range) for `@vesper/place-ir-lower::ast::Ast` using
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
+use @vesper/check-data::util::{take_vector, return_vector, stage2_heap_room};
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/ast::{LATER_TYPE_NAME};
 use @vesper/ast::contracts::{REPR_FIELD, PRIVATE_REPR_FIELD};
-use @vesper/check-data::util::{stage2_heap_limit};
 use self::ast_lower::{
     I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
 };
@@ -29,6 +29,7 @@ use @vesper/check-core-typing::relations::{
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{
+    CHECKED_INDEX, region_sequence_arity, REGION_SEQ_OP, RESERVE_EXACT, TRY_RESERVE_EXACT,
     OUT_STORAGE, Names, SEQUENCE_IS_EMPTY, STRUCT_BASE, function_region_name, names_new,
     region_identity, region_identity_lookup
 };
@@ -39,16 +40,16 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{copy_seq, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, Known, SpanRow, World, bounds_new, constructor, field_step, known_new, mode_of,
-    world_new
+    region_sequence_layout, MAX_REGION_ALIGNMENT, Bounds, Known, SpanRow, World, bounds_new,
+    constructor, field_step, known_new, mode_of, world_new
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
-    Eop, Ex, FnR, Hd, PathR, Pm, Pt, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, MATCH_OR_LIMIT, X_CALL,
-    X_FIELD, call_arg_is_receiver, call_arg_mode_explicit, call_arg_projection_range,
-    handler_parameters, handler_return_input
+    Eop, Ex, FnR, Hd, PathR, Pm, Pt, PT_MUTABLE, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS,
+    MATCH_OR_LIMIT, X_CALL, X_FIELD, call_arg_is_receiver, call_arg_mode_explicit,
+    call_arg_projection_range, handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{
     INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, is_stream_poll_stub, stream_object,
@@ -126,6 +127,8 @@ const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 copy struct Binding {
+    frozen_sequence: bool,
+    view_owner: u64,
     name: u32,
     ty: u32,
     pass: u8,
@@ -134,6 +137,103 @@ copy struct Binding {
     // `for` over a literal range, typed from its uses as in
     // src/integer_widths/literal_typing.rs), or NONE64.
     open: u64,
+}
+
+const EXTEND_FROM_SLICE: Str = "extend_from_slice";
+
+fn sequence_binding(in tc: Tc, expr: Ex) -> u64 {
+    if expr.kind != X_NAME {
+        return NONE64;
+    }
+    let mut i = tc.env.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(binding) = tc.env.try_get(i) {
+            if binding.name == n32(expr.a) {
+                return i;
+            }
+        }
+    }
+    NONE64
+}
+
+fn view_origin(in tc: Tc, in a: Ast, value: Ex) -> u64 {
+    if value.kind == X_CALL {
+        let method = a.ex(value.a);
+        if method.kind == X_FIELD && is_op(in tc, n32(method.b), in "as_slice") {
+            return sequence_binding(in tc, a.ex(method.a));
+        }
+    } else if value.kind == X_INDEX {
+        return sequence_binding(in tc, a.ex(value.a));
+    } else if value.kind == X_NAME {
+        if let Option::Some(b) = tc.env.try_get(sequence_binding(in tc, value)) {
+            return b.view_owner;
+        }
+    }
+    NONE64
+}
+
+fn check_sequence_write(inout tc: Tc, site: Ex) {
+    let owner = sequence_binding(in tc, site);
+    if owner == NONE64 {
+        return;
+    }
+    if let Option::Some(binding) = tc.env.try_get(owner) {
+        let shared = binding.pass == TyPass::In;
+        let frozen = binding.frozen_sequence;
+        if shared {
+            projection_fault(inout tc, site, ProjectionError::ReadOnly);
+        } else if frozen {
+            projection_fault(inout tc, site, ProjectionError::FrozenSequence);
+        }
+    }
+    check_sequence_unborrowed(inout tc, site);
+}
+
+fn check_sequence_unborrowed(inout tc: Tc, site: Ex) {
+    let owner = sequence_binding(in tc, site);
+    if owner == NONE64 {
+        return;
+    }
+    for i in (owner +% 1)..tc.env.len() {
+        let borrowed = match tc.env.try_get(i) {
+            Option::Some(binding) => binding.view_owner == owner,
+            Option::None => false,
+        };
+        if borrowed {
+            projection_fault(inout tc, site, ProjectionError::LiveSequenceView);
+            return;
+        }
+    }
+}
+
+fn check_region_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
+    let source = a.ex(arg);
+    let mut base = arg;
+    if source.kind == X_CALL {
+        let callee = a.ex(source.a);
+        if callee.kind == X_FIELD && is_op(in tc, n32(callee.b), in "as_slice") {
+            base = callee.a;
+        }
+    }
+    // Append both reversed paths to one reusable buffer. Compare from
+    // each root until the shorter path ends or a field distinguishes them.
+    tc.scratch1.clear();
+    let root = sequence_place(in a, target, true, inout tc.scratch1);
+    let split = tc.scratch1.len();
+    if root == NONE32 || sequence_place(in a, base, true, inout tc.scratch1) != root {
+        return;
+    }
+    let mut left = split;
+    let mut right = tc.scratch1.len();
+    while left > 0 && right > split {
+        left = left -% 1;
+        right = right -% 1;
+        if u32_at(in tc.scratch1, left) != u32_at(in tc.scratch1, right) {
+            return;
+        }
+    }
+    projection_fault(inout tc, source, ProjectionError::Overlapping);
 }
 
 // One kind a use of an open binding settled to, or the hint it gives.
@@ -204,7 +304,9 @@ enum ProjectionError: _ {
     ClockMismatch = 12,
     ScalarIndexBase = 13,
     SequenceIndex = 14,
-    TupleIndex = 15
+    TupleIndex = 15,
+    FrozenSequence = 16,
+    LiveSequenceView = 17
 }
 
 copy struct ProjectionFault {
@@ -307,25 +409,25 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
     let never_ty = t.named0(world.k.never);
     let empty_row = t.empty_row;
     Tc {
-        names: names,
+        names,
         types: t,
-        world: world,
+        world,
         env: ChunkSeq::new[Binding](),
         marks: ChunkSeq::new[u64](),
         spans: ChunkSeq::new[SpanRow](),
-        infer_ty: infer_ty,
+        infer_ty,
         ret_ty: infer_ty,
-        unit_ty: unit_ty,
-        bool_ty: bool_ty,
-        i64_ty: i64_ty,
-        u64_ty: u64_ty,
-        f64_ty: f64_ty,
-        str_ty: str_ty,
-        never_ty: never_ty,
+        unit_ty,
+        bool_ty,
+        i64_ty,
+        u64_ty,
+        f64_ty,
+        str_ty,
+        never_ty,
         calls: ChunkSeq::new[CallRow](),
         pairs: ChunkSeq::new[Pair](),
         scratch1: ChunkSeq::new[u32](),
-        sugar: sugar,
+        sugar,
         sugar_violation: POLICY_OK,
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
@@ -373,19 +475,19 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
     }
 }
 
-fn named1(inout tc: Tc, name: u32, a0: u32) -> u32 {
+fn named1(inout tc.{scratch1, types}: Tc, name: u32, a0: u32) -> u32 {
     tc.scratch1.clear();
     tc.scratch1.push(a0);
     tc.types.named(name, in tc.scratch1)
 }
 
-fn push_scope(inout tc: Tc) {
+fn push_scope(inout tc.{marks, env}: Tc) {
     tc.marks.push(tc.env.len());
 }
 
-fn pop_scope(inout tc: Tc) {
+fn pop_scope(inout tc.{env, marks}: Tc) {
     if tc.marks.len() > 0 {
-        let top = wrapping_sub(tc.marks.len(), 1);
+        let top = tc.marks.len() -% 1;
         match tc.marks.try_get(top) {
             Option::Some(n) => tc.env.truncate(n),
             Option::None => {},
@@ -394,8 +496,8 @@ fn pop_scope(inout tc: Tc) {
     }
 }
 
-fn match_bindings_agree(in tc: Tc, base: u64, in first: ChunkSeq[Binding]) -> bool {
-    if wrapping_sub(tc.env.len(), base) != first.len() {
+fn match_bindings_agree(in tc: Tc, base: u64, in first: Slice[Binding]) -> bool {
+    if (tc.env.len() -% base) != first.len() {
         return false;
     }
     for i in base..tc.env.len() {
@@ -420,11 +522,13 @@ fn match_bindings_agree(in tc: Tc, base: u64, in first: ChunkSeq[Binding]) -> bo
     true
 }
 
-fn bind_var(inout tc: Tc, name: u32, ty: u32) {
+fn bind_var(inout tc.{env}: Tc, name: u32, ty: u32) {
     tc.env.push(Binding {
-        name: name,
-        ty: ty,
+        name,
+        ty,
         pass: TyPass::Sink,
+        frozen_sequence: false,
+        view_owner: NONE64,
         projected_param: NONE64,
         open: NONE64
     });
@@ -437,7 +541,7 @@ fn open_pid(in tc: Tc, name: u32) -> u64 {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match tc.env.try_get(i) {
             Option::Some(b) => {
                 if b.name == name {
@@ -451,13 +555,13 @@ fn open_pid(in tc: Tc, name: u32) -> u64 {
 }
 
 // Marks the binding `name` (the latest of that name) open by pattern `pid`.
-fn open_named(inout tc: Tc, name: u32, pid: u64) {
+fn open_named(inout tc.{env, lit_open}: Tc, name: u32, pid: u64) {
     let mut i = tc.env.len();
     loop {
         if i == 0 {
             return;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match tc.env.try_get(i) {
             Option::Some(b) => {
                 if b.name == name {
@@ -467,6 +571,8 @@ fn open_named(inout tc: Tc, name: u32, pid: u64) {
                             name: b.name,
                             ty: b.ty,
                             pass: b.pass,
+                            frozen_sequence: b.frozen_sequence,
+                            view_owner: b.view_owner,
                             projected_param: b.projected_param,
                             open: pid
                         }
@@ -481,11 +587,11 @@ fn open_named(inout tc: Tc, name: u32, pid: u64) {
 }
 
 // Marks the binding just bound by pattern `pid` open.
-fn open_last(inout tc: Tc, pid: u64) {
-    if tc.env.len() == 0 {
+fn open_last(inout tc.{env, lit_open}: Tc, pid: u64) {
+    if tc.env.is_empty() {
         return;
     }
-    let top = wrapping_sub(tc.env.len(), 1);
+    let top = tc.env.len() -% 1;
     match tc.env.try_get(top) {
         Option::Some(b) => {
             let _ = tc.env.try_set(
@@ -494,6 +600,8 @@ fn open_last(inout tc: Tc, pid: u64) {
                     name: b.name,
                     ty: b.ty,
                     pass: b.pass,
+                    frozen_sequence: b.frozen_sequence,
+                    view_owner: b.view_owner,
                     projected_param: b.projected_param,
                     open: pid
                 }
@@ -534,7 +642,7 @@ fn note_int_mismatch(inout tc: Tc, lt: u32, rt: u32) {
 // In a probe run, a use of an open binding that settled to `ty`.
 fn note_lit_use(inout tc: Tc, pid: u64, ty: u32) {
     if is_int_ty(in tc, ty) && ty != tc.i64_ty {
-        tc.lit_uses.push(LitUse { pid: pid, ty: ty });
+        tc.lit_uses.push(LitUse { pid, ty });
     }
 }
 
@@ -581,7 +689,7 @@ pub fn lookup_var(in tc: Tc, name: u32) -> u32 {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match tc.env.try_get(i) {
             Option::Some(b) => {
                 if b.name == name {
@@ -596,7 +704,30 @@ pub fn lookup_var(in tc: Tc, name: u32) -> u32 {
 
 // A monomorphic pure function supplies the closed type of an unannotated
 // binding or the actual row of an open callable parameter.
-fn inferred_function_item(inout tc: Tc, in a: Ast, name: u32, expected: u32) -> u32 {
+fn inferred_function_item(inout tc.{types}: Tc, in a: Ast, name: u32, expected: u32) -> u32 {
+    let mut types = take_vector[u32](inout tc.types.work.ids);
+    let mut passes = take_vector[u8](inout tc.types.work.bytes);
+    let checked = inferred_function_item_with_buffers(
+        inout tc,
+        in a,
+        name,
+        expected,
+        inout types,
+        inout passes
+    );
+    return_vector[u32](inout tc.types.work.ids, sink types);
+    return_vector[u8](inout tc.types.work.bytes, sink passes);
+    checked
+}
+
+fn inferred_function_item_with_buffers(
+    inout tc.{types}: Tc,
+    in a: Ast,
+    name: u32,
+    expected: u32,
+    inout types: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8]
+) -> u32 {
     let goal = tc.types.node(expected);
     if goal.kind != TyKind::Infer && (goal.kind != TyKind::Fn || tc.types.row(goal.r2).tail == 0) {
         return expected;
@@ -608,10 +739,8 @@ fn inferred_function_item(inout tc: Tc, in a: Ast, name: u32, expected: u32) -> 
     if f.generic_count != 0 || f.effects != tc.types.empty_row {
         return expected;
     }
-    let mut types = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
     for i in 0..f.param_count {
-        let p = a.param(wrapping_add(f.param_start, i));
+        let p = a.param(f.param_start +% i);
         types.push(p.ty);
         passes.push(p.pass);
     }
@@ -631,10 +760,10 @@ fn find_effect_method(in a: Ast, ename: u32, opname: u32) -> Option[(Ef, Eop)] {
     if idx == 0 {
         return Option::None;
     }
-    match a.effs.try_get(wrapping_sub(w(idx), 1)) {
+    match a.effs.try_get(w(idx) -% 1) {
         Option::Some(ef) => {
             for oi in 0..ef.op_count {
-                match a.eops.try_get(wrapping_add(ef.op_start, oi)) {
+                match a.eops.try_get(ef.op_start +% oi) {
                     Option::Some(op) => {
                         if op.name == opname {
                             return Option::Some((ef, op));
@@ -649,16 +778,16 @@ fn find_effect_method(in a: Ast, ename: u32, opname: u32) -> Option[(Ef, Eop)] {
     }
 }
 
-pub fn record_span(inout tc: Tc, s0: u64, s1: u64, ty: u32) {
+pub fn record_span(inout tc.{spans, types, world}: Tc, s0: u64, s1: u64, ty: u32) {
     if s0 == 0 && s1 == 0 {
         return;
     }
     let dt = default_type(inout tc.types, ty);
     let (start, end) = tc.world.expr_key(s0, s1);
-    tc.spans.push(SpanRow { start: start, end: end, ty: dt });
+    tc.spans.push(SpanRow { start, end, ty: dt });
 }
 
-pub fn ctor_info(inout tc: Tc, cname: u32, dt: u32) -> (u32, u64, Vars) {
+pub fn ctor_info(inout tc.{names, types, world}: Tc, cname: u32, dt: u32) -> (u32, u64, Vars) {
     let (q_from_name, short) = split_last_colon(inout tc.names, cname);
     let qual = if q_from_name != NONE32 {
         q_from_name
@@ -682,7 +811,7 @@ pub fn ctor_info(inout tc: Tc, cname: u32, dt: u32) -> (u32, u64, Vars) {
         let ar = tc.types.arity(dt);
         for gi in 0..w(a.gn) {
             if gi < ar {
-                let gn = tc.world.generic(wrapping_add(w(a.ga), gi));
+                let gn = tc.world.generic(w(a.ga) +% gi);
                 vars.set(gn.name, tc.types.arg(dt, gi));
             }
         }
@@ -708,9 +837,9 @@ fn range_in_pattern(in a: Ast, id: u64) -> Option[Pt] {
             let child_at = if p.kind == Pat::Tuple {
                 i
             } else {
-                wrapping_add(wrapping_mul(i, PATTERN_FIELD_WORDS), 1)
+                (i *% PATTERN_FIELD_WORDS) +% 1
             };
-            let child = u64_at(in a.pxs, wrapping_add(p.b, child_at));
+            let child = u64_at(in a.pxs, p.b +% child_at);
             let range = range_in_pattern(in a, child);
             if range.is_some() {
                 return range;
@@ -720,7 +849,7 @@ fn range_in_pattern(in a: Ast, id: u64) -> Option[Pt] {
     Option::None
 }
 
-fn check_irrefutable_range(inout tc: Tc, in a: Ast, id: u64) {
+fn check_irrefutable_range(inout tc.{range_fault}: Tc, in a: Ast, id: u64) {
     if tc.range_fault.is_none() {
         match range_in_pattern(in a, id) {
             Option::Some(p) => {
@@ -743,23 +872,23 @@ fn bind_irrefutable_pat(inout tc: Tc, in a: Ast, id: u64, ty: u32) {
 fn range_bound_ok(known: Known, ty: u32, p: Pt) -> bool {
     if p.kind != Pat::Literal
         || (p.a != Lit::Int && p.a != Lit::WideInt)
-        || (p.n != 0 && p.n != wrapping_add(w(ty), 1))
+        || (p.n != 0 && p.n != (w(ty) +% 1))
     {
         return false;
     }
     let neg = p.a == Lit::Int && wrapping_i64(p.c) < 0;
-    let lo = if neg { wrapping_sub(0, p.b) } else { p.b };
+    let lo = if neg { 0 -% p.b } else { p.b };
     let hi = if !neg {
         p.c
     } else if lo == 0 {
-        wrapping_sub(0, p.c)
+        0 -% p.c
     } else {
-        wrapping_sub(NONE64, p.c)
+        NONE64 -% p.c
     };
-    integer_fits(known, ty, IntegerLit { neg: neg, mag: lo, hi: hi })
+    integer_fits(known, ty, IntegerLit { neg, mag: lo, hi })
 }
 
-fn correct_pattern_range(inout tc: Tc, in a: Ast, p: Pt, ty: u32) -> bool {
+fn correct_pattern_range(inout tc.{types, world.k}: Tc, in a: Ast, p: Pt, ty: u32) -> bool {
     let dt = default_type(inout tc.types, ty);
     if tc.types.kind(dt) == TyKind::Infer {
         return true;
@@ -808,7 +937,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
     if p.kind == Pat::Tuple {
         let dt = default_type(inout tc.types, ty);
         for i in 0..p.n {
-            let sub = u64_at(in a.pxs, wrapping_add(p.b, i));
+            let sub = u64_at(in a.pxs, p.b +% i);
             let et = if tc.types.kind(dt) == TyKind::Tuple && i < tc.types.arity(dt) {
                 tc.types.arg(dt, i)
             } else {
@@ -824,11 +953,11 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
         if adt != NONE32 {
             let v = tc.world.variant(vi);
             for i in 0..p.n {
-                let fnm = n32(u64_at(in a.pxs, wrapping_add(p.b, wrapping_mul(i, 2))));
-                let sub = u64_at(in a.pxs, wrapping_add(p.b, wrapping_add(wrapping_mul(i, 2), 1)));
+                let fnm = n32(u64_at(in a.pxs, p.b +% (i *% 2)));
+                let sub = u64_at(in a.pxs, p.b +% ((i *% 2) +% 1));
                 let mut fty = tc.infer_ty;
                 for fj in 0..w(v.fc) {
-                    let f = tc.world.field(wrapping_add(w(v.fa), fj));
+                    let f = tc.world.field(w(v.fa) +% fj);
                     if (p.c != 0 && f.name == fnm) || (p.c == 0 && fj == i) {
                         fty = substitute(inout tc.types, f.ty, in vars);
                         break;
@@ -843,7 +972,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
 // Whether symbol `sym` spells `lit` from byte `at` on.
 fn spells_at(in tc: Tc, sym: u32, at: u64, in lit: Str) -> bool {
     let b = lit.as_bytes();
-    if tc.names.size(sym) < wrapping_add(at, b.len()) {
+    if tc.names.size(sym) < (at +% b.len()) {
         return false;
     }
     for i in 0..b.len() {
@@ -851,7 +980,7 @@ fn spells_at(in tc: Tc, sym: u32, at: u64, in lit: Str) -> bool {
             Option::Some(c) => c,
             Option::None => 0,
         };
-        if tc.names.byte(sym, wrapping_add(at, i)) != want {
+        if tc.names.byte(sym, at +% i) != want {
             return false;
         }
     }
@@ -864,12 +993,12 @@ fn spells_at(in tc: Tc, sym: u32, at: u64, in lit: Str) -> bool {
 fn wide_int_ty(inout tc: Tc, mname: u32) -> u32 {
     let mut at: u64 = 0;
     if spells_at(in tc, mname, at, in "try_") {
-        at = wrapping_add(at, "try_".len());
+        at = (at +% "try_".len());
     }
     if spells_at(in tc, mname, at, in "read_") {
-        at = wrapping_add(at, "read_".len());
+        at = (at +% "read_".len());
     } else if spells_at(in tc, mname, at, in "write_") {
-        at = wrapping_add(at, "write_".len());
+        at = (at +% "write_".len());
     } else {
         return NONE32;
     }
@@ -882,9 +1011,9 @@ fn wide_int_ty(inout tc: Tc, mname: u32) -> u32 {
     } else {
         return NONE32;
     };
-    at = wrapping_add(at, "u16".len());
+    at = (at +% "u16".len());
     let endian = spells_at(in tc, mname, at, in "_le") || spells_at(in tc, mname, at, in "_be");
-    if !endian || tc.names.size(mname) != wrapping_add(at, "_le".len()) {
+    if !endian || tc.names.size(mname) != (at +% "_le".len()) {
         return NONE32;
     }
     tc.types.named0(width)
@@ -900,12 +1029,24 @@ fn is_wide_write(in tc: Tc, mname: u32) -> bool {
 // `seq_method` types apart from the other builtin methods: the plain ones
 // are `Unit`, their total (`try_`) forms and the comparisons `bool`;
 // NONE32 for any other method or receiver.
+fn sequence_payload(in tc: Tc, ty: u32) -> u32 {
+    let index: u64 = if tc.types.name(ty) == tc.world.k.region_seq {
+        1
+    } else {
+        0
+    };
+    tc.types.arg(ty, index)
+}
+
 fn seq_method_result(inout tc: Tc, bt: u32, mname: u32) -> u32 {
     if tc.types.arity(bt) == 0 {
         return NONE32;
     }
     let tname = tc.types.name(bt);
-    if tname != tc.world.k.chunk_seq && tname != tc.world.k.slice {
+    if tname != tc.world.k.chunk_seq
+        && tname != tc.world.k.region_seq
+        && tname != tc.world.k.slice
+    {
         return NONE32;
     }
     let wide = wide_int_ty(inout tc, mname);
@@ -966,10 +1107,13 @@ fn seq_arg_goal(inout tc: Tc, bt: u32, mname: u32, ai: u64, n: u64) -> u32 {
     if tc.types.arity(bt) == 0 {
         return tc.infer_ty;
     }
-    if tname != tc.world.k.chunk_seq && tname != tc.world.k.slice {
+    if tname != tc.world.k.chunk_seq
+        && tname != tc.world.k.region_seq
+        && tname != tc.world.k.slice
+    {
         return tc.infer_ty;
     }
-    let elem = tc.types.arg(bt, 0);
+    let elem = sequence_payload(in tc, bt);
     let wide = wide_int_ty(inout tc, mname);
     let first_index = is_op(in tc, mname, in "get")
         || is_op(in tc, mname, in "set")
@@ -978,6 +1122,8 @@ fn seq_arg_goal(inout tc: Tc, bt: u32, mname: u32, ai: u64, n: u64) -> u32 {
         || is_op(in tc, mname, in "try_set")
         || is_op(in tc, mname, in "truncate")
         || is_op(in tc, mname, in "reserve")
+        || (tname == tc.world.k.region_seq
+            && (is_op(in tc, mname, in RESERVE_EXACT) || is_op(in tc, mname, in TRY_RESERVE_EXACT)))
         || is_op(in tc, mname, in "copy_from")
         || is_op(in tc, mname, in "try_copy_from")
         || is_op(in tc, mname, in "resize")
@@ -1049,7 +1195,7 @@ pub fn is_op(in tc: Tc, sym: u32, in lit: Str) -> bool {
 fn sym_slice_eq(in names: Names, sym: u32, start: u64, in lit: Str) -> bool {
     let b = lit.as_bytes();
     let n = names.size(sym);
-    if start > n || wrapping_sub(n, start) != b.len() {
+    if start > n || (n -% start) != b.len() {
         return false;
     }
     for i in 0..b.len() {
@@ -1057,7 +1203,7 @@ fn sym_slice_eq(in names: Names, sym: u32, start: u64, in lit: Str) -> bool {
             Option::Some(v) => v,
             Option::None => 0,
         };
-        if names.byte(sym, wrapping_add(start, i)) != c {
+        if names.byte(sym, start +% i) != c {
             return false;
         }
     }
@@ -1204,7 +1350,7 @@ fn is_same_int_op(in tc: Tc, sym: u32) -> bool {
 
 fn join_method_sym(inout names: Names, tname: u32, mname: u32) -> u32 {
     let mut buf = ChunkSeq::new[u8]();
-    buf.reserve(wrapping_add(wrapping_add(names.size(tname), names.size(mname)), 2));
+    buf.reserve((names.size(tname) +% names.size(mname)) +% 2);
     for i in 0..names.size(tname) {
         buf.push(names.byte(tname, i));
     }
@@ -1216,7 +1362,7 @@ fn join_method_sym(inout names: Names, tname: u32, mname: u32) -> u32 {
     names.intern(in buf.as_slice())
 }
 
-fn sugar_operation_span(inout tc: Tc, e: Ex) -> Option[PolicySpan] {
+fn sugar_operation_span(inout tc.{sugar_violation, sugar}: Tc, e: Ex) -> Option[PolicySpan] {
     match resolved_span(in tc.sugar, e.s0, e.s1) {
         Option::Some(span) => Option::Some(span),
         Option::None => {
@@ -1230,8 +1376,8 @@ fn sugar_operation_span(inout tc: Tc, e: Ex) -> Option[PolicySpan] {
     }
 }
 
-fn sugar_applies(inout tc: Tc, e: Ex) -> bool {
-    if tc.sugar.policies.regions.len() == 0 {
+fn sugar_applies(inout tc.{sugar, sugar_violation}: Tc, e: Ex) -> bool {
+    if tc.sugar.policies.regions.is_empty() {
         return false;
     }
     let operation = match sugar_operation_span(inout tc, e) {
@@ -1262,8 +1408,8 @@ fn effect_with_name(in types: Types, row: u32, name: u32) -> Option[EffNode] {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
-        let effect = types.effect_at(wrapping_add(w(effects.a), i));
+        i = i -% 1;
+        let effect = types.effect_at(w(effects.a) +% i);
         if effect.name == name {
             return Option::Some(effect);
         }
@@ -1278,8 +1424,8 @@ pub fn effect_with_label(in types: Types, row: u32, label: u32) -> Option[EffNod
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
-        let effect = types.effect_at(wrapping_add(w(effects.a), i));
+        i = i -% 1;
+        let effect = types.effect_at(w(effects.a) +% i);
         if effect.label == label {
             return Option::Some(effect);
         }
@@ -1296,26 +1442,37 @@ fn contextual_effect(in tc: Tc, name: u32) -> Option[EffNode] {
 
 fn push_effect_args(in types: Types, effect: EffNode, inout args: ChunkSeq[u32]) {
     for i in 0..w(effect.n) {
-        args.push(u32_at(in types.items, wrapping_add(w(effect.a), i)));
+        args.push(u32_at(in types.items, w(effect.a) +% i));
     }
 }
 
 // Only the handled body has the new capability in scope. A row id is
 // restored on exit so there is no separately allocated lexical stack.
-fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
+fn policy_handler_row(inout tc.{types, sugar_handler_row}: Tc, in a: Ast, handler: Hd) -> u32 {
+    let mut args = take_vector[u32](inout tc.types.work.ids);
+    let checked = policy_handler_row_with_buffers(inout tc, in a, handler, inout args);
+    return_vector[u32](inout tc.types.work.ids, sink args);
+    checked
+}
+
+fn policy_handler_row_with_buffers(
+    inout tc.{types, sugar_handler_row}: Tc,
+    in a: Ast,
+    handler: Hd,
+    inout args: ChunkSeq[u32]
+) -> u32 {
     let previous = tc.sugar_handler_row;
     let row = tc.types.row(previous);
     let mut effects = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
     for i in 0..w(row.n) {
-        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        let effect = tc.types.effect_at(w(row.a) +% i);
         let start = n32(args.len());
         push_effect_args(in tc.types, effect, inout args);
         effects.push(EffNode { label: effect.label, name: effect.name, a: start, n: effect.n });
     }
     let start = n32(args.len());
     for i in 0..handler.arg_ty_count {
-        args.push(n32(u64_at(in a.xs, wrapping_add(handler.arg_ty_start, i))));
+        args.push(n32(u64_at(in a.xs, handler.arg_ty_start +% i)));
     }
     effects.push(EffNode {
         label: handler.label,
@@ -1326,27 +1483,34 @@ fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
     tc.types.mk_row(in effects, in args, 0)
 }
 
-fn region_handler_alias(inout tc: Tc, label: u32, start: u64) -> u32 {
+fn region_handler_alias(
+    inout tc.{names, region_aliases, types}: Tc,
+    label: u32,
+    start: u64
+) -> u32 {
     let cap = region_identity(inout tc.names, start);
     let current = tc.types.row(tc.region_aliases);
     let mut aliases = ChunkSeq::new[EffNode]();
     for i in 0..w(current.n) {
-        aliases.push(tc.types.effect_at(wrapping_add(w(current.a), i)));
+        aliases.push(tc.types.effect_at(w(current.a) +% i));
     }
-    aliases.push(EffNode { label: label, name: cap, a: 0, n: 0 });
+    aliases.push(EffNode { label, name: cap, a: 0, n: 0 });
     let args = ChunkSeq::new[u32]();
     tc.region_aliases = tc.types.mk_row(in aliases, in args, 0);
     cap
 }
 
-fn region_function_aliases(inout tc: Tc, f: FnR) {
+fn region_function_aliases(
+    inout tc.{names, region_aliases, types, region_active, world.k.region}: Tc,
+    f: FnR
+) {
     if !tc.region_active {
         return;
     }
     let effects = tc.types.row(f.effects);
     let mut aliases = ChunkSeq::new[EffNode]();
     for i in 0..w(effects.n) {
-        let effect = tc.types.effect_at(wrapping_add(w(effects.a), i));
+        let effect = tc.types.effect_at(w(effects.a) +% i);
         if effect.label != 0 && effect.name == tc.world.k.region {
             let cap = function_region_name(inout tc.names, f.name, i);
             aliases.push(EffNode { label: effect.label, name: cap, a: 0, n: 0 });
@@ -1356,7 +1520,7 @@ fn region_function_aliases(inout tc: Tc, f: FnR) {
     tc.region_aliases = tc.types.mk_row(in aliases, in args, 0);
 }
 
-fn region_annotation(inout tc: Tc, ty: u32) -> u32 {
+fn region_annotation(inout tc.{types, region_active, region_aliases, world.k}: Tc, ty: u32) -> u32 {
     if tc.region_active {
         resolve_region_aliases(inout tc.types, tc.world.k, tc.region_aliases, ty)
     } else {
@@ -1366,8 +1530,13 @@ fn region_annotation(inout tc: Tc, ty: u32) -> u32 {
 
 // Resolve written type arguments before use, including when the result
 // is mutable storage whose receiver type the rewind visitor will inspect.
-fn call_type_argument(inout tc: Tc, in a: Ast, call: Ex, index: u64) -> u32 {
-    let written = n32(u64_at(in a.xs, wrapping_add(call.c, index)));
+fn call_type_argument(
+    inout tc.{region_active, region_aliases, types, world.k}: Tc,
+    in a: Ast,
+    call: Ex,
+    index: u64
+) -> u32 {
+    let written = n32(u64_at(in a.xs, call.c +% index));
     region_annotation(inout tc, written)
 }
 
@@ -1378,11 +1547,15 @@ const CLOSURE_INFER_EFFECTS: u64 = 256;
 pub const CLOSURE_MODE_MASK: u64 = 255;
 pub const CLOSURE_INFER_MODE: u8 = 3;
 
-fn observed_region_row(inout tc: Tc, add_label: u32, remove_label: u32) -> u32 {
+fn observed_region_row(
+    inout tc.{types, region_observed, world.k.region}: Tc,
+    add_label: u32,
+    remove_label: u32
+) -> u32 {
     let row = tc.types.row(tc.region_observed);
     let mut effects = ChunkSeq::new[EffNode]();
     for i in 0..w(row.n) {
-        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        let effect = tc.types.effect_at(w(row.a) +% i);
         if effect.label == add_label {
             return tc.region_observed;
         }
@@ -1397,11 +1570,33 @@ fn observed_region_row(inout tc: Tc, add_label: u32, remove_label: u32) -> u32 {
     tc.types.mk_row(in effects, in args, 0)
 }
 
-fn declared_closure_regions(inout tc: Tc, row_id: u32) -> u32 {
+fn observe_sequence_capture(inout tc: Tc, ty: u32) {
+    let node = tc.types.node(ty);
+    if node.kind == TyKind::Fn {
+        observe_region_call(inout tc, node.r2, true);
+    } else if node.kind == TyKind::Named && node.name == tc.world.k.region_seq {
+        let label = box_label(in tc.types, tc.world.k, ty);
+        tc.region_observed = observed_region_row(inout tc, label, 0);
+    } else if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            let child = tc.types.arg(ty, i);
+            observe_sequence_capture(inout tc, child);
+        }
+    }
+}
+
+fn declared_closure_regions(
+    inout tc.{types, region_aliases, world.k.region}: Tc,
+    row_id: u32
+) -> u32 {
     declared_regions(inout tc.types, tc.region_aliases, tc.world.k.region, row_id)
 }
 
-fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
+fn observe_region_call(
+    inout tc.{region_aliases, region_observed, types, world.k.region, region_closure}: Tc,
+    row_id: u32,
+    resolved: bool
+) {
     if !tc.region_closure {
         return;
     }
@@ -1412,7 +1607,7 @@ fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
     };
     let effects = tc.types.row(row);
     for i in 0..w(effects.n) {
-        let effect = tc.types.effect_at(wrapping_add(w(effects.a), i));
+        let effect = tc.types.effect_at(w(effects.a) +% i);
         if effect.name == tc.world.k.region && effect.label != 0 {
             tc.region_observed = observed_region_row(inout tc, effect.label, 0);
         }
@@ -1420,6 +1615,29 @@ fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
 }
 
 fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
+    let mut params = take_vector[u32](inout tc.types.work.ids);
+    let mut passes = take_vector[u8](inout tc.types.work.bytes);
+    let checked = type_region_closure_with_buffers(
+        inout tc,
+        in a,
+        e,
+        expected,
+        inout params,
+        inout passes
+    );
+    return_vector[u32](inout tc.types.work.ids, sink params);
+    return_vector[u8](inout tc.types.work.bytes, sink passes);
+    checked
+}
+
+fn type_region_closure_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    e: Ex,
+    expected: u32,
+    inout params: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8]
+) -> u32 {
     let ordinary_signature = !tc.region_active && tc.types.kind(expected) == TyKind::Fn;
     let signature = tc.types.node(expected);
     let mut signature_fault = ordinary_signature && e.n != w(signature.n);
@@ -1431,10 +1649,8 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     tc.region_in_closure_body = false;
     tc.region_observed = tc.types.empty_row;
     push_scope(inout tc);
-    let mut params = ChunkSeq::new[u32]();
-    let mut passes = ChunkSeq::new[u8]();
     for i in 0..e.n {
-        let pm = a.param(wrapping_add(e.b, i));
+        let pm = a.param(e.b +% i);
         let annotation = region_annotation(inout tc, pm.ty);
         let ty = if tc.types.kind(annotation) == TyKind::Infer
             && tc.types.kind(expected) == TyKind::Fn
@@ -1454,8 +1670,10 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         }
         tc.env.push(Binding {
             name: pm.name,
-            ty: ty,
+            ty,
             pass: pm.pass,
+            frozen_sequence: false,
+            view_owner: NONE64,
             projected_param: NONE64,
             open: NONE64
         });
@@ -1482,11 +1700,19 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     } else {
         refine_annotation(inout tc.types, result, body)
     };
-    let flags = a.x(wrapping_add(e.x, CLOSURE_MODE_FLAGS));
+    let flags = a.x(e.x +% CLOSURE_MODE_FLAGS);
     let observed = if (flags & CLOSURE_INFER_EFFECTS) != 0 {
         tc.region_observed
     } else {
-        declared_closure_regions(inout tc, n32(a.x(wrapping_add(e.x, CLOSURE_EFFECTS))))
+        let declared = declared_closure_regions(inout tc, n32(a.x(e.x +% CLOSURE_EFFECTS)));
+        let captured = tc.types.row(tc.region_observed);
+        for i in 0..w(captured.n) {
+            let effect = tc.types.effect_at(w(captured.a) +% i);
+            if effect_with_label(in tc.types, declared, effect.label).is_none() {
+                note_region_form(inout tc, RegionProblem::RegionErasedDependency, 0, e);
+            }
+        }
+        declared
     };
     let handles_region = tc.region_in_closure_body;
     pop_scope(inout tc);
@@ -1540,7 +1766,7 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let effects = if !branded && inherited_detfloat {
         tc.sugar_ambient_row
     } else if !branded && capability_row {
-        n32(a.x(wrapping_add(e.x, CLOSURE_EFFECTS)))
+        n32(a.x(e.x +% CLOSURE_EFFECTS))
     } else {
         observed
     };
@@ -1560,34 +1786,33 @@ fn region_result_display_type(inout types: Types, in ast: Ast, id: u64, ty: u32)
     }
     if expr.kind == X_LITERAL && expr.a == Lit::Int {
         let negative = wrapping_i64(expr.c) < 0;
-        let lo = if negative {
-            wrapping_sub(0, expr.b)
-        } else {
-            expr.b
-        };
+        let lo = if negative { 0 -% expr.b } else { expr.b };
         let hi = if !negative {
             expr.c
         } else if expr.b == 0 {
-            wrapping_sub(0, expr.c)
+            0 -% expr.c
         } else {
-            wrapping_sub(NONE64, expr.c)
+            NONE64 -% expr.c
         };
         return types.wide_literal(negative, lo, hi);
     }
     if expr.kind == X_TUPLE && types.kind(ty) == TyKind::Tuple && types.arity(ty) == expr.n {
-        let mut elems = ChunkSeq::with_capacity[u32](expr.n);
+        let mut elems = take_vector[u32](inout types.work.ids);
+        elems.reserve(expr.n);
         for i in 0..expr.n {
             let elem = types.arg(ty, i);
-            let child = ast.x(wrapping_add(expr.a, i));
+            let child = ast.x(expr.a +% i);
             elems.push(region_result_display_type(inout types, in ast, child, elem));
         }
-        return types.tuple(in elems);
+        let ty = types.tuple(in elems);
+        return_vector[u32](inout types.work.ids, sink elems);
+        return ty;
     }
     ty
 }
 
 fn check_region_access(
-    inout tc: Tc,
+    inout tc.{region_fault, types, world.k}: Tc,
     cap: u32,
     actual_ty: u32,
     ex: Ex,
@@ -1599,7 +1824,7 @@ fn check_region_access(
     } else {
         box_label(in tc.types, tc.world.k, actual_ty)
     };
-    if actual != 0 && actual != wrapping_add(cap, 1) && tc.region_fault.is_none() {
+    if actual != 0 && actual != (cap +% 1) && tc.region_fault.is_none() {
         tc.region_fault = Option::Some(RegionFault {
             problem: if watermark {
                 RegionProblem::RegionWatermarkOwnerMismatch
@@ -1615,11 +1840,16 @@ fn check_region_access(
     }
 }
 
-fn note_region_form(inout tc: Tc, problem: RegionProblem, name: u32, ex: Ex) {
+fn note_region_form(
+    inout tc.{region_fault, infer_ty}: Tc,
+    problem: RegionProblem,
+    name: u32,
+    ex: Ex
+) {
     if tc.region_fault.is_none() {
         tc.region_fault = Option::Some(RegionFault {
-            problem: problem,
-            name: name,
+            problem,
+            name,
             ty: tc.infer_ty,
             mode: TyMode::Copy,
             start: ex.s0,
@@ -1628,22 +1858,26 @@ fn note_region_form(inout tc: Tc, problem: RegionProblem, name: u32, ex: Ex) {
     }
 }
 
-fn region_payload_mode(inout tc: Tc, in a: Ast, payload: u32) -> u8 {
+fn region_payload_mode(
+    in tc.{types, names, sugar_generic_count, sugar_generic_start, world}: Tc,
+    in a: Ast,
+    payload: u32
+) -> u8 {
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
-        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        let generic = a.generic(tc.sugar_generic_start +% i);
         if !generic.is_row {
             bounds.set(generic.name, generic.bound);
         }
     }
-    mode_of(inout tc.types, in tc.names, in tc.world, payload, in bounds)
+    mode_of(in tc.types, in tc.names, in tc.world, payload, in bounds)
 }
 
 fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, method: u32) {
     if !tc.region_fault.is_none() {
         return;
     }
-    let mode = region_payload_mode(inout tc, in a, payload);
+    let mode = region_payload_mode(in tc, in a, payload);
     let taking = is_op(in tc, method, in "take");
     if taking == (mode == TyMode::Copy) {
         tc.region_fault = Option::Some(RegionFault {
@@ -1654,7 +1888,7 @@ fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, meth
             },
             name: method,
             ty: payload,
-            mode: mode,
+            mode,
             start: operand.s0,
             stop: operand.s1,
         });
@@ -1669,9 +1903,9 @@ fn check_region_deref(inout tc: Tc, in a: Ast, e: Ex) -> u32 {
         return tc.infer_ty;
     }
     let aliases = tc.types.row(tc.region_aliases);
-    let cap = wrapping_sub(label, 1);
+    let cap = label -% 1;
     for i in 0..w(aliases.n) {
-        let alias = tc.types.effect_at(wrapping_add(w(aliases.a), i));
+        let alias = tc.types.effect_at(w(aliases.a) +% i);
         if alias.name == cap {
             if tc.region_closure {
                 tc.region_observed = observed_region_row(inout tc, label, 0);
@@ -1698,8 +1932,20 @@ const REGION_REMOVE_OP: Str = "remove";
 const REGION_INSERT_OP: Str = "insert";
 const INSERT_VALUE_INDEX: u64 = 2;
 
-fn storage_type(inout tc: Tc, name: u32, cap: u32, payload: u32) -> u32 {
-    let mut args = ChunkSeq::new[u32]();
+fn storage_type(inout tc.{types, world.k}: Tc, name: u32, cap: u32, payload: u32) -> u32 {
+    let mut args = take_vector[u32](inout tc.types.work.ids);
+    let checked = storage_type_with_buffers(inout tc, name, cap, payload, inout args);
+    return_vector[u32](inout tc.types.work.ids, sink args);
+    checked
+}
+
+fn storage_type_with_buffers(
+    inout tc.{types, world.k}: Tc,
+    name: u32,
+    cap: u32,
+    payload: u32,
+    inout args: ChunkSeq[u32]
+) -> u32 {
     args.push(region_row(inout tc.types, tc.world.k, cap));
     if name != tc.world.k.node_id {
         args.push(payload);
@@ -1725,6 +1971,20 @@ fn check_region_item(inout tc: Tc, in a: Ast, arg: u64, want: u32, method: u32) 
 
 // The region prelude's parameter and result types are placeholders.
 fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) -> Option[u32] {
+    let mut parts = take_vector[u32](inout tc.types.work.ids);
+    let checked = check_region_method_with_buffers(inout tc, in a, e, ce, expected, inout parts);
+    return_vector[u32](inout tc.types.work.ids, sink parts);
+    checked
+}
+
+fn check_region_method_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    e: Ex,
+    ce: Ex,
+    expected: u32,
+    inout parts: ChunkSeq[u32]
+) -> Option[u32] {
     if !tc.region_active {
         return Option::None;
     }
@@ -1732,7 +1992,7 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
     if receiver.kind != X_NAME || lookup_var(in tc, n32(receiver.a)) != NONE32 {
         return Option::None;
     }
-    let label = wrapping_add(n32(receiver.a), 1);
+    let label = n32(receiver.a) +% 1;
     let method = n32(ce.b);
     let effect = match effect_with_label(in tc.types, tc.sugar_handler_row, label) {
         Option::Some(effect) => effect,
@@ -1786,11 +2046,35 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
     }
     check_receiver_mode(inout tc, ce, TyPass::In);
     if tc.region_closure {
-        tc.region_observed = observed_region_row(inout tc, wrapping_add(cap, 1), 0);
+        tc.region_observed = observed_region_row(inout tc, cap +% 1, 0);
     }
     let known = tc.world.k;
     let reference = is_op(in tc, method, in REGION_REF_OP);
-    let ty = if is_op(in tc, method, in "box") || reference || slots || slice {
+    let ty = if is_op(in tc, method, in REGION_SEQ_OP) {
+        if e.m != 1 {
+            note_region_form(inout tc, RegionProblem::RegionWrongOperationArity(1, e.m), method, e);
+            return Option::Some(tc.infer_ty);
+        }
+        let payload = call_type_argument(inout tc, in a, e, 0);
+        check_region_payload(inout tc, in a, payload, e, method);
+        let (_, alignment) = region_sequence_layout(in tc.types, in tc.names, known, payload, 0);
+        if alignment > MAX_REGION_ALIGNMENT {
+            note_region_form(inout tc, RegionProblem::RegionSequenceAlignment, method, e);
+        }
+        let aliases = tc.types.row(tc.region_aliases);
+        let mut owner_seen = false;
+        for i in 0..w(aliases.n) {
+            let source = tc.types.effect_at(w(aliases.a) +% i);
+            if source.name == cap {
+                owner_seen = true;
+            } else if owner_seen
+                && type_contains_capability(in tc.types, payload, source.name +% 1)
+            {
+                note_region_form(inout tc, RegionProblem::EffectEscapesHandler, method, e);
+            }
+        }
+        storage_type(inout tc, known.region_seq, cap, payload)
+    } else if is_op(in tc, method, in "box") || reference || slots || slice {
         let mut hint = if known.region_storage(tc.types.name(expected))
             && tc.types.arity(expected) == 2
         {
@@ -1801,7 +2085,7 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         if e.n > 1
             && tc.types.node(hint).kind == TyKind::Tuple
             && tc.types.arity(hint) == e.n
-            && region_payload_mode(inout tc, in a, hint) != TyMode::Copy
+            && region_payload_mode(in tc, in a, hint) != TyMode::Copy
         {
             hint = tc.types.arg(hint, 0);
         }
@@ -1818,8 +2102,8 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
             check_region_item(inout tc, in a, call_arg_expr(in a, e, i), payload, method);
             check_argument_mode(inout tc, in a, e, i, TyPass::Sink, payload);
         }
-        let product = if e.n > 1 && region_payload_mode(inout tc, in a, payload) != TyMode::Copy {
-            let mut parts = ChunkSeq::new[u32]();
+        let product = if e.n > 1 && region_payload_mode(in tc, in a, payload) != TyMode::Copy {
+            parts.clear();
             for _ in 0..e.n {
                 parts.push(payload);
             }
@@ -1849,7 +2133,7 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         let arg = call_arg_expr(in a, e, 0);
         let boxed = check_expr(inout tc, in a, arg, tc.infer_ty);
         let name = tc.types.name(boxed);
-        if !known.region_storage(name) {
+        if !known.region_storage(name) || name == known.region_seq {
             note_region_form(inout tc, RegionProblem::RegionNeedsStorage, method, a.ex(arg));
         } else if arena_op && name != known.slot_arena {
             note_region_form(inout tc, RegionProblem::RegionNeedsArena, method, a.ex(arg));
@@ -1927,11 +2211,41 @@ fn check_sugar_effect_operation(
     context: Option[EffNode],
     label: u32
 ) -> u32 {
+    let mut generics = take_vector[u32](inout tc.types.work.ids);
+    let mut args = take_vector[u32](inout tc.types.work.ids);
+    let checked = check_sugar_effect_operation_with_buffers(
+        inout tc,
+        in a,
+        ef,
+        op,
+        e,
+        ce,
+        context,
+        label,
+        inout generics,
+        inout args
+    );
+    return_vector[u32](inout tc.types.work.ids, sink generics);
+    return_vector[u32](inout tc.types.work.ids, sink args);
+    checked
+}
+
+fn check_sugar_effect_operation_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    ef: Ef,
+    op: Eop,
+    e: Ex,
+    ce: Ex,
+    context: Option[EffNode],
+    label: u32,
+    inout generics: ChunkSeq[u32],
+    inout args: ChunkSeq[u32]
+) -> u32 {
     check_sugar_call_access(inout tc, in a, op.param_start, op.param_count, false, e, ce);
-    let mut generics = ChunkSeq::new[u32]();
     let mut inferred = vars_new();
     for i in 0..ef.generic_count {
-        let name = a.egen(wrapping_add(ef.generic_start, i));
+        let name = a.egen(ef.generic_start +% i);
         generics.push(name);
         if i < e.m {
             inferred.set(name, call_type_argument(inout tc, in a, e, i));
@@ -1939,7 +2253,7 @@ fn check_sugar_effect_operation(
             match context {
                 Option::Some(effect) => {
                     if i < w(effect.n) {
-                        inferred.set(name, u32_at(in tc.types.items, wrapping_add(w(effect.a), i)));
+                        inferred.set(name, u32_at(in tc.types.items, w(effect.a) +% i));
                     }
                 },
                 Option::None => {},
@@ -1949,7 +2263,7 @@ fn check_sugar_effect_operation(
     for i in 0..e.n {
         let argument = call_arg_expr(in a, e, i);
         if i < op.param_count {
-            let param = a.param(wrapping_add(op.param_start, i));
+            let param = a.param(op.param_start +% i);
             let wanted = substitute(inout tc.types, param.ty, in inferred);
             let actual = check_expr(inout tc, in a, argument, wanted);
             check_argument_mode(inout tc, in a, e, i, param.pass, actual);
@@ -1958,8 +2272,8 @@ fn check_sugar_effect_operation(
             let _ = check_expr(inout tc, in a, argument, tc.infer_ty);
         }
     }
-    if tc.sugar.policies.regions.len() != 0 || has_codegen_policy_at(in tc.sugar, e.s0) {
-        let mut args = ChunkSeq::new[u32]();
+    if !tc.sugar.policies.regions.is_empty() || has_codegen_policy_at(in tc.sugar, e.s0) {
+        args.clear();
         for i in 0..generics.len() {
             let ty = inferred.get(u32_at(in generics, i));
             args.push(
@@ -1971,7 +2285,7 @@ fn check_sugar_effect_operation(
             );
         }
         let mut effects = ChunkSeq::new[EffNode]();
-        effects.push(EffNode { label: label, name: ef.name, a: 0, n: n32(args.len()) });
+        effects.push(EffNode { label, name: ef.name, a: 0, n: n32(args.len()) });
         let row = tc.types.mk_row(in effects, in args, 0);
         check_sugar_call_row(inout tc, e, row);
     }
@@ -1985,11 +2299,11 @@ fn check_sugar_effect_operation(
         let vty = inferred.get(gn);
         if vty != NONE32 {
             tc.pairs.push(Pair { name: gn, ty: vty });
-            vn = wrapping_add(vn, 1);
+            vn = vn +% 1;
         }
     }
     if vn > 0 {
-        tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0: v0, vn: vn });
+        tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0, vn });
     }
     let result = substitute(inout tc.types, op.result, in inferred);
     record_span(inout tc, ce.s0, ce.s1, result);
@@ -2011,7 +2325,7 @@ fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
     if receiver.kind != X_NAME || lookup_var(in tc, n32(receiver.a)) != NONE32 {
         return Option::None;
     }
-    let label = wrapping_add(n32(receiver.a), 1);
+    let label = n32(receiver.a) +% 1;
     let active = effect_with_label(in tc.types, tc.sugar_handler_row, label);
     let (effect, handled) = match active {
         Option::Some(effect) => (effect, true),
@@ -2027,8 +2341,8 @@ fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
     // An active handler's lexical alias names a fresh capability, not a
     // user-spellable label. Its nominal effect can still be authorized
     // by an unlabeled declaration. This marker is only used in the audit.
-    let actual_label = if handled && tc.sugar.policies.regions.len() != 0 {
-        wrapping_add(tc.names.intern(in "$stage2_handled_cap".as_bytes()), 1)
+    let actual_label = if handled && !tc.sugar.policies.regions.is_empty() {
+        (tc.names.intern(in "$stage2_handled_cap".as_bytes()) +% 1)
     } else {
         label
     };
@@ -2087,7 +2401,7 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
             // sink if it is known to be Copy.
             let bounds = bounds_new();
             if tc.types.kind(second_ty) != TyKind::Infer
-                && mode_of(inout tc.types, in tc.names, in tc.world, second_ty, in bounds)
+                && mode_of(in tc.types, in tc.names, in tc.world, second_ty, in bounds)
                     == TyMode::Copy
             {
                 TyPass::In
@@ -2106,17 +2420,30 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     Option::Some(result)
 }
 
-fn note_sugar_violation(inout tc: Tc, violation: u64) {
+fn note_sugar_violation(inout tc.{sugar_violation}: Tc, violation: u64) {
     if tc.sugar_violation == POLICY_OK {
         tc.sugar_violation = violation;
     }
 }
 
-fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
+fn check_sugar_call_row(
+    inout tc.{
+        sugar,
+        sugar_ambient_row,
+        sugar_handler_row,
+        sugar_violation,
+        types,
+        names,
+        pulse_child,
+        timer_scope
+    }: Tc,
+    e: Ex,
+    actual: u32
+) {
     if codegen_effect_denied(in tc.sugar, in tc.names, in tc.types, e.s0, e.s1, actual) {
         note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
     }
-    if tc.sugar.policies.regions.len() == 0 {
+    if tc.sugar.policies.regions.is_empty() {
         return;
     }
     let site = match sugar_operation_span(inout tc, e) {
@@ -2137,14 +2464,39 @@ fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
     }
 }
 
-fn check_child_effects(inout tc: Tc, scope: PolicySpan, actual: u32) {
+fn check_child_effects(
+    inout tc.{sugar_violation, sugar, sugar_ambient_row, sugar_handler_row, types}: Tc,
+    scope: PolicySpan,
+    actual: u32
+) {
     if !stream_effects_available(in tc.types, actual, tc.sugar_ambient_row, tc.sugar_handler_row) {
         let fault = unhandled_child(in tc.sugar, scope);
         note_sugar_violation(inout tc, fault);
     }
 }
 
-fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
+fn check_stream_row(
+    inout tc.{
+        callable_fault,
+        infer_ty,
+        names,
+        pulse_child,
+        region_active,
+        region_aliases,
+        region_closure,
+        region_fault,
+        region_observed,
+        sugar,
+        sugar_ambient_row,
+        sugar_handler_row,
+        sugar_violation,
+        timer_scope,
+        types,
+        world.k.region
+    }: Tc,
+    e: Ex,
+    effects: u32
+) {
     if effects == tc.types.empty_row {
         return;
     }
@@ -2176,7 +2528,11 @@ fn has_stream_call_bound(in tc: Tc) -> bool {
     has_bound_method(in tc.tr, tc.cur_fn, next)
 }
 
-fn require_stream_call_effects(inout tc: Tc, at: Ex, effects: u32) {
+fn require_stream_call_effects(
+    inout tc.{callable_fault, sugar_ambient_row, sugar_handler_row, types}: Tc,
+    at: Ex,
+    effects: u32
+) {
     if !stream_effects_available(in tc.types, effects, tc.sugar_ambient_row, tc.sugar_handler_row) {
         note_callable_fault(inout tc, at);
     }
@@ -2244,7 +2600,7 @@ fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u6
 }
 
 fn record_stream_pact(
-    inout tc: Tc,
+    inout tc.{trait_calls.calls, cur_fn, names, tr, types}: Tc,
     at: Ex,
     receiver: u32,
     target: StreamTarget,
@@ -2276,7 +2632,7 @@ fn record_stream_pact(
 fn stream_mode_bounds(in tc: Tc, in a: Ast) -> Bounds {
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
-        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        let generic = a.generic(tc.sugar_generic_start +% i);
         if !generic.is_row {
             bounds.set(generic.name, generic.bound);
         }
@@ -2425,13 +2781,19 @@ fn converted_stream_pact(
     found
 }
 
-fn check_sugar_resolved_place(inout tc: Tc, in a: Ast, site: PolicySpan, place: u64, mode: u8) {
+fn check_sugar_resolved_place(
+    inout tc.{sugar_violation, sugar}: Tc,
+    in a: Ast,
+    site: PolicySpan,
+    place: u64,
+    mode: u8
+) {
     let denied = resolved_place_failure(in tc.sugar, in a, site, place, mode);
     note_sugar_violation(inout tc, denied);
 }
 
 fn check_sugar_call_access(
-    inout tc: Tc,
+    inout tc.{sugar, sugar_violation}: Tc,
     in a: Ast,
     param_start: u64,
     param_count: u64,
@@ -2439,7 +2801,7 @@ fn check_sugar_call_access(
     e: Ex,
     ce: Ex
 ) {
-    if tc.sugar.policies.regions.len() == 0 {
+    if tc.sugar.policies.regions.is_empty() {
         return;
     }
     let site = match sugar_operation_span(inout tc, e) {
@@ -2454,11 +2816,11 @@ fn check_sugar_call_access(
         }
     }
     for i in 0..e.n {
-        let p = wrapping_add(i, offset);
+        let p = i +% offset;
         if p >= param_count {
             break;
         }
-        match a.pms.try_get(wrapping_add(param_start, p)) {
+        match a.pms.try_get(param_start +% p) {
             Option::Some(pm) => check_sugar_resolved_place(
                 inout tc,
                 in a,
@@ -2475,7 +2837,7 @@ fn check_sugar_call_access(
 // function type still specifies the actual row and parameter passes.
 // A call of a local function value: the callee reads as the function and
 // the call has its signature's result (`apply` of a value callee).
-fn note_callable_fault(inout tc: Tc, site: Ex) {
+fn note_callable_fault(inout tc.{callable_fault}: Tc, site: Ex) {
     if tc.callable_fault.is_none() {
         tc.callable_fault = Option::Some(site);
     }
@@ -2502,6 +2864,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: boo
         };
         let mut actual = check_expr(inout tc, in a, arg, want);
         if i < w(signature.n) {
+            check_region_call_argument(inout tc, want, actual, a.ex(arg));
             if check_signature {
                 actual = contextual_callable_type(inout tc, in a, arg, want, actual);
                 if !compatible(in tc.types, tc.world.k, want, actual) {
@@ -2573,11 +2936,11 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
     }
     let open = tc.names.intern(in OPEN_TYPE.as_bytes());
     for ai in 0..e.n {
-        let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
+        let av = u64_at(in a.xs, e.b +% ((ai *% 2) +% 1));
         let mut pt = tc.infer_ty;
         let mut pass = TyPass::In;
         if ai < op.param_count {
-            match a.pms.try_get(wrapping_add(op.param_start, ai)) {
+            match a.pms.try_get(op.param_start +% ai) {
                 Option::Some(pm) => {
                     pt = pm.ty;
                     pass = pm.pass;
@@ -2599,23 +2962,33 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
     op.result
 }
 
-fn check_region_call_row(inout tc: Tc, row_id: u32, call: Ex) {
+fn active_region_label(in tc.{types, region_aliases}: Tc, label: u32) -> bool {
+    let aliases = tc.types.row(tc.region_aliases);
+    for i in 0..w(aliases.n) {
+        let alias = tc.types.effect_at(w(aliases.a) +% i);
+        if alias.label == label || alias.name +% 1 == label {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_region_call_row(
+    inout tc.{region_active, types, world.k.region, region_aliases, region_fault, infer_ty}: Tc,
+    row_id: u32,
+    call: Ex
+) {
     if !tc.region_active {
         return;
     }
     let row = tc.types.row(row_id);
     for i in 0..w(row.n) {
-        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        let effect = tc.types.effect_at(w(row.a) +% i);
         if effect.name == tc.world.k.region
             && effect.label != 0
-            && effect_with_label(in tc.types, tc.region_aliases, effect.label).is_none()
+            && !active_region_label(in tc, effect.label)
         {
-            note_region_form(
-                inout tc,
-                RegionProblem::RegionUnhandledCall,
-                wrapping_sub(effect.label, 1),
-                call
-            );
+            note_region_form(inout tc, RegionProblem::RegionUnhandledCall, effect.label -% 1, call);
             return;
         }
     }
@@ -2630,9 +3003,37 @@ fn region_handle_label(in tc: Tc, ty: u32) -> u32 {
     }
 }
 
+// Vtable selection knows the concrete type, but the resulting object
+// retains only its declared arguments. Check before discarding the payload.
+pub fn check_region_erasure(
+    inout tc.{region_active, region_aliases, region_fault, infer_ty, types, world.k}: Tc,
+    formal: u32,
+    actual: u32,
+    at: Ex
+) {
+    if !tc.region_active || actual == NONE32 || formal == NONE32 {
+        return;
+    }
+    let declared = region_annotation(inout tc, formal);
+    let aliases = tc.types.row(tc.region_aliases);
+    for i in 0..w(aliases.n) {
+        let alias = tc.types.effect_at(w(aliases.a) +% i);
+        let cap = alias.name +% 1;
+        if type_contains_capability(in tc.types, actual, cap)
+            && !type_contains_capability(in tc.types, declared, cap)
+        {
+            note_region_form(inout tc, RegionProblem::RegionErasedDependency, 0, at);
+            return;
+        }
+    }
+}
+
 fn check_region_call_argument(inout tc: Tc, expected: u32, actual: u32, argument: Ex) {
     if !tc.region_active || !tc.region_fault.is_none() {
         return;
+    }
+    if tc.types.kind(expected) == TyKind::Fn || is_object(inout tc.names, in tc.types, expected) {
+        check_region_erasure(inout tc, expected, actual, argument);
     }
     let actual_label = region_handle_label(in tc, actual);
     if actual_label == 0 {
@@ -2693,18 +3094,18 @@ fn sequence_paths_overlap(
     in other: ChunkSeq[u32],
     suffix: PathR
 ) -> bool {
-    let other_len = wrapping_add(other.len(), suffix.n);
+    let other_len = other.len() +% suffix.n;
     let count = if fields.len() < other_len {
         fields.len()
     } else {
         other_len
     };
     for i in 0..count {
-        let left = wrapping_sub(wrapping_sub(fields.len(), 1), i);
+        let left = (fields.len() -% 1) -% i;
         let field = if i < other.len() {
-            u32_at(in other, wrapping_sub(wrapping_sub(other.len(), 1), i))
+            u32_at(in other, (other.len() -% 1) -% i)
         } else {
-            a.psym(wrapping_add(suffix.a, wrapping_sub(i, other.len())))
+            a.psym(suffix.a +% (i -% other.len()))
         };
         if u32_at(in fields, left) != field {
             return false;
@@ -2719,21 +3120,22 @@ fn sequence_view_overlaps(
     param: Pm,
     shared_arg: bool,
     root: u32,
-    in fields: ChunkSeq[u32]
+    in fields: ChunkSeq[u32],
+    inout candidate: ChunkSeq[u32]
 ) -> bool {
-    let mut other = ChunkSeq::new[u32]();
-    if sequence_place(in a, id, true, inout other) != root {
+    candidate.clear();
+    if sequence_place(in a, id, true, inout candidate) != root {
         return false;
     }
     if param.proj_count == 0 {
         return (param.pass != TyPass::In || !shared_arg)
-            && sequence_paths_overlap(in a, in fields, in other, PathR { a: 0, n: 0 });
+            && sequence_paths_overlap(in a, in fields, in candidate, PathR { a: 0, n: 0 });
     }
     for i in 0..param.proj_count {
-        let branch = wrapping_add(param.proj_start, i);
+        let branch = param.proj_start +% i;
         let suffix = a.path(a.proj(branch));
         if a.projection_pass(branch, param.pass) != TyPass::In
-            && sequence_paths_overlap(in a, in fields, in other, suffix)
+            && sequence_paths_overlap(in a, in fields, in candidate, suffix)
         {
             return true;
         }
@@ -2746,7 +3148,7 @@ fn sequence_view_overlaps(
 fn projection_param(in tc: Tc, root: u32) -> u64 {
     let mut i = tc.env.len();
     while i > 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if let Option::Some(binding) = tc.env.try_get(i) {
             if binding.name == root {
                 return binding.projected_param;
@@ -2756,20 +3158,23 @@ fn projection_param(in tc: Tc, root: u32) -> u64 {
     NONE64
 }
 
-fn projection_fault(inout tc: Tc, span: Ex, kind: u8) {
+fn projection_fault(inout tc.{projection_fault}: Tc, span: Ex, kind: u8) {
     if tc.projection_fault.is_none() {
-        tc.projection_fault = Option::Some(ProjectionFault { span: span, kind: kind });
+        tc.projection_fault = Option::Some(ProjectionFault { span, kind });
     }
 }
 
 fn projection_fields(in a: Ast, id: u64) -> (u32, ChunkSeq[u32]) {
     let mut reverse = ChunkSeq::new[u32]();
     let root = sequence_place(in a, id, true, inout reverse);
-    let mut forward = ChunkSeq::with_capacity[u32](reverse.len());
-    for i in 0..reverse.len() {
-        forward.push(u32_at(in reverse, wrapping_sub(wrapping_sub(reverse.len(), 1), i)));
+    for i in 0..(reverse.len() / 2) {
+        let j = (reverse.len() -% 1) -% i;
+        let left = u32_at(in reverse, i);
+        let right = u32_at(in reverse, j);
+        let _ = reverse.try_set(i, right);
+        let _ = reverse.try_set(j, left);
     }
-    (root, forward)
+    (root, reverse)
 }
 
 fn projection_path_prefix(in a: Ast, first: PathR, second: PathR) -> bool {
@@ -2777,34 +3182,33 @@ fn projection_path_prefix(in a: Ast, first: PathR, second: PathR) -> bool {
         return false;
     }
     for i in 0..first.n {
-        if a.psym(wrapping_add(first.a, i)) != a.psym(wrapping_add(second.a, i)) {
+        if a.psym(first.a +% i) != a.psym(second.a +% i) {
             return false;
         }
     }
     true
 }
 
-fn check_projection_declaration(inout tc: Tc, in a: Ast, pm: Pm, ty: u32, body: Ex) {
+fn check_projection_declaration(
+    inout tc.{projection_fault, types, names, world}: Tc,
+    in a: Ast,
+    pm: Pm,
+    ty: u32,
+    body: Ex
+) {
     for i in 0..pm.proj_count {
-        let path = a.path(a.proj(wrapping_add(pm.proj_start, i)));
+        let path = a.path(a.proj(pm.proj_start +% i));
         let mut current = ty;
         for j in 0..path.n {
-            let field = a.psym(wrapping_add(path.a, j));
-            current = field_step(
-                inout tc.types,
-                inout tc.names,
-                in tc.world,
-                current,
-                field,
-                false
-            );
+            let field = a.psym(path.a +% j);
+            current = field_step(inout tc.types, in tc.names, in tc.world, current, field, false);
             if current == NONE32 {
                 projection_fault(inout tc, body, ProjectionError::InvalidPath);
                 return;
             }
         }
         for j in 0..i {
-            let previous = a.path(a.proj(wrapping_add(pm.proj_start, j)));
+            let previous = a.path(a.proj(pm.proj_start +% j));
             if projection_path_prefix(in a, path, previous)
                 || projection_path_prefix(in a, previous, path)
             {
@@ -2831,14 +3235,14 @@ fn projection_permission(
         return Option::Some(fallback);
     }
     for i in 0..pm.proj_count {
-        let branch = wrapping_add(pm.proj_start, i);
+        let branch = pm.proj_start +% i;
         let declared = a.path(a.proj(branch));
         if declared.n > fields.len() {
             continue;
         }
         let mut prefix = true;
         for j in 0..declared.n {
-            if a.psym(wrapping_add(declared.a, j)) != u32_at(in fields, j) {
+            if a.psym(declared.a +% j) != u32_at(in fields, j) {
                 prefix = false;
                 break;
             }
@@ -2871,7 +3275,7 @@ fn check_projection_fields(
 }
 
 fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
-    if a.projs.len() == 0 || tc.projection_fault.is_some() || id == tc.projection_child {
+    if a.projs.is_empty() || tc.projection_fault.is_some() || id == tc.projection_child {
         return;
     }
     let (root, fields) = projection_fields(in a, id);
@@ -2882,7 +3286,7 @@ fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
 
 // Builtin method modes are available after the typed spans have been installed.
 fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
-    if tc.projected_methods.len() == 0 || tc.projection_fault.is_some() || tc.lit_probe {
+    if tc.projected_methods.is_empty() || tc.projection_fault.is_some() || tc.lit_probe {
         return;
     }
     let (root, fields) = projection_fields(in a, callee.a);
@@ -2902,7 +3306,7 @@ fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
 fn validate_projected_methods(
     inout context: Ctx,
     in a: Ast,
-    in methods: ChunkSeq[bool],
+    in methods: Slice[bool],
     inout output: ChunkSeq[u8]
 ) {
     for i in 0..methods.len() {
@@ -2941,7 +3345,7 @@ fn validate_projected_methods(
 
 // The prefix of a larger place is read for its type, not borrowed as a whole.
 fn check_projection_prefix(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 {
-    if a.projs.len() == 0 {
+    if a.projs.is_empty() {
         return check_expr(inout tc, in a, id, expected);
     }
     let outer = tc.projection_child;
@@ -2977,9 +3381,7 @@ fn projection_loan_overlap(
         right.count
     };
     for i in 0..length {
-        if u32_at(in fields, wrapping_add(left.start, i))
-            != u32_at(in fields, wrapping_add(right.start, i))
-        {
+        if u32_at(in fields, left.start +% i) != u32_at(in fields, right.start +% i) {
             return false;
         }
     }
@@ -2987,18 +3389,23 @@ fn projection_loan_overlap(
 }
 
 // A sink argument needs ownership only when its actual type cannot be copied.
-fn projected_argument_pass(inout tc: Tc, in a: Ast, pass: u8, ty: u32) -> u8 {
+fn projected_argument_pass(
+    in tc.{types, names, sugar_generic_count, sugar_generic_start, world}: Tc,
+    in a: Ast,
+    pass: u8,
+    ty: u32
+) -> u8 {
     if pass != TyPass::Sink || ty == NONE32 || tc.types.kind(ty) == TyKind::Infer {
         return pass;
     }
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
-        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        let generic = a.generic(tc.sugar_generic_start +% i);
         if !generic.is_row {
             bounds.set(generic.name, generic.bound);
         }
     }
-    if mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Copy {
+    if mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Copy {
         TyPass::In
     } else {
         pass
@@ -3006,8 +3413,8 @@ fn projected_argument_pass(inout tc: Tc, in a: Ast, pass: u8, ty: u32) -> u8 {
 }
 
 fn check_projected_value_argument(inout tc: Tc, in a: Ast, id: u64, pass: u8, ty: u32) {
-    if a.projs.len() != 0 && tc.projection_fault.is_none() {
-        let access = projected_argument_pass(inout tc, in a, pass, ty);
+    if !a.projs.is_empty() && tc.projection_fault.is_none() {
+        let access = projected_argument_pass(in tc, in a, pass, ty);
         check_projection_access(inout tc, in a, id, access);
     }
 }
@@ -3021,11 +3428,11 @@ fn check_projected_call(
     call: Ex,
     in arg_types: ChunkSeq[u32]
 ) {
-    if a.projs.len() == 0 || tc.projection_fault.is_some() {
+    if a.projs.is_empty() || tc.projection_fault.is_some() {
         return;
     }
     let offset: u64 = if receiver == NONE64 { 0 } else { 1 };
-    let supplied = wrapping_add(call.n, offset);
+    let supplied = call.n +% offset;
     let count = if supplied < f.param_count {
         supplied
     } else {
@@ -3033,7 +3440,7 @@ fn check_projected_call(
     };
     let mut split = false;
     for i in 0..count {
-        let p = a.param(wrapping_add(f.param_start, i));
+        let p = a.param(f.param_start +% i);
         split = split || p.proj_count != 0;
     }
     let mut loans = ChunkSeq::new[ProjectionLoan]();
@@ -3042,9 +3449,9 @@ fn check_projected_call(
         let id = if i < offset {
             receiver
         } else {
-            call_arg_expr(in a, call, wrapping_sub(i, offset))
+            call_arg_expr(in a, call, i -% offset)
         };
-        let pm = a.param(wrapping_add(f.param_start, i));
+        let pm = a.param(f.param_start +% i);
         let (root, base) = projection_fields(in a, id);
         let span = a.ex(id);
         if root == NONE32 {
@@ -3057,7 +3464,7 @@ fn check_projected_call(
         let actual = if i < offset {
             receiver_ty
         } else {
-            u32_at(in arg_types, wrapping_sub(i, offset))
+            u32_at(in arg_types, i -% offset)
         };
         let ty = if tc.types.kind(actual) == TyKind::Infer {
             pm.ty
@@ -3068,23 +3475,23 @@ fn check_projected_call(
         let copied = pm.proj_count == 0
             && pm.pass != TyPass::Inout
             && (tc.world.k.is_integer(type_name) || ty == tc.bool_ty || is_float_type(in tc, ty));
-        let whole_pass = projected_argument_pass(inout tc, in a, pm.pass, ty);
+        let whole_pass = projected_argument_pass(in tc, in a, pm.pass, ty);
         for j in 0..width {
             let mut fields = copy_seq[u32](in base);
             let pass = if pm.proj_count == 0 {
                 whole_pass
             } else {
-                let branch = wrapping_add(pm.proj_start, j);
+                let branch = pm.proj_start +% j;
                 let path = a.path(a.proj(branch));
                 let mode = a.projection_pass(branch, pm.pass);
                 let mut leaf = ty;
                 for k in 0..path.n {
-                    let field = a.psym(wrapping_add(path.a, k));
+                    let field = a.psym(path.a +% k);
                     fields.push(field);
                     if mode == TyPass::Sink && leaf != NONE32 {
                         leaf = field_step(
                             inout tc.types,
-                            inout tc.names,
+                            in tc.names,
                             in tc.world,
                             leaf,
                             field,
@@ -3092,7 +3499,7 @@ fn check_projected_call(
                         );
                     }
                 }
-                projected_argument_pass(inout tc, in a, mode, leaf)
+                projected_argument_pass(in tc, in a, mode, leaf)
             };
             check_projection_fields(inout tc, in a, root, in fields, pass, span);
             if !split {
@@ -3100,13 +3507,7 @@ fn check_projected_call(
             }
             let start = paths.len();
             paths.extend(in fields.as_slice());
-            let loan = ProjectionLoan {
-                root: root,
-                start: start,
-                count: fields.len(),
-                pass: pass,
-                copied: copied
-            };
+            let loan = ProjectionLoan { root, start, count: fields.len(), pass, copied };
             for k in 0..loans.len() {
                 if let Option::Some(previous) = loans.try_get(k) {
                     if projection_loan_overlap(in loan, in previous, in paths) {
@@ -3190,7 +3591,13 @@ const TEXT_ARGUMENT_FAULT: Str = "E0200 a sequence or slice cannot be passed whe
 // different layout, so native code would read its header as the text. The
 // checker rejects it (`expected Str, found Slice[u8]`); this keeps Stage 2
 // from compiling it where no checker ran (the compiler's own packages).
-fn check_text_argument(inout tc: Tc, callee: u32, expected: u32, actual: u32, site: Ex) {
+fn check_text_argument(
+    inout tc.{text_fault, types, world.k}: Tc,
+    callee: u32,
+    expected: u32,
+    actual: u32,
+    site: Ex
+) {
     if !tc.text_fault.is_none() || expected == NONE32 || actual == NONE32 {
         return;
     }
@@ -3208,6 +3615,25 @@ fn check_text_argument(inout tc: Tc, callee: u32, expected: u32, actual: u32, si
 }
 
 fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: Ex) {
+    if actual != NONE32 && tc.types.name(actual) == tc.world.k.region_seq {
+        if pm.pass == TyPass::Inout {
+            check_sequence_write(inout tc, site);
+        } else if pm.pass == TyPass::Sink {
+            check_sequence_unborrowed(inout tc, site);
+        }
+    }
+    if pm.pass == TyPass::Inout
+        && pm.proj_count == 0
+        && expected != NONE32
+        && actual != NONE32
+        && tc.passing_mode_fault.is_none()
+        && ((tc.types.name(expected) == tc.world.k.region_seq
+            && tc.types.name(actual) == tc.world.k.chunk_seq)
+            || (tc.types.name(actual) == tc.world.k.region_seq
+                && tc.types.name(expected) == tc.world.k.chunk_seq))
+    {
+        tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument));
+    }
     if pm.pass == TyPass::Inout
         && pm.proj_count == 0
         && tc.passing_mode_fault.is_none()
@@ -3234,8 +3660,8 @@ fn is_sequence_view(in tc: Tc, wanted: u32, actual: u32) -> bool {
         && tc.types.name(wanted) == tc.world.k.slice
         && tc.types.arity(wanted) == 1
         && tc.types.kind(actual) == TyKind::Named
-        && tc.types.name(actual) == tc.world.k.chunk_seq
-        && tc.types.arity(actual) == 1
+        && ((tc.types.name(actual) == tc.world.k.chunk_seq && tc.types.arity(actual) == 1)
+            || (tc.types.name(actual) == tc.world.k.region_seq && tc.types.arity(actual) == 2))
 }
 
 fn check_sequence_view(
@@ -3249,15 +3675,46 @@ fn check_sequence_view(
     wanted: u32,
     actual: u32
 ) {
+    let mut fields = take_vector[u32](inout tc.types.work.ids);
+    let mut candidate = take_vector[u32](inout tc.types.work.ids);
+    check_sequence_view_with_buffers(
+        inout tc,
+        in a,
+        f,
+        receiver,
+        e,
+        ai,
+        pm,
+        wanted,
+        actual,
+        inout fields,
+        inout candidate
+    );
+    return_vector[u32](inout tc.types.work.ids, sink fields);
+    return_vector[u32](inout tc.types.work.ids, sink candidate);
+}
+
+fn check_sequence_view_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    receiver: u64,
+    e: Ex,
+    ai: u64,
+    pm: Pm,
+    wanted: u32,
+    actual: u32,
+    inout fields: ChunkSeq[u32],
+    inout candidate: ChunkSeq[u32]
+) {
     if tc.sequence_view_fault.is_some() || !is_sequence_view(in tc, wanted, actual) {
         return;
     }
     let av = call_arg_expr(in a, e, ai);
     let expr = a.ex(av);
-    let mut fields = ChunkSeq::new[u32]();
     let root = sequence_place(in a, av, false, inout fields);
     let slice_element = tc.types.arg(wanted, 0);
-    let sequence_element = tc.types.arg(actual, 0);
+    let sequence_element = sequence_payload(in tc, actual);
     let checked = if pm.pass != TyPass::In || !call_arg_is_shared(in a, e, ai) {
         Option::Some(SEQUENCE_VIEW_MODE)
     } else if root == NONE32 || lookup_var(in tc, root) == NONE32 {
@@ -3274,19 +3731,21 @@ fn check_sequence_view(
                 a.param(f.param_start),
                 true,
                 root,
-                in fields
+                in fields,
+                inout candidate
             );
         for i in 0..e.n {
-            let index = wrapping_add(i, offset);
+            let index = i +% offset;
             if i != ai && index < f.param_count {
-                let other = a.param(wrapping_add(f.param_start, index));
+                let other = a.param(f.param_start +% index);
                 if sequence_view_overlaps(
                     in a,
                     call_arg_expr(in a, e, i),
                     other,
                     call_arg_is_shared(in a, e, i),
                     root,
-                    in fields
+                    in fields,
+                    inout candidate
                 ) {
                     overlap = true;
                     break;
@@ -3302,7 +3761,7 @@ fn check_sequence_view(
     match checked {
         Option::Some(problem) => {
             tc.sequence_view_fault = Option::Some(SequenceViewFault {
-                problem: problem,
+                problem,
                 start: expr.s0,
                 stop: expr.s1
             });
@@ -3326,7 +3785,12 @@ fn write_sequence_view_fault(fault: SequenceViewFault, inout output: ChunkSeq[u8
     push_decimal(inout output, fault.stop);
 }
 
-pub fn record_stream_argument(inout tc: Tc, formal: u32, actual: u32, at: Ex) {
+pub fn record_stream_argument(
+    inout tc.{callable_fault, cur_fn, names, tr, trait_calls.cos, types}: Tc,
+    formal: u32,
+    actual: u32,
+    at: Ex
+) {
     if !tc.tr.active
         || !is_object(inout tc.names, in tc.types, formal)
         || stream_object(in tc.names, in tc.types, formal) == NONE32
@@ -3386,7 +3850,7 @@ fn checkpoint_body(in tc: Tc, in a: Ast, id: u64) -> Option[Ex] {
 // lexical wrapper around the supplied body. Its fixed Clock and open
 // child row still require their ordinary checks.
 fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
-    if tc.sugar.policies.regions.len() == 0
+    if tc.sugar.policies.regions.is_empty()
         || e.n != 1
         || e.m != 0
         || f.param_count != 1
@@ -3408,7 +3872,7 @@ fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
             && !caller_supplied(in tc.sugar.policies, r, call)
             && r.author_module == (a.ex(f.body).s0 >> 32)
         {
-            for i in r.first_hole..wrapping_add(r.first_hole, r.hole_count) {
+            for i in r.first_hole..(r.first_hole +% r.hole_count) {
                 if let Option::Some(hole) = tc.sugar.policies.holes.try_get(i) {
                     if contains(body, hole) {
                         return Option::Some(call);
@@ -3428,7 +3892,7 @@ fn append_fixed_effects(
 ) {
     let row = types.row(id);
     for i in 0..w(row.n) {
-        let cap = types.effect_at(wrapping_add(w(row.a), i));
+        let cap = types.effect_at(w(row.a) +% i);
         let start = n32(params.len());
         push_effect_args(in types, cap, inout params);
         effects.push(EffNode { label: cap.label, name: cap.name, a: start, n: cap.n });
@@ -3437,9 +3901,19 @@ fn append_fixed_effects(
 
 // Only fixed operations in the callback signature are handled locally.
 // Its open tail must still resolve to an enclosing handler or ambient row.
-fn child_handlers(inout tc: Tc, task: u32) -> u32 {
+fn child_handlers(inout tc.{types, sugar_handler_row}: Tc, task: u32) -> u32 {
+    let mut params = take_vector[u32](inout tc.types.work.ids);
+    let checked = child_handlers_with_buffers(inout tc, task, inout params);
+    return_vector[u32](inout tc.types.work.ids, sink params);
+    checked
+}
+
+fn child_handlers_with_buffers(
+    inout tc.{types, sugar_handler_row}: Tc,
+    task: u32,
+    inout params: ChunkSeq[u32]
+) -> u32 {
     let mut effects = ChunkSeq::new[EffNode]();
-    let mut params = ChunkSeq::new[u32]();
     let task_row = tc.types.node(task).r2;
     append_fixed_effects(in tc.types, tc.sugar_handler_row, inout effects, inout params);
     append_fixed_effects(in tc.types, task_row, inout effects, inout params);
@@ -3448,7 +3922,12 @@ fn child_handlers(inout tc: Tc, task: u32) -> u32 {
 
 // A supplied child contributes its own inferred row. Fixed effects of
 // the scope (Clock for timeout) still belong to the introducing rule.
-fn supplied_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> bool {
+fn supplied_scope(
+    inout tc.{sugar, sugar_violation, names, types, u64_ty}: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex
+) -> bool {
     if e.m != 0 || e.n != f.param_count {
         return false;
     }
@@ -3464,7 +3943,7 @@ fn supplied_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> bool {
         && tc.names.spells(f.name, in PULSE_TIMEOUT.as_bytes())
         && a.param(f.param_start).ty == tc.u64_ty
     {
-        let task = tc.types.node(a.param(wrapping_add(f.param_start, TIMEOUT_TASK)).ty);
+        let task = tc.types.node(a.param(f.param_start +% TIMEOUT_TASK).ty);
         if task.kind != TyKind::Fn || tc.types.row(task.r2).tail != declared.tail {
             return false;
         }
@@ -3499,6 +3978,39 @@ fn check_fn_call(
     ce: Ex,
     expected: u32
 ) -> u32 {
+    let mut arg_types = take_vector[u32](inout tc.types.work.ids);
+    let mut gnames = take_vector[u32](inout tc.types.work.ids);
+    let mut params = take_vector[u32](inout tc.types.work.ids);
+    let checked = check_fn_call_with_buffers(
+        inout tc,
+        in a,
+        f,
+        receiver_ty,
+        e,
+        ce,
+        expected,
+        inout arg_types,
+        inout gnames,
+        inout params
+    );
+    return_vector[u32](inout tc.types.work.ids, sink arg_types);
+    return_vector[u32](inout tc.types.work.ids, sink gnames);
+    return_vector[u32](inout tc.types.work.ids, sink params);
+    checked
+}
+
+fn check_fn_call_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    receiver_ty: u32,
+    e: Ex,
+    ce: Ex,
+    expected: u32,
+    inout arg_types: ChunkSeq[u32],
+    inout gnames: ChunkSeq[u32],
+    inout params: ChunkSeq[u32]
+) -> u32 {
     observe_region_call(inout tc, f.effects, false);
     let receiver = if receiver_ty == NONE32 { NONE64 } else { ce.a };
     if ce.kind == X_FIELD && ce.c != 0 {
@@ -3518,8 +4030,7 @@ fn check_fn_call(
         e,
         ce
     );
-    let check_projections = a.projs.len() != 0;
-    let mut arg_types = ChunkSeq::new[u32]();
+    let check_projections = !a.projs.is_empty();
     let check_stream_effects = f.effects != tc.types.empty_row && has_stream_call_bound(in tc);
     if f.generic_count == 0 {
         check_sugar_call_row(inout tc, e, f.effects);
@@ -3529,9 +4040,9 @@ fn check_fn_call(
         let p_off: u64 = if receiver_ty != NONE32 { 1 } else { 0 };
         for ai in 0..e.n {
             let av = call_arg_expr(in a, e, ai);
-            let pi = wrapping_add(ai, p_off);
+            let pi = ai +% p_off;
             if pi < f.param_count {
-                let pm = a.param(wrapping_add(f.param_start, pi));
+                let pm = a.param(f.param_start +% pi);
                 check_argument_projection(inout tc, in a, e, ai, pm);
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
                 record_stream_argument(inout tc, pm.ty, at, a.ex(av));
@@ -3555,9 +4066,8 @@ fn check_fn_call(
         return result;
     }
     let mut vars = vars_new();
-    let mut gnames = ChunkSeq::new[u32]();
     for gi in 0..f.generic_count {
-        match a.gens.try_get(wrapping_add(f.generic_start, gi)) {
+        match a.gens.try_get(f.generic_start +% gi) {
             Option::Some(gn) => {
                 gnames.push(gn.name);
                 if gi < e.m {
@@ -3581,7 +4091,7 @@ fn check_fn_call(
     }
     let timer = timer_scope(inout tc, in a, f, e);
     let supplied = timer.is_some()
-        || (tc.sugar.policies.regions.len() != 0 && supplied_scope(inout tc, in a, f, e));
+        || (!tc.sugar.policies.regions.is_empty() && supplied_scope(inout tc, in a, f, e));
     let has_recv = receiver_ty != NONE32;
     let mut p_off: u64 = 0;
     if has_recv && f.param_count > 0 {
@@ -3597,10 +4107,10 @@ fn check_fn_call(
     }
     for ai in 0..e.n {
         let av = call_arg_expr(in a, e, ai);
-        let pi = wrapping_add(ai, p_off);
+        let pi = ai +% p_off;
         let mut pt = tc.infer_ty;
         if pi < f.param_count {
-            match a.pms.try_get(wrapping_add(f.param_start, pi)) {
+            match a.pms.try_get(f.param_start +% pi) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
                     let argument = a.ex(av);
@@ -3680,15 +4190,15 @@ fn check_fn_call(
             let vty = vars.get(gn);
             if vty != NONE32 {
                 tc.pairs.push(Pair { name: gn, ty: vty });
-                vn = wrapping_add(vn, 1);
+                vn = vn +% 1;
             }
         }
         if vn > 0 {
-            tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0: v0, vn: vn });
+            tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0, vn });
             if tc.tr.active {
                 let g0 = tc.trait_calls.pairs.len();
                 for k in 0..vn {
-                    match tc.pairs.try_get(wrapping_add(v0, k)) {
+                    match tc.pairs.try_get(v0 +% k) {
                         Option::Some(pr) => tc.trait_calls.pairs.push(pr),
                         Option::None => {},
                     }
@@ -3699,12 +4209,12 @@ fn check_fn_call(
                     caller: tc.cur_fn,
                     callee: f.name,
                     v0: g0,
-                    vn: vn
+                    vn
                 });
             }
         }
     }
-    let check_sugar_effects = tc.sugar.policies.regions.len() != 0
+    let check_sugar_effects = !tc.sugar.policies.regions.is_empty()
         || has_codegen_policy_at(in tc.sugar, e.s0);
     if check_stream_effects || check_sugar_effects {
         let call_row = substitute_row(inout tc.types, f.effects, in vars);
@@ -3713,7 +4223,7 @@ fn check_fn_call(
                 let declared = tc.types.row(f.effects);
                 if declared.n != 0 {
                     let mut fixed = ChunkSeq::new[EffNode]();
-                    let mut params = ChunkSeq::new[u32]();
+                    params.clear();
                     append_fixed_effects(in tc.types, f.effects, inout fixed, inout params);
                     let row = tc.types.mk_row(in fixed, in params, 0);
                     let actual = substitute_row(inout tc.types, row, in vars);
@@ -3757,7 +4267,7 @@ fn check_fn_call(
     rty
 }
 
-fn check_receiver_mode(inout tc: Tc, ce: Ex, expected: u8) {
+fn check_receiver_mode(inout tc.{passing_mode_fault}: Tc, ce: Ex, expected: u8) {
     if !receiver_mode_matches(ce, expected) && tc.passing_mode_fault.is_none() {
         tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver));
     }
@@ -3792,7 +4302,7 @@ fn projection_path_matches(in a: Ast, left: u64, right: u64) -> bool {
         return false;
     }
     for i in 0..l.n {
-        if a.psym(wrapping_add(l.a, i)) != a.psym(wrapping_add(r.a, i)) {
+        if a.psym(l.a +% i) != a.psym(r.a +% i) {
             return false;
         }
     }
@@ -3801,21 +4311,21 @@ fn projection_path_matches(in a: Ast, left: u64, right: u64) -> bool {
 
 fn argument_projection_matches(in a: Ast, range: u64, pm: Pm) -> bool {
     let first = a.x(range);
-    let count = a.x(wrapping_add(range, 1));
+    let count = a.x(range +% 1);
     if count != pm.proj_count {
         return false;
     }
     for i in 0..count {
-        let branch = wrapping_add(first, i);
+        let branch = first +% i;
         for j in 0..i {
-            if projection_path_matches(in a, branch, wrapping_add(first, j)) {
+            if projection_path_matches(in a, branch, first +% j) {
                 return false;
             }
         }
         let mode = a.projection_pass(branch, TyPass::In);
         let mut found = false;
         for j in 0..count {
-            let formal = wrapping_add(pm.proj_start, j);
+            let formal = pm.proj_start +% j;
             if a.projection_pass(formal, pm.pass) == mode
                 && projection_path_matches(in a, branch, formal)
             {
@@ -3830,10 +4340,16 @@ fn argument_projection_matches(in a: Ast, range: u64, pm: Pm) -> bool {
     true
 }
 
-fn check_argument_projection(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pm: Pm) {
+fn check_argument_projection(
+    inout tc.{passing_mode_fault, projected_args_remaining}: Tc,
+    in a: Ast,
+    call: Ex,
+    ai: u64,
+    pm: Pm
+) {
     if let Option::Some(range) = call_arg_projection_range(call_arg_mode(in a, call, ai)) {
         if tc.projected_args_remaining != 0 {
-            tc.projected_args_remaining = wrapping_sub(tc.projected_args_remaining, 1);
+            tc.projected_args_remaining = tc.projected_args_remaining -% 1;
         }
         if tc.passing_mode_fault.is_none() && !argument_projection_matches(in a, range, pm) {
             let site = a.ex(call_arg_expr(in a, call, ai));
@@ -3859,7 +4375,7 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
         && ty != NONE32
         && tc.types.kind(ty) != TyKind::Infer
         && call_argument_is_place(in tc, in a, value)
-        && projected_argument_pass(inout tc, in a, pass, ty) == TyPass::Sink
+        && projected_argument_pass(in tc, in a, pass, ty) == TyPass::Sink
     {
         tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink));
     }
@@ -3882,7 +4398,7 @@ fn lookup_ctor_callee(in tc: Tc, in a: Ast, e: Ex) -> u32 {
 
 // Combine complementary generic arguments, such as Option[Infer] and
 // Option[Pair], without changing the treatment of incompatible arms.
-fn join_named_arms(inout tc: Tc, left: u32, right: u32) -> u32 {
+fn join_named_arms(inout tc.{types, world.k}: Tc, left: u32, right: u32) -> u32 {
     if left != right
         && tc.types.kind(left) == TyKind::Named
         && tc.types.kind(right) == TyKind::Named
@@ -3957,7 +4473,7 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
         if tc.types.kind(dt) == TyKind::Tuple && tc.types.arity(dt) == e.n {
             let mut same = !tc.lit_probe;
             for i in 0..e.n {
-                let sub = u64_at(in a.xs, wrapping_add(e.a, i));
+                let sub = u64_at(in a.xs, e.a +% i);
                 constrain_literals(inout tc, in a, sub, tc.types.arg(dt, i));
                 match a.exs.try_get(sub) {
                     Option::Some(se) => {
@@ -4013,7 +4529,7 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
             let v = tc.world.variant(vi);
             for ai in 0..e.n {
                 if ai < w(v.fc) {
-                    let f = tc.world.field(wrapping_add(w(v.fa), ai));
+                    let f = tc.world.field(w(v.fa) +% ai);
                     let pt = substitute(inout tc.types, f.ty, in vars);
                     constrain_literals(inout tc, in a, call_arg_expr(in a, e, ai), pt);
                 }
@@ -4068,7 +4584,7 @@ fn branches_settled(in tc: Tc, in a: Ast, e: Ex, target: u32) -> bool {
             && branch_settled(in tc, in a, e.c, target);
     }
     for i in 0..e.n {
-        let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
+        let body = u64_at(in a.xs, e.b +% ((i *% 2) +% 1));
         if !branch_settled(in tc, in a, body, target) {
             return false;
         }
@@ -4133,7 +4649,7 @@ pub fn span_ty(in tc: Tc, s0: u64, s1: u64) -> u32 {
         if i == 0 {
             return NONE32;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match tc.spans.try_get(i) {
             Option::Some(r) => {
                 if r.start == start && r.end == end {
@@ -4146,18 +4662,18 @@ pub fn span_ty(in tc: Tc, s0: u64, s1: u64) -> u32 {
 }
 
 // Replaces the type recorded last at `s0..s1`.
-pub fn retype_span(inout tc: Tc, s0: u64, s1: u64, ty: u32) {
+pub fn retype_span(inout tc.{spans, world}: Tc, s0: u64, s1: u64, ty: u32) {
     let (start, end) = tc.world.expr_key(s0, s1);
     let mut i = tc.spans.len();
     loop {
         if i == 0 {
             return;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match tc.spans.try_get(i) {
             Option::Some(r) => {
                 if r.start == start && r.end == end {
-                    let _ = tc.spans.try_set(i, SpanRow { start: start, end: end, ty: ty });
+                    let _ = tc.spans.try_set(i, SpanRow { start, end, ty });
                     return;
                 }
             },
@@ -4197,7 +4713,7 @@ fn tuple_has_int_lit(in tc: Tc, in a: Ast, eid: u64) -> bool {
                 return false;
             }
             for i in 0..ex.n {
-                let sub = u64_at(in a.xs, wrapping_add(ex.a, i));
+                let sub = u64_at(in a.xs, ex.a +% i);
                 if is_int_lit_expr(in tc, in a, sub) || tuple_has_int_lit(in tc, in a, sub) {
                     return true;
                 }
@@ -4226,7 +4742,7 @@ fn tuple_elem_lit(in tc: Tc, in a: Ast, eid: u64, i: u64) -> bool {
             if ex.kind != X_TUPLE || i >= ex.n {
                 return false;
             }
-            is_int_lit_expr(in tc, in a, u64_at(in a.xs, wrapping_add(ex.a, i)))
+            is_int_lit_expr(in tc, in a, u64_at(in a.xs, ex.a +% i))
         },
         Option::None => false,
     }
@@ -4236,14 +4752,25 @@ fn tuple_elem_lit(in tc: Tc, in a: Ast, eid: u64, i: u64) -> bool {
 // bound element's hinted kind, `Infer` elsewhere (`literal_annotation`), or
 // NONE32 when no element has a hint.
 fn tuple_pat_hint(inout tc: Tc, in a: Ast, pid: u64) -> u32 {
+    let mut elems = take_vector[u32](inout tc.types.work.ids);
+    let checked = tuple_pat_hint_with_buffers(inout tc, in a, pid, inout elems);
+    return_vector[u32](inout tc.types.work.ids, sink elems);
+    checked
+}
+
+fn tuple_pat_hint_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    pid: u64,
+    inout elems: ChunkSeq[u32]
+) -> u32 {
     let p = match a.pts.try_get(pid) {
         Option::Some(v) => v,
         Option::None => return NONE32,
     };
-    let mut elems = ChunkSeq::new[u32]();
     let mut hinted = false;
     for i in 0..p.n {
-        let sub = u64_at(in a.pxs, wrapping_add(p.b, i));
+        let sub = u64_at(in a.pxs, p.b +% i);
         let h = lit_hint(in tc, sub);
         if h != NONE32 {
             hinted = true;
@@ -4261,12 +4788,23 @@ fn tuple_pat_hint(inout tc: Tc, in a: Ast, pid: u64) -> u32 {
 
 // A hinted tuple type `hinted` for a value of type `vt`: its `Infer`
 // elements take the value's own (defaulted) element types.
-fn fill_tuple_hint(inout tc: Tc, hinted: u32, vt: u32) -> u32 {
+fn fill_tuple_hint(inout tc.{types}: Tc, hinted: u32, vt: u32) -> u32 {
+    let mut elems = take_vector[u32](inout tc.types.work.ids);
+    let checked = fill_tuple_hint_with_buffers(inout tc, hinted, vt, inout elems);
+    return_vector[u32](inout tc.types.work.ids, sink elems);
+    checked
+}
+
+fn fill_tuple_hint_with_buffers(
+    inout tc.{types}: Tc,
+    hinted: u32,
+    vt: u32,
+    inout elems: ChunkSeq[u32]
+) -> u32 {
     let dv = default_type(inout tc.types, vt);
     if tc.types.kind(dv) != TyKind::Tuple || tc.types.arity(dv) != tc.types.arity(hinted) {
         return hinted;
     }
-    let mut elems = ChunkSeq::new[u32]();
     for i in 0..tc.types.arity(hinted) {
         let h = tc.types.arg(hinted, i);
         if tc.types.kind(h) == TyKind::Infer {
@@ -4287,7 +4825,7 @@ fn open_tuple_bindings(inout tc: Tc, in a: Ast, pid: u64, val: u64) {
         Option::None => return,
     };
     for i in 0..p.n {
-        let sub = u64_at(in a.pxs, wrapping_add(p.b, i));
+        let sub = u64_at(in a.pxs, p.b +% i);
         let sp = match a.pts.try_get(sub) {
             Option::Some(v) => v,
             Option::None => continue,
@@ -4337,6 +4875,29 @@ fn join_tuple_arms(
     lead: u64,
     res: u32
 ) -> u32 {
+    let mut elems = take_vector[u32](inout tc.types.work.ids);
+    let checked = join_tuple_arms_with_buffers(
+        inout tc,
+        in a,
+        in bodies,
+        in tys,
+        lead,
+        res,
+        inout elems
+    );
+    return_vector[u32](inout tc.types.work.ids, sink elems);
+    checked
+}
+
+fn join_tuple_arms_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    in bodies: ChunkSeq[u64],
+    in tys: ChunkSeq[u32],
+    lead: u64,
+    res: u32,
+    inout elems: ChunkSeq[u32]
+) -> u32 {
     if tc.types.kind(res) != TyKind::Tuple {
         return res;
     }
@@ -4348,11 +4909,10 @@ fn join_tuple_arms(
     if lead_ex.n != n {
         return res;
     }
-    let mut elems = ChunkSeq::new[u32]();
     let mut changed = false;
     for j in 0..n {
         let mut el = tc.types.arg(res, j);
-        if is_int_lit_expr(in tc, in a, u64_at(in a.xs, wrapping_add(lead_ex.a, j))) {
+        if is_int_lit_expr(in tc, in a, u64_at(in a.xs, lead_ex.a +% j)) {
             for k in 0..bodies.len() {
                 let tk = u32_at(in tys, k);
                 if tc.types.kind(tk) != TyKind::Tuple || tc.types.arity(tk) != n {
@@ -4366,7 +4926,7 @@ fn join_tuple_arms(
                     continue;
                 }
                 let ek = tc.types.arg(tk, j);
-                if !is_int_lit_expr(in tc, in a, u64_at(in a.xs, wrapping_add(arm.a, j)))
+                if !is_int_lit_expr(in tc, in a, u64_at(in a.xs, arm.a +% j))
                     && is_int_ty(in tc, ek)
                 {
                     el = ek;
@@ -4387,6 +4947,20 @@ fn join_tuple_arms(
 // Rust's `join_types` of a branch `eid` (type `ty`) with `other`: each
 // integer literal of `eid` (through tuples) loses to `other`'s integer kind.
 fn lit_join(inout tc: Tc, in a: Ast, eid: u64, ty: u32, other: u32) -> u32 {
+    let mut elems = take_vector[u32](inout tc.types.work.ids);
+    let checked = lit_join_with_buffers(inout tc, in a, eid, ty, other, inout elems);
+    return_vector[u32](inout tc.types.work.ids, sink elems);
+    checked
+}
+
+fn lit_join_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    eid: u64,
+    ty: u32,
+    other: u32,
+    inout elems: ChunkSeq[u32]
+) -> u32 {
     if is_int_lit_expr(in tc, in a, eid) && is_int_ty(in tc, other) {
         return other;
     }
@@ -4423,7 +4997,7 @@ fn lit_join(inout tc: Tc, in a: Ast, eid: u64, ty: u32, other: u32) -> u32 {
         {
             return ty;
         }
-        let mut elems = ChunkSeq::new[u32]();
+        elems.clear();
         for i in 0..tc.types.arity(ty) {
             let t = tc.types.arg(then_ty, i);
             elems.push(
@@ -4444,10 +5018,9 @@ fn lit_join(inout tc: Tc, in a: Ast, eid: u64, ty: u32, other: u32) -> u32 {
     {
         return ty;
     }
-    let mut elems = ChunkSeq::new[u32]();
     elems.reserve(ex.n);
     for i in 0..ex.n {
-        let sub = u64_at(in a.xs, wrapping_add(ex.a, i));
+        let sub = u64_at(in a.xs, ex.a +% i);
         let ti = tc.types.arg(ty, i);
         let oi = tc.types.arg(other, i);
         elems.push(lit_join(inout tc, in a, sub, ti, oi));
@@ -4691,7 +5264,7 @@ fn check_math_call(inout tc: Tc, in a: Ast, e: Ex, callee: Ex, expected: u32) ->
 fn provides_failure(in tc: Tc, row_id: u32, name: u32, error: u32) -> bool {
     let row = tc.types.row(row_id);
     for i in 0..w(row.n) {
-        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        let effect = tc.types.effect_at(w(row.a) +% i);
         if effect.name == name
             && effect.n == 1
             && (tc.types.kind(error) == TyKind::Infer
@@ -4781,10 +5354,7 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let target = if expected == tc.infer_ty && error_context == tc.infer_ty {
         tc.infer_ty
     } else {
-        let mut args = ChunkSeq::new[u32]();
-        args.push(expected);
-        args.push(error_context);
-        tc.types.named(result, in args)
+        tc.types.named2(result, expected, error_context)
     };
     let operand = check_owned_expr(inout tc, in a, e.a, target);
     let name = tc.types.name(operand);
@@ -4803,10 +5373,8 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
             && ret_error != NONE32
             && (error == ret_error || tc.types.kind(error) == TyKind::Infer);
         if early || output != ok {
-            let mut args = ChunkSeq::new[u32]();
-            args.push(output);
-            args.push(if early { ret_error } else { error });
-            let concrete = tc.types.named(result, in args);
+            let error_ty = if early { ret_error } else { error };
+            let concrete = tc.types.named2(result, output, error_ty);
             constrain_literals(inout tc, in a, e.a, concrete);
             if operand != concrete && compatible(in tc.types, tc.world.k, concrete, operand) {
                 let _ = settle_join(inout tc, in a, e.a, concrete);
@@ -4832,7 +5400,7 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     }
 }
 
-fn certify_sugar_call(inout tc: Tc, id: u64) {
+fn certify_sugar_call(inout tc.{sugar_checked_calls}: Tc, id: u64) {
     if id < tc.sugar_checked_calls.len() {
         let _ = tc.sugar_checked_calls.try_set(id, true);
     }
@@ -4884,7 +5452,7 @@ fn check_generator_frame_field(
     if affine
         && ty != NONE32
         && tc.types.kind(ty) != TyKind::Infer
-        && mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Linear
+        && mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Linear
     {
         projection_fault(inout tc, a.ex(field), ProjectionError::AffineGeneratorOwner);
         return;
@@ -4908,11 +5476,10 @@ fn check_generator_frame_field(
         return;
     }
     for i in 0..function.param_count {
-        let param = a.param(wrapping_add(function.param_start, i));
+        let param = a.param(function.param_start +% i);
         if param.name == n32(value.a)
             && param.pass == TyPass::In
-            && mode_of(inout tc.types, in tc.names, in tc.world, param.ty, in bounds)
-                != TyMode::Copy
+            && mode_of(in tc.types, in tc.names, in tc.world, param.ty, in bounds) != TyMode::Copy
         {
             projection_fault(inout tc, value, ProjectionError::BorrowedGeneratorCapture);
             return;
@@ -4922,7 +5489,12 @@ fn check_generator_frame_field(
 
 // The clock is phantom in the runtime record. Compare the nominal
 // arguments after inference, before monomorphization can identify them.
-fn check_later(inout tc: Tc, expected: u32, actual: u32, at: Ex) {
+fn check_later(
+    inout tc.{projection_fault, infer_ty, names, never_ty, types, world.k}: Tc,
+    expected: u32,
+    actual: u32,
+    at: Ex
+) {
     if actual != expected
         && actual != tc.never_ty
         && actual != tc.infer_ty
@@ -4946,11 +5518,13 @@ pub fn check_owned_expr(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 
         check_later(inout tc, expected, ty, a.ex(id));
     }
     check_value_place(inout tc, in a, id, ty, true);
-    if a.projs.len() != 0 && tc.projection_fault.is_none() && id != NONE64 {
+    if id != NONE64 && tc.types.name(ty) == tc.world.k.region_seq {
+        check_sequence_unborrowed(inout tc, a.ex(id));
+    }
+    if !a.projs.is_empty() && tc.projection_fault.is_none() && id != NONE64 {
         let expr = a.ex(id);
         if (expr.kind == X_NAME || expr.kind == X_FIELD || expr.kind == X_INDEX)
-            && mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds_new())
-                != TyMode::Copy
+            && mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds_new()) != TyMode::Copy
         {
             check_projection_access(inout tc, in a, id, TyPass::Sink);
         }
@@ -4959,7 +5533,7 @@ pub fn check_owned_expr(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 
 }
 
 fn check_value_place(inout tc: Tc, in a: Ast, id: u64, ty: u32, owned: bool) {
-    if tc.sugar.policies.regions.len() == 0 || id == NONE64 {
+    if tc.sugar.policies.regions.is_empty() || id == NONE64 {
         return;
     }
     let e = a.ex(id);
@@ -4990,13 +5564,13 @@ fn check_value_place(inout tc: Tc, in a: Ast, id: u64, ty: u32, owned: bool) {
     }
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
-        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        let generic = a.generic(tc.sugar_generic_start +% i);
         if !generic.is_row {
             bounds.set(generic.name, generic.bound);
         }
     }
     let fault = if tc.types.kind(ty) != TyKind::Infer
-        && mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Copy
+        && mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Copy
     {
         captured_value_fault(in tc.sugar.policies, site, TyPass::In)
     } else {
@@ -5022,7 +5596,7 @@ fn borrowed_match_place(in tc: Tc, in a: Ast, id: u64) -> bool {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         match tc.env.try_get(i) {
             Option::Some(binding) => {
                 if binding.name == name {
@@ -5035,9 +5609,9 @@ fn borrowed_match_place(in tc: Tc, in a: Ast, id: u64) -> bool {
     false
 }
 
-fn update_fail(inout tc: Tc, kind: u64, expr: Ex) {
+fn update_fail(inout tc.{update_fault}: Tc, kind: u64, expr: Ex) {
     if tc.update_fault.is_none() {
-        tc.update_fault = Option::Some(UpdateFault { kind: kind, start: expr.s0, end: expr.s1 });
+        tc.update_fault = Option::Some(UpdateFault { kind, start: expr.s0, end: expr.s1 });
     }
 }
 
@@ -5056,7 +5630,12 @@ fn write_update_fault(problem: UpdateFault, inout output: ChunkSeq[u8]) {
     output.push(10);
 }
 
-fn update_field_type(inout tc: Tc, owner: u32, field: u32, goal: u32) -> u32 {
+fn update_field_type(
+    inout tc.{names, types, world, infer_ty}: Tc,
+    owner: u32,
+    field: u32,
+    goal: u32
+) -> u32 {
     let (adt, variant, vars) = ctor_info(inout tc, owner, goal);
     if adt == NONE32 {
         return tc.infer_ty;
@@ -5069,7 +5648,13 @@ fn update_field_type(inout tc: Tc, owner: u32, field: u32, goal: u32) -> u32 {
     substitute(inout tc.types, tc.world.field(w(index)).ty, in vars)
 }
 
-fn check_update_replacements(inout tc: Tc, in a: Ast, e: Ex, owner: u32, ty: u32) {
+fn check_update_replacements(
+    inout tc.{names, types, update_fault, world, sugar_generic_count, sugar_generic_start}: Tc,
+    in a: Ast,
+    e: Ex,
+    owner: u32,
+    ty: u32
+) {
     let (adt, vi, vars) = ctor_info(inout tc, owner, ty);
     if adt == NONE32 {
         update_fail(inout tc, UpdateError::Invalid, e);
@@ -5078,13 +5663,13 @@ fn check_update_replacements(inout tc: Tc, in a: Ast, e: Ex, owner: u32, ty: u32
     let variant = tc.world.variant(vi);
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
-        let g = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        let g = a.generic(tc.sugar_generic_start +% i);
         if !g.is_row {
             bounds.set(g.name, g.bound);
         }
     }
-    for i in 0..wrapping_sub(e.n, 1) {
-        let offset = wrapping_add(e.x, wrapping_mul(i, PATTERN_FIELD_WORDS));
+    for i in 0..(e.n -% 1) {
+        let offset = e.x +% (i *% PATTERN_FIELD_WORDS);
         let name = n32(a.x(offset));
         let index = tc.world.find_field(variant, name);
         if index == NONE32 {
@@ -5094,10 +5679,10 @@ fn check_update_replacements(inout tc: Tc, in a: Ast, e: Ex, owner: u32, ty: u32
         let field = tc.world.field(w(index));
         let field_type = substitute(inout tc.types, field.ty, in vars);
         if field.modality > TyMode::Linear
-            || mode_of(inout tc.types, in tc.names, in tc.world, field_type, in bounds)
+            || mode_of(in tc.types, in tc.names, in tc.world, field_type, in bounds)
                 == TyMode::Linear
         {
-            update_fail(inout tc, UpdateError::Linear, a.ex(a.x(wrapping_add(offset, 1))));
+            update_fail(inout tc, UpdateError::Linear, a.ex(a.x(offset +% 1)));
             return;
         }
     }
@@ -5117,7 +5702,7 @@ fn check_complement(inout tc: Tc, in a: Ast, e: Ex, expected: u32, require_bool:
         tc.unary_fault = Option::Some(UnaryFault {
             start: operand.s0,
             end: operand.s1,
-            require_bool: require_bool
+            require_bool
         });
     }
     if require_bool {
@@ -5139,10 +5724,10 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         return check_expr_value(inout tc, in a, eid, e, expected);
     }
     let mut projected: u64 = 0;
-    if a.projs.len() != 0 {
+    if !a.projs.is_empty() {
         for ai in 0..e.n {
             if call_arg_projection_range(call_arg_mode(in a, e, ai)).is_some() {
-                projected = wrapping_add(projected, 1);
+                projected = projected +% 1;
             }
         }
     }
@@ -5164,13 +5749,7 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         && generator_cursor(in tc.names, in tc.world, tc.types.name(ty))
     {
         let bounds = stream_mode_bounds(in tc, in a);
-        if !generator_arguments_match_bounds(
-            inout tc.types,
-            in tc.names,
-            in tc.world,
-            ty,
-            in bounds
-        ) {
+        if !generator_arguments_match_bounds(in tc.types, in tc.names, in tc.world, ty, in bounds) {
             note_callable_fault(inout tc, e);
         }
     }
@@ -5221,6 +5800,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         if tc.names.spells(nm, in OUT_STORAGE.as_bytes()) {
             expected
         } else if lv != NONE32 {
+            if tc.region_closure && tc.region_active {
+                observe_sequence_capture(inout tc, lv);
+            }
             let pid = open_pid(in tc, nm);
             let goal = is_int_ty(in tc, expected);
             if tc.lit_probe && pid != NONE64 && is_int_ty(in tc, lv) {
@@ -5254,11 +5836,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             }
         }
     } else if e.kind == X_TUPLE {
-        let mut elems = ChunkSeq::new[u32]();
+        let mut elems = take_vector[u32](inout tc.types.work.ids);
         elems.reserve(e.n);
         let dt = default_type(inout tc.types, expected);
         for i in 0..e.n {
-            let sub = u64_at(in a.xs, wrapping_add(e.a, i));
+            let sub = u64_at(in a.xs, e.a +% i);
             // Rust's goal for an element: the expected element type only
             // when it is a float or a tuple; integer literals settle later
             // (`constrain_literals`).
@@ -5287,7 +5869,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             };
             elems.push(check_owned_expr(inout tc, in a, sub, exp_i));
         }
-        tc.types.tuple(in elems)
+        let tuple = tc.types.tuple(in elems);
+        return_vector[u32](inout tc.types.work.ids, sink elems);
+        tuple
     } else if e.kind == X_STRUCT {
         let nm = n32(e.a);
         let dt = default_type(inout tc.types, expected);
@@ -5295,11 +5879,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let generator = adt != NONE32 && generator_cursor(in tc.names, in tc.world, nm);
         let affine_generator = generator && tc.world.adt(adt).mode == TyMode::Affine;
         let mut vars = initial;
-        let mut generics = ChunkSeq::new[u32]();
+        let mut generics = take_vector[u32](inout tc.types.work.ids);
         if adt != NONE32 {
             let record = tc.world.adt(adt);
             for gi in 0..w(record.gn) {
-                let name = tc.world.generic(wrapping_add(w(record.ga), gi)).name;
+                let name = tc.world.generic(w(record.ga) +% gi).name;
                 generics.push(name);
                 if vars.get(name) == NONE32 {
                     vars.set(name, tc.infer_ty);
@@ -5307,8 +5891,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             }
         }
         for i in 0..e.n {
-            let fnm = n32(u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(i, 2))));
-            let sub = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
+            let fnm = n32(u64_at(in a.xs, e.b +% (i *% 2)));
+            let sub = u64_at(in a.xs, e.b +% ((i *% 2) +% 1));
             if tc.names.spells(fnm, in STRUCT_BASE.as_bytes()) {
                 update_fail(inout tc, UpdateError::Invalid, e);
             }
@@ -5317,7 +5901,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if adt != NONE32 {
                 let v = tc.world.variant(vi);
                 for fj in 0..w(v.fc) {
-                    let f = tc.world.field(wrapping_add(w(v.fa), fj));
+                    let f = tc.world.field(w(v.fa) +% fj);
                     if f.name == fnm {
                         declared = f.ty;
                         fty = substitute(inout tc.types, f.ty, in vars);
@@ -5329,11 +5913,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if generator {
                 check_generator_frame_field(inout tc, in a, eid, sub, fty, affine_generator);
             }
-            if declared != NONE32 && generics.len() != 0 {
+            if declared != NONE32 && !generics.is_empty() {
                 infer(inout tc.types, tc.world.k, declared, actual, in generics, inout vars);
             }
         }
-        if generics.len() != 0 {
+        let constructed = if !generics.is_empty() {
             tc.scratch1.clear();
             for gi in 0..generics.len() {
                 tc.scratch1.push(vars.get(u32_at(in generics, gi)));
@@ -5348,29 +5932,29 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             tc.types.named0(tc.world.adt(adt).name)
         } else {
             tc.types.named0(nm)
-        }
+        };
+        return_vector[u32](inout tc.types.work.ids, sink generics);
+        constructed
     } else if e.kind == X_FIELD {
         if e.c != 0 && tc.passing_mode_fault.is_none() {
             tc.passing_mode_fault = Option::Some((e, PassingFault::Receiver));
         }
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         if tc.projection_fault.is_none() {
-            let mut fields = ChunkSeq::new[u32]();
-            if sequence_place(in a, e.a, false, inout fields) == NONE32 {
+            let mut fields = take_vector[u32](inout tc.types.work.ids);
+            let root = sequence_place(in a, e.a, false, inout fields);
+            return_vector[u32](inout tc.types.work.ids, sink fields);
+            if root == NONE32 {
                 let bounds = stream_mode_bounds(in tc, in a);
-                if mode_of(inout tc.types, in tc.names, in tc.world, bt, in bounds)
-                    == TyMode::Linear
-                {
+                if mode_of(in tc.types, in tc.names, in tc.world, bt, in bounds) == TyMode::Linear {
                     projection_fault(inout tc, e, ProjectionError::LinearTemporary);
                 }
             }
         }
-        let ft = field_step(inout tc.types, inout tc.names, in tc.world, bt, n32(e.b), false);
+        let ft = field_step(inout tc.types, in tc.names, in tc.world, bt, n32(e.b), false);
         if ft == NONE32 && tc.names.spells(n32(e.b), in REPR_FIELD.as_bytes()) {
             let private = tc.names.intern(in PRIVATE_REPR_FIELD.as_bytes());
-            if field_step(inout tc.types, inout tc.names, in tc.world, bt, private, false)
-                != NONE32
-            {
+            if field_step(inout tc.types, in tc.names, in tc.world, bt, private, false) != NONE32 {
                 projection_fault(inout tc, e, ProjectionError::PrivateRepresentation);
             }
         }
@@ -5379,7 +5963,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         // A sequence or slice element index is a `u64` (`seq_index`).
         let seq_base = tc.types.kind(bt) == TyKind::Named
-            && (tc.types.name(bt) == tc.world.k.chunk_seq || tc.types.name(bt) == tc.world.k.slice);
+            && (tc.types.name(bt) == tc.world.k.chunk_seq
+                || tc.types.name(bt) == tc.world.k.region_seq
+                || tc.types.name(bt) == tc.world.k.slice);
         let index = a.ex(e.b);
         let range = index.kind == X_RANGE;
         let is_rng = range || (index.kind == X_BINARY && is_op(in tc, n32(index.a), in ".."));
@@ -5406,9 +5992,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         }
         if is_rng && tc.types.arity(bt) > 0 {
             let sl_nm = tc.names.intern(in "Slice".as_bytes());
-            named1(inout tc, sl_nm, tc.types.arg(bt, 0))
+            named1(inout tc, sl_nm, sequence_payload(in tc, bt))
         } else if tc.types.arity(bt) > 0 {
-            tc.types.arg(bt, 0)
+            sequence_payload(in tc, bt)
         } else if is_rng && text_base {
             tc.str_ty
         } else {
@@ -5543,11 +6129,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     } else if e.kind == X_BLOCK {
         push_scope(inout tc);
         let update = e.c != 0;
-        let owner = if update {
-            n32(wrapping_sub(e.c, 1))
-        } else {
-            NONE32
-        };
+        let owner = if update { n32(e.c -% 1) } else { NONE32 };
         // The base supplies the field types. Check it once here, before
         // using those types, and keep its original position in the block.
         let update_goal = if update
@@ -5581,11 +6163,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 break;
             }
             let (is_let, pt, val) = block_statement(in a, e, i);
-            let base = update && wrapping_add(i, 1) == e.n;
+            let base = update && (i +% 1) == e.n;
             let mut exp = if base {
                 update_goal
             } else if update {
-                let field = n32(a.x(wrapping_add(e.x, wrapping_mul(i, PATTERN_FIELD_WORDS))));
+                let field = n32(a.x(e.x +% (i *% PATTERN_FIELD_WORDS)));
                 update_field_type(inout tc, owner, field, update_ty)
             } else {
                 tc.infer_ty
@@ -5597,7 +6179,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 match a.pts.try_get(pt) {
                     Option::Some(pv) => {
                         if pv.kind != Pat::Literal && pv.kind != Pat::Constructor && pv.c > 0 {
-                            let ann = n32(wrapping_sub(pv.c, 1));
+                            let ann = n32(pv.c -% 1);
                             if tc.types.kind(ann) != TyKind::Infer {
                                 exp = region_annotation(inout tc, ann);
                                 annotated = true;
@@ -5686,6 +6268,34 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
             }
             if is_let != 0 {
+                if annotated && tc.region_active && tc.types.kind(exp) == TyKind::Fn {
+                    check_region_erasure(inout tc, exp, vt, a.ex(val));
+                }
+                if annotated
+                    && tc.region_active
+                    && (tc.types.name(exp) == tc.world.k.region_seq
+                        || tc.types.name(vt) == tc.world.k.region_seq)
+                    && tc.types.kind(exp) != TyKind::Infer
+                    && tc.types.kind(vt) != TyKind::Infer
+                {
+                    check_region_call_argument(inout tc, exp, vt, a.ex(val));
+                    if tc.region_fault.is_none()
+                        && (tc.types.name(exp) != tc.types.name(vt)
+                            || !compatible(
+                                in tc.types,
+                                tc.world.k,
+                                sequence_payload(in tc, exp),
+                                sequence_payload(in tc, vt)
+                            ))
+                    {
+                        note_region_form(
+                            inout tc,
+                            RegionProblem::EffectEscapesHandler,
+                            0,
+                            a.ex(val)
+                        );
+                    }
+                }
                 if annotated
                     && is_int_ty(in tc, exp)
                     && is_int_ty(in tc, vt)
@@ -5725,7 +6335,21 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         exp
                     }
                 };
+                let view = if tc.region_active && tc.types.name(bound) == tc.world.k.slice {
+                    view_origin(in tc, in a, a.ex(val))
+                } else {
+                    NONE64
+                };
+                let before = tc.env.len();
                 bind_irrefutable_pat(inout tc, in a, pt, bound);
+                if tc.region_active && a.pt(pt).kind == Pat::Bind {
+                    let frozen = tc.types.name(bound) == tc.world.k.region_seq
+                        && a.pt(pt).b != PT_MUTABLE;
+                    if let Option::Some(binding) = tc.env.try_get_mut(before) {
+                        binding.frozen_sequence = frozen;
+                        binding.view_owner = view;
+                    }
+                }
                 if tuple_pat && !annotated {
                     open_tuple_bindings(inout tc, in a, pt, val);
                 }
@@ -5808,7 +6432,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         tc.sequence_match_subject = e.a;
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
         tc.sequence_match_subject = previous_subject;
-        if tc.sugar.policies.regions.len() != 0 {
+        if !tc.sugar.policies.regions.is_empty() {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
         }
@@ -5822,8 +6446,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         // Whether `res` is a literal arm's, which a typed arm overrides.
         let mut res_lit = false;
         // Each arm's body and type, and the arm `res` came from.
-        let mut bodies = ChunkSeq::new[u64]();
-        let mut tys = ChunkSeq::new[u32]();
+        let mut bodies = take_vector[u64](inout tc.types.work.words);
+        let mut tys = take_vector[u32](inout tc.types.work.ids);
         let mut res_arm: u64 = NONE64;
         let mut bindings = ChunkSeq::new[Binding]();
         for i in 0..e.n {
@@ -5834,7 +6458,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             bind_pat(inout tc, in a, pt, vt);
             if !a.first_match_row(e, i) {
                 if tc.or_pattern_fault.is_none()
-                    && !match_bindings_agree(in tc, base, in bindings)
+                    && !match_bindings_agree(in tc, base, in bindings.as_slice())
                 {
                     let pattern = a.pt(pt);
                     tc.or_pattern_fault = Option::Some(OrPatternFault {
@@ -5847,7 +6471,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 continue;
             }
             bindings.clear();
-            if wrapping_add(i, 1) < e.n && a.match_body(e, wrapping_add(i, 1)) == body {
+            if (i +% 1) < e.n && a.match_body(e, i +% 1) == body {
                 for j in base..tc.env.len() {
                     if let Option::Some(binding) = tc.env.try_get(j) {
                         bindings.push(binding);
@@ -5881,11 +6505,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if res == tc.never_ty || (tc.types.kind(res) == TyKind::Infer && bt != tc.never_ty) {
                 res = bt;
                 res_lit = body_lit;
-                res_arm = wrapping_sub(bodies.len(), 1);
+                res_arm = bodies.len() -% 1;
             } else if res_lit && !body_lit && is_int_ty(in tc, bt) {
                 res = bt;
                 res_lit = false;
-                res_arm = wrapping_sub(bodies.len(), 1);
+                res_arm = bodies.len() -% 1;
             } else {
                 res = join_named_arms(inout tc, res, bt);
             }
@@ -5900,6 +6524,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         for i in 0..bodies.len() {
             constrain_literals(inout tc, in a, u64_at(in bodies, i), res);
         }
+        return_vector[u64](inout tc.types.work.words, sink bodies);
+        return_vector[u32](inout tc.types.work.ids, sink tys);
         res
     } else if e.kind == X_LOOP {
         let outer_goal = tc.loop_goal;
@@ -5923,7 +6549,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         } else if tc.types.kind(expected) == TyKind::Infer && value != NONE32 {
             // `let ordered = loop { .. break true; .. }` is a `bool`; each
             // literal `break` value takes the joined type (`loop_body`).
-            let mut values = ChunkSeq::new[u64]();
+            let mut values = take_vector[u64](inout tc.types.work.words);
             loop_break_values(in a, e.a, inout values);
             for i in 0..values.len() {
                 constrain_literals(inout tc, in a, u64_at(in values, i), value);
@@ -5942,6 +6568,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     }
                 }
             }
+            return_vector[u64](inout tc.types.work.words, sink values);
             value
         } else {
             expected
@@ -5974,8 +6601,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         // Over a fixed array (a tuple), a `ChunkSeq` or a `Slice`, the
         // pattern binds an element (#2703).
         let sequence = tc.types.kind(it) == TyKind::Named
-            && tc.types.arity(it) == 1
-            && (tc.types.name(it) == tc.world.k.chunk_seq || tc.types.name(it) == tc.world.k.slice);
+            && ((tc.types.arity(it) == 1
+                && (tc.types.name(it) == tc.world.k.chunk_seq
+                    || tc.types.name(it) == tc.world.k.slice))
+                || (tc.types.name(it) == tc.world.k.region_seq && tc.types.arity(it) == 2));
         let elem = if e.x == INVALID_STREAM_DISPATCH {
             note_callable_fault(inout tc, e);
             it
@@ -5984,7 +6613,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         } else if !has_stream_dispatch(e)
             && ((tc.types.kind(it) == TyKind::Tuple && tc.types.arity(it) > 0) || sequence)
         {
-            default_type(inout tc.types, tc.types.arg(it, 0))
+            default_type(inout tc.types, sequence_payload(in tc, it))
         } else {
             match checked_owned_stream(inout tc, in a, e, it) {
                 Option::Some(stream) => {
@@ -6133,16 +6762,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 tc.sugar_handler_row = outer_handler_row;
                 tc.region_aliases = outer_region_aliases;
                 if region != NONE32 && tc.region_closure {
-                    tc.region_observed = observed_region_row(inout tc, 0, wrapping_add(region, 1));
+                    tc.region_observed = observed_region_row(inout tc, 0, region +% 1);
                 }
                 if region != NONE32
                     && tc.region_fault.is_none()
                     && region_block(in tc.names, in a, h, a.clause(h.return_clause))
-                    && type_contains_capability(in tc.types, bt, wrapping_add(region, 1))
+                    && type_contains_capability(in tc.types, bt, region +% 1)
                 {
                     tc.region_fault = Option::Some(RegionFault {
                         problem: RegionProblem::RegionEscapesBlock,
-                        name: wrapping_sub(h.label, 1),
+                        name: h.label -% 1,
                         ty: region_result_display_type(inout tc.types, in a, h.body, bt),
                         mode: TyMode::Copy,
                         start: e.s0,
@@ -6174,12 +6803,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 let mut infer_output = !tc.rust_literals && unresolved(in tc.types, rt);
                 let mut joined = rt;
                 for oi in 0..h.op_count {
-                    match a.cls.try_get(wrapping_add(h.return_clause, wrapping_add(oi, 1))) {
+                    match a.cls.try_get(h.return_clause +% (oi +% 1)) {
                         Option::Some(oc) => {
                             push_scope(inout tc);
                             let mut params = ChunkSeq::new[u32]();
                             for oi in 0.. effect.op_count {
-                                let op = a.eop(wrapping_add(effect.op_start, oi));
+                                let op = a.eop(effect.op_start +% oi);
                                 if op.name == oc.name {
                                     params = handler_parameters(
                                         in a,
@@ -6197,8 +6826,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 if oc.pattern_count == 0 || oc.pattern_count != params.len() {
                                     infer_output = false;
                                 } else {
-                                    let last = wrapping_sub(oc.pattern_count, 1);
-                                    let id = u64_at(in a.xs, wrapping_add(oc.pattern_start, last));
+                                    let last = oc.pattern_count -% 1;
+                                    let id = u64_at(in a.xs, oc.pattern_start +% last);
                                     infer_output = a.pt(id).kind == Pat::Wild;
                                 }
                             }
@@ -6207,7 +6836,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 bind_irrefutable_pat(
                                     inout tc,
                                     in a,
-                                    u64_at(in a.xs, wrapping_add(oc.pattern_start, pi)),
+                                    u64_at(in a.xs, oc.pattern_start +% pi),
                                     pty
                                 );
                             }
@@ -6235,19 +6864,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 // checking the final type for escaping capabilities.
                 if infer_output && joined != rt && !unresolved(in tc.types, joined) {
                     rt = joined;
-                    for index in 0..wrapping_add(h.op_count, 1) {
-                        if let Option::Some(clause) = a.cls
-                            .try_get(wrapping_add(h.return_clause, index))
-                        {
+                    for index in 0..(h.op_count +% 1) {
+                        if let Option::Some(clause) = a.cls.try_get(h.return_clause +% index) {
                             constrain_literals(inout tc, in a, clause.body, rt);
                         }
                     }
                 }
-                if tc.tr.capability_sources.len() != 0 && tc.region_fault.is_none() {
+                if !tc.tr.capability_sources.is_empty() && tc.region_fault.is_none() {
                     let cap = region_identity_lookup(in tc.names, e.s0);
-                    if cap != NONE32
-                        && type_contains_capability(in tc.types, rt, wrapping_add(cap, 1))
-                    {
+                    if cap != NONE32 && type_contains_capability(in tc.types, rt, cap +% 1) {
                         note_region_form(
                             inout tc,
                             RegionProblem::EffectEscapesHandler,
@@ -6284,7 +6909,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             Option::None => {},
                         }
                     }
-                    if tc.sugar.policies.regions.len() != 0 {
+                    if !tc.sugar.policies.regions.is_empty() {
                         let callable = lookup_var(in tc, cname);
                         if callable != NONE32
                             && tc.types.kind(callable) == TyKind::Fn
@@ -6312,8 +6937,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 tc.infer_ty
                             );
                             let mut rest = e;
-                            rest.b = wrapping_add(e.b, CALL_ARG_WORDS);
-                            rest.n = wrapping_sub(e.n, 1);
+                            rest.b = e.b +% CALL_ARG_WORDS;
+                            rest.n = e.n -% 1;
                             match trait_call(inout tc, in a, tq, tm, recv, rest, ce, expected) {
                                 Option::Some(rt) => return rt,
                                 Option::None => {},
@@ -6418,11 +7043,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 certify_sugar_call(inout tc, eid);
                             }
                             let mut vars = vars0;
-                            let mut gnames = ChunkSeq::new[u32]();
+                            let mut gnames = take_vector[u32](inout tc.types.work.ids);
                             if adt != NONE32 {
                                 let ad = tc.world.adt(adt);
                                 for gi in 0..w(ad.gn) {
-                                    let gn = tc.world.generic(wrapping_add(w(ad.ga), gi));
+                                    let gn = tc.world.generic(w(ad.ga) +% gi);
                                     gnames.push(gn.name);
                                     if gi < e.m {
                                         let ta = call_type_argument(inout tc, in a, e, gi);
@@ -6496,15 +7121,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     if adt != NONE32 {
                                         let v = tc.world.variant(vi);
                                         if ai < w(v.fc) {
-                                            let f = tc.world.field(wrapping_add(w(v.fa), ai));
+                                            let f = tc.world.field(w(v.fa) +% ai);
                                             fty_raw = f.ty;
                                             pt = substitute(inout tc.types, f.ty, in vars);
                                         }
                                     }
-                                    let raw_pass = a.x(wrapping_add(
-                                        e.b,
-                                        wrapping_mul(ai, CALL_ARG_WORDS)
-                                    ));
+                                    let raw_pass = a.x(e.b +% (ai *% CALL_ARG_WORDS));
                                     if wrapping_u8(raw_pass) == TyPass::Inout {
                                         check_projection_access(inout tc, in a, av, TyPass::Inout);
                                     }
@@ -6624,6 +7246,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     Option::None => expected,
                                 }
                             };
+                            return_vector[u32](inout tc.types.work.ids, sink gnames);
                             if tc.tr.active && is_op(in tc, cname, in "Box::new") {
                                 record_box_coercion(inout tc, rty, arg0_ty, e);
                             }
@@ -6664,10 +7287,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         && tc.types.arity(bt) == 1
                         && is_op(in tc, mname, in "try_get")
                     {
-                        let item = tc.types.arg(bt, 0);
+                        let item = sequence_payload(in tc, bt);
                         let bounds = stream_mode_bounds(in tc, in a);
                         if tc.types.kind(item) != TyKind::Infer
-                            && mode_of(inout tc.types, in tc.names, in tc.world, item, in bounds)
+                            && mode_of(in tc.types, in tc.names, in tc.world, item, in bounds)
                                 != TyMode::Copy
                         {
                             projection_fault(inout tc, e, ProjectionError::SequenceCopy);
@@ -6712,20 +7335,41 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     Option::None => {},
                                 }
                             }
+                            let regional = tc.region_active
+                                && tc.types.row(tc.region_aliases).n != 0;
                             if sugar_applies(inout tc, e)
                                 || has_codegen_policy_at(in tc.sugar, e.s0)
+                                || regional
                             {
                                 let callable = field_step(
                                     inout tc.types,
-                                    inout tc.names,
+                                    in tc.names,
                                     in tc.world,
                                     bt,
                                     mname,
                                     false
                                 );
                                 if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
-                                    certify_sugar_call(inout tc, eid);
-                                    return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                                    if sugar_applies(inout tc, e)
+                                        || has_codegen_policy_at(in tc.sugar, e.s0)
+                                    {
+                                        certify_sugar_call(inout tc, eid);
+                                        return check_sugar_value_call(
+                                            inout tc,
+                                            in a,
+                                            callable,
+                                            e,
+                                            ce
+                                        );
+                                    }
+                                    if has_region(in tc.types, tc.world.k, callable) {
+                                        observe_region_call(
+                                            inout tc,
+                                            tc.types.node(callable).r2,
+                                            true
+                                        );
+                                        return check_value_call(inout tc, in a, callable, e, false);
+                                    }
                                 }
                             }
                             if e.n == ARRAY_SET_ARGS
@@ -6745,11 +7389,87 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             if is_op(in tc, mname, in "len") && array_element(in tc, bt) != NONE32 {
                                 check_receiver_mode(inout tc, ce, TyPass::In);
                             }
-                            let chunk = tname == tc.world.k.chunk_seq;
+                            let regional = tname == tc.world.k.region_seq;
+                            if regional {
+                                let read = is_op(in tc, mname, in "get")
+                                    || is_op(in tc, mname, in "try_get")
+                                    || is_op(in tc, mname, in "len")
+                                    || is_op(in tc, mname, in SEQUENCE_IS_EMPTY)
+                                    || is_op(in tc, mname, in "as_slice")
+                                    || is_op(in tc, mname, in CHECKED_INDEX);
+                                if !read {
+                                    check_sequence_write(inout tc, a.ex(ce.a));
+                                }
+                                match region_sequence_arity(in tc.names, mname) {
+                                    Option::Some(want) => {
+                                        if want != e.n {
+                                            note_region_form(
+                                                inout tc,
+                                                RegionProblem::RegionWrongOperationArity(want, e.n),
+                                                mname,
+                                                e
+                                            );
+                                        }
+                                    },
+                                    Option::None => note_region_form(
+                                        inout tc,
+                                        RegionProblem::RegionUnknownOperation,
+                                        mname,
+                                        e
+                                    ),
+                                }
+                            }
+                            if regional && tc.region_closure {
+                                let label = box_label(in tc.types, tc.world.k, bt);
+                                tc.region_observed = observed_region_row(inout tc, label, 0);
+                            }
+                            let chunk = tname == tc.world.k.chunk_seq || regional;
                             for ai in 0..e.n {
                                 let av = call_arg_expr(in a, e, ai);
+                                if regional
+                                    && (is_op(in tc, mname, in "extend")
+                                        || is_op(in tc, mname, in EXTEND_FROM_SLICE))
+                                {
+                                    check_region_extension(inout tc, in a, ce.a, av);
+                                }
                                 let pt = seq_arg_goal(inout tc, bt, mname, ai, e.n);
                                 let at = check_expr(inout tc, in a, av, pt);
+                                if regional
+                                    && (is_op(in tc, mname, in "extend")
+                                        || is_op(in tc, mname, in EXTEND_FROM_SLICE))
+                                {
+                                    let source = tc.types.name(at);
+                                    if tc.passing_mode_fault.is_none()
+                                        && ((source != tc.world.k.slice
+                                            && source != tc.world.k.chunk_seq
+                                            && source != tc.world.k.region_seq)
+                                            || !compatible(
+                                                in tc.types,
+                                                tc.world.k,
+                                                sequence_payload(in tc, bt),
+                                                sequence_payload(in tc, at)
+                                            ))
+                                    {
+                                        tc.passing_mode_fault = Option::Some(
+                                            (a.ex(av), PassingFault::InvariantArgument)
+                                        );
+                                    }
+                                }
+                                if regional
+                                    && pt != tc.infer_ty
+                                    && tc.region_fault.is_none()
+                                    && !compatible(in tc.types, tc.world.k, pt, at)
+                                {
+                                    let site = a.ex(av);
+                                    tc.region_fault = Option::Some(RegionFault {
+                                        problem: RegionProblem::RegionSetPayloadMismatch(pt),
+                                        name: mname,
+                                        ty: at,
+                                        mode: TyMode::Copy,
+                                        start: site.s0,
+                                        stop: site.s1
+                                    });
+                                }
                                 if chunk || tname == tc.world.k.slice {
                                     if let Option::Some(pass) = seq_element_pass(
                                         in tc.names,
@@ -6762,7 +7482,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 }
                             }
                             let seq_result = seq_method_result(inout tc, bt, mname);
-                            let rty = if seq_result != NONE32 {
+                            let rty = if regional && is_op(in tc, mname, in TRY_RESERVE_EXACT) {
+                                tc.bool_ty
+                            } else if regional && is_op(in tc, mname, in RESERVE_EXACT) {
+                                tc.unit_ty
+                            } else if seq_result != NONE32 {
                                 seq_result
                             } else if is_op(in tc, mname, in "len") {
                                 tc.u64_ty
@@ -6776,6 +7500,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             } else if is_op(in tc, mname, in "push")
                                 || is_op(in tc, mname, in "clear")
                                 || is_op(in tc, mname, in "extend")
+                                || (regional && is_op(in tc, mname, in EXTEND_FROM_SLICE))
                                 || is_op(in tc, mname, in "resize")
                                 || is_op(in tc, mname, in "truncate")
                                 || is_op(in tc, mname, in "reserve")
@@ -6798,14 +7523,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 || is_op(in tc, mname, in "sub_slice"))
                                 && tc.types.arity(bt) > 0
                             {
-                                let a0 = tc.types.arg(bt, 0);
+                                let a0 = sequence_payload(in tc, bt);
                                 let sl_nm = tc.names.intern(in "Slice".as_bytes());
                                 named1(inout tc, sl_nm, a0)
                             } else if (is_op(in tc, mname, in "get_or")
                                 || is_op(in tc, mname, in REPLACE_OPERATION))
                                 && tc.types.arity(bt) > 0
                             {
-                                tc.types.arg(bt, 0)
+                                sequence_payload(in tc, bt)
                             } else if is_op(in tc, mname, in "byte_at") {
                                 tc.types.named0(tc.world.k.u8_)
                             } else if is_op(in tc, mname, in "cmp")
@@ -6818,11 +7543,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 let opt_nm = tc.names.intern(in "Option".as_bytes());
                                 named1(inout tc, opt_nm, u8t)
                             } else if is_op(in tc, mname, in "get")
-                                && (tname == tc.world.k.chunk_seq || tname == tc.world.k.slice)
+                                && (chunk || tname == tc.world.k.slice)
                                 && tc.types.arity(bt) > 0
                             {
                                 // A sequence or slice element (`SeqOp::Get`).
-                                tc.types.arg(bt, 0)
+                                sequence_payload(in tc, bt)
                             } else if (is_op(in tc, mname, in "try_get")
                                 || is_op(in tc, mname, in "try_get_mut")
                                 || is_op(in tc, mname, in "get")
@@ -6830,7 +7555,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 || is_op(in tc, mname, in "last"))
                                 && tc.types.arity(bt) > 0
                             {
-                                let a0 = tc.types.arg(bt, 0);
+                                let a0 = sequence_payload(in tc, bt);
                                 let opt_nm = tc.names.intern(in "Option".as_bytes());
                                 named1(inout tc, opt_nm, a0)
                             } else if is_op(in tc, mname, in "try_read_u64_le")
@@ -6873,6 +7598,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         },
                     }
                 } else if ce.kind == X_INDEX
+                    || (tc.region_active && tc.types.row(tc.region_aliases).n != 0)
                     || sugar_applies(inout tc, e)
                     || has_codegen_policy_at(in tc.sugar, e.s0)
                 {
@@ -6896,7 +7622,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             Option::None => {},
         }
         for ai in 0..e.n {
-            let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
+            let av = u64_at(in a.xs, e.b +% ((ai *% 2) +% 1));
             let _at = check_expr(inout tc, in a, av, tc.infer_ty);
         }
         if has_codegen_policy_at(in tc.sugar, e.s0) {
@@ -6956,68 +7682,8 @@ fn writes_over_its_tuple(in a: Ast, e: Ex) -> bool {
     }
 }
 
-fn span_lt(in a: SpanRow, in b: SpanRow) -> bool {
-    a.start < b.start || (a.start == b.start && a.end < b.end)
-}
-
-fn span_swap(inout s: Slice[SpanRow], i: u64, j: u64) eff [Fail[RuntimeError]] {
-    let a = s[i];
-    let b = s[j];
-    let _ok1 = s.try_set(i, b);
-    let _ok2 = s.try_set(j, a);
-}
-
-fn span_sift(inout s: Slice[SpanRow], start: u64, end: u64) eff [Fail[RuntimeError]] {
-    let mut root = start;
-    loop {
-        let left = wrapping_add(wrapping_mul(root, 2), 1);
-        if left >= end {
-            break;
-        }
-        let mut child = left;
-        let right = wrapping_add(left, 1);
-        if right < end && span_lt(in s[left], in s[right]) {
-            child = right;
-        }
-        if !span_lt(in s[root], in s[child]) {
-            break;
-        }
-        span_swap(inout s, root, child);
-        root = child;
-    }
-}
-
-fn sort_spans_slice(inout s: Slice[SpanRow]) eff [Fail[RuntimeError]] {
-    let n = s.len();
-    if n <= 1 {
-        return;
-    }
-    let mut start = n / 2;
-    loop {
-        if start == 0 {
-            break;
-        }
-        start = wrapping_sub(start, 1);
-        span_sift(inout s, start, n);
-    }
-    let mut end = n;
-    loop {
-        if end <= 1 {
-            break;
-        }
-        end = wrapping_sub(end, 1);
-        span_swap(inout s, 0, end);
-        span_sift(inout s, 0, end);
-    }
-}
-
 pub fn sort_spans(inout spans: ChunkSeq[SpanRow]) {
-    handle Fail[RuntimeError] in {
-        sort_spans_slice(inout spans.as_slice_mut());
-    } with {
-        return _v => {},
-        raise(_e, _k) => {},
-    };
+    @vesper/check-data::world::sort_span_rows(inout spans);
 }
 
 fn call_lt(in a: CallRow, in b: CallRow) -> bool {
@@ -7034,12 +7700,12 @@ fn call_swap(inout s: Slice[CallRow], i: u64, j: u64) eff [Fail[RuntimeError]] {
 fn call_sift(inout s: Slice[CallRow], start: u64, end: u64) eff [Fail[RuntimeError]] {
     let mut root = start;
     loop {
-        let left = wrapping_add(wrapping_mul(root, 2), 1);
+        let left = (root *% 2) +% 1;
         if left >= end {
             break;
         }
         let mut child = left;
-        let right = wrapping_add(left, 1);
+        let right = left +% 1;
         if right < end && call_lt(in s[left], in s[right]) {
             child = right;
         }
@@ -7061,7 +7727,7 @@ fn sort_calls_slice(inout s: Slice[CallRow]) eff [Fail[RuntimeError]] {
         if start == 0 {
             break;
         }
-        start = wrapping_sub(start, 1);
+        start = start -% 1;
         call_sift(inout s, start, n);
     }
     let mut end = n;
@@ -7069,7 +7735,7 @@ fn sort_calls_slice(inout s: Slice[CallRow]) eff [Fail[RuntimeError]] {
         if end <= 1 {
             break;
         }
-        end = wrapping_sub(end, 1);
+        end = end -% 1;
         call_swap(inout s, 0, end);
         call_sift(inout s, 0, end);
     }
@@ -7110,12 +7776,6 @@ fn check_fixed_constant_initializer(inout tc: Tc, in a: Ast, f: FnR, actual: u32
 copy struct ConstantEdge {
     target: u64,
     span: (u64, u64),
-}
-
-copy struct ConstantFrame {
-    function: u64,
-    next: u64,
-    end: u64,
 }
 
 enum ConstantState: _ {
@@ -7173,9 +7833,9 @@ fn invalid_constant_expr(
     if e.kind == X_BLOCK {
         let mark = bindings.len();
         for i in 0..e.n {
-            let at = wrapping_add(e.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
-            let value = a.x(wrapping_add(at, BLOCK_STATEMENT_VALUE_OFFSET));
-            let pat = a.pt(a.x(wrapping_add(at, BLOCK_STATEMENT_PATTERN_OFFSET)));
+            let at = e.a +% (i *% BLOCK_STATEMENT_WORDS);
+            let value = a.x(at +% BLOCK_STATEMENT_VALUE_OFFSET);
+            let pat = a.pt(a.x(at +% BLOCK_STATEMENT_PATTERN_OFFSET));
             if a.x(at) == 0 || pat.kind != Pat::Bind {
                 let value = a.ex(value);
                 return Option::Some((value.s0, value.s1));
@@ -7199,7 +7859,7 @@ fn invalid_constant_expr(
         if e.n == 0 {
             let target = a.fn_index(name);
             if a.function(target).constant {
-                edges.push(ConstantEdge { target: target, span: span });
+                edges.push(ConstantEdge { target, span });
                 return Option::None;
             }
         }
@@ -7212,7 +7872,7 @@ fn invalid_constant_expr(
     }
     for i in 0..e.n {
         let child = if e.kind == X_TUPLE {
-            a.x(wrapping_add(e.a, i))
+            a.x(e.a +% i)
         } else {
             call_arg_expr(in a, e, i)
         };
@@ -7234,9 +7894,39 @@ fn report_constant_initializer(inout errors: ChunkSeq[u8], in message: Str, span
 }
 
 fn check_constant_initializers(inout tc: Tc, in a: Ast, inout errors: ChunkSeq[u8]) {
+    let mut bindings = take_vector[u32](inout tc.types.work.ids);
+    let mut offsets = take_vector[u64](inout tc.types.work.words);
+    let mut path = take_vector[u64](inout tc.types.work.words);
+    let mut cursors = take_vector[u64](inout tc.types.work.words);
+    let mut states = take_vector[u8](inout tc.types.work.bytes);
+    check_constant_initializers_with_buffers(
+        inout tc,
+        in a,
+        inout errors,
+        inout bindings,
+        inout offsets,
+        inout path,
+        inout cursors,
+        inout states
+    );
+    return_vector[u32](inout tc.types.work.ids, sink bindings);
+    return_vector[u64](inout tc.types.work.words, sink offsets);
+    return_vector[u64](inout tc.types.work.words, sink path);
+    return_vector[u64](inout tc.types.work.words, sink cursors);
+    return_vector[u8](inout tc.types.work.bytes, sink states);
+}
+
+fn check_constant_initializers_with_buffers(
+    inout tc: Tc,
+    in a: Ast,
+    inout errors: ChunkSeq[u8],
+    inout bindings: ChunkSeq[u32],
+    inout offsets: ChunkSeq[u64],
+    inout path: ChunkSeq[u64],
+    inout cursors: ChunkSeq[u64],
+    inout states: ChunkSeq[u8]
+) {
     let mut edges = ChunkSeq::new[ConstantEdge]();
-    let mut bindings = ChunkSeq::new[u32]();
-    let mut offsets = ChunkSeq::new[u64]();
     for i in 0..a.fns.len() {
         offsets.push(edges.len());
         let f = a.function(i);
@@ -7254,38 +7944,35 @@ fn check_constant_initializers(inout tc: Tc, in a: Ast, inout errors: ChunkSeq[u
             }
         }
     }
-    if edges.len() == 0 {
+    if edges.is_empty() {
         return;
     }
     offsets.push(edges.len());
-    let mut states = ChunkSeq::new[u8]();
     states.resize(a.fns.len(), ConstantState::Unseen);
-    let mut path = ChunkSeq::new[ConstantFrame]();
     for i in 0..a.fns.len() {
         if u8_at(in states, i) != ConstantState::Unseen {
             continue;
         }
         let start = u64_at(in offsets, i);
-        let end = u64_at(in offsets, wrapping_add(i, 1));
+        let end = u64_at(in offsets, i +% 1);
         if start == end {
             continue;
         }
         let _ = states.try_set(i, ConstantState::Active);
-        path.push(ConstantFrame { function: i, next: start, end: end });
-        while let Option::Some(frame) = path.pop() {
-            if frame.next == frame.end {
-                let _ = states.try_set(frame.function, ConstantState::Checked);
+        path.push(i);
+        cursors.push(start);
+        while let Option::Some(function) = path.pop() {
+            let next = cursors.pop().unwrap_or(NONE64);
+            if next == u64_at(in offsets, function +% 1) {
+                let _ = states.try_set(function, ConstantState::Checked);
                 continue;
             }
-            let edge = match edges.try_get(frame.next) {
+            let edge = match edges.try_get(next) {
                 Option::Some(edge) => edge,
                 Option::None => return,
             };
-            path.push(ConstantFrame {
-                function: frame.function,
-                next: wrapping_add(frame.next, 1),
-                end: frame.end
-            });
+            path.push(function);
+            cursors.push(next +% 1);
             if u8_at(in states, edge.target) == ConstantState::Active {
                 report_constant_initializer(
                     inout errors,
@@ -7296,11 +7983,8 @@ fn check_constant_initializers(inout tc: Tc, in a: Ast, inout errors: ChunkSeq[u
             }
             if u8_at(in states, edge.target) == ConstantState::Unseen {
                 let _ = states.try_set(edge.target, ConstantState::Active);
-                path.push(ConstantFrame {
-                    function: edge.target,
-                    next: u64_at(in offsets, edge.target),
-                    end: u64_at(in offsets, wrapping_add(edge.target, 1))
-                });
+                path.push(edge.target);
+                cursors.push(u64_at(in offsets, edge.target));
             }
         }
     }
@@ -7311,15 +7995,17 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     push_scope(inout tc);
     region_function_aliases(inout tc, f);
     for pi in 0..f.param_count {
-        match a.pms.try_get(wrapping_add(f.param_start, pi)) {
+        match a.pms.try_get(f.param_start +% pi) {
             Option::Some(pm) => {
                 let ty = region_annotation(inout tc, pm.ty);
                 check_projection_declaration(inout tc, in a, pm, ty, a.ex(f.body));
                 tc.env.push(Binding {
                     name: pm.name,
-                    ty: ty,
+                    ty,
                     pass: pm.pass,
-                    projected_param: wrapping_add(f.param_start, pi),
+                    frozen_sequence: false,
+                    view_owner: NONE64,
+                    projected_param: (f.param_start +% pi),
                     open: NONE64
                 });
             },
@@ -7345,7 +8031,12 @@ fn max_u64(x: u64, y: u64) -> u64 {
 }
 
 // Forgets what a run of the function recorded past the marks.
-fn undo_fn_run(inout tc: Tc, n_spans: u64, n_calls: u64, n_pairs: u64) {
+fn undo_fn_run(
+    inout tc.{calls, lit_open, lit_uses, pairs, spans}: Tc,
+    n_spans: u64,
+    n_calls: u64,
+    n_pairs: u64
+) {
     tc.spans.truncate(n_spans);
     tc.calls.truncate(n_calls);
     tc.pairs.truncate(n_pairs);
@@ -7353,7 +8044,10 @@ fn undo_fn_run(inout tc: Tc, n_spans: u64, n_calls: u64, n_pairs: u64) {
     tc.lit_uses.clear();
 }
 
-fn undo_trait_calls(inout tc: Tc, n: (u64, u64, u64, u64)) {
+fn undo_trait_calls(
+    inout tc.{trait_calls.calls, trait_calls.cos, trait_calls.gcalls, trait_calls.pairs}: Tc,
+    n: (u64, u64, u64, u64)
+) {
     let (calls, gcalls, pairs, cos) = n;
     tc.trait_calls.calls.truncate(calls);
     tc.trait_calls.gcalls.truncate(gcalls);
@@ -7399,7 +8093,7 @@ fn check_fn_with_literal_typing(
         tc.trait_calls.cos.len()
     );
     check_fn_body(inout tc, in a, f);
-    if tc.lit_open.len() == 0 || !tc.lit_mismatch {
+    if tc.lit_open.is_empty() || !tc.lit_mismatch {
         return;
     }
     for _round in 0..LITERAL_PROBE_ROUNDS {
@@ -7658,8 +8352,8 @@ fn rebuild_tc(
         n_effs,
         n_tcalls
     );
-    let bytes = wrapping_sub(stage2_heap_mark(), start);
-    if bytes >= wrapping_sub(tc_perm_end, tc_perm) {
+    let bytes = stage2_heap_mark() -% start;
+    if bytes >= (tc_perm_end -% tc_perm) {
         return (high, tc_perm_end);
     }
     let top = stage2_heap_swap(tc_perm);
@@ -7758,7 +8452,7 @@ fn copy_checked_rows(
     let mut tc_calls = tc_calls_in;
     let mut tc_pairs = tc_pairs_in;
     let mut new_spans = ChunkSeq::new[SpanRow]();
-    let sn = wrapping_sub(tc_spans.len(), n_spans);
+    let sn = tc_spans.len() -% n_spans;
     for si in n_spans..tc_spans.len() {
         match tc_spans.try_get(si) {
             Option::Some(r) => new_spans.push(SpanRow { start: r.start, end: r.end, ty: r.ty }),
@@ -7775,7 +8469,7 @@ fn copy_checked_rows(
         }
     }
     let mut new_calls = ChunkSeq::new[CallRow]();
-    let cn = wrapping_sub(tc_calls.len(), n_calls);
+    let cn = tc_calls.len() -% n_calls;
     for ci in n_calls..tc_calls.len() {
         match tc_calls.try_get(ci) {
             Option::Some(r) => new_calls.push(CallRow { s0: r.s0, s1: r.s1, v0: r.v0, vn: r.vn }),
@@ -7792,7 +8486,7 @@ fn copy_checked_rows(
         }
     }
     let mut new_pairs = ChunkSeq::new[Pair]();
-    let pn = wrapping_sub(tc_pairs.len(), n_pairs);
+    let pn = tc_pairs.len() -% n_pairs;
     for pi in n_pairs..tc_pairs.len() {
         match tc_pairs.try_get(pi) {
             Option::Some(r) => new_pairs.push(Pair { name: r.name, ty: r.ty }),
@@ -7948,14 +8642,14 @@ pub fn typecheck_ast_traits(
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
     tc.rust_literals = rust_literals;
     check_constant_initializers(inout tc, in a, inout region_errors);
-    if a.projs.len() != 0 {
+    if !a.projs.is_empty() {
         // Keep the fixed bitmap in the permanent arena while calls are checked.
         tc.projected_methods.resize(a.exs.len(), false);
     }
     tc.tr = tr;
     prepare_row_captures(inout tc.tr, in a, inout tc.names, inout tc.types);
     tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
-    if tc.sugar.policies.regions.len() != 0 {
+    if !tc.sugar.policies.regions.is_empty() {
         tc.sugar_checked_calls.resize(a.exs.len(), false);
     }
     let mut max_spans = 262144;
@@ -7980,27 +8674,27 @@ pub fn typecheck_ast_traits(
     tc.lit_uses.reserve(max_lit);
     tc.lit_hints.reserve(max_lit);
     tc.lit_never.reserve(max_lit);
-    let mut max_names = wrapping_add(tc.names.len(), TYPECHECK_NAMES_GROWTH);
-    let mut max_text = wrapping_add(tc.names.text_len(), TYPECHECK_NAME_BYTES_GROWTH);
+    let mut max_names = tc.names.len() +% TYPECHECK_NAMES_GROWTH;
+    let mut max_text = tc.names.text_len() +% TYPECHECK_NAME_BYTES_GROWTH;
     let has_heap = stage2_heap_mark() != 0;
     if has_heap {
         tc.names.reserve_names(max_names, max_text);
     }
-    let mut max_nodes = wrapping_add(tc.types.nodes.len(), TYPECHECK_TYPES_GROWTH);
-    let mut max_items = wrapping_add(tc.types.items_len(), TYPECHECK_TYPE_ITEMS_GROWTH);
-    let mut max_rows = wrapping_add(tc.types.rows.len(), TYPECHECK_EFFECT_ROWS_GROWTH);
-    let mut max_effs = wrapping_add(tc.types.effs_len(), TYPECHECK_EFFECTS_GROWTH);
+    let mut max_nodes = tc.types.nodes.len() +% TYPECHECK_TYPES_GROWTH;
+    let mut max_items = tc.types.items_len() +% TYPECHECK_TYPE_ITEMS_GROWTH;
+    let mut max_rows = tc.types.rows.len() +% TYPECHECK_EFFECT_ROWS_GROWTH;
+    let mut max_effs = tc.types.effs_len() +% TYPECHECK_EFFECTS_GROWTH;
     if has_heap {
         tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
     }
     let n_env = tc.env.len();
     let n_marks = tc.marks.len();
-    let mut tc_perm_buf = ChunkSeq::new[u8]();
-    if has_heap {
-        tc_perm_buf.reserve(TYPECHECK_ROW_SLAB_BYTES);
+    let mut tc_perm = stage2_heap_mark();
+    let mut tc_perm_end = tc_perm;
+    if has_heap && stage2_heap_room() >= TYPECHECK_ROW_SLAB_BYTES {
+        tc_perm_end = tc_perm +% TYPECHECK_ROW_SLAB_BYTES;
+        let _ = stage2_heap_swap(tc_perm_end);
     }
-    let mut tc_perm_end = stage2_heap_mark();
-    let mut tc_perm = wrapping_sub(tc_perm_end, TYPECHECK_ROW_SLAB_BYTES);
     let mut m = tc_perm_end;
     tc.env.reserve(512);
     tc.marks.reserve(64);
@@ -8020,12 +8714,10 @@ pub fn typecheck_ast_traits(
         // using a fresh slab.
         if tc_perm_end != 0 && tc_perm >= tc_perm_end {
             let top = stage2_heap_mark();
-            let limit = stage2_heap_limit();
-            if limit > top && wrapping_sub(limit, top) > TYPECHECK_ROW_SLAB_BYTES {
-                let mut slab = ChunkSeq::new[u8]();
-                slab.reserve(TYPECHECK_ROW_SLAB_BYTES);
-                tc_perm_end = stage2_heap_mark();
-                tc_perm = wrapping_sub(tc_perm_end, TYPECHECK_ROW_SLAB_BYTES);
+            if stage2_heap_room() > TYPECHECK_ROW_SLAB_BYTES {
+                tc_perm = top;
+                tc_perm_end = top +% TYPECHECK_ROW_SLAB_BYTES;
+                let _ = stage2_heap_swap(tc_perm_end);
                 m = tc_perm_end;
             }
         }
@@ -8082,7 +8774,7 @@ pub fn typecheck_ast_traits(
             && tc.types.effs_len() < max_effs
             && tc.env.len() == n_env
             && tc.marks.len() == n_marks
-            && tc.scratch1.len() == 0
+            && tc.scratch1.is_empty()
             && tc.lit_peak <= max_lit
             && tc.spans.len() < max_spans
             && tc.calls.len() < max_calls
@@ -8124,45 +8816,45 @@ pub fn typecheck_ast_traits(
             // arena. Grow the tables above the current function instead,
             // where they cannot overlap its live rows.
             if tc.lit_peak > max_lit {
-                max_lit = wrapping_add(tc.lit_peak, LITERAL_RESERVE);
+                max_lit = tc.lit_peak +% LITERAL_RESERVE;
                 tc.lit_open.reserve(max_lit);
                 tc.lit_uses.reserve(max_lit);
                 tc.lit_hints.reserve(max_lit);
                 tc.lit_never.reserve(max_lit);
             }
             if tc.spans.len() >= max_spans {
-                max_spans = wrapping_add(tc.spans.len(), TYPECHECK_SPANS_GROWTH);
+                max_spans = tc.spans.len() +% TYPECHECK_SPANS_GROWTH;
                 tc.spans.reserve(max_spans);
             }
             if tc.calls.len() >= max_calls {
-                max_calls = wrapping_add(tc.calls.len(), TYPECHECK_CALLS_GROWTH);
+                max_calls = tc.calls.len() +% TYPECHECK_CALLS_GROWTH;
                 tc.calls.reserve(max_calls);
             }
             if tc.pairs.len() >= max_pairs {
-                max_pairs = wrapping_add(tc.pairs.len(), TYPECHECK_CALLS_GROWTH);
+                max_pairs = tc.pairs.len() +% TYPECHECK_CALLS_GROWTH;
                 tc.pairs.reserve(max_pairs);
             }
             // The fallthrough also runs when a function cannot be rewound.
             // Grow each trait table only when it reaches its own limit.
             if tc.trait_calls.calls.len() >= max_tcalls {
-                max_tcalls = wrapping_add(tc.trait_calls.calls.len(), max_tcalls);
+                max_tcalls = tc.trait_calls.calls.len() +% max_tcalls;
                 tc.trait_calls.calls.reserve(max_tcalls);
             }
             if tc.trait_calls.gcalls.len() >= max_gcalls {
-                max_gcalls = wrapping_add(tc.trait_calls.gcalls.len(), max_gcalls);
+                max_gcalls = tc.trait_calls.gcalls.len() +% max_gcalls;
                 tc.trait_calls.gcalls.reserve(max_gcalls);
             }
             if tc.trait_calls.pairs.len() >= max_tpairs {
-                max_tpairs = wrapping_add(tc.trait_calls.pairs.len(), max_tpairs);
+                max_tpairs = tc.trait_calls.pairs.len() +% max_tpairs;
                 tc.trait_calls.pairs.reserve(max_tpairs);
             }
             if tc.trait_calls.cos.len() >= max_cos {
-                max_cos = wrapping_add(tc.trait_calls.cos.len(), max_cos);
+                max_cos = tc.trait_calls.cos.len() +% max_cos;
                 tc.trait_calls.cos.reserve(max_cos);
             }
             if tc.names.len() >= max_names || tc.names.text_len() >= max_text {
-                max_names = wrapping_add(tc.names.len(), TYPECHECK_NAMES_GROWTH);
-                max_text = wrapping_add(tc.names.text_len(), TYPECHECK_NAME_BYTES_GROWTH);
+                max_names = tc.names.len() +% TYPECHECK_NAMES_GROWTH;
+                max_text = tc.names.text_len() +% TYPECHECK_NAME_BYTES_GROWTH;
                 tc.names.reserve_names(max_names, max_text);
             }
             if tc.types.nodes.len() >= max_nodes
@@ -8170,10 +8862,10 @@ pub fn typecheck_ast_traits(
                 || tc.types.rows.len() >= max_rows
                 || tc.types.effs_len() >= max_effs
             {
-                max_nodes = wrapping_add(tc.types.nodes.len(), TYPECHECK_TYPES_GROWTH);
-                max_items = wrapping_add(tc.types.items_len(), TYPECHECK_TYPE_ITEMS_GROWTH);
-                max_rows = wrapping_add(tc.types.rows.len(), TYPECHECK_EFFECT_ROWS_GROWTH);
-                max_effs = wrapping_add(tc.types.effs_len(), TYPECHECK_EFFECTS_GROWTH);
+                max_nodes = tc.types.nodes.len() +% TYPECHECK_TYPES_GROWTH;
+                max_items = tc.types.items_len() +% TYPECHECK_TYPE_ITEMS_GROWTH;
+                max_rows = tc.types.rows.len() +% TYPECHECK_EFFECT_ROWS_GROWTH;
+                max_effs = tc.types.effs_len() +% TYPECHECK_EFFECTS_GROWTH;
                 tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
             }
             m = stage2_heap_mark();
@@ -8222,7 +8914,12 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.end);
         region_errors.push(10);
     }
-    validate_projected_methods(inout context, in a, in tc.projected_methods, inout region_errors);
+    validate_projected_methods(
+        inout context,
+        in a,
+        in tc.projected_methods.as_slice(),
+        inout region_errors
+    );
     if let Option::Some(fault) = tc.projection_fault {
         let message = if fault.kind == ProjectionError::ReadOnly {
             "E0307 cannot mutate a shared projected field at "
@@ -8252,6 +8949,10 @@ pub fn typecheck_ast_traits(
             "E0200 indexing requires a tuple at "
         } else if fault.kind == ProjectionError::SequenceIndex {
             "E0200 sequence or slice index must be u64 at "
+        } else if fault.kind == ProjectionError::FrozenSequence {
+            "E0313 mutating a region sequence requires a mutable binding at "
+        } else if fault.kind == ProjectionError::LiveSequenceView {
+            "E1531 cannot mutate a region sequence while its view is live at "
         } else if fault.kind == ProjectionError::TupleIndex {
             "E0200 index must be an integer at "
         } else {
@@ -8377,7 +9078,7 @@ fn is_own_generic(in tc: Tc, in a: Ast, ty: u32) -> bool {
     }
     let nm = tc.types.name(ty);
     for gi in 0..tc.sugar_generic_count {
-        match a.gens.try_get(wrapping_add(tc.sugar_generic_start, gi)) {
+        match a.gens.try_get(tc.sugar_generic_start +% gi) {
             Option::Some(g) => {
                 if g.name == nm {
                     return true;
@@ -8474,13 +9175,13 @@ fn trait_call(
         s1: e.s1,
         site: TraitCallSite::Explicit,
         caller: tc.cur_fn,
-        target: target,
-        recv: recv,
-        stub: stub,
-        boxed: boxed,
+        target,
+        recv,
+        stub,
+        boxed,
         trait_name: tname,
         stream_bound: application,
-        method: method
+        method
     });
     Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))
 }

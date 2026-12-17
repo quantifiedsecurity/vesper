@@ -4,24 +4,33 @@
 //! A frame owner may mutate its buffer. A certified append call borrows
 //! that buffer for a counted number of writes. Other loans are read-only.
 use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::world::{region_sequence_layout};
+use self::memory::{product_cells, load_product};
 use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/native-backend::scalar::{
-    ADD, COMPARE, COMPARE_IMMEDIATE, CONSTANT, HEADER_WORDS, LOAD, MUL, NOT_EQUAL, NO_VALUE,
-    RECORD_WORDS, SELECT, STACK_ADDRESS, STORE_QWORD, SUB, UNSIGNED_GREATER_EQUAL, UNSIGNED_LESS
+    ADD, BITS_TO_FLOAT, COMPARE, COMPARE_IMMEDIATE, CONSTANT, HEADER_WORDS, LOAD, MUL, NOT_EQUAL,
+    NO_VALUE, RECORD_WORDS, SELECT, STACK_ADDRESS, STORE_QWORD, STORE_BYTE, STORE_WORD, STORE_DWORD,
+    SUB, UNSIGNED_GREATER_EQUAL, UNSIGNED_LESS
 };
-use @vesper/native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use @vesper/native-backend::x86_64::{BYTE_BITS, WORD_BITS, DWORD_BITS, QWORD_BITS};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/place-ir::vector::{slice_op};
 use @vesper/place-ir-lower::ast::{FnR};
 use @vesper/place-ir-lower::lower::{L};
 use @vesper/place-ir-lower::ops::{SEQ_FINISH_LABEL};
-use self::abi::{ScalarKind, is_private_sequence, is_stack_sequence, product_adt, scalar_kind};
+use self::abi::{
+    ScalarKind, is_private_sequence, is_stack_sequence, product_adt, scalar_kind, abi_width,
+    is_float, is_wide, is_aggregate, enum_field_cells, WIDE_CELLS, ENUM_TAG_CELLS
+};
+use self::region_collections::{grow_sequence, guard, SEQ_LENGTH, SEQ_DATA};
+use self::call_abi::{CallArguments};
+use self::borrowed_bytes::{SLICE_BASE, SLICE_START};
 use self::closure::{ALIAS_WORDS};
 use self::integer_bounds::{LITERAL_LOW, LITERAL_HIGH};
 use self::call_graph::{
     CallGraph, ARGUMENT_ROOT, ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT,
     HANDLE_ALIASES, HANDLE_FIRST_ALIAS, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS,
-    argument_root, call_argument, call_arity
+    argument_root, call_argument, call_arity, NativeImport
 };
 use self::text_range::{is_text_range};
 use self::patterns::{LITERAL_WORDS};
@@ -38,7 +47,7 @@ use self::sequence_wide::{wide_access};
 use self::sequence_loans::{CertifiedRange, KnownLength, mutable_slice_loan, proven_range, range_at};
 use self::native::{
     ARGUMENT_PATH, BIND_NAME, BIND_PATTERN, Function, HANDLE_STATE_VALUE, HOME_SLOT, READ_PASS,
-    conditional_failure, plan_value
+    conditional_failure, plan_value, declared_value_type
 };
 
 const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
@@ -66,6 +75,11 @@ const TRY_GET_LABEL: Str = "TryGet";
 const TRY_SET_LABEL: Str = "TrySet";
 const SUBSLICE_LABEL: Str = "SubSlice";
 const EXTEND_LABEL: Str = "Extend";
+const RESERVE_LABEL: Str = "Reserve";
+const EXACT_LABEL: Str = "ReserveExact";
+const TRY_EXACT_LABEL: Str = "TryReserveExact";
+const VALUE_ARGUMENT: u64 = 2;
+const REGION_OPTION_WORDS: u64 = 1;
 const MAX_INLINE_COPY_WORDS: u64 = 16;
 const RUNTIME_ERROR: Str = "RuntimeError";
 const INDEX_OUT_OF_BOUNDS: Str = "IndexOutOfBounds";
@@ -138,6 +152,7 @@ pub struct SequenceFrame {
 copy struct ViewSlot {
     dest: u32,
     offset: u64,
+    region: bool,
     range: Option[StaticRange],
 }
 
@@ -172,7 +187,7 @@ impl SequenceFrame {
     }
 
     pub fn builder_offset(in self, dest: u32) -> Option[u64] {
-        if !includes_builder(in self.builder_calls, dest) {
+        if !includes_builder(in self.builder_calls.as_slice(), dest) {
             return Option::None;
         }
         for i in 0..self.slots.len() {
@@ -189,7 +204,7 @@ impl SequenceFrame {
         for i in 0..self.slots.len() {
             if let Option::Some(slot) = self.slots.try_get(i) {
                 if root == inc(w(slot.owner))
-                    && includes_builder(in self.builder_calls, slot.constructor)
+                    && includes_builder(in self.builder_calls.as_slice(), slot.constructor)
                 {
                     return true;
                 }
@@ -254,6 +269,13 @@ impl SequenceFrame {
         false
     }
 
+    pub fn is_region_view(in self, dest: u32) -> bool {
+        match self.view(dest) {
+            Option::Some(slot) => slot.region,
+            Option::None => false,
+        }
+    }
+
     fn view(in self, dest: u32) -> Option[ViewSlot] {
         for i in 0..self.views.len() {
             if let Option::Some(slot) = self.views.try_get(i) {
@@ -316,7 +338,7 @@ impl SequenceFrame {
     }
 }
 
-fn includes_builder(in values: ChunkSeq[u32], dest: u32) -> bool {
+fn includes_builder(in values: Slice[u32], dest: u32) -> bool {
     for i in 0..values.len() {
         if values.try_get(i) == Option::Some(dest) {
             return true;
@@ -326,6 +348,7 @@ fn includes_builder(in values: ChunkSeq[u32], dest: u32) -> bool {
 }
 
 pub fn plan_sequence_frame(
+    inout values: ChunkSeq[u64],
     in low: L,
     f: FnR,
     row: FnRow,
@@ -354,7 +377,10 @@ pub fn plan_sequence_frame(
                     Option::Some(element) => element.kind == ScalarKind::U8,
                     Option::None => false,
                 };
-                if !valid || byte_loan != 0 || !byte_writer_loan(in low, row, p.name, p.ty) {
+                if !valid
+                    || byte_loan != 0
+                    || !byte_writer_loan(in low, row, p.name, p.ty, inout values)
+                {
                     return Option::None;
                 }
                 byte_loan = inc(w(p.name));
@@ -375,7 +401,7 @@ pub fn plan_sequence_frame(
             || (kind == ScalarKind::WordSlice && p.pass == TyPass::In);
         if is_private_sequence(kind) {
             if p.pass == TyPass::Inout && scalar_kind(in low, p.ty) == ScalarKind::WordSlice {
-                if !mutable_slice_loan(in low, f, row, p.name, p.ty) {
+                if !mutable_slice_loan(in low, f, row, p.name, p.ty, inout values) {
                     return Option::None;
                 }
                 mutable_slices.push(p.name);
@@ -388,7 +414,7 @@ pub fn plan_sequence_frame(
                     },
                     Option::None => return Option::None,
                 };
-            } else if !sequence_loan(in low, row, p.name, p.ty) {
+            } else if !sequence_loan(in low, row, p.name, p.ty, inout values) {
                 return Option::None;
             }
         }
@@ -398,13 +424,13 @@ pub fn plan_sequence_frame(
         slots: ChunkSeq::new[SequenceSlot](),
         views: ChunkSeq::new[ViewSlot](),
         subslices: ChunkSeq::new[CertifiedRange](),
-        append_loan: append_loan,
-        output: output,
+        append_loan,
+        output,
         builder_calls: ChunkSeq::new[u32](),
-        drain: drain,
-        mutable_slices: mutable_slices,
+        drain,
+        mutable_slices,
         try_scratch: Option::None,
-        byte_loan: byte_loan,
+        byte_loan,
         nested: ChunkSeq::new[NestedRow]()
     };
     if output.is_some() {
@@ -418,7 +444,7 @@ pub fn plan_sequence_frame(
             if sequence_op(in low, inst) == Option::Some(SequenceOp::Pop)
                 && word_row_tags(in low, inst.ty).is_some()
             {
-                match nested_row(in low, row, block, b, i, inst) {
+                match nested_row(inout values, in low, row, block, b, i, inst) {
                     Option::Some(transfer) => frame.nested.push(transfer),
                     Option::None => return Option::None,
                 };
@@ -426,7 +452,7 @@ pub fn plan_sequence_frame(
         }
     }
     let mut checked_ranges = ChunkSeq::new[CertifiedRange]();
-    if frame.mutable_slices.len() != 0 {
+    if !frame.mutable_slices.is_empty() {
         frame.try_scratch = Option::Some(frame.bytes);
         frame.bytes = add(frame.bytes, WORD_BYTES);
     }
@@ -454,10 +480,10 @@ pub fn plan_sequence_frame(
                 }
                 frame.slots.push(SequenceSlot {
                     constructor: inst.dest,
-                    owner: owner,
+                    owner,
                     offset: frame.bytes,
                     finish: Option::None,
-                    element: element
+                    element
                 });
                 frame.bytes = add(frame.bytes, size);
                 frame.builder_calls.push(inst.dest);
@@ -488,8 +514,30 @@ pub fn plan_sequence_frame(
             if kind == Option::Some(SequenceOp::View)
                 || kind == Option::Some(SequenceOp::SubSlice)
             {
+                if let Option::Some(arg) = sequence_argument(in low, inst, 0) {
+                    if let Option::Some(ty) = declared_value_type(
+                        in low,
+                        row,
+                        f.param_count,
+                        arg.value
+                    ) {
+                        if low.ctx.types.name(ty) == low.ctx.world.k.region_seq {
+                            if !frame_fits(frame.bytes, VIEW_STORAGE_BYTES) {
+                                return Option::None;
+                            }
+                            frame.views.push(ViewSlot {
+                                dest: inst.dest,
+                                offset: frame.bytes,
+                                region: true,
+                                range: Option::None
+                            });
+                            frame.bytes = add(frame.bytes, VIEW_STORAGE_BYTES);
+                            continue;
+                        }
+                    }
+                }
                 let stable = kind == Option::Some(SequenceOp::View)
-                    && built_view(in low, row, b, i, inst, in frame);
+                    && built_view(inout values, in low, row, b, i, inst, in frame);
                 let built = match sequence_argument(in low, inst, 0) {
                     Option::Some(receiver) => frame.built_root(receiver.root),
                     Option::None => false,
@@ -507,7 +555,9 @@ pub fn plan_sequence_frame(
                 } else {
                     Option::None
                 };
-                frame.views.push(ViewSlot { dest: inst.dest, offset: frame.bytes, range: range });
+                frame
+                    .views
+                    .push(ViewSlot { dest: inst.dest, offset: frame.bytes, region: false, range });
                 frame.bytes = add(frame.bytes, VIEW_STORAGE_BYTES);
                 continue;
             }
@@ -569,14 +619,14 @@ pub fn inline_word_layout(capacity: u64) -> Option[SequenceLayout] {
 }
 
 fn frame_fits(used: u64, bytes: u64) -> bool {
-    used <= MAX_BUFFER_BYTES && bytes <= wrapping_sub(MAX_BUFFER_BYTES, used)
+    used <= MAX_BUFFER_BYTES && bytes <= (MAX_BUFFER_BYTES -% used)
 }
 
 fn inline_limit(stride: u64) -> Option[u64] {
     if stride == 0 {
         return Option::None;
     }
-    let available: u64 = wrapping_sub(MAX_BUFFER_BYTES, DATA_OFFSET);
+    let available: u64 = MAX_BUFFER_BYTES -% DATA_OFFSET;
     Option::Some(available / stride)
 }
 
@@ -585,9 +635,9 @@ fn inline_layout(capacity: u64, stride: u64) -> Option[SequenceLayout] {
     if capacity > limit {
         return Option::None;
     }
-    let used = add(DATA_OFFSET, wrapping_mul(capacity, stride));
-    let bytes = wrapping_mul(add(used, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES, WORD_BYTES);
-    Option::Some(SequenceLayout { capacity: capacity, bytes: bytes })
+    let used = add(DATA_OFFSET, capacity *% stride);
+    let bytes = (add(used, WORD_BYTES -% 1) / WORD_BYTES) *% WORD_BYTES;
+    Option::Some(SequenceLayout { capacity, bytes })
 }
 
 pub fn word_sequence(in low: L, ty: u32) -> bool {
@@ -601,7 +651,7 @@ pub fn sequence_argument(in low: L, inst: InstRow, index: u64) -> Option[Sequenc
     {
         return Option::None;
     }
-    let offset = add(CALL_ARGUMENTS, wrapping_mul(index, ARGUMENT_WORDS));
+    let offset = add(CALL_ARGUMENTS, index *% ARGUMENT_WORDS);
     if add(offset, ARGUMENT_WORDS) > inst.n {
         return Option::None;
     }
@@ -637,9 +687,7 @@ pub fn sequence_op(in low: L, inst: InstRow) -> Option[u8] {
         return Option::None;
     }
     let count = low.program.op(add(inst.a, CALL_COUNT));
-    if count > PREDICATED_ARGS
-        || inst.n != add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS))
-    {
+    if count > PREDICATED_ARGS || inst.n != add(CALL_ARGUMENTS, count *% ARGUMENT_WORDS) {
         return Option::None;
     }
     let pool = low.program.pool_row(low.program.op(inst.a));
@@ -715,7 +763,7 @@ pub fn sequence_op(in low: L, inst: InstRow) -> Option[u8] {
     Option::Some(op)
 }
 
-fn includes_value(in values: ChunkSeq[u64], value: u64) -> bool {
+fn includes_value(in values: Slice[u64], value: u64) -> bool {
     for i in 0..values.len() {
         if values.try_get(i) == Option::Some(value) {
             return true;
@@ -727,7 +775,7 @@ fn includes_value(in values: ChunkSeq[u64], value: u64) -> bool {
 fn owner_reference(in low: L, at: u64, owner: u32, in values: ChunkSeq[u64]) -> bool {
     let tag = low.program.tag(at);
     let word = low.program.op(at);
-    (tag == Tag::Value && includes_value(in values, word))
+    (tag == Tag::Value && includes_value(in values.as_slice(), word))
         || (tag == Tag::Name && word == w(owner))
         || (tag == Tag::OptName && word == inc(w(owner)))
 }
@@ -801,12 +849,12 @@ fn handler_borrow(in low: L, inst: InstRow, owner: u32, in values: ChunkSeq[u64]
         return false;
     }
     let aliases = low.program.op(add(inst.a, HANDLE_ALIASES));
-    if aliases > wrapping_sub(inst.n, inc(HANDLE_FIRST_ALIAS)) / ALIAS_WORDS {
+    if aliases > (inst.n -% inc(HANDLE_FIRST_ALIAS)) / ALIAS_WORDS {
         return false;
     }
-    let moves_at = add(HANDLE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    let moves_at = add(HANDLE_FIRST_ALIAS, aliases *% ALIAS_WORDS);
     let moves = low.program.op(add(inst.a, moves_at));
-    let remaining = wrapping_sub(inst.n, inc(moves_at));
+    let remaining = inst.n -% inc(moves_at);
     if remaining % ALIAS_WORDS != 0 || moves != remaining / ALIAS_WORDS {
         return false;
     }
@@ -822,8 +870,8 @@ fn handler_borrow(in low: L, inst: InstRow, owner: u32, in values: ChunkSeq[u64]
 
 // The pointer ABI is private to native functions that can only read or
 // forward a loan. A compatible parameter type alone cannot prove this.
-fn sequence_loan(in low: L, row: FnRow, owner: u32, ty: u32) -> bool {
-    let mut values = ChunkSeq::new[u64]();
+fn sequence_loan(in low: L, row: FnRow, owner: u32, ty: u32, inout values: ChunkSeq[u64]) -> bool {
+    values.clear();
     for b in 0..row.bc {
         let block = low.program.block(add(row.b0, b));
         for i in block.i0..add(block.i0, block.ic) {
@@ -869,7 +917,7 @@ fn sequence_loan(in low: L, row: FnRow, owner: u32, ty: u32) -> bool {
             }
             match sequence_argument(in low, inst, 0) {
                 Option::Some(arg) =>
-                    if !includes_value(in values, arg.value)
+                    if !includes_value(in values.as_slice(), arg.value)
                         || (arg.root != 0 && arg.root != inc(w(owner)))
                 {
                     return false;
@@ -877,7 +925,9 @@ fn sequence_loan(in low: L, row: FnRow, owner: u32, ty: u32) -> bool {
                 Option::None => return false,
             };
             if let Option::Some(index) = sequence_argument(in low, inst, 1) {
-                if includes_value(in values, index.value) || index.root == inc(w(owner)) {
+                if includes_value(in values.as_slice(), index.value)
+                    || index.root == inc(w(owner))
+                {
                     return false;
                 }
             }
@@ -940,7 +990,7 @@ fn plan_built_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) 
         ty: call.ty,
         values: ChunkSeq::new[u64](),
         pushes: 0,
-        limit: limit,
+        limit,
         linear: element.linear,
         finish: Option::None,
         exact: ChunkSeq::new[KnownLength](),
@@ -993,7 +1043,7 @@ fn plan_built_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) 
                 return n32(NO_VALUE);
             }
             if let Option::Some(arg) = receiver {
-                if !includes_value(in state.values, arg.value)
+                if !includes_value(in state.values.as_slice(), arg.value)
                     || arg.root != inc(w(owner))
                     || low.program.path(arg.path).n != 0
                 {
@@ -1003,7 +1053,9 @@ fn plan_built_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) 
                 return n32(NO_VALUE);
             }
             if let Option::Some(index) = sequence_argument(in low, inst, 1) {
-                if includes_value(in state.values, index.value) || index.root == inc(w(owner)) {
+                if includes_value(in state.values.as_slice(), index.value)
+                    || index.root == inc(w(owner))
+                {
                     return n32(NO_VALUE);
                 }
             }
@@ -1034,13 +1086,15 @@ fn byte_write_call(in low: L, inst: InstRow, in state: OwnerState) -> bool {
     for i in 0..count {
         let at = call_argument(inst.a, i);
         let value = low.program.op(add(at, ARGUMENT_VALUE));
-        if includes_value(in state.values, value) || argument_root(in low, at) == state.name {
+        if includes_value(in state.values.as_slice(), value)
+            || argument_root(in low, at) == state.name
+        {
             let p = low.ast.param(add(callee.param_start, i));
             if found
                 || p.ty != state.ty
                 || p.pass != TyPass::Inout
                 || argument_root(in low, at) != state.name
-                || !includes_value(in state.values, value)
+                || !includes_value(in state.values.as_slice(), value)
                 || low.program.op(at) != TyPass::Inout
                 || low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0
             {
@@ -1054,8 +1108,14 @@ fn byte_write_call(in low: L, inst: InstRow, in state: OwnerState) -> bool {
 
 // An inout byte loan can only store within the current length. It never
 // changes the frame's header or lets the pointer leave the call.
-fn byte_writer_loan(in low: L, row: FnRow, owner: u32, ty: u32) -> bool {
-    let mut values = ChunkSeq::new[u64]();
+fn byte_writer_loan(
+    in low: L,
+    row: FnRow,
+    owner: u32,
+    ty: u32,
+    inout values: ChunkSeq[u64]
+) -> bool {
+    values.clear();
     for b in row.b0..add(row.b0, row.bc) {
         let block = low.program.block(b);
         for i in block.i0..add(block.i0, block.ic) {
@@ -1103,6 +1163,7 @@ fn byte_writer_loan(in low: L, row: FnRow, owner: u32, ty: u32) -> bool {
 }
 
 fn built_view(
+    inout values: ChunkSeq[u64],
     in low: L,
     row: FnRow,
     block: u64,
@@ -1129,7 +1190,7 @@ fn built_view(
     if owner == n32(NO_VALUE) {
         return false;
     }
-    let mut values = ChunkSeq::new[u64]();
+    values.clear();
     values.push(w(inst.dest));
     for b in 0..row.bc {
         let body = low.program.block(add(row.b0, b));
@@ -1172,8 +1233,8 @@ fn built_view(
 }
 
 impl OwnerState {
-    fn reserve_pushes(inout self, count: u64) -> bool {
-        if count > self.limit || self.pushes > wrapping_sub(self.limit, count) {
+    fn reserve_pushes(inout self.{pushes, limit}, count: u64) -> bool {
+        if count > self.limit || self.pushes > (self.limit -% count) {
             return false;
         }
         self.pushes = add(self.pushes, count);
@@ -1203,8 +1264,8 @@ pub fn slice_range(in low: L, block: BlockRow, at: u64, inst: InstRow) -> Option
     let hi = literal_capacity(in low, block.i0, at, last);
     if let Option::Some(start) = lo {
         if let Option::Some(end) = hi {
-            if start <= end && wrapping_sub(end, start) <= MAX_INLINE_COPY_WORDS {
-                return Option::Some(StaticRange { start: start, end: end });
+            if start <= end && (end -% start) <= MAX_INLINE_COPY_WORDS {
+                return Option::Some(StaticRange { start, end });
             }
         }
     }
@@ -1228,7 +1289,7 @@ fn extend_length(in low: L, block: BlockRow, at: u64, inst: InstRow, owner: u32)
                 return Option::None;
             }
             if let Option::Some(range) = slice_range(in low, block, i, origin) {
-                return Option::Some(wrapping_sub(range.end, range.start));
+                return Option::Some(range.end -% range.start);
             }
         }
     }
@@ -1242,7 +1303,7 @@ fn owner_step(
     at: u64,
     inst: InstRow,
     minimum: u64,
-    in nested: ChunkSeq[NestedRow],
+    in nested: Slice[NestedRow],
     inout state: OwnerState,
     inout ranges: ChunkSeq[CertifiedRange]
 ) -> Option[u64] {
@@ -1259,7 +1320,7 @@ fn owner_step(
         if let Option::Some(transfer) = nested.try_get(i) {
             if transfer.child == state.name && transfer.push == inst.dest {
                 if let Option::Some(child) = sequence_argument(in low, inst, 1) {
-                    if includes_value(in state.values, child.value) {
+                    if includes_value(in state.values.as_slice(), child.value) {
                         state.moved = true;
                         return Option::Some(minimum);
                     }
@@ -1300,7 +1361,7 @@ fn owner_step(
         Option::None => return Option::None,
     };
     let root = inc(w(state.name));
-    if !includes_value(in state.values, receiver.value)
+    if !includes_value(in state.values.as_slice(), receiver.value)
         || (receiver.root != 0 && receiver.root != root)
         || low.program.path(receiver.path).n != 0
         || (receiver.pass == TyPass::Inout && receiver.root != root)
@@ -1309,7 +1370,7 @@ fn owner_step(
     }
     for i in 1..PREDICATED_ARGS {
         if let Option::Some(arg) = sequence_argument(in low, inst, i) {
-            if includes_value(in state.values, arg.value) || arg.root == root {
+            if includes_value(in state.values.as_slice(), arg.value) || arg.root == root {
                 return Option::None;
             }
         }
@@ -1331,7 +1392,7 @@ fn owner_step(
     } else if op == SequenceOp::SubSlice {
         match proven_range(in low, block, at, inst, in state.exact) {
             Option::Some(range) => if range.end <= minimum && receiver.root == root {
-                ranges.push(CertifiedRange { dest: inst.dest, owner: state.name, range: range });
+                ranges.push(CertifiedRange { dest: inst.dest, owner: state.name, range });
             } else {
                 return Option::None;
             },
@@ -1348,13 +1409,7 @@ fn owner_step(
             Option::None
         };
     } else if op == SequenceOp::Pop {
-        return Option::Some(
-            if minimum == 0 {
-                0
-            } else {
-                wrapping_sub(minimum, 1)
-            }
-        );
+        return Option::Some(if minimum == 0 { 0 } else { minimum -% 1 });
     } else if op == SequenceOp::Clear {
         return Option::Some(0);
     } else if op == SequenceOp::Truncate {
@@ -1425,7 +1480,7 @@ fn covers_linear_returns(in low: L, row: FnRow, in cfg: SequenceCfg, close: Opti
     true
 }
 
-fn predecessor_minimum(in cfg: SequenceCfg, b: u64, in lower: ChunkSeq[u64]) -> u64 {
+fn predecessor_minimum(in cfg: SequenceCfg, b: u64, in lower: Slice[u64]) -> u64 {
     let mut parents = cfg.predecessors.try_get(b).unwrap_or(0);
     let mut min = NO_VALUE;
     while parents != 0 {
@@ -1434,7 +1489,7 @@ fn predecessor_minimum(in cfg: SequenceCfg, b: u64, in lower: ChunkSeq[u64]) -> 
         if length < min {
             min = length;
         }
-        parents = parents & wrapping_sub(parents, 1);
+        parents = parents & (parents -% 1);
     }
     if min == NO_VALUE { 0 } else { min }
 }
@@ -1500,7 +1555,7 @@ pub fn plan_stack_sequence(
         ty: ctor.ty,
         values: ChunkSeq::new[u64](),
         pushes: 0,
-        limit: limit,
+        limit,
         linear: element.linear,
         finish: Option::None,
         exact: ChunkSeq::new[KnownLength](),
@@ -1534,7 +1589,7 @@ pub fn plan_stack_sequence(
         let mut minimum = if b == origin {
             0
         } else {
-            predecessor_minimum(in cfg, b, in lower)
+            predecessor_minimum(in cfg, b, in lower.as_slice())
         };
         for j in block.i0..add(block.i0, block.ic) {
             let inst = low.program.inst(j);
@@ -1560,7 +1615,7 @@ pub fn plan_stack_sequence(
                 j,
                 inst,
                 minimum,
-                in nested,
+                in nested.as_slice(),
                 inout state,
                 inout ranges
             ) {
@@ -1584,12 +1639,8 @@ pub fn plan_stack_sequence(
         state.pushes
     };
     match inline_layout(capacity, element.stride) {
-        Option::Some(layout) => Option::Some(StackSequence {
-            owner: owner,
-            layout: layout,
-            finish: state.finish,
-            element: element
-        }),
+        Option::Some(layout) =>
+            Option::Some(StackSequence { owner, layout, finish: state.finish, element }),
         Option::None => Option::None,
     }
 }
@@ -1613,7 +1664,7 @@ pub fn index_fault_tag(in low: L, ty: u32) -> Option[u64] {
 }
 
 fn append(inout words: ChunkSeq[u64], arguments: u64, op: u64, a: u64, b: u64, c: u64) -> u64 {
-    let id = add(arguments, wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS);
+    let id = add(arguments, (words.len() -% HEADER_WORDS) / RECORD_WORDS);
     words.push(op);
     words.push(a);
     words.push(b);
@@ -1626,6 +1677,443 @@ fn local_mutation(op: u8) -> bool {
         || op == SequenceOp::Truncate
         || op == SequenceOp::Set
         || op == SequenceOp::TrySet
+}
+
+fn region_operand(in low: L, inst: InstRow, index: u64, block: u64, inout m: Function) -> u64 {
+    match sequence_argument(in low, inst, index) {
+        Option::Some(arg) => m.read(add(m.arguments, arg.value), block),
+        Option::None => NO_VALUE,
+    }
+}
+
+fn store_region_element(address: u64, value: u64, bits: u64, inout m: Function) {
+    let op = match bits {
+        BYTE_BITS => STORE_BYTE,
+        WORD_BITS => STORE_WORD,
+        DWORD_BITS => STORE_DWORD,
+        _ => STORE_QWORD,
+    };
+    let _ = m.record(op, address, value, 0);
+}
+
+// A wide integer occupies two cells in the same order as a wide literal.
+// For a failed try_set, use an initialized descriptor as a safe destination
+// and preserve both of its words.
+fn store_wide_region_element(
+    in low: L,
+    inst: InstRow,
+    argument: u64,
+    block: u64,
+    address: u64,
+    present: u64,
+    inout m: Function
+) -> bool {
+    let arg = match sequence_argument(in low, inst, argument) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    let product = match m.product(add(m.arguments, arg.value)) {
+        Option::Some(product) => product,
+        Option::None => return false,
+    };
+    for i in 0..WIDE_CELLS {
+        let word = m.read(add(product.first_child, i), block);
+        if word == NO_VALUE {
+            return false;
+        }
+        let offset = i *% WORD_BYTES;
+        let value = if present == NO_VALUE {
+            word
+        } else {
+            let before = m.record(LOAD, address, offset, QWORD_BITS);
+            m.record(SELECT, present, word, before)
+        };
+        let _ = m.record(STORE_QWORD, address, value, offset);
+    }
+    true
+}
+
+fn extend_region_sequence(
+    buffer: u64,
+    len: u64,
+    view: u64,
+    stride: u64,
+    alignment: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph
+) -> bool {
+    if view == NO_VALUE {
+        return false;
+    }
+    let extra = m.view_length(view);
+    if grow_sequence(buffer, extra, stride, alignment, false, false, inout m, inout graph)
+        == NO_VALUE
+    {
+        return false;
+    }
+    let width = m.record(CONSTANT, stride, 0, 0);
+    let bytes = m.record(MUL, extra, width, QWORD_BITS);
+    let header = m.record(LOAD, view, SLICE_BASE, QWORD_BITS);
+    let initialized = m.record(SELECT, bytes, header, buffer);
+    let source = m.record(LOAD, initialized, SEQ_DATA, QWORD_BITS);
+    let start = m.record(LOAD, view, SLICE_START, QWORD_BITS);
+    let skip = m.record(MUL, start, width, QWORD_BITS);
+    let from = m.record(ADD, source, skip, QWORD_BITS);
+    let data = m.record(LOAD, buffer, SEQ_DATA, QWORD_BITS);
+    let offset = m.record(MUL, len, width, QWORD_BITS);
+    let target = m.record(ADD, data, offset, QWORD_BITS);
+    let dst = m.record(SELECT, bytes, target, buffer);
+    let src = m.record(SELECT, bytes, from, buffer);
+    let copy = graph.discover_import(NativeImport::Memcpy);
+    if copy == NO_VALUE {
+        return false;
+    }
+    let mut args = CallArguments::new();
+    args.push(dst, 0, inout m);
+    args.push(src, 0, inout m);
+    args.push(bytes, 0, inout m);
+    if args.call(copy, ScalarKind::Unit, false, inout m) == NO_VALUE {
+        return false;
+    }
+    let next = m.record(ADD, len, extra, QWORD_BITS);
+    let _ = m.record(STORE_QWORD, buffer, next, SEQ_LENGTH);
+    true
+}
+
+// A region sequence has an indirect data address. Its descriptor stays at
+// the same address when growth changes the backing allocation.
+pub fn lower_region_sequence(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    ty: u32,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let buffer = region_operand(in low, inst, 0, block, inout m);
+    if buffer == NO_VALUE {
+        return false;
+    }
+    let view_receiver = low.ctx.types.name(ty) == low.ctx.world.k.slice;
+    let elem = low.ctx.types.arg(ty, if view_receiver { 0 } else { 1 });
+    let kind = scalar_kind(in low, elem);
+    let wide = is_wide(kind);
+    let aggregate = is_aggregate(kind) && !wide;
+    let cells = if aggregate {
+        enum_field_cells(in low, elem)
+    } else if wide {
+        WIDE_CELLS
+    } else {
+        1
+    };
+    let bits = abi_width(kind);
+    if cells == 0 || (bits == 0 && !wide && !aggregate && kind != ScalarKind::Unit) {
+        return false;
+    }
+    let (stride, alignment) = region_sequence_layout(
+        in low.ctx.types,
+        in low.ctx.names,
+        low.ctx.world.k,
+        elem,
+        cells *% WORD_BYTES
+    );
+    let dest = add(m.arguments, w(inst.dest));
+    let label = low.program.pool_row(low.program.op(inst.a)).label;
+    let exact = low.ctx.names.spells(label, in EXACT_LABEL.as_bytes());
+    let fallible = low.ctx.names.spells(label, in TRY_EXACT_LABEL.as_bytes());
+    if exact || fallible || low.ctx.names.spells(label, in RESERVE_LABEL.as_bytes()) {
+        let extra = m.word_operand(in low, inst, 1, block);
+        if extra == NO_VALUE {
+            return false;
+        }
+        let ok = grow_sequence(
+            buffer,
+            extra,
+            stride,
+            alignment,
+            exact || fallible,
+            fallible,
+            inout m,
+            inout graph
+        );
+        return ok != NO_VALUE && (!fallible || m.define(dest, block, ok));
+    }
+    let op = match sequence_op(in low, inst) {
+        Option::Some(op) => op,
+        Option::None => return false,
+    };
+    let len = if view_receiver {
+        m.view_length(buffer)
+    } else {
+        m.record(LOAD, buffer, SEQ_LENGTH, QWORD_BITS)
+    };
+    if op == SequenceOp::Length || op == SequenceOp::ViewLength {
+        return m.define(dest, block, len);
+    }
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    if op == SequenceOp::Extend {
+        let view = region_operand(in low, inst, 1, block, inout m);
+        return extend_region_sequence(buffer, len, view, stride, alignment, inout m, inout graph);
+    }
+    if op == SequenceOp::View || op == SequenceOp::SubSlice {
+        let slot = match m.sequence.view(inst.dest) {
+            Option::Some(slot) => slot,
+            Option::None => return false,
+        };
+        let (start, count) = if op == SequenceOp::View {
+            (zero, len)
+        } else {
+            let lo = m.word_operand(in low, inst, 1, block);
+            let hi = m.word_operand(in low, inst, VALUE_ARGUMENT, block);
+            if lo == NO_VALUE || hi == NO_VALUE {
+                return false;
+            }
+            let reversed = m.record(COMPARE, hi, lo, UNSIGNED_LESS);
+            let exceeds = m.record(COMPARE, len, hi, UNSIGNED_LESS);
+            guard(reversed, inout m, inout graph);
+            guard(exceeds, inout m, inout graph);
+            (lo, m.record(SUB, hi, lo, QWORD_BITS))
+        };
+        let data = m.record(LOAD, buffer, SEQ_DATA, QWORD_BITS);
+        let view = m.word_view(data, len, start, count, 0, add(m.sequence_home, slot.offset));
+        return m.define(dest, block, view);
+    }
+    if op == SequenceOp::Clear {
+        let _ = m.record(STORE_QWORD, buffer, zero, SEQ_LENGTH);
+        return true;
+    }
+    let one = m.record(CONSTANT, 1, 0, 0);
+    let index = if op == SequenceOp::Push {
+        if grow_sequence(buffer, one, stride, alignment, false, false, inout m, inout graph)
+            == NO_VALUE
+        {
+            return false;
+        }
+        len
+    } else if op == SequenceOp::Pop {
+        m.record(SUB, len, one, QWORD_BITS)
+    } else {
+        m.word_operand(in low, inst, 1, block)
+    };
+    if index == NO_VALUE {
+        return false;
+    }
+    let present = m.record(COMPARE, index, len, UNSIGNED_LESS);
+    if op == SequenceOp::Truncate {
+        let next = m.record(SELECT, present, index, len);
+        let _ = m.record(STORE_QWORD, buffer, next, SEQ_LENGTH);
+        return true;
+    }
+    let (header, element) = if view_receiver {
+        let owner = m.record(LOAD, buffer, SLICE_BASE, QWORD_BITS);
+        let start = m.record(LOAD, buffer, SLICE_START, QWORD_BITS);
+        (owner, m.record(ADD, start, index, QWORD_BITS))
+    } else {
+        (buffer, index)
+    };
+    let data = m.record(LOAD, header, SEQ_DATA, QWORD_BITS);
+    let width = m.record(CONSTANT, stride, 0, 0);
+    let offset = m.record(MUL, element, width, QWORD_BITS);
+    let address = m.record(ADD, data, offset, QWORD_BITS);
+    if aggregate {
+        if op == SequenceOp::Get || op == SequenceOp::ViewGet || op == SequenceOp::Set {
+            let fault = m.record(COMPARE, index, len, UNSIGNED_GREATER_EQUAL);
+            if !m.raise_index_fault(in low, fault) {
+                return false;
+            }
+            if op != SequenceOp::Set {
+                return load_product(in low, dest, address, block, inout m);
+            }
+        }
+        if op == SequenceOp::TryGet || op == SequenceOp::Pop {
+            let tag = m.define_sequence_option_tag(in low, inst, block, present, elem, cells);
+            if tag == NO_VALUE {
+                return false;
+            }
+            let first = add(tag, ENUM_TAG_CELLS);
+            for i in 0..cells {
+                let delta = m.record(CONSTANT, i *% WORD_BYTES, 0, 0);
+                let field = m.record(ADD, address, delta, QWORD_BITS);
+                let safe = m.record(SELECT, present, field, buffer);
+                let word = m.record(LOAD, safe, 0, QWORD_BITS);
+                let value = m.record(SELECT, present, word, zero);
+                if !m.define(add(first, i), block, value) {
+                    return false;
+                }
+            }
+            if op == SequenceOp::Pop {
+                let remaining = m.record(SELECT, present, index, len);
+                let _ = m.record(STORE_QWORD, buffer, remaining, SEQ_LENGTH);
+            }
+            return true;
+        }
+        if op != SequenceOp::Push && op != SequenceOp::Set && op != SequenceOp::TrySet {
+            return false;
+        }
+        let argument = if op == SequenceOp::Push {
+            1
+        } else {
+            VALUE_ARGUMENT
+        };
+        let arg = match sequence_argument(in low, inst, argument) {
+            Option::Some(arg) => arg,
+            Option::None => return false,
+        };
+        graph.region_fields.clear();
+        let source = add(m.arguments, arg.value);
+        if !product_cells(in low, source, inout m, inout graph.region_fields)
+            || graph.region_fields.len() != cells
+        {
+            return false;
+        }
+        for i in 0..cells {
+            let field = graph.region_fields.try_get(i).unwrap_or(NO_VALUE);
+            let mut word = zero;
+            if field != NO_VALUE && m.value_kind(field) != ScalarKind::Unit {
+                word = m.read(field, block);
+                if word == NO_VALUE {
+                    return false;
+                }
+                let field_kind = m.value_kind(field);
+                if is_float(field_kind) {
+                    word = m.float_bits(word, abi_width(field_kind));
+                }
+            }
+            let delta = m.record(CONSTANT, i *% WORD_BYTES, 0, 0);
+            let target = m.record(ADD, address, delta, QWORD_BITS);
+            if op == SequenceOp::TrySet {
+                // Select the fallback after offsetting, even for products
+                // larger than the descriptor. Preserve its first word.
+                let safe = m.record(SELECT, present, target, buffer);
+                let before = m.record(LOAD, safe, 0, QWORD_BITS);
+                let stored = m.record(SELECT, present, word, before);
+                let _ = m.record(STORE_QWORD, safe, stored, 0);
+            } else {
+                let _ = m.record(STORE_QWORD, target, word, 0);
+            }
+        }
+        if op == SequenceOp::Push {
+            let next = m.record(ADD, len, one, QWORD_BITS);
+            let _ = m.record(STORE_QWORD, buffer, next, SEQ_LENGTH);
+        }
+        return op != SequenceOp::TrySet || m.define(dest, block, present);
+    }
+    if op == SequenceOp::Push {
+        if wide {
+            if !store_wide_region_element(in low, inst, 1, block, address, NO_VALUE, inout m) {
+                return false;
+            }
+        } else if bits != 0 {
+            let value = region_operand(in low, inst, 1, block, inout m);
+            if value == NO_VALUE {
+                return false;
+            }
+            let word = if is_float(kind) {
+                m.float_bits(value, bits)
+            } else {
+                value
+            };
+            store_region_element(address, word, bits, inout m);
+        }
+        let next = m.record(ADD, len, one, QWORD_BITS);
+        let _ = m.record(STORE_QWORD, buffer, next, SEQ_LENGTH);
+        return true;
+    }
+    if op == SequenceOp::Get || op == SequenceOp::ViewGet || op == SequenceOp::Set {
+        let fault = m.record(COMPARE, index, len, UNSIGNED_GREATER_EQUAL);
+        if !m.raise_index_fault(in low, fault) {
+            return false;
+        }
+    }
+    // The absent branch may only touch the initialized length word.
+    let safe = m.record(SELECT, present, address, buffer);
+    if op == SequenceOp::TrySet || op == SequenceOp::Set {
+        if wide {
+            if !store_wide_region_element(
+                in low,
+                inst,
+                VALUE_ARGUMENT,
+                block,
+                safe,
+                present,
+                inout m
+            ) {
+                return false;
+            }
+        } else if bits != 0 {
+            let value = region_operand(in low, inst, VALUE_ARGUMENT, block, inout m);
+            if value == NO_VALUE {
+                return false;
+            }
+            let fallback = if view_receiver { header } else { len };
+            let word = if is_float(kind) {
+                m.float_bits(value, bits)
+            } else {
+                value
+            };
+            let stored = m.record(SELECT, present, word, fallback);
+            store_region_element(safe, stored, bits, inout m);
+        }
+        return op == SequenceOp::Set || m.define(dest, block, present);
+    }
+    if wide {
+        let optional = op == SequenceOp::TryGet || op == SequenceOp::Pop;
+        let first = if optional {
+            let tag = m.define_sequence_option_tag(in low, inst, block, present, elem, WIDE_CELLS);
+            if tag == NO_VALUE {
+                return false;
+            }
+            if op == SequenceOp::Pop {
+                let remaining = m.record(SELECT, present, index, len);
+                let _ = m.record(STORE_QWORD, buffer, remaining, SEQ_LENGTH);
+            }
+            add(tag, ENUM_TAG_CELLS)
+        } else if op == SequenceOp::Get || op == SequenceOp::ViewGet {
+            match m.product(dest) {
+                Option::Some(product) => product.first_child,
+                Option::None => return false,
+            }
+        } else {
+            return false;
+        };
+        for i in 0..WIDE_CELLS {
+            let word = m.record(LOAD, safe, i *% WORD_BYTES, QWORD_BITS);
+            let payload = if optional {
+                m.record(SELECT, present, word, zero)
+            } else {
+                word
+            };
+            if !m.define(add(first, i), block, payload) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let value = if bits == 0 {
+        zero
+    } else {
+        m.record(LOAD, safe, 0, bits)
+    };
+    if op == SequenceOp::Get || op == SequenceOp::ViewGet {
+        // Option payloads use raw integer cells. Only a direct read needs
+        // a floating register here. Preserve NaNs and signed zero exactly.
+        let result = if is_float(kind) {
+            m.record(BITS_TO_FLOAT, value, 0, bits)
+        } else {
+            value
+        };
+        return bits == 0 || m.define(dest, block, result);
+    }
+    if op != SequenceOp::Pop && op != SequenceOp::TryGet {
+        return false;
+    }
+    if op == SequenceOp::Pop {
+        let remaining = m.record(SELECT, present, index, len);
+        let _ = m.record(STORE_QWORD, buffer, remaining, SEQ_LENGTH);
+    }
+    let tag = m.define_sequence_option_tag(in low, inst, block, present, elem, REGION_OPTION_WORDS);
+    let payload = m.record(SELECT, present, value, zero);
+    tag != NO_VALUE && m.define(add(tag, ENUM_TAG_CELLS), block, payload)
 }
 
 pub fn initialize(inout words: ChunkSeq[u64], arguments: u64, buffer: u64) {
@@ -1683,7 +2171,7 @@ impl Function {
         in low: L,
         inst: InstRow,
         block: u64,
-        inout graph: CallGraph
+        inout graph.{imports, pending}: CallGraph
     ) -> bool {
         if is_text_range(in low, inst) {
             return self.lower_text_range(in low, inst, block, inout graph);
@@ -1809,8 +2297,7 @@ impl Function {
         }
         if slice_try {
             if op == SequenceOp::TrySet
-                && (receiver.root == 0
-                    || !self.sequence.mutable_slice(n32(wrapping_sub(receiver.root, 1))))
+                && (receiver.root == 0 || !self.sequence.mutable_slice(n32(receiver.root -% 1)))
             {
                 return NO_VALUE;
             }
@@ -1917,7 +2404,7 @@ impl Function {
                 Option::None => return NO_VALUE,
             };
             let start = self.record(CONSTANT, range.start, 0, 0);
-            let count = self.record(CONSTANT, wrapping_sub(range.end, range.start), 0, 0);
+            let count = self.record(CONSTANT, range.end -% range.start, 0, 0);
             (start, count)
         };
         self.word_view(
@@ -1953,7 +2440,7 @@ impl Function {
             return NO_VALUE;
         }
         let arguments = self.gp_arguments;
-        for i in 0..wrapping_sub(range.end, range.start) {
+        for i in 0..(range.end -% range.start) {
             let at = self.record(CONSTANT, i, 0, 0);
             let word = self.view_word_in_bounds(view, at);
             push_with_planned_capacity(inout self.words, arguments, buffer, word);

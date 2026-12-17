@@ -76,7 +76,10 @@ fn name_of(in i: Iface, s: u32) -> ChunkSeq[u8] {
 }
 
 // `word_sig(m, params, true)`: `params` words in, one word out.
-fn word_sig(inout m: Module, params: u64) -> SigId {
+fn word_sig(
+    inout m.{config.cc, raw.error, raw.signatures, raw.sigs}: Module,
+    params: u64
+) -> SigId {
     let s = sig_new(inout m, call_conv_default());
     for _ in 0..params {
         sig_param(inout m, s, ty_i64());
@@ -86,7 +89,10 @@ fn word_sig(inout m: Module, params: u64) -> SigId {
 }
 
 // A signature of `params` words and no result.
-fn void_sig(inout m: Module, params: u64) -> SigId {
+fn void_sig(
+    inout m.{config.cc, raw.error, raw.signatures, raw.sigs}: Module,
+    params: u64
+) -> SigId {
     let s = sig_new(inout m, call_conv_default());
     for _ in 0..params {
         sig_param(inout m, s, ty_i64());
@@ -94,34 +100,44 @@ fn void_sig(inout m: Module, params: u64) -> SigId {
     s
 }
 
-fn declare(inout m: Module, in name: ChunkSeq[u8], linkage: u32, params: u64) -> FuncId {
+fn declare(
+    inout m.{config.cc, raw}: Module,
+    in name: ChunkSeq[u8],
+    linkage: u32,
+    params: u64
+) -> FuncId {
     let s = word_sig(inout m, params);
     declare_function(inout m, in name.as_slice(), linkage, s)
 }
 
-fn declare_str(inout m: Module, in name: Str, linkage: u32, params: u64) -> FuncId {
+fn declare_str(
+    inout m.{config.cc, raw}: Module,
+    in name: Str,
+    linkage: u32,
+    params: u64
+) -> FuncId {
     let n = bytes_of(in name);
     declare(inout m, in n, linkage, params)
 }
 
 // `call(b, m, id, args)`: import `f` into the function and call it.
-fn call1(inout b: Builder, inout m: Module, f: FuncId, x: Value) -> u32 {
-    let r = import_function(inout b, inout m, f);
+fn call1(inout b.{raw}: Builder, in m: Module, f: FuncId, x: Value) -> u32 {
+    let r = import_function(inout b, in m, f);
     let a = vals1(x);
     ins_call(inout b, r, in a.as_slice())
 }
 
-fn call2(inout b: Builder, inout m: Module, f: FuncId, x: Value, y: Value) -> u32 {
-    let r = import_function(inout b, inout m, f);
+fn call2(inout b.{raw}: Builder, in m: Module, f: FuncId, x: Value, y: Value) -> u32 {
+    let r = import_function(inout b, in m, f);
     let a = vals2(x, y);
     ins_call(inout b, r, in a.as_slice())
 }
 
-fn load_word(inout b: Builder, addr: Value, offset: i32) -> Value {
+fn load_word(inout b.{raw}: Builder, addr: Value, offset: i32) -> Value {
     ins_load(inout b, ty_i64(), mem_trusted(), addr, offset)
 }
 
-fn zero(inout b: Builder) -> Value {
+fn zero(inout b.{raw}: Builder) -> Value {
     ins_iconst(inout b, ty_i64(), 0)
 }
 
@@ -142,13 +158,13 @@ fn begin(inout m: Module, params: u64) -> Option[Builder] {
 }
 
 // `body`'s epilogue.
-fn finish(inout m: Module, f: FuncId, sink b: Builder) -> bool {
+fn finish(inout m.{clif, keep_clif, raw}: Module, f: FuncId, sink b: Builder) -> bool {
     let mut fb = b;
     seal_all_blocks(inout fb);
     define_function(inout m, f, sink fb)
 }
 
-fn entry_param(inout b: Builder, i: u32) -> Value {
+fn entry_param(inout b.{raw}: Builder, i: u32) -> Value {
     // The entry block is the function's first block, number 0.
     block_param(inout b, Block { id: 0 }, i)
 }
@@ -163,7 +179,7 @@ fn box_free(inout m: Module, defined: bool) -> FuncId {
     }
     let counter = bytes_of(in "vesper_box_live");
     let live = declare_data(inout m, in counter.as_slice(), linkage_local(), true);
-    let stats = alloc_stats_of(inout m);
+    let stats = alloc_stats_of(in m);
     let fs = void_sig(inout m, 1);
     let free_name = bytes_of(in "free");
     let libc_free = declare_function(inout m, in free_name.as_slice(), linkage_import(), fs);
@@ -182,7 +198,7 @@ fn box_free(inout m: Module, defined: bool) -> FuncId {
             let is_null = ins_icmp_imm(inout fb, cc_eq(), ptr, 0);
             ins_brif0(inout fb, is_null, done, do_free);
             switch_to_block(inout fb, do_free);
-            call1(inout fb, inout m, libc_free, ptr);
+            call1(inout fb, in m, libc_free, ptr);
             count(inout fb, in m, live, -1);
             alloc_stats_freed(inout fb, in m, stats);
             ins_jump0(inout fb, done);
@@ -197,7 +213,7 @@ fn box_free(inout m: Module, defined: bool) -> FuncId {
 }
 
 // `fip::aot_runtime::count`: add `delta` to the live counter.
-fn count(inout b: Builder, in m: Module, live: DataId, delta: i64) {
+fn count(inout b.{raw}: Builder, in m: Module, live: DataId, delta: i64) {
     let data = import_data(inout b, in m, live);
     let address = ins_symbol_value(inout b, ty_i64(), data);
     let d = ins_iconst(inout b, ty_i64(), delta);
@@ -205,7 +221,7 @@ fn count(inout b: Builder, in m: Module, live: DataId, delta: i64) {
 }
 
 // The glue after the runtime prelude (`glue::define` from `box_alloc` on).
-fn glue(inout m: Module, in i: Iface, flags: u64) {
+fn glue(inout m: Module, in i: Iface, flags: u64, inout ids: ChunkSeq[u64]) {
     let alloc_name = bytes_of(in "vesper_box_alloc");
     let box_alloc = declare(inout m, in alloc_name, linkage_local(), 1);
     // v4 (#1149): Rust-encoded trees allocate their boxes here.
@@ -216,7 +232,7 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
             Option::Some(b) => {
                 let mut fb = b;
                 let x = entry_param(inout fb, 0);
-                call1(inout fb, inout m, box_alloc, x);
+                call1(inout fb, in m, box_alloc, x);
                 let r = inst_result(inout fb, 0);
                 ins_return1(inout fb, r);
                 finish(inout m, box_new, sink fb);
@@ -228,7 +244,7 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
     let seq_new_local = declare_str(inout m, in "vesper_seq_new", linkage_local(), 2);
     let seq_free_local = declare_str(inout m, in "vesper_seq_free", linkage_local(), 1);
     let str_release = declare_str(inout m, in "vesper_str_release", linkage_local(), 1);
-    let rt = Runtime { seq_free: seq_free_local, str_release: str_release, box_free: bf };
+    let rt = Runtime { seq_free: seq_free_local, str_release, box_free: bf };
     // Exported entry points.
     let sn = name_of(in i, i.seq_new);
     let seq_new = declare(inout m, in sn, linkage_export(), 2);
@@ -237,7 +253,7 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
             let mut fb = b;
             let x = entry_param(inout fb, 0);
             let y = entry_param(inout fb, 1);
-            call2(inout fb, inout m, seq_new_local, x, y);
+            call2(inout fb, in m, seq_new_local, x, y);
             let r = inst_result(inout fb, 0);
             ins_return1(inout fb, r);
             finish(inout m, seq_new, sink fb);
@@ -250,7 +266,7 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
         Option::Some(b) => {
             let mut fb = b;
             let x = entry_param(inout fb, 0);
-            call1(inout fb, inout m, rt.seq_free, x);
+            call1(inout fb, in m, rt.seq_free, x);
             let z = zero(inout fb);
             ins_return1(inout fb, z);
             finish(inout m, seq_free, sink fb);
@@ -260,24 +276,24 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
     let ln = name_of(in i, i.live);
     let live = declare(inout m, in ln, linkage_export(), 0);
     // The counters, looked up before the body (as `get_name` is).
-    let mut counters = ChunkSeq::new[u32]();
+    ids.clear();
     if (flags & F_SEQ_COUNTER) != 0 {
         let c = bytes_of(in "vesper_seq_live");
         let d = declare_data(inout m, in c.as_slice(), linkage_import(), true);
-        counters.push(d.id);
+        ids.push(widen_u64(d.id));
     }
     if (flags & F_BOX_COUNTER) != 0 {
         let c = bytes_of(in "vesper_box_live");
         let d = declare_data(inout m, in c.as_slice(), linkage_import(), true);
-        counters.push(d.id);
+        ids.push(widen_u64(d.id));
     }
     match begin(inout m, 0) {
         Option::Some(b) => {
             let mut fb = b;
             let mut total = zero(inout fb);
-            for k in 0..counters.len() {
-                let id = counters.try_get(k).unwrap_or(0);
-                let data = import_data(inout fb, in m, DataId { id: id });
+            for k in 0..ids.len() {
+                let id = wrapping_u32(ids.try_get(k).unwrap_or(0));
+                let data = import_data(inout fb, in m, DataId { id });
                 let address = ins_symbol_value(inout fb, ty_i64(), data);
                 let value = ins_atomic_load(inout fb, ty_i64(), mem_trusted(), address);
                 total = ins_iadd(inout fb, total, value);
@@ -290,11 +306,11 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
     // Drop glue: declare every seq_handle type's function first, since types
     // may refer to each other (and to themselves) through boxes.
     // drops[d] is the function of decl d (0 when it is not a seq_handle).
-    let mut drops = ChunkSeq::new[u32]();
+    ids.clear();
     for d in 0..i.decls.len() {
         let decl = i.decl(d);
         if !decl.is_handle {
-            drops.push(0);
+            ids.push(0);
             continue;
         }
         let id = if decl.drop != 0 {
@@ -309,19 +325,19 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
             n.extend(in tail.as_slice());
             declare(inout m, in n, linkage_local(), 1)
         };
-        drops.push(id.id);
+        ids.push(widen_u64(id.id));
     }
     for d in 0..i.decls.len() {
         let decl = i.decl(d);
         if !decl.is_handle {
             continue;
         }
-        let id = FuncId { id: drop_fn(in drops, d) };
+        let id = FuncId { id: drop_fn(in ids.as_slice(), d) };
         match begin(inout m, 1) {
             Option::Some(b) => {
                 let mut fb = b;
                 let base = entry_param(inout fb, 0);
-                drop_decl(inout fb, inout m, in i, in drops, rt, decl, base);
+                drop_decl(inout fb, inout m, in i, in ids, rt, decl, base);
                 let z = zero(inout fb);
                 ins_return1(inout fb, z);
                 finish(inout m, id, sink fb);
@@ -331,8 +347,8 @@ fn glue(inout m: Module, in i: Iface, flags: u64) {
     }
 }
 
-fn drop_fn(in drops: ChunkSeq[u32], d: u64) -> u32 {
-    drops.try_get(d).unwrap_or(0)
+fn drop_fn(in drops: Slice[u64], d: u64) -> u32 {
+    wrapping_u32(drops.try_get(d).unwrap_or(0))
 }
 
 // Whether variant `v` has a field that owns something.
@@ -350,7 +366,7 @@ fn drop_fields(
     inout b: Builder,
     inout m: Module,
     in i: Iface,
-    in drops: ChunkSeq[u32],
+    in drops: ChunkSeq[u64],
     rt: Runtime,
     v: VarRow,
     base: Value
@@ -366,7 +382,7 @@ fn drop_decl(
     inout b: Builder,
     inout m: Module,
     in i: Iface,
-    in drops: ChunkSeq[u32],
+    in drops: ChunkSeq[u64],
     rt: Runtime,
     decl: DeclRow,
     base: Value
@@ -403,7 +419,7 @@ fn drop_at(
     inout b: Builder,
     inout m: Module,
     in i: Iface,
-    in drops: ChunkSeq[u32],
+    in drops: ChunkSeq[u64],
     rt: Runtime,
     t: u32,
     base: Value,
@@ -446,12 +462,12 @@ fn drop_at(
             let na = vals1(next);
             ins_jump(inout b, head, in na.as_slice());
             switch_to_block(inout b, exit);
-            call1(inout b, inout m, rt.seq_free, seq_handle);
+            call1(inout b, in m, rt.seq_free, seq_handle);
             ins_jump0(inout b, done);
             switch_to_block(inout b, done);
         } else {
             let seq_handle = load_word(inout b, base, at);
-            call1(inout b, inout m, rt.seq_free, seq_handle);
+            call1(inout b, in m, rt.seq_free, seq_handle);
         }
         return;
     }
@@ -478,13 +494,13 @@ fn drop_at(
             ins_call_indirect(inout b, sr, drop, in va.as_slice());
             ins_jump0(inout b, free);
             switch_to_block(inout b, free);
-            call1(inout b, inout m, rt.box_free, block);
+            call1(inout b, in m, rt.box_free, block);
             ins_jump0(inout b, done);
             switch_to_block(inout b, done);
         } else {
             let pointer = load_word(inout b, base, at);
             drop_at(inout b, inout m, in i, in drops, rt, inner, pointer, 0);
-            call1(inout b, inout m, rt.box_free, pointer);
+            call1(inout b, in m, rt.box_free, pointer);
         }
         return;
     }
@@ -503,7 +519,7 @@ fn drop_at(
         let atomic = i.atomic_of(t);
         if atomic.len() > 0 {
             let cell = load_word(inout b, base, at);
-            call1(inout b, inout m, rt.seq_free, cell);
+            call1(inout b, in m, rt.seq_free, cell);
             return;
         }
         let is_option = n.name == i.known.option;
@@ -535,19 +551,19 @@ fn drop_at(
         if d != 0 && i.decl((d -% 1)).is_handle {
             let f = drop_fn(in drops, (d -% 1));
             let address = ins_iadd_imm(inout b, base, widen_i64(at));
-            call1(inout b, inout m, FuncId { id: f }, address);
+            call1(inout b, in m, FuncId { id: f }, address);
         }
         return;
     }
     if k == K_STR && n.owned {
         let address = ins_iadd_imm(inout b, base, widen_i64(at));
-        call1(inout b, inout m, rt.str_release, address);
+        call1(inout b, in m, rt.str_release, address);
     }
 }
 
 // The interface words of the request: argument words 1.. (word 0 is the
 // flags word), as the bytes `read_iface` reads.
-fn interface_bytes(in args: ChunkSeq[u64]) -> ChunkSeq[u8] {
+fn interface_bytes(in args: Slice[u64]) -> ChunkSeq[u8] {
     let n = args.len();
     let mut o = ChunkSeq::with_capacity[u8]((n *% WORD));
     for k in 1..n {
@@ -566,9 +582,14 @@ fn interface_bytes(in args: ChunkSeq[u64]) -> ChunkSeq[u8] {
 // tests/self_host_codegen_export/words.rs, as bytes, and `flags` says what
 // the module already holds (the `F_*` bits). The module's pointer type is
 // 64-bit; a failed definition leaves its error on the module.
-pub fn define_export_glue(inout m: Module, in interface: Slice[u8], flags: u64) {
+pub fn define_export_glue(
+    inout m: Module,
+    in interface: Slice[u8],
+    flags: u64,
+    inout ids: ChunkSeq[u64]
+) {
     let i = read_iface(in interface);
-    glue(inout m, in i, flags);
+    glue(inout m, in i, flags, inout ids);
 }
 
 // The `export` hook: the v2 glue after the runtime prelude, over the lent

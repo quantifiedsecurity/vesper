@@ -12,6 +12,7 @@ use self::motion::{
 };
 use self::meshlets::{ClipVertex, append_footprint_meshlet};
 
+const F32_MAGNITUDE: u32 = 0x7fffffff;
 const CLIP_W: u32 = 0x3f800000;
 const OPAQUE: u32 = 0xff000000;
 const PIXEL_BYTES: u64 = 4;
@@ -84,8 +85,8 @@ pub struct FrameScene {
 pub fn new_frame_scene(width: u32, height: u32, background: u32) -> Option[FrameScene] {
     let history = new_depth_pyramid(widen_u64(width), widen_u64(height))?;
     Option::Some(FrameScene {
-        width: width,
-        height: height,
+        width,
+        height,
         positions: motion_tiles(),
         radii: ChunkSeq::new[f32](),
         records: ChunkSeq::new[u8](),
@@ -93,17 +94,17 @@ pub fn new_frame_scene(width: u32, height: u32, background: u32) -> Option[Frame
         lighting: ChunkSeq::new[u64](),
         rgba: ChunkSeq::new[u8](),
         pitch: 0,
-        history: history,
+        history,
         gpu_history: 0,
         gpu_terminal: 0,
-        background: background
+        background
     })
 }
 
 /// Capture the selected resident texel as the scene background. The caller
 /// still owns the asset and must retire it through its normal eviction path.
 pub fn stream_background(
-    inout scene: FrameScene,
+    inout scene.{background}: FrameScene,
     sink texture: ResidentStorageFileTexture
 ) -> Result[ResidentStorageFileTexture, StorageNativeError] eff [Ffi[IgnisWin32]] {
     let (resident, texel) = read_resident_storage_texture(sink texture)?;
@@ -112,7 +113,11 @@ pub fn stream_background(
 }
 
 /// A clip-space quad expands into two triangles in the mesh node.
-pub fn append_instance(inout scene: FrameScene, item: Motion, radius: f32) -> bool {
+pub fn append_instance(
+    inout scene.{gpu_history, history.valid, positions, radii}: FrameScene,
+    item: Motion,
+    radius: f32
+) -> bool {
     if !(radius > 0.0) {
         return false;
     }
@@ -128,10 +133,7 @@ pub fn frame_pixel(in scene: FrameScene, x: u32, y: u32) -> Option[u32] {
     if scene.pitch == 0 || x >= scene.width || y >= scene.height {
         return Option::None;
     }
-    scene.rgba.try_read_u32_le(wrapping_add(
-        wrapping_mul(widen_u64(y), scene.pitch),
-        wrapping_mul(widen_u64(x), PIXEL_BYTES)
-    ))
+    scene.rgba.try_read_u32_le((widen_u64(y) *% scene.pitch) +% (widen_u64(x) *% PIXEL_BYTES))
 }
 
 /// Validate a captured GPU pyramid independently, including odd-sized
@@ -143,14 +145,12 @@ pub fn verify_frame_depth(in scene: FrameScene) -> bool {
     }
     let mut w = widen_u64(scene.width);
     let mut h = widen_u64(scene.height);
-    let mut base = wrapping_mul(scene.pitch, h);
+    let mut base = scene.pitch *% h;
     let far: u32 = 0x3f800000;
     let mut covered = false;
-    let pixels: u64 = wrapping_mul(w, h);
+    let pixels: u64 = w *% h;
     for i in 0..pixels {
-        let Option::Some(z) = scene
-            .rgba
-            .try_read_u32_le(wrapping_add(base, wrapping_mul(i, PIXEL_BYTES))) else {
+        let Option::Some(z) = scene.rgba.try_read_u32_le(base +% (i *% PIXEL_BYTES)) else {
             return false;
         };
         if z > far {
@@ -161,22 +161,22 @@ pub fn verify_frame_depth(in scene: FrameScene) -> bool {
         }
     }
     loop {
-        let next = wrapping_add(base, wrapping_mul(wrapping_mul(w, h), PIXEL_BYTES));
+        let next = base +% ((w *% h) *% PIXEL_BYTES);
         if w == 1 && h == 1 {
             return covered && next == scene.rgba.len();
         }
-        let nw: u64 = wrapping_add(w, 1) / DEPTH_REDUCTION;
-        let nh: u64 = wrapping_add(h, 1) / DEPTH_REDUCTION;
+        let nw: u64 = (w +% 1) / DEPTH_REDUCTION;
+        let nh: u64 = (h +% 1) / DEPTH_REDUCTION;
         for y in 0..nh {
             for x in 0..nw {
                 let mut max_z: u32 = 0;
                 for dy in 0..DEPTH_REDUCTION {
-                    let sy = wrapping_add(wrapping_mul(y, DEPTH_REDUCTION), dy);
+                    let sy = (y *% DEPTH_REDUCTION) +% dy;
                     for dx in 0..DEPTH_REDUCTION {
-                        let sx = wrapping_add(wrapping_mul(x, DEPTH_REDUCTION), dx);
+                        let sx = (x *% DEPTH_REDUCTION) +% dx;
                         if sx < w && sy < h {
-                            let source = wrapping_add(wrapping_mul(sy, w), sx);
-                            let address = wrapping_add(base, wrapping_mul(source, PIXEL_BYTES));
+                            let source = (sy *% w) +% sx;
+                            let address = base +% (source *% PIXEL_BYTES);
                             let Option::Some(z) = scene.rgba.try_read_u32_le(address) else {
                                 return false;
                             };
@@ -186,8 +186,8 @@ pub fn verify_frame_depth(in scene: FrameScene) -> bool {
                         }
                     }
                 }
-                let index = wrapping_add(wrapping_mul(y, nw), x);
-                let address = wrapping_add(next, wrapping_mul(index, PIXEL_BYTES));
+                let index = (y *% nw) +% x;
+                let address = next +% (index *% PIXEL_BYTES);
                 let Option::Some(actual) = scene.rgba.try_read_u32_le(address) else {
                     return false;
                 };
@@ -219,18 +219,23 @@ fn viewport_edge(clip: f32, extent: u32, upper: bool) -> u64 {
     let limit = widen_u64(extent);
     let pixel = widen_u64(((clip + 1.0) * half * nearest_f32(extent)) as| u32);
     if upper {
-        let end = wrapping_add(wrapping_add(pixel, 1), guard);
+        let end = (pixel +% 1) +% guard;
         if end > limit { limit } else { end }
     } else if pixel <= guard {
         0
     } else if pixel >= limit {
         limit
     } else {
-        wrapping_sub(pixel, guard)
+        pixel -% guard
     }
 }
 
-fn build_records(inout scene: FrameScene, dt: f32, gpu_base: u32, reuse: bool) -> bool {
+fn build_records(
+    inout scene.{positions, records, height, history, radii, width}: FrameScene,
+    dt: f32,
+    gpu_base: u32,
+    reuse: bool
+) -> bool {
     if !integrate_kinematics(inout scene.positions, dt) {
         return false;
     }
@@ -265,31 +270,32 @@ fn build_records(inout scene: FrameScene, dt: f32, gpu_base: u32, reuse: bool) -
     true
 }
 
-fn compose(inout scene: FrameScene, pitch: u64) -> bool {
+fn compose(
+    inout scene.{pitch, rgba, background, height, lighting, visibility, width}: FrameScene,
+    pitch: u64
+) -> bool {
     let width = widen_u64(scene.width);
     let height = widen_u64(scene.height);
-    let count = wrapping_mul(width, height);
+    let count = width *% height;
     if scene.visibility.len() != count
         || scene.lighting.len() != count
-        || pitch < wrapping_mul(width, PIXEL_BYTES)
+        || pitch < (width *% PIXEL_BYTES)
     {
         return false;
     }
     scene.pitch = pitch;
-    scene.rgba.resize(wrapping_mul(pitch, height), 0);
+    scene.rgba.resize(pitch *% height, 0);
     for y in 0..height {
-        let row = wrapping_mul(y, pitch);
+        let row = y *% pitch;
         for x in 0..width {
-            let index = wrapping_add(wrapping_mul(y, width), x);
+            let index = (y *% width) +% x;
             let visible = wrapping_u32(scene.visibility.try_get(index).unwrap_or(0)) != 0;
             let color = if visible {
                 wrapping_u32(scene.lighting.try_get(index).unwrap_or(0))
             } else {
                 scene.background
             };
-            scene
-                .rgba
-                .try_write_u32_le(wrapping_add(row, wrapping_mul(x, PIXEL_BYTES)), color | OPAQUE);
+            scene.rgba.try_write_u32_le(row +% (x *% PIXEL_BYTES), color | OPAQUE);
         }
     }
     true
@@ -313,16 +319,18 @@ pub fn step_and_render_frame(
     {
         return Result::Err(FrameError::InvalidScene);
     }
-    if dt != 0.0 {
+    // Either signed zero means the scene did not advance.
+    let paused = (to_bits_f32(dt) & F32_MAGNITUDE) == 0;
+    if !paused {
         self::depth::invalidate_depth(inout scene.history);
     }
     let gpu = graph.composite;
     let gpu_base = if gpu.output == 0 {
         0
     } else {
-        wrapping_u32(wrapping_mul(composition_row_pitch(in chain), widen_u64(scene.height)))
+        wrapping_u32(composition_row_pitch(in chain) *% widen_u64(scene.height))
     };
-    let reuse = dt == 0.0
+    let reuse = paused
         && gpu.history
         && gpu.output == scene.gpu_history
         && graph.mesh_terminal == scene.gpu_terminal;

@@ -34,7 +34,7 @@ pub struct ExitState {
     pub result: Value
 }
 
-fn slot(in names: ChunkSeq[u64], key: u64) -> u64 {
+fn slot(in names: Slice[u64], key: u64) -> u64 {
     for i in 0..names.len() {
         if names.try_get(i) == Option::Some(key) {
             return i;
@@ -44,7 +44,7 @@ fn slot(in names: ChunkSeq[u64], key: u64) -> u64 {
 }
 
 fn set_register(inout ids: ChunkSeq[u64], inout regs: ChunkSeq[Value], id: u64, v: Value) {
-    let index = slot(in ids, id);
+    let index = slot(in ids.as_slice(), id);
     if index == NO_SLOT {
         ids.push(id);
         regs.push(v);
@@ -71,7 +71,7 @@ pub fn execute(
     let f = p.function(function);
     if f.bc == 0
         || f.b0 >= p.blocks.len()
-        || f.bc > wrapping_sub(p.blocks.len(), f.b0)
+        || f.bc > (p.blocks.len() -% f.b0)
         || !p.trailer_plain(f)
     {
         return Option::None;
@@ -94,30 +94,30 @@ pub fn execute(
         if pc >= f.bc {
             return Option::None;
         }
-        let b = p.block(wrapping_add(f.b0, pc));
+        let b = p.block(f.b0 +% pc);
         if b.hn < HEADER_WORDS || b.ic > MAX_INSTRUCTIONS {
             return Option::None;
         }
-        let cost = wrapping_add(b.ic, 1);
+        let cost = b.ic +% 1;
         if fuel < cost {
             exhausted = true;
             return Option::None;
         }
-        fuel = wrapping_sub(fuel, cost);
-        let incoming = p.op(wrapping_add(b.ha, 1));
+        fuel = fuel -% cost;
+        let incoming = p.op(b.ha +% 1);
         if incoming > f.bc {
             return Option::None;
         }
-        let params = wrapping_add(wrapping_mul(incoming, INCOMING_WORDS), HEADER_WORDS);
-        if params > b.hn || wrapping_sub(b.hn, params) != args.len() {
+        let params = (incoming *% INCOMING_WORDS) +% HEADER_WORDS;
+        if params > b.hn || (b.hn -% params) != args.len() {
             return Option::None;
         }
-        let start = wrapping_add(b.ha, params);
-        if p.op(wrapping_sub(start, 1)) != args.len() {
+        let start = b.ha +% params;
+        if p.op(start -% 1) != args.len() {
             return Option::None;
         }
         for i in 0..args.len() {
-            let pos = wrapping_add(start, i);
+            let pos = start +% i;
             if p.tag(pos) != Tag::Value {
                 return Option::None;
             }
@@ -128,8 +128,8 @@ pub fn execute(
         }
         args.truncate(0);
         for k in 0..b.ic {
-            let inst = p.inst(wrapping_add(b.i0, k));
-            if inst.op == Op::Loop && clauses.len() != 0 {
+            let inst = p.inst(b.i0 +% k);
+            if inst.op == Op::Loop && !clauses.is_empty() {
                 match check_header(
                     inst.s0,
                     in clauses,
@@ -147,8 +147,8 @@ pub fn execute(
                 }
             }
             let a = inst.a;
-            let second = wrapping_add(a, 1);
-            let third = wrapping_add(a, SOURCE_VALUE);
+            let second = a +% 1;
+            let third = a +% SOURCE_VALUE;
             if inst.fallible != 0 {
                 return Option::None;
             }
@@ -157,15 +157,15 @@ pub fn execute(
                 && p.tag(a) == Tag::Value
                 && p.tag(second) == Tag::Name
                 && p.op(second) == widen_u64(f.name)
-                && wrapping_add(k, 1) == b.ic
+                && (k +% 1) == b.ic
                 && b.term == Term::Unreachable
             {
-                let result = match regs.try_get(slot(in ids, p.op(a))) {
+                let result = match regs.try_get(slot(in ids.as_slice(), p.op(a))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
                 values.truncate(roots.len());
-                return Option::Some(ExitState { slots: values, result: result });
+                return Option::Some(ExitState { slots: values, result });
             }
             let result = if (inst.op == Op::Unit || inst.op == Op::Loop) && inst.n == 0 {
                 unit
@@ -182,10 +182,10 @@ pub fn execute(
                 && p.tag(second) == Tag::Path
                 && p.op(second) < p.path_count()
                 && p.path(p.op(second)).n == 0
-                && p.op(wrapping_sub(wrapping_add(a, READ_WORDS), 1)) == 0
+                && p.op((a +% READ_WORDS) -% 1) == 0
                 && (p.op(third) == TyPass::In || p.op(third) == TyPass::Sink)
             {
-                let i = slot(in slots, p.op(a));
+                let i = slot(in slots.as_slice(), p.op(a));
                 match values.try_get(i) {
                     Option::Some(v) => Value { bits: v, unit: false },
                     Option::None => return Option::None,
@@ -195,12 +195,12 @@ pub fn execute(
                 && p.op(second) == Pat::Bind
                 && p.tag(a) == Tag::Value
             {
-                let name = p.op(wrapping_add(a, BIND_NAME));
-                let existing = slot(in slots, name);
+                let name = p.op(a +% BIND_NAME);
+                let existing = slot(in slots.as_slice(), name);
                 if existing < roots.len() {
                     return Option::None;
                 }
-                let v = match regs.try_get(slot(in ids, p.op(a))) {
+                let v = match regs.try_get(slot(in ids.as_slice(), p.op(a))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -221,13 +221,13 @@ pub fn execute(
                 && p.tag(third) == Tag::Value
                 && names.spells(wrapping_u32(p.op(second)), in "=".as_bytes())
             {
-                let i = slot(in slots, p.op(a));
+                let i = slot(in slots.as_slice(), p.op(a));
                 if i == NO_SLOT
                     || (i < roots.len() && (wrapping_shr_u64(writable, wrapping_u32(i)) & 1) == 0)
                 {
                     return Option::None;
                 }
-                let v = match regs.try_get(slot(in ids, p.op(third))) {
+                let v = match regs.try_get(slot(in ids.as_slice(), p.op(third))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -236,7 +236,7 @@ pub fn execute(
                 }
                 unit
             } else if inst.op == Op::Unary || inst.op == Op::Binary {
-                let lhs = match regs.try_get(slot(in ids, p.op(second))) {
+                let lhs = match regs.try_get(slot(in ids.as_slice(), p.op(second))) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
@@ -253,7 +253,7 @@ pub fn execute(
                     && inst.n == BINARY_WORDS
                     && p.tag(third) == Tag::Value
                 {
-                    let rhs = match regs.try_get(slot(in ids, p.op(third))) {
+                    let rhs = match regs.try_get(slot(in ids.as_slice(), p.op(third))) {
                         Option::Some(v) => v,
                         Option::None => return Option::None,
                     };
@@ -274,45 +274,45 @@ pub fn execute(
                 } else {
                     return Option::None;
                 };
-                Value { bits: bits, unit: false }
+                Value { bits, unit: false }
             } else {
                 return Option::None;
             };
             set_register(inout ids, inout regs, widen_u64(inst.dest), result);
         }
         if b.term == Term::Return && b.tn == 1 && p.tag(b.ta) == Tag::Value {
-            let result = match regs.try_get(slot(in ids, p.op(b.ta))) {
+            let result = match regs.try_get(slot(in ids.as_slice(), p.op(b.ta))) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
             values.truncate(roots.len());
-            return Option::Some(ExitState { slots: values, result: result });
+            return Option::Some(ExitState { slots: values, result });
         }
         if b.term == Term::Jump && b.tn >= JUMP_PREFIX && p.tag(b.ta) == Tag::Block {
-            let n = p.op(wrapping_add(b.ta, 1));
-            if n != wrapping_sub(b.tn, JUMP_PREFIX) {
+            let n = p.op(b.ta +% 1);
+            if n != (b.tn -% JUMP_PREFIX) {
                 return Option::None;
             }
             for i in 0..n {
-                let pos = wrapping_add(wrapping_add(b.ta, JUMP_PREFIX), i);
+                let pos = (b.ta +% JUMP_PREFIX) +% i;
                 if p.tag(pos) != Tag::Value {
                     return Option::None;
                 }
-                match regs.try_get(slot(in ids, p.op(pos))) {
+                match regs.try_get(slot(in ids.as_slice(), p.op(pos))) {
                     Option::Some(v) => args.push(v),
                     Option::None => return Option::None,
                 }
             }
             pc = p.op(b.ta);
         } else if b.term == Term::Branch && b.tn == BRANCH_WORDS && p.tag(b.ta) == Tag::Value {
-            let cond = match regs.try_get(slot(in ids, p.op(b.ta))) {
+            let cond = match regs.try_get(slot(in ids.as_slice(), p.op(b.ta))) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
             if cond.unit {
                 return Option::None;
             }
-            let pos = wrapping_add(b.ta, if cond.bits == 0 { NO_BRANCH } else { 1 });
+            let pos = b.ta +% (if cond.bits == 0 { NO_BRANCH } else { 1 });
             if p.tag(pos) != Tag::Block {
                 return Option::None;
             }

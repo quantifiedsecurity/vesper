@@ -126,7 +126,7 @@ pub struct ReadinessQueue {
 
 fn ascii_lower(b: u8) -> u8 {
     if b >= 65 && b <= 90 {
-        wrapping_u8(wrapping_add(widen_u64(b), 32))
+        wrapping_u8(widen_u64(b) +% 32)
     } else {
         b
     }
@@ -137,19 +137,16 @@ fn is_ascii_ws(b: u8) -> bool {
 }
 
 fn slice_byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn eq_trimmed_lower(in name: Slice[u8], a: u64, b: u64, in target: Slice[u8]) -> bool {
-    let len = wrapping_sub(b, a);
+    let len = b -% a;
     if len != target.len() {
         return false;
     }
     for i in 0..len {
-        let ch = ascii_lower(slice_byte(in name, wrapping_add(a, i)));
+        let ch = ascii_lower(slice_byte(in name, a +% i));
         let tc = slice_byte(in target, i);
         if ch != tc {
             return false;
@@ -177,16 +174,16 @@ pub fn driver_kind_from_name(in name: Slice[u8]) -> Option[DriverKind] {
         if !is_ascii_ws(slice_byte(in name, a)) {
             break;
         }
-        a = wrapping_add(a, 1);
+        a = a +% 1;
     }
     loop {
         if b <= a {
             break;
         }
-        if !is_ascii_ws(slice_byte(in name, wrapping_sub(b, 1))) {
+        if !is_ascii_ws(slice_byte(in name, b -% 1)) {
             break;
         }
-        b = wrapping_sub(b, 1);
+        b = b -% 1;
     }
     if eq_trimmed_lower(in name, a, b, in "io_uring".as_bytes())
         || eq_trimmed_lower(in name, a, b, in "io-uring".as_bytes())
@@ -206,7 +203,7 @@ pub fn driver_kind_from_name(in name: Slice[u8]) -> Option[DriverKind] {
     Option::None
 }
 
-fn slot_at(in seq: ChunkSeq[RequestSlot], idx: u64) -> RequestSlot {
+fn slot_at(in seq: Slice[RequestSlot], idx: u64) -> RequestSlot {
     match seq.try_get(idx) {
         Option::Some(v) => v,
         Option::None => RequestSlot {
@@ -229,8 +226,8 @@ pub fn readiness_queue_new(
         return Fail::raise(DriverError::InvalidCapacity);
     }
     ReadinessQueue {
-        kind: kind,
-        capacity: capacity,
+        kind,
+        capacity,
         next_id: 1,
         waiting: ChunkSeq::new[RequestSlot](),
         ready: ChunkSeq::new[CompletionSlot](),
@@ -242,7 +239,7 @@ pub fn readiness_queue_kind(in q: ReadinessQueue) -> DriverKind {
 }
 
 pub fn readiness_queue_pending(in q: ReadinessQueue) -> u64 {
-    wrapping_add(q.waiting.len(), q.ready.len())
+    q.waiting.len() +% q.ready.len()
 }
 
 pub fn readiness_queue_in_flight(in q: ReadinessQueue) -> u64 {
@@ -265,23 +262,23 @@ pub fn readiness_queue_submit(
         return Fail::raise(DriverError::QueueFull);
     }
     let id = RequestId { bits: q.next_id };
-    q.next_id = wrapping_add(q.next_id, 1);
+    q.next_id = q.next_id +% 1;
     q.waiting.push(RequestSlot {
-        id: id,
-        fd: fd,
-        op: op,
-        offset: offset,
-        len: len,
-        token: token,
+        id,
+        fd,
+        op,
+        offset,
+        len,
+        token,
         cancelled: false,
     });
     id
 }
 
-pub fn readiness_queue_mark_cancelled(inout q: ReadinessQueue, id: RequestId) -> bool {
+pub fn readiness_queue_mark_cancelled(inout q.{waiting}: ReadinessQueue, id: RequestId) -> bool {
     let n = q.waiting.len();
     for i in 0..n {
-        let mut s = slot_at(in q.waiting, i);
+        let mut s = slot_at(in q.waiting.as_slice(), i);
         if s.id.bits == id.bits {
             s.cancelled = true;
             let _ok = q.waiting.try_set(i, s);
@@ -291,10 +288,10 @@ pub fn readiness_queue_mark_cancelled(inout q: ReadinessQueue, id: RequestId) ->
     false
 }
 
-pub fn readiness_queue_cancel_all(inout q: ReadinessQueue) -> u64 {
+pub fn readiness_queue_cancel_all(inout q.{waiting}: ReadinessQueue) -> u64 {
     let n = q.waiting.len();
     for i in 0..n {
-        let mut s = slot_at(in q.waiting, i);
+        let mut s = slot_at(in q.waiting.as_slice(), i);
         s.cancelled = true;
         let _ok = q.waiting.try_set(i, s);
     }
@@ -302,7 +299,7 @@ pub fn readiness_queue_cancel_all(inout q: ReadinessQueue) -> u64 {
 }
 
 pub fn readiness_queue_complete(
-    inout q: ReadinessQueue,
+    inout q.{ready, waiting}: ReadinessQueue,
     id: RequestId,
     ok: bool,
     bytes: u64,
@@ -313,7 +310,7 @@ pub fn readiness_queue_complete(
     let mut found_idx: u64 = 0;
     let mut was_cancelled = false;
     for i in 0..n {
-        let s = slot_at(in q.waiting, i);
+        let s = slot_at(in q.waiting.as_slice(), i);
         if s.id.bits == id.bits {
             found = true;
             found_idx = i;
@@ -324,22 +321,22 @@ pub fn readiness_queue_complete(
     if !found {
         return Fail::raise(DriverError::UnknownRequest);
     }
-    let last = wrapping_sub(n, 1);
+    let last = n -% 1;
     for j in found_idx..last {
-        let next_slot = slot_at(in q.waiting, wrapping_add(j, 1));
+        let next_slot = slot_at(in q.waiting.as_slice(), j +% 1);
         let _ok = q.waiting.try_set(j, next_slot);
     }
     let _popped = q.waiting.pop();
     q.ready.push(CompletionSlot {
-        id: id,
-        ok: ok,
-        bytes: bytes,
-        errno: errno,
+        id,
+        ok,
+        bytes,
+        errno,
         cancelled: was_cancelled,
     });
 }
 
-pub fn readiness_queue_take_ready(inout q: ReadinessQueue) -> ChunkSeq[CompletionSlot] {
+pub fn readiness_queue_take_ready(inout q.{ready}: ReadinessQueue) -> ChunkSeq[CompletionSlot] {
     replace(inout q.ready, ChunkSeq::new[CompletionSlot]())
 }
 
@@ -364,16 +361,16 @@ fn trim_ascii_bounds(in s: Slice[u8]) -> (u64, u64) {
         if !is_ascii_ws(slice_byte(in s, a)) {
             break;
         }
-        a = wrapping_add(a, 1);
+        a = a +% 1;
     }
     loop {
         if b <= a {
             break;
         }
-        if !is_ascii_ws(slice_byte(in s, wrapping_sub(b, 1))) {
+        if !is_ascii_ws(slice_byte(in s, b -% 1)) {
             break;
         }
-        b = wrapping_sub(b, 1);
+        b = b -% 1;
     }
     (a, b)
 }
@@ -436,7 +433,7 @@ pub fn max_workers() -> u64 {
 
 pub fn default_pool_config(workers: u64) -> PoolConfig {
     PoolConfig {
-        workers: workers,
+        workers,
         seed: 0,
         lifo_slot: true,
         driver_wakeup: true,
@@ -552,16 +549,16 @@ pub fn new_seeded_pool(config: PoolConfig) -> Result[SeededPool, PoolError] {
             local: ChunkSeq::new(),
             pinned: ChunkSeq::new(),
             lifo: Option::None,
-            rng: rng_new(config.seed, wrapping_add(i, 1)),
+            rng: rng_new(config.seed, i +% 1),
             ticks: 0,
             lifo_streak: 0,
             stats: empty_stats(),
         });
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     Result::Ok(SeededPool {
-        config: config,
-        workers: workers,
+        config,
+        workers,
         injector: ChunkSeq::new(),
         next_id: 1,
         live: 0,
@@ -593,7 +590,7 @@ fn pop_front_task(inout q: ChunkSeq[FiberTask]) -> Option[FiberTask] {
 }
 
 pub fn spawn_fiber(
-    inout pool: SeededPool,
+    inout pool.{injector, live, next_id, cancelled, closed}: SeededPool,
     yields: u64,
     fail_on_complete: bool,
     result_tag: u64,
@@ -603,20 +600,20 @@ pub fn spawn_fiber(
         return Result::Err(PoolError::PoolClosed);
     }
     let id = FiberId { bits: pool.next_id };
-    pool.next_id = wrapping_add(pool.next_id, 1);
-    pool.live = wrapping_add(pool.live, 1);
+    pool.next_id = pool.next_id +% 1;
+    pool.live = pool.live +% 1;
     let ev = if pool.cancelled {
         TraceEvent::TraceCancelled
     } else {
         TraceEvent::TraceStart
     };
     pool.injector.push(FiberTask {
-        id: id,
+        id,
         home: Option::None,
         remaining_yields: yields,
-        fail_on_complete: fail_on_complete,
-        result_tag: result_tag,
-        spawn_child_yields: spawn_child_yields,
+        fail_on_complete,
+        result_tag,
+        spawn_child_yields,
         event: ev,
     });
     Result::Ok(id)
@@ -636,19 +633,19 @@ pub fn spawn_pinned(
         return Result::Err(PoolError::NoSuchWorker(worker));
     }
     let id = FiberId { bits: pool.next_id };
-    pool.next_id = wrapping_add(pool.next_id, 1);
-    pool.live = wrapping_add(pool.live, 1);
+    pool.next_id = pool.next_id +% 1;
+    pool.live = pool.live +% 1;
     let ev = if pool.cancelled {
         TraceEvent::TraceCancelled
     } else {
         TraceEvent::TraceStart
     };
     let task = FiberTask {
-        id: id,
+        id,
         home: Option::Some(worker),
         remaining_yields: yields,
-        fail_on_complete: fail_on_complete,
-        result_tag: result_tag,
+        fail_on_complete,
+        result_tag,
         spawn_child_yields: Option::None,
         event: ev,
     };
@@ -662,7 +659,7 @@ pub fn spawn_pinned(
     Result::Ok(id)
 }
 
-pub fn cancel_pool(inout pool: SeededPool) {
+pub fn cancel_pool(inout pool.{cancelled}: SeededPool) {
     pool.cancelled = true;
 }
 
@@ -670,24 +667,14 @@ fn mod_u64(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
-    handle Fail[RuntimeError] in {
-        a % b
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    }
+    a % b
 }
 
 fn div_u64(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
-    handle Fail[RuntimeError] in {
-        a / b
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    }
+    a / b
 }
 
 copy struct PickedJob {
@@ -722,7 +709,7 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
             stolen_from: Option::None,
         };
     }
-    let half = div_u64(wrapping_add(vlen, 1), 2);
+    let half = div_u64(vlen +% 1, 2);
     let take_n = if half > 32 {
         32
     } else if half == 0 {
@@ -746,7 +733,7 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
             Option::Some(t) => stolen_batch.push(t),
             Option::None => break,
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let first_opt = pop_front_task(inout stolen_batch);
     let first = match first_opt {
@@ -770,12 +757,12 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
                     return x => x,
                     raise(e, k) => 0,
                 };
-                extra = wrapping_add(extra, 1);
+                extra = extra +% 1;
             }
             Option::None => break,
         }
     }
-    let total_stolen = wrapping_add(1, extra);
+    let total_stolen = 1 +% extra;
     let _ = handle Fail[RuntimeError] in {
         pool.workers[thief]
             .stats
@@ -792,15 +779,17 @@ fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob 
     }
 }
 
+fn exchange_slot(inout worker.{lifo}: WorkerState, task: Option[FiberTask]) -> Option[FiberTask] {
+    replace(inout worker.lifo, task)
+}
+
 fn exchange_lifo(
     inout workers: ChunkSeq[WorkerState],
     index: u64,
     task: Option[FiberTask]
 ) -> Option[FiberTask] {
     handle Fail[RuntimeError] in {
-        let previous = workers[index].lifo;
-        workers[index].lifo = task;
-        previous
+        exchange_slot(inout workers[index], task)
     } with {
         return value => value,
         raise(_, _) => Option::None,
@@ -988,14 +977,14 @@ fn next_job(inout pool: SeededPool, w: u64) -> PickedJob {
         if k >= n {
             break;
         }
-        let victim = mod_u64(wrapping_add(start, k), n);
+        let victim = mod_u64(start +% k, n);
         if victim != w {
             let stolen = try_steal_from(inout pool, w, victim);
             if stolen.found {
                 return stolen;
             }
         }
-        k = wrapping_add(k, 1);
+        k = k +% 1;
     }
     PickedJob {
         found: false,
@@ -1055,7 +1044,7 @@ fn worker_step(inout pool: SeededPool, w: u64) -> bool {
         t.event
     };
     let step_idx = pool.trace_step;
-    pool.trace_step = wrapping_add(pool.trace_step, 1);
+    pool.trace_step = pool.trace_step +% 1;
     pool.trace.push(TraceEntry {
         step: step_idx,
         worker: w,
@@ -1073,8 +1062,8 @@ fn worker_step(inout pool: SeededPool, w: u64) -> bool {
     match t.spawn_child_yields {
         Option::Some(cy) => {
             let cid = FiberId { bits: pool.next_id };
-            pool.next_id = wrapping_add(pool.next_id, 1);
-            pool.live = wrapping_add(pool.live, 1);
+            pool.next_id = pool.next_id +% 1;
+            pool.live = pool.live +% 1;
             let cev = if pool.cancelled {
                 TraceEvent::TraceCancelled
             } else {
@@ -1101,7 +1090,7 @@ fn worker_step(inout pool: SeededPool, w: u64) -> bool {
         let next_t = FiberTask {
             id: t.id,
             home: t.home,
-            remaining_yields: wrapping_sub(t.remaining_yields, 1),
+            remaining_yields: (t.remaining_yields -% 1),
             fail_on_complete: t.fail_on_complete,
             result_tag: t.result_tag,
             spawn_child_yields: Option::None,
@@ -1116,7 +1105,7 @@ fn worker_step(inout pool: SeededPool, w: u64) -> bool {
                 pool.completed.push(CompletedFiber { id: t.id, tag: t.result_tag });
             }
         }
-        pool.live = wrapping_sub(pool.live, 1);
+        pool.live = pool.live -% 1;
     }
     true
 }
@@ -1126,7 +1115,7 @@ pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
     let n = pool.workers.len();
     let mut chooser = rng_new(pool.config.seed, 0);
     let mut idle_rounds: u64 = 0;
-    let limit = wrapping_mul(n, 4);
+    let limit = n *% 4;
     loop {
         if pool.live == 0 {
             break;
@@ -1136,7 +1125,7 @@ pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
             idle_rounds = 0;
             continue;
         }
-        idle_rounds = wrapping_add(idle_rounds, 1);
+        idle_rounds = idle_rounds +% 1;
         if idle_rounds >= limit {
             break;
         }
@@ -1154,7 +1143,7 @@ pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
             raise(e, k) => empty_stats(),
         };
         wstats.push(st);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     PoolOutput {
         completed: replace(inout pool.completed, ChunkSeq::new()),

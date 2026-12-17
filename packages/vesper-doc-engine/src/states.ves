@@ -33,9 +33,9 @@ pub struct Graph {
     omitted: ChunkSeq[u8]
 }
 
-fn state (inout g: Graph, in key: Slice[u8], in label: Slice[u8]) -> u64 {
+fn state (inout g.{keys, labels}: Graph, in key: Slice[u8], in label: Slice[u8]) -> u64 {
     match index_of(in g.keys, in key) {
-        Option::Some(i) => wrapping_add(i, 1),
+        Option::Some(i) => i +% 1,
         Option::None => {
             push(inout g.keys, in key);
             push(inout g.labels, in label);
@@ -44,18 +44,29 @@ fn state (inout g: Graph, in key: Slice[u8], in label: Slice[u8]) -> u64 {
     }
 }
 
-fn named(inout g: Graph, in a: Ast, ty: u32) -> u64 {
+struct GraphScratch {
+    key: ChunkSeq[u8],
+    label: ChunkSeq[u8],
+    sources: ChunkSeq[u64]
+}
+
+fn named(
+    inout scratch.{key, label}: GraphScratch,
+    inout g.{keys, labels}: Graph,
+    in a: Ast,
+    ty: u32
+) -> u64 {
     if type_at(in a, ty).kind != TYPE_NAMED {
         return TERMINAL;
     }
-    let mut key = ChunkSeq::new[u8]();
-    let mut label = ChunkSeq::new[u8]();
-    put_type_json(inout key, in a, ty);
-    put_type_text(inout label, in a, ty);
-    state (inout g, in key.as_slice(), in label.as_slice())
+    scratch.key.clear();
+    scratch.label.clear();
+    put_type_json(inout scratch.key, in a, ty);
+    put_type_text(inout scratch.label, in a, ty);
+    state (inout g, in scratch.key.as_slice(), in scratch.label.as_slice())
 }
 
-fn omit(inout g: Graph, in name: Slice[u8], in suffix: Str) {
+fn omit(inout g.{omitted}: Graph, in name: Slice[u8], in suffix: Str) {
     let mut note = ChunkSeq::new[u8]();
     note.extend(in name);
     put(inout note, in suffix);
@@ -74,6 +85,11 @@ pub fn graph(
         edges: ChunkSeq::new[Edge](),
         omitted: ChunkSeq::new[u8]()
     };
+    let mut scratch = GraphScratch {
+        key: ChunkSeq::new[u8](),
+        label: ChunkSeq::new[u8](),
+        sources: ChunkSeq::new[u64]()
+    };
     // A declared but unused state is visible even when it has no transitions.
     for k in 0..adts.len() {
         let id = adts.try_get(k).unwrap_or(none());
@@ -82,11 +98,11 @@ pub fn graph(
         if list_len(in a, d.generics) == 0
             && nominal_mode(in world, in a, id, in name.as_str()) == MODE_LINEAR
         {
-            let mut key = ChunkSeq::new[u8]();
-            put(inout key, in "{\"Named\":[");
-            put_json_string(inout key, in name.as_bytes());
-            put(inout key, in ",[]]}");
-            let _ = state (inout g, in key.as_slice(), in name.as_bytes());
+            scratch.key.clear();
+            put(inout scratch.key, in "{\"Named\":[");
+            put_json_string(inout scratch.key, in name.as_bytes());
+            put(inout scratch.key, in ",[]]}");
+            let _ = state (inout g, in scratch.key.as_slice(), in name.as_bytes());
         }
     }
     for k in 0..functions.len() {
@@ -98,33 +114,33 @@ pub fn graph(
             continue;
         }
         let mut owned: u64 = 0;
-        let mut sources = ChunkSeq::new[u64]();
+        scratch.sources.clear();
         for j in 0..list_len(in a, f.params) {
             let p = param_node(in a, list_at(in a, f.params, j));
             let mut src = TERMINAL;
             if signature_mode(in world, in a, none(), f.generics, p.ty) == MODE_LINEAR {
-                src = named(inout g, in a, p.ty);
+                src = named(inout scratch, inout g, in a, p.ty);
                 if p.pass == PASS_SINK {
-                    owned = wrapping_add(owned, 1);
+                    owned = owned +% 1;
                 }
                 if p.pass != PASS_IN && src == TERMINAL {
-                    let mut note = ChunkSeq::new[u8]();
-                    note.extend(in name.as_bytes());
-                    put(inout note, in " parameter ");
-                    put_number(inout note, j);
-                    omit(inout g, in note.as_slice(), in ": non-nominal linear state");
+                    scratch.label.clear();
+                    scratch.label.extend(in name.as_bytes());
+                    put(inout scratch.label, in " parameter ");
+                    put_number(inout scratch.label, j);
+                    omit(inout g, in scratch.label.as_slice(), in ": non-nominal linear state");
                 }
             }
-            sources.push(src);
+            scratch.sources.push(src);
         }
         let linear = signature_mode(in world, in a, none(), f.generics, f.result) == MODE_LINEAR;
         let dest = if linear {
-            named(inout g, in a, f.result)
+            named(inout scratch, inout g, in a, f.result)
         } else {
             TERMINAL
         };
-        for j in 0..sources.len() {
-            let src = sources.try_get(j).unwrap_or(TERMINAL);
+        for j in 0..scratch.sources.len() {
+            let src = scratch.sources.try_get(j).unwrap_or(TERMINAL);
             let p = param_node(in a, list_at(in a, f.params, j));
             if src == TERMINAL || p.pass == PASS_IN {
                 continue;
@@ -166,7 +182,7 @@ fn key_json(inout o: ChunkSeq[u8], in g: Graph, id: u64) {
     if id == TERMINAL {
         put(inout o, in "null");
     } else {
-        let item = get(in g.keys, wrapping_sub(id, 1));
+        let item = get(in g.keys, id -% 1);
         put_json_string(inout o, in item.as_slice());
     }
 }
@@ -180,14 +196,17 @@ fn reachable(in g: Graph) -> ChunkSeq[bool] {
         seen.push(false);
     }
     let mut pending = ChunkSeq::new[u64]();
-    pending.push(TERMINAL);
-    while pending.len() != 0 {
-        let id = pending.pop().unwrap_or(TERMINAL);
+    pending.resize(seen.len(), TERMINAL);
+    let mut tail: u64 = 1;
+    while tail > 0 {
+        tail = tail -% 1;
+        let id = pending.try_get(tail).unwrap_or(TERMINAL);
         for i in 0..g.edges.len() {
             let e = edge_at(in g, i);
             if id == e.dest && !seen.try_get(e.source).unwrap_or(true) {
                 let _ = seen.try_set(e.source, true);
-                pending.push(e.source);
+                let _ = pending.try_set(tail, e.source);
+                tail = tail +% 1;
             }
         }
     }
@@ -234,7 +253,7 @@ pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
         if i != 0 {
             o.push(JSON_COMMA);
         }
-        let id = wrapping_add(sorted.try_get(i).unwrap_or(0), 1);
+        let id = sorted.try_get(i).unwrap_or(0) +% 1;
         put(inout o, in "{\"identity\":");
         key_json(inout o, in g, id);
         put(inout o, in ",\"terminal_path_exists\":");
@@ -254,15 +273,13 @@ pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8
     let mut o = ChunkSeq::new[u8]();
     let sorted = order(in g.keys);
     let mut ids = ChunkSeq::new[u64]();
-    ids.push(TERMINAL);
-    for _ in 0..sorted.len() {
-        ids.push(TERMINAL);
-    }
+    ids.resize(sorted.len() +% 1, TERMINAL);
+
     for i in 0..sorted.len() {
         let pos = sorted.try_get(i).unwrap_or(0);
         let key = get(in g.keys, pos);
         let sym = intern(inout names, in key.as_slice());
-        let _ = ids.try_set(wrapping_add(pos, 1), sym);
+        let _ = ids.try_set(pos +% 1, sym);
     }
     put(inout o, in "\"typestate_edges\":[");
     for i in 0..g.edges.len() {
@@ -301,10 +318,7 @@ pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8
         if i != 0 {
             o.push(JSON_COMMA);
         }
-        put_number(
-            inout o,
-            ids.try_get(wrapping_add(sorted.try_get(i).unwrap_or(0), 1)).unwrap_or(TERMINAL)
-        );
+        put_number(inout o, ids.try_get(sorted.try_get(i).unwrap_or(0) +% 1).unwrap_or(TERMINAL));
     }
     put(inout o, in "],\"typestate_labels\":[");
     for i in 0..sorted.len() {

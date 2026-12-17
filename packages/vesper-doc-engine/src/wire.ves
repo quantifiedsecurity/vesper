@@ -67,7 +67,7 @@ struct Registry {
 }
 
 fn name_ok(in b: Slice[u8]) -> bool {
-    if b.len() == 0 || b.len() > MAX_PATH {
+    if b.is_empty() || b.len() > MAX_PATH {
         return false;
     }
     for i in 0..b.len() {
@@ -79,7 +79,7 @@ fn name_ok(in b: Slice[u8]) -> bool {
 }
 
 fn width(in b: Slice[u8]) -> Option[u64] {
-    if b.len() == 0 {
+    if b.is_empty() {
         return Option::None;
     }
     let mut n = 0u64;
@@ -88,7 +88,7 @@ fn width(in b: Slice[u8]) -> Option[u64] {
         if c < DIGIT_ZERO || c > DIGIT_NINE {
             return Option::None;
         }
-        n = wrapping_add(wrapping_mul(n, DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        n = (n *% DECIMAL) +% widen_u64(c -% DIGIT_ZERO);
         if n > MAX_WIDTH {
             return Option::None;
         }
@@ -99,7 +99,7 @@ fn width(in b: Slice[u8]) -> Option[u64] {
 fn array(in b: Slice[u8], in prefix: Str) -> bool {
     b.len() > prefix.len()
         && same_str(in b[0..prefix.len()], in prefix)
-        && byte(in b, wrapping_sub(b.len(), 1)) == CLOSE_BRACKET
+        && byte(in b, b.len() -% 1) == CLOSE_BRACKET
 }
 
 fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
@@ -108,7 +108,7 @@ fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
     let pad = array(in b, in PAD);
     if pad || array(in b, in BYTES) {
         let from = if pad { PAD.len() } else { BYTES.len() };
-        f.width = width(in b[from..wrapping_sub(end, 1)])?;
+        f.width = width(in b[from..(end -% 1)])?;
         if pad {
             f.endian = ENDIAN_ZERO_PAD;
         }
@@ -117,7 +117,7 @@ fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
     if end > 1 && (byte(in b, 0) == LOWER_U || byte(in b, 0) == LOWER_I) {
         let mut to = end;
         if end > LE.len() {
-            let suffix = b[wrapping_sub(end, LE.len())..end];
+            let suffix = b[(end -% LE.len())..end];
             if same_str(in suffix, in LE) {
                 f.endian = ENDIAN_LITTLE;
             }
@@ -125,7 +125,7 @@ fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
                 f.endian = ENDIAN_BIG;
             }
             if f.endian != ENDIAN_NATIVE {
-                to = wrapping_sub(end, LE.len());
+                to = end -% LE.len();
             }
         }
         let bits = width(in b[1..to]).unwrap_or(0);
@@ -147,15 +147,16 @@ fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
 
 struct Walk {
     path: ChunkSeq[u64],
+    field_path: ChunkSeq[u8],
     steps: u64,
     spans: ChunkSeq[u8],
     leaves: u64
 }
 
-fn padding(inout layouts: Layouts, in label: Slice[u8], bytes: u64, align: u64) -> bool {
+fn padding(inout layouts.{error}: Layouts, in label: Slice[u8], bytes: u64, align: u64) -> bool {
     // Every Bridge scalar has power-of-two alignment. Nested records
     // inherit the maximum of those alignments.
-    let mask = wrapping_sub(align, 1);
+    let mask = align -% 1;
     if align == 0 || (align & mask) != 0 {
         put(inout layouts.error, in "invalid wire alignment");
         return true;
@@ -171,19 +172,12 @@ fn padding(inout layouts: Layouts, in label: Slice[u8], bytes: u64, align: u64) 
     put(inout layouts.error, in " requires alignment ");
     put_number(inout layouts.error, align);
     put(inout layouts.error, in "; add explicit ZeroPad[");
-    put_number(inout layouts.error, wrapping_sub(align, remainder));
+    put_number(inout layouts.error, align -% remainder);
     put(inout layouts.error, in "]");
     true
 }
 
-fn visit(
-    in r: Registry,
-    id: u64,
-    base: u64,
-    in prefix: Slice[u8],
-    inout w: Walk,
-    inout l: Layouts
-) -> Option[Field] {
+fn visit(in r: Registry, id: u64, base: u64, inout w: Walk, inout l: Layouts) -> Option[Field] {
     if w.path.len() >= MAX_DEPTH {
         return Option::None;
     }
@@ -196,26 +190,25 @@ fn visit(
     w.path.push(id);
     let mut layout = Field { width: 0, alignment: 1, endian: ENDIAN_NATIVE, nested: id };
     let from = r.offsets.try_get(id)?;
-    let end = r.offsets.try_get(wrapping_add(id, 1))?;
+    let end = r.offsets.try_get(id +% 1)?;
     for j in from..end {
         if w.steps == 0 {
             return Option::None;
         }
-        w.steps = wrapping_sub(w.steps, 1);
-        let mut path = ChunkSeq::new[u8]();
-        if prefix.len() != 0 {
-            path.extend(in prefix);
-            path.push(DOT);
+        w.steps = w.steps -% 1;
+        let start = w.field_path.len();
+        if start != 0 {
+            w.field_path.push(DOT);
         }
         let field_name = get(in r.names, j);
-        path.extend(in field_name.as_slice());
-        if path.len() > MAX_PATH {
+        w.field_path.extend(in field_name.as_slice());
+        if w.field_path.len() > MAX_PATH {
             return Option::None;
         }
-        let offset = wrapping_add(base, layout.width);
+        let offset = base +% layout.width;
         let mut f = r.types.try_get(j)?;
         if f.nested != MISSING {
-            f = visit(in r, f.nested, offset, in path.as_slice(), inout w, inout l)?;
+            f = visit(in r, f.nested, offset, inout w, inout l)?;
         } else {
             if offset / CACHE_LINE_BYTES > MAX_LINE || w.leaves >= MAX_FIELDS {
                 return Option::None;
@@ -223,23 +216,24 @@ fn visit(
             if w.leaves != 0 {
                 w.spans.push(JSON_COMMA);
             }
-            w.leaves = wrapping_add(w.leaves, 1);
-            let symbol = intern(inout l.symbols, in path.as_slice());
+            w.leaves = w.leaves +% 1;
+            let symbol = intern(inout l.symbols, in w.field_path.as_slice());
             self::types::span(inout w.spans, offset, f.width, f.endian, symbol);
             if l.symbols.len() > MAX_OUTPUT_BYTES {
                 return Option::None;
             }
         }
-        if padding(inout l, in path.as_slice(), layout.width, f.alignment) {
+        if padding(inout l, in w.field_path.as_slice(), layout.width, f.alignment) {
             return Option::None;
         }
-        layout.width = wrapping_add(layout.width, f.width);
+        layout.width = layout.width +% f.width;
         if layout.width > MAX_WIDTH {
             return Option::None;
         }
         if f.alignment > layout.alignment {
             layout.alignment = f.alignment;
         }
+        w.field_path.truncate(start);
     }
     let _ = w.path.pop();
     let record = get(in r.records, id);
@@ -260,7 +254,7 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     }
     let decls = elements(in d, field(in d, in b, 0, in "declarations"))?;
     let roots = elements(in d, field(in d, in b, 0, in "roots"))?;
-    if decls.len() > MAX_RECORDS || roots.len() == 0 || roots.len() > MAX_RECORDS {
+    if decls.len() > MAX_RECORDS || roots.is_empty() || roots.len() > MAX_RECORDS {
         return Option::None;
     }
     let mut r = Registry {
@@ -283,7 +277,7 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     for i in 0..decls.len() {
         r.offsets.push(count(in r.names));
         let items = elements(in d, field(in d, in b, decls.try_get(i)?, in "fields"))?;
-        if wrapping_add(items.len(), count(in r.names)) > MAX_FIELDS {
+        if (items.len() +% count(in r.names)) > MAX_FIELDS {
             return Option::None;
         }
         let mut seen = strs_new();
@@ -308,11 +302,12 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
         let id = index_of(in r.records, in name.as_slice())?;
         let mut w = Walk {
             path: ChunkSeq::new[u64](),
+            field_path: ChunkSeq::new[u8](),
             steps: MAX_STEPS,
             spans: ChunkSeq::new[u8](),
             leaves: 0
         };
-        let layout = visit(in r, id, 0, in "".as_bytes(), inout w, inout l)?;
+        let layout = visit(in r, id, 0, inout w, inout l)?;
         if i != 0 {
             l.diagrams.push(JSON_COMMA);
         }
@@ -335,7 +330,7 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
 pub fn read(inout l: Layouts, in path: Slice[u8]) eff [Ffi[StdFs]] {
     match bounded(in path, MAX_BYTES) {
         Option::Some(b) => {
-            if !compile(inout l, in b.as_slice()).unwrap_or(false) && l.error.len() == 0 {
+            if !compile(inout l, in b.as_slice()).unwrap_or(false) && l.error.is_empty() {
                 put(inout l.error, in "invalid or over-budget wire layout declaration");
             }
         },

@@ -33,7 +33,7 @@ fn byte_at(in s: Slice[u8], i: u64) -> u64 {
     }
 }
 
-fn seq_byte(in s: ChunkSeq[u8], i: u64) -> u64 {
+fn seq_byte(in s: Slice[u8], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
@@ -58,7 +58,7 @@ fn is_ascii_alnum(c: u64) -> bool {
 
 fn to_upper(c: u64) -> u64 {
     if is_ascii_lower(c) {
-        wrapping_sub(c, ASCII_CASE_DELTA)
+        c -% ASCII_CASE_DELTA
     } else {
         c
     }
@@ -66,7 +66,7 @@ fn to_upper(c: u64) -> u64 {
 
 fn to_lower(c: u64) -> u64 {
     if is_ascii_upper(c) {
-        wrapping_add(c, ASCII_CASE_DELTA)
+        c +% ASCII_CASE_DELTA
     } else {
         c
     }
@@ -149,11 +149,11 @@ pub fn m_pac_ident(in raw: Slice[u8], upper: bool) -> ChunkSeq[u8] {
             } else {
                 push_byte(inout r#out, CH_UNDERSCORE);
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         } else {
             // Non-ASCII UTF-8 scalar value maps to a single `_`.
             push_byte(inout r#out, CH_UNDERSCORE);
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             loop {
                 if i >= n {
                     break;
@@ -162,14 +162,14 @@ pub fn m_pac_ident(in raw: Slice[u8], upper: bool) -> ChunkSeq[u8] {
                 if c < UTF8_CONT_MIN || c > UTF8_CONT_MAX {
                     break;
                 }
-                i = wrapping_add(i, 1);
+                i = i +% 1;
             }
         }
     }
     if !has_non_underscore {
         return ChunkSeq::new();
     }
-    if is_ascii_digit(seq_byte(in r#out, 0)) {
+    if is_ascii_digit(seq_byte(in r#out.as_slice(), 0)) {
         let mut prefixed: ChunkSeq[u8] = ChunkSeq::new();
         push_byte(inout prefixed, if upper { CH_UPPER_R } else { CH_LOWER_R });
         prefixed.extend(in r#out.as_slice());
@@ -185,7 +185,7 @@ pub fn m_pac_ident(in raw: Slice[u8], upper: bool) -> ChunkSeq[u8] {
 // on `EmptyIdentifier`).
 pub fn m_pac_type_name(in raw: Slice[u8]) -> ChunkSeq[u8] {
     let snake = m_pac_ident(in raw, false);
-    if snake.len() == 0 {
+    if snake.is_empty() {
         return ChunkSeq::new();
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
@@ -196,7 +196,7 @@ pub fn m_pac_type_name(in raw: Slice[u8]) -> ChunkSeq[u8] {
         if i >= n {
             break;
         }
-        let c = seq_byte(in snake, i);
+        let c = seq_byte(in snake.as_slice(), i);
         if c == CH_UNDERSCORE {
             up = true;
         } else if up {
@@ -205,9 +205,9 @@ pub fn m_pac_type_name(in raw: Slice[u8]) -> ChunkSeq[u8] {
         } else {
             push_byte(inout r#out, c);
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    if r#out.len() == 0 {
+    if r#out.is_empty() {
         return ChunkSeq::new();
     }
     if seq_eq_lit(in r#out, in "Self".as_bytes()) {
@@ -232,8 +232,6 @@ const CH_LOWER_T: u64 = 116;
 const CH_LOWER_X: u64 = 120;
 const RADIX_10: u64 = 10;
 const RADIX_16: u64 = 16;
-const HEX_MASK: u64 = 15;
-const HEX_SHIFT: u64 = 4;
 const NONE_IDX: u64 = 18446744073709551615;
 
 const CLASS_READ_ONLY: u64 = 0;
@@ -258,74 +256,63 @@ copy struct ScopeSpan {
 }
 
 fn word_at(in words: Slice[u64], i: u64) -> u64 {
-    match words.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    words.try_get(i).unwrap_or(0)
 }
 
 fn push_slice(inout out_b: ChunkSeq[u8], in bytes: Slice[u8], off: u64, len: u64) {
     if len == 0 {
         return;
     }
-    let end = wrapping_add(off, len);
+    let end = off +% len;
     out_b.extend(in bytes[off..end]);
 }
 
-fn push_u64_dec(inout out_b: ChunkSeq[u8], n: u64) {
-    if n == 0 {
-        push_byte(inout out_b, CH_0);
-        return;
+// Digits are produced least-significant first. Reverse just the new
+// suffix so formatting does not need a temporary allocation.
+fn reverse_digits(inout out_b: ChunkSeq[u8], start: u64) {
+    let end = out_b.len();
+    for i in 0..((end -% start) / 2) {
+        let left = start +% i;
+        let right = (end -% 1) -% i;
+        let a = out_b.try_get(left).unwrap_or(0);
+        let b = out_b.try_get(right).unwrap_or(0);
+        let _ = out_b.try_set(left, b);
+        let _ = out_b.try_set(right, a);
     }
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
+}
+
+fn push_u64_dec(inout out_b: ChunkSeq[u8], n: u64) {
+    let start = out_b.len();
     let mut v = n;
     loop {
+        push_byte(inout out_b, CH_0 +% (v % RADIX_10));
+        v = v / RADIX_10;
         if v == 0 {
             break;
         }
-        push_byte(inout digits, wrapping_add(CH_0, v % RADIX_10));
-        v = v / RADIX_10;
     }
-    let mut k = digits.len();
-    loop {
-        if k == 0 {
-            break;
-        }
-        k = wrapping_sub(k, 1);
-        push_byte(inout out_b, seq_byte(in digits, k));
-    }
+    reverse_digits(inout out_b, start);
 }
 
 fn push_u64_hex(inout out_b: ChunkSeq[u8], n: u64) {
     push_byte(inout out_b, CH_0);
     push_byte(inout out_b, CH_LOWER_X);
-    if n == 0 {
-        push_byte(inout out_b, CH_0);
-        return;
-    }
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
+    let start = out_b.len();
     let mut v = n;
     loop {
+        let digit = v % RADIX_16;
+        let ch = if digit < RADIX_10 {
+            CH_0 +% digit
+        } else {
+            CH_LOWER_A +% (digit -% RADIX_10)
+        };
+        push_byte(inout out_b, ch);
+        v = v / RADIX_16;
         if v == 0 {
             break;
         }
-        let d = v & HEX_MASK;
-        let ch = if d < RADIX_10 {
-            wrapping_add(CH_0, d)
-        } else {
-            wrapping_add(CH_LOWER_A, wrapping_sub(d, RADIX_10))
-        };
-        push_byte(inout digits, ch);
-        v = v >> HEX_SHIFT;
     }
-    let mut k = digits.len();
-    loop {
-        if k == 0 {
-            break;
-        }
-        k = wrapping_sub(k, 1);
-        push_byte(inout out_b, seq_byte(in digits, k));
-    }
+    reverse_digits(inout out_b, start);
 }
 
 fn push_debug_str(inout out_b: ChunkSeq[u8], in bytes: Slice[u8], off: u64, len: u64) {
@@ -335,7 +322,7 @@ fn push_debug_str(inout out_b: ChunkSeq[u8], in bytes: Slice[u8], off: u64, len:
         if i >= len {
             break;
         }
-        let c = byte_at(in bytes, wrapping_add(off, i));
+        let c = byte_at(in bytes, off +% i);
         if c == CH_DQUOTE {
             push_byte(inout out_b, CH_BACKSLASH);
             push_byte(inout out_b, CH_DQUOTE);
@@ -354,7 +341,7 @@ fn push_debug_str(inout out_b: ChunkSeq[u8], in bytes: Slice[u8], off: u64, len:
         } else {
             push_byte(inout out_b, c);
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     push_byte(inout out_b, CH_DQUOTE);
 }
@@ -393,8 +380,8 @@ fn push_seq_span(inout out_b: ChunkSeq[u8], in pool: ChunkSeq[u8], off: u64, len
         if i >= len {
             break;
         }
-        push_byte(inout out_b, seq_byte(in pool, wrapping_add(off, i)));
-        i = wrapping_add(i, 1);
+        push_byte(inout out_b, seq_byte(in pool.as_slice(), off +% i));
+        i = i +% 1;
     }
 }
 
@@ -407,10 +394,10 @@ fn seq_span_eq(in pool: ChunkSeq[u8], off: u64, len: u64, in id: Slice[u8]) -> b
         if i >= len {
             return true;
         }
-        if seq_byte(in pool, wrapping_add(off, i)) != byte_at(in id, i) {
+        if seq_byte(in pool.as_slice(), off +% i) != byte_at(in id, i) {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -434,11 +421,11 @@ fn scope_insert(
             },
             Option::None => {},
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let off = pool.len();
     pool.extend(in id);
-    scope.push(ScopeSpan { off: off, len: id_len });
+    scope.push(ScopeSpan { off, len: id_len });
     true
 }
 
@@ -512,30 +499,30 @@ fn find_periph_word_idx(
 ) -> u64 {
     let mut cur = periphs_start;
     let mut pi: u64 = 0;
-    let sel_end = wrapping_add(sel_off, sel_len);
+    let sel_end = sel_off +% sel_len;
     loop {
         if pi >= num_periphs {
             return NONE_IDX;
         }
         let pname_off = word_at(in words, cur);
-        let pname_len = word_at(in words, wrapping_add(cur, 1));
+        let pname_len = word_at(in words, cur +% 1);
         if pname_len == sel_len
-            && bytes[pname_off..wrapping_add(pname_off, pname_len)].eq(in bytes[sel_off..sel_end])
+            && bytes[pname_off..(pname_off +% pname_len)].eq(in bytes[sel_off..sel_end])
         {
             return cur;
         }
-        let nregs = word_at(in words, wrapping_add(cur, 3));
-        cur = wrapping_add(cur, 4);
+        let nregs = word_at(in words, cur +% 3);
+        cur = cur +% 4;
         let mut ri: u64 = 0;
         loop {
             if ri >= nregs {
                 break;
             }
-            let nfields = word_at(in words, wrapping_add(cur, 7));
-            cur = wrapping_add(cur, wrapping_add(8, wrapping_mul(nfields, 6)));
-            ri = wrapping_add(ri, 1);
+            let nfields = word_at(in words, cur +% 7);
+            cur = cur +% (8 +% (nfields *% 6));
+            ri = ri +% 1;
         }
-        pi = wrapping_add(pi, 1);
+        pi = pi +% 1;
     }
 }
 
@@ -548,9 +535,9 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
     let src_len = word_at(in words, 5);
     let has_sel = word_at(in words, 6);
     let num_sel = word_at(in words, 7);
-    let periphs_hdr = wrapping_add(8, wrapping_mul(num_sel, 2));
+    let periphs_hdr = 8 +% (num_sel *% 2);
     let num_periphs = word_at(in words, periphs_hdr);
-    let periphs_start = wrapping_add(periphs_hdr, 1);
+    let periphs_start = periphs_hdr +% 1;
 
     let mut sel_ptrs: ChunkSeq[u64] = ChunkSeq::new();
     if has_sel != 0 {
@@ -559,8 +546,8 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             if si >= num_sel {
                 break;
             }
-            let soff = word_at(in words, wrapping_add(8, wrapping_mul(si, 2)));
-            let slen = word_at(in words, wrapping_add(9, wrapping_mul(si, 2)));
+            let soff = word_at(in words, 8 +% (si *% 2));
+            let slen = word_at(in words, 9 +% (si *% 2));
             let widx = find_periph_word_idx(
                 in words,
                 in bytes,
@@ -573,7 +560,7 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
                 return err_one_slice(PAC_ERR_UNKNOWN_PERIPH, in bytes, soff, slen);
             }
             sel_ptrs.push(widx);
-            si = wrapping_add(si, 1);
+            si = si +% 1;
         }
     } else {
         let mut cur = periphs_start;
@@ -583,18 +570,18 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
                 break;
             }
             sel_ptrs.push(cur);
-            let nregs = word_at(in words, wrapping_add(cur, 3));
-            cur = wrapping_add(cur, 4);
+            let nregs = word_at(in words, cur +% 3);
+            cur = cur +% 4;
             let mut ri: u64 = 0;
             loop {
                 if ri >= nregs {
                     break;
                 }
-                let nfields = word_at(in words, wrapping_add(cur, 7));
-                cur = wrapping_add(cur, wrapping_add(8, wrapping_mul(nfields, 6)));
-                ri = wrapping_add(ri, 1);
+                let nfields = word_at(in words, cur +% 7);
+                cur = cur +% (8 +% (nfields *% 6));
+                ri = ri +% 1;
             }
-            pi = wrapping_add(pi, 1);
+            pi = pi +% 1;
         }
     }
 
@@ -614,34 +601,22 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             if li >= src_len {
                 if line_start < src_len {
                     r#out.extend(in "// ".as_bytes());
-                    push_slice(
-                        inout r#out,
-                        in bytes,
-                        wrapping_add(src_off, line_start),
-                        wrapping_sub(src_len, line_start)
-                    );
+                    push_slice(inout r#out, in bytes, src_off +% line_start, src_len -% line_start);
                     push_byte(inout r#out, CH_LF);
                 }
                 break;
             }
-            if byte_at(in bytes, wrapping_add(src_off, li)) == CH_LF {
+            if byte_at(in bytes, src_off +% li) == CH_LF {
                 let mut line_end = li;
-                if line_end > line_start
-                    && byte_at(in bytes, wrapping_add(src_off, wrapping_sub(line_end, 1))) == CH_CR
-                {
-                    line_end = wrapping_sub(line_end, 1);
+                if line_end > line_start && byte_at(in bytes, src_off +% (line_end -% 1)) == CH_CR {
+                    line_end = line_end -% 1;
                 }
                 r#out.extend(in "// ".as_bytes());
-                push_slice(
-                    inout r#out,
-                    in bytes,
-                    wrapping_add(src_off, line_start),
-                    wrapping_sub(line_end, line_start)
-                );
+                push_slice(inout r#out, in bytes, src_off +% line_start, line_end -% line_start);
                 push_byte(inout r#out, CH_LF);
-                line_start = wrapping_add(li, 1);
+                line_start = li +% 1;
             }
-            li = wrapping_add(li, 1);
+            li = li +% 1;
         }
     }
 
@@ -658,22 +633,22 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             Option::None => break,
         };
         let pname_off = word_at(in words, pcur);
-        let pname_len = word_at(in words, wrapping_add(pcur, 1));
-        let pbase = word_at(in words, wrapping_add(pcur, 2));
-        let nregs = word_at(in words, wrapping_add(pcur, 3));
+        let pname_len = word_at(in words, pcur +% 1);
+        let pbase = word_at(in words, pcur +% 2);
+        let nregs = word_at(in words, pcur +% 3);
         if nregs == 0 {
             return err_one_slice(PAC_ERR_NO_REGISTERS, in bytes, pname_off, pname_len);
         }
-        let pslice = bytes[pname_off..wrapping_add(pname_off, pname_len)];
+        let pslice = bytes[pname_off..(pname_off +% pname_len)];
         let pmod = m_pac_ident(in pslice, false);
-        if pmod.len() == 0 {
+        if pmod.is_empty() {
             return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, pname_off, pname_len);
         }
         if !scope_insert(inout top_scope, inout top_pool, in pmod.as_slice()) {
             return err_collision(in bytes, dev_off, dev_len, in pmod);
         }
         let ty = m_pac_type_name(in pslice);
-        if ty.len() == 0 {
+        if ty.is_empty() {
             return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, pname_off, pname_len);
         }
 
@@ -699,32 +674,32 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
         let mut struct_pool: ChunkSeq[u8] = ChunkSeq::new();
         let mut field_classes: ChunkSeq[u64] = ChunkSeq::new();
 
-        let mut rcur = wrapping_add(pcur, 4);
+        let mut rcur = pcur +% 4;
         let mut ri: u64 = 0;
         loop {
             if ri >= nregs {
                 break;
             }
             let rpath_off = word_at(in words, rcur);
-            let rpath_len = word_at(in words, wrapping_add(rcur, 1));
-            let raddr = word_at(in words, wrapping_add(rcur, 3));
-            let rbits = word_at(in words, wrapping_add(rcur, 4));
-            let rreset = word_at(in words, wrapping_add(rcur, 5));
-            let rclass = word_at(in words, wrapping_add(rcur, 6));
-            let nfields = word_at(in words, wrapping_add(rcur, 7));
+            let rpath_len = word_at(in words, rcur +% 1);
+            let raddr = word_at(in words, rcur +% 3);
+            let rbits = word_at(in words, rcur +% 4);
+            let rreset = word_at(in words, rcur +% 5);
+            let rclass = word_at(in words, rcur +% 6);
+            let nfields = word_at(in words, rcur +% 7);
 
             let mut local_off = rpath_off;
             let mut local_len = rpath_len;
-            let prefix_len = wrapping_add(pname_len, 1);
+            let prefix_len = pname_len +% 1;
             if rpath_len >= prefix_len
-                && bytes[rpath_off..wrapping_add(rpath_off, pname_len)].eq(in pslice)
-                && byte_at(in bytes, wrapping_add(rpath_off, pname_len)) == CH_DOT
+                && bytes[rpath_off..(rpath_off +% pname_len)].eq(in pslice)
+                && byte_at(in bytes, rpath_off +% pname_len) == CH_DOT
             {
-                local_off = wrapping_add(rpath_off, prefix_len);
-                local_len = wrapping_sub(rpath_len, prefix_len);
+                local_off = rpath_off +% prefix_len;
+                local_len = rpath_len -% prefix_len;
             }
-            let rmod = m_pac_ident(in bytes[local_off..wrapping_add(local_off, local_len)], false);
-            if rmod.len() == 0 {
+            let rmod = m_pac_ident(in bytes[local_off..(local_off +% local_len)], false);
+            if rmod.is_empty() {
                 return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, local_off, local_len);
             }
             if !scope_insert(inout pscope, inout ppool, in rmod.as_slice()) {
@@ -753,23 +728,20 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             scope_seed_lit(inout fscope, inout fpool, in "ADDRESS".as_bytes());
             scope_seed_lit(inout fscope, inout fpool, in "RESET".as_bytes());
 
-            let mut fcur = wrapping_add(rcur, 8);
+            let mut fcur = rcur +% 8;
             let mut fi: u64 = 0;
             loop {
                 if fi >= nfields {
                     break;
                 }
                 let fname_off = word_at(in words, fcur);
-                let fname_len = word_at(in words, wrapping_add(fcur, 1));
-                let foff = word_at(in words, wrapping_add(fcur, 2));
-                let fmask = word_at(in words, wrapping_add(fcur, 4));
-                let faccess = word_at(in words, wrapping_add(fcur, 5));
+                let fname_len = word_at(in words, fcur +% 1);
+                let foff = word_at(in words, fcur +% 2);
+                let fmask = word_at(in words, fcur +% 4);
+                let faccess = word_at(in words, fcur +% 5);
 
-                let fid = m_pac_ident(
-                    in bytes[fname_off..wrapping_add(fname_off, fname_len)],
-                    true
-                );
-                if fid.len() == 0 {
+                let fid = m_pac_ident(in bytes[fname_off..(fname_off +% fname_len)], true);
+                if fid.is_empty() {
                     return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, fname_off, fname_len);
                 }
                 let mut shift_id: ChunkSeq[u8] = ChunkSeq::new();
@@ -799,8 +771,8 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
                 push_u64_hex(inout r#out, fmask);
                 r#out.extend(in ";\n".as_bytes());
 
-                fcur = wrapping_add(fcur, 6);
-                fi = wrapping_add(fi, 1);
+                fcur = fcur +% 6;
+                fi = fi +% 1;
             }
             r#out.extend(in "    }\n".as_bytes());
             let sf_off = struct_pool.len();
@@ -809,7 +781,7 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             field_classes.push(rclass);
 
             rcur = fcur;
-            ri = wrapping_add(ri, 1);
+            ri = ri +% 1;
         }
 
         r#out.extend(in "\n    /// The `".as_bytes());
@@ -829,16 +801,13 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
                 Option::Some(v) => v,
                 Option::None => break,
             };
-            let fc = match field_classes.try_get(sfi) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+            let fc = field_classes.try_get(sfi).unwrap_or(0);
             r#out.extend(in "        pub ".as_bytes());
             push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
             r#out.extend(in ": mmio::Reg<mmio::".as_bytes());
             push_marker(inout r#out, fc);
             r#out.extend(in ">,\n".as_bytes());
-            sfi = wrapping_add(sfi, 1);
+            sfi = sfi +% 1;
         }
         r#out.extend(in "    }\n\n    impl ".as_bytes());
         r#out.extend(in ty.as_slice());
@@ -860,13 +829,13 @@ pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSe
             r#out.extend(in ": mmio::Reg::bind(bus, ".as_bytes());
             push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
             r#out.extend(in "::PATH)?,\n".as_bytes());
-            tfi = wrapping_add(tfi, 1);
+            tfi = tfi +% 1;
         }
         r#out.extend(
             in "            };\n            mmio::claim_peripheral(bus, NAME)?;\n            Ok(p)\n        }\n    }\n}\n"
                 .as_bytes()
         );
-        si = wrapping_add(si, 1);
+        si = si +% 1;
     }
     r#out
 }

@@ -35,7 +35,7 @@ pub fn body_uses_only_local_ops(in low: L, name: u32, in graph: CallGraph) -> bo
     if number == 0 {
         return false;
     }
-    let row = low.program.function(wrapping_sub(w(number), 1));
+    let row = low.program.function(w(number) -% 1);
     if row.bc == 0 {
         return false;
     }
@@ -170,7 +170,9 @@ pub enum NativeImport: _ {
     StrPushStr = 22,
     StrPushChar = 23,
     Scalable = 24,
-    Count = 25,
+    RegionMessage = 25,
+    RegionWrite = 26,
+    Count = 27,
 }
 
 pub fn import_symbol(imported: u64) -> Str {
@@ -366,12 +368,18 @@ pub enum ArithmeticFault: _ {
 }
 
 pub struct CallGraph {
+    // Control-flow analyses over one function at a time reuse this queue.
+    control: ChunkSeq[u64],
+    scan_pending: ChunkSeq[self::realtime::Scan],
+    scan_state: ChunkSeq[u8],
     worker: Option[WorkerBinding],
     rows: ChunkSeq[u32],
     indices: ChunkSeq[u64],
     imports: ChunkSeq[u64],
     pending: ChunkSeq[CallTarget],
     region_bindings: ChunkSeq[RegionBinding],
+    // Reused when flattening aggregate writes into region sequences.
+    region_fields: ChunkSeq[u64],
     readonly_text: ChunkSeq[ReadonlyText],
     scalar_handlers: ChunkSeq[FailExit],
     lexical_owners: ChunkSeq[bool],
@@ -400,7 +408,7 @@ fn matches_region_route(existing: Option[FailExit], handler: Option[FailExit]) -
 }
 
 impl CallGraph {
-    pub fn discover_builder(inout self, index: u64) -> u64 {
+    pub fn discover_builder(inout self.{builder_symbols, indices, pending}, index: u64) -> u64 {
         let symbol = self.discover(index);
         if symbol == NO_VALUE {
             return NO_VALUE;
@@ -414,7 +422,7 @@ impl CallGraph {
         symbol
     }
 
-    pub fn remember_scalar_handler(inout self, route: FailExit) -> u64 {
+    pub fn remember_scalar_handler(inout self.{scalar_handlers}, route: FailExit) -> u64 {
         for i in 0..self.scalar_handlers.len() {
             if let Option::Some(old) = self.scalar_handlers.try_get(i) {
                 if old.raised == route.raised && old.scalar_parent == route.scalar_parent {
@@ -460,7 +468,7 @@ impl CallGraph {
         true
     }
 
-    pub fn bind_typed_scope(inout self, scope: TypedScope) -> u64 {
+    pub fn bind_typed_scope(inout self.{typed_scopes}, scope: TypedScope) -> u64 {
         for i in 0..self.typed_scopes.len() {
             if let Option::Some(bound) = self.typed_scopes.try_get(i) {
                 if bound.parent == scope.parent
@@ -477,7 +485,7 @@ impl CallGraph {
         id
     }
 
-    pub fn with_typed_scope(inout self, index: u64, scope: u64) -> u64 {
+    pub fn with_typed_scope(inout self.{pending}, index: u64, scope: u64) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
                 if target.function == index && target.typed_scope == scope {
@@ -502,7 +510,7 @@ impl CallGraph {
         id
     }
 
-    pub fn scoped_selector(inout self, index: u64, scope: ScopedCallable) -> u64 {
+    pub fn scoped_selector(inout self.{pending}, index: u64, scope: ScopedCallable) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
                 if target.function == index {
@@ -535,11 +543,15 @@ impl CallGraph {
         inout self,
         index: u64,
         in scope: RegionScope,
-        handler: Option[FailExit]
+        handler: Option[FailExit],
+        lexical_body: bool
     ) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
-                if target.function == index && matches_region_route(target.handler, handler) {
+                if target.function == index
+                    && target.lexical_body == lexical_body
+                    && matches_region_route(target.handler, handler)
+                {
                     if let Option::Some(other) = target.region {
                         if self.same_region_scope(other, in scope) {
                             return i;
@@ -561,7 +573,7 @@ impl CallGraph {
         self.pending.push(CallTarget {
             function: index,
             imported: NativeImport::None,
-            handler: handler,
+            handler,
             operation: Option::None,
             continuation_return: NO_VALUE,
             typed_scope: NO_VALUE,
@@ -569,17 +581,17 @@ impl CallGraph {
             scoped_arguments: 0,
             selector: Option::None,
             region: Option::Some(route),
-            lexical_body: false
+            lexical_body
         });
         id
     }
 
-    pub fn handled(inout self, index: u64, route: FailExit) -> u64 {
+    pub fn handled(inout self.{pending}, index: u64, route: FailExit) -> u64 {
         self.scoped(index, route, Option::None, NO_VALUE)
     }
 
     pub fn scoped(
-        inout self,
+        inout self.{pending},
         index: u64,
         route: FailExit,
         operation: Option[TailOperation],
@@ -589,7 +601,7 @@ impl CallGraph {
     }
 
     pub fn scoped_with_pure(
-        inout self,
+        inout self.{pending},
         index: u64,
         route: FailExit,
         operation: Option[TailOperation],
@@ -600,7 +612,7 @@ impl CallGraph {
     }
 
     pub fn scoped_with_callables(
-        inout self,
+        inout self.{pending},
         index: u64,
         route: FailExit,
         operation: Option[TailOperation],
@@ -642,11 +654,11 @@ impl CallGraph {
             function: index,
             imported: NativeImport::None,
             handler: Option::Some(route),
-            operation: operation,
+            operation,
             continuation_return: finish,
             typed_scope: NO_VALUE,
-            pure_arguments: pure_arguments,
-            scoped_arguments: scoped_arguments,
+            pure_arguments,
+            scoped_arguments,
             selector: Option::None,
             region: Option::None,
             lexical_body: false
@@ -654,12 +666,12 @@ impl CallGraph {
         id
     }
 
-    pub fn with_operation(inout self, index: u64, op: TailOperation) -> u64 {
+    pub fn with_operation(inout self.{indices, pending}, index: u64, op: TailOperation) -> u64 {
         self.with_pure_arguments(index, Option::Some(op), 0)
     }
 
     pub fn with_pure_arguments(
-        inout self,
+        inout self.{indices, pending},
         index: u64,
         operation: Option[TailOperation],
         pure_arguments: u64
@@ -668,7 +680,7 @@ impl CallGraph {
     }
 
     pub fn with_exit_operation(
-        inout self,
+        inout self.{indices, pending},
         index: u64,
         operation: Option[TailOperation],
         pure_arguments: u64,
@@ -702,19 +714,19 @@ impl CallGraph {
             function: index,
             imported: NativeImport::None,
             handler: Option::None,
-            operation: operation,
+            operation,
             continuation_return: NO_VALUE,
             typed_scope: NO_VALUE,
-            pure_arguments: pure_arguments,
+            pure_arguments,
             scoped_arguments: 0,
             selector: Option::None,
             region: Option::None,
-            lexical_body: lexical_body
+            lexical_body
         });
         id
     }
 
-    pub fn continuation(inout self, index: u64, finish: u64) -> u64 {
+    pub fn continuation(inout self.{pending}, index: u64, finish: u64) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
                 if target.function == index
@@ -745,7 +757,7 @@ impl CallGraph {
         id
     }
 
-    pub fn discover(inout self, index: u64) -> u64 {
+    pub fn discover(inout self.{indices, pending}, index: u64) -> u64 {
         let existing = self.indices.try_get(index).unwrap_or(NO_VALUE);
         if existing != NO_VALUE {
             return existing;
@@ -770,8 +782,8 @@ impl CallGraph {
         id
     }
 
-    pub fn discover_import(inout self, imported: u64) -> u64 {
-        if self.imports.len() == 0 {
+    pub fn discover_import(inout self.{imports, pending}, imported: u64) -> u64 {
+        if self.imports.is_empty() {
             self.imports.resize(NativeImport::Count, NO_VALUE);
         }
         let existing = self.imports.try_get(imported).unwrap_or(NO_VALUE);
@@ -784,7 +796,7 @@ impl CallGraph {
         }
         self.pending.push(CallTarget {
             function: NO_VALUE,
-            imported: imported,
+            imported,
             handler: Option::None,
             operation: Option::None,
             continuation_return: NO_VALUE,
@@ -798,7 +810,7 @@ impl CallGraph {
         id
     }
 
-    pub fn discover_text_order(inout self) -> u64 {
+    pub fn discover_text_order(inout self.{pending}) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
                 if target.function == TEXT_ORDER_FUNCTION {
@@ -823,7 +835,7 @@ impl CallGraph {
         id
     }
 
-    pub fn discover_readonly_text(inout self, name: u32) -> u64 {
+    pub fn discover_readonly_text(inout self.{pending, readonly_text}, name: u32) -> u64 {
         for i in 0..self.readonly_text.len() {
             if let Option::Some(existing) = self.readonly_text.try_get(i) {
                 if existing.name == name {
@@ -847,7 +859,7 @@ impl CallGraph {
             region: Option::None,
             lexical_body: false
         });
-        self.readonly_text.push(ReadonlyText { symbol: id, name: name });
+        self.readonly_text.push(ReadonlyText { symbol: id, name });
         id
     }
 
@@ -875,7 +887,7 @@ pub fn uses_parameter(in low: L, f: FnR, name: u32, in graph: CallGraph) -> bool
     if id == 0 {
         return true;
     }
-    let row = low.program.function(wrapping_sub(w(id), 1));
+    let row = low.program.function(w(id) -% 1);
     for i in 0..row.bc {
         let b = low.program.block(add(row.b0, i));
         for j in 0..b.ic {
@@ -897,7 +909,7 @@ pub fn uses_parameter(in low: L, f: FnR, name: u32, in graph: CallGraph) -> bool
 pub fn only_returned_instruction(in low: L, body: FnR, in graph: CallGraph) -> Option[InstRow] {
     let number = u32_at(in graph.rows, w(body.name));
     if number != 0 {
-        let row = low.program.function(wrapping_sub(w(number), 1));
+        let row = low.program.function(w(number) -% 1);
         let b = low.program.block(row.b0);
         if row.bc == 1 && b.ic == 1 && b.term == Term::Return && b.tn == 1 {
             let inst = low.program.inst(b.i0);
@@ -914,7 +926,7 @@ pub fn body_raises(in low: L, body: FnR, in graph: CallGraph) -> bool {
     if row_id == 0 {
         return false;
     }
-    let row = low.program.function(wrapping_sub(w(row_id), 1));
+    let row = low.program.function(w(row_id) -% 1);
     for i in 0..row.bc {
         let b = low.program.block(add(row.b0, i));
         for j in 0..b.ic {
@@ -1059,8 +1071,8 @@ pub fn tail_operation(
         effect: h.eff_name,
         qualified: low.ctx.names.lookup(in qualified.as_slice()),
         clause: index,
-        captures: captures,
-        state_kind: state_kind,
+        captures,
+        state_kind,
         forwarded_clause: NO_VALUE,
         peer: Option::None
     })
@@ -1074,11 +1086,11 @@ pub fn clause_captures(in low: L, f: FnR, explicit: u64, first: u64) -> Option[C
     if explicit > f.param_count {
         return Option::None;
     }
-    let count = wrapping_sub(f.param_count, explicit);
+    let count = f.param_count -% explicit;
     if count > QWORD_BITS {
         return Option::None;
     }
-    let mut layout = ClauseCaptures { first: first, count: count, singles: 0, doubles: 0 };
+    let mut layout = ClauseCaptures { first, count, singles: 0, doubles: 0 };
     for i in 0..count {
         let param = low.ast.param(add(f.param_start, i));
         let kind = scalar_kind(in low, param.ty);
@@ -1107,7 +1119,7 @@ pub fn call_arity(in low: L, inst: InstRow) -> u64 {
     if count > MAX_ARGUMENTS {
         return NO_VALUE;
     }
-    let type_args = add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS));
+    let type_args = add(CALL_ARGUMENTS, count *% ARGUMENT_WORDS);
     if inst.op == Op::Indirect {
         return if inst.n == type_args { count } else { NO_VALUE };
     }
@@ -1148,7 +1160,7 @@ pub fn enters_abort_operation(
         if number == 0 {
             return false;
         }
-        let row = low.program.function(wrapping_sub(w(number), 1));
+        let row = low.program.function(w(number) -% 1);
         if row.bc == 0 {
             return false;
         }
@@ -1279,7 +1291,7 @@ pub fn literal_successor(in low: L, b: BlockRow) -> u64 {
     }
     let condition = low.program.op(b.ta);
     for i in 0..b.ic {
-        let inst = low.program.inst(wrapping_sub(add(b.i0, b.ic), inc(i)));
+        let inst = low.program.inst(add(b.i0, b.ic) -% inc(i));
         if w(inst.dest) == condition {
             if inst.op != Op::Const || inst.n != LITERAL_WORDS {
                 return NO_VALUE;
@@ -1301,17 +1313,17 @@ pub const JUMP_ARGUMENT: u64 = 2;
 pub const HANDLER_CLAUSE_PREFIX: Str = "$handler_clause_";
 
 pub fn call_argument(at: u64, index: u64) -> u64 {
-    add(add(at, CALL_ARGUMENTS), wrapping_mul(index, ARGUMENT_WORDS))
+    add(add(at, CALL_ARGUMENTS), index *% ARGUMENT_WORDS)
 }
 
 pub fn argument_root(in low: L, at: u64) -> u32 {
     // Place IR uses symbol + 1 for optional names, with zero for no root.
-    n32(wrapping_sub(low.program.op(add(at, ARGUMENT_ROOT)), 1))
+    n32(low.program.op(add(at, ARGUMENT_ROOT)) -% 1)
 }
 
 pub fn block_parameter(in low: L, b: BlockRow) -> u64 {
     let incoming = low.program.op(add(b.ha, BLOCK_INCOMING_COUNT));
-    let first = add(BLOCK_HEADER_WORDS, wrapping_mul(incoming, BLOCK_INCOMING_WORDS));
+    let first = add(BLOCK_HEADER_WORDS, incoming *% BLOCK_INCOMING_WORDS);
     if b.hn == inc(first) {
         low.program.op(add(b.ha, first))
     } else {
@@ -1375,9 +1387,9 @@ pub fn resumptions_with_operation(
     if number == 0 {
         return false;
     }
-    let row = low.program.function(wrapping_sub(w(number), 1));
+    let row = low.program.function(w(number) -% 1);
     let mut guaranteed = ChunkSeq::new[bool]();
-    let formal = low.ast.param(wrapping_sub(add(f.param_start, f.param_count), 1));
+    let formal = low.ast.param(add(f.param_start, f.param_count) -% 1);
     let arity = w(low.ctx.types.node(formal.ty).n);
     guaranteed.resize(row.bc, false);
     let mut saw_forwarded = false;
@@ -1486,7 +1498,7 @@ pub fn starts_with_operation(in low: L, body: FnR, op: TailOperation, in graph: 
     if body.param_count != 0 || number == 0 {
         return false;
     }
-    let row = low.program.function(wrapping_sub(w(number), 1));
+    let row = low.program.function(w(number) -% 1);
     if row.bc == 0 {
         return false;
     }
@@ -1547,7 +1559,7 @@ pub fn forwarded_operation(
     {
         return Option::None;
     }
-    let resume = low.ast.param(wrapping_sub(add(clause.param_start, clause.param_count), 1));
+    let resume = low.ast.param(add(clause.param_start, clause.param_count) -% 1);
     if function_item_shape(in low, ret, resume.ty)
         && resumptions_with_operation(
             in low,
@@ -1567,7 +1579,7 @@ pub fn forwarded_operation(
 
 pub fn capture_root(in low: L, inst: InstRow, name: u32) -> u32 {
     for i in 0..low.program.op(add(inst.a, HANDLE_ALIASES)) {
-        let at = add(add(inst.a, HANDLE_FIRST_ALIAS), wrapping_mul(i, ALIAS_WORDS));
+        let at = add(add(inst.a, HANDLE_FIRST_ALIAS), i *% ALIAS_WORDS);
         if n32(low.program.op(at)) == name {
             return n32(low.program.op(inc(at)));
         }

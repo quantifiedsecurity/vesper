@@ -1,5 +1,6 @@
 // crates/vesper-migrate/src/synth.rs: wire layouts, the pointee checks, the
 // `.vsys` spec, the Vesper declarations and the report.
+use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/migrate::{
     migrate_render_decl_enum, migrate_render_decl_extern_fn, migrate_render_decl_struct_field,
     migrate_render_origin, migrate_render_param, migrate_render_report_fn,
@@ -65,7 +66,7 @@ fn take(inout o: ChunkSeq[u8], in buf: ChunkSeq[u8], n: u64) {
     o.extend(in buf.as_slice()[0..n]);
 }
 
-fn text_of(inout st: St, s: Sp) -> ChunkSeq[u8] {
+fn text_of(in st: St, s: Sp) -> ChunkSeq[u8] {
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_sp(inout o, in st, s);
     o
@@ -82,7 +83,7 @@ pub copy struct Lay {
 }
 
 fn lay_ok(size: u64, align: u64) -> Lay {
-    Lay { ok: true, size: size, align: align, err: sp(0, 0) }
+    Lay { ok: true, size, align, err: sp(0, 0) }
 }
 
 // "wire layout RECORD[.FIELD]: KIND".
@@ -107,7 +108,7 @@ fn lay_padding(
     offset: u64,
     align: u64
 ) -> Lay {
-    let mut k: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut k: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     put(inout k, in "offset ");
     put_u64(inout k, offset);
     put(inout k, in " requires alignment ");
@@ -115,7 +116,9 @@ fn lay_padding(
     put(inout k, in "; add explicit ZeroPad[");
     put_u64(inout k, (align -% rem_nz(offset, align)));
     put(inout k, in "]");
-    lay_err(inout st, record, has_field, field, in k.as_slice())
+    let rendered = lay_err(inout st, record, has_field, field, in k.as_slice());
+    return_vector[u8](inout st.bytes_work, sink k);
+    rendered
 }
 
 fn lay_named(inout st: St, record: Sp, in kind: Str, name: Sp) -> Lay {
@@ -213,7 +216,7 @@ fn visit(
 // compile, to a fixpoint so a refused nested struct refuses its containers.
 pub fn check_wire_layouts(inout st: St) {
     loop {
-        let mut snap: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        let mut snap: ChunkSeq[bool] = take_vector[bool](inout st.flags_work);
         for i in 0..st.structs.len() {
             snap.push(structs_row(in st, i).wire_ok);
         }
@@ -230,11 +233,12 @@ pub fn check_wire_layouts(inout st: St) {
                 let item = item_of(inout st, in "struct", s.name);
                 let mut row = s;
                 row.wire_ok = false;
-                row.refusal = refusal(inout st, item, R_WIRE_LAYOUT, in st.arena[r.err.a..r.err.b]);
+                row.refusal = Refusal { item, reason: R_WIRE_LAYOUT, detail: r.err };
                 st.structs.try_set(i, row);
                 changed = true;
             }
         }
+        return_vector[bool](inout st.flags_work, sink snap);
         if !changed {
             return;
         }
@@ -254,7 +258,7 @@ pub copy struct Size {
 
 pub fn wire_sizes(inout st: St) -> ChunkSeq[Size] {
     let mut outb: ChunkSeq[Size] = ChunkSeq::new[Size]();
-    let mut snap: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    let mut snap: ChunkSeq[bool] = take_vector[bool](inout st.flags_work);
     for i in 0..st.structs.len() {
         snap.push(structs_row(in st, i).wire_ok);
     }
@@ -270,6 +274,7 @@ pub fn wire_sizes(inout st: St) -> ChunkSeq[Size] {
             outb.push(Size { name: s.name, size: r.size, align: r.align });
         }
     }
+    return_vector[bool](inout st.flags_work, sink snap);
     outb
 }
 
@@ -316,7 +321,7 @@ pub fn check_pointer_pointees(inout st: St) {
 // Rendering.
 
 fn origin_text(inout st: St) -> Sp {
-    let name = text_of(inout st, st.origin_name);
+    let name = text_of(in st, st.origin_name);
     let mut buf = zeroed((name.len() +% RENDER_SLACK));
     let n = migrate_render_origin(!st.rust, in name.as_slice(), inout buf.as_slice_mut());
     intern(inout st, in buf.as_slice()[0..n])
@@ -347,7 +352,7 @@ fn sys_value_text(inout st: St, v: SysVal) -> Sp {
 }
 
 // The element or pointee type name of a `.vsys` pointer parameter.
-fn pointee_text(inout st: St, p: SysParam) -> Sp {
+fn pointee_text(inout st.{arena}: St, p: SysParam) -> Sp {
     if p.pointee_struct {
         return p.pointee_name;
     }
@@ -365,7 +370,7 @@ fn access_keyword(a: u8) -> Str {
 }
 
 fn render_vsys_param(inout st: St, p: SysParam) -> Sp {
-    let name = text_of(inout st, p.name);
+    let name = text_of(in st, p.name);
     let mut kind: u8 = PARAM_VALUE;
     let mut acc: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut ty: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -403,7 +408,7 @@ fn render_vsys_param(inout st: St, p: SysParam) -> Sp {
 }
 
 fn render_variants(
-    inout st: St,
+    in st: St,
     e: LEnum,
     inout buf: ChunkSeq[u8],
     inout starts: ChunkSeq[u64],
@@ -550,8 +555,11 @@ fn put_rejection(inout o: ChunkSeq[u8], in text: Slice[u8], err: VsysError) {
     put(inout o, in "\" }");
 }
 
-fn raise_synthesis(inout st: St, in message: Slice[u8]) eff [Fail[u8]] {
-    let _ignored: u8 = fail(inout st, E_SYNTHESIS, 0, in message);
+fn raise_synthesis(
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    message_start: u64
+) eff [Fail[u8]] {
+    let _ignored: u8 = self::model::fail_since(inout st, E_SYNTHESIS, 0, message_start);
 }
 
 // A rejection of the `.vsys` text by the Bridge parser: `found`, and the error it raised.
@@ -612,7 +620,10 @@ fn bridge_check(in text: Slice[u8]) -> Rejection {
 
 // The Bridge parser must accept what was synthesized, and say what Rust's
 // `vesper_ffi` parser says when it does not.
-fn validate(inout st: St, in text: Slice[u8]) eff [Fail[u8]] {
+fn validate(
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    in text: Slice[u8]
+) eff [Fail[u8]] {
     let r = bridge_check(in text);
     if r.found {
         let err = VsysError {
@@ -627,10 +638,10 @@ fn validate(inout st: St, in text: Slice[u8]) eff [Fail[u8]] {
             c0: r.c0,
             c1: r.c1
         };
-        let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put(inout o, in "synthesized .vsys was rejected by vesper-ffi: ");
-        put_rejection(inout o, in text, err);
-        raise_synthesis(inout st, in o.as_slice());
+        let message_start = st.arena.len();
+        put(inout st.arena, in "synthesized .vsys was rejected by vesper-ffi: ");
+        put_rejection(inout st.arena, in text, err);
+        raise_synthesis(inout st, message_start);
     }
 }
 
@@ -651,10 +662,10 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
         );
     }
     let origin_sp = origin_text(inout st);
-    let origin = text_of(inout st, origin_sp);
-    let library = text_of(inout st, opts.library);
-    let triple = text_of(inout st, opts.triple);
-    let abi = text_of(inout st, opts.abi);
+    let origin = text_of(in st, origin_sp);
+    let library = text_of(in st, opts.library);
+    let triple = text_of(in st, opts.triple);
+    let abi = text_of(in st, opts.abi);
     let mut pbuf = zeroed(
         (((PREAMBLE_SLACK +% SCHEMA.as_bytes().len()) +% origin.len())
             +% ((library.len() +% triple.len()) +% abi.len()))
@@ -667,9 +678,9 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
         in abi.as_slice(),
         inout pbuf.as_slice_mut()
     );
-    let link_name = text_of(inout st, opts.link_name);
-    let header = text_of(inout st, opts.header);
-    let pkg = text_of(inout st, opts.pkg_config);
+    let link_name = text_of(in st, opts.link_name);
+    let header = text_of(in st, opts.header);
+    let pkg = text_of(in st, opts.pkg_config);
     let mut flags: u8 = 0;
     if opts.is_static {
         flags = LINK_STATIC;
@@ -711,8 +722,8 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             put(inout fns, in "\n");
         }
         let mut pbuf2: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut pstarts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut plens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut pstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        let mut plens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
         for k in 0..f.sn {
             let p = sysps_row(in st, (f.s0 +% k));
             if p.kind == SP_VALUE {
@@ -731,8 +742,8 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             insert_name(in st, inout used_enums, f.res.name);
         }
         let res_sp = sys_value_text(inout st, f.res);
-        let res = text_of(inout st, res_sp);
-        let fname = text_of(inout st, f.name);
+        let res = text_of(in st, res_sp);
+        let fname = text_of(in st, f.name);
         let cap = ((VSYS_FN_SLACK +% fname.len())
             +% ((pbuf2.len() +% (f.sn *% SEPARATOR_BYTES)) +% res.len()));
         let mut line = zeroed(cap);
@@ -744,18 +755,20 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             in res.as_slice(),
             inout line.as_slice_mut()
         );
+        return_vector[u64](inout st.words_work, sink pstarts);
+        return_vector[u64](inout st.words_work, sink plens);
         take(inout fns, in line, n);
     }
     for i in 0..st.enums.len() {
         let e = enums_row(in st, i);
-        if !e.carrier_ok || !has_name(in st, in used_enums, e.name) {
+        if !e.carrier_ok || !has_name(in st, in used_enums.as_slice(), e.name) {
             continue;
         }
-        let mut vbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut vstarts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut vlens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        render_variants(inout st, e, inout vbuf, inout vstarts, inout vlens);
-        let ename = text_of(inout st, e.name);
+        let mut vbuf: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
+        let mut vstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        let mut vlens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        render_variants(in st, e, inout vbuf, inout vstarts, inout vlens);
+        let ename = text_of(in st, e.name);
         let cname = scalar_name(e.carrier);
         let cap = ((VSYS_ENUM_SLACK +% ename.len())
             +% ((cname.as_bytes().len() +% vbuf.len()) +% (e.vc *% SEPARATOR_BYTES)));
@@ -768,10 +781,13 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             in vlens.as_slice(),
             inout line.as_slice_mut()
         );
+        return_vector[u8](inout st.bytes_work, sink vbuf);
+        return_vector[u64](inout st.words_work, sink vstarts);
+        return_vector[u64](inout st.words_work, sink vlens);
         take(inout outb, in line, n);
     }
     // Wire struct pointees and, transitively, the structs they contain.
-    let mut pending: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
+    let mut pending: ChunkSeq[Sp] = take_vector[Sp](inout st.spans_work);
     for i in 0..used_structs.len() {
         pending.push(used_structs.try_get(i).unwrap_or(sp(0, 0)));
     }
@@ -795,6 +811,7 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             }
         }
     }
+    return_vector[Sp](inout st.spans_work, sink pending);
     for i in 0..used_structs.len() {
         let n = used_structs.try_get(i).unwrap_or(sp(0, 0));
         let at = find_struct(in st, n);
@@ -811,8 +828,8 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
         }
         let s = structs_row(in st, at);
         let mut fbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut fstarts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut flens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut fstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        let mut flens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
         for k in 0..s.fc {
             let f = sfields_row(in st, (s.f0 +% k));
             let start = fbuf.len();
@@ -823,7 +840,7 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             fstarts.push(start);
             flens.push((fbuf.len() -% start));
         }
-        let sname = text_of(inout st, n);
+        let sname = text_of(in st, n);
         let cap = ((VSYS_STRUCT_SLACK +% sname.len()) +% (fbuf.len() +% (s.fc *% SEPARATOR_BYTES)));
         let mut line = zeroed(cap);
         let w = migrate_render_vsys_wire_struct(
@@ -833,15 +850,17 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             in flens.as_slice(),
             inout line.as_slice_mut()
         );
+        return_vector[u64](inout st.words_work, sink fstarts);
+        return_vector[u64](inout st.words_work, sink flens);
         take(inout outb, in line, w);
     }
     outb.extend(in fns.as_slice());
     put(inout outb, in "}\n");
     validate(inout st, in outb.as_slice());
-    Spec { text: outb, omitted: omitted }
+    Spec { text: outb, omitted }
 }
 
-fn has_name(in st: St, in set: ChunkSeq[Sp], n: Sp) -> bool {
+fn has_name(in st: St, in set: Slice[Sp], n: Sp) -> bool {
     for i in 0..set.len() {
         if sp_same(in st, set.try_get(i).unwrap_or(sp(0, 0)), n) {
             return true;
@@ -861,11 +880,11 @@ fn render_lparam(inout st: St, p: LParam) -> Sp {
     } else {
         ""
     };
-    let name = text_of(inout st, p.name);
-    let ty = text_of(inout st, p.ty);
+    let name = text_of(in st, p.name);
+    let ty = text_of(in st, p.ty);
     let mut fpbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut fpstarts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fplens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fpstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+    let mut fplens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
     if p.has_footprint {
         for i in 0..p.fpn {
             let path = st.fps.try_get((p.fp0 +% i)).unwrap_or(sp(0, 0));
@@ -887,6 +906,8 @@ fn render_lparam(inout st: St, p: LParam) -> Sp {
         in ty.as_slice(),
         inout buf.as_slice_mut()
     );
+    return_vector[u64](inout st.words_work, sink fpstarts);
+    return_vector[u64](inout st.words_work, sink fplens);
     intern(inout st, in buf.as_slice()[0..n])
 }
 
@@ -914,8 +935,8 @@ pub fn vesper_declarations(inout st: St) -> ChunkSeq[u8] {
         put(inout outb, in " {\n");
         for k in 0..s.fc {
             let f = sfields_row(in st, (s.f0 +% k));
-            let name = text_of(inout st, f.name);
-            let ty = text_of(inout st, f.ty);
+            let name = text_of(in st, f.name);
+            let ty = text_of(in st, f.ty);
             let mut buf = zeroed(((name.len() +% ty.len()) +% RENDER_SLACK));
             let n = migrate_render_decl_struct_field(
                 in name.as_slice(),
@@ -929,11 +950,11 @@ pub fn vesper_declarations(inout st: St) -> ChunkSeq[u8] {
     for i in 0..st.enums.len() {
         let e = enums_row(in st, i);
         put(inout outb, in "\n");
-        let mut vbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut vstarts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut vlens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        render_variants(inout st, e, inout vbuf, inout vstarts, inout vlens);
-        let name = text_of(inout st, e.name);
+        let mut vbuf: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
+        let mut vstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        let mut vlens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        render_variants(in st, e, inout vbuf, inout vstarts, inout vlens);
+        let name = text_of(in st, e.name);
         let carrier: Str = if e.carrier_ok {
             scalar_name(e.carrier)
         } else {
@@ -950,6 +971,9 @@ pub fn vesper_declarations(inout st: St) -> ChunkSeq[u8] {
             in vlens.as_slice(),
             inout buf.as_slice_mut()
         );
+        return_vector[u8](inout st.bytes_work, sink vbuf);
+        return_vector[u64](inout st.words_work, sink vstarts);
+        return_vector[u64](inout st.words_work, sink vlens);
         take(inout outb, in buf, n);
     }
     if !st.fns.is_empty() {
@@ -958,8 +982,8 @@ pub fn vesper_declarations(inout st: St) -> ChunkSeq[u8] {
     for i in 0..st.fns.len() {
         let f = fns_row(in st, i);
         let mut pbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut pstarts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut plens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut pstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        let mut plens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
         for k in 0..f.pn {
             let p = lparams_row(in st, (f.p0 +% k));
             let r = render_lparam(inout st, p);
@@ -967,8 +991,8 @@ pub fn vesper_declarations(inout st: St) -> ChunkSeq[u8] {
             plens.push(sp_len(r));
             put_sp(inout pbuf, in st, r);
         }
-        let name = text_of(inout st, f.name);
-        let result = text_of(inout st, f.result);
+        let name = text_of(in st, f.name);
+        let result = text_of(in st, f.result);
         let cap = ((DECL_FN_SLACK +% name.len())
             +% ((pbuf.len() +% (f.pn *% SEPARATOR_BYTES)) +% result.len()));
         let mut buf = zeroed(cap);
@@ -980,16 +1004,18 @@ pub fn vesper_declarations(inout st: St) -> ChunkSeq[u8] {
             in result.as_slice(),
             inout buf.as_slice_mut()
         );
+        return_vector[u64](inout st.words_work, sink pstarts);
+        return_vector[u64](inout st.words_work, sink plens);
         take(inout outb, in buf, n);
     }
     outb
 }
 
-fn size_row(in rows: ChunkSeq[Size], i: u64) -> Size {
+fn size_row(in rows: Slice[Size], i: u64) -> Size {
     rows.try_get(i).unwrap_or(blank_size())
 }
 
-fn refusal_row(in rows: ChunkSeq[Refusal], i: u64) -> Refusal {
+fn refusal_row(in rows: Slice[Refusal], i: u64) -> Refusal {
     rows.try_get(i).unwrap_or(blank_refusal())
 }
 
@@ -997,7 +1023,7 @@ fn refusal_row(in rows: ChunkSeq[Refusal], i: u64) -> Refusal {
 pub fn report(inout st: St) -> ChunkSeq[u8] {
     let mut outb: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let origin_sp = origin_text(inout st);
-    let origin = text_of(inout st, origin_sp);
+    let origin = text_of(in st, origin_sp);
     let mut buf = zeroed(((SCHEMA.as_bytes().len() +% origin.len()) +% REPORT_HEAD_SLACK));
     let n = migrate_render_report_header(
         in SCHEMA.as_bytes(),
@@ -1010,7 +1036,7 @@ pub fn report(inout st: St) -> ChunkSeq[u8] {
     put(inout outb, in "\n");
     for i in 0..st.fns.len() {
         let f = fns_row(in st, i);
-        let name = text_of(inout st, f.name);
+        let name = text_of(in st, f.name);
         let mut line = zeroed((name.len() +% REPORT_FN_SLACK));
         let ln = migrate_render_report_fn(in name.as_slice(), f.sys_ok, inout line.as_slice_mut());
         take(inout outb, in line, ln);
@@ -1025,8 +1051,8 @@ pub fn report(inout st: St) -> ChunkSeq[u8] {
     put_u64(inout outb, sizes.len());
     put(inout outb, in "\n");
     for i in 0..sizes.len() {
-        let z = size_row(in sizes, i);
-        let name = text_of(inout st, z.name);
+        let z = size_row(in sizes.as_slice(), i);
+        let name = text_of(in st, z.name);
         let mut line = zeroed((name.len() +% RENDER_SLACK));
         let ln = migrate_render_report_layout(
             in name.as_slice(),
@@ -1036,15 +1062,15 @@ pub fn report(inout st: St) -> ChunkSeq[u8] {
         );
         take(inout outb, in line, ln);
     }
-    let refusals = all_refusals(inout st);
+    let refusals = all_refusals(in st);
     put(inout outb, in "\nrefusals: ");
     put_u64(inout outb, refusals.len());
     put(inout outb, in "\n");
     for i in 0..refusals.len() {
-        let r = refusal_row(in refusals, i);
-        let item = text_of(inout st, r.item);
+        let r = refusal_row(in refusals.as_slice(), i);
+        let item = text_of(in st, r.item);
         let reason = reason_name(r.reason);
-        let detail = text_of(inout st, r.detail);
+        let detail = text_of(in st, r.detail);
         let cap = ((item.len() +% reason.as_bytes().len())
             +% (detail.len() +% REPORT_REFUSAL_SLACK));
         let mut line = zeroed(cap);

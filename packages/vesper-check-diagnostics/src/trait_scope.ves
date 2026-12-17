@@ -105,13 +105,11 @@ const ITEM_IMPL: u8 = 4;
 // leaves its calls queried.
 fn scope_of(in a: Ast, in generic_ids: ChunkSeq[u32], in function: ChunkSeq[u8]) -> ResolveEnv {
     let mut env = env_empty();
-    let mut names = ChunkSeq::new[u32]();
     for g in 0..generic_ids.len() {
         let node = a.generics.get_or(
             idx_from_raw[GenericNode](u32_at(in generic_ids, g)),
             GenericNode { name: none(), bound: 0, row: false }
         );
-        names.push(node.name);
         env.generics.push(EnvGeneric {
             name: name_text(in a, node.name),
             bound: node.bound,
@@ -130,19 +128,19 @@ fn scope_of(in a: Ast, in generic_ids: ChunkSeq[u32], in function: ChunkSeq[u8])
             idx_from_raw[TraitRefNode](b.trait_ref),
             TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
         );
-        for g in 0..names.len() {
-            if u32_at(in names, g) == b.param {
+        for g in 0..generic_ids.len() {
+            let node = a.generics.get_or(
+                idx_from_raw[GenericNode](u32_at(in generic_ids, g)),
+                GenericNode { name: none(), bound: 0, row: false }
+            );
+            if node.name == b.param {
                 let mut args = ChunkSeq::new[EnvArg]();
                 for ai in 0..list_len(in a, r.args) {
                     if !push_env_arg(in a, list_at(in a, r.args, ai), inout args) {
                         return env_empty();
                     }
                 }
-                env.bounds.push(EnvBound {
-                    generic: g,
-                    trait_name: name_text(in a, r.name),
-                    args: args
-                });
+                env.bounds.push(EnvBound { generic: g, trait_name: name_text(in a, r.name), args });
             }
         }
     }
@@ -261,13 +259,11 @@ fn conformance_scope(in a: Ast, id: u32) -> ResolveEnv {
             end: 0
         }
     );
-    let mut names = ChunkSeq::new[u32]();
     for g in 0..list_len(in a, c.generics) {
         let node = a.generics.get_or(
             idx_from_raw[GenericNode](list_at(in a, c.generics, g)),
             GenericNode { name: none(), bound: 0, row: false }
         );
-        names.push(node.name);
         env.generics.push(EnvGeneric {
             name: name_text(in a, node.name),
             bound: node.bound,
@@ -284,8 +280,12 @@ fn conformance_scope(in a: Ast, id: u32) -> ResolveEnv {
             TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
         );
         let t = type_at(in a, wh.ty);
-        for g in 0..names.len() {
-            if u32_at(in names, g) == t.a {
+        for g in 0..list_len(in a, c.generics) {
+            let node = a.generics.get_or(
+                idx_from_raw[GenericNode](list_at(in a, c.generics, g)),
+                GenericNode { name: none(), bound: 0, row: false }
+            );
+            if node.name == t.a {
                 env.bounds.push(EnvBound {
                     generic: g,
                     trait_name: name_text(in a, r.name),
@@ -320,28 +320,37 @@ fn scope_before(x: ModelUseNode, y: ModelUseNode) -> bool {
 // The models of the `use model` scopes in effect at `at` (a call's start),
 // outermost first (`scopes_at`).
 pub fn model_scopes_at(in a: Ast, at: u64) -> ChunkSeq[String] {
-    let mut ids = ChunkSeq::new[u32]();
-    for i in 0..a.m_model_uses.len() {
-        let id = u32_at(in a.m_model_uses, i);
-        let u = model_use_at(in a, id);
-        if widen_u64(u.scope_start) <= at && at < widen_u64(u.scope_end) && widen_u64(u.end) <= at {
-            // Insertion sort into `ids`, in scope order.
-            let mut place = ids.len();
-            ids.push(id);
-            while place != 0 {
-                let previous = u32_at(in ids, wrapping_sub(place, 1));
-                if !scope_before(u, model_use_at(in a, previous)) {
-                    break;
-                }
-                let ok = ids.try_set(place, previous);
-                place = wrapping_sub(place, 1);
-            }
-            let ok = ids.try_set(place, id);
-        }
-    }
     let mut names = ChunkSeq::new[String]();
-    for i in 0..ids.len() {
-        names.push(name_text(in a, model_use_at(in a, u32_at(in ids, i)).model));
+    let mut previous = a.m_model_uses.len();
+    // Break equal scope keys by source order, as in a stable sort.
+    for _ in 0..a.m_model_uses.len() {
+        let mut best = a.m_model_uses.len();
+        for i in 0..a.m_model_uses.len() {
+            let u = model_use_at(in a, u32_at(in a.m_model_uses, i));
+            if widen_u64(u.scope_start) > at
+                || at >= widen_u64(u.scope_end)
+                || widen_u64(u.end) > at
+            {
+                continue;
+            }
+            if previous < a.m_model_uses.len() {
+                let last = model_use_at(in a, u32_at(in a.m_model_uses, previous));
+                if scope_before(u, last) || (!scope_before(last, u) && i <= previous) {
+                    continue;
+                }
+            }
+            if best == a.m_model_uses.len()
+                || scope_before(u, model_use_at(in a, u32_at(in a.m_model_uses, best)))
+            {
+                best = i;
+            }
+        }
+        if best == a.m_model_uses.len() {
+            break;
+        }
+        let selected = model_use_at(in a, u32_at(in a.m_model_uses, best));
+        names.push(name_text(in a, selected.model));
+        previous = best;
     }
     names
 }

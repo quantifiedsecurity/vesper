@@ -16,7 +16,7 @@ use self::err::{
 };
 use self::ir::{Sig};
 use self::handlers::{abort_pending};
-use self::lower::{L, body_each, get32};
+use self::lower::{L, body_each, get32, checkout, recycle};
 use self::host::{
     CLOCK_INTERFACE, STDOUT_INTERFACE, STDIN_INTERFACE, POLL_INTERFACE, RECEIPT_INTERFACE,
     FOREIGN_INTERFACE, abi_wide, abi_alloc, abi_reset_code, abi_window, active, wit_imports
@@ -133,35 +133,14 @@ fn is_upper(byte_val: u8) -> bool {
     byte_val >= 65 && byte_val <= 90
 }
 
-// Close the current word of `ident` into `out`, merging a word that
-// starts with a digit into the one before it.
-fn ident_word(inout r#out: ChunkSeq[u8], inout word: ChunkSeq[u8], inout merged: u64) {
-    if word.len() == 0 {
-        return;
-    }
-    let first = match word.try_get(0) {
-        Option::Some(byte_val) => byte_val,
-        Option::None => 0,
-    };
-    if is_digit(first) {
-        if merged == 0 {
-            r#out.push(110);
-            merged = 1;
-        }
-    } else {
-        if merged > 0 {
-            r#out.push(45);
-        }
-        merged = add(merged, 1);
-    }
-    r#out.extend(in word.as_slice());
-    word.clear();
-}
+const IDENT_NUMBER_PREFIX: u8 = 110;
+const IDENT_HYPHEN: u8 = 45;
+const LOWERCASE_DELTA: u8 = 32;
 
 // `component::ident`: a WIT identifier (kebab-case) for a Vesper name.
 pub fn ident(in name: Slice[u8], inout r#out: ChunkSeq[u8]) {
-    let mut word = ChunkSeq::new[u8]();
-    let mut merged: u64 = 0;
+    let mut at_start = true;
+    let mut empty = true;
     let mut prev_lower = false;
     for i in 0..name.len() {
         let byte_val = match name.try_get(i) {
@@ -170,22 +149,31 @@ pub fn ident(in name: Slice[u8], inout r#out: ChunkSeq[u8]) {
         };
         let alnum = is_digit(byte_val) || is_lower(byte_val) || is_upper(byte_val);
         if !alnum {
-            ident_word(inout r#out, inout word, inout merged);
+            at_start = true;
             prev_lower = false;
             continue;
         }
-        if is_upper(byte_val) && prev_lower && word.len() > 0 {
-            ident_word(inout r#out, inout word, inout merged);
+        // Merge numeric words into their predecessor. A leading number
+        // needs the 'n' prefix to form a valid WIT identifier.
+        if at_start || (is_upper(byte_val) && prev_lower) {
+            if is_digit(byte_val) {
+                if empty {
+                    r#out.push(IDENT_NUMBER_PREFIX);
+                }
+            } else if !empty {
+                r#out.push(IDENT_HYPHEN);
+            }
+            at_start = false;
+            empty = false;
         }
         prev_lower = is_lower(byte_val) || is_digit(byte_val);
         if is_upper(byte_val) {
-            word.push(wrapping_add(byte_val, 32));
+            r#out.push(byte_val +% LOWERCASE_DELTA);
         } else {
-            word.push(byte_val);
+            r#out.push(byte_val);
         }
     }
-    ident_word(inout r#out, inout word, inout merged);
-    if merged == 0 {
+    if empty {
         text(inout r#out, in "unnamed".as_bytes());
     }
 }
@@ -250,7 +238,7 @@ fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
     let ok = table.try_set(i, value);
 }
 
-fn display_key(inout lowerer: L, ty: u32) -> u32 {
+fn display_key(inout lowerer.{ctx}: L, ty: u32) -> u32 {
     let mut display = ChunkSeq::new[u8]();
     lowerer.ctx.show(ty, inout display);
     lowerer.ctx.intern(in display)
@@ -271,7 +259,7 @@ impl Wit {
         false
     }
 
-    fn deactivate(inout self, key: u32) {
+    fn deactivate(inout self.{active}, key: u32) {
         let mut keep = ChunkSeq::new[u32]();
         for i in 0..self.active.len() {
             match self.active.try_get(i) {
@@ -286,7 +274,7 @@ impl Wit {
         self.active = keep;
     }
 
-    fn def(inout self, in line: ChunkSeq[u8]) {
+    fn def(inout self.{defs}, in line: ChunkSeq[u8]) {
         text(inout self.defs, in "  ".as_bytes());
         for i in 0..line.len() {
             match line.try_get(i) {
@@ -310,7 +298,7 @@ impl Wit {
         let named = get32(in self.names, key);
         if named != 0 {
             r#out.push(37);
-            lowerer.ctx.write_name(wrapping_sub(named, 1), inout r#out);
+            lowerer.ctx.write_name(named -% 1, inout r#out);
             return;
         }
         if self.is_active(key) || self.active.len() >= MAX_TYPE_NESTING {
@@ -388,15 +376,14 @@ impl Wit {
             }
             let mut name = ChunkSeq::new[u8]();
             mangle(in lowerer, resolved, inout name);
-            let mut body = ChunkSeq::new[u8]();
-            self.fields(inout lowerer, shape, 0, inout body, inout refusal);
-            let mut def_text = ChunkSeq::new[u8]();
+            let mut def_text = checkout(inout lowerer.cur_fn.work.bytes);
             text(inout def_text, in "record %".as_bytes());
             text(inout def_text, in name.as_slice());
             text(inout def_text, in " { ".as_bytes());
-            text(inout def_text, in body.as_slice());
+            self.fields(inout lowerer, shape, 0, inout def_text, inout refusal);
             text(inout def_text, in " }".as_bytes());
             self.def(in def_text);
+            recycle(inout lowerer.cur_fn.work.bytes, sink def_text);
             let name_sym = lowerer.ctx.intern(in name);
             set32(inout self.names, key, inc32(name_sym));
             r#out.push(37);
@@ -404,38 +391,37 @@ impl Wit {
         } else if shape.kind == SH_ENUM {
             let mut name = ChunkSeq::new[u8]();
             mangle(in lowerer, resolved, inout name);
-            let mut cases = ChunkSeq::new[u8]();
+            let mut cases = checkout(inout lowerer.cur_fn.work.bytes);
+            text(inout cases, in "variant %".as_bytes());
+            text(inout cases, in name.as_slice());
+            text(inout cases, in " { ".as_bytes());
             let n_variants = lowerer.ctx.variant_count(shape);
             for case_index in 0..n_variants {
                 if case_index > 0 {
                     text(inout cases, in ", ".as_bytes());
                 }
                 let variant = lowerer.ctx.variant(shape, case_index);
-                let mut case = ChunkSeq::new[u8]();
-                ident_sym(in lowerer, variant.name, inout case);
                 let n_fields = w(variant.fc);
                 cases.push(37);
-                text(inout cases, in case.as_slice());
+                ident_sym(in lowerer, variant.name, inout cases);
                 if n_fields == 0 {
                     continue;
                 }
                 if variant.named {
-                    let mut rec = ChunkSeq::new[u8]();
-                    text(inout rec, in name.as_slice());
-                    rec.push(45);
-                    text(inout rec, in case.as_slice());
-                    let mut body = ChunkSeq::new[u8]();
-                    self.fields(inout lowerer, shape, case_index, inout body, inout refusal);
-                    let mut def_text = ChunkSeq::new[u8]();
+                    let mut def_text = checkout(inout lowerer.cur_fn.work.bytes);
                     text(inout def_text, in "record %".as_bytes());
-                    text(inout def_text, in rec.as_slice());
+                    let name_start = def_text.len();
+                    text(inout def_text, in name.as_slice());
+                    def_text.push(IDENT_HYPHEN);
+                    ident_sym(in lowerer, variant.name, inout def_text);
+                    text(inout cases, in "(%".as_bytes());
+                    text(inout cases, in def_text[name_start..def_text.len()]);
+                    cases.push(41);
                     text(inout def_text, in " { ".as_bytes());
-                    text(inout def_text, in body.as_slice());
+                    self.fields(inout lowerer, shape, case_index, inout def_text, inout refusal);
                     text(inout def_text, in " }".as_bytes());
                     self.def(in def_text);
-                    text(inout cases, in "(%".as_bytes());
-                    text(inout cases, in rec.as_slice());
-                    cases.push(41);
+                    recycle(inout lowerer.cur_fn.work.bytes, sink def_text);
                 } else if n_fields == 1 {
                     let (_, field_ty) = lowerer.ctx.variant_field(shape, case_index, 0);
                     cases.push(40);
@@ -453,13 +439,9 @@ impl Wit {
                     text(inout cases, in ">)".as_bytes());
                 }
             }
-            let mut def_text = ChunkSeq::new[u8]();
-            text(inout def_text, in "variant %".as_bytes());
-            text(inout def_text, in name.as_slice());
-            text(inout def_text, in " { ".as_bytes());
-            text(inout def_text, in cases.as_slice());
-            text(inout def_text, in " }".as_bytes());
-            self.def(in def_text);
+            text(inout cases, in " }".as_bytes());
+            self.def(in cases);
+            recycle(inout lowerer.cur_fn.work.bytes, sink cases);
             let name_sym = lowerer.ctx.intern(in name);
             set32(inout self.names, key, inc32(name_sym));
             r#out.push(37);
@@ -489,7 +471,7 @@ impl Wit {
         inout r#out: ChunkSeq[u8],
         inout refusal: ChunkSeq[u8]
     ) eff [Fail[WErr]] {
-        let mut seen = ChunkSeq::new[u32]();
+        let mut seen = checkout(inout lowerer.cur_fn.work.ids);
         let n = lowerer.ctx.field_count(shape, variant);
         for i in 0..n {
             let (fname, field_ty) = lowerer.ctx.variant_field(shape, variant, i);
@@ -521,17 +503,18 @@ impl Wit {
             text(inout r#out, in ": ".as_bytes());
             self.ty(inout lowerer, field_ty, inout r#out, inout refusal);
         }
+        recycle(inout lowerer.cur_fn.work.ids, sink seen);
     }
 }
 
 fn inc32(value: u32) -> u32 {
-    wrapping_add(value, 1)
+    value +% 1
 }
 
 // ---- canonical ABI -------------------------------------------------------
 
 fn align_to(value: u64, align: u64) -> u64 {
-    wrapping_add(value, wrapping_sub(align, 1)) & (wrapping_sub(align, 1) ^ 18446744073709551615)
+    (value +% (align -% 1)) & ((align -% 1) ^ 18446744073709551615)
 }
 
 fn max64(lhs: u64, rhs: u64) -> u64 {
@@ -539,7 +522,7 @@ fn max64(lhs: u64, rhs: u64) -> u64 {
 }
 
 // The member types of a tuple, of a struct or of variant `variant` of an enum.
-fn members(inout lowerer: L, shape: Shape, variant: u64) -> ChunkSeq[u32] {
+fn members(inout lowerer.{ctx}: L, shape: Shape, variant: u64) -> ChunkSeq[u32] {
     let mut tys = ChunkSeq::new[u32]();
     if shape.kind == SH_TUPLE {
         for i in 0..lowerer.ctx.arity(shape.ty) {
@@ -555,14 +538,14 @@ fn members(inout lowerer: L, shape: Shape, variant: u64) -> ChunkSeq[u32] {
     tys
 }
 
-fn t_at(in tys: ChunkSeq[u32], i: u64) -> u32 {
+fn t_at(in tys: Slice[u32], i: u64) -> u32 {
     match tys.try_get(i) {
         Option::Some(ty) => ty,
         Option::None => NONE32,
     }
 }
 
-fn o_at(in offsets: ChunkSeq[u64], i: u64) -> u64 {
+fn o_at(in offsets: Slice[u64], i: u64) -> u64 {
     match offsets.try_get(i) {
         Option::Some(offset) => offset,
         Option::None => 0,
@@ -626,7 +609,7 @@ fn size_align(inout lowerer: L, ty: u32) -> (u64, u64) eff [Fail[WErr]] {
             align = max64(align, case_align);
         }
         let payload = align_to(disc, align);
-        return (align_to(wrapping_add(payload, size), align), align);
+        return (align_to(payload +% size, align), align);
     }
     Fail::raise(export_err(7));
     (0, 1)
@@ -638,10 +621,10 @@ fn record(inout lowerer: L, in tys: ChunkSeq[u32]) -> ((u64, u64), ChunkSeq[u64]
     let mut align: u64 = 1;
     let mut offsets = ChunkSeq::new[u64]();
     for i in 0..tys.len() {
-        let (member_size, member_align) = size_align(inout lowerer, t_at(in tys, i));
+        let (member_size, member_align) = size_align(inout lowerer, t_at(in tys.as_slice(), i));
         offset = align_to(offset, member_align);
         offsets.push(offset);
-        offset = wrapping_add(offset, member_size);
+        offset = offset +% member_size;
         align = max64(align, member_align);
     }
     ((align_to(offset, align), align), offsets)
@@ -659,7 +642,7 @@ fn flat_count(inout lowerer: L, ty: u32) -> u64 eff [Fail[WErr]] {
         let tys = members(inout lowerer, shape, 0);
         let mut n: u64 = 0;
         for i in 0..tys.len() {
-            n = wrapping_add(n, flat_count(inout lowerer, t_at(in tys, i)));
+            n = n +% flat_count(inout lowerer, t_at(in tys.as_slice(), i));
         }
         return n;
     }
@@ -669,11 +652,11 @@ fn flat_count(inout lowerer: L, ty: u32) -> u64 eff [Fail[WErr]] {
             let tys = members(inout lowerer, shape, case_index);
             let mut n: u64 = 0;
             for i in 0..tys.len() {
-                n = wrapping_add(n, flat_count(inout lowerer, t_at(in tys, i)));
+                n = n +% flat_count(inout lowerer, t_at(in tys.as_slice(), i));
             }
             max_flat = max64(max_flat, n);
         }
-        return wrapping_add(1, max_flat);
+        return 1 +% max_flat;
     }
     Fail::raise(export_err(8));
     0
@@ -681,7 +664,7 @@ fn flat_count(inout lowerer: L, ty: u32) -> u64 eff [Fail[WErr]] {
 
 fn temp(inout locals: ChunkSeq[ValTy], nparams: u64) -> u32 {
     locals.push(vt(VT_I64));
-    wrapping_u32(wrapping_sub(wrapping_add(nparams, locals.len()), 1))
+    wrapping_u32((nparams +% locals.len()) -% 1)
 }
 
 fn load_field(inout code: Code, from: u32, slot: u64, to: u32) {
@@ -706,7 +689,7 @@ fn result_alloc(in lowerer: L, inout code: Code, inout locals: ChunkSeq[ValTy], 
 }
 
 // Copy packed bytes to memory 1, retaining the full guest source address.
-fn result_bytes(in lowerer: L, inout code: Code, src: u32, len: u32, dst: u32) {
+fn result_bytes(in lowerer: L, inout code.{bytes, count}: Code, src: u32, len: u32, dst: u32) {
     abi_alloc(inout code, in lowerer.host, len, dst);
     code.get(dst);
     code.op(OP_I32_WRAP_I64);
@@ -873,7 +856,7 @@ fn store(
         code.get(value);
         code.op(OP_I32_WRAP_I64);
         code.mem(OP_I64_LOAD, 3, 0);
-        code.mem(OP_I64_STORE32, 2, wrapping_add(offset, 4));
+        code.mem(OP_I64_STORE32, 2, offset +% 4);
         return;
     }
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
@@ -881,16 +864,16 @@ fn store(
         let (_, offsets) = record(inout lowerer, in tys);
         for i in 0..tys.len() {
             let field_local = temp(inout locals, nparams);
-            load_field(inout code, value, wrapping_mul(8, i), field_local);
+            load_field(inout code, value, 8 *% i, field_local);
             store(
                 inout lowerer,
                 inout code,
                 inout locals,
                 nparams,
                 base,
-                wrapping_add(offset, o_at(in offsets, i)),
+                offset +% o_at(in offsets.as_slice(), i),
                 field_local,
-                t_at(in tys, i)
+                t_at(in tys.as_slice(), i)
             );
         }
         return;
@@ -913,7 +896,7 @@ fn store(
         }
         for case_index in 0..n_variants {
             let tys = members(inout lowerer, shape, case_index);
-            if tys.len() == 0 {
+            if tys.is_empty() {
                 continue;
             }
             let (_, offsets) = record(inout lowerer, in tys);
@@ -923,8 +906,8 @@ fn store(
             code.open(OP_IF);
             for i in 0..tys.len() {
                 let field_local = temp(inout locals, nparams);
-                load_field(inout code, value, wrapping_mul(8, wrapping_add(i, 1)), field_local);
-                let field_offset = wrapping_add(wrapping_add(offset, payload), o_at(in offsets, i));
+                load_field(inout code, value, 8 *% (i +% 1), field_local);
+                let field_offset = (offset +% payload) +% o_at(in offsets.as_slice(), i);
                 store(
                     inout lowerer,
                     inout code,
@@ -933,7 +916,7 @@ fn store(
                     base,
                     field_offset,
                     field_local,
-                    t_at(in tys, i)
+                    t_at(in tys.as_slice(), i)
                 );
             }
             code.op(OP_END);
@@ -1017,7 +1000,7 @@ fn core_scalar(scalar: u8) -> u8 {
     0
 }
 
-fn k_at(in kinds: ChunkSeq[u8], i: u64) -> u8 {
+fn k_at(in kinds: Slice[u8], i: u64) -> u8 {
     match kinds.try_get(i) {
         Option::Some(kind) => kind,
         Option::None => 0,
@@ -1043,37 +1026,37 @@ fn flatten(inout lowerer: L, ty: u32, inout r#out: ChunkSeq[u8]) eff [Fail[WErr]
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
         let tys = members(inout lowerer, shape, 0);
         for i in 0..tys.len() {
-            flatten(inout lowerer, t_at(in tys, i), inout r#out);
+            flatten(inout lowerer, t_at(in tys.as_slice(), i), inout r#out);
         }
         return;
     }
     if shape.kind == SH_ENUM {
         r#out.push(VT_I32);
-        let mut joined = ChunkSeq::new[u8]();
+        let joined_at = r#out.len();
+        let mut case = checkout(inout lowerer.cur_fn.work.bytes);
         for case_index in 0..lowerer.ctx.variant_count(shape) {
             let tys = members(inout lowerer, shape, case_index);
-            let mut case = ChunkSeq::new[u8]();
+            case.clear();
             for i in 0..tys.len() {
-                flatten(inout lowerer, t_at(in tys, i), inout case);
+                flatten(inout lowerer, t_at(in tys.as_slice(), i), inout case);
             }
             for i in 0..case.len() {
-                let kind = k_at(in case, i);
-                if i >= joined.len() {
-                    joined.push(kind);
+                let kind = k_at(in case.as_slice(), i);
+                let slot = joined_at +% i;
+                if slot >= r#out.len() {
+                    r#out.push(kind);
                 } else {
-                    let prior = k_at(in joined, i);
+                    let prior = k_at(in r#out.as_slice(), slot);
                     if prior != kind {
                         // The variant join carries a mixed i32/f32 as i32 bits.
                         let word = (prior == VT_I32 && kind == VT_F32)
                             || (prior == VT_F32 && kind == VT_I32);
-                        let ok = joined.try_set(i, if word { VT_I32 } else { VT_I64 });
+                        let ok = r#out.try_set(slot, if word { VT_I32 } else { VT_I64 });
                     }
                 }
             }
         }
-        for i in 0..joined.len() {
-            r#out.push(k_at(in joined, i));
-        }
+        recycle(inout lowerer.cur_fn.work.bytes, sink case);
         return;
     }
     Fail::raise(export_err(12));
@@ -1092,7 +1075,7 @@ fn needs_realloc(inout lowerer: L, ty: u32) -> bool {
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
         let tys = members(inout lowerer, shape, 0);
         for i in 0..tys.len() {
-            if needs_realloc(inout lowerer, t_at(in tys, i)) {
+            if needs_realloc(inout lowerer, t_at(in tys.as_slice(), i)) {
                 return true;
             }
         }
@@ -1102,7 +1085,7 @@ fn needs_realloc(inout lowerer: L, ty: u32) -> bool {
         for case_index in 0..lowerer.ctx.variant_count(shape) {
             let tys = members(inout lowerer, shape, case_index);
             for i in 0..tys.len() {
-                if needs_realloc(inout lowerer, t_at(in tys, i)) {
+                if needs_realloc(inout lowerer, t_at(in tys.as_slice(), i)) {
                     return true;
                 }
             }
@@ -1112,14 +1095,14 @@ fn needs_realloc(inout lowerer: L, ty: u32) -> bool {
 }
 
 fn new_block(
-    inout lowerer: L,
-    inout code: Code,
+    in lowerer: L,
+    inout code.{bytes, count}: Code,
     inout locals: ChunkSeq[ValTy],
     nparams: u64,
     slots: u64
 ) -> u32 {
     let block = temp(inout locals, nparams);
-    code.i64_const(wrapping_i64(wrapping_mul(8, slots)));
+    code.i64_const(wrapping_i64(8 *% slots));
     code.call(lowerer.alloc);
     code.set(block);
     block
@@ -1129,10 +1112,10 @@ fn put(inout code: Code, block: u32, slot: u64, value: u32) {
     code.get(block);
     code.addr();
     code.get(value);
-    code.mem(OP_I64_STORE, 3, wrapping_mul(8, slot));
+    code.mem(OP_I64_STORE, 3, 8 *% slot);
 }
 
-fn next_flat(in flat: ChunkSeq[u32], inout cursor: u64) -> u32 eff [Fail[WErr]] {
+fn next_flat(in flat: Slice[u32], inout cursor: u64) -> u32 eff [Fail[WErr]] {
     let value = match flat.try_get(cursor) {
         Option::Some(value) => value,
         Option::None => {
@@ -1140,7 +1123,7 @@ fn next_flat(in flat: ChunkSeq[u32], inout cursor: u64) -> u32 eff [Fail[WErr]] 
             0
         },
     };
-    cursor = wrapping_add(cursor, 1);
+    cursor = cursor +% 1;
     value
 }
 
@@ -1157,7 +1140,7 @@ fn lift(
 ) -> u32 eff [Fail[WErr]] {
     let shape = lowerer.ctx.shape(ty);
     if shape.kind == SH_SCALAR {
-        let value = next_flat(in flat, inout cursor);
+        let value = next_flat(in flat.as_slice(), inout cursor);
         let scalar = shape.scalar;
         // A joined variant slot carries the scalar in its low bits. Lift a
         // signed value to the uniform word using its declared width.
@@ -1186,23 +1169,23 @@ fn lift(
         return value;
     }
     if shape.kind == SH_STR || list_type(in lowerer, shape) {
-        let ptr = next_flat(in flat, inout cursor);
-        let len = next_flat(in flat, inout cursor);
+        let ptr = next_flat(in flat.as_slice(), inout cursor);
+        let len = next_flat(in flat.as_slice(), inout cursor);
         if shape.kind != SH_STR {
             return lift_list(inout lowerer, inout code, inout locals, nparams, shape.ty, ptr, len);
         }
-        return lift_string(inout lowerer, inout code, inout locals, nparams, ptr, len);
+        return lift_string(in lowerer, inout code, inout locals, nparams, ptr, len);
     }
     if shape.kind == SH_TUPLE {
         let tys = members(inout lowerer, shape, 0);
-        let block = new_block(inout lowerer, inout code, inout locals, nparams, tys.len());
+        let block = new_block(in lowerer, inout code, inout locals, nparams, tys.len());
         for i in 0..tys.len() {
             let elem = lift(
                 inout lowerer,
                 inout code,
                 inout locals,
                 nparams,
-                t_at(in tys, i),
+                t_at(in tys.as_slice(), i),
                 in flat,
                 inout cursor
             );
@@ -1213,12 +1196,12 @@ fn lift(
     if shape.kind == SH_STRUCT {
         let tys = members(inout lowerer, shape, 0);
         let mut block: u32 = 0;
-        if tys.len() == 0 {
+        if tys.is_empty() {
             block = temp(inout locals, nparams);
             code.i64_const(0);
             code.set(block);
         } else {
-            block = new_block(inout lowerer, inout code, inout locals, nparams, tys.len());
+            block = new_block(in lowerer, inout code, inout locals, nparams, tys.len());
         }
         for i in 0..tys.len() {
             let elem = lift(
@@ -1226,7 +1209,7 @@ fn lift(
                 inout code,
                 inout locals,
                 nparams,
-                t_at(in tys, i),
+                t_at(in tys.as_slice(), i),
                 in flat,
                 inout cursor
             );
@@ -1235,17 +1218,19 @@ fn lift(
         return block;
     }
     if shape.kind == SH_ENUM {
-        let disc = next_flat(in flat, inout cursor);
+        let disc = next_flat(in flat.as_slice(), inout cursor);
         let n_variants = lowerer.ctx.variant_count(shape);
         let mut width: u64 = 0;
+        let mut case = checkout(inout lowerer.cur_fn.work.bytes);
         for variant_index in 0..n_variants {
             let tys = members(inout lowerer, shape, variant_index);
-            let mut case = ChunkSeq::new[u8]();
+            case.clear();
             for i in 0..tys.len() {
-                flatten(inout lowerer, t_at(in tys, i), inout case);
+                flatten(inout lowerer, t_at(in tys.as_slice(), i), inout case);
             }
             width = max64(width, case.len());
         }
+        recycle(inout lowerer.cur_fn.work.bytes, sink case);
         let r#out = temp(inout locals, nparams);
         let start = cursor;
         code.get(disc);
@@ -1260,13 +1245,7 @@ fn lift(
             code.op(OP_I64_EQ);
             code.open(OP_IF);
             let tys = members(inout lowerer, shape, case_index);
-            let block = new_block(
-                inout lowerer,
-                inout code,
-                inout locals,
-                nparams,
-                wrapping_add(1, tys.len())
-            );
+            let block = new_block(in lowerer, inout code, inout locals, nparams, 1 +% tys.len());
             let tag = temp(inout locals, nparams);
             code.i64_const(wrapping_i64(case_index));
             code.set(tag);
@@ -1278,17 +1257,17 @@ fn lift(
                     inout code,
                     inout locals,
                     nparams,
-                    t_at(in tys, field_index),
+                    t_at(in tys.as_slice(), field_index),
                     in flat,
                     inout cur
                 );
-                put(inout code, block, wrapping_add(1, field_index), value);
+                put(inout code, block, 1 +% field_index, value);
             }
             code.get(block);
             code.set(r#out);
             code.op(OP_END);
         }
-        cursor = wrapping_add(start, width);
+        cursor = start +% width;
         return r#out;
     }
     Fail::raise(export_err(14));
@@ -1298,7 +1277,7 @@ fn lift(
 // `lift_string`: a heap string (length word, then bytes) copied from the
 // canonical `(ptr, len)` pair in locals `ptr` and `len`; returns its local.
 fn lift_string(
-    inout lowerer: L,
+    in lowerer: L,
     inout code: Code,
     inout locals: ChunkSeq[ValTy],
     nparams: u64,
@@ -1507,23 +1486,23 @@ fn lift_spilled(
         let ptr = temp(inout locals, nparams);
         load_word(inout code, base, OP_I64_LOAD32_U, ALIGN_WORD, offset, ptr);
         let len = temp(inout locals, nparams);
-        let len_offset = wrapping_add(offset, CABI_POINTER_BYTES);
+        let len_offset = offset +% CABI_POINTER_BYTES;
         load_word(inout code, base, OP_I64_LOAD32_U, ALIGN_WORD, len_offset, len);
         if shape.kind != SH_STR {
             return lift_list(inout lowerer, inout code, inout locals, nparams, shape.ty, ptr, len);
         }
-        return lift_string(inout lowerer, inout code, inout locals, nparams, ptr, len);
+        return lift_string(in lowerer, inout code, inout locals, nparams, ptr, len);
     }
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
         let tys = members(inout lowerer, shape, 0);
         let (_, offsets) = record(inout lowerer, in tys);
         let mut block: u32 = 0;
-        if tys.len() == 0 {
+        if tys.is_empty() {
             block = temp(inout locals, nparams);
             code.i64_const(0);
             code.set(block);
         } else {
-            block = new_block(inout lowerer, inout code, inout locals, nparams, tys.len());
+            block = new_block(in lowerer, inout code, inout locals, nparams, tys.len());
         }
         for i in 0..tys.len() {
             let elem = lift_spilled(
@@ -1531,9 +1510,9 @@ fn lift_spilled(
                 inout code,
                 inout locals,
                 nparams,
-                t_at(in tys, i),
+                t_at(in tys.as_slice(), i),
                 base,
-                wrapping_add(offset, o_at(in offsets, i))
+                offset +% o_at(in offsets.as_slice(), i)
             );
             put(inout code, block, i, elem);
         }
@@ -1567,29 +1546,20 @@ fn lift_spilled(
             code.open(OP_IF);
             let tys = members(inout lowerer, shape, case_index);
             let (_, offsets) = record(inout lowerer, in tys);
-            let block = new_block(
-                inout lowerer,
-                inout code,
-                inout locals,
-                nparams,
-                wrapping_add(1, tys.len())
-            );
+            let block = new_block(in lowerer, inout code, inout locals, nparams, 1 +% tys.len());
             put(inout code, block, 0, disc);
             for field_index in 0..tys.len() {
-                let field_offset = wrapping_add(
-                    wrapping_add(offset, payload),
-                    o_at(in offsets, field_index)
-                );
+                let field_offset = (offset +% payload) +% o_at(in offsets.as_slice(), field_index);
                 let value = lift_spilled(
                     inout lowerer,
                     inout code,
                     inout locals,
                     nparams,
-                    t_at(in tys, field_index),
+                    t_at(in tys.as_slice(), field_index),
                     base,
                     field_offset
                 );
-                put(inout code, block, wrapping_add(1, field_index), value);
+                put(inout code, block, 1 +% field_index, value);
             }
             code.get(block);
             code.set(r#out);
@@ -1604,15 +1574,15 @@ fn lift_spilled(
 fn vts(in kinds: ChunkSeq[u8]) -> ChunkSeq[ValTy] {
     let mut r#out = ChunkSeq::new[ValTy]();
     for i in 0..kinds.len() {
-        r#out.push(vt(k_at(in kinds, i)));
+        r#out.push(vt(k_at(in kinds.as_slice(), i)));
     }
     r#out
 }
 
 // `export_realloc`: `cabi_realloc(old, old_size, align, new_size)`.
-fn export_realloc(inout lowerer: L) {
-    let mut param_tys = ChunkSeq::new[ValTy]();
-    for _i in 0..4 {
+fn export_realloc(inout lowerer.{builder, alloc, host}: L) {
+    let mut param_tys = ChunkSeq::with_capacity[ValTy](REALLOC_PARAMETER_COUNT);
+    for _i in 0..REALLOC_PARAMETER_COUNT {
         param_tys.push(vt(VT_I32));
     }
     let mut result_tys = ChunkSeq::new[ValTy]();
@@ -1662,6 +1632,7 @@ fn export_realloc(inout lowerer: L) {
     lowerer.builder.export_func(in "cabi_realloc".as_bytes(), func);
 }
 
+const REALLOC_PARAMETER_COUNT: u64 = 4;
 const REALLOC_OLD_PTR: u32 = 0;
 const REALLOC_OLD_SIZE: u32 = 1;
 const REALLOC_ALIGN_PARAM: u32 = 2;
@@ -1702,11 +1673,11 @@ fn lift_flat_args(
     sig: Sig,
     in core_params: ChunkSeq[u8]
 ) -> ChunkSeq[u32] eff [Fail[WErr]] {
-    let mut flat_params = ChunkSeq::new[u32]();
+    let mut flat_params = checkout(inout lowerer.cur_fn.work.ids);
     for i in 0..core_params.len() {
         let flat_local = temp(inout locals, nparams);
         code.get(wrapping_u32(i));
-        let core_ty = k_at(in core_params, i);
+        let core_ty = k_at(in core_params.as_slice(), i);
         if core_ty == VT_I32 {
             code.op(OP_I64_EXTEND_I32_U);
         } else if core_ty == VT_F32 {
@@ -1732,6 +1703,7 @@ fn lift_flat_args(
             inout cursor
         ));
     }
+    recycle(inout lowerer.cur_fn.work.ids, sink flat_params);
     args
 }
 
@@ -1744,7 +1716,7 @@ fn lift_spilled_args(
     nparams: u64,
     sig: Sig
 ) -> ChunkSeq[u32] eff [Fail[WErr]] {
-    let mut param_tys = ChunkSeq::new[u32]();
+    let mut param_tys = checkout(inout lowerer.cur_fn.work.ids);
     for i in 0..sig.pn {
         let param = lowerer.ctx.facts.param(add(sig.p0, i));
         param_tys.push(param.ty);
@@ -1757,11 +1729,12 @@ fn lift_spilled_args(
             inout code,
             inout locals,
             nparams,
-            t_at(in param_tys, i),
+            t_at(in param_tys.as_slice(), i),
             SPILLED_RECORD_PARAM,
-            o_at(in offsets, i)
+            o_at(in offsets.as_slice(), i)
         ));
     }
+    recycle(inout lowerer.cur_fn.work.ids, sink param_tys);
     args
 }
 
@@ -1843,8 +1816,8 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     }
     if plugin {
         let ok = scalars.len() == 2
-            && k_at(in scalars, 0) == SC_U32
-            && k_at(in scalars, 1) == SC_U64
+            && k_at(in scalars.as_slice(), 0) == SC_U32
+            && k_at(in scalars.as_slice(), 1) == SC_U64
             && shape.kind == SH_SCALAR
             && shape.scalar == SC_I64;
         if !ok {
@@ -1869,6 +1842,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         locals.push(vt(VT_I32));
     }
     let mut code = code_for(wide);
+    code.configure_heap(wide, lowerer.ctx.facts.builder_heap);
     let stdout = lowerer.ctx.syms.stdout;
     let stdout_slot = lowerer.host.stdout_slot;
     host_frame(inout lowerer, inout code, inout locals, nparams, stdout, stdout_slot);
@@ -1898,7 +1872,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         }
     }
     let ret_val = temp(inout locals, nparams);
-    code.call(wrapping_sub(get32(in lowerer.funcs, entry), 1));
+    code.call(get32(in lowerer.funcs, entry) -% 1);
     code.set(ret_val);
     abort_pending(inout code, lowerer.abort);
     code.open(OP_IF);
@@ -1941,7 +1915,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         // Pure, single-threaded entries have no persistent heap roots.
         // The cell stack ends at the initial heap base. Rewind only after
         // the host has lifted the result, including every nested payload.
-        let pure = lowerer.ctx.facts.threads == 0 && lowerer.plan.host.len() == 0;
+        let pure = lowerer.ctx.facts.threads == 0 && lowerer.plan.host.is_empty();
         if window || (wit.lists && pure) {
             let empty = ChunkSeq::new[ValTy]();
             let post = lowerer.builder.declare(in vts(in core_result), in empty);
@@ -1998,7 +1972,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
             run_code.global_set(lowerer.host.command_status_global);
         }
         run_code.call(wrapper);
-        if core_result.len() == 0 {
+        if core_result.is_empty() {
             run_code.op(OP_NOP);
         } else {
             run_code.op(OP_DROP);

@@ -139,10 +139,9 @@ pub fn stream_object_poll_result(in names: Names, inout types: Types, ty: u32, r
     if object == NONE32 || !names.spells(types.name(result), in STREAM_RESULT.as_bytes()) {
         return NONE32;
     }
-    let mut arguments = ChunkSeq::new[u32]();
-    arguments.push(types.arg(types.arg(object, 0), 0));
+    let argument = types.arg(types.arg(object, 0), 0);
     let name = types.name(result);
-    types.named(name, in arguments)
+    types.named1(name, argument)
 }
 
 pub copy struct StreamTarget {
@@ -173,10 +172,11 @@ pub fn stream_receiver_vars(in a: Ast, inout types: Types, method: FnR, ty: u32)
     if method.param_count != 1 {
         return Option::None;
     }
-    let mut parameters = ChunkSeq::new[u32]();
+    let mut parameters = ChunkSeq::with_capacity[u32](method.generic_count);
+    parameters.resize(method.generic_count, 0);
     for i in 0..method.generic_count {
         let generic = a.generic(add(method.generic_start, i));
-        parameters.push(generic.name);
+        parameters.try_set(i, generic.name);
     }
     let mut vars = vars_new();
     let receiver = a.param(method.param_start);
@@ -350,7 +350,7 @@ pub fn stream_method(
                 let generic = a.generic(add(method.generic_start, i));
                 let arg = vars.get(generic.name);
                 if !generic.is_row
-                    && mode_of(inout types, in names, in world, arg, in bounds) > generic.bound
+                    && mode_of(in types, in names, in world, arg, in bounds) > generic.bound
                 {
                     return Option::None;
                 }
@@ -375,7 +375,7 @@ pub fn stream_method(
         || types.name(receiver.ty) != owner
         || types.arity(receiver.ty) != method.generic_count
         || types.arity(ty) != method.generic_count
-        || !generator_arguments_match_bounds(inout types, in names, in world, ty, in bounds)
+        || !generator_arguments_match_bounds(in types, in names, in world, ty, in bounds)
     {
         return Option::None;
     }
@@ -385,7 +385,7 @@ pub fn stream_method(
         let formal = types.node(types.arg(receiver.ty, i));
         let actual = types.arg(ty, i);
         if generic.is_row
-            || mode_of(inout types, in names, in world, actual, in bounds) > generic.bound
+            || mode_of(in types, in names, in world, actual, in bounds) > generic.bound
             || formal.kind != TyKind::Named
             || formal.n != 0
             || formal.name != generic.name
@@ -416,7 +416,7 @@ pub fn linear_generator_cursor(in names: Names, in world: World, name: u32) -> b
 
 // Each argument must satisfy the bound recorded on the generated frame.
 pub fn generator_arguments_match_bounds(
-    inout types: Types,
+    in types: Types,
     in names: Names,
     in world: World,
     ty: u32,
@@ -432,8 +432,7 @@ pub fn generator_arguments_match_bounds(
         let kind = types.kind(arg);
         if kind == TyKind::Infer
             || (kind == TyKind::Row) != param.row
-            || (!param.row
-                && mode_of(inout types, in names, in world, arg, in bounds) > param.bound)
+            || (!param.row && mode_of(in types, in names, in world, arg, in bounds) > param.bound)
         {
             return false;
         }
@@ -578,7 +577,7 @@ pub fn owned_stream(
     let bounds = bounds_new();
     // Post-checks encode the source loop without a resolved dispatch.
     // A boxed stream still identifies its erased poll through its trait.
-    let mut next = n32(wrapping_sub(loop_.m, 1));
+    let mut next = n32(loop_.m -% 1);
     if ty != NONE32
         && !has_stream_dispatch(loop_)
         && names.spells(types.name(ty), in BOX_OBJECT_TYPE.as_bytes())
@@ -600,7 +599,7 @@ pub fn owned_stream(
         in world,
         loop_,
         ty,
-        stream_target(n32(wrapping_sub(loop_.n, 1))),
+        stream_target(n32(loop_.n -% 1)),
         stream_target(next),
         in bounds
     )
@@ -676,11 +675,11 @@ pub fn owned_stream_targets(
         Option::Some(stream) => stream,
         Option::None => return Option::None,
     };
-    let mode = mode_of(inout types, in names, in world, ty, in bounds);
+    let mode = mode_of(in types, in names, in world, ty, in bounds);
     let owned_binding = iter.kind == X_NAME;
     let temporary = iter.kind == X_CALL || iter.kind == X_STRUCT;
-    let cursor_mode = mode_of(inout types, in names, in world, stream.cursor, in bounds);
-    let linear_item = mode_of(inout types, in names, in world, stream.item, in bounds)
+    let cursor_mode = mode_of(in types, in names, in world, stream.cursor, in bounds);
+    let linear_item = mode_of(in types, in names, in world, stream.item, in bounds)
         == TyMode::Linear;
     let generated_linear = cursor_mode == TyMode::Linear
         && linear_generator_cursor(in names, in world, types.name(stream.cursor));
@@ -747,6 +746,17 @@ fn span_type(in ctx: Ctx, s0: u64, s1: u64) -> u32 {
     if ty == NONE32 { ctx.types.infer } else { ty }
 }
 
+pub fn is_region_seq(in ctx: Ctx, ty: u32) -> bool {
+    ty != NONE32
+        && ctx.types.kind(ty) == TyKind::Named
+        && ctx.types.name(ty) == ctx.world.k.region_seq
+        && ctx.types.arity(ty) == 2
+}
+
+pub fn is_sequence_owner(in ctx: Ctx, ty: u32) -> bool {
+    is_region_seq(in ctx, ty) || is_seq_type(in ctx, ty)
+}
+
 pub fn is_seq_type(in ctx: Ctx, ty: u32) -> bool {
     ty != NONE32
         && ctx.types.kind(ty) == TyKind::Named
@@ -762,7 +772,7 @@ pub fn is_slice_type(in ctx: Ctx, ty: u32) -> bool {
 }
 
 fn is_seq_or_slice(in ctx: Ctx, ty: u32) -> bool {
-    is_seq_type(in ctx, ty) || is_slice_type(in ctx, ty)
+    is_sequence_owner(in ctx, ty) || is_slice_type(in ctx, ty)
 }
 
 fn is_string_type(in ctx: Ctx, ty: u32) -> bool {
@@ -790,7 +800,7 @@ fn is_tiled_seq(in ctx: Ctx, ty: u32) -> bool {
         && (ctx.types.arity(ty) == 1 || ctx.types.arity(ty) == 2)
 }
 
-fn sym_str(inout ctx: Ctx, in text: Str) -> u32 {
+fn sym_str(inout ctx.{names}: Ctx, in text: Str) -> u32 {
     ctx.names.intern(in text.as_bytes())
 }
 
@@ -924,7 +934,7 @@ fn parse_u16_sym(in names: Names, sym: u32) -> u64 {
         if digit < 48 || digit > 57 {
             return NONE64;
         }
-        value = add(wrapping_mul(value, 10), widen_u64(wrapping_sub(digit, 48)));
+        value = add(value *% 10, widen_u64(digit -% 48));
         if value > 65535 {
             return NONE64;
         }
@@ -937,7 +947,7 @@ fn pack_shape(elem: u8, lanes: u64) -> u64 {
     if elem == E_NONE || lanes > 65535 {
         return NONE64;
     }
-    let bits = wrapping_mul(elem_bits(elem), lanes);
+    let bits = elem_bits(elem) *% lanes;
     if bits == 128 || bits == 256 || bits == 512 {
         wrapping_shl_u64(widen_u64(elem), 16) | lanes
     } else {
@@ -1025,7 +1035,7 @@ fn split_colons(in names: Names, sym: u32) -> u64 {
 fn slice_suffix(in names: Names, sym: u32, start: u64, in target: Str) -> bool {
     let size = names.size(sym);
     let target_bytes = target.as_bytes();
-    if wrapping_sub(size, start) != target_bytes.len() {
+    if (size -% start) != target_bytes.len() {
         return false;
     }
     for i in 0..target_bytes.len() {
@@ -1114,14 +1124,14 @@ fn resolve_slice_io(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> SeqRes {
     let label = ctx.names.intern(in label_text.as_slice());
     SeqRes {
         matched: true,
-        label: label,
+        label,
         has_receiver: false,
         receiver_pass: TyPass::In,
         arg_mode: if store { 3 } else { 4 }
     }
 }
 
-fn wide_parse(inout ctx: Ctx, method: u32) -> u64 {
+fn wide_parse(in ctx: Ctx, method: u32) -> u64 {
     // Returns packed (bytes << 3) | (big << 2) | (write << 1) | total, or NONE64.
     let method_len = ctx.names.size(method);
     if method_len < 11 {
@@ -1375,7 +1385,7 @@ fn resolve_shared_method(inout ctx: Ctx, method: u32, arity: u64) -> SeqRes {
             arg_mode: 0
         };
     }
-    let wide_code = wide_parse(inout ctx, method);
+    let wide_code = wide_parse(in ctx, method);
     if wide_code == NONE64 {
         return no_seq();
     }
@@ -1396,7 +1406,7 @@ fn resolve_shared_method(inout ctx: Ctx, method: u32, arity: u64) -> SeqRes {
     let label = ctx.names.intern(in label_text.as_slice());
     SeqRes {
         matched: true,
-        label: label,
+        label,
         has_receiver: true,
         receiver_pass: if write { TyPass::Inout } else { TyPass::In },
         arg_mode: 0
@@ -1452,10 +1462,10 @@ fn label_contains(in ctx: Ctx, label: u32, in text: Str) -> bool {
     if bytes.len() > len {
         return false;
     }
-    for start in 0..wrapping_add(wrapping_sub(len, bytes.len()), 1) {
+    for start in 0..((len -% bytes.len()) +% 1) {
         let mut same = true;
         for i in 0..bytes.len() {
-            if ctx.names.byte(label, wrapping_add(start, i)) != bytes.try_get(i).unwrap_or(0) {
+            if ctx.names.byte(label, start +% i) != bytes.try_get(i).unwrap_or(0) {
                 same = false;
                 break;
             }
@@ -1508,7 +1518,7 @@ pub fn resolve_seq_call_with_receiver(
     if ex.n == 0 && callee.kind == X_FIELD {
         let method = n32(callee.b);
         if (eq(in ctx, method, "as_slice") || eq(in ctx, method, "as_slice_mut"))
-            && is_seq_type(in ctx, receiver_ty)
+            && is_sequence_owner(in ctx, receiver_ty)
         {
             return SeqRes {
                 matched: true,
@@ -1674,7 +1684,23 @@ pub fn resolve_seq_call_with_receiver(
         }
         return no_seq();
     }
-    if is_seq_type(in ctx, receiver_ty) {
+    if is_sequence_owner(in ctx, receiver_ty) {
+        if is_region_seq(in ctx, receiver_ty)
+            && (eq(in ctx, method, "reserve_exact") || eq(in ctx, method, "try_reserve_exact"))
+        {
+            let fallible = eq(in ctx, method, "try_reserve_exact");
+            return SeqRes {
+                matched: true,
+                label: if fallible {
+                    sym_str(inout ctx, "TryReserveExact")
+                } else {
+                    sym_str(inout ctx, "ReserveExact")
+                },
+                has_receiver: true,
+                receiver_pass: TyPass::Inout,
+                arg_mode: 0
+            };
+        }
         if length {
             return SeqRes {
                 matched: true,
@@ -1906,7 +1932,7 @@ fn field_arg_name(in ctx: Ctx, ty: u32) -> u32 {
     if node.kind == TyKind::Row {
         let row = ctx.types.row(node.r2);
         if row.n == 0 && row.tail != 0 {
-            return wrapping_sub(row.tail, 1);
+            return row.tail -% 1;
         }
         return NONE32;
     }
@@ -1926,7 +1952,7 @@ fn col_name_from_type_args(in ctx: Ctx, in ast: Ast, ex: Ex, is_static: bool) ->
 
 fn load_vec_col_name(in ctx: Ctx, in ast: Ast, ex: Ex, is_static: bool) -> u32 {
     let start = if is_static && ex.m >= 2 { 1 } else { 0 };
-    let remaining = wrapping_sub(ex.m, start);
+    let remaining = ex.m -% start;
     if remaining == 1 {
         field_arg_name(in ctx, n32(ast.x(add(ex.c, start))))
     } else if remaining == 2 {
@@ -1972,7 +1998,7 @@ fn tiled_new_adt(in ctx: Ctx, in ast: Ast, ex: Ex) -> u32 {
     }
 }
 
-fn format_tiled_adt(inout ctx: Ctx, in prefix: Str, adt: u32) -> u32 {
+fn format_tiled_adt(inout ctx.{names}: Ctx, in prefix: Str, adt: u32) -> u32 {
     let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_str(inout label_text, in prefix);
     put_str(inout label_text, " { adt: ");
@@ -1981,7 +2007,7 @@ fn format_tiled_adt(inout ctx: Ctx, in prefix: Str, adt: u32) -> u32 {
     ctx.names.intern(in label_text.as_slice())
 }
 
-fn format_tiled_col(inout ctx: Ctx, in prefix: Str, adt: u32, field: u32) -> u32 {
+fn format_tiled_col(inout ctx.{names}: Ctx, in prefix: Str, adt: u32, field: u32) -> u32 {
     let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_str(inout label_text, in prefix);
     put_str(inout label_text, " { adt: ");
@@ -2078,8 +2104,8 @@ pub fn resolve_tiled(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32, receiver: u
         let label = ctx.names.intern(in label_text.as_slice());
         return TiledRes {
             matched: true,
-            label: label,
-            region_cap: wrapping_add(region_label, 1),
+            label,
+            region_cap: region_label +% 1,
             receiver_pass: TyPass::In,
             receiver_proj: NONE32,
             skip_first: true,
@@ -2102,7 +2128,7 @@ pub fn resolve_tiled(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32, receiver: u
         return no_tiled();
     }
     let adt_row = ctx.world.adt(adt_index);
-    let width = wrapping_sub(adt_row.tile, 1);
+    let width = adt_row.tile -% 1;
     if slice_suffix(in ctx.names, name, op_start, "tile_count") {
         let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_str(inout label_text, "TileCount { tile_width: ");
@@ -2498,9 +2524,8 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
         const_lo = 1;
         const_hi = ex.n;
     }
-    let mut consts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in const_lo..const_hi {
-        let const_ex = ast.ex(ast.x(add(ex.b, inc(wrapping_mul(i, 2)))));
+        let const_ex = ast.ex(ast.x(add(ex.b, inc(i *% 2))));
         if const_ex.kind != X_LITERAL
             || const_ex.a != Lit::Int
             || const_ex.c != 0
@@ -2508,7 +2533,6 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
         {
             return no_vec();
         }
-        consts.push(const_ex.b);
     }
     let elem = wrapping_u8(wrapping_shr_u64(shape, 16));
     let lanes = shape & 65535;
@@ -2518,23 +2542,13 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
     put_str(inout label_text, ", shape: ");
     put_shape(inout label_text, elem, lanes);
     put_str(inout label_text, ", constants: [");
-    for i in 0..consts.len() {
-        if i > 0 {
+    for i in const_lo..const_hi {
+        if i > const_lo {
             put_str(inout label_text, ", ");
         }
-        push_decimal(
-            inout label_text,
-            match consts.try_get(i) {
-                Option::Some(constant) => constant,
-                Option::None => 0,
-            }
-        );
+        let constant = ast.ex(ast.x(add(ex.b, inc(i *% 2))));
+        push_decimal(inout label_text, constant.b);
     }
     put_str(inout label_text, "] }");
-    VecRes {
-        matched: true,
-        label: ctx.names.intern(in label_text.as_slice()),
-        const_lo: const_lo,
-        const_hi: const_hi
-    }
+    VecRes { matched: true, label: ctx.names.intern(in label_text.as_slice()), const_lo, const_hi }
 }

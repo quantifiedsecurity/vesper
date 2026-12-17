@@ -98,24 +98,18 @@ fn put_text(inout r#out: ChunkSeq[u8], in s: Str) {
 }
 
 fn byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn word_at(in s: Slice[u8], at: u64) -> u64 {
-    match s.try_read_u64_le(at) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_read_u64_le(at).unwrap_or(0)
 }
 
 fn is(in a: Slice[u8], s: Str) -> bool {
     same(in a, in s.as_bytes())
 }
 
-fn fail_with(inout o: Options, in message: Str) -> u8 {
+fn fail_with(inout o.{error}: Options, in message: Str) -> u8 {
     o.error.extend(in message.as_bytes());
     PARSED_ERROR
 }
@@ -123,10 +117,7 @@ fn fail_with(inout o: Options, in message: Str) -> u8 {
 fn positional(in o: Options, i: u64) -> ChunkSeq[u8] {
     let mut start: u64 = 0;
     if i != 0 {
-        start = match o.ends.try_get(wrapping_sub(i, 1)) {
-            Option::Some(e) => e,
-            Option::None => 0,
-        };
+        start = o.ends.try_get(i -% 1).unwrap_or(0);
     }
     let end = match o.ends.try_get(i) {
         Option::Some(e) => e,
@@ -151,7 +142,10 @@ fn operation_name(op: u8) -> Str {
 
 // The flags and paths after the operation. `PARSED_HELP` when `--help` or
 // `-h` came before `--`.
-fn parse(in args: Arguments, inout o: Options) -> u8 {
+fn parse(
+    in args: Arguments,
+    inout o.{r#copy, domain, ends, error, has_store, json, positional, store}: Options
+) -> u8 {
     let count = argument_count(in args);
     let mut positional_only = false;
     let mut i: u64 = 1;
@@ -160,7 +154,7 @@ fn parse(in args: Arguments, inout o: Options) -> u8 {
             break;
         }
         let arg = argument(in args, i);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if !positional_only {
             if is(in arg.as_slice(), FLAG_HELP_LONG) || is(in arg.as_slice(), FLAG_HELP_SHORT) {
                 return PARSED_HELP;
@@ -179,7 +173,7 @@ fn parse(in args: Arguments, inout o: Options) -> u8 {
                 let store_arg = argument(in args, i);
                 o.store.extend(in store_arg.as_slice());
                 o.has_store = true;
-                i = wrapping_add(i, 1);
+                i = i +% 1;
                 continue;
             }
             if is(in arg.as_slice(), FLAG_DOMAIN) {
@@ -190,7 +184,7 @@ fn parse(in args: Arguments, inout o: Options) -> u8 {
                 if i < count {
                     let domain_arg = argument(in args, i);
                     value.extend(in domain_arg.as_slice());
-                    i = wrapping_add(i, 1);
+                    i = i +% 1;
                 }
                 if is(in value.as_slice(), DOMAIN_SOURCE) {
                     o.domain = TAG_SOURCE;
@@ -265,14 +259,14 @@ fn next_component(in path: Slice[u8], at: u64, inout start: u64) -> u64 {
         if byte(in path, i) != SLASH {
             break;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     start = i;
     loop {
         if i >= path.len() || byte(in path, i) == SLASH {
             break;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     i
 }
@@ -350,10 +344,10 @@ fn parent_of(in dest: Slice[u8], name_start: u64) -> ChunkSeq[u8] {
     let mut cut = name_start;
     // Drop the separators before the name.
     loop {
-        if cut == 0 || byte(in dest, wrapping_sub(cut, 1)) != SLASH {
+        if cut == 0 || byte(in dest, cut -% 1) != SLASH {
             break;
         }
-        cut = wrapping_sub(cut, 1);
+        cut = cut -% 1;
     }
     if cut == 0 {
         if name_start != 0 {
@@ -501,7 +495,7 @@ fn parse_object_id(in text: Slice[u8], inout id: ChunkSeq[u8]) -> bool {
 fn layout_path(in store: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in store);
-    if store.len() != 0 && byte(in store, wrapping_sub(store.len(), 1)) != SLASH {
+    if !store.is_empty() && byte(in store, store.len() -% 1) != SLASH {
         r#out.push(SLASH);
     }
     put_text(inout r#out, in LAYOUT_FILE);
@@ -532,7 +526,7 @@ fn ingest(in o: Options, in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys]
         return failed_reply(in reply.as_slice());
     }
     let size = word_at(in reply.as_slice(), ID_BYTES);
-    let newly = byte(in reply.as_slice(), wrapping_add(ID_BYTES, WORD_BYTES)) == 1;
+    let newly = byte(in reply.as_slice(), ID_BYTES +% WORD_BYTES) == 1;
     let report = put_report(in o, in reply[0..ID_BYTES], size, newly);
     finish(in report.as_slice())
 }
@@ -541,7 +535,7 @@ fn verify(
     in o: Options,
     in root: Slice[u8],
     in id: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+) -> u64 eff [Ffi[StdFs], Ffi[Blake3]] {
     let reply = store_verify(in root, in id);
     if !is_ok(in reply.as_slice()) {
         return failed_reply(in reply.as_slice());
@@ -552,12 +546,12 @@ fn verify(
         if !is_ok(in read.as_slice()) {
             return failed_reply(in read.as_slice());
         }
-        let words = tree_scan(in read[0..wrapping_sub(read.len(), 1)]);
-        let status = word_at_u64(in words.as_slice(), wrapping_sub(words.len(), 3));
+        let words = tree_scan(in read[0..(read.len() -% 1)]);
+        let status = word_at_u64(in words.as_slice(), words.len() -% 3);
         if status != 0 {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_text(inout message, in "invalid tree: ");
-            let reason = tree_error(in read[0..wrapping_sub(read.len(), 1)]);
+            let reason = tree_error(in read[0..(read.len() -% 1)]);
             message.extend(in reason.as_slice());
             return failed(in message.as_slice());
         }
@@ -567,10 +561,7 @@ fn verify(
 }
 
 fn word_at_u64(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // `Tree::decode`'s message for a tree object that does not decode.
@@ -615,9 +606,9 @@ fn materialize(
         in id,
         word_at(in reply.as_slice(), 0),
         word_at(in reply.as_slice(), WORD_BYTES),
-        word_at(in reply.as_slice(), wrapping_mul(WORD_BYTES, 2)),
-        word_at(in reply.as_slice(), wrapping_mul(WORD_BYTES, 3)),
-        word_at(in reply.as_slice(), wrapping_mul(WORD_BYTES, 4))
+        word_at(in reply.as_slice(), WORD_BYTES *% 2),
+        word_at(in reply.as_slice(), WORD_BYTES *% 3),
+        word_at(in reply.as_slice(), WORD_BYTES *% 4)
     );
     finish(in report.as_slice())
 }
@@ -705,7 +696,7 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     if !is_ok(in opened.as_slice()) {
         return failed_reply(in opened.as_slice());
     }
-    let root = opened[0..wrapping_sub(opened.len(), 1)];
+    let root = opened[0..(opened.len() -% 1)];
     if ingestion {
         return ingest(in o, in root);
     }

@@ -8,7 +8,7 @@
 // order. A walk in that order replays serde_json's write calls against the
 // same allowance. The answer is then written from the tree with sorted
 // keys, as the `Value` (a `BTreeMap`) writes it.
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/hash::blake3::{blake3, digest_byte};
 use self::json::{byte, put, put_i64, put_u64};
 
 pub const SCHEMA: Str = "vesper.editor.macro-preview/1";
@@ -102,6 +102,7 @@ struct Tree {
     kind: ChunkSeq[u64],
     a: ChunkSeq[u64],
     b: ChunkSeq[u64],
+    pending: ChunkSeq[u64],
     kids: ChunkSeq[u64],
     pool: ChunkSeq[u8]
 }
@@ -111,6 +112,7 @@ pub fn tree_new() -> Tree {
         kind: ChunkSeq::new[u64](),
         a: ChunkSeq::new[u64](),
         b: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u64](),
         kids: ChunkSeq::new[u64](),
         pool: ChunkSeq::new[u8]()
     }
@@ -120,15 +122,16 @@ fn clear(inout t: Tree) {
     t.kind.truncate(0);
     t.a.truncate(0);
     t.b.truncate(0);
+    t.pending.truncate(0);
     t.kids.truncate(0);
     t.pool.truncate(0);
 }
 
-fn at(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn at(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn node(inout t: Tree, kind: u64, a: u64, b: u64) -> u64 {
+fn node(inout t.{a, b, kind}: Tree, kind: u64, a: u64, b: u64) -> u64 {
     let id = t.kind.len();
     t.kind.push(kind);
     t.a.push(a);
@@ -136,65 +139,69 @@ fn node(inout t: Tree, kind: u64, a: u64, b: u64) -> u64 {
     id
 }
 
-fn lit(inout t: Tree, in s: Str) -> u64 {
+fn lit(inout t.{a, b, kind, pool}: Tree, in s: Str) -> u64 {
     let start = t.pool.len();
     put(inout t.pool, in s);
     node(inout t, K_POOL, start, s.len())
 }
 
-fn text(inout t: Tree, start: u64, len: u64) -> u64 {
+fn text(inout t.{a, b, kind}: Tree, start: u64, len: u64) -> u64 {
     node(inout t, K_INPUT, start, len)
 }
 
-fn num(inout t: Tree, n: u64) -> u64 {
+fn num(inout t.{a, b, kind}: Tree, n: u64) -> u64 {
     node(inout t, K_U64, n, 0)
 }
 
-fn null(inout t: Tree) -> u64 {
+fn null(inout t.{a, b, kind}: Tree) -> u64 {
     node(inout t, K_NULL, 0, 0)
 }
 
 fn hex(nibble: u8) -> u8 {
     if nibble < HEX_DIGITS {
-        wrapping_add(nibble, DIGIT_ZERO)
+        nibble +% DIGIT_ZERO
     } else {
-        wrapping_add(nibble, HEX_LETTER_BASE)
+        nibble +% HEX_LETTER_BASE
     }
 }
 
 // The lower-case hex of 32 digest bytes at `start` of `bytes`, as a pool
 // text.
-fn hex_text(inout t: Tree, in bytes: Slice[u8], start: u64) -> u64 {
+fn hex_text(inout t.{a, b, kind, pool}: Tree, in bytes: Slice[u8], start: u64) -> u64 {
     let begin = t.pool.len();
     for i in 0..DIGEST_BYTES {
-        let x = byte(in bytes, wrapping_add(start, i));
+        let x = byte(in bytes, start +% i);
         t.pool.push(hex(x >> NIBBLE_BITS));
         t.pool.push(hex(x & NIBBLE_MASK));
     }
-    node(inout t, K_POOL, begin, wrapping_mul(DIGEST_BYTES, HEX_PER_BYTE))
+    node(inout t, K_POOL, begin, DIGEST_BYTES *% HEX_PER_BYTE)
 }
 
-fn close(inout t: Tree, kind: u64, in entries: ChunkSeq[u64], count: u64) -> u64 {
+// Each open container owns the suffix of pending starting at its mark.
+// Closing it copies only its immediate children, restoring the parent.
+fn close(inout t.{a, b, kids, kind, pending}: Tree, kind: u64, mark: u64) -> u64 {
     let first = t.kids.len();
-    t.kids.extend(in entries.as_slice());
-    node(inout t, kind, first, count)
+    let end = t.pending.len();
+    t.kids.extend(in t.pending[mark..end]);
+    t.pending.truncate(mark);
+    let count = end -% mark;
+    node(
+        inout t,
+        kind,
+        first,
+        if kind == K_OBJECT {
+            count / PAIR_WORDS
+        } else {
+            count
+        }
+    )
 }
 
-fn object(inout t: Tree, in pairs: ChunkSeq[u64]) -> u64 {
-    close(inout t, K_OBJECT, in pairs, pairs.len() / PAIR_WORDS)
-}
-
-fn array(inout t: Tree, in items: ChunkSeq[u64]) -> u64 {
-    close(inout t, K_ARRAY, in items, items.len())
-}
-
-fn field(inout t: Tree, inout pairs: ChunkSeq[u64], in key: Str, value: u64) {
+fn field(inout t.{a, b, kind, pool, pending}: Tree, in key: Str, value: u64) {
     let k = lit(inout t, in key);
-    pairs.push(k);
-    pairs.push(value);
+    t.pending.push(k);
+    t.pending.push(value);
 }
-
-// ---------------------------------------------------------------- input
 
 copy struct Reader {
     pos: u64
@@ -202,24 +209,24 @@ copy struct Reader {
 
 fn word(in b: Slice[u8], inout r: Reader) -> u64 {
     let x = b.try_read_u64_le(r.pos).unwrap_or(0);
-    r.pos = wrapping_add(r.pos, 8);
+    r.pos = r.pos +% 8;
     x
 }
 
 // A text: its length, then its bytes; the tree node for it.
-fn read_text(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
+fn read_text(inout t.{a, b, kind}: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let len = word(in b, inout r);
     let start = r.pos;
-    r.pos = wrapping_add(r.pos, len);
+    r.pos = r.pos +% len;
     text(inout t, start, len)
 }
 
 // An optional text: a flag, then a text; `null` when absent.
-fn read_option(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
+fn read_option(inout t.{a, b, kind}: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let some = word(in b, inout r) == 1;
     let len = word(in b, inout r);
     let start = r.pos;
-    r.pos = wrapping_add(r.pos, len);
+    r.pos = r.pos +% len;
     if some {
         text(inout t, start, len)
     } else {
@@ -231,43 +238,43 @@ fn read_option(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
 fn read_range(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let start = word(in b, inout r);
     let end = word(in b, inout r);
-    let mut p = ChunkSeq::new[u64]();
+    let p = t.pending.len();
     let s = num(inout t, start);
-    field(inout t, inout p, in "start", s);
+    field(inout t, in "start", s);
     let e = num(inout t, end);
-    field(inout t, inout p, in "end", e);
-    object(inout t, in p)
+    field(inout t, in "end", e);
+    close(inout t, K_OBJECT, p)
 }
 
 // `DefId`: `{"package":p,"item":i}`.
 fn read_def(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let package = word(in b, inout r);
     let item = word(in b, inout r);
-    let mut p = ChunkSeq::new[u64]();
+    let p = t.pending.len();
     let pk = num(inout t, package);
-    field(inout t, inout p, in "package", pk);
+    field(inout t, in "package", pk);
     let it = num(inout t, item);
-    field(inout t, inout p, in "item", it);
-    object(inout t, in p)
+    field(inout t, in "item", it);
+    close(inout t, K_OBJECT, p)
 }
 
 // `ExpansionId`: `{"session":s,"index":i}`.
 fn read_expansion(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let session = word(in b, inout r);
     let index = word(in b, inout r);
-    let mut p = ChunkSeq::new[u64]();
+    let p = t.pending.len();
     let s = num(inout t, session);
-    field(inout t, inout p, in "session", s);
+    field(inout t, in "session", s);
     let i = num(inout t, index);
-    field(inout t, inout p, in "index", i);
-    object(inout t, in p)
+    field(inout t, in "index", i);
+    close(inout t, K_OBJECT, p)
 }
 
 // An externally tagged variant: `{"<variant>":value}`.
 fn variant(inout t: Tree, in name: Str, value: u64) -> u64 {
-    let mut p = ChunkSeq::new[u64]();
-    field(inout t, inout p, in name, value);
-    object(inout t, in p)
+    let p = t.pending.len();
+    field(inout t, in name, value);
+    close(inout t, K_OBJECT, p)
 }
 
 // `OperationKind` tags (`port_words`' `OP_*`); the rest are `IndirectCall`.
@@ -277,19 +284,19 @@ const OP_HANDLER: u64 = 1;
 fn read_operation(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let tag = word(in b, inout r);
     if tag == OP_USE {
-        let mut p = ChunkSeq::new[u64]();
+        let p = t.pending.len();
         let d = read_def(inout t, in b, inout r);
-        field(inout t, inout p, in "def", d);
-        let inner = object(inout t, in p);
+        field(inout t, in "def", d);
+        let inner = close(inout t, K_OBJECT, p);
         return variant(inout t, in "Use", inner);
     }
     if tag == OP_HANDLER {
-        let mut p = ChunkSeq::new[u64]();
+        let p = t.pending.len();
         let effect = read_def(inout t, in b, inout r);
-        field(inout t, inout p, in "effect", effect);
+        field(inout t, in "effect", effect);
         let handler = read_def(inout t, in b, inout r);
-        field(inout t, inout p, in "handler", handler);
-        let inner = object(inout t, in p);
+        field(inout t, in "handler", handler);
+        let inner = close(inout t, K_OBJECT, p);
         return variant(inout t, in "Handler", inner);
     }
     lit(inout t, in "IndirectCall")
@@ -301,16 +308,16 @@ const ARG_TEXT: u64 = 1;
 
 fn read_authority(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let package = word(in b, inout r);
-    let mut effect = ChunkSeq::new[u64]();
+    let effect = t.pending.len();
     let pk = num(inout t, package);
-    field(inout t, inout effect, in "package", pk);
+    field(inout t, in "package", pk);
     let name = read_text(inout t, in b, inout r);
-    field(inout t, inout effect, in "name", name);
-    let mut p = ChunkSeq::new[u64]();
-    let e = object(inout t, in effect);
-    field(inout t, inout p, in "effect", e);
+    field(inout t, in "name", name);
+    let e = close(inout t, K_OBJECT, effect);
+    let p = t.pending.len();
+    field(inout t, in "effect", e);
     let n = word(in b, inout r);
-    let mut args = ChunkSeq::new[u64]();
+    let args = t.pending.len();
     for i in 0..n {
         let tag = word(in b, inout r);
         let arg = if tag == ARG_DEF {
@@ -323,119 +330,119 @@ fn read_authority(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
             let v = num(inout t, word(in b, inout r));
             variant(inout t, in "Int", v)
         };
-        args.push(arg);
+        t.pending.push(arg);
     }
-    let a = array(inout t, in args);
-    field(inout t, inout p, in "args", a);
-    object(inout t, in p)
+    let a = close(inout t, K_ARRAY, args);
+    field(inout t, in "args", a);
+    close(inout t, K_OBJECT, p)
 }
 
-fn read_number(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
+fn read_number(inout t.{a, b, kind}: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
     let n = word(in b, inout r);
     num(inout t, n)
 }
 
 // `AuthorityAudit`, in its field order.
 fn read_audit(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
-    let mut p = ChunkSeq::new[u64]();
+    let p = t.pending.len();
     let schema = read_number(inout t, in b, inout r);
-    field(inout t, inout p, in "schema_version", schema);
+    field(inout t, in "schema_version", schema);
     let session = read_number(inout t, in b, inout r);
-    field(inout t, inout p, in "session", session);
+    field(inout t, in "session", session);
     let graph = read_text(inout t, in b, inout r);
-    field(inout t, inout p, in "graph_version", graph);
+    field(inout t, in "graph_version", graph);
     let n = word(in b, inout r);
-    let mut policies = ChunkSeq::new[u64]();
+    let policies = t.pending.len();
     for i in 0..n {
-        let mut s = ChunkSeq::new[u64]();
+        let s = t.pending.len();
         let e = read_expansion(inout t, in b, inout r);
-        field(inout t, inout s, in "expansion", e);
+        field(inout t, in "expansion", e);
         let d = read_def(inout t, in b, inout r);
-        field(inout t, inout s, in "macro_def", d);
+        field(inout t, in "macro_def", d);
         let v = read_number(inout t, in b, inout r);
-        field(inout t, inout s, in "macro_policy_version", v);
+        field(inout t, in "macro_policy_version", v);
         let c = read_number(inout t, in b, inout r);
-        field(inout t, inout s, in "caller", c);
+        field(inout t, in "caller", c);
         let cv = read_number(inout t, in b, inout r);
-        field(inout t, inout s, in "caller_ceiling_version", cv);
-        let stamp = object(inout t, in s);
-        policies.push(stamp);
+        field(inout t, in "caller_ceiling_version", cv);
+        let stamp = close(inout t, K_OBJECT, s);
+        t.pending.push(stamp);
     }
-    let pa = array(inout t, in policies);
-    field(inout t, inout p, in "policies", pa);
+    let pa = close(inout t, K_ARRAY, policies);
+    field(inout t, in "policies", pa);
     let m = word(in b, inout r);
-    let mut operations = ChunkSeq::new[u64]();
+    let operations = t.pending.len();
     for i in 0..m {
-        let mut o = ChunkSeq::new[u64]();
+        let o = t.pending.len();
         let token = read_number(inout t, in b, inout r);
-        field(inout t, inout o, in "token", token);
+        field(inout t, in "token", token);
         let op = read_operation(inout t, in b, inout r);
-        field(inout t, inout o, in "operation", op);
+        field(inout t, in "operation", op);
         let ne = word(in b, inout r);
-        let mut expansions = ChunkSeq::new[u64]();
+        let expansions = t.pending.len();
         for k in 0..ne {
             let e = read_expansion(inout t, in b, inout r);
-            expansions.push(e);
+            t.pending.push(e);
         }
-        let ea = array(inout t, in expansions);
-        field(inout t, inout o, in "expansions", ea);
+        let ea = close(inout t, K_ARRAY, expansions);
+        field(inout t, in "expansions", ea);
         let nr = word(in b, inout r);
-        let mut requirements = ChunkSeq::new[u64]();
+        let requirements = t.pending.len();
         for k in 0..nr {
             let a = read_authority(inout t, in b, inout r);
-            requirements.push(a);
+            t.pending.push(a);
         }
-        let ra = array(inout t, in requirements);
-        field(inout t, inout o, in "requirements", ra);
-        let audit = object(inout t, in o);
-        operations.push(audit);
+        let ra = close(inout t, K_ARRAY, requirements);
+        field(inout t, in "requirements", ra);
+        let audit = close(inout t, K_OBJECT, o);
+        t.pending.push(audit);
     }
-    let oa = array(inout t, in operations);
-    field(inout t, inout p, in "operations", oa);
+    let oa = close(inout t, K_ARRAY, operations);
+    field(inout t, in "operations", oa);
     let ns = word(in b, inout r);
-    let mut source_ops = ChunkSeq::new[u64]();
+    let source_ops = t.pending.len();
     for i in 0..ns {
         let op = read_operation(inout t, in b, inout r);
-        source_ops.push(op);
+        t.pending.push(op);
     }
-    let sa = array(inout t, in source_ops);
-    field(inout t, inout p, in "source_operations", sa);
-    object(inout t, in p)
+    let sa = close(inout t, K_ARRAY, source_ops);
+    field(inout t, in "source_operations", sa);
+    close(inout t, K_OBJECT, p)
 }
 
 // `Diagnostic`: `related` only when it has labels, `help` only when given.
 fn read_diagnostic(inout t: Tree, in b: Slice[u8], inout r: Reader) -> u64 {
-    let mut p = ChunkSeq::new[u64]();
+    let p = t.pending.len();
     let code = read_text(inout t, in b, inout r);
-    field(inout t, inout p, in "code", code);
+    field(inout t, in "code", code);
     let message = read_text(inout t, in b, inout r);
-    field(inout t, inout p, in "message", message);
+    field(inout t, in "message", message);
     let span = read_range(inout t, in b, inout r);
-    field(inout t, inout p, in "span", span);
+    field(inout t, in "span", span);
     let n = word(in b, inout r);
     if n > 0 {
-        let mut labels = ChunkSeq::new[u64]();
+        let labels = t.pending.len();
         for i in 0..n {
-            let mut l = ChunkSeq::new[u64]();
+            let l = t.pending.len();
             let s = read_range(inout t, in b, inout r);
-            field(inout t, inout l, in "span", s);
+            field(inout t, in "span", s);
             let m = read_text(inout t, in b, inout r);
-            field(inout t, inout l, in "message", m);
-            let label = object(inout t, in l);
-            labels.push(label);
+            field(inout t, in "message", m);
+            let label = close(inout t, K_OBJECT, l);
+            t.pending.push(label);
         }
-        let la = array(inout t, in labels);
-        field(inout t, inout p, in "related", la);
+        let la = close(inout t, K_ARRAY, labels);
+        field(inout t, in "related", la);
     }
     let has_help = word(in b, inout r) == 1;
     let len = word(in b, inout r);
     let start = r.pos;
-    r.pos = wrapping_add(r.pos, len);
+    r.pos = r.pos +% len;
     if has_help {
         let h = text(inout t, start, len);
-        field(inout t, inout p, in "help", h);
+        field(inout t, in "help", h);
     }
-    object(inout t, in p)
+    close(inout t, K_OBJECT, p)
 }
 
 fn stage_name(code: u64) -> Str {
@@ -475,22 +482,22 @@ struct Replay {
     refused: u64
 }
 
-fn write(inout s: Replay, len: u64) {
+fn write(inout s.{bytes, refused, work, cap}: Replay, len: u64) {
     if s.refused != R_NONE {
         return;
     }
     // `Output::write` charges the bytes plus the call.
-    let cost = wrapping_add(len, 1);
+    let cost = len +% 1;
     if s.work < cost {
         s.refused = R_WORK;
         return;
     }
-    s.work = wrapping_sub(s.work, cost);
-    if wrapping_add(s.bytes, len) > s.cap {
+    s.work = s.work -% cost;
+    if (s.bytes +% len) > s.cap {
         s.refused = R_OUTPUT;
         return;
     }
-    s.bytes = wrapping_add(s.bytes, len);
+    s.bytes = s.bytes +% len;
 }
 
 fn escape_len(c: u8) -> u64 {
@@ -513,9 +520,9 @@ fn replay_text(inout s: Replay, in bytes: Slice[u8], start: u64, len: u64) {
     write(inout s, PUNCTUATION_BYTES);
     let mut run: u64 = 0;
     for i in 0..len {
-        let e = escape_len(byte(in bytes, wrapping_add(start, i)));
+        let e = escape_len(byte(in bytes, start +% i));
         if e == 0 {
-            run = wrapping_add(run, 1);
+            run = run +% 1;
         } else {
             if run > 0 {
                 write(inout s, run);
@@ -538,7 +545,7 @@ fn digits(n: u64) -> u64 {
             break;
         }
         x = x / DECIMAL;
-        count = wrapping_add(count, 1);
+        count = count +% 1;
     }
     count
 }
@@ -547,9 +554,9 @@ fn replay(inout s: Replay, in t: Tree, in b: Slice[u8], id: u64) {
     if s.refused != R_NONE {
         return;
     }
-    let kind = at(in t.kind, id);
-    let x = at(in t.a, id);
-    let y = at(in t.b, id);
+    let kind = at(in t.kind.as_slice(), id);
+    let x = at(in t.a.as_slice(), id);
+    let y = at(in t.b.as_slice(), id);
     if kind == K_INPUT {
         replay_text(inout s, in b, x, y);
     } else if kind == K_POOL {
@@ -560,7 +567,7 @@ fn replay(inout s: Replay, in t: Tree, in b: Slice[u8], id: u64) {
         let v = wrapping_i64(x);
         if v < 0 {
             // The digits and the minus sign.
-            write(inout s, wrapping_add(digits(wrapping_sub(0, x)), 1));
+            write(inout s, digits(0 -% x) +% 1);
         } else {
             write(inout s, digits(x));
         }
@@ -572,7 +579,7 @@ fn replay(inout s: Replay, in t: Tree, in b: Slice[u8], id: u64) {
             if i > 0 {
                 write(inout s, PUNCTUATION_BYTES);
             }
-            replay(inout s, in t, in b, at(in t.kids, wrapping_add(x, i)));
+            replay(inout s, in t, in b, at(in t.kids.as_slice(), x +% i));
         }
         write(inout s, PUNCTUATION_BYTES);
     } else {
@@ -581,10 +588,10 @@ fn replay(inout s: Replay, in t: Tree, in b: Slice[u8], id: u64) {
             if i > 0 {
                 write(inout s, PUNCTUATION_BYTES);
             }
-            let k = wrapping_add(x, wrapping_mul(i, PAIR_WORDS));
-            replay(inout s, in t, in b, at(in t.kids, k));
+            let k = x +% (i *% PAIR_WORDS);
+            replay(inout s, in t, in b, at(in t.kids.as_slice(), k));
             write(inout s, PUNCTUATION_BYTES);
-            replay(inout s, in t, in b, at(in t.kids, wrapping_add(k, 1)));
+            replay(inout s, in t, in b, at(in t.kids.as_slice(), k +% 1));
         }
         write(inout s, PUNCTUATION_BYTES);
     }
@@ -595,7 +602,7 @@ fn replay(inout s: Replay, in t: Tree, in b: Slice[u8], id: u64) {
 // A JSON string of `bytes[start..start+len]`, copying unescaped runs whole.
 fn put_text(inout o: ChunkSeq[u8], in bytes: Slice[u8], start: u64, len: u64) {
     o.push(QUOTE);
-    let end = wrapping_add(start, len);
+    let end = start +% len;
     let mut run = start;
     for i in start..end {
         let c = byte(in bytes, i);
@@ -605,7 +612,7 @@ fn put_text(inout o: ChunkSeq[u8], in bytes: Slice[u8], start: u64, len: u64) {
         if run < i {
             o.extend(in bytes[run..i]);
         }
-        run = wrapping_add(i, 1);
+        run = i +% 1;
         o.push(BACKSLASH);
         if c == QUOTE || c == BACKSLASH {
             o.push(c);
@@ -633,14 +640,14 @@ fn put_text(inout o: ChunkSeq[u8], in bytes: Slice[u8], start: u64, len: u64) {
 
 // Whether pool key `x` sorts before pool key `y` (byte order).
 fn key_less(in t: Tree, x: u64, y: u64) -> bool {
-    let xa = at(in t.a, x);
-    let xl = at(in t.b, x);
-    let ya = at(in t.a, y);
-    let yl = at(in t.b, y);
+    let xa = at(in t.a.as_slice(), x);
+    let xl = at(in t.b.as_slice(), x);
+    let ya = at(in t.a.as_slice(), y);
+    let yl = at(in t.b.as_slice(), y);
     let n = if xl < yl { xl } else { yl };
     for i in 0..n {
-        let cx = t.pool.try_get(wrapping_add(xa, i)).unwrap_or(0);
-        let cy = t.pool.try_get(wrapping_add(ya, i)).unwrap_or(0);
+        let cx = t.pool.try_get(xa +% i).unwrap_or(0);
+        let cy = t.pool.try_get(ya +% i).unwrap_or(0);
         if cx != cy {
             return cx < cy;
         }
@@ -649,9 +656,9 @@ fn key_less(in t: Tree, x: u64, y: u64) -> bool {
 }
 
 fn render(inout o: ChunkSeq[u8], in t: Tree, in b: Slice[u8], id: u64) {
-    let kind = at(in t.kind, id);
-    let x = at(in t.a, id);
-    let y = at(in t.b, id);
+    let kind = at(in t.kind.as_slice(), id);
+    let x = at(in t.a.as_slice(), id);
+    let y = at(in t.b.as_slice(), id);
     if kind == K_INPUT {
         put_text(inout o, in b, x, y);
     } else if kind == K_POOL {
@@ -668,27 +675,27 @@ fn render(inout o: ChunkSeq[u8], in t: Tree, in b: Slice[u8], id: u64) {
             if i > 0 {
                 o.push(COMMA);
             }
-            render(inout o, in t, in b, at(in t.kids, wrapping_add(x, i)));
+            render(inout o, in t, in b, at(in t.kids.as_slice(), x +% i));
         }
         o.push(CLOSE_BRACKET);
     } else {
         // The entries' kid positions, insertion-sorted by key.
         let mut order = ChunkSeq::with_capacity[u64](y);
+        order.resize(y, 0);
         for i in 0..y {
-            let k = wrapping_add(x, wrapping_mul(i, PAIR_WORDS));
-            let key = at(in t.kids, k);
-            let mut j = order.len();
-            order.push(k);
+            let k = x +% (i *% PAIR_WORDS);
+            let key = at(in t.kids.as_slice(), k);
+            let mut j = i;
             loop {
                 if j == 0 {
                     break;
                 }
-                let prev = at(in order, wrapping_sub(j, 1));
-                if !key_less(in t, key, at(in t.kids, prev)) {
+                let prev = at(in order.as_slice(), j -% 1);
+                if !key_less(in t, key, at(in t.kids.as_slice(), prev)) {
                     break;
                 }
                 let moved = order.try_set(j, prev);
-                j = wrapping_sub(j, 1);
+                j = j -% 1;
             }
             let placed = order.try_set(j, k);
         }
@@ -697,10 +704,10 @@ fn render(inout o: ChunkSeq[u8], in t: Tree, in b: Slice[u8], id: u64) {
             if i > 0 {
                 o.push(COMMA);
             }
-            let k = at(in order, i);
-            render(inout o, in t, in b, at(in t.kids, k));
+            let k = at(in order.as_slice(), i);
+            render(inout o, in t, in b, at(in t.kids.as_slice(), k));
             o.push(COLON);
-            render(inout o, in t, in b, at(in t.kids, wrapping_add(k, 1)));
+            render(inout o, in t, in b, at(in t.kids.as_slice(), k +% 1));
         }
         o.push(CLOSE_BRACE);
     }
@@ -710,16 +717,28 @@ fn render(inout o: ChunkSeq[u8], in t: Tree, in b: Slice[u8], id: u64) {
 
 pub fn same(in b: Slice[u8], x: u64, y: u64, len: u64) -> bool {
     for i in 0..len {
-        if byte(in b, wrapping_add(x, i)) != byte(in b, wrapping_add(y, i)) {
+        if byte(in b, x +% i) != byte(in b, y +% i) {
             return false;
         }
     }
     true
 }
 
-fn same_digest(in b: Slice[u8], x: u64, in d: ChunkSeq[u8]) -> bool {
+// Once the identity is verified its bytes can also be reused for rendering.
+pub fn same_source_digest(
+    in b: Slice[u8],
+    expected: u64,
+    hosted: bool,
+    host_at: u64,
+    src_at: u64,
+    src_len: u64
+) -> bool {
+    if hosted {
+        return same(in b, expected, host_at, DIGEST_BYTES);
+    }
+    let digest = blake3(in b[src_at..(src_at +% src_len)]);
     for i in 0..DIGEST_BYTES {
-        if byte(in b, wrapping_add(x, i)) != d.try_get(i).unwrap_or(0) {
+        if byte(in b, expected +% i) != digest_byte(digest, i).unwrap_or(0) {
             return false;
         }
     }
@@ -744,21 +763,21 @@ pub fn macro_preview(inout o: ChunkSeq[u8], inout t: Tree, in b: Slice[u8], star
     let max_work = word(in b, inout r);
     let uri_len = word(in b, inout r);
     let uri_at = r.pos;
-    r.pos = wrapping_add(r.pos, uri_len);
+    r.pos = r.pos +% uri_len;
     let src_len = word(in b, inout r);
     let src_at = r.pos;
-    r.pos = wrapping_add(r.pos, src_len);
+    r.pos = r.pos +% src_len;
     let host_hashed = word(in b, inout r) == 1;
     let host_digest_at = r.pos;
-    r.pos = wrapping_add(r.pos, DIGEST_BYTES);
+    r.pos = r.pos +% DIGEST_BYTES;
     let has_snapshot_source = word(in b, inout r) == 1;
     let snap_len = word(in b, inout r);
     let snap_at = r.pos;
-    r.pos = wrapping_add(r.pos, snap_len);
+    r.pos = r.pos +% snap_len;
     let identity_len = word(in b, inout r);
     let has_identity_hash = word(in b, inout r) == 1;
     let identity_at = r.pos;
-    r.pos = wrapping_add(r.pos, DIGEST_BYTES);
+    r.pos = r.pos +% DIGEST_BYTES;
     let ok = word(in b, inout r) == 1;
     // `Document::new`.
     if uri_len == 0 || uri_len > MAX_URI {
@@ -778,13 +797,9 @@ pub fn macro_preview(inout o: ChunkSeq[u8], inout t: Tree, in b: Slice[u8], star
         refuse(inout o, in mismatch);
         return;
     }
-    let mut digest: ChunkSeq[u8] = ChunkSeq::new();
-    if host_hashed {
-        digest.extend(in b[host_digest_at..wrapping_add(host_digest_at, DIGEST_BYTES)]);
-    } else {
-        digest_bytes(blake3(in b[src_at..wrapping_add(src_at, src_len)]), inout digest);
-    }
-    if !has_identity_hash || !same_digest(in b, identity_at, in digest) {
+    if !has_identity_hash
+        || !same_source_digest(in b, identity_at, host_hashed, host_digest_at, src_at, src_len)
+    {
         refuse(inout o, in mismatch);
         return;
     }
@@ -796,13 +811,13 @@ pub fn macro_preview(inout o: ChunkSeq[u8], inout t: Tree, in b: Slice[u8], star
     if ok {
         original_len = word(in b, inout r);
         original_at = r.pos;
-        r.pos = wrapping_add(r.pos, original_len);
+        r.pos = r.pos +% original_len;
         original_hash_at = r.pos;
-        expanded_hash_at = wrapping_add(r.pos, DIGEST_BYTES);
-        r.pos = wrapping_add(expanded_hash_at, DIGEST_BYTES);
+        expanded_hash_at = r.pos +% DIGEST_BYTES;
+        r.pos = expanded_hash_at +% DIGEST_BYTES;
         if original_len != src_len
             || !same(in b, original_at, src_at, src_len)
-            || !same_digest(in b, original_hash_at, in digest)
+            || !same(in b, original_hash_at, identity_at, DIGEST_BYTES)
         {
             refuse(inout o, in mismatch);
             return;
@@ -829,111 +844,106 @@ pub fn macro_preview(inout o: ChunkSeq[u8], inout t: Tree, in b: Slice[u8], star
         refuse(inout o, in "macro preview resource limit: URI bytes");
         return;
     }
-    let reserved = wrapping_add(
-        wrapping_add(
-            wrapping_mul(max_output, OUTPUT_WORK_FACTOR),
-            wrapping_mul(src_len, SOURCE_WORK_FACTOR)
-        ),
-        wrapping_add(uri_len, FIXED_WORK)
-    );
+    let reserved = ((max_output *% OUTPUT_WORK_FACTOR) +% (src_len *% SOURCE_WORK_FACTOR))
+        +% (uri_len +% FIXED_WORK);
     if max_work < reserved {
         refuse(inout o, in "macro preview resource limit: work");
         return;
     }
     // The envelope, then the record's own fields.
-    let mut p = ChunkSeq::new[u64]();
+    let p = t.pending.len();
     let schema = lit(inout t, in SCHEMA);
-    field(inout t, inout p, in "schema", schema);
+    field(inout t, in "schema", schema);
     let scope = lit(inout t, in "expanded_source_only");
-    field(inout t, inout p, in "scope", scope);
+    field(inout t, in "scope", scope);
     let tier = num(inout t, TIER);
-    field(inout t, inout p, in "tier", tier);
+    field(inout t, in "tier", tier);
     let uri = text(inout t, uri_at, uri_len);
-    field(inout t, inout p, in "uri", uri);
+    field(inout t, in "uri", uri);
     let v = node(inout t, K_I64, version, 0);
-    field(inout t, inout p, in "version", v);
-    let hash = hex_text(inout t, in digest.as_slice(), 0);
-    field(inout t, inout p, in "source_blake3", hash);
+    field(inout t, in "version", v);
+    let hash = hex_text(inout t, in b, identity_at);
+    field(inout t, in "source_blake3", hash);
     let unit = lit(inout t, in "utf8_bytes");
-    field(inout t, inout p, in "range_unit", unit);
+    field(inout t, in "range_unit", unit);
     if ok {
         let status = lit(inout t, in "expanded_checked");
-        field(inout t, inout p, in "status", status);
+        field(inout t, in "status", status);
         let expanded_hash = hex_text(inout t, in b, expanded_hash_at);
-        field(inout t, inout p, in "expanded_blake3", expanded_hash);
+        field(inout t, in "expanded_blake3", expanded_hash);
         let package = read_text(inout t, in b, inout r);
         let expanded_len = word(in b, inout r);
         let expanded_at = r.pos;
-        r.pos = wrapping_add(r.pos, expanded_len);
-        field(inout t, inout p, in "package", package);
+        r.pos = r.pos +% expanded_len;
+        field(inout t, in "package", package);
         let source_bytes = num(inout t, src_len);
-        field(inout t, inout p, in "source_bytes", source_bytes);
+        field(inout t, in "source_bytes", source_bytes);
         let expanded_bytes = num(inout t, expanded_len);
-        field(inout t, inout p, in "expanded_bytes", expanded_bytes);
+        field(inout t, in "expanded_bytes", expanded_bytes);
         let definitions = read_number(inout t, in b, inout r);
-        field(inout t, inout p, in "macro_definitions", definitions);
+        field(inout t, in "macro_definitions", definitions);
         let invocations = read_number(inout t, in b, inout r);
-        field(inout t, inout p, in "invocations", invocations);
+        field(inout t, in "invocations", invocations);
         let expanded = text(inout t, expanded_at, expanded_len);
-        field(inout t, inout p, in "expanded_source", expanded);
+        field(inout t, in "expanded_source", expanded);
         let n = word(in b, inout r);
-        let mut segments = ChunkSeq::new[u64]();
+        let segments = t.pending.len();
         for i in 0..n {
-            let mut s = ChunkSeq::new[u64]();
+            let s = t.pending.len();
             let e = read_range(inout t, in b, inout r);
-            field(inout t, inout s, in "expanded", e);
+            field(inout t, in "expanded", e);
             let orig = read_range(inout t, in b, inout r);
-            field(inout t, inout s, in "original", orig);
+            field(inout t, in "original", orig);
             let generated = word(in b, inout r) == 1;
             let kind = if generated {
                 lit(inout t, in "generated")
             } else {
                 lit(inout t, in "source")
             };
-            field(inout t, inout s, in "kind", kind);
+            field(inout t, in "kind", kind);
             let m = read_option(inout t, in b, inout r);
-            field(inout t, inout s, in "macro", m);
-            let segment = object(inout t, in s);
-            segments.push(segment);
+            field(inout t, in "macro", m);
+            let segment = close(inout t, K_OBJECT, s);
+            t.pending.push(segment);
         }
-        let map = array(inout t, in segments);
-        field(inout t, inout p, in "source_map", map);
+        let map = close(inout t, K_ARRAY, segments);
+        field(inout t, in "source_map", map);
         let na = word(in b, inout r);
-        let mut audits = ChunkSeq::new[u64]();
+        let audits = t.pending.len();
         for i in 0..na {
-            let mut a = ChunkSeq::new[u64]();
+            let a = t.pending.len();
             let m = read_text(inout t, in b, inout r);
-            field(inout t, inout a, in "macro", m);
+            field(inout t, in "macro", m);
             let inv = read_range(inout t, in b, inout r);
-            field(inout t, inout a, in "invocation", inv);
+            field(inout t, in "invocation", inv);
             let sc = read_text(inout t, in b, inout r);
-            field(inout t, inout a, in "scope", sc);
+            field(inout t, in "scope", sc);
             let audit = read_audit(inout t, in b, inout r);
-            field(inout t, inout a, in "audit", audit);
-            let entry = object(inout t, in a);
-            audits.push(entry);
+            field(inout t, in "audit", audit);
+            let entry = close(inout t, K_OBJECT, a);
+            t.pending.push(entry);
         }
-        let aa = array(inout t, in audits);
-        field(inout t, inout p, in "audits", aa);
+        let aa = close(inout t, K_ARRAY, audits);
+        field(inout t, in "audits", aa);
     } else {
         let status = lit(inout t, in "rejected");
-        field(inout t, inout p, in "status", status);
+        field(inout t, in "status", status);
         let stage = word(in b, inout r);
         let st = lit(inout t, in stage_name(stage));
-        field(inout t, inout p, in "stage", st);
+        field(inout t, in "stage", st);
         let message = read_text(inout t, in b, inout r);
-        field(inout t, inout p, in "message", message);
+        field(inout t, in "message", message);
         let has_expanded = b.try_read_u64_le(r.pos).unwrap_or(0) == 1;
         let expanded = read_option(inout t, in b, inout r);
-        field(inout t, inout p, in "expanded_source", expanded);
+        field(inout t, in "expanded_source", expanded);
         let n = word(in b, inout r);
-        let mut diagnostics = ChunkSeq::new[u64]();
+        let diagnostics = t.pending.len();
         for i in 0..n {
             let d = read_diagnostic(inout t, in b, inout r);
-            diagnostics.push(d);
+            t.pending.push(d);
         }
-        let da = array(inout t, in diagnostics);
-        field(inout t, inout p, in "diagnostics", da);
+        let da = close(inout t, K_ARRAY, diagnostics);
+        field(inout t, in "diagnostics", da);
         let from = if stage == STAGE_PARSE {
             lit(inout t, in "original")
         } else if has_expanded {
@@ -941,20 +951,16 @@ pub fn macro_preview(inout o: ChunkSeq[u8], inout t: Tree, in b: Slice[u8], star
         } else {
             lit(inout t, in "none")
         };
-        field(inout t, inout p, in "diagnostic_source", from);
-        let empty = ChunkSeq::new[u64]();
-        let map = array(inout t, in empty);
-        field(inout t, inout p, in "source_map", map);
-        let audits = array(inout t, in empty);
-        field(inout t, inout p, in "audits", audits);
+        field(inout t, in "diagnostic_source", from);
+        let empty = t.pending.len();
+        let map = close(inout t, K_ARRAY, empty);
+        field(inout t, in "source_map", map);
+        let empty_audits = t.pending.len();
+        let audits = close(inout t, K_ARRAY, empty_audits);
+        field(inout t, in "audits", audits);
     }
-    let root = object(inout t, in p);
-    let mut s = Replay {
-        work: wrapping_sub(max_work, reserved),
-        bytes: 0,
-        cap: max_output,
-        refused: R_NONE
-    };
+    let root = close(inout t, K_OBJECT, p);
+    let mut s = Replay { work: max_work -% reserved, bytes: 0, cap: max_output, refused: R_NONE };
     replay(inout s, in t, in b, root);
     if s.refused == R_WORK {
         refuse(inout o, in "macro preview resource limit: serialization work");

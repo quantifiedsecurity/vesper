@@ -7,6 +7,7 @@
 // runtime `==`, return a literal fallback, and use `unwrap_or`. Runtime
 // equality on these types is value identity, and distinct literals are
 // distinct values.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
@@ -125,7 +126,7 @@ fn value_origin(
         return Option::Some(Origin::Constant(v));
     }
     let name = value_name(inout p, in src)?;
-    if contains(in values, name) {
+    if contains(in values.as_slice(), name) {
         Option::Some(Origin::Argument(name))
     } else {
         Option::None
@@ -139,7 +140,7 @@ fn value_name(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
     symbol(inout p, k_lower())
 }
 
-fn contains(in values: ChunkSeq[u32], name: u32) -> bool {
+fn contains(in values: Slice[u32], name: u32) -> bool {
     for v in values {
         if v == name {
             return true;
@@ -205,12 +206,7 @@ fn read_claim(
             return Option::None;
         }
         let expected = Origin::Constant(FALSE_VALUE);
-        return Option::Some(ReadClaim {
-            in_bounds: inside,
-            expected: expected,
-            start: start,
-            end: p.last_end
-        });
+        return Option::Some(ReadClaim { in_bounds: inside, expected, start, end: p.last_end });
     }
     if !take_word(inout p, in src, in RESULT_NAME)
         || !(words(inout p, in src, in "= ~ =")
@@ -220,12 +216,7 @@ fn read_claim(
     }
     if let Option::Some(v) = literal(inout p, in src, in ty) {
         let expected = Origin::Constant(v);
-        return Option::Some(ReadClaim {
-            in_bounds: inside,
-            expected: expected,
-            start: start,
-            end: p.last_end
-        });
+        return Option::Some(ReadClaim { in_bounds: inside, expected, start, end: p.last_end });
     }
     let selected = value_name(inout p, in src)?;
     let expected = if selected == slice && inside {
@@ -236,12 +227,12 @@ fn read_claim(
             return Option::None;
         }
         Origin::Element
-    } else if contains(in values, selected) {
+    } else if contains(in values.as_slice(), selected) {
         Origin::Argument(selected)
     } else {
         return Option::None;
     };
-    Option::Some(ReadClaim { in_bounds: inside, expected: expected, start: start, end: p.last_end })
+    Option::Some(ReadClaim { in_bounds: inside, expected, start, end: p.last_end })
 }
 
 fn arms(
@@ -294,14 +285,27 @@ fn arms(
 }
 
 // The guard makes [index, index + 1) a one-element view and ensures
-// its upper endpoint fits in u64. The body returns from the first iteration.
+// its upper endpoint fits in u64. Check the same index on both sides.
+pub fn singleton_end(inout p: Parser, in src: Slice[u8], index: u32) -> bool {
+    if !take_word(inout p, in src, in "..") {
+        return false;
+    }
+    let prefix = take_word(inout p, in src, in "wrapping_add");
+    take_word(inout p, in src, in "(")
+        && value_name(inout p, in src) == Option::Some(index)
+        && words(inout p, in src, in if prefix { ", 1 ) ] {" } else { "+% 1 ) ] {" })
+}
+
+// Either return directly or assign a previously initialized, unshadowed
+// local. In both forms the loop executes exactly once on a hit.
 fn singleton_arm(
     inout p: Parser,
     in src: Slice[u8],
     index: u32,
     slice: u32,
     in values: ChunkSeq[u32],
-    in ty: Element
+    in ty: Element,
+    target: Option[u32]
 ) -> Option[Origin] {
     if index_bound(inout p, in src, index, slice) != Option::Some(true)
         || !words(inout p, in src, in "{ let")
@@ -311,7 +315,7 @@ fn singleton_arm(
     let view = value_name(inout p, in src)?;
     if view == index
         || view == slice
-        || contains(in values, view)
+        || contains(in values.as_slice(), view)
         || !take_word(inout p, in src, in "=")
         || value_name(inout p, in src) != Option::Some(slice)
         || !words(inout p, in src, in ". as_slice ( ) ; for")
@@ -322,15 +326,24 @@ fn singleton_arm(
     if selected == index
         || selected == slice
         || selected == view
-        || contains(in values, selected)
+        || contains(in values.as_slice(), selected)
         || !take_word(inout p, in src, in "in")
         || value_name(inout p, in src) != Option::Some(view)
         || !take_word(inout p, in src, in "[")
         || value_name(inout p, in src) != Option::Some(index)
-        || !words(inout p, in src, in ".. wrapping_add (")
-        || value_name(inout p, in src) != Option::Some(index)
-        || !words(inout p, in src, in ", 1 ) ] { return")
+        || !singleton_end(inout p, in src, index)
     {
+        return Option::None;
+    }
+    if let Option::Some(local) = target {
+        if local == view
+            || local == selected
+            || value_name(inout p, in src) != target
+            || !take_word(inout p, in src, in "=")
+        {
+            return Option::None;
+        }
+    } else if !take_word(inout p, in src, in "return") {
         return Option::None;
     }
     let returned = if names(in p, selected) {
@@ -345,27 +358,62 @@ fn singleton_arm(
     Option::Some(returned)
 }
 
-fn singleton_fallback(
+fn singleton_read(
     inout p: Parser,
     in src: Slice[u8],
+    index: u32,
+    slice: u32,
     in values: ChunkSeq[u32],
     in ty: Element
-) -> Option[Origin] {
-    if kind(in p) != k_upper() {
-        let origin = value_origin(inout p, in src, in values, in ty)?;
-        if !take_word(inout p, in src, in "}") {
+) -> Option[(Origin, Origin)] {
+    let local = take_word(inout p, in src, in "let");
+    let mut target: Option[u32] = Option::None;
+    let mut hit: Option[Origin] = Option::None;
+    if local {
+        if !take_word(inout p, in src, in "mut") {
             return Option::None;
         }
-        return Option::Some(origin);
+        let name = value_name(inout p, in src)?;
+        if name == index
+            || name == slice
+            || contains(in values.as_slice(), name)
+            || !take_word(inout p, in src, in ":")
+            || !element_type(inout p, in ty)
+            || !take_word(inout p, in src, in "=")
+        {
+            return Option::None;
+        }
+        target = Option::Some(name);
+    } else {
+        if !take_word(inout p, in src, in "if") {
+            return Option::None;
+        }
+        hit = singleton_arm(inout p, in src, index, slice, in values, in ty, target);
     }
-    // A standalone verification unit may carry the reader's named fallback.
-    let name = symbol(inout p, k_upper())?;
+    let name = symbol(inout p, k_upper());
+    let mut fallback: Option[Origin] = Option::None;
+    if name == Option::None {
+        fallback = value_origin(inout p, in src, in values, in ty);
+    }
+    if local {
+        if !words(inout p, in src, in "; if") {
+            return Option::None;
+        }
+        hit = singleton_arm(inout p, in src, index, slice, in values, in ty, target);
+        if value_name(inout p, in src) != target {
+            return Option::None;
+        }
+    }
     if !take_word(inout p, in src, in "}") {
         return Option::None;
     }
+    if name == Option::None {
+        return Option::Some((hit?, fallback?));
+    }
+    // A standalone verification unit may carry the reader's named fallback.
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "const")
-        || symbol(inout p, k_upper()) != Option::Some(name)
+        || symbol(inout p, k_upper()) != name
         || !take_word(inout p, in src, in ":")
         || !element_type(inout p, in ty)
         || !take_word(inout p, in src, in "=")
@@ -376,7 +424,7 @@ fn singleton_fallback(
     if !take_word(inout p, in src, in ";") {
         return Option::None;
     }
-    Option::Some(Origin::Constant(value))
+    Option::Some((hit?, Origin::Constant(value)))
 }
 
 // Observe each distinct value origin through the same arbitrary Boolean
@@ -547,8 +595,8 @@ fn equality_scan(inout p: Parser, in src: Slice[u8], left: u32, in ty: Element) 
     }
     let exhausted = returned_bool(inout p, in src)?;
     Option::Some(Scan {
-        start: start,
-        end: end,
+        start,
+        end,
         rule: ScanKind::CompareSequenceExits(ComparisonExits {
             rejected: mismatch,
             mismatch: different,
@@ -642,11 +690,11 @@ fn offset_scan(inout p: Parser, in src: Slice[u8], xs: u32, limit: u32) -> Optio
         return Option::None;
     }
     Option::Some(Scan {
-        start: start,
-        end: end,
+        start,
+        end,
         rule: ScanKind::CompareSequenceExits(ComparisonExits {
-            rejected: rejected,
-            mismatch: mismatch,
+            rejected,
+            mismatch,
             exhausted: Option::None
         })
     })
@@ -768,7 +816,7 @@ fn candidate_scan(inout p: Parser, in src: Slice[u8], xs: u32, target: u32) -> O
     {
         return Option::None;
     }
-    Option::Some(Scan { start: start, end: end, rule: ScanKind::GuardedIndex(equal) })
+    Option::Some(Scan { start, end, rule: ScanKind::GuardedIndex(equal) })
 }
 
 fn check_scan(
@@ -806,7 +854,7 @@ fn check_scan(
         ScanKind::GuardedIndex(equal) => candidate_obligation(equal, budget, inout receipts)?,
     };
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());
@@ -922,12 +970,12 @@ pub fn check(
         p.pos = saved;
         p.last_end = end;
     }
-    let mut values = ChunkSeq::new[u32]();
+    let mut values = take_vector[u32](inout p.work.ids);
     while take_word(inout p, in src, in ",") {
         let value = value_name(inout p, in src)?;
         if value == index
             || value == slice
-            || contains(in values, value)
+            || contains(in values.as_slice(), value)
             || !take_word(inout p, in src, in ":")
             || !element_type(inout p, in ty)
         {
@@ -952,19 +1000,20 @@ pub fn check(
         claims.push(read_claim(inout p, in src, index, slice, in values, pre, in ty)?);
     }
     let end = p.last_end;
-    if claims.len() == 0 || !take_word(inout p, in src, in "{") {
+    if claims.is_empty() || !take_word(inout p, in src, in "{") {
         return Option::None;
     }
     // A concrete body can also use a singleton view or return a constant.
     let matched = take_word(inout p, in src, in "match");
-    let singleton = chunk && take_word(inout p, in src, in "if");
+    let singleton = chunk
+        && !matched
+        && (spells(in p, in src, in "if") || spells(in p, in src, in "let"));
     let mut unwrapped = false;
     let (hit, miss, reading) = if singleton {
         if src[fn_start..fn_end].eq(in "wrapping_add".as_bytes()) {
             return Option::None;
         }
-        let hit = singleton_arm(inout p, in src, index, slice, in values, in ty)?;
-        let miss = singleton_fallback(inout p, in src, in values, in ty)?;
+        let (hit, miss) = singleton_read(inout p, in src, index, slice, in values, in ty)?;
         (hit, miss, false)
     } else if matched {
         if value_name(inout p, in src) != Option::Some(slice)
@@ -1001,6 +1050,7 @@ pub fn check(
     } else {
         return Option::None;
     };
+    return_vector[u32](inout p.work.ids, sink values);
     if (!singleton && !take_word(inout p, in src, in "}")) || kind(in p) != k_eof() {
         return Option::None;
     }
@@ -1021,7 +1071,7 @@ pub fn check(
             let mut copies = 0;
             for i in 0..l.program.fn_count() {
                 if l.ctx.names.spells(l.program.function(i).name, in declared) {
-                    copies = wrapping_add(copies, 1);
+                    copies = copies +% 1;
                 }
             }
             if copies != 1
@@ -1063,7 +1113,7 @@ pub fn check(
             REFUTED
         };
         if status != VERIFIED {
-            return Option::Some(Report { status: status, start: claim.start, end: claim.end });
+            return Option::Some(Report { status, start: claim.start, end: claim.end });
         }
     }
     if emit {

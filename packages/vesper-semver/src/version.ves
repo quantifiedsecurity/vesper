@@ -8,7 +8,7 @@ use self::{R, Ver};
 use self::util::{Class, div_rem, put, put_u64};
 
 // Byte `i` of a version text, or 0 past the end.
-fn byte(in t: ChunkSeq[u8], i: u64) -> u8 {
+fn byte(in t: Slice[u8], i: u64) -> u8 {
     match t.try_get(i) {
         Option::Some(x) => x,
         Option::None => 0,
@@ -17,7 +17,7 @@ fn byte(in t: ChunkSeq[u8], i: u64) -> u8 {
 
 fn put_bytes(inout m: ChunkSeq[u8], in t: ChunkSeq[u8], off: u64, len: u64) {
     for i in 0..len {
-        m.push(byte(in t, wrapping_add(off, i)));
+        m.push(byte(in t.as_slice(), off +% i));
     }
 }
 
@@ -119,7 +119,7 @@ pub fn new_ver() -> Ver {
     }
 }
 
-fn fail_at(inout v: Ver, kind: u64, pos: u64, at: u64) {
+fn fail_at(inout v.{at, err, pos}: Ver, kind: u64, pos: u64, at: u64) {
     if v.err == ErrorKind::None {
         v.err = kind;
         v.pos = pos;
@@ -138,16 +138,16 @@ fn is_ident_letter(b: u8) -> bool {
 }
 
 // `numeric_identifier`: the value and the offset after it.
-fn numeric(in t: ChunkSeq[u8], start: u64, pos: u64, inout v: Ver) -> (u64, u64) {
+fn numeric(in t: ChunkSeq[u8], start: u64, pos: u64, inout v.{at, err, pos}: Ver) -> (u64, u64) {
     let n = t.len();
     let mut len: u64 = 0;
     let mut value: u64 = 0;
     loop {
-        let i = wrapping_add(start, len);
+        let i = start +% len;
         if i >= n {
             break;
         }
-        let d = byte(in t, i);
+        let d = byte(in t.as_slice(), i);
         if !is_digit(d) {
             break;
         }
@@ -155,17 +155,17 @@ fn numeric(in t: ChunkSeq[u8], start: u64, pos: u64, inout v: Ver) -> (u64, u64)
             fail_at(inout v, ErrorKind::LeadingZero, pos, 0);
             return (0, i);
         }
-        let digit = wrapping_sub(widen_u64(d), Ascii::Zero);
+        let digit = widen_u64(d) -% Ascii::Zero;
         // value * 10 + digit must fit in u64.
         if value > MAX_BEFORE_DIGIT || (value == MAX_BEFORE_DIGIT && digit > MAX_LAST_DIGIT) {
             fail_at(inout v, ErrorKind::Overflow, pos, 0);
             return (0, i);
         }
-        value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
-        len = wrapping_add(len, 1);
+        value = value *% DECIMAL_BASE +% digit;
+        len = len +% 1;
     }
     if len > 0 {
-        (value, wrapping_add(start, len))
+        (value, start +% len)
     } else if start < n {
         fail_at(inout v, ErrorKind::UnexpectedChar, pos, start);
         (0, start)
@@ -176,9 +176,9 @@ fn numeric(in t: ChunkSeq[u8], start: u64, pos: u64, inout v: Ver) -> (u64, u64)
 }
 
 // `dot`: the offset after a `.`.
-fn dot(in t: ChunkSeq[u8], i: u64, pos: u64, inout v: Ver) -> u64 {
-    if i < t.len() && byte(in t, i) == Ascii::Dot {
-        wrapping_add(i, 1)
+fn dot(in t: ChunkSeq[u8], i: u64, pos: u64, inout v.{at, err, pos}: Ver) -> u64 {
+    if i < t.len() && byte(in t.as_slice(), i) == Ascii::Dot {
+        (i +% 1)
     } else if i < t.len() {
         fail_at(inout v, ErrorKind::UnexpectedCharAfter, pos, i);
         i
@@ -190,20 +190,24 @@ fn dot(in t: ChunkSeq[u8], i: u64, pos: u64, inout v: Ver) -> u64 {
 
 // `identifier`: the end offset of a dot-separated identifier from `start`
 // (`start` itself when it is empty).
-fn identifier(in t: ChunkSeq[u8], start: u64, pos: u64, inout v: Ver) -> u64 {
+fn identifier(in t: ChunkSeq[u8], start: u64, pos: u64, inout v.{at, err, pos}: Ver) -> u64 {
     let n = t.len();
     let mut acc: u64 = 0;
     let mut seg: u64 = 0;
     let mut nondigit = false;
     loop {
-        let i = wrapping_add(wrapping_add(start, acc), seg);
+        let i = start +% acc +% seg;
         // END stands for the end of input.
-        let b: u64 = if i < n { widen_u64(byte(in t, i)) } else { END };
-        if b < END && is_ident_letter(byte(in t, i)) {
-            seg = wrapping_add(seg, 1);
+        let b: u64 = if i < n {
+            widen_u64(byte(in t.as_slice(), i))
+        } else {
+            END
+        };
+        if b < END && is_ident_letter(byte(in t.as_slice(), i)) {
+            seg = seg +% 1;
             nondigit = true;
-        } else if b < END && is_digit(byte(in t, i)) {
-            seg = wrapping_add(seg, 1);
+        } else if b < END && is_digit(byte(in t.as_slice(), i)) {
+            seg = seg +% 1;
         } else {
             if seg == 0 {
                 if acc == 0 && b != Ascii::Dot {
@@ -215,18 +219,18 @@ fn identifier(in t: ChunkSeq[u8], start: u64, pos: u64, inout v: Ver) -> u64 {
             if pos == Pos::Pre
                 && seg > 1
                 && !nondigit
-                && byte(in t, wrapping_add(start, acc)) == Ascii::Zero
+                && byte(in t.as_slice(), start +% acc) == Ascii::Zero
             {
                 fail_at(inout v, ErrorKind::LeadingZero, pos, 0);
                 return start;
             }
-            acc = wrapping_add(acc, seg);
+            acc = acc +% seg;
             if b == Ascii::Dot {
-                acc = wrapping_add(acc, 1);
+                acc = acc +% 1;
                 seg = 0;
                 nondigit = false;
             } else {
-                return wrapping_add(start, acc);
+                return (start +% acc);
             }
         }
     }
@@ -271,9 +275,9 @@ pub fn parse(in t: ChunkSeq[u8]) -> Ver {
     if i == n {
         return v;
     }
-    if byte(in t, i) == Ascii::Minus {
+    if byte(in t.as_slice(), i) == Ascii::Minus {
         pos = Pos::Pre;
-        let s = wrapping_add(i, 1);
+        let s = i +% 1;
         let e = identifier(in t, s, Pos::Pre, inout v);
         if v.err != ErrorKind::None {
             return v;
@@ -283,12 +287,12 @@ pub fn parse(in t: ChunkSeq[u8]) -> Ver {
             return v;
         }
         v.pre_off = s;
-        v.pre_len = wrapping_sub(e, s);
+        v.pre_len = e -% s;
         i = e;
     }
-    if i < n && byte(in t, i) == Ascii::Plus {
+    if i < n && byte(in t.as_slice(), i) == Ascii::Plus {
         pos = Pos::Build;
-        let s = wrapping_add(i, 1);
+        let s = i +% 1;
         let e = identifier(in t, s, Pos::Build, inout v);
         if v.err != ErrorKind::None {
             return v;
@@ -298,7 +302,7 @@ pub fn parse(in t: ChunkSeq[u8]) -> Ver {
             return v;
         }
         v.build_off = s;
-        v.build_len = wrapping_sub(e, s);
+        v.build_len = e -% s;
         i = e;
     }
     if i < n {
@@ -323,9 +327,9 @@ fn put_position(inout m: ChunkSeq[u8], pos: u64) {
 
 fn hex_digit(d: u64) -> u8 {
     if d < DECIMAL_BASE {
-        wrapping_u8(wrapping_add(d, Ascii::Zero))
+        wrapping_u8(d +% Ascii::Zero)
     } else {
-        wrapping_u8(wrapping_add(d, HEX_LETTER_BIAS))
+        wrapping_u8(d +% HEX_LETTER_BIAS)
     }
 }
 
@@ -357,7 +361,7 @@ fn char_len(b: u8) -> u64 {
 // (`'\0'` for NUL). ASCII escapes and C1 controls follow Rust exactly; other
 // non-ASCII characters are copied as they are.
 fn put_quoted_char(inout m: ChunkSeq[u8], in t: ChunkSeq[u8], at: u64) {
-    let b = byte(in t, at);
+    let b = byte(in t.as_slice(), at);
     put(inout m, "'");
     if b == Ascii::Nul {
         put(inout m, "\\0");
@@ -373,9 +377,9 @@ fn put_quoted_char(inout m: ChunkSeq[u8], in t: ChunkSeq[u8], at: u64) {
         put(inout m, "\\\\");
     } else if b < Ascii::Space || b == Ascii::Delete {
         put_unicode_escape(inout m, widen_u64(b));
-    } else if b == C1_LEAD && byte(in t, wrapping_add(at, 1)) < C1_END {
+    } else if b == C1_LEAD && byte(in t.as_slice(), at +% 1) < C1_END {
         // U+0080 ..= U+009F.
-        put_unicode_escape(inout m, wrapping_sub(widen_u64(byte(in t, wrapping_add(at, 1))), 0));
+        put_unicode_escape(inout m, widen_u64(byte(in t.as_slice(), at +% 1)) -% 0);
     } else {
         put_bytes(inout m, in t, at, char_len(b));
     }
@@ -443,16 +447,16 @@ fn cmp_u64(a: u64, b: u64) -> i64 {
 fn segment_end(in t: ChunkSeq[u8], i: u64, end: u64) -> u64 {
     let mut j = i;
     loop {
-        if j >= end || byte(in t, j) == Ascii::Dot {
+        if j >= end || byte(in t.as_slice(), j) == Ascii::Dot {
             break;
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     j
 }
 
 fn all_digits(in t: ChunkSeq[u8], i: u64, end: u64) -> bool {
-    all{ { is_digit(byte(in t, k)) } | k in i..end }
+    all{ { is_digit(byte(in t.as_slice(), k)) } | k in i..end }
 }
 
 // Byte-wise comparison of `a[ai..ae]` and `b[bi..be]` (`str` Ord).
@@ -463,18 +467,18 @@ fn cmp_bytes(in a: ChunkSeq[u8], ai: u64, ae: u64, in b: ChunkSeq[u8], bi: u64, 
         if i >= ae || j >= be {
             break;
         }
-        let x = byte(in a, i);
-        let y = byte(in b, j);
+        let x = byte(in a.as_slice(), i);
+        let y = byte(in b.as_slice(), j);
         if x < y {
             return -1;
         }
         if x > y {
             return 1;
         }
-        i = wrapping_add(i, 1);
-        j = wrapping_add(j, 1);
+        i = i +% 1;
+        j = j +% 1;
     }
-    cmp_u64(wrapping_sub(ae, ai), wrapping_sub(be, bi))
+    cmp_u64(ae -% ai, be -% bi)
 }
 
 // `Prerelease` Ord (SemVer 2.0.0 §11).
@@ -488,8 +492,8 @@ fn cmp_pre(in a: ChunkSeq[u8], va: Ver, in b: ChunkSeq[u8], vb: Ver) -> i64 {
     if vb.pre_len == 0 {
         return -1;
     }
-    let ae = wrapping_add(va.pre_off, va.pre_len);
-    let be = wrapping_add(vb.pre_off, vb.pre_len);
+    let ae = va.pre_off +% va.pre_len;
+    let be = vb.pre_off +% vb.pre_len;
     let mut i = va.pre_off;
     let mut j = vb.pre_off;
     loop {
@@ -508,7 +512,7 @@ fn cmp_pre(in a: ChunkSeq[u8], va: Ver, in b: ChunkSeq[u8], vb: Ver) -> i64 {
         let an = all_digits(in a, i, ie);
         let bn = all_digits(in b, j, je);
         let o = if an && bn {
-            let l = cmp_u64(wrapping_sub(ie, i), wrapping_sub(je, j));
+            let l = cmp_u64(ie -% i, je -% j);
             if l != 0 {
                 l
             } else {
@@ -524,8 +528,8 @@ fn cmp_pre(in a: ChunkSeq[u8], va: Ver, in b: ChunkSeq[u8], vb: Ver) -> i64 {
         if o != 0 {
             return o;
         }
-        i = wrapping_add(ie, 1);
-        j = wrapping_add(je, 1);
+        i = ie +% 1;
+        j = je +% 1;
     }
     0
 }
@@ -557,7 +561,7 @@ fn put_bump(inout m: ChunkSeq[u8], bump: u64) {
     }
 }
 
-fn issue(inout r: R, code: u64, in m: Str) {
+fn issue(inout r.{pool, words}: R, code: u64, in m: Str) {
     r.words.push(code);
     r.words.push(r.pool.len());
     r.words.push(m.len());
@@ -619,11 +623,11 @@ pub fn release_q(in old_text: Slice[u8], in new_text: Slice[u8], classification:
     let o = r.pool.len();
     put_version(inout r.pool, in old, before);
     r.words.push(o);
-    r.words.push(wrapping_sub(r.pool.len(), o));
+    r.words.push(r.pool.len() -% o);
     let o = r.pool.len();
     put_version(inout r.pool, in new, after);
     r.words.push(o);
-    r.words.push(wrapping_sub(r.pool.len(), o));
+    r.words.push(r.pool.len() -% o);
     if required == Bump::None {
         issue(
             inout r,
@@ -654,7 +658,7 @@ pub fn release_q(in old_text: Slice[u8], in new_text: Slice[u8], classification:
         put_bump(inout r.pool, actual);
         put(inout r.pool, " bump");
         r.words.push(o);
-        r.words.push(wrapping_sub(r.pool.len(), o));
+        r.words.push(r.pool.len() -% o);
     }
     r
 }

@@ -25,7 +25,7 @@ pub struct Result {
     pub proof: Option[Proof],
 }
 
-fn at(in xs: ChunkSeq[u64], index: u64) -> u64 {
+fn at(in xs: Slice[u64], index: u64) -> u64 {
     xs.try_get(index).unwrap_or(0)
 }
 
@@ -36,7 +36,7 @@ fn copy(in xs: ChunkSeq[u64]) -> ChunkSeq[u64] {
 }
 
 fn empty(status: u64) -> Result {
-    Result { status: status, model: ChunkSeq::new[u64](), proof: Option::None }
+    Result { status, model: ChunkSeq::new[u64](), proof: Option::None }
 }
 
 fn add_step(inout proof: Proof, in clause: ChunkSeq[u64], in hints: ChunkSeq[u64]) {
@@ -90,7 +90,7 @@ fn begin_bounded(
     let mut offsets = copy(in input_offsets);
     let mut watches = self::cdcl_watch::new(variables);
     let mut pending: Option[u64] = Option::None;
-    for clause in 0..wrapping_sub(offsets.len(), 1) {
+    for clause in 0..(offsets.len() -% 1) {
         if !self::cdcl_watch::attach(inout watches, in literals, in offsets, clause, inout trail) {
             pending = Option::Some(clause);
             break;
@@ -106,22 +106,22 @@ fn begin_bounded(
     proof.hint_offsets.push(0);
     let mut derived = ChunkSeq::new[bool]();
     let mut ordinals = ChunkSeq::new[u64]();
-    for i in 0..wrapping_sub(offsets.len(), 1) {
+    for i in 0..(offsets.len() -% 1) {
         derived.push(false);
         ordinals.push(i);
     }
     Option::Some(Session {
-        variables: variables,
+        variables,
         assumptions: copy(in input),
         assumption_offsets: copy(in input_offsets),
-        literals: literals,
-        offsets: offsets,
-        derived: derived,
-        ordinals: ordinals,
-        watches: watches,
-        trail: trail,
-        pending: pending,
-        proof: proof,
+        literals,
+        offsets,
+        derived,
+        ordinals,
+        watches,
+        trail,
+        pending,
+        proof,
         ready: true,
         accepts_clause: false
     })
@@ -129,22 +129,74 @@ fn begin_bounded(
 
 // Append an assumption after a checked SAT result. Restoring root level
 // keeps root implications, watches and globally learned clauses valid.
-pub fn assume_clause(inout session: Session, in clause: ChunkSeq[u64]) -> bool {
+pub fn assume_clause(
+    inout session
+        .{
+            accepts_clause,
+            assumption_offsets,
+            assumptions,
+            derived,
+            literals,
+            offsets,
+            ordinals,
+            pending,
+            ready,
+            trail,
+            variables,
+            watches
+        }: Session,
+    in clause: ChunkSeq[u64]
+) -> bool {
     append_assumption(inout session, in clause, false)
 }
 
 // Each clause in a theory batch refers to the same previously checked model.
 // Keep the admission window open until the caller starts the next solve.
-pub fn assume_batch_member(inout session: Session, in clause: ChunkSeq[u64]) -> bool {
+pub fn assume_batch_member(
+    inout session
+        .{
+            accepts_clause,
+            assumption_offsets,
+            assumptions,
+            derived,
+            literals,
+            offsets,
+            ordinals,
+            pending,
+            ready,
+            trail,
+            variables,
+            watches
+        }: Session,
+    in clause: ChunkSeq[u64]
+) -> bool {
     clause.len() > 0 && append_assumption(inout session, in clause, true)
 }
 
-fn append_assumption(inout session: Session, in clause: ChunkSeq[u64], more: bool) -> bool {
+fn append_assumption(
+    inout session
+        .{
+            accepts_clause,
+            assumption_offsets,
+            assumptions,
+            derived,
+            literals,
+            offsets,
+            ordinals,
+            pending,
+            ready,
+            trail,
+            watches,
+            variables
+        }: Session,
+    in clause: ChunkSeq[u64],
+    more: bool
+) -> bool {
     if !session.accepts_clause {
         return false;
     }
     for i in 0..clause.len() {
-        let lit = at(in clause, i);
+        let lit = at(in clause.as_slice(), i);
         if lit < FIRST_LITERAL || lit / LITERAL_RADIX > session.variables {
             return false;
         }
@@ -152,13 +204,13 @@ fn append_assumption(inout session: Session, in clause: ChunkSeq[u64], more: boo
     if !backtrack(inout session.trail, 0) {
         return false;
     }
-    session.ordinals.push(wrapping_sub(session.assumption_offsets.len(), 1));
+    session.ordinals.push(session.assumption_offsets.len() -% 1);
     session.derived.push(false);
     session.assumptions.extend(in clause.as_slice());
     session.assumption_offsets.push(session.assumptions.len());
     session.literals.extend(in clause.as_slice());
     session.offsets.push(session.literals.len());
-    let index = wrapping_sub(session.offsets.len(), 2);
+    let index = session.offsets.len() -% 2;
     if !self::cdcl_watch::attach(
         inout session.watches,
         in session.literals,
@@ -175,17 +227,17 @@ fn append_assumption(inout session: Session, in clause: ChunkSeq[u64], more: boo
 }
 
 fn replay(in session: Session) -> Option[Proof] {
-    let count = wrapping_sub(session.assumption_offsets.len(), 1);
+    let count = session.assumption_offsets.len() -% 1;
     let mut hints = ChunkSeq::new[u64]();
     for i in 0..session.proof.hints.len() {
-        let index = at(in session.proof.hints, i);
+        let index = at(in session.proof.hints.as_slice(), i);
         let ordinal = match session.ordinals.try_get(index) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
         hints.push(
             if session.derived.try_get(index).unwrap_or(false) {
-                wrapping_add(count, ordinal)
+                count +% ordinal
             } else {
                 ordinal
             }
@@ -204,7 +256,7 @@ fn replay(in session: Session) -> Option[Proof] {
     Option::Some(Proof {
         literals: copy(in session.proof.literals),
         offsets: copy(in session.proof.offsets),
-        hints: hints,
+        hints,
         hint_offsets: copy(in session.proof.hint_offsets)
     })
 }
@@ -276,12 +328,12 @@ pub fn root_refutation(
 // whole refutation is linear in the trail rather than quadratic.
 fn unit_refutation(inout session: Session, conflict: u64) -> Option[Proof] {
     let mut units = ChunkSeq::new[u64]();
-    units.resize(wrapping_add(session.variables, 1), NO_UNIT);
+    units.resize(session.variables +% 1, NO_UNIT);
     for i in 0..self::trail::len(in session.trail) {
         let lit = self::trail::literal(in session.trail, i)?;
         let reason = self::trail::reason(in session.trail, i)?;
-        let mut hints = falsified_units(in session, in units, reason, lit)?;
-        let id = if hints.len() == 0 {
+        let mut hints = falsified_units(in session, in units.as_slice(), reason, lit)?;
+        let id = if hints.is_empty() {
             reason
         } else {
             hints.push(reason);
@@ -293,7 +345,7 @@ fn unit_refutation(inout session: Session, conflict: u64) -> Option[Proof] {
             return Option::None;
         }
     }
-    let mut hints = falsified_units(in session, in units, conflict, 0)?;
+    let mut hints = falsified_units(in session, in units.as_slice(), conflict, 0)?;
     hints.push(conflict);
     let empty_clause = ChunkSeq::new[u64]();
     add_step(inout session.proof, in empty_clause, in hints);
@@ -304,12 +356,12 @@ fn unit_refutation(inout session: Session, conflict: u64) -> Option[Proof] {
 // all be falsified by earlier units.
 fn falsified_units(
     in session: Session,
-    in units: ChunkSeq[u64],
+    in units: Slice[u64],
     clause: u64,
     kept: u64
 ) -> Option[ChunkSeq[u64]] {
     let start = session.offsets.try_get(clause)?;
-    let end = session.offsets.try_get(wrapping_add(clause, 1))?;
+    let end = session.offsets.try_get(clause +% 1)?;
     let mut hints = ChunkSeq::new[u64]();
     for j in start..end {
         let lit = session.literals.try_get(j)?;
@@ -325,13 +377,17 @@ fn falsified_units(
 }
 
 // Record a checked-later RUP step as a database row and return its index.
-fn derive(inout session: Session, in clause: ChunkSeq[u64], in hints: ChunkSeq[u64]) -> u64 {
+fn derive(
+    inout session.{derived, literals, offsets, ordinals, proof}: Session,
+    in clause: ChunkSeq[u64],
+    in hints: ChunkSeq[u64]
+) -> u64 {
     session.derived.push(true);
-    session.ordinals.push(wrapping_sub(session.proof.offsets.len(), 1));
+    session.ordinals.push(session.proof.offsets.len() -% 1);
     add_step(inout session.proof, in clause, in hints);
     session.literals.extend(in clause.as_slice());
     session.offsets.push(session.literals.len());
-    wrapping_sub(session.offsets.len(), 2)
+    (session.offsets.len() -% 2)
 }
 
 // Only a SAT session can be continued, by adding another assumption.
@@ -390,7 +446,7 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
             if remaining == 0 {
                 return empty(UNKNOWN);
             }
-            remaining = wrapping_sub(remaining, 1);
+            remaining = remaining -% 1;
             let learned = match analyze(
                 in session.literals,
                 in session.offsets,
@@ -402,14 +458,14 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
                 Option::None => return empty(UNKNOWN),
             };
             session.derived.push(true);
-            session.ordinals.push(wrapping_sub(session.proof.offsets.len(), 1));
+            session.ordinals.push(session.proof.offsets.len() -% 1);
             add_step(inout session.proof, in learned.clause, in learned.hints);
             session.literals.extend(in learned.clause.as_slice());
             session.offsets.push(session.literals.len());
             if !backtrack(inout session.trail, learned.backtrack) {
                 return empty(UNKNOWN);
             }
-            let clause = wrapping_sub(session.offsets.len(), 2);
+            let clause = session.offsets.len() -% 2;
             if !self::cdcl_watch::attach(
                 inout session.watches,
                 in session.literals,
@@ -423,20 +479,20 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
             continue;
         }
         let mut chosen: u64 = 0;
-        let count = wrapping_sub(session.offsets.len(), 1);
+        let count = session.offsets.len() -% 1;
         for offset in 0..count {
             let clause = if (seed / LITERAL_RADIX) % LITERAL_RADIX == 0 {
                 offset
             } else {
-                wrapping_sub(wrapping_sub(count, 1), offset)
+                (count -% 1) -% offset
             };
             let mut satisfied = false;
             let mut candidate: u64 = 0;
-            for i in at(in session.offsets, clause)..at(
-                in session.offsets,
-                wrapping_add(clause, 1)
+            for i in at(in session.offsets.as_slice(), clause)..at(
+                in session.offsets.as_slice(),
+                clause +% 1
             ) {
-                let lit = at(in session.literals, i);
+                let lit = at(in session.literals.as_slice(), i);
                 match value(in session.trail, lit / LITERAL_RADIX) {
                     Option::Some(v) => {
                         if v == (lit % LITERAL_RADIX == 0) {
@@ -454,7 +510,7 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
         }
         if chosen == 0 {
             let mut model = ChunkSeq::new[u64]();
-            for variable in 1..wrapping_add(session.variables, 1) {
+            for variable in 1..(session.variables +% 1) {
                 model.push(
                     if value(in session.trail, variable).unwrap_or(true) {
                         1
@@ -465,18 +521,15 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
             }
             if check_model(in session.assumptions, in session.assumption_offsets, in model) {
                 session.accepts_clause = true;
-                return Result { status: SAT, model: model, proof: Option::None };
+                return Result { status: SAT, model, proof: Option::None };
             }
             return empty(UNKNOWN);
         }
         if remaining == 0 {
             return empty(UNKNOWN);
         }
-        remaining = wrapping_sub(remaining, 1);
-        if !decide(
-            inout session.trail,
-            wrapping_add(wrapping_mul(chosen, LITERAL_RADIX), seed % LITERAL_RADIX)
-        ) {
+        remaining = remaining -% 1;
+        if !decide(inout session.trail, (chosen *% LITERAL_RADIX) +% (seed % LITERAL_RADIX)) {
             return empty(UNKNOWN);
         }
     }
@@ -492,7 +545,7 @@ fn root_hints(
     inout remaining: u64
 ) -> Option[ChunkSeq[u64]] {
     let count = self::trail::len(in session.trail);
-    let cost = wrapping_add(count, 1);
+    let cost = count +% 1;
     if remaining >= cost {
         let mut hints = ChunkSeq::new[u64]();
         for i in 0..count {
@@ -501,7 +554,7 @@ fn root_hints(
                 Option::None => break,
             }
         }
-        remaining = wrapping_sub(remaining, cost);
+        remaining = remaining -% cost;
         hints.push(conflict);
         if @vesper/cert::check_rup(
             in session.literals,
@@ -582,7 +635,7 @@ test {
         offsets.push(4);
         let result = search(in clauses, in offsets, 2, 128);
         result.status == SAT
-            && at(in result.model, 0) == 0
+            && at(in result.model.as_slice(), 0) == 0
             && check_model(in clauses, in offsets, in result.model)
     }
 

@@ -104,7 +104,7 @@ struct Frame {
 }
 
 fn word(bits: u64) -> Word {
-    Word { kind: Kind::Integer, bits: bits, literal: false }
+    Word { kind: Kind::Integer, bits, literal: false }
 }
 
 fn flag(b: bool) -> Word {
@@ -153,7 +153,7 @@ pub fn after(in a: Ast, ty: u32) -> u32 {
 fn slot(in frame: Frame, name: u32) -> u64 {
     let mut i = frame.locals.len();
     while i != 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if let Option::Some(v) = frame.locals.try_get(i) {
             if v.name == name {
                 return i;
@@ -216,17 +216,17 @@ fn binary(in a: Ast, op: u32, left: Word, right: Word, limit: u64) -> Word {
     if left.literal && right.literal {
         return unknown();
     }
-    if named(in a, op, in ADD) && x <= wrapping_sub(limit, y) {
-        return word(wrapping_add(x, y));
+    if named(in a, op, in ADD) && x <= (limit -% y) {
+        return word(x +% y);
     }
     if named(in a, op, in SUB) && x >= y {
-        return word(wrapping_sub(x, y));
+        return word(x -% y);
     }
     if named(in a, op, in WRAP_ADD) || named(in a, op, in WRAP_PLUS) {
-        return word(wrapping_add(x, y) & limit);
+        return word((x +% y) & limit);
     }
     if named(in a, op, in WRAP_SUB) || named(in a, op, in WRAP_MINUS) {
-        return word(wrapping_sub(x, y) & limit);
+        return word((x -% y) & limit);
     }
     unknown()
 }
@@ -250,8 +250,8 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
     if depth >= DEPTH_LIMIT || fuel == 0 {
         return unknown();
     }
-    fuel = wrapping_sub(fuel, 1);
-    let next = wrapping_add(depth, 1);
+    fuel = fuel -% 1;
+    let next = depth +% 1;
     let e = expr_at(in a, id);
     if let Option::Some(suffix) = fold_integer_suffix_kind(in a, id) {
         if !supported_width(in a, suffix, frame.limit) {
@@ -403,7 +403,7 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
                     value: bound,
                     output: false,
                     storage: fresh,
-                    fresh: fresh
+                    fresh
                 });
             }
         }
@@ -431,7 +431,7 @@ fn condition(in a: Ast, ty: u32, current: Word, prior: Local, limit: u64, inout 
         locals: ChunkSeq::new[Local](),
         region: none(),
         captured: 0,
-        limit: limit,
+        limit,
         returned: false,
         predicate: true,
         failure: Option::None
@@ -728,17 +728,32 @@ fn endpoint(in a: Ast, ty: u32, fallback: u64) -> u64 {
 // Array selectors use the original indices in the body. Keep obligations
 // separate from the written set, so writes outside the selection never
 // satisfy a missing element.
-fn array_output(in a: Ast, f: FnNode, p: ParamNode, ty: u32, selector: u32) -> Decision {
+const UNSELECTED: u32 = 0;
+const REQUIRED: u32 = 1;
+const WRITTEN: u32 = 2;
+
+fn array_output(
+    in a: Ast,
+    f: FnNode,
+    p: ParamNode,
+    ty: u32,
+    selector: u32,
+    inout states: ChunkSeq[u32]
+) -> Decision {
     let fields = type_at(in a, ty).a;
     let len = list_len(in a, fields);
     if len == 0 || len > MAX_ELEMENTS {
         return Decision::ContractUnsupported;
     }
-    let mut needed = ChunkSeq::new[bool]();
-    let mut written = ChunkSeq::new[bool]();
+    let base = states.len();
     for i in 0..len {
-        needed.push(selector == none());
-        written.push(false);
+        states.push(
+            if selector == none() {
+                REQUIRED
+            } else {
+                UNSELECTED
+            }
+        );
     }
     if selector != none() {
         let selection = type_at(in a, selector);
@@ -749,15 +764,15 @@ fn array_output(in a: Ast, f: FnNode, p: ParamNode, ty: u32, selector: u32) -> D
                 return Decision::ContractUnsupported;
             }
             for i in lo..hi {
-                let _ = needed.try_set(i, true);
+                let _ = states.try_set(base +% i, REQUIRED);
             }
         } else if selection.kind == TYPE_TUPLE && list_len(in a, selection.a) != 0 {
             for i in 0..list_len(in a, selection.a) {
                 let k = endpoint(in a, list_at(in a, selection.a, i), len);
-                if needed.try_get(k).unwrap_or(true) {
+                if k >= len || states.try_get(base +% k) != Option::Some(UNSELECTED) {
                     return Decision::ContractUnsupported;
                 }
-                let _ = needed.try_set(k, true);
+                let _ = states.try_set(base +% k, REQUIRED);
             }
         } else {
             return Decision::ContractUnsupported;
@@ -788,15 +803,15 @@ fn array_output(in a: Ast, f: FnNode, p: ParamNode, ty: u32, selector: u32) -> D
         let k = index_literal(in a, target.b);
         if root.kind != EX_NAME
             || root.a != p.name
-            || !needed.try_get(k).unwrap_or(false)
-            || written.try_get(k).unwrap_or(true)
+            || k >= len
+            || states.try_get(base +% k) != Option::Some(REQUIRED)
         {
             return Decision::ContractUnsupported;
         }
-        let _ = written.try_set(k, true);
+        let _ = states.try_set(base +% k, WRITTEN);
     }
     for i in 0..len {
-        if needed.try_get(i) != written.try_get(i) {
+        if states.try_get(base +% i) == Option::Some(REQUIRED) {
             return Decision::MissingOutput(p);
         }
     }
@@ -806,7 +821,7 @@ fn array_output(in a: Ast, f: FnNode, p: ParamNode, ty: u32, selector: u32) -> D
 // The type-validity pass visits the whole arena, including types that
 // parameters no longer reference. Remove only the verified annotation
 // and its private binder and predicate nodes from the scratch copy.
-fn erase_subset(in a: Ast, inout erased: Ast, ty: u32) {
+fn erase_subset(in a: Ast, inout erased.{types}: Ast, ty: u32) {
     let plain = base(in a, ty);
     if plain != ty {
         let args = type_at(in a, ty).b;
@@ -858,7 +873,17 @@ pub fn verify_contracts(
                     selector = list_at(in a, args, 1);
                 }
                 if type_at(in a, p.ty).kind == TYPE_TUPLE && base(in a, f.result) == f.result {
-                    match array_output(in a, f, p, p.ty, selector) {
+                    let mark = erased.list_mark();
+                    let decision = array_output(
+                        in a,
+                        f,
+                        p,
+                        p.ty,
+                        selector,
+                        inout erased.list_spare
+                    );
+                    erased.list_spare.truncate(mark);
+                    match decision {
                         Decision::ContractVerified => {
                             if selector != none() {
                                 let array = type_at(in a, p.ty);
@@ -910,7 +935,7 @@ pub fn verify_contracts(
             }
             erased.params.set(idx_from_raw[ParamNode](list_at(in a, f.params, 0)), p);
         }
-        for input in 0..wrapping_add(last, 1) {
+        for input in 0..(last +% 1) {
             let value = if is_flag {
                 flag(input != 0)
             } else {
@@ -921,7 +946,7 @@ pub fn verify_contracts(
                 if p.pass != TyPass::Out && base(in a, pre) != pre {
                     let old = Local {
                         name: p.name,
-                        value: value,
+                        value,
                         output: false,
                         storage: false,
                         fresh: false
@@ -951,7 +976,7 @@ pub fn verify_contracts(
 }
 
 // Destinations are plain mutable arguments once their obligations hold.
-pub fn erase_arguments(in a: Ast, inout erased: Ast) {
+pub fn erase_arguments(in a: Ast, inout erased.{args, exprs, lits}: Ast) {
     for i in 0..a.args.len() {
         let index = idx_from_raw[ArgNode](n32(i));
         if let Option::Some(arg) = a.args.get(index) {
@@ -1122,8 +1147,7 @@ fn erased_surface(in ast: Ast) -> ErasedContracts {
     if !needs_contract_check(in ast, rejection.reason) {
         return ErasedContracts::ContractsRefused;
     }
-    let mut scratch = String::new();
-    let mut erased = ast_clone_in_heap(in ast, inout scratch);
+    let mut erased = ast_clone_in_heap(in ast);
     match verify_whole_module(in ast, inout erased) {
         Decision::ContractVerified => ErasedContracts::ContractsErased(erased),
         _ => ErasedContracts::ContractsRefused,

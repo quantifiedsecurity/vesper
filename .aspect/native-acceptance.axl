@@ -1,5 +1,10 @@
+load("./collection-readback.axl", "COLLECTION_MUTATIONS", "collection_harness", "stage_collection_harness")
+load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_source_paths")
+load("./expanded-verifier-coverage.axl", "CHECKER_UNIT")
+load("./lint-contexts.axl", "SIMD_SOURCE", "lint_context_source", "lint_fragment", "needs_lint_contexts", "stage_lint_contexts")
 load("./lib/bazel_exec.axl", "executable", "run_target", "VESPER")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./sh7-build.axl", "stage_sh7_lint")
 
 def _native_cases(ctx: TaskContext, root: str) -> list[str]:
     relative = "/scripts/native-example-cases.txt"
@@ -176,9 +181,51 @@ test_fmt = task(
 )
 
 _CLI_WASM = "//:cli_wasm"
-_LINT_WORKERS = 4
-_LINT_POLL_MS = 5
+# A compiler graph can occupy most of a CI runner. Larger hosts can opt in
+# to parallel package analysis with VESPER_LINT_JOBS.
+_LINT_PACKAGE_WORKERS = 1
+# Each CLI graph can occupy over 16 GiB. Avoid running them alongside
+# other package checks even when a larger pool has been requested.
+_LINT_SERIAL_PACKAGES = ["packages/vesper-cli", "packages/vesper-cli-engine-commands"]
+_LINT_MODULE_WORKERS = 4
+_LINT_TIMEOUT = "600s"
+_LINT_KILLED_EXIT = 137  # SIGKILL as reported by timeout or exit_code.
+_LINT_KILLED_RETRIES = 2
+_LINT_PROGRESS_INTERVAL = 20
+_LINT_POLL_MS = 25
+_LINT_POLL_ROUNDS = 600
 _LINT_STATUSES = ["checked", "partial"]
+
+# Findings the gate prints without failing on. L0204 asks for a lexical Region,
+# which needs a fixed capacity at every site; the finding is guidance, and a
+# bound would change failure behavior, so reviewers decide per site.
+_LINT_ADVISORY_CODES = ["L0204"]
+
+# These roots import platform-specific APIs from dependencies (for example
+# IOCP and kqueue in Pulse). Resolve those dependencies for the consumer.
+_LINT_WINDOWS = "x86_64-pc-windows-msvc"
+_LINT_MACOS = "aarch64-apple-darwin"
+_LINT_PROFILES = {
+    "src-linux": "x86_64-unknown-linux-gnu",
+    "src-macos": _LINT_MACOS,
+    "src-windows": _LINT_WINDOWS,
+    "src-wasip2": "wasm32-wasip2",
+}
+_LINT_TARGETS = {
+    "crates/vesper-aura/vesper/examples/kitchen-sink": _LINT_WINDOWS,
+    "crates/vesper-aura/vesper/winui-probe": _LINT_WINDOWS,
+    # Linux selects src-linux in place of the portable src directory.
+    # Check src on macOS and let the profile pass check src-linux.
+    "crates/vesper-bench-pmu/vesper": _LINT_MACOS,
+    "crates/vesper-ignis/vesper/shader-acceptance": _LINT_WINDOWS,
+    "crates/vesper-ignis/vesper/shader-host": _LINT_WINDOWS,
+    "crates/vesper-ignis/vesper/windows": _LINT_WINDOWS,
+    "crates/vesper-ignis/vesper/windows-acceptance": _LINT_WINDOWS,
+    "crates/vesper-ignis/vesper/winui-acceptance": _LINT_WINDOWS,
+    "crates/vesper-pulse/vesper/kqueue": _LINT_MACOS,
+    "packages/vesper-aura-swiftui": _LINT_MACOS,
+    "packages/vesper-aura-swiftui/probe": _LINT_MACOS,
+}
 
 def _lint_exclusions(ctx: TaskContext, root: str):
     lines = ctx.std.fs.read_to_string(root + "/scripts/lint-exclude.txt").splitlines()
@@ -194,6 +241,296 @@ def _lint_exclusions(ctx: TaskContext, root: str):
             exact[entry] = True
     return exact, prefixes
 
+def _lint_groups(ctx, root, files):
+    manifests = {p.rpartition("/")[0]: True for p in capture(ctx, "git", ["ls-files", "-z", "--", "*/Loom.toml"], root).split("\x00") if p}
+    groups = {}
+    for path in files:
+        # Stage 2 overrides belong to the package that assembles them.
+        folder = path.rpartition("/")[0].partition("/stage2-override/")[0]
+        for _ in range(len(folder.split("/"))):
+            if not folder or folder in manifests:
+                break
+            folder = folder.rpartition("/")[0]
+        groups.setdefault(folder, []).append(path)
+    return groups
+
+def _lint_reports(ctx, root, wasmtime, target, paths, workers, isolated, profile = ""):
+    # Apply the same memory limits to the native staging workspace.
+    serial = [path for path in paths if path in _LINT_SERIAL_PACKAGES]
+    parallel = [path for path in paths if path not in _LINT_SERIAL_PACKAGES]
+    results = []
+    for batch, jobs in [(serial, 1), (parallel, min(workers, len(parallel)))]:
+        pending = batch
+        for attempt in range(_LINT_KILLED_RETRIES + 1):
+            if not pending:
+                break
+            # Drain the pool before retrying. A shared host can also run
+            # out of memory during a serial job. Keep the final failure.
+            if attempt:
+                for path in pending:
+                    ctx.std.io.stderr.write("vesper lint: retrying %s after SIGKILL with one worker\n" % path)
+            completed, pending = _lint_batch(ctx, root, wasmtime, target, pending, 1 if attempt else jobs, isolated, profile, attempt < _LINT_KILLED_RETRIES)
+            results.extend(completed)
+    return results
+
+def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, retry_killed):
+    # A package report can exceed the pipe buffer before the oldest
+    # package finishes. Spool stdout only for parallel package batches.
+    # Aspect retains a file handle until task exit, so keep the much
+    # larger isolated file sweep and serial runs on pipes.
+    spool = scratch_dir(ctx, "vesper-lint-reports-") if workers > 1 and not isolated else ""
+    active = []
+    results = []
+    killed = []
+    timeout = ctx.std.process.which("timeout") if ctx.std.env.os() == "linux" else None
+    for i in range(len(paths) + workers):
+        if len(active) == workers or (active and i >= len(paths)):
+            ready = 0
+            if spool:
+                # Bound polling so that even a child blocked on a long
+                # error message eventually has its stderr drained.
+                for _ in range(_LINT_POLL_ROUNDS):
+                    finished = False
+                    for index, (_, process, _) in enumerate(active):
+                        if process.try_wait(timeout_ms = _LINT_POLL_MS) != None:
+                            ready = index
+                            finished = True
+                            break
+                    if finished:
+                        break
+            path, child, log = active.pop(ready)
+            output = child.wait_with_output()
+            report = json.try_decode(ctx.std.fs.read_to_string(log) if log else output.stdout)
+            error = ""
+            if not output.status.success or type(report) != "dict":
+                detail = output.stderr.strip() or ("invalid JSON" if type(report) != "dict" else report.get("status", "failed"))
+                error = "exit %d: %s" % (exit_code(output.status), detail)
+            if retry_killed and exit_code(output.status) == _LINT_KILLED_EXIT:
+                killed.append(path)
+            else:
+                results.append((path, report if type(report) == "dict" else {}, error))
+            done = len(results) + len(killed)
+            if done % _LINT_PROGRESS_INTERVAL == 0 or done == len(paths):
+                unit = "isolated files" if isolated else "packages"
+                ctx.std.io.stderr.write("vesper lint: %d/%d %s processed\n" % (done, len(paths), unit))
+        if i < len(paths):
+            path = paths[i]
+            argv = ["run", "--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", target, "lint", path, "--json"]
+            if isolated:
+                argv.append("--isolated")
+            elif profile:
+                argv.extend(["--target", profile])
+            elif path in _LINT_TARGETS:
+                argv.extend(["--target", _LINT_TARGETS[path]])
+            if timeout:
+                argv = [_LINT_TIMEOUT, wasmtime] + argv
+            log = spool + "/" + str(i) + ".json" if spool else ""
+            child = command(ctx, timeout or wasmtime, argv, root).stdout(ctx.std.fs.create(log) if log else "piped").stderr("piped").spawn()
+            active.append((path, child, log))
+    return results, killed
+
+# The bootstrap front end builds two overlapping compilation units. A
+# directory walk would combine unrelated declarations and omit the source
+# intrinsics supplied by the bootstrap driver.
+_STAGE1 = "packages/vesper-compiler"
+
+# These ports are compiled as single libraries, even when they have a
+# manifest. Read build.rs so the source order cannot silently drift.
+_JOINED_PORTS = ["aether", "ignis", "warp-shard", "warp-tcp", "warp-wheel"]
+_PORT_PARTS = "const PARTS: &[&str] = &["
+_IGNIS_SOURCES = "const SOURCES: &[&str] = &["
+
+def _lint_units(ctx, root, groups):
+    units = {}
+    if _STAGE1 in groups:
+        units["parser"] = parser_source_paths(ctx, root)
+        probe = "bootstrap/byte-class-probe.ves"
+        if probe in groups.get("", []):
+            units["parser"].append(probe)
+        units["checker"] = CHECKER_UNIT
+    loose = groups.get("", [])
+    for port in _JOINED_PORTS:
+        path = "crates/vesper-" + port
+        prefix = path + "/vesper/"
+        if prefix[:-1] not in groups and not any([p.startswith(prefix) for p in loose]):
+            continue
+        build = ctx.std.fs.read_to_string(root + "/" + path + "/build.rs")
+        marker = _IGNIS_SOURCES if port == "ignis" else _PORT_PARTS
+        parts = build.partition(marker)[2].partition("];")[0].strip().removesuffix(",")
+        names = json.try_decode("[" + parts + "]")
+        if not names or type(names) != "list":
+            fail("cannot read port source order from " + path + "/build.rs")
+        directory = prefix if port in ["aether", "warp-tcp"] else prefix + "src/"
+        units[port] = [directory + part.removesuffix(".ves") + ".ves" for part in names]
+    return units
+
+def _joined_reports(ctx, root, wasmtime, target, groups, reports, errors):
+    scratch = scratch_dir(ctx, "vesper-lint-joined-")
+    units = _lint_units(ctx, root, groups)
+    for path in units.get("aether", []):
+        owner = path.removesuffix("/src/lib.ves")
+        if owner in groups and groups[owner] == [path]:
+            groups.pop(owner)
+    for unit, paths in units.items():
+        if unit in _JOINED_PORTS:
+            package = "crates/vesper-" + unit + "/vesper"
+            if package in groups:
+                manifest = ctx.std.fs.read_to_string(root + "/" + package + "/Loom.toml")
+                if any([p.startswith(package + "/src/") and p not in paths for p in groups[package]]):
+                    fail("unlisted source fragment in " + package)
+                groups.pop(package)
+            else:
+                manifest = '[package]\nname = "@vesper/%s"\nversion = "0.1.0"\nedition = "2026"\n' % unit
+        else:
+            manifest = ctx.std.fs.read_to_string(root + "/" + _STAGE1 + "/Loom.toml")
+        sources = [ctx.std.fs.read_to_string(root + "/" + path) for path in paths]
+        folder = scratch + "/" + unit
+        ctx.std.fs.create_dir_all(folder + "/src")
+        ctx.std.fs.write(folder + "/Loom.toml", manifest)
+        separator = "" if unit == "ignis" else "\n"
+        ctx.std.fs.write(folder + "/src/lib.ves", separator.join(sources))
+        _, batch, error = _lint_reports(ctx, scratch, wasmtime, target, [unit], 1, False)[0]
+        if error or batch.get("status") != "passed" or len(batch.get("files") or []) != 1:
+            errors[paths[0] + " (" + unit + ")"] = batch.get("error") or error or "incomplete compilation unit"
+            continue
+        report = batch["files"][0]["report"]
+        if report.get("status") != "checked" or report["outcome"]["remaining_denied"] != 0:
+            errors[paths[0] + " (" + unit + ")"] = "compilation unit did not pass typed lint"
+            continue
+        base = 0
+        assigned = []
+        for path, source in zip(paths, sources):
+            end = base + len(bytes(source))
+            if path != COMPILER_INPUT:
+                file = reports.setdefault(path, {"status": "checked", "outcome": {"remaining_denied": 0}, "diagnostics": [], "skipped": []})
+                for item in report["diagnostics"]:
+                    span = item["span"]
+                    if base <= span["start"] and span["start"] < end:
+                        local = dict(item, span = {"start": span["start"] - base, "end": span["end"] - base})
+                        if local not in file["diagnostics"]:
+                            file["diagnostics"].append(local)
+                for skip in report["skipped"]:
+                    if ("fn " + skip["function"] + "(") in source:
+                        assigned.append(skip)
+                        if skip not in file["skipped"]:
+                            file["skipped"].append(skip)
+            base = end + len(separator)
+        if any([skip not in assigned for skip in report["skipped"]]):
+            errors[paths[0] + " (" + unit + ")"] = "unmapped skipped function in compilation unit"
+    return units.get("ignis", [])
+
+_TEST_ENGINE = "packages/vesper-test-engine"
+_PULSE = "crates/vesper-pulse/vesper"
+_DRIVER_OVERRIDE = "/stage2-override/@vesper/driver-front/"
+
+def _host_reports(ctx, root, wasmtime, target, groups, reports, errors, contexts):
+    # The test engine imports the CLI host bindings. Its standalone
+    # manifest sees the hybrid driver, which lacks these entry points.
+    # Pulse's platform roots replace its entire shared source directory.
+    # Keep the real manifests and descriptors for both compilations.
+    packages = [p for p in [_TEST_ENGINE, _PULSE] if p in groups]
+    if not packages and not contexts:
+        return None
+    scratch = scratch_dir(ctx, "vesper-lint-host-")
+    fs = ctx.std.fs
+    paths = capture(ctx, "git", ["ls-files", "-z", "--", "packages/", "crates/"], root)
+    overlays = []
+    for path in paths.split("\x00"):
+        if not path.endswith((".ves", ".vsys", "/Loom.toml")) and "/data/" not in path:
+            continue
+        if not fs.exists(root + "/" + path):
+            continue
+        if path.startswith(_PULSE + "/src-"):
+            overlays.append(path)
+            continue
+        dest = scratch + "/" + path
+        fs.create_dir_all(dest.rpartition("/")[0])
+        fs.copy(root + "/" + path, dest)
+        if path.startswith("packages/vesper-cli" + _DRIVER_OVERRIDE):
+            dest = scratch + "/" + _TEST_ENGINE + _DRIVER_OVERRIDE + path.rpartition("/")[2]
+            fs.create_dir_all(dest.rpartition("/")[0])
+            fs.copy(root + "/" + path, dest)
+    for folder, batch, error in _lint_reports(ctx, scratch, wasmtime, target, packages, 1, False):
+        prefix = folder + "/src/"
+        if error or batch.get("status") not in ["passed", "partial"]:
+            errors[prefix] = batch.get("error") or error or "invalid host package report"
+        for entry in batch.get("files") or []:
+            path = entry["path"].removeprefix("./")
+            if path in groups[folder] and path.startswith(prefix) and type(entry.get("report")) == "dict":
+                reports[path] = entry["report"]
+        for path in groups[folder]:
+            if path.startswith(prefix) and path not in reports:
+                errors[path] = "missing host package report"
+    # Pulse still needs all the platform source directories.
+    if _TEST_ENGINE in packages:
+        groups.pop(_TEST_ENGINE)
+    # Preserve Pulse platform imports when reusing this workspace for
+    # the separate Windows integration and other test contexts.
+    if contexts:
+        for path in overlays:
+            dest = scratch + "/" + path
+            fs.create_dir_all(dest.rpartition("/")[0])
+            fs.copy(root + "/" + path, dest)
+    return scratch
+
+def _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors):
+    # These modules require a separate compilation context. Reuse the
+    # builds' own staging rules, including their exact source order.
+    scratch = scratch_dir(ctx, "vesper-lint-staged-")
+    paths = {}
+    if any(["/sh7/" in path for path in files]):
+        paths.update(stage_sh7_lint(ctx, root, scratch))
+    for name in COLLECTION_MUTATIONS:
+        harness = collection_harness(name)
+        if harness in files:
+            stage_collection_harness(ctx, root, scratch + "/" + name, harness)
+            paths[name + "/src/lib.ves"] = harness
+    profiles = {}
+    for staged, path in paths.items():
+        if path in files:
+            folder, directory, _ = staged.rsplit("/", 2)
+            profile = _LINT_PROFILES.get(directory, "")
+            profiles.setdefault(profile, {}).setdefault(folder, {})[staged] = [path]
+    _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors)
+
+def _context_reports(ctx, root, scratch, wasmtime, target, files, planner, workers, reports, errors):
+    profiles = {}
+    contexts = stage_lint_contexts(ctx.std.fs, scratch, files, planner, _LINT_WINDOWS)
+    for folder, (profile, paths) in contexts.items():
+        members = [path for path in paths if path in files]
+        profiles.setdefault(profile, {})[folder] = {folder + "/src/lib.ves": members}
+    _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors)
+
+def _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors):
+    fs = ctx.std.fs
+    for profile, roots in profiles.items():
+        for folder, batch, error in _lint_reports(ctx, scratch, wasmtime, target, sorted(roots), min(workers, len(roots)), False, profile):
+            if error or batch.get("status") not in ["passed", "partial"]:
+                errors[folder + " (staged)"] = batch.get("error") or error or "invalid staged report"
+            missing = dict(roots[folder])
+            for entry in batch.get("files") or []:
+                staged = entry["path"].replace("\\", "/").removeprefix("./").removeprefix("/")
+                if staged not in missing or type(entry.get("report")) != "dict":
+                    continue
+                module = fs.read_to_string(scratch + "/" + staged)
+                for path in missing.pop(staged):
+                    source = lint_context_source(path, fs.read_to_string(root + "/" + path))
+                    report, failure = lint_fragment(entry["report"], module, source)
+                    if failure or entry.get("error"):
+                        errors[path] = failure or entry["error"]
+                    elif report:
+                        reports[path] = report
+            for paths in missing.values():
+                for path in paths:
+                    errors[path] = "missing staged report for identical source"
+
+def _lint_target(ctx, root, cli_wasm, wasmtime):
+    if cli_wasm.endswith(".cwasm"):
+        return cli_wasm
+    target = scratch_dir(ctx, "vesper-lint-") + "/vesper-cli.cwasm"
+    check(ctx, wasmtime, ["compile", cli_wasm, "-o", target], root)
+    return target
+
 def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> int:
     tracked = sorted([path for path in capture(ctx, "git", ["ls-files", "-z", "--", "*.ves"], root).split("\x00") if path])
     known = {path: True for path in tracked}
@@ -207,75 +544,118 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
     files = [path for path in tracked if path not in exact_skip and not any([path.startswith(prefix) for prefix in prefix_skip])]
     if not files:
         ctx.std.process.exit(1, "no .ves files to lint")
-    scratch = scratch_dir(ctx, "vesper-lint-")
-    target = cli_wasm
-    if not target.endswith(".cwasm"):
-        target = scratch + "/vesper-cli.cwasm"
-        check(ctx, wasmtime, ["compile", cli_wasm, "-o", target], root)
-    active = []
-    next_idx = 0
-    seq = 0
-    checked_count = 0
-    partial_count = 0
-    bad = []
-    for _tick in range(len(files) * 12000 + 1000):
-        for _slot in range(_LINT_WORKERS):
-            if len(active) >= _LINT_WORKERS or next_idx >= len(files):
-                break
-            path = files[next_idx]
-            next_idx += 1
-            stdout = "%s/%d.out" % (scratch, seq)
-            stderr = "%s/%d.err" % (scratch, seq)
-            seq += 1
-            argv = ["run", "--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", target, "lint", path, "--json"]
-            child = command(ctx, wasmtime, argv, root).stdout(ctx.std.fs.create(stdout)).stderr(ctx.std.fs.create(stderr)).spawn()
-            active.append((path, child, stdout, stderr))
-        if not active:
-            break
-        still_running = []
-        for idx, entry in enumerate(active):
-            path, child, stdout, stderr = entry
-            wait_ms = _LINT_POLL_MS if idx == 0 else 0
-            status = child.try_wait(timeout_ms = wait_ms)
-            if status == None:
-                still_running.append(entry)
+    target = _lint_target(ctx, root, cli_wasm, wasmtime)
+
+    groups = _lint_groups(ctx, root, files)
+    reports = {}
+    errors = {}
+    planner = _joined_reports(ctx, root, wasmtime, target, groups, reports, errors)
+    contexts = needs_lint_contexts(files)
+    workspace = _host_reports(ctx, root, wasmtime, target, groups, reports, errors, contexts)
+    packages = sorted([folder for folder in groups if folder and folder != _STAGE1])
+    workers = int(ctx.std.env.var("VESPER_LINT_JOBS") or str(_LINT_PACKAGE_WORKERS))
+    if workers < 1:
+        ctx.std.process.exit(2, "VESPER_LINT_JOBS must be positive")
+    for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, packages, workers, False):
+        if error or batch.get("status") not in ["passed", "partial"] or type(batch.get("files")) != "list":
+            errors[folder] = batch.get("error") or error or "invalid package report"
+        for entry in batch.get("files") or []:
+            path = entry["path"].replace("\\", "/").removeprefix("./").removeprefix("/")
+            if path not in known:
+                path = folder + "/" + path
+            if path not in groups[folder]:
                 continue
-            out_text = ctx.std.fs.read_to_string(stdout)
-            err_text = ctx.std.fs.read_to_string(stderr)
-            report = json.try_decode(out_text)
-            if not status.success or report == None:
-                bad.append((path, "exit %d: %s" % (exit_code(status), err_text.strip() or out_text.strip())))
-                continue
-            lint_status = report.get("status")
-            diagnostics = report.get("diagnostics") or []
-            remaining_denied = (report.get("outcome") or {}).get("remaining_denied", 0)
-            if lint_status not in _LINT_STATUSES or diagnostics or remaining_denied != 0:
-                first_msg = diagnostics[0]["code"] + ": " + diagnostics[0]["message"] if diagnostics else str(lint_status)
-                bad.append((path, "%s (%d diagnostic(s), %d denied)" % (first_msg, len(diagnostics), remaining_denied)))
-                continue
-            if lint_status == "checked":
-                checked_count += 1
-            else:
-                partial_count += 1
-        active = still_running
-    if active:
-        for _path, child, _stdout, _stderr in active:
-            child.kill()
-            child.wait()
-        ctx.std.process.exit(1, "vesper lint timed out with %d active file(s)" % len(active))
-    for path, detail in bad:
-        ctx.std.io.stdout.write("%s: %s\n" % (path, detail))
-    if bad:
-        ctx.std.io.stderr.write(
-            "%d of %d .ves files failed vesper lint. Fix the findings or add a reviewed entry to scripts/lint-exclude.txt.\n" %
-            (len(bad), len(files)),
-        )
-        return 1
-    excluded_count = len(tracked) - len(files)
+            if path in reports:
+                errors[path] = "duplicate package report"
+            if entry.get("error"):
+                errors[path] = entry["error"]
+            if type(entry.get("report")) == "dict":
+                reports[path] = entry["report"]
+
+    # Resolve each platform directory with its own dependencies. Shared
+    # files are already accounted for by the default package report.
+    for directory, triple in _LINT_PROFILES.items():
+        roots = {}
+        for folder in packages:
+            prefix = folder + "/" + directory + "/"
+            missing = [path for path in groups[folder] if path.startswith(prefix) and path not in reports]
+            if missing:
+                roots[folder] = missing
+        for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, sorted(roots), min(workers, len(roots)), False, triple):
+            if error or batch.get("status") not in ["passed", "partial"]:
+                errors[folder + "/" + directory] = batch.get("error") or error or "invalid profile report"
+            for entry in batch.get("files") or []:
+                path = entry["path"].replace("\\", "/").removeprefix("./").removeprefix("/")
+                if path not in known:
+                    path = folder + "/" + path
+                if path in roots[folder] and type(entry.get("report")) == "dict":
+                    reports[path] = entry["report"]
+            for path in roots[folder]:
+                if path not in reports:
+                    errors[path] = "missing report for " + triple
+
+    _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors)
+    if contexts:
+        _context_reports(ctx, root, workspace, wasmtime, target, files, planner, workers, reports, errors)
+
+    # Loose modules and files outside a package's source roots still
+    # need a report. Never clear a package failure.
+    remaining = [path for path in files if path not in reports]
+    for path, report, error in _lint_reports(ctx, root, wasmtime, target, remaining, _LINT_MODULE_WORKERS, True):
+        reports[path] = report
+        if error:
+            errors[path] = report.get("error") or error
+
+    checked = 0
+    full = 0
+    clean = 0
+    partial = 0
+    skipped = 0
+    diagnostics = 0
+    advisory = 0
+    for path in files:
+        report = reports[path]
+        status = report.get("status")
+        items = report.get("diagnostics")
+        denied = (report.get("outcome") or {}).get("remaining_denied")
+        if status not in _LINT_STATUSES or type(items) != "list" or denied != 0:
+            errors.setdefault(path, "lint status %s, denied %s" % (status, denied))
+        if status == "checked":
+            checked += 1
+            skips = report.get("skipped") or []
+            skipped += len(skips)
+            if skips:
+                errors.setdefault(path, "%d skipped bodies, first in %s (%s)" % (len(skips), skips[0].get("function"), skips[0].get("reason")))
+            elif path not in errors:
+                full += 1
+                if not [item for item in (items or []) if item["code"] not in _LINT_ADVISORY_CODES]:
+                    clean += 1
+        elif status == "partial":
+            partial += 1
+            reasons = report.get("skipped") or []
+            detail = reasons[0].get("reason") if reasons else "no reason supplied"
+            errors.setdefault(path, "partial lint analysis (%s)" % detail)
+        if items:
+            for item in items:
+                if item["code"] in _LINT_ADVISORY_CODES:
+                    advisory += 1
+                else:
+                    diagnostics += 1
+                ctx.std.io.stdout.write("%s:%s: %s: %s\n" % (path, item.get("span", {}).get("start", 0), item["code"], item["message"]))
+    destination = ctx.std.env.var("VESPER_LINT_REPORT")
+    if destination:
+        ctx.std.fs.write(destination, json.encode({"files": reports, "errors": errors, "isolated": remaining}))
+    for path in sorted(errors):
+        ctx.std.io.stderr.write("%s: %s\n" % (path, errors[path]))
     ctx.std.io.stdout.write(
-        "vesper lint: %d files clean (%d checked, %d partial), %d excluded\n" %
-        (len(files), checked_count, partial_count, excluded_count),
+        "vesper lint: %d files clean, %d/%d checked, %d partial, %d body skips in checked reports, %d excluded, %d analyzed in isolation, %d/%d fully analyzed\n" %
+        (clean, checked, len(files), partial, skipped, len(tracked) - len(files), len(remaining), full, len(files)),
     )
+    if advisory:
+        ctx.std.io.stdout.write("vesper lint: %d advisory finding(s) (%s) do not fail the gate\n" % (advisory, ", ".join(_LINT_ADVISORY_CODES)))
+    if errors or clean != len(files):
+        ctx.std.io.stderr.write("%d diagnostics and %d errors across %d .ves files\n" % (diagnostics, len(errors), len(files)))
+        return 1
     return 0
 
 def _check_lint(ctx: TaskContext) -> int:
@@ -327,6 +707,46 @@ test_lint = task(
     group = ["acceptance"],
     summary = "Lint tracked Vesper sources with the Stage 2 CLI",
     implementation = _test_lint,
+)
+
+def _test_lint_contexts(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    cli = ctx.std.env.var("VESPER_LINT_CLI") or executable(ctx, root, _CLI_WASM)
+    wasmtime = ctx.std.env.var("WASMTIME_BIN") or capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    target = _lint_target(ctx, root, cli, wasmtime)
+    files = capture(ctx, "git", ["ls-files", "--", "*.ves"], root).splitlines()
+    planner = _lint_units(ctx, root, _lint_groups(ctx, root, files))["ignis"]
+    reports, errors = {}, {}
+    scratch = _host_reports(ctx, root, wasmtime, target, {}, reports, errors, True)
+    _context_reports(ctx, root, scratch, wasmtime, target, files, planner, _LINT_PACKAGE_WORKERS, reports, errors)
+    if SIMD_SOURCE not in reports:
+        fail("Missing scalable SIMD test report")
+    # Both public entry points forward the destination to the masked
+    # store. Its inout mode and the generic ISA capability are required.
+    for item in reports[SIMD_SOURCE]["diagnostics"]:
+        if item["code"] in ["L0102", "L0103"] and item["function"] in ["mark", "mark_sve", "mark_rvv"]:
+            errors[SIMD_SOURCE] = "lost vector store or ISA requirement in " + item["function"]
+    for path, report in reports.items():
+        if report["status"] != "checked" or report.get("skipped") or not report.get("work"):
+            errors[path] = "incomplete typed analysis: " + json.encode(report.get("skipped"))
+        size = len(bytes(ctx.std.fs.read_to_string(root + "/" + path)))
+        for item in report["diagnostics"]:
+            span = item["span"]
+            if span["start"] < 0 or span["start"] > span["end"] or span["end"] > size:
+                errors[path] = "diagnostic outside source"
+    destination = ctx.std.env.var("VESPER_LINT_REPORT")
+    if destination:
+        ctx.std.fs.write(destination, json.encode({"files": reports, "errors": errors}))
+    for path in sorted(errors):
+        ctx.std.io.stderr.write("%s: %s\n" % (path, errors[path]))
+    ctx.std.io.stdout.write("Checked %d test and native source mappings\n" % len(reports))
+    return 1 if errors else 0
+
+test_lint_contexts = task(
+    kind = "test-lint-contexts",
+    group = ["ci"],
+    summary = "Check typed analysis and diagnostic spans in assembled test programs and native libraries",
+    implementation = _test_lint_contexts,
 )
 
 def _ci_host(ctx: TaskContext) -> int:

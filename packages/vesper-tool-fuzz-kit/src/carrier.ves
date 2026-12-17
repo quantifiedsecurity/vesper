@@ -101,17 +101,20 @@ pub fn carrier_name(c: u64) -> Str {
 
 // The all-zero argument of a carrier.
 pub fn zero(carrier: u64) -> Value {
-    Value { carrier: carrier, bits: 0 }
+    Value { carrier, bits: 0 }
 }
 
 // Draw one argument of `carrier`; `None` is an overrun.
-pub fn draw_value(inout s: Source, carrier: u64) -> Option[Value] {
+pub fn draw_value(
+    inout s.{max_draws, maxes, prefix, random, realized, rng, tags}: Source,
+    carrier: u64
+) -> Option[Value] {
     if carrier == Carrier::I64 {
         match draw(inout s, U64_MAX, KIND_VALUE) {
             Option::Some(z) => {
                 // Zig-zag decoded: 0 is 0, 1 is -1, 2 is 1, ...
-                let sign = wrapping_sub(0, z & 1);
-                Option::Some(Value { carrier: carrier, bits: (z >> 1) ^ sign })
+                let sign = 0 -% (z & 1);
+                Option::Some(Value { carrier, bits: (z >> 1) ^ sign })
             },
             Option::None => Option::None,
         }
@@ -131,14 +134,17 @@ pub fn draw_value(inout s: Source, carrier: u64) -> Option[Value] {
             KIND_VALUE
         };
         match draw(inout s, max, tag) {
-            Option::Some(v) => Option::Some(Value { carrier: carrier, bits: v }),
+            Option::Some(v) => Option::Some(Value { carrier, bits: v }),
             Option::None => Option::None,
         }
     }
 }
 
 // One argument per carrier; `None` is an overrun.
-pub fn draw_args(inout s: Source, in carriers: Slice[u64]) -> Option[ChunkSeq[Value]] {
+pub fn draw_args(
+    inout s.{max_draws, maxes, prefix, random, realized, rng, tags}: Source,
+    in carriers: Slice[u64]
+) -> Option[ChunkSeq[Value]] {
     let mut args: ChunkSeq[Value] = ChunkSeq::new[Value]();
     for i in 0..carriers.len() {
         let c = match carriers.try_get(i) {
@@ -163,7 +169,7 @@ pub fn push_value(inout r#out: ChunkSeq[u8], v: Value) {
         }
     } else if v.carrier == Carrier::I64 && v.bits >= SIGN_BIT {
         r#out.push(MINUS);
-        push_decimal(inout r#out, wrapping_sub(0, v.bits));
+        push_decimal(inout r#out, 0 -% v.bits);
     } else {
         push_decimal(inout r#out, v.bits);
     }
@@ -270,7 +276,7 @@ fn encodings(carrier: u64, literal: u64) -> ChunkSeq[u64] {
     if carrier == Carrier::I64 {
         if literal < SIGN_BIT {
             r#out.push(zigzag(literal));
-            r#out.push(zigzag(wrapping_sub(0, literal)));
+            r#out.push(zigzag(0 -% literal));
         }
     } else if carrier == Carrier::U64 {
         r#out.push(literal);
@@ -278,10 +284,8 @@ fn encodings(carrier: u64, literal: u64) -> ChunkSeq[u64] {
         if literal <= U32_MAX {
             r#out.push(literal);
         }
-    } else if carrier == Carrier::U8 {
-        if literal <= U8_MAX {
-            r#out.push(literal);
-        }
+    } else if (carrier == Carrier::U8) && (literal <= U8_MAX) {
+        r#out.push(literal);
     }
     r#out
 }
@@ -290,7 +294,7 @@ fn encodings(carrier: u64, literal: u64) -> ChunkSeq[u64] {
 // drawn argument, in tape encoding, so the input-to-state solver can
 // substitute it into the tape.
 pub fn report_literals(
-    inout p: Probe,
+    inout p.{closeness, outcomes, record_count, records}: Probe,
     in carriers: Slice[u64],
     in args: Slice[Value],
     in literals: Slice[u64]
@@ -341,11 +345,11 @@ fn is_digit(c: u8) -> bool {
 
 fn hex_value(c: u8) -> Option[u64] {
     if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-        Option::Some(widen_u64(wrapping_sub(c, DIGIT_ZERO)))
+        Option::Some(widen_u64(c -% DIGIT_ZERO))
     } else if c >= LOWER_A && c <= LOWER_F {
-        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, LOWER_A)), HEX_LETTER_BIAS))
+        Option::Some(widen_u64(c -% LOWER_A) +% HEX_LETTER_BIAS)
     } else if c >= UPPER_A && c <= UPPER_F {
-        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, UPPER_A)), HEX_LETTER_BIAS))
+        Option::Some(widen_u64(c -% UPPER_A) +% HEX_LETTER_BIAS)
     } else {
         Option::None
     }
@@ -353,25 +357,39 @@ fn hex_value(c: u8) -> Option[u64] {
 
 // The value of the token `t` without its underscores: decimal digits, or
 // `0x` and hex digits (`parse::<u64>` and `from_str_radix`).
-fn token_value(in t: Slice[u8]) -> Option[u64] {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..t.len() {
-        let c = byte_at(in t, i);
-        if c != UNDERSCORE {
-            digits.push(c);
-        }
+fn next_digit(in token: Slice[u8], start: u64) -> u64 {
+    let mut i = start;
+    while i < token.len() && byte_at(in token, i) == UNDERSCORE {
+        i = i +% 1;
     }
-    let hex = digits.len() >= 2
-        && byte_at(in digits.as_slice(), 0) == DIGIT_ZERO
-        && byte_at(in digits.as_slice(), 1) == LOWER_X;
-    let from = if hex { 2 } else { 0 };
+    i
+}
+
+fn token_value(in t: Slice[u8]) -> Option[u64] {
+    let first = next_digit(in t, 0);
+    if first == t.len() {
+        return Option::None;
+    }
+    let second = next_digit(in t, first +% 1);
+    let hex = byte_at(in t, first) == DIGIT_ZERO
+        && second < t.len()
+        && byte_at(in t, second) == LOWER_X;
+    let from = if hex {
+        next_digit(in t, second +% 1)
+    } else {
+        first
+    };
+
     let base = if hex { HEX_BASE } else { DECIMAL_BASE };
-    if from >= digits.len() {
+    if from >= t.len() {
         return Option::None;
     }
     let mut v: u64 = 0;
-    for i in from..digits.len() {
-        let d = match hex_value(byte_at(in digits.as_slice(), i)) {
+    for i in from..t.len() {
+        if byte_at(in t, i) == UNDERSCORE {
+            continue;
+        }
+        let d = match hex_value(byte_at(in t, i)) {
             Option::Some(d) => d,
             Option::None => return Option::None,
         };
@@ -400,13 +418,13 @@ fn lower_bound(in s: Slice[u64], x: u64) -> u64 {
         if lo >= hi {
             break lo;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let v = match s.try_get(mid) {
             Option::Some(v) => v,
             Option::None => 0,
         };
         if v < x {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -424,19 +442,18 @@ pub fn literals(in source: Slice[u8]) -> ChunkSeq[u64] {
             break;
         }
         let c = byte_at(in source, i);
-        let next = byte_at(in source, wrapping_add(i, 1));
-        if c == SLASH && wrapping_add(i, 1) < source.len() && next == SLASH {
+        let next = byte_at(in source, i +% 1);
+        if c == SLASH && (i +% 1) < source.len() && next == SLASH {
             loop {
                 if i >= source.len() || byte_at(in source, i) == LINE_FEED {
                     break;
                 }
-                i = wrapping_add(i, 1);
+                i = i +% 1;
             }
             continue;
         }
         let boundary = i == 0
-            || !(is_alnum(byte_at(in source, wrapping_sub(i, 1)))
-                || byte_at(in source, wrapping_sub(i, 1)) == UNDERSCORE);
+            || !(is_alnum(byte_at(in source, i -% 1)) || byte_at(in source, i -% 1) == UNDERSCORE);
         if is_digit(c) && boundary {
             let start = i;
             loop {
@@ -447,7 +464,7 @@ pub fn literals(in source: Slice[u8]) -> ChunkSeq[u64] {
                 if !(is_alnum(d) || d == UNDERSCORE) {
                     break;
                 }
-                i = wrapping_add(i, 1);
+                i = i +% 1;
             }
             match token_value(in source[start..i]) {
                 Option::Some(v) => {
@@ -458,17 +475,17 @@ pub fn literals(in source: Slice[u8]) -> ChunkSeq[u64] {
                     };
                     if !present {
                         found.push(0);
-                        let mut j = wrapping_sub(found.len(), 1);
+                        let mut j = found.len() -% 1;
                         loop {
                             if j <= pos {
                                 break;
                             }
-                            let prev = match found.try_get(wrapping_sub(j, 1)) {
+                            let prev = match found.try_get(j -% 1) {
                                 Option::Some(x) => x,
                                 Option::None => 0,
                             };
                             found.try_set(j, prev);
-                            j = wrapping_sub(j, 1);
+                            j = j -% 1;
                         }
                         found.try_set(pos, v);
                     }
@@ -477,7 +494,7 @@ pub fn literals(in source: Slice[u8]) -> ChunkSeq[u64] {
             }
             continue;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     found
 }

@@ -11,11 +11,11 @@ use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use self::codes::{Absent, Out, Page, RelType, RvOpcode};
 use self::util::{
     Span, add, sub, max64, align_up, bytes_eq, fnv, text_eq, push64, put_str, push_hex, push_dec,
-    rd32
+    end_text, rd32
 };
 use self::error::{
-    fail_duplicate, fail_mismatch, fail_object, fail_object_in, fail_object_text, fail_range,
-    fail_relocation, fail_section, fail_too_large, fail_unresolved
+    begin_object_error, fail_duplicate, fail_mismatch, fail_object, fail_object_in,
+    fail_object_text, fail_range, fail_relocation, fail_section, fail_too_large, fail_unresolved
 };
 use self::obj::{
     Obj, Sec, Rel, classify, is_nobits, parse_object, is_relocatable, sec, sym, sym_absolute,
@@ -130,7 +130,7 @@ pub struct Linker {
     e_flags: u32,
 }
 
-fn piece_at(in pieces: ChunkSeq[Piece], i: u64) -> Piece {
+fn piece_at(in pieces: Slice[Piece], i: u64) -> Piece {
     match pieces.try_get(i) {
         Option::Some(p) => p,
         Option::None => Piece {
@@ -148,7 +148,7 @@ fn piece_at(in pieces: ChunkSeq[Piece], i: u64) -> Piece {
     }
 }
 
-fn obj_at(in objs: ChunkSeq[Obj], i: u64) -> Obj {
+fn obj_at(in objs: Slice[Obj], i: u64) -> Obj {
     match objs.try_get(i) {
         Option::Some(o) => o,
         Option::None => Obj {
@@ -168,11 +168,11 @@ fn obj_at(in objs: ChunkSeq[Obj], i: u64) -> Obj {
     }
 }
 
-fn w_at(in words: ChunkSeq[u64], i: u64) -> u64 {
+fn w_at(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(Absent::Row)
 }
 
-fn linked_at(in linked: ChunkSeq[Linked], i: u64) -> Linked {
+fn linked_at(in linked: Slice[Linked], i: u64) -> Linked {
     match linked.try_get(i) {
         Option::Some(v) => v,
         Option::None => Linked {
@@ -189,7 +189,7 @@ fn linked_at(in linked: ChunkSeq[Linked], i: u64) -> Linked {
 
 pub fn linker_new(opts: LinkOptions) -> Linker {
     Linker {
-        opts: opts,
+        opts,
         objs: ChunkSeq::new[Obj](),
         secs: ChunkSeq::new[Sec](),
         pieces: ChunkSeq::new[Piece](),
@@ -211,7 +211,7 @@ impl Linker {
     // Adds input object `req[base..base + len]` named `req[name]`. False (and
     // `err` set) when it is malformed or not for the target.
     pub fn add_object(
-        inout self,
+        inout self.{e_flags, objs, secs, opts.target},
         in req: Slice[u8],
         name: Span,
         base: u64,
@@ -221,7 +221,7 @@ impl Linker {
         let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let obj = parse_object(in req, name, base, len, inout self.secs, inout why);
         let obj_name = req[name.start..add(name.start, name.len)];
-        if why.len() != 0 {
+        if !why.is_empty() {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             message.extend(in obj_name);
             message.extend(in ": ".as_bytes());
@@ -238,16 +238,16 @@ impl Linker {
             fail_object(inout err, in message);
             return false;
         }
-        if self.objs.len() == 0 {
+        if self.objs.is_empty() {
             self.e_flags = obj.e_flags;
         } else if obj.e_flags != self.e_flags {
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            message.extend(in obj_name);
-            message.extend(in ": e_flags ".as_bytes());
-            push_hex(inout message, widen_u64(obj.e_flags));
-            message.extend(in " differ from ".as_bytes());
-            push_hex(inout message, widen_u64(self.e_flags));
-            fail_object(inout err, in message);
+            let pos = begin_object_error(inout err);
+            err.extend(in obj_name);
+            err.extend(in ": e_flags ".as_bytes());
+            push_hex(inout err, widen_u64(obj.e_flags));
+            err.extend(in " differ from ".as_bytes());
+            push_hex(inout err, widen_u64(self.e_flags));
+            end_text(inout err, pos);
             return false;
         }
         self.objs.push(obj);
@@ -255,7 +255,7 @@ impl Linker {
     }
 
     fn oname_at(in self, obj_index: u64) -> Span {
-        obj_at(in self.objs, obj_index).name
+        obj_at(in self.objs.as_slice(), obj_index).name
     }
 
     // `link::link` after the objects are parsed.
@@ -263,7 +263,7 @@ impl Linker {
         self.piece_of.resize(self.secs.len(), Absent::Row);
         // Collect pieces.
         for obj_index in 0..self.objs.len() {
-            let obj = obj_at(in self.objs, obj_index);
+            let obj = obj_at(in self.objs.as_slice(), obj_index);
             let name_span = obj.name;
             for sec_index in 1..obj.sec_count {
                 let section = sec(in self.secs, obj, sec_index);
@@ -311,14 +311,14 @@ impl Linker {
                 }
                 let ok = self.piece_of.try_set(add(obj.sec_start, sec_index), self.pieces.len());
                 self.pieces.push(Piece {
-                    obj_index: obj_index,
-                    sec_index: sec_index,
-                    out_index: out_index,
+                    obj_index,
+                    sec_index,
+                    out_index,
                     boot: text_eq(in req, section.name_at, section.name_len, in ".text.boot"),
                     align: if section.align == 0 { 1 } else { section.align },
-                    relocated: relocated,
-                    data_at: data_at,
-                    data_len: data_len,
+                    relocated,
+                    data_at,
+                    data_len,
                     size: section.size,
                     address: 0
                 });
@@ -326,7 +326,7 @@ impl Linker {
         }
         let mut boot_count: u64 = 0;
         for i in 0..self.pieces.len() {
-            if piece_at(in self.pieces, i).boot {
+            if piece_at(in self.pieces.as_slice(), i).boot {
                 boot_count = add(boot_count, 1);
             }
         }
@@ -346,7 +346,7 @@ impl Linker {
             let start = cursor;
             for pass in 0..2 {
                 for i in 0..self.pieces.len() {
-                    let mut piece = piece_at(in self.pieces, i);
+                    let mut piece = piece_at(in self.pieces.as_slice(), i);
                     if widen_u64(piece.out_index) == out_index && (piece.boot == (pass == 0)) {
                         cursor = align_up(cursor, piece.align);
                         piece.address = cursor;
@@ -362,9 +362,9 @@ impl Linker {
             self.out_ranges.push(start);
             self.out_ranges.push(cursor);
         }
-        let bss_start = w_at(in self.out_ranges, 6);
-        let bss_end = w_at(in self.out_ranges, 7);
-        let data_end = w_at(in self.out_ranges, 5);
+        let bss_start = w_at(in self.out_ranges.as_slice(), 6);
+        let bss_end = w_at(in self.out_ranges.as_slice(), 7);
+        let data_end = w_at(in self.out_ranges.as_slice(), 5);
         self.stack_bottom = align_up(max64(bss_end, data_end), STACK_ALIGN);
         self.stack_top = add(self.stack_bottom, align_up(self.opts.stack_bytes, STACK_ALIGN));
         let ram_end = add(self.opts.ram_base, self.opts.ram_bytes);
@@ -385,7 +385,7 @@ impl Linker {
         self.defined_values.push(self.stack_top);
         // Symbols.
         for obj_index in 0..self.objs.len() {
-            let obj = obj_at(in self.objs, obj_index);
+            let obj = obj_at(in self.objs.as_slice(), obj_index);
             let name_span = obj.name;
             for sym_index in 1..obj.sym_count {
                 let symbol = sym(in req, obj, sym_index);
@@ -393,7 +393,7 @@ impl Linker {
                     continue;
                 }
                 let piece_index = w_at(
-                    in self.piece_of,
+                    in self.piece_of.as_slice(),
                     add(obj.sec_start, widen_u64(symbol.shndx))
                 );
                 if widen_u64(symbol.shndx) >= obj.sec_count || piece_index == Absent::Row {
@@ -410,7 +410,10 @@ impl Linker {
                 if symbol.name_len == 0 || sym_is_section(symbol) {
                     continue;
                 }
-                let address = add(piece_at(in self.pieces, piece_index).address, symbol.value);
+                let address = add(
+                    piece_at(in self.pieces.as_slice(), piece_index).address,
+                    symbol.value
+                );
                 let global = sym_global(symbol);
                 let name = req[symbol.name_at..add(symbol.name_at, symbol.name_len)];
                 let hash = fnv(in name);
@@ -427,13 +430,13 @@ impl Linker {
                     let _ = self.global_heads.insert(hash, self.linked.len());
                 }
                 self.linked.push(Linked {
-                    obj_index: obj_index,
-                    next_global: next_global,
+                    obj_index,
+                    next_global,
                     name_at: symbol.name_at,
                     name_len: symbol.name_len,
-                    address: address,
+                    address,
                     size: symbol.size,
-                    global: global
+                    global
                 });
             }
         }
@@ -442,14 +445,14 @@ impl Linker {
             fail_unresolved(inout err, in "_start".as_bytes(), in "linker".as_bytes());
             return false;
         }
-        self.entry = linked_at(in self.linked, start_row).address;
+        self.entry = linked_at(in self.linked.as_slice(), start_row).address;
         // Relocations.
         for obj_index in 0..self.objs.len() {
-            let obj = obj_at(in self.objs, obj_index);
+            let obj = obj_at(in self.objs.as_slice(), obj_index);
             let name_span = obj.name;
             let obj_name = req[name_span.start..add(name_span.start, name_span.len)];
             for sec_index in 1..obj.sec_count {
-                let piece_index = w_at(in self.piece_of, add(obj.sec_start, sec_index));
+                let piece_index = w_at(in self.piece_of.as_slice(), add(obj.sec_start, sec_index));
                 if piece_index == Absent::Row {
                     continue;
                 }
@@ -492,7 +495,7 @@ impl Linker {
             if row == Absent::Row {
                 break;
             }
-            let linked_sym = linked_at(in self.linked, row);
+            let linked_sym = linked_at(in self.linked.as_slice(), row);
             if linked_sym.name_len == name.len()
                 && bytes_eq(in req, linked_sym.name_at, in name, 0, name.len())
             {
@@ -506,7 +509,7 @@ impl Linker {
     fn defined_value(in self, in name: Slice[u8]) -> u64 {
         for i in 0..LINKER_SYMBOLS {
             if name_is(in name, in linker_name(i)) {
-                return w_at(in self.defined_values, i);
+                return w_at(in self.defined_values.as_slice(), i);
             }
         }
         Absent::Row
@@ -520,7 +523,7 @@ impl Linker {
         rel: Rel,
         inout err: ChunkSeq[u8]
     ) -> bool {
-        let obj = obj_at(in self.objs, obj_index);
+        let obj = obj_at(in self.objs.as_slice(), obj_index);
         let name_span = obj.name;
         let obj_name = req[name_span.start..add(name_span.start, name_span.len)];
         if rel.r_type == RelType::RiscvRelax {
@@ -539,16 +542,19 @@ impl Linker {
         let name = req[symbol.name_at..add(symbol.name_at, name_len)];
         let mut target: u64 = 0;
         if sym_in_section(symbol) {
-            let target_piece = w_at(in self.piece_of, add(obj.sec_start, widen_u64(symbol.shndx)));
+            let target_piece = w_at(
+                in self.piece_of.as_slice(),
+                add(obj.sec_start, widen_u64(symbol.shndx))
+            );
             if widen_u64(symbol.shndx) >= obj.sec_count || target_piece == Absent::Row {
                 fail_object_in(inout err, in obj_name, in "relocation against an unloaded section");
                 return false;
             }
-            target = add(piece_at(in self.pieces, target_piece).address, symbol.value);
+            target = add(piece_at(in self.pieces.as_slice(), target_piece).address, symbol.value);
         } else if sym_undefined(symbol) {
             let global_row = self.global(in req, in name);
             if global_row != Absent::Row {
-                target = linked_at(in self.linked, global_row).address;
+                target = linked_at(in self.linked.as_slice(), global_row).address;
             } else {
                 let defined_addr = self.defined_value(in name);
                 if defined_addr == Absent::Row {
@@ -569,7 +575,7 @@ impl Linker {
             return false;
         }
         let s_plus_a = add(target, rel.addend);
-        let piece = piece_at(in self.pieces, piece_index);
+        let piece = piece_at(in self.pieces.as_slice(), piece_index);
         let place = add(piece.address, rel.offset);
         if piece.out_index == Out::Bss || rel.offset >= piece.data_len {
             fail_object_in(inout err, in obj_name, in "relocation offset out of section");
@@ -648,14 +654,17 @@ impl Linker {
         inout err: ChunkSeq[u8],
         inout r#out: ChunkSeq[u8]
     ) -> bool {
+        // Relocations are complete. Reuse their section index for trap PCs.
         let mut pcs = ChunkSeq::new[u64]();
+        swap(inout pcs, inout self.piece_of);
+        pcs.clear();
         if !self.resolve_traps(in req, in entries, inout pcs, inout err) {
             return false;
         }
         let mut secs: ChunkSeq[OutSec] = ChunkSeq::new[OutSec]();
         for out_index in 0..OUTS {
-            let start = w_at(in self.out_ranges, wrapping_mul(out_index, 2));
-            let end = w_at(in self.out_ranges, add(wrapping_mul(out_index, 2), 1));
+            let start = w_at(in self.out_ranges.as_slice(), out_index *% 2);
+            let end = w_at(in self.out_ranges.as_slice(), add(out_index *% 2, 1));
             secs.push(OutSec {
                 name: out_index,
                 address: start,
@@ -675,7 +684,7 @@ impl Linker {
         });
         for i in 0..LINKER_SYMBOLS {
             let name_bytes = linker_name(i).as_bytes();
-            let value = w_at(in self.defined_values, i);
+            let value = w_at(in self.defined_values.as_slice(), i);
             self.linked.push(Linked {
                 obj_index: LINKER_OBJECT,
                 next_global: Absent::Row,
@@ -732,12 +741,12 @@ impl Linker {
             };
             let mut found = Absent::Row;
             for k in 0..self.linked.len() {
-                let linked_sym = linked_at(in self.linked, k);
+                let linked_sym = linked_at(in self.linked.as_slice(), k);
                 if found == Absent::Row
                     && linked_sym.obj_index != LINKER_OBJECT
                     && linked_sym.name_len == trap.function.len
                 {
-                    let name_span = obj_at(in self.objs, linked_sym.obj_index).name;
+                    let name_span = obj_at(in self.objs.as_slice(), linked_sym.obj_index).name;
                     if name_span.len == trap.object.len
                         && bytes_eq(
                             in req,
@@ -766,7 +775,7 @@ impl Linker {
                 );
                 return false;
             }
-            pcs.push(add(linked_at(in self.linked, found).address, trap.offset));
+            pcs.push(add(linked_at(in self.linked.as_slice(), found).address, trap.offset));
         }
         true
     }
@@ -781,7 +790,7 @@ impl Linker {
     ) -> bool {
         let mut table = Absent::Row;
         for k in 0..self.linked.len() {
-            let linked_sym = linked_at(in self.linked, k);
+            let linked_sym = linked_at(in self.linked.as_slice(), k);
             if table == Absent::Row
                 && linked_sym.obj_index != LINKER_OBJECT
                 && name_is(
@@ -807,36 +816,33 @@ impl Linker {
         }
         let count = r#out.try_read_u64_le(add(base, count_at)).unwrap_or(0);
         if count != pcs.len() {
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            message.extend(in "trap table holds ".as_bytes());
-            push_dec(inout message, count);
-            message.extend(in " entries, image has ".as_bytes());
-            push_dec(inout message, pcs.len());
-            message.extend(in " trap sites".as_bytes());
-            fail_object(inout err, in message);
+            let pos = begin_object_error(inout err);
+            err.extend(in "trap table holds ".as_bytes());
+            push_dec(inout err, count);
+            err.extend(in " entries, image has ".as_bytes());
+            push_dec(inout err, pcs.len());
+            err.extend(in " trap sites".as_bytes());
+            end_text(inout err, pos);
             return false;
         }
         for i in 0..pcs.len() {
-            let addr = add(
-                table,
-                add(TrapTable::HeaderBytes, wrapping_mul(i, TrapTable::EntryBytes))
-            );
+            let addr = add(table, add(TrapTable::HeaderBytes, i *% TrapTable::EntryBytes));
             let at = self.file_offset(addr);
             if at == Absent::Row {
                 self.not_loaded(addr, inout err);
                 return false;
             }
-            let ok = r#out.try_write_u64_le(add(base, at), w_at(in pcs, i));
+            let ok = r#out.try_write_u64_le(add(base, at), w_at(in pcs.as_slice(), i));
         }
         true
     }
 
     fn not_loaded(in self, addr: u64, inout err: ChunkSeq[u8]) {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        message.extend(in "trap table address ".as_bytes());
-        push_hex(inout message, addr);
-        message.extend(in " is not in a loaded segment".as_bytes());
-        fail_object(inout err, in message);
+        let pos = begin_object_error(inout err);
+        err.extend(in "trap table address ".as_bytes());
+        push_hex(inout err, addr);
+        err.extend(in " is not in a loaded segment".as_bytes());
+        end_text(inout err, pos);
     }
 
     fn file_offset(in self, addr: u64) -> u64 {
@@ -858,8 +864,8 @@ impl Linker {
     fn put_metadata(in self, in req: Slice[u8], in pcs: ChunkSeq[u64], inout r#out: ChunkSeq[u8]) {
         push64(inout r#out, self.entry);
         for k in 0..OUTS {
-            let start = w_at(in self.out_ranges, wrapping_mul(k, 2));
-            let end = w_at(in self.out_ranges, add(wrapping_mul(k, 2), 1));
+            let start = w_at(in self.out_ranges.as_slice(), k *% 2);
+            let end = w_at(in self.out_ranges.as_slice(), add(k *% 2, 1));
             push64(inout r#out, start);
             push64(inout r#out, sub(end, start));
         }
@@ -881,11 +887,11 @@ impl Linker {
         }
         push64(inout r#out, self.linked.len());
         for i in 0..self.linked.len() {
-            let linked_sym = linked_at(in self.linked, i);
+            let linked_sym = linked_at(in self.linked.as_slice(), i);
             if linked_sym.obj_index == LINKER_OBJECT {
                 put_str(inout r#out, in "linker".as_bytes());
             } else {
-                let name_span = obj_at(in self.objs, linked_sym.obj_index).name;
+                let name_span = obj_at(in self.objs.as_slice(), linked_sym.obj_index).name;
                 put_str(inout r#out, in req[name_span.start..add(name_span.start, name_span.len)]);
             }
             push64(inout r#out, linked_sym.name_len);
@@ -896,7 +902,7 @@ impl Linker {
         }
         push64(inout r#out, pcs.len());
         for i in 0..pcs.len() {
-            push64(inout r#out, w_at(in pcs, i));
+            push64(inout r#out, w_at(in pcs.as_slice(), i));
         }
     }
 }
@@ -958,7 +964,7 @@ pub fn compare_code(
     let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let obj = parse_object(in req, symbol, base, len, inout secs, inout why);
     let symbol_name = req[symbol.start..add(symbol.start, symbol.len)];
-    if why.len() != 0 {
+    if !why.is_empty() {
         fail_object(inout err, in why);
         return;
     }

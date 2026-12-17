@@ -1,7 +1,7 @@
 use @vesper/cranelift-native::api::{
     DataId, FuncId, FuncRef, SigId, Value, append_block_param,
     append_block_params_for_function_params, block_param, builder_new, call_conv_default, cc_eq,
-    cc_ult, create_block, data_align, data_define, data_new, declare_data, declare_function,
+    cc_ult, create_block, data_align, data_zeroinit, data_new, declare_data, declare_function,
     define_data, define_function, import_data, import_data_colocated, import_function,
     import_function_colocated, ins_atomic_cas, ins_atomic_store, ins_band, ins_brif0, ins_call,
     ins_global_value, ins_iadd, ins_iadd_imm, ins_icmp, ins_icmp_imm, ins_iconst, ins_imul_imm,
@@ -62,7 +62,10 @@ fn range_none() -> RangeAnswer {
     RangeAnswer { ok: false, helpers: RangeHelpers { register: 0, unregister: 0 } }
 }
 
-fn range_sig(inout m: Module, params: u32) -> SigId {
+fn range_sig(
+    inout m.{config.cc, raw.error, raw.signatures, raw.sigs}: Module,
+    params: u32
+) -> SigId {
     let sig = sig_new(inout m, call_conv_default());
     for _ in 0..params {
         sig_param(inout m, sig, ty_i64());
@@ -70,7 +73,7 @@ fn range_sig(inout m: Module, params: u32) -> SigId {
     sig
 }
 
-fn range_libc(inout m: Module, in name: Slice[u8], returns: bool) -> FuncId {
+fn range_libc(inout m.{config.cc, raw}: Module, in name: Slice[u8], returns: bool) -> FuncId {
     let sig = sig_new(inout m, call_conv_default());
     sig_param(inout m, sig, ty_i64());
     if returns {
@@ -80,16 +83,27 @@ fn range_libc(inout m: Module, in name: Slice[u8], returns: bool) -> FuncId {
 }
 
 // A data object of one zeroed word.
-fn range_word(inout m: Module, in name: Slice[u8], linkage: u32) -> Option[DataId] {
+fn range_word(
+    inout m.{
+        raw.data_bytes,
+        raw.data_relocs,
+        raw.datas,
+        raw.decls.data_local,
+        raw.error,
+        raw.format,
+        raw.names,
+        raw.symbols
+    }: Module,
+    in name: Slice[u8],
+    linkage: u32
+) -> Option[DataId] {
     let id = declare_data(inout m, in name, linkage, true);
     let mut d = match data_new() {
         Some(d) => d,
         None => return None,
     };
-    let mut zeros: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    zeros.resize(WORD_BYTES, 0);
     data_align(inout d, WORD_BYTES);
-    data_define(inout d, in zeros.as_slice());
+    data_zeroinit(inout d, WORD_BYTES);
     if !define_data(inout m, id, sink d) {
         return None;
     }
@@ -97,7 +111,7 @@ fn range_word(inout m: Module, in name: Slice[u8], linkage: u32) -> Option[DataI
 }
 
 // The data object `id` in `b`: colocated unless the module is a JIT's.
-fn range_data(inout b: Builder, in m: Module, id: DataId, jit: bool) -> Value {
+fn range_data(inout b.{raw}: Builder, in m: Module, id: DataId, jit: bool) -> Value {
     let gv = if jit {
         import_data_colocated(inout b, in m, id, false)
     } else {
@@ -106,17 +120,17 @@ fn range_data(inout b: Builder, in m: Module, id: DataId, jit: bool) -> Value {
     ins_global_value(inout b, module_pointer_type(in m), gv)
 }
 
-fn range_import(inout b: Builder, inout m: Module, id: FuncId, jit: bool) -> FuncRef {
+fn range_import(inout b.{raw}: Builder, in m: Module, id: FuncId, jit: bool) -> FuncRef {
     if jit {
-        import_function_colocated(inout b, inout m, id, false)
+        m.import_function_colocated(inout b, id, false)
     } else {
-        import_function(inout b, inout m, id)
+        m.import_function(inout b, id)
     }
 }
 
 // Spin on the lock: `atomic_cas(lock, 0, 1)` until it reads 0. Leaves the
 // builder in the `locked` block.
-fn range_lock(inout b: Builder, lock: Value) {
+fn range_lock(inout b.{raw}: Builder, lock: Value) {
     let spin = create_block(inout b);
     let locked = create_block(inout b);
     ins_jump0(inout b, spin);
@@ -128,7 +142,7 @@ fn range_lock(inout b: Builder, lock: Value) {
     switch_to_block(inout b, locked);
 }
 
-fn range_unlock(inout b: Builder, lock: Value) {
+fn range_unlock(inout b.{raw}: Builder, lock: Value) {
     let zero = ins_iconst(inout b, ty_i64(), LOCK_FREE);
     ins_atomic_store(inout b, mem_trusted(), zero, lock);
 }
@@ -137,8 +151,8 @@ fn range_unlock(inout b: Builder, lock: Value) {
 // at the first use. `register` and `unregister` are found when both are
 // declared already.
 pub fn foreign_range_helpers(inout m: Module) -> RangeAnswer {
-    let found_register = module_get_function(inout m, in REGISTER_SYMBOL.as_bytes());
-    let found_unregister = module_get_function(inout m, in UNREGISTER_SYMBOL.as_bytes());
+    let found_register = module_get_function(in m, in REGISTER_SYMBOL.as_bytes());
+    let found_unregister = module_get_function(in m, in UNREGISTER_SYMBOL.as_bytes());
     match found_register {
         Some(r) => match found_unregister {
             Some(u) =>
@@ -265,7 +279,7 @@ fn define_register(
     let next_args = vals1(next);
     ins_jump(inout b, walk, in next_args.as_slice());
     switch_to_block(inout b, insert);
-    let malloc_fn = range_import(inout b, inout m, malloc_id, jit);
+    let malloc_fn = range_import(inout b, in m, malloc_id, jit);
     let size = ins_iconst(inout b, ty_i64(), RANGE_NODE_BYTES);
     let size_args = vals1(size);
     ins_call(inout b, malloc_fn, in size_args.as_slice());
@@ -345,7 +359,7 @@ fn define_unregister(
     switch_to_block(inout b, remove_node);
     ins_store(inout b, mem_trusted(), next, prev, 0);
     range_unlock(inout b, lock);
-    let free_fn = range_import(inout b, inout m, free_id, jit);
+    let free_fn = range_import(inout b, in m, free_id, jit);
     let free_args = vals1(cur);
     ins_call(inout b, free_fn, in free_args.as_slice());
     ins_return(inout b, in nothing.as_slice());
@@ -364,8 +378,9 @@ fn define_unregister(
 // product wraps), then `__vesper_foreign_register(addr, bytes, align)` of
 // the buffer's range. False when the helpers cannot be defined.
 pub fn range_register(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     inout m: Module,
+    inout args: ChunkSeq[u32],
     addr: Value,
     len: Value,
     stride: u64
@@ -382,9 +397,9 @@ pub fn range_register(
     if !helpers.ok {
         return false;
     }
-    let register = import_function(inout b, inout m, FuncId { id: helpers.helpers.register });
+    let register = m.import_function(inout b, FuncId { id: helpers.helpers.register });
     let align = ins_iconst(inout b, ty_i64(), wrapping_i64(range_align(stride)));
-    let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](widen_u64(REGISTER_PARAMS));
+    args.clear();
     args.push(addr.id);
     args.push(bytes.id);
     args.push(align.id);
@@ -395,7 +410,7 @@ pub fn range_register(
 // `foreign_range_unregister`: `len * stride` bytes, then
 // `__vesper_foreign_unregister(addr, bytes)`.
 pub fn range_unregister(
-    inout b: Builder,
+    inout b.{raw}: Builder,
     inout m: Module,
     addr: Value,
     len: Value,
@@ -410,7 +425,7 @@ pub fn range_unregister(
     if !helpers.ok {
         return false;
     }
-    let unregister = import_function(inout b, inout m, FuncId { id: helpers.helpers.unregister });
+    let unregister = m.import_function(inout b, FuncId { id: helpers.helpers.unregister });
     let args = vals2(addr, bytes);
     ins_call(inout b, unregister, in args.as_slice());
     true

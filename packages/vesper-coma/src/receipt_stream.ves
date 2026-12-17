@@ -118,7 +118,19 @@ pub fn checkpoint(in tape: Receipts) -> ReceiptCursor {
 }
 
 // Restore the append-only stream before retrying the same source query.
-pub fn rewind(inout tape: Receipts, cursor: ReceiptCursor) {
+pub fn rewind(
+    inout tape.{
+        audit_entries,
+        audit_json,
+        audit_proofs,
+        audit_records,
+        complete,
+        hits,
+        output,
+        pos
+    }: Receipts,
+    cursor: ReceiptCursor
+) {
     tape.audit_json.truncate(cursor.audit_bytes);
     tape.audit_records = cursor.audit_records;
     tape.audit_entries = cursor.audit_entries;
@@ -155,27 +167,31 @@ pub fn disabled() -> Receipts {
 
 // Enable on a fresh tape. Export succeeds only when every emitted record
 // (including cache hits) received an independent request from its caller.
-pub fn enable_audit(inout tape: Receipts) {
-    tape.audit_enabled = tape.output.len() == 0;
+pub fn enable_audit(inout tape.{audit_enabled, output}: Receipts) {
+    tape.audit_enabled = tape.output.is_empty();
 }
 
 // Certification must account for source obligations even when an optimized
 // native decision would otherwise leave no record in the stream.
-pub fn require_coverage(inout tape: Receipts) {
+pub fn require_coverage(inout tape.{audit_enabled, coverage_required, output}: Receipts) {
     enable_audit(inout tape);
     tape.coverage_required = true;
 }
 
-pub fn uncovered(inout tape: Receipts) {
+pub fn uncovered(inout tape.{complete, coverage_required}: Receipts) {
     if tape.coverage_required {
         tape.complete = false;
     }
 }
 
 // A sibling proof or an inhabited-premise model must never certify this goal.
-pub fn require_proofs_since(inout tape: Receipts, start: u64, count: u64) {
+pub fn require_proofs_since(
+    inout tape.{complete, audit_proofs, coverage_required}: Receipts,
+    start: u64,
+    count: u64
+) {
     if tape.coverage_required
-        && (tape.audit_proofs < start || wrapping_sub(tape.audit_proofs, start) < count)
+        && (tape.audit_proofs < start || (tape.audit_proofs -% start) < count)
     {
         tape.complete = false;
     }
@@ -216,11 +232,15 @@ pub fn manifest(in tape: Receipts, in source_axioms: ChunkSeq[Digest]) -> Option
     Option::Some(data)
 }
 
-fn request(inout tape: Receipts, in key: Slice[u8], in kind: Str) -> bool {
+fn request(
+    inout tape.{audit_json, complete, audit_enabled, audit_entries, audit_records}: Receipts,
+    in key: Slice[u8],
+    in kind: Str
+) -> bool {
     if !tape.audit_enabled || !tape.complete {
         return false;
     }
-    if tape.audit_records != wrapping_add(tape.audit_entries, 1)
+    if tape.audit_records != (tape.audit_entries +% 1)
         || tape.audit_json.len() > self::receipt_manifest::MAX_BYTES
     {
         tape.complete = false;
@@ -230,11 +250,15 @@ fn request(inout tape: Receipts, in key: Slice[u8], in kind: Str) -> bool {
     true
 }
 
-fn finish_request(inout tape: Receipts, ok: bool, refutes: bool) {
+fn finish_request(
+    inout tape.{audit_entries, audit_json, audit_proofs, complete}: Receipts,
+    ok: bool,
+    refutes: bool
+) {
     tape.audit_json.extend(in "}".as_bytes());
-    tape.audit_entries = wrapping_add(tape.audit_entries, 1);
+    tape.audit_entries = tape.audit_entries +% 1;
     if refutes && ok {
-        tape.audit_proofs = wrapping_add(tape.audit_proofs, 1);
+        tape.audit_proofs = tape.audit_proofs +% 1;
     }
     if !ok || tape.audit_json.len() > self::receipt_manifest::MAX_BYTES {
         tape.complete = false;
@@ -320,47 +344,47 @@ pub fn component_hint(source: Digest, logic: Digest, trust: Digest, budget: u64)
     )
 }
 
-pub fn bind_program(inout tape: Receipts, in ir: Slice[u8]) {
+pub fn bind_program(inout tape.{program}: Receipts, in ir: Slice[u8]) {
     tape.program.truncate(0);
     digest_bytes(blake3(in ir), inout tape.program);
 }
 
-pub fn bind_trusted_declaration(inout tape: Receipts, digest: Digest) {
+pub fn bind_trusted_declaration(inout tape.{trust, enabled}: Receipts, digest: Digest) {
     if tape.enabled {
         digest_bytes(digest, inout tape.trust);
     }
 }
 
-fn record(inout tape: Receipts, in digest: Slice[u8]) -> Option[Record] {
+fn record(inout tape.{pos, input}: Receipts, in digest: Slice[u8]) -> Option[Record] {
     let start = tape.pos;
-    let tag_at = wrapping_add(start, DIGEST_BYTES);
-    let size_at = wrapping_add(tag_at, 1);
-    let payload = wrapping_add(start, HEADER_BYTES);
+    let tag_at = start +% DIGEST_BYTES;
+    let size_at = tag_at +% 1;
+    let payload = start +% HEADER_BYTES;
     let size = tape.input.as_slice().try_read_u64_le(size_at)?;
     let end = self::receipt_bounds::checked_payload_end(tape.input.len(), payload, size)?;
     tape.pos = end;
     for i in 0..DIGEST_BYTES {
-        if tape.input.try_get(wrapping_add(start, i)) != digest.try_get(i) {
+        if tape.input.try_get(start +% i) != digest.try_get(i) {
             return Option::None;
         }
     }
     let tag = tape.input.try_get(tag_at).unwrap_or(0);
-    Option::Some(Record { tag: tag, start: start, payload: payload, end: end })
+    Option::Some(Record { tag, start, payload, end })
 }
 
 fn remaining_output(in tape: Receipts) -> u64 {
     if tape.output.len() > tape.output_limit {
         0
     } else {
-        wrapping_sub(tape.output_limit, tape.output.len())
+        tape.output_limit -% tape.output.len()
     }
 }
 
 fn record_hit(inout tape: Receipts, entry: Record) {
-    tape.hits = wrapping_add(tape.hits, 1);
-    if tape.complete && wrapping_sub(entry.end, entry.start) <= remaining_output(in tape) {
+    tape.hits = tape.hits +% 1;
+    if tape.complete && (entry.end -% entry.start) <= remaining_output(in tape) {
         if tape.audit_enabled {
-            tape.audit_records = wrapping_add(tape.audit_records, 1);
+            tape.audit_records = tape.audit_records +% 1;
         }
         for i in entry.start..entry.end {
             let byte = tape.input.try_get(i).unwrap_or(0);
@@ -372,10 +396,10 @@ fn record_hit(inout tape: Receipts, entry: Record) {
 }
 
 fn store_record(inout tape: Receipts, in token: Slice[u8], tag: u8, in data: Slice[u8]) {
-    let size = wrapping_add(HEADER_BYTES, data.len());
+    let size = HEADER_BYTES +% data.len();
     if tape.complete && size <= remaining_output(in tape) {
         if tape.audit_enabled {
-            tape.audit_records = wrapping_add(tape.audit_records, 1);
+            tape.audit_records = tape.audit_records +% 1;
         }
         tape.output.extend(in token);
         tape.output.push(tag);
@@ -468,7 +492,7 @@ fn resolve_boolean(
     }
     let mut config = ChunkSeq::new[u8]();
     word(inout config, budget);
-    let component = tape.source.len() != 0;
+    let component = !tape.source.is_empty();
     if component {
         config.extend(in COMPONENT_FORMAT.as_bytes());
         config.extend(in tape.source.as_slice());
@@ -657,14 +681,14 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
     status
 }
 
-fn words(inout data: ChunkSeq[u8], in values: ChunkSeq[u64]) {
+fn words(inout data: ChunkSeq[u8], in values: Slice[u64]) {
     word(inout data, values.len());
     for value in values {
         word(inout data, value);
     }
 }
 
-fn signed_words(inout data: ChunkSeq[u8], in values: ChunkSeq[i64]) {
+fn signed_words(inout data: ChunkSeq[u8], in values: Slice[i64]) {
     word(inout data, values.len());
     for value in values {
         word(inout data, wrapping_u64(value));
@@ -681,17 +705,17 @@ fn mixed_digest(
     let mut formula = ChunkSeq::new[u8]();
     word(inout formula, vc.len());
     formula.extend(in vc);
-    words(inout formula, in query.literals);
-    words(inout formula, in query.offsets);
-    words(inout formula, in query.kinds);
-    words(inout formula, in query.terms.symbols);
-    words(inout formula, in query.terms.offsets);
-    words(inout formula, in query.terms.children);
-    words(inout formula, in query.terms.atom_left);
-    words(inout formula, in query.terms.atom_right);
+    words(inout formula, in query.literals.as_slice());
+    words(inout formula, in query.offsets.as_slice());
+    words(inout formula, in query.kinds.as_slice());
+    words(inout formula, in query.terms.symbols.as_slice());
+    words(inout formula, in query.terms.offsets.as_slice());
+    words(inout formula, in query.terms.children.as_slice());
+    words(inout formula, in query.terms.atom_left.as_slice());
+    words(inout formula, in query.terms.atom_right.as_slice());
     word(inout formula, query.atoms.columns);
-    signed_words(inout formula, in query.atoms.coefficients);
-    signed_words(inout formula, in query.atoms.bounds);
+    signed_words(inout formula, in query.atoms.coefficients.as_slice());
+    signed_words(inout formula, in query.atoms.bounds.as_slice());
     word(inout formula, query.term_columns.len());
     for column in query.term_columns {
         match column {
@@ -823,7 +847,19 @@ fn integer_hit(
     )
 }
 
-fn audit_mixed(inout tape: Receipts, in key: Slice[u8], in original: MixedQuery, derived: bool) {
+fn audit_mixed(
+    inout tape.{
+        audit_enabled,
+        audit_entries,
+        audit_json,
+        audit_proofs,
+        audit_records,
+        complete
+    }: Receipts,
+    in key: Slice[u8],
+    in original: MixedQuery,
+    derived: bool
+) {
     if request(inout tape, in key, in "mixed") {
         let ok = self::receipt_manifest_mixed::emit(inout tape.audit_json, in original, derived);
         finish_request(inout tape, ok, true);
@@ -831,7 +867,14 @@ fn audit_mixed(inout tape: Receipts, in key: Slice[u8], in original: MixedQuery,
 }
 
 fn audit_integer(
-    inout tape: Receipts,
+    inout tape.{
+        audit_enabled,
+        audit_entries,
+        audit_json,
+        audit_proofs,
+        audit_records,
+        complete
+    }: Receipts,
     in key: Slice[u8],
     columns: u64,
     in coeffs: ChunkSeq[Int],
@@ -844,7 +887,14 @@ fn audit_integer(
 }
 
 fn audit_datatype(
-    inout tape: Receipts,
+    inout tape.{
+        audit_enabled,
+        audit_entries,
+        audit_json,
+        audit_proofs,
+        audit_records,
+        complete
+    }: Receipts,
     in key: Slice[u8],
     in literals: ChunkSeq[u64],
     in offsets: ChunkSeq[u64],
@@ -959,7 +1009,7 @@ fn integer_token(
     budget: u64,
     in tape: Receipts
 ) -> Option[ChunkSeq[u8]] {
-    if vc.len() > wrapping_sub(MAX_RECEIPT_BYTES, wrapping_mul(WORD_BYTES, 2)) {
+    if vc.len() > (MAX_RECEIPT_BYTES -% (WORD_BYTES *% 2)) {
         return Option::None;
     }
     let mut formula = ChunkSeq::new[u8]();
@@ -994,7 +1044,7 @@ fn store_integer(
     if !tape.enabled || !tape.complete {
         return;
     }
-    let rounded = divisors.len() != 0;
+    let rounded = !divisors.is_empty();
     let mut data = ChunkSeq::new[u8]();
     if !write_values(inout data, in weights)
         || (rounded && !write_values(inout data, in divisors))
@@ -1166,14 +1216,14 @@ fn datatype_token(
     let mut formula = ChunkSeq::new[u8]();
     word(inout formula, vc.len());
     formula.extend(in vc);
-    words(inout formula, in literals);
-    words(inout formula, in offsets);
-    words(inout formula, in a.terms.symbols);
-    words(inout formula, in a.terms.offsets);
-    words(inout formula, in a.terms.children);
-    words(inout formula, in a.terms.atom_left);
-    words(inout formula, in a.terms.atom_right);
-    words(inout formula, in a.sorts);
+    words(inout formula, in literals.as_slice());
+    words(inout formula, in offsets.as_slice());
+    words(inout formula, in a.terms.symbols.as_slice());
+    words(inout formula, in a.terms.offsets.as_slice());
+    words(inout formula, in a.terms.children.as_slice());
+    words(inout formula, in a.terms.atom_left.as_slice());
+    words(inout formula, in a.terms.atom_right.as_slice());
+    words(inout formula, in a.sorts.as_slice());
     word(inout formula, a.constructors.len());
     for flag in a.constructors {
         formula.push(if flag { 1 } else { 0 });

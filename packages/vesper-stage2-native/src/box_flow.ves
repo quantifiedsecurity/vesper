@@ -36,6 +36,8 @@ impl Owners {
 }
 
 struct Flow {
+    pattern_stack: ChunkSeq[u64],
+    bindings: ChunkSeq[u32],
     values: ChunkSeq[u64],
     types: ChunkSeq[u32],
     locals: ChunkSeq[u32],
@@ -57,7 +59,7 @@ impl Flow {
         0
     }
 
-    fn local_slot(inout self, name: u32) -> u64 {
+    fn local_slot(inout self.{locals}, name: u32) -> u64 {
         for i in 0..self.locals.len() {
             if self.locals.try_get(i) == Option::Some(name) {
                 return block_bit(i);
@@ -71,7 +73,7 @@ impl Flow {
         bit
     }
 
-    fn move_value(in self, id: u64, inout state: Owners) -> bool {
+    fn move_value(in self, id: u64, inout state.{values}: Owners) -> bool {
         let bit = self.slot(id);
         if bit == 0 {
             return true;
@@ -83,7 +85,7 @@ impl Flow {
         true
     }
 
-    fn bind_local(inout self, name: u32, inout state: Owners) -> bool {
+    fn bind_local(inout self.{locals}, name: u32, inout state.{locals}: Owners) -> bool {
         let bit = self.local_slot(name);
         if bit == 0 || (state.locals & bit) != 0 {
             return false;
@@ -92,7 +94,7 @@ impl Flow {
         true
     }
 
-    fn define(in self, id: u64, inout state: Owners) -> bool {
+    fn define(in self, id: u64, inout state.{values}: Owners) -> bool {
         let bit = self.slot(id);
         if (state.values & bit) != 0 {
             return false;
@@ -101,7 +103,7 @@ impl Flow {
         true
     }
 
-    fn merge(inout self, block: u64, state: Owners) -> bool {
+    fn merge(inout self.{entries, pending}, block: u64, state: Owners) -> bool {
         match self.entries.try_get(block) {
             Option::Some(Option::Some(before)) =>
                 before.locals == state.locals && before.values == state.values,
@@ -166,12 +168,12 @@ fn bind_value(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -
             _ => false,
         };
     }
-    let mut binds = ChunkSeq::new[u32]();
-    if variant_owned_bindings(in low, ty, start, end, inout binds).is_none() {
+    flow.bindings.clear();
+    if variant_owned_bindings(in low, ty, start, end, inout flow.bindings).is_none() {
         return false;
     }
-    for i in 0..binds.len() {
-        if let Option::Some(name) = binds.try_get(i) {
+    for i in 0..flow.bindings.len() {
+        if let Option::Some(name) = flow.bindings.try_get(i) {
             if !flow.bind_local(name, inout state) {
                 return false;
             }
@@ -286,7 +288,7 @@ fn variant_mask(count: u64) -> u64 {
     if count == QWORD_BITS {
         ~0
     } else {
-        wrapping_sub(block_bit(count), 1)
+        block_bit(count) -% 1
     }
 }
 
@@ -311,7 +313,7 @@ fn match_edges(in low: L, b: BlockRow, inout flow: Flow, state: Owners) -> bool 
     }
     let mut seen: u64 = 0;
     for i in 0..count {
-        let row = match_arm(in low, at, end, owned && !is_box);
+        let row = match_arm(inout flow.pattern_stack, in low, at, end, owned && !is_box);
         if row.target == NO_VALUE {
             return false;
         }
@@ -320,8 +322,14 @@ fn match_edges(in low: L, b: BlockRow, inout flow: Flow, state: Owners) -> bool 
                 return false;
             }
         } else if owned {
-            let mut names = ChunkSeq::new[u32]();
-            let ordinal = match variant_owned_bindings(in low, ty, at, row.target, inout names) {
+            flow.bindings.clear();
+            let ordinal = match variant_owned_bindings(
+                in low,
+                ty,
+                at,
+                row.target,
+                inout flow.bindings
+            ) {
                 Option::Some(ordinal) => ordinal,
                 Option::None => return false,
             };
@@ -369,8 +377,10 @@ fn edges(in low: L, row: FnRow, b: BlockRow, inout flow: Flow, inout state: Owne
 /// `types` is indexed by the function's Place IR value IDs from its header.
 fn exact_box_flow(in low: L, f: FnR, row: FnRow, sink types: ChunkSeq[u32]) -> bool {
     let mut flow = Flow {
+        pattern_stack: ChunkSeq::new[u64](),
+        bindings: ChunkSeq::new[u32](),
         values: ChunkSeq::with_capacity[u64](types.len()),
-        types: types,
+        types,
         locals: ChunkSeq::new[u32](),
         entries: ChunkSeq::with_capacity[Option[Owners]](row.bc),
         pending: ChunkSeq::new[u64](),
@@ -447,12 +457,12 @@ pub fn box_function_supported(in low: L, f: FnR, row: FnRow) -> bool {
     let start = inc(count_at);
     let end = add(row.ha, row.hn);
     let count = low.program.op(count_at);
-    if start > end || count > wrapping_sub(end, start) / VALUE_TYPE_WORDS {
+    if start > end || count > (end -% start) / VALUE_TYPE_WORDS {
         return false;
     }
     let mut types = ChunkSeq::new[u32]();
     for j in 0..count {
-        let at = add(start, wrapping_mul(j, VALUE_TYPE_WORDS));
+        let at = add(start, j *% VALUE_TYPE_WORDS);
         let value = low.program.op(at);
         if value >= MAX_VALUE_ID
             || low.program.tag(at) != Tag::Value

@@ -261,6 +261,8 @@ struct Prover {
     wires: ChunkSeq[u64],
     kids: ChunkSeq[Val],
     labels: ChunkSeq[u32],
+    pending_kids: ChunkSeq[Val],
+    pending_labels: ChunkSeq[u32],
     fuel: u64,
     proofs: u64,
     declined: bool,
@@ -316,7 +318,7 @@ pub fn resolve(in a: Ast, ty: u32) -> u32 {
 }
 
 fn shape(kind: u64, width: u64) -> Shape {
-    Shape { kind: kind, width: width }
+    Shape { kind, width }
 }
 
 fn unknown_shape() -> Shape {
@@ -585,7 +587,7 @@ fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
         if budget == 0 {
             return false;
         }
-        budget = wrapping_sub(budget, 1);
+        budget = budget -% 1;
         let s = element_type(in a, ty, i);
         if s == none() {
             return false;
@@ -603,7 +605,7 @@ fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
         }
         let plain = base(in a, resolve(in a, s));
         if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
-            if !product_type(in a, plain, wrapping_add(depth, 1), inout budget) {
+            if !product_type(in a, plain, depth +% 1, inout budget) {
                 return false;
             }
         } else if !is_sum_element(in a, plain, depth) {
@@ -677,7 +679,7 @@ fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
                 in a,
                 element_type(in a, px, i),
                 element_type(in a, py, i),
-                wrapping_add(depth, 1)
+                depth +% 1
             )
         {
             return false;
@@ -1449,16 +1451,16 @@ fn pred_of(in a: Ast, written: u32) -> Pred {
     }
 }
 
-fn declined(inout p: Prover) {
+fn declined(inout p.{declined}: Prover) {
     p.declined = true;
 }
 
-fn spend(inout p: Prover) -> bool {
+fn spend(inout p.{declined, fuel}: Prover) -> bool {
     if p.fuel == 0 {
         p.declined = true;
         return false;
     }
-    p.fuel = wrapping_sub(p.fuel, 1);
+    p.fuel = p.fuel -% 1;
     true
 }
 
@@ -1468,21 +1470,21 @@ fn term_of(in p: Prover, v: Val) -> Option[Term] {
     }
     let mut bits = ChunkSeq::new[u64]();
     for i in 0..v.width {
-        bits.push(p.wires.try_get(wrapping_add(v.at, i))?);
+        bits.push(p.wires.try_get(v.at +% i)?);
     }
     Option::Some(term(v.kind, sink bits, truth(in p.ctx)))
 }
 
-fn intern(inout p: Prover, in t: Term) -> Val {
+fn intern(inout p.{wires}: Prover, in t: Term) -> Val {
     let at = p.wires.len();
     p.wires.extend(in t.bits.as_slice());
-    Val { kind: t.kind, width: t.bits.len(), at: at }
+    Val { kind: t.kind, width: t.bits.len(), at }
 }
 
-fn lookup(in locals: ChunkSeq[Local], name: u32) -> u64 {
+fn lookup(in locals: Slice[Local], name: u32) -> u64 {
     let mut i = locals.len();
     while i != 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if let Option::Some(l) = locals.try_get(i) {
             if l.name == name {
                 return i;
@@ -1492,7 +1494,7 @@ fn lookup(in locals: ChunkSeq[Local], name: u32) -> u64 {
     locals.len()
 }
 
-fn restore(inout target: ChunkSeq[Local], in saved: ChunkSeq[Local]) {
+fn restore(inout target: ChunkSeq[Local], in saved: Slice[Local]) {
     target.clear();
     for i in 0..saved.len() {
         if let Option::Some(l) = saved.try_get(i) {
@@ -1501,7 +1503,7 @@ fn restore(inout target: ChunkSeq[Local], in saved: ChunkSeq[Local]) {
     }
 }
 
-fn copy_locals(in source: ChunkSeq[Local]) -> ChunkSeq[Local] {
+fn copy_locals(in source: Slice[Local]) -> ChunkSeq[Local] {
     let mut copy = ChunkSeq::new[Local]();
     for i in 0..source.len() {
         if let Option::Some(l) = source.try_get(i) {
@@ -1513,7 +1515,7 @@ fn copy_locals(in source: ChunkSeq[Local]) -> ChunkSeq[Local] {
 
 // A literal becomes a word of the width that its other operand or its
 // declared type gives it. A literal that does not fit declines.
-fn fit(inout p: Prover, v: Val, want: Shape) -> Val {
+fn fit(inout p.{wires, ctx}: Prover, v: Val, want: Shape) -> Val {
     if v.kind != V_LITERAL {
         return v;
     }
@@ -1525,9 +1527,9 @@ fn fit(inout p: Prover, v: Val, want: Shape) -> Val {
     let mask = if want.width == DOUBLE_BITS {
         18446744073709551615
     } else {
-        wrapping_sub(wrapping_shl_u64(1, wrapping_u32(want.width)), 1)
+        wrapping_shl_u64(1, wrapping_u32(want.width)) -% 1
     };
-    let top = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(want.width, 1)));
+    let top = wrapping_shl_u64(1, wrapping_u32(want.width -% 1));
     let pattern = if want.kind == KIND_UNSIGNED {
         if negative || magnitude > mask {
             return unknown();
@@ -1537,7 +1539,7 @@ fn fit(inout p: Prover, v: Val, want: Shape) -> Val {
         if magnitude > top {
             return unknown();
         }
-        wrapping_sub(0, magnitude) & mask
+        (0 -% magnitude) & mask
     } else {
         if magnitude >= top {
             return unknown();
@@ -1550,7 +1552,7 @@ fn fit(inout p: Prover, v: Val, want: Shape) -> Val {
     }
 }
 
-fn fresh_val(inout p: Prover, s: Shape) -> Val {
+fn fresh_val(inout p.{ctx, wires}: Prover, s: Shape) -> Val {
     if !typed(s) {
         return unknown();
     }
@@ -1696,7 +1698,7 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64) -> Val {
 // Checked arithmetic is assumed defined on the path that continues. The paths
 // that abort are only dropped while no written parameter owes the caller a
 // postcondition, as Rust checks those before every fallible instruction.
-fn assume_defined(inout p: Prover, reach: u64, defined: u64) -> bool {
+fn assume_defined(inout p.{ctx, declined, dirty}: Prover, reach: u64, defined: u64) -> bool {
     if p.dirty && defined != truth(in p.ctx) {
         p.declined = true;
         return false;
@@ -2301,7 +2303,7 @@ fn step(
     if depth >= DEPTH_LIMIT || !spend(inout p) {
         return unknown();
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     let e = expr_at(in a, id);
     if let Option::Some(suffix) = fold_integer_suffix_kind(in a, id) {
         let s = spelled_shape(in a, suffix);
@@ -2327,7 +2329,7 @@ fn step(
         return fit(inout p, v, want);
     }
     if e.kind == EX_NAME {
-        let index = lookup(in fr.locals, e.a);
+        let index = lookup(in fr.locals.as_slice(), e.a);
         return match fr.locals.try_get(index) {
             Option::Some(l) => l.val,
             Option::None => absent_value(in a, inout p, e),
@@ -2382,8 +2384,8 @@ fn read_place(in a: Ast, in p: Prover, in fr: Frame, id: u32) -> Val {
     if root == none() {
         return unknown();
     }
-    match fr.locals.try_get(lookup(in fr.locals, root)) {
-        Option::Some(l) => project(in p, l.val, in steps),
+    match fr.locals.try_get(lookup(in fr.locals.as_slice(), root)) {
+        Option::Some(l) => project(in p, l.val, in steps.as_slice()),
         Option::None => unknown(),
     }
 }
@@ -2418,40 +2420,41 @@ fn struct_value(
         Option::None => return unknown(),
     };
     let count = list_len(in a, variant.fields);
-    if count == 0 || count > MAX_KIDS || list_len(in a, e.b) != wrapping_mul(count, FIELD_WORDS) {
+    if count == 0 || count > MAX_KIDS || list_len(in a, e.b) != (count *% FIELD_WORDS) {
         return unknown();
     }
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..count {
-        kids.push(unknown());
-        labels.push(field_at(in a, variant, i).name);
+        p.pending_kids.push(unknown());
+        p.pending_labels.push(field_at(in a, variant, i).name);
     }
     for j in 0..count {
         let name = list_at(in a, e.b, j *% FIELD_WORDS);
-        let init = list_at(in a, e.b, j *% FIELD_WORDS +% 1);
+        let init = list_at(in a, e.b, (j *% FIELD_WORDS) +% 1);
         let mut slot = count;
         for i in 0..count {
-            if labels.try_get(i) == Option::Some(name) {
+            if p.pending_labels.try_get(mark +% i) == Option::Some(name) {
                 slot = i;
             }
         }
-        if slot == count || kids.try_get(slot).unwrap_or(unit()).kind != V_UNKNOWN {
-            return unknown();
+        if slot == count
+            || p.pending_kids.try_get(mark +% slot).unwrap_or(unit()).kind != V_UNKNOWN
+        {
+            return abandon_product(inout p, mark);
         }
         let f = field_at(in a, variant, slot);
         let raw = evaluate(in a, inout p, inout fr, in entry, init, type_shape(in a, f.ty), depth);
         if p.declined {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
         let settled = settle(in a, inout p, raw, f.ty, 0);
         if settled.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
         // The field's predicate is the struct's invariant: prove it here.
         let pred = pred_of(in a, f.ty);
         if pred.state == PRED_BAD {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
         if pred.state == PRED_OK {
             let site = expr_at(in a, init);
@@ -2466,7 +2469,7 @@ fn struct_value(
                 site.start,
                 site.end
             ) {
-                return unknown();
+                return abandon_product(inout p, mark);
             }
         }
         if refined_option(in a, f.ty) {
@@ -2482,12 +2485,12 @@ fn struct_value(
                 site.start,
                 site.end
             ) {
-                return unknown();
+                return abandon_product(inout p, mark);
             }
         }
-        let _ = kids.try_set(slot, settled);
+        let _ = p.pending_kids.try_set(mark +% slot, settled);
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // A tuple or array literal. Its bare literals wait for the type that the
@@ -2508,17 +2511,16 @@ fn tuple_value(
         return unknown();
     }
     let pending = shape(V_LITERAL, 0);
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..count {
         let v = evaluate(in a, inout p, inout fr, in entry, list_at(in a, e.a, i), pending, depth);
         if p.declined {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(v);
-        labels.push(none());
+        p.pending_kids.push(v);
+        p.pending_labels.push(none());
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // One payload of a sum value: the placeholder of the variant not held stands
@@ -2602,23 +2604,16 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
     {
         return unknown();
     }
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..v.width {
-        let item = settle(
-            in a,
-            inout p,
-            kid(in p, v, i),
-            element_type(in a, ty, i),
-            wrapping_add(depth, 1)
-        );
+        let item = settle(in a, inout p, kid(in p, v, i), element_type(in a, ty, i), depth +% 1);
         if item.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(item);
-        labels.push(kept_label(in p, v, i, element_label(in a, ty, i)));
+        p.pending_kids.push(item);
+        p.pending_labels.push(kept_label(in p, v, i, element_label(in a, ty, i)));
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // The value `v` with the shape of `model`, which a place already holds.
@@ -2639,18 +2634,17 @@ fn settle_like(inout p: Prover, v: Val, model: Val) -> Val {
     if !absent && (v.kind != V_PRODUCT || v.width != model.width) {
         return unknown();
     }
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..model.width {
         let part = if absent { v } else { kid(in p, v, i) };
         let item = settle_like(inout p, part, kid(in p, model, i));
         if item.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(item);
-        labels.push(p.labels.try_get(wrapping_add(model.at, i)).unwrap_or(none()));
+        p.pending_kids.push(item);
+        p.pending_labels.push(p.labels.try_get(model.at +% i).unwrap_or(none()));
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // Every leaf has a machine type.
@@ -2666,7 +2660,7 @@ fn concrete_at(in p: Prover, v: Val, inout budget: u64) -> bool {
     if budget == 0 {
         return false;
     }
-    budget = wrapping_sub(budget, 1);
+    budget = budget -% 1;
     if v.kind == V_PRODUCT {
         for i in 0..v.width {
             if !concrete_at(in p, kid(in p, v, i), inout budget) {
@@ -2678,7 +2672,7 @@ fn concrete_at(in p: Prover, v: Val, inout budget: u64) -> bool {
     typed(shape_of(v))
 }
 
-fn term_of_bool(inout p: Prover, value: bool) -> Option[Val] {
+fn term_of_bool(inout p.{wires, ctx}: Prover, value: bool) -> Option[Val] {
     let t = boolean(in p.ctx, value);
     Option::Some(intern(inout p, in t))
 }
@@ -2803,7 +2797,7 @@ fn short_circuit(
         Option::None => return unknown(),
     };
     let outer = fr.reach;
-    let before_locals = copy_locals(in fr.locals);
+    let before_locals = copy_locals(in fr.locals.as_slice());
     fr.reach = match lit_and(inout p.ctx, outer, guard) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -2864,8 +2858,8 @@ fn assign_value(
     if root == none() {
         return unknown();
     }
-    let first = match fr.locals.try_get(lookup(in fr.locals, root)) {
-        Option::Some(l) => project(in p, l.val, in steps),
+    let first = match fr.locals.try_get(lookup(in fr.locals.as_slice(), root)) {
+        Option::Some(l) => project(in p, l.val, in steps.as_slice()),
         Option::None => return unknown(),
     };
     let s = shape_of(first);
@@ -2877,12 +2871,12 @@ fn assign_value(
         return unknown();
     }
     // The right side runs first, so the place is read after it.
-    let index = lookup(in fr.locals, root);
+    let index = lookup(in fr.locals.as_slice(), root);
     let local = match fr.locals.try_get(index) {
         Option::Some(l) => l,
         Option::None => return unknown(),
     };
-    let current = project(in p, local.val, in steps);
+    let current = project(in p, local.val, in steps.as_slice());
     if named(in a, e.a, in SET) {
         value = settle_like(inout p, value, current);
         if value.kind == V_UNKNOWN {
@@ -2937,10 +2931,10 @@ fn field_decl(in a: Ast, label: u32) -> FieldDecl {
     for i in 0..a.fields.len() {
         if let Option::Some(f) = a.fields.at(i) {
             if f.name == label {
-                count = wrapping_add(count, 1);
+                count = count +% 1;
                 declared = f.ty;
                 if refined_type(in a, f.ty) || refined_option(in a, f.ty) {
-                    refined = wrapping_add(refined, 1);
+                    refined = refined +% 1;
                 }
             }
         }
@@ -2970,7 +2964,7 @@ fn keeps_field_invariant(
     }
     // A predicate on a field that holds a struct (`{ v: P | v.n < 10 }`)
     // covers the fields below it: assigning one of them is not checked here.
-    let ancestors = wrapping_sub(steps.len(), 1);
+    let ancestors = steps.len() -% 1;
     for i in 0..ancestors {
         let step = steps.try_get(i).unwrap_or(Step { label: none(), index: 0 });
         if step.label == none() {
@@ -3025,15 +3019,15 @@ fn if_value(
         Option::None => return unknown(),
     };
     let outer = fr.reach;
-    let before_locals = copy_locals(in fr.locals);
+    let before_locals = copy_locals(in fr.locals.as_slice());
     fr.reach = match lit_and(inout p.ctx, outer, wire) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
     let yes = evaluate(in a, inout p, inout fr, in entry, e.b, want, depth);
     let reach_yes = fr.reach;
-    let locals_yes = copy_locals(in fr.locals);
-    restore(inout fr.locals, in before_locals);
+    let locals_yes = copy_locals(in fr.locals.as_slice());
+    restore(inout fr.locals, in before_locals.as_slice());
     fr.reach = match lit_and(inout p.ctx, outer, opposite(wire)) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -3108,23 +3102,33 @@ copy struct Step {
     index: u64
 }
 
-fn make_product(inout p: Prover, in kids: ChunkSeq[Val], in labels: ChunkSeq[u32]) -> Val {
-    if kids.len() == 0 || kids.len() > MAX_KIDS || p.kids.len() > MAX_STORE {
-        return unknown();
+// Nested evaluations own the suffix of both stacks starting at mark.
+// A failed evaluation must discard its suffix before a caller can resume.
+fn abandon_product(inout p.{pending_kids, pending_labels}: Prover, mark: u64) -> Val {
+    p.pending_kids.truncate(mark);
+    p.pending_labels.truncate(mark);
+    unknown()
+}
+
+fn make_product(inout p.{kids, labels, pending_kids, pending_labels}: Prover, mark: u64) -> Val {
+    let end = p.pending_kids.len();
+    let width = end -% mark;
+    if width == 0 || width > MAX_KIDS || p.kids.len() > MAX_STORE {
+        return abandon_product(inout p, mark);
     }
     let at = p.kids.len();
-    for i in 0..kids.len() {
-        p.kids.push(kids.try_get(i).unwrap_or(unknown()));
-        p.labels.push(labels.try_get(i).unwrap_or(none()));
-    }
-    Val { kind: V_PRODUCT, width: kids.len(), at: at }
+    p.kids.extend(in p.pending_kids[mark..end]);
+    p.labels.extend(in p.pending_labels[mark..end]);
+    p.pending_kids.truncate(mark);
+    p.pending_labels.truncate(mark);
+    Val { kind: V_PRODUCT, width, at }
 }
 
 fn kid(in p: Prover, v: Val, index: u64) -> Val {
     if v.kind != V_PRODUCT || index >= v.width {
         return unknown();
     }
-    p.kids.try_get(wrapping_add(v.at, index)).unwrap_or(unknown())
+    p.kids.try_get(v.at +% index).unwrap_or(unknown())
 }
 
 fn kid_index(in p: Prover, v: Val, step: Step) -> u64 {
@@ -3139,14 +3143,14 @@ fn kid_index(in p: Prover, v: Val, step: Step) -> u64 {
         return step.index;
     }
     for i in 0..v.width {
-        if p.labels.try_get(wrapping_add(v.at, i)) == Option::Some(step.label) {
+        if p.labels.try_get(v.at +% i) == Option::Some(step.label) {
             return i;
         }
     }
     MAX_STORE
 }
 
-fn project(in p: Prover, v: Val, in steps: ChunkSeq[Step]) -> Val {
+fn project(in p: Prover, v: Val, in steps: Slice[Step]) -> Val {
     let mut current = v;
     for i in 0..steps.len() {
         let step = steps.try_get(i).unwrap_or(Step { label: none(), index: 0 });
@@ -3167,17 +3171,17 @@ fn update(inout p: Prover, v: Val, in steps: ChunkSeq[Step], at: u64, new: Val) 
     if old.kind == V_UNKNOWN {
         return unknown();
     }
-    let renewed = update(inout p, old, in steps, wrapping_add(at, 1), new);
+    let renewed = update(inout p, old, in steps, at +% 1, new);
     if renewed.kind == V_UNKNOWN {
         return unknown();
     }
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..v.width {
-        kids.push(if i == index { renewed } else { kid(in p, v, i) });
-        labels.push(p.labels.try_get(wrapping_add(v.at, i)).unwrap_or(none()));
+        let child = if i == index { renewed } else { kid(in p, v, i) };
+        p.pending_kids.push(child);
+        p.pending_labels.push(p.labels.try_get(v.at +% i).unwrap_or(none()));
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // An `Atomic` cell: its one element is the content a load would read.
@@ -3359,17 +3363,16 @@ fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
         return unknown();
     }
     let count = element_count(in a, ty);
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..count {
-        let item = fresh_typed(in a, inout p, element_type(in a, ty, i), wrapping_add(depth, 1));
+        let item = fresh_typed(in a, inout p, element_type(in a, ty, i), depth +% 1);
         if item.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(item);
-        labels.push(element_label(in a, ty, i));
+        p.pending_kids.push(item);
+        p.pending_labels.push(element_label(in a, ty, i));
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 fn compatible(v: Val, s: Shape) -> bool {
@@ -3434,26 +3437,25 @@ fn merge_val(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
     if yes.width != no.width {
         return unknown();
     }
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..yes.width {
         let left = kid(in p, yes, i);
         let right = kid(in p, no, i);
         let merged = merge_val(inout p, guard, left, right);
         if merged.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(merged);
-        labels.push(joined_label(in p, yes, no, i));
+        p.pending_kids.push(merged);
+        p.pending_labels.push(joined_label(in p, yes, no, i));
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 fn env_value(in pred: Pred, value: Val, in old: ChunkSeq[Local], sym: u32) -> Val {
     if sym == pred.binder {
         return value;
     }
-    match old.try_get(lookup(in old, sym)) {
+    match old.try_get(lookup(in old.as_slice(), sym)) {
         Option::Some(l) => l.val,
         Option::None => unknown(),
     }
@@ -3474,7 +3476,7 @@ fn place_value(
     if root == none() {
         return unknown();
     }
-    read_content(in p, project(in p, env_value(in pred, value, in old, root), in steps))
+    read_content(in p, project(in p, env_value(in pred, value, in old, root), in steps.as_slice()))
 }
 
 fn place_shape(
@@ -3552,7 +3554,7 @@ fn encode(
     if nodes == 0 {
         return Option::None;
     }
-    nodes = wrapping_sub(nodes, 1);
+    nodes = nodes -% 1;
     let e = expr_at(in a, id);
     if let Option::Some(suffix) = fold_integer_suffix_kind(in a, id) {
         let s = spelled_shape(in a, suffix);
@@ -3657,7 +3659,7 @@ fn check(
         return false;
     }
     if !p.quiet {
-        p.proofs = wrapping_add(p.proofs, 1);
+        p.proofs = p.proofs +% 1;
     }
     let goal = match encode_pred(in a, inout p, in pred, value, in old) {
         Option::Some(t) => t,
@@ -4530,10 +4532,10 @@ fn loop_candidates(
 ) -> @vesper/sundance::refine::Candidates {
     let mut c = @vesper/sundance::refine::candidates();
     let index = n;
-    let low = wrapping_add(n, 1);
-    let high = wrapping_add(n, 2);
+    let low = n +% 1;
+    let high = n +% 2;
     for j in 0..n {
-        let entry_j = wrapping_add(wrapping_add(n, LOOP_FIXED_VARS), j);
+        let entry_j = (n +% LOOP_FIXED_VARS) +% j;
         @vesper/sundance::refine::add_shape(
             inout c,
             @vesper/sundance::refine::SHAPE_LE_VAR,
@@ -4897,7 +4899,7 @@ fn for_value(
     );
     let mut dbg_rounds: u64 = 0;
     while @vesper/sundance::refine::next_round(inout inf, in limits) {
-        dbg_rounds = wrapping_add(dbg_rounds, 1);
+        dbg_rounds = dbg_rounds +% 1;
         let ok = inference_round(
             in a,
             inout p,
@@ -5054,7 +5056,7 @@ fn call_modelled(
             if f.name == callee.a {
                 target = Option::Some(f);
                 at = i;
-                matches = wrapping_add(matches, 1);
+                matches = matches +% 1;
             }
         }
     }
@@ -5097,7 +5099,6 @@ fn call_modelled(
         return unknown();
     }
     let mut old = ChunkSeq::new[Local]();
-    let mut moved = ChunkSeq::new[bool]();
     for i in 0..count {
         let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
             Option::Some(v) => v,
@@ -5114,7 +5115,6 @@ fn call_modelled(
                 return unknown();
             }
             old.push(Local { name: pm.name, val: unit() });
-            moved.push(false);
             continue;
         }
         let s = type_shape(in a, before(in a, pm.ty));
@@ -5131,7 +5131,6 @@ fn call_modelled(
                 return unknown();
             }
             old.push(Local { name: pm.name, val: unknown() });
-            moved.push(true);
             continue;
         }
         let mut value = unknown();
@@ -5148,7 +5147,6 @@ fn call_modelled(
             return unknown();
         }
         old.push(Local { name: pm.name, val: value });
-        moved.push(pm.pass == TyPass::Inout);
     }
     // A later argument may have written a cell that an earlier one lends, so
     // each lent place is read again once every argument has run.
@@ -5200,20 +5198,20 @@ fn call_modelled(
         }
     }
     for i in 0..count {
-        if !moved.try_get(i).unwrap_or(false) {
-            continue;
-        }
         let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
+        if erased(in a, pm.ty) || (pm.pass != TyPass::Inout && pm.pass != TyPass::Out) {
+            continue;
+        }
         let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
         let mut steps = ChunkSeq::new[Step]();
         let root = place_root(in a, arg.expr, inout steps);
-        let index = lookup(in fr.locals, root);
+        let index = lookup(in fr.locals.as_slice(), root);
         let renewed = fresh_typed(in a, inout p, before(in a, pm.ty), 0);
         if renewed.kind == V_UNKNOWN
             || !assume_fields(in a, inout p, fr.reach, renewed, before(in a, pm.ty), 0)
@@ -6150,10 +6148,12 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         return unsupported;
     }
     let mut p = Prover {
-        ctx: ctx,
+        ctx,
         wires: ChunkSeq::new[u64](),
         kids: ChunkSeq::new[Val](),
         labels: ChunkSeq::new[u32](),
+        pending_kids: ChunkSeq::new[Val](),
+        pending_labels: ChunkSeq::new[u32](),
         fuel: WORK_LIMIT,
         proofs: 0,
         declined: false,
@@ -6560,7 +6560,7 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
         }
         match verify_function(in a, f, builtin_from, user_end) {
             Decision::ContractVerified => {
-                stepped = wrapping_add(stepped, 1);
+                stepped = stepped +% 1;
             },
             other => return other,
         }
@@ -6597,9 +6597,7 @@ fn unmodelled_destinations(in a: Ast, in injected: ChunkSeq[bool]) -> bool {
 // A function with a source contract named anywhere but at a call's callee.
 fn contracted_reference(in a: Ast) -> bool {
     let mut callee = ChunkSeq::new[bool]();
-    for i in 0..a.exprs.len() {
-        callee.push(false);
-    }
+    callee.resize(a.exprs.len(), false);
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
         if e.kind == EX_CALL {

@@ -34,10 +34,11 @@ theorem emitted_at [Monad m] [Vesper.Effect_Fail Vesper.Diag m]
     Vesper.at (m := m) cursor expected = pure (cursor.cur.kind == expected) := rfl
 
 /-- The emitted end-aware reader accepts the expected token or the EOF tag. -/
-theorem emitted_at_end [Monad m] [Vesper.Effect_Fail Vesper.Diag m]
-    [Vesper.Effect_Fail Vesper.ArithOverflow m] (cursor : Vesper.P) (expected : Int64) :
-    Vesper.at_end (m := m) cursor expected =
-      pure ((cursor.cur.kind == expected) || (cursor.cur.kind == 70)) := rfl
+theorem emitted_at_end (cursor : Vesper.P) (expected : Int64) :
+    Vesper.at_end cursor expected =
+      ((cursor.cur.kind == expected) || (cursor.cur.kind == 70)) := by
+  change (if cursor.cur.kind == expected then true else cursor.cur.kind == 70) = _
+  cases (cursor.cur.kind == expected) <;> rfl
 
 /-- The extracted cursor classifier recognizes exactly the ten lexer tags. -/
 theorem emitted_at_literal (kind : Int64) :

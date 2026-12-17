@@ -10,6 +10,7 @@
 // `delta` is where its own text starts, so its expression spans are looked
 // up where the checker recorded them.
 
+use @vesper/check-data::util::{push_u128_decimal};
 use @vesper/ast::{
     Ast, ExprNode, PatNode, StmtNode, ArgNode, ParamNode, FnNode, ImplNode, ItemNode, TypeNode,
     EffectsNode, EffectNode, Lit, list_len, list_at, expr_at, pat_at, lit_at
@@ -20,7 +21,7 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::json::{pack};
-use self::nav::{arg_at, conf_at, fn_at, impl_at, item_at, param_at, put_name, put_u, stmt_at, w};
+use self::nav::{arg_at, conf_at, fn_at, impl_at, item_at, param_at, put_name, stmt_at, w};
 use self::proof_types::{
     Syms, syms, ty_at, effects_at, effect_at, kind_of_type, is_infer, display, param_type
 };
@@ -93,15 +94,15 @@ struct Wt {
     by_sym: ChunkSeq[u32]
 }
 
-fn g32(in column: ChunkSeq[u32], i: u64) -> u32 {
+fn g32(in column: Slice[u32], i: u64) -> u32 {
     column.try_get(i).unwrap_or(NONE)
 }
 
-fn g64(in column: ChunkSeq[u64], i: u64) -> u64 {
+fn g64(in column: Slice[u64], i: u64) -> u64 {
     column.try_get(i).unwrap_or(0)
 }
 
-fn g8(in column: ChunkSeq[u8], i: u64) -> u8 {
+fn g8(in column: Slice[u8], i: u64) -> u8 {
     column.try_get(i).unwrap_or(0)
 }
 
@@ -128,25 +129,25 @@ fn sc_bind(inout scope: Sc, name: u32, var: u32) {
     }
     scope.sym.push(name);
     scope.var.push(var);
-    scope.frame.push(wrapping_u32(wrapping_sub(scope.frames, 1)));
+    scope.frame.push(wrapping_u32(scope.frames -% 1));
 }
 
-fn sc_push(inout scope: Sc) {
-    scope.frames = wrapping_add(scope.frames, 1);
+fn sc_push(inout scope.{frames}: Sc) {
+    scope.frames = scope.frames +% 1;
 }
 
 fn sc_pop(inout scope: Sc) {
-    let top = wrapping_u32(wrapping_sub(scope.frames, 1));
+    let top = wrapping_u32(scope.frames -% 1);
     loop {
         let len = scope.sym.len();
-        if len == 0 || g32(in scope.frame, wrapping_sub(len, 1)) != top {
+        if len == 0 || g32(in scope.frame.as_slice(), len -% 1) != top {
             break;
         }
         let popped_sym = scope.sym.pop();
         let popped_var = scope.var.pop();
         let popped_frame = scope.frame.pop();
     }
-    scope.frames = wrapping_sub(scope.frames, 1);
+    scope.frames = scope.frames -% 1;
 }
 
 // The innermost binding of `name`: var << 32 | frame, or NONE64.
@@ -156,10 +157,10 @@ fn sc_lookup(in scope: Sc, name: u32) -> u64 {
         if i == 0 {
             return 18446744073709551615;
         }
-        i = wrapping_sub(i, 1);
-        if g32(in scope.sym, i) == name {
-            return wrapping_shl_u64(widen_u64(g32(in scope.var, i)), 32)
-                | widen_u64(g32(in scope.frame, i));
+        i = i -% 1;
+        if g32(in scope.sym.as_slice(), i) == name {
+            return wrapping_shl_u64(widen_u64(g32(in scope.var.as_slice(), i)), 32)
+                | widen_u64(g32(in scope.frame.as_slice(), i));
         }
     }
 }
@@ -196,26 +197,32 @@ struct B {
     hash: bool
 }
 
-fn fail(inout builder: B) -> u32 {
+fn fail(inout builder.{failed}: B) -> u32 {
     builder.failed = true;
     NONE
 }
 
-fn fail_s(inout builder: B, in message: Str) -> u32 {
+fn fail_s(inout builder.{err, failed}: B, in message: Str) -> u32 {
     builder.err.clear();
     s(inout builder.err, in message);
     fail(inout builder)
 }
 
 // `unsupported(what)`.
-fn unsupported(inout builder: B, in what: Str) -> u32 {
+fn unsupported(inout builder.{err, failed}: B, in what: Str) -> u32 {
     builder.err.clear();
     s(inout builder.err, in what);
     s(inout builder.err, in " is outside the scalar model");
     fail(inout builder)
 }
 
-fn quoted(inout builder: B, in ast: Ast, in pre: Str, name: u32, in post: Str) -> u32 {
+fn quoted(
+    inout builder.{err, failed}: B,
+    in ast: Ast,
+    in pre: Str,
+    name: u32,
+    in post: Str
+) -> u32 {
     builder.err.clear();
     s(inout builder.err, in pre);
     put_name(inout builder.err, in ast, name);
@@ -224,18 +231,22 @@ fn quoted(inout builder: B, in ast: Ast, in pre: Str, name: u32, in post: Str) -
 }
 
 // The kind the checker gave expression `expr_id` (`Builder::kind_at`).
-fn kind_at(inout builder: B, in ast: Ast, in ctx: Ctx, in symbols: Syms, expr_id: u32) -> u8 {
+fn kind_at(
+    inout builder.{memo, delta}: B,
+    in ast: Ast,
+    in ctx: Ctx,
+    in symbols: Syms,
+    expr_id: u32
+) -> u8 {
     let node = expr_at(in ast, expr_id);
-    let ty = ctx.world.expr_type(
-        wrapping_sub(widen_u64(node.start), builder.delta),
-        wrapping_sub(widen_u64(node.end), builder.delta)
-    );
+    let ty = ctx.world
+        .expr_type(widen_u64(node.start) -% builder.delta, widen_u64(node.end) -% builder.delta);
     if ty == NONE {
         return K_NONE;
     }
-    let cached = g8(in builder.memo, widen_u64(ty));
+    let cached = g8(in builder.memo.as_slice(), widen_u64(ty));
     if cached != 0 {
-        return wrapping_sub(cached, 1);
+        return cached -% 1;
     }
     let ty_node = ctx.types.node(ty);
     let mut kind = K_NONE;
@@ -264,7 +275,7 @@ fn kind_at(inout builder: B, in ast: Ast, in ctx: Ctx, in symbols: Syms, expr_id
         }
         builder.memo.push(0);
     }
-    let ok = builder.memo.try_set(widen_u64(ty), wrapping_add(kind, 1));
+    let ok = builder.memo.try_set(widen_u64(ty), kind +% 1);
     kind
 }
 
@@ -279,21 +290,21 @@ struct Sig {
     body: u32
 }
 
-fn sig_fail(inout builder: B) -> Sig {
+fn sig_fail(inout builder.{failed}: B) -> Sig {
     builder.failed = true;
     Sig { ok: false, kinds: ChunkSeq::new[u8](), result: K_NONE, body: NONE }
 }
 
 fn signature(
-    inout builder: B,
+    inout builder.{err, failed}: B,
     in ast: Ast,
     in symbols: Syms,
     in fn_table: Wt,
     fn_index: u64
 ) -> Sig {
-    let node = g32(in fn_table.node, fn_index);
-    let owner_ty = g32(in fn_table.owner_ty, fn_index);
-    let owner_generics = g32(in fn_table.owner_generics, fn_index);
+    let node = g32(in fn_table.node.as_slice(), fn_index);
+    let owner_ty = g32(in fn_table.owner_ty.as_slice(), fn_index);
+    let owner_generics = g32(in fn_table.owner_generics.as_slice(), fn_index);
     if node == NONE {
         builder.err.clear();
         s(inout builder.err, in "?no tree");
@@ -302,7 +313,7 @@ fn signature(
     let fn_node = fn_at(in ast, node);
     let mut generics = list_len(in ast, fn_node.generics);
     if owner_ty != NONE {
-        generics = wrapping_add(generics, list_len(in ast, owner_generics));
+        generics = generics +% list_len(in ast, owner_generics);
     }
     if generics > 0 {
         let _ = fail_s(inout builder, in "generic functions have no scalar model");
@@ -386,11 +397,11 @@ fn signature(
         let _ = fail_s(inout builder, in "the function has no body");
         return sig_fail(inout builder);
     }
-    Sig { ok: true, kinds: kinds, result: result, body: fn_node.body }
+    Sig { ok: true, kinds, result, body: fn_node.body }
 }
 
-fn charge(inout builder: B) -> bool {
-    builder.nodes = wrapping_add(builder.nodes, 1);
+fn charge(inout builder.{err, failed, nodes}: B) -> bool {
+    builder.nodes = builder.nodes +% 1;
     if builder.nodes > MAX_NODES {
         let _ = fail_s(inout builder, in "the model exceeds the Lens node budget");
         return false;
@@ -399,7 +410,14 @@ fn charge(inout builder: B) -> bool {
 }
 
 // A new variable; a parameter keeps its sanitized name.
-fn var(inout builder: B, in ast: Ast, name: u32, kind: u8, param: bool) -> u32 {
+fn var(
+    inout builder
+        .{terms.pool, terms.var_kind, terms.var_name_at, terms.var_name_len, terms.var_param}: B,
+    in ast: Ast,
+    name: u32,
+    kind: u8,
+    param: bool
+) -> u32 {
     let name_at = builder.terms.pool.len();
     if param {
         let mut raw = ChunkSeq::new[u8]();
@@ -407,16 +425,16 @@ fn var(inout builder: B, in ast: Ast, name: u32, kind: u8, param: bool) -> u32 {
         sanitize(inout builder.terms.pool, in raw);
     }
     builder.terms.var_name_at.push(name_at);
-    builder.terms.var_name_len.push(wrapping_sub(builder.terms.pool.len(), name_at));
+    builder.terms.var_name_len.push(builder.terms.pool.len() -% name_at);
     builder.terms.var_kind.push(kind);
     builder.terms.var_param.push(if param { 1 } else { 0 });
-    wrapping_u32(wrapping_sub(builder.terms.var_kind.len(), 1))
+    wrapping_u32(builder.terms.var_kind.len() -% 1)
 }
 
 // `sanitize`: every char that is not ASCII alphanumeric becomes `_`.
 fn sanitize(inout r#out: ChunkSeq[u8], in raw: ChunkSeq[u8]) {
     for i in 0..raw.len() {
-        let c = g8(in raw, i);
+        let c = g8(in raw.as_slice(), i);
         if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
             r#out.push(c);
         } else if c < 128 || c >= 192 {
@@ -449,48 +467,20 @@ fn fits(kind: u8, neg: bool, hi: u64, lo: u64) -> bool {
     }
 }
 
-// A 128-bit magnitude in decimal.
-fn put_u128(inout r#out: ChunkSeq[u8], hi: u64, lo: u64) {
-    if hi == 0 {
-        put_u(inout r#out, lo);
-        return;
-    }
-    // Four 32-bit limbs, most significant first; divide by 10 repeatedly.
-    let mut l0 = wrapping_shr_u64(hi, 32);
-    let mut l1 = hi & 4294967295;
-    let mut l2 = wrapping_shr_u64(lo, 32);
-    let mut l3 = lo & 4294967295;
-    let mut digits = ChunkSeq::new[u8]();
-    loop {
-        if l0 == 0 && l1 == 0 && l2 == 0 && l3 == 0 {
-            break;
-        }
-        let mut carry: u64 = 0;
-        let x0 = wrapping_add(wrapping_shl_u64(carry, 32), l0);
-        l0 = x0 / 10;
-        carry = x0 % 10;
-        let x1 = wrapping_add(wrapping_shl_u64(carry, 32), l1);
-        l1 = x1 / 10;
-        carry = x1 % 10;
-        let x2 = wrapping_add(wrapping_shl_u64(carry, 32), l2);
-        l2 = x2 / 10;
-        carry = x2 % 10;
-        let x3 = wrapping_add(wrapping_shl_u64(carry, 32), l3);
-        l3 = x3 / 10;
-        carry = x3 % 10;
-        digits.push(wrapping_add(wrapping_u8(carry), 48));
-    }
-    let mut i = digits.len();
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = wrapping_sub(i, 1);
-        r#out.push(g8(in digits, i));
-    }
-}
-
-fn unit(inout builder: B) -> u32 {
+fn unit(
+    inout builder
+        .{
+            terms.a,
+            terms.b,
+            terms.c,
+            terms.flag,
+            terms.kind,
+            terms.mag,
+            terms.neg,
+            terms.op,
+            terms.term_kind
+        }: B
+) -> u32 {
     term(inout builder.terms, TM_UNIT, 0, 0, 0, K_UNIT, 0, 0)
 }
 
@@ -522,7 +512,7 @@ fn expr(
                 if literal.neg && (literal.hi != 0 || literal.bits != 0) {
                     builder.err.push(45);
                 }
-                put_u128(inout builder.err, literal.hi, literal.bits);
+                push_u128_decimal(inout builder.err, literal.hi, literal.bits);
                 s(inout builder.err, in " does not fit ");
                 s(inout builder.err, in kind_name(kind));
                 return fail(inout builder);
@@ -797,7 +787,7 @@ fn starts_with(in text: ChunkSeq[u8], in prefix: Str) -> bool {
     }
     for i in 0..expected.len() {
         let want = expected.try_get(i).unwrap_or(0);
-        if g8(in text, i) != want {
+        if g8(in text.as_slice(), i) != want {
             return false;
         }
     }
@@ -806,12 +796,12 @@ fn starts_with(in text: ChunkSeq[u8], in prefix: Str) -> bool {
 
 fn rest_is(in text: ChunkSeq[u8], from: u64, in rest: Str) -> bool {
     let expected = rest.as_bytes();
-    if wrapping_sub(text.len(), from) != expected.len() {
+    if (text.len() -% from) != expected.len() {
         return false;
     }
     for i in 0..expected.len() {
         let want = expected.try_get(i).unwrap_or(0);
-        if g8(in text, wrapping_add(from, i)) != want {
+        if g8(in text.as_slice(), from +% i) != want {
             return false;
         }
     }
@@ -904,7 +894,7 @@ fn operands(
     lhs_kind
 }
 
-fn op_outside(inout builder: B, in ast: Ast, op: u32, kind: u8) -> u32 {
+fn op_outside(inout builder.{err, failed}: B, in ast: Ast, op: u32, kind: u8) -> u32 {
     builder.err.clear();
     s(inout builder.err, in "'");
     put_name(inout builder.err, in ast, op);
@@ -1090,7 +1080,7 @@ fn block(
         }
         return unit(inout builder);
     }
-    let depth = wrapping_sub(scope.frames, 1);
+    let depth = scope.frames -% 1;
     let stmt = stmt_at(in ast, list_at(in ast, stmts, i));
     let mut name = NONE;
     let mut value = NONE;
@@ -1233,7 +1223,7 @@ fn block(
         in symbols,
         in fn_table,
         stmts,
-        wrapping_add(i, 1),
+        i +% 1,
         tail,
         want
     );
@@ -1244,11 +1234,11 @@ fn block(
 }
 
 fn var_is_param(in builder: B, var_id: u32) -> bool {
-    g8(in builder.terms.var_param, widen_u64(var_id)) != 0
+    g8(in builder.terms.var_param.as_slice(), widen_u64(var_id)) != 0
 }
 
 fn var_kind_of(in builder: B, var_id: u32) -> u8 {
-    g8(in builder.terms.var_kind, widen_u64(var_id))
+    g8(in builder.terms.var_kind.as_slice(), widen_u64(var_id))
 }
 
 fn inline(
@@ -1261,11 +1251,11 @@ fn inline(
     name: u32,
     args: u32
 ) -> u32 {
-    let fn_index = widen_u64(g32(in fn_table.by_sym, widen_u64(name)));
+    let fn_index = widen_u64(g32(in fn_table.by_sym.as_slice(), widen_u64(name)));
     let known = fn_index != widen_u64(NONE);
     if known {
         for i in 0..builder.stack.len() {
-            if widen_u64(g32(in builder.stack, i)) == fn_index {
+            if widen_u64(g32(in builder.stack.as_slice(), i)) == fn_index {
                 return quoted(
                     inout builder,
                     in ast,
@@ -1305,7 +1295,7 @@ fn inline(
     }
     let mut values = ChunkSeq::new[u32]();
     for i in 0..param_count {
-        let kind = g8(in sig.kinds, i);
+        let kind = g8(in sig.kinds.as_slice(), i);
         let arg = arg_at(in ast, list_at(in ast, args, i));
         let arg_value = expr(
             inout builder,
@@ -1332,18 +1322,18 @@ fn inline(
         values.push(arg_value);
     }
     // The callee sees only its parameters.
-    let callee = fn_at(in ast, g32(in fn_table.node, fn_index));
+    let callee = fn_at(in ast, g32(in fn_table.node.as_slice(), fn_index));
     let mut inner = sc_new();
     let mut vars = ChunkSeq::new[u32]();
     for i in 0..param_count {
         let param = param_at(in ast, list_at(in ast, callee.params, i));
-        let var_id = var(inout builder, in ast, NONE, g8(in sig.kinds, i), false);
+        let var_id = var(inout builder, in ast, NONE, g8(in sig.kinds.as_slice(), i), false);
         sc_bind(inout inner, param.name, var_id);
         vars.push(var_id);
     }
     builder.stack.push(wrapping_u32(fn_index));
     let saved = builder.delta;
-    builder.delta = g64(in fn_table.delta, fn_index);
+    builder.delta = g64(in fn_table.delta.as_slice(), fn_index);
     let body = expr(
         inout builder,
         inout inner,
@@ -1365,12 +1355,12 @@ fn inline(
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         result = term(
             inout builder.terms,
             TM_LET,
-            g32(in vars, i),
-            g32(in values, i),
+            g32(in vars.as_slice(), i),
+            g32(in values.as_slice(), i),
             result,
             K_NONE,
             0,
@@ -1397,19 +1387,19 @@ fn model(
     builder.stack.push(wrapping_u32(fn_index));
     builder.err.clear();
     builder.failed = false;
-    builder.delta = g64(in fn_table.delta, fn_index);
+    builder.delta = g64(in fn_table.delta.as_slice(), fn_index);
     let sig = signature(inout builder, in ast, in symbols, in fn_table, fn_index);
     if !sig.ok {
         r#out.push(69);
         sb(inout r#out, in builder.err);
         return;
     }
-    let fn_node = fn_at(in ast, g32(in fn_table.node, fn_index));
+    let fn_node = fn_at(in ast, g32(in fn_table.node.as_slice(), fn_index));
     let mut scope = sc_new();
     let param_count = sig.kinds.len();
     for i in 0..param_count {
         let param = param_at(in ast, list_at(in ast, fn_node.params, i));
-        let var_id = var(inout builder, in ast, param.name, g8(in sig.kinds, i), true);
+        let var_id = var(inout builder, in ast, param.name, g8(in sig.kinds.as_slice(), i), true);
         sc_bind(inout scope, param.name, var_id);
     }
     let root = expr(
@@ -1449,7 +1439,7 @@ fn model(
     let mut key = ChunkSeq::new[u8]();
     digest_bytes(digest, inout key);
     for i in 0..key.len() {
-        let byte = g8(in key, i);
+        let byte = g8(in key.as_slice(), i);
         r#out.push(hex_digit(byte >> 4));
         r#out.push(hex_digit(byte & 15));
     }
@@ -1457,9 +1447,9 @@ fn model(
 
 fn hex_digit(nibble: u8) -> u8 {
     if nibble < 10 {
-        wrapping_add(nibble, 48)
+        nibble +% 48
     } else {
-        wrapping_add(nibble, 87)
+        nibble +% 87
     }
 }
 
@@ -1471,7 +1461,7 @@ copy struct Rd {
 
 fn word(in bytes: Slice[u8], inout reader: Rd) -> u64 {
     let value = bytes.try_read_u64_le(reader.pos).unwrap_or(0);
-    reader.pos = wrapping_add(reader.pos, 8);
+    reader.pos = reader.pos +% 8;
     value
 }
 
@@ -1522,17 +1512,17 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     // host, which hashes the renderings with the C BLAKE3 as
     // `@vesper-std/hash-sys` does in the hosted build.
     b_hash = word(in bytes, inout reader);
-    let text = match String::from_utf8(in bytes[reader.pos..wrapping_add(reader.pos, text_len)]) {
+    let text = match String::from_utf8(in bytes[reader.pos..(reader.pos +% text_len)]) {
         Option::Some(x) => x,
         Option::None => String::new(),
     };
-    let names_at = wrapping_add(reader.pos, text_len);
+    let names_at = reader.pos +% text_len;
     let lowered = lower_source(in text);
     let mut ast = lowered.ast;
     for i in 0..fn_count {
-        let name_at = wrapping_add(names_at, g64(in name_offsets, i));
+        let name_at = names_at +% g64(in name_offsets.as_slice(), i);
         let name = match String::from_utf8(
-            in bytes[name_at..wrapping_add(name_at, g64(in name_lens, i))]
+            in bytes[name_at..(name_at +% g64(in name_lens.as_slice(), i))]
         ) {
             Option::Some(x) => x,
             Option::None => String::new(),
@@ -1544,7 +1534,9 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         fn_table.by_sym.push(NONE);
     }
     for i in 0..fn_count {
-        let ok = fn_table.by_sym.try_set(widen_u64(g32(in fn_table.sym, i)), wrapping_u32(i));
+        let ok = fn_table
+            .by_sym
+            .try_set(widen_u64(g32(in fn_table.sym.as_slice(), i)), wrapping_u32(i));
     }
     // Every function tree: top-level functions and the methods of impls,
     // trait impls and models, each with its owner's self type and generics.
@@ -1552,7 +1544,7 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut fn_owner_tys = ChunkSeq::new[u32]();
     let mut fn_owner_generics = ChunkSeq::new[u32]();
     for i in 0..ast.m_items.len() {
-        let item = item_at(in ast, g32(in ast.m_items, i));
+        let item = item_at(in ast, g32(in ast.m_items.as_slice(), i));
         if item.kind == ITEM_FUNCTION {
             fn_nodes.push(item.node);
             fn_owner_tys.push(NONE);
@@ -1578,13 +1570,13 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         let mut owner_ty = NONE;
         let mut owner_generics = NONE;
         for j in 0..fn_nodes.len() {
-            let fn_node = fn_at(in ast, g32(in fn_nodes, j));
-            if widen_u64(fn_node.start) == g64(in fn_starts, i)
-                && widen_u64(fn_node.end) == g64(in fn_ends, i)
+            let fn_node = fn_at(in ast, g32(in fn_nodes.as_slice(), j));
+            if widen_u64(fn_node.start) == g64(in fn_starts.as_slice(), i)
+                && widen_u64(fn_node.end) == g64(in fn_ends.as_slice(), i)
             {
-                node = g32(in fn_nodes, j);
-                owner_ty = g32(in fn_owner_tys, j);
-                owner_generics = g32(in fn_owner_generics, j);
+                node = g32(in fn_nodes.as_slice(), j);
+                owner_ty = g32(in fn_owner_tys.as_slice(), j);
+                owner_generics = g32(in fn_owner_generics.as_slice(), j);
                 break;
             }
         }
@@ -1639,7 +1631,7 @@ fn all(
 ) {
     let mut count: u64 = 0;
     for i in 0..fn_count {
-        if g8(in fn_table.body, i) == 0 {
+        if g8(in fn_table.body.as_slice(), i) == 0 {
             continue;
         }
         if count >= MAX_MODELS {
@@ -1648,9 +1640,9 @@ fn all(
         if count > 0 {
             r#out.push(30);
         }
-        count = wrapping_add(count, 1);
-        let name_at = wrapping_add(names_at, g64(in name_offsets, i));
-        r#out.extend(in bytes[name_at..wrapping_add(name_at, g64(in name_lens, i))]);
+        count = count +% 1;
+        let name_at = names_at +% g64(in name_offsets.as_slice(), i);
+        r#out.extend(in bytes[name_at..(name_at +% g64(in name_lens.as_slice(), i))]);
         r#out.push(31);
         model(inout builder, inout r#out, in ast, in ctx, in symbols, in fn_table, i);
     }

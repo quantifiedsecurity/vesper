@@ -45,9 +45,9 @@ fn header_ok(in l: L, f: FnRow, entry: bool) -> bool {
         return false;
     }
     for i in 0..count {
-        let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
-        let pass = l.program.op(wrapping_add(at, PARAM_PASS_OFFSET));
-        if l.program.op(wrapping_add(at, PARAM_PROJECTIONS_OFFSET)) != 0 {
+        let at = (f.ha +% 1) +% (i *% PARAMETER_WORDS);
+        let pass = l.program.op(at +% PARAM_PASS_OFFSET);
+        if l.program.op(at +% PARAM_PROJECTIONS_OFFSET) != 0 {
             return false;
         }
         if pass == TyPass::Inout {
@@ -66,7 +66,7 @@ fn header_ok(in l: L, f: FnRow, entry: bool) -> bool {
 // A mutable whole-record argument can only be forwarded as the first
 // parameter of a checked helper. No recursive calls to the edit itself.
 fn changes(in l: L, inst: InstRow, entry: u32, in field: Slice[u8]) -> Option[u64] {
-    let count = l.program.op(wrapping_add(inst.a, 1));
+    let count = l.program.op(inst.a +% 1);
     let mut pushes = 0u64;
     if inst.op == Op::Call {
         let target = l.program.op(inst.a);
@@ -82,17 +82,17 @@ fn changes(in l: L, inst: InstRow, entry: u32, in field: Slice[u8]) -> Option[u6
         }
     }
     for i in 0..count {
-        let at = wrapping_add(wrapping_add(inst.a, ARG_HEADER), wrapping_mul(i, ARG_WORDS));
+        let at = (inst.a +% ARG_HEADER) +% (i *% ARG_WORDS);
         let pass = l.program.op(at);
         if pass == TyPass::In || pass == TyPass::Sink {
             continue;
         }
-        let root = l.program.op(wrapping_add(at, ROOT));
-        let path = l.program.op(wrapping_add(at, PATH));
+        let root = l.program.op(at +% ROOT);
+        let path = l.program.op(at +% PATH);
         if pass != TyPass::Inout || i != 0 || root == 0 || path >= l.program.path_count() {
             return Option::None;
         }
-        let base = wrapping_u32(wrapping_sub(root, 1));
+        let base = wrapping_u32(root -% 1);
         if l.ctx.names.has_prefix(base, in LOCAL.as_bytes()) {
             continue;
         }
@@ -131,8 +131,8 @@ fn changes(in l: L, inst: InstRow, entry: u32, in field: Slice[u8]) -> Option[u6
 // A frame clause need not occur in any expression in the body. Resolve
 // its subject against the checked record layout even for a zero delta.
 fn sequence_field(in l: L, f: FnRow, in field: Slice[u8]) -> bool {
-    let first = wrapping_add(f.ha, 1);
-    let ty = wrapping_u32(l.program.op(wrapping_add(first, PARAM_TYPE_OFFSET)));
+    let first = f.ha +% 1;
+    let ty = wrapping_u32(l.program.op(first +% PARAM_TYPE_OFFSET));
     let node = l.ctx.types.node(ty);
     let index = l.ctx.world.lookup(node.name);
     if node.kind != TyKind::Named || node.n != 0 || widen_u64(index) >= l.ctx.world.adts.len() {
@@ -154,43 +154,47 @@ fn sequence_field(in l: L, f: FnRow, in field: Slice[u8]) -> bool {
 // Store each incoming count plus one, reserving zero for unseen blocks.
 // A reachable block is enqueued once. A second, unequal input rules out
 // the simple invariant and makes this verifier decline.
-fn paths(in l: L, f: FnRow, in counts: ChunkSeq[u64]) -> Option[u64] {
+fn paths(in l: L, f: FnRow, in counts: Slice[u64]) -> Option[u64] {
     let mut incoming = ChunkSeq::new[u64]();
     incoming.resize(f.bc, 0);
     let stored = incoming.try_set(0, 1);
     let mut work = ChunkSeq::new[u64]();
-    work.push(0);
+    work.resize(f.bc, 0);
+    let mut tail = 1u64;
     let mut next = 0u64;
     let mut result: Option[u64] = Option::None;
-    while next < work.len() {
+    while next < tail {
         let j = work.try_get(next)?;
-        next = wrapping_add(next, 1);
-        let block = l.program.block(wrapping_add(f.b0, j));
-        let after = wrapping_add(incoming.try_get(j)?, counts.try_get(j)?);
+        next = next +% 1;
+        let block = l.program.block(f.b0 +% j);
+        let after = incoming.try_get(j)? +% counts.try_get(j)?;
         let mut returns = block.term == Term::Return;
         for k in 0..block.ic {
-            let inst = l.program.inst(wrapping_add(block.i0, k));
+            let inst = l.program.inst(block.i0 +% k);
             if inst.op == Op::Exit {
-                if wrapping_add(k, 1) != block.ic || block.term != Term::Unreachable {
+                if (k +% 1) != block.ic || block.term != Term::Unreachable {
                     return Option::None;
                 }
                 returns = true;
             }
         }
         if returns {
-            let delta = wrapping_sub(after, 1);
+            let delta = after -% 1;
             if result != Option::None && result != Option::Some(delta) {
                 return Option::None;
             }
             result = Option::Some(delta);
         }
-        for at in block.ta..wrapping_add(block.ta, block.tn) {
+        for at in block.ta..(block.ta +% block.tn) {
             if l.program.tag(at) == Tag::Block {
                 let target = l.program.op(at);
                 let prior = incoming.try_get(target)?;
                 if prior == 0 {
                     let set = incoming.try_set(target, after);
-                    work.push(target);
+                    if !work.try_set(tail, target) {
+                        return Option::None;
+                    }
+                    tail = tail +% 1;
                 } else if prior != after {
                     return Option::None;
                 }
@@ -210,18 +214,19 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
             return Option::None;
         }
         let mut counts = ChunkSeq::new[u64]();
+        counts.resize(f.bc, 0);
         for j in 0..f.bc {
-            let block = l.program.block(wrapping_add(f.b0, j));
+            let block = l.program.block(f.b0 +% j);
             let mut total = 0u64;
             for k in 0..block.ic {
-                let inst = l.program.inst(wrapping_add(block.i0, k));
+                let inst = l.program.inst(block.i0 +% k);
                 let op = inst.op;
                 if op == Op::Seq || op == Op::Call {
                     let delta = changes(in l, inst, entry, in field)?;
                     if delta != 0 && !main {
                         return Option::None;
                     }
-                    total = wrapping_add(total, delta);
+                    total = total +% delta;
                 } else if op == Op::Write {
                     let place = wrapping_u32(l.program.op(inst.a));
                     if !l.ctx.names.has_prefix(place, in LOCAL.as_bytes())
@@ -234,9 +239,9 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
                 } else if op == Op::Read {
                     let root = wrapping_u32(l.program.op(inst.a));
                     if l.ctx.names.spells(root, in RECEIVER.as_bytes()) {
-                        let pass = l.program.op(wrapping_add(inst.a, READ_PASS));
-                        let path = l.program.op(wrapping_add(inst.a, 1));
-                        if l.program.op(wrapping_add(inst.a, READ_PROJECTIONS)) != 0
+                        let pass = l.program.op(inst.a +% READ_PASS);
+                        let path = l.program.op(inst.a +% 1);
+                        if l.program.op(inst.a +% READ_PROJECTIONS) != 0
                             || (pass != TyPass::In
                                 && pass != TyPass::Inout
                                 && (l.program.path(path).n == 0
@@ -246,7 +251,7 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
                         }
                     }
                 } else if op == Op::Exit {
-                    if l.program.op(wrapping_add(inst.a, RETURN_OWNER)) != widen_u64(f.name) {
+                    if l.program.op(inst.a +% RETURN_OWNER) != widen_u64(f.name) {
                         return Option::None;
                     }
                 } else if op != Op::Const
@@ -263,7 +268,7 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
                     return Option::None;
                 }
             }
-            counts.push(total);
+            let _ = counts.try_set(j, total);
         }
         if main {
             if answer != Option::None {
@@ -279,7 +284,7 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
                     continue;
                 }
             }
-            answer = Option::Some(paths(in l, f, in counts)?);
+            answer = Option::Some(paths(in l, f, in counts.as_slice())?);
         }
     }
     answer
@@ -287,7 +292,7 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
 
 fn has_exit(in l: L, block: BlockRow) -> bool {
     for k in 0..block.ic {
-        if l.program.inst(wrapping_add(block.i0, k)).op == Op::Exit {
+        if l.program.inst(block.i0 +% k).op == Op::Exit {
             return true;
         }
     }
@@ -376,27 +381,26 @@ fn paired_counts(in l: L, in selected: Slice[u8]) -> Option[(u64, u64)] {
         {
             return Option::None;
         }
-        let mut roots = ChunkSeq::new[u64]();
+
         for k in 0..PAIR_PARAMS {
-            let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(k, PARAMETER_WORDS));
-            if l.program.op(wrapping_add(at, PARAM_PROJECTIONS_OFFSET)) != 0 {
+            let at = (f.ha +% 1) +% (k *% PARAMETER_WORDS);
+            if l.program.op(at +% PARAM_PROJECTIONS_OFFSET) != 0 {
                 return Option::None;
             }
-            roots.push(wrapping_add(l.program.op(at), 1));
         }
-        let left = roots.try_get(LEFT_OUTPUT)?;
-        let right = roots.try_get(RIGHT_OUTPUT)?;
+        let left = l.program.op((f.ha +% 1) +% (LEFT_OUTPUT *% PARAMETER_WORDS)) +% 1;
+        let right = l.program.op((f.ha +% 1) +% (RIGHT_OUTPUT *% PARAMETER_WORDS)) +% 1;
         if left == right {
             return Option::None;
         }
         for j in 0..f.bc {
-            let block = l.program.block(wrapping_add(f.b0, j));
+            let block = l.program.block(f.b0 +% j);
             let mut a = 0u64;
             let mut b = 0u64;
             let mut first = false;
             let mut second = false;
             for k in 0..block.ic {
-                let inst = l.program.inst(wrapping_add(block.i0, k));
+                let inst = l.program.inst(block.i0 +% k);
                 let op = inst.op;
                 if op == Op::Write {
                     let place = wrapping_u32(l.program.op(inst.a));
@@ -406,18 +410,15 @@ fn paired_counts(in l: L, in selected: Slice[u8]) -> Option[(u64, u64)] {
                         return Option::None;
                     }
                 } else if op == Op::Call || op == Op::Seq {
-                    let argc = l.program.op(wrapping_add(inst.a, 1));
+                    let argc = l.program.op(inst.a +% 1);
                     for arg in 0..argc {
-                        let at = wrapping_add(
-                            wrapping_add(inst.a, ARG_HEADER),
-                            wrapping_mul(arg, ARG_WORDS)
-                        );
+                        let at = (inst.a +% ARG_HEADER) +% (arg *% ARG_WORDS);
                         let pass = l.program.op(at);
                         if pass == TyPass::In || pass == TyPass::Sink {
                             continue;
                         }
-                        let root = l.program.op(wrapping_add(at, ROOT));
-                        let path = l.program.op(wrapping_add(at, PATH));
+                        let root = l.program.op(at +% ROOT);
+                        let path = l.program.op(at +% PATH);
                         if op != Op::Seq
                             || pass != TyPass::Inout
                             || arg != 0
@@ -446,9 +447,9 @@ fn paired_counts(in l: L, in selected: Slice[u8]) -> Option[(u64, u64)] {
                             && (j != 0 || (first && second))
                         {
                             if root == left {
-                                a = wrapping_add(a, 1);
+                                a = a +% 1;
                             } else {
-                                b = wrapping_add(b, 1);
+                                b = b +% 1;
                             }
                         } else {
                             return Option::None;
@@ -638,7 +639,7 @@ pub fn check(
     let mut decline = 0u64;
     let l = lowered_from_source(in executable.as_str(), inout decline)?;
     let offset = if @vesper-std/bytes::views::starts_with(in src[lo..hi], in RAW.as_bytes()) {
-        wrapping_add(lo, RAW.len())
+        lo +% RAW.len()
     } else {
         lo
     };
@@ -692,7 +693,7 @@ fn finish(
     let status = prove(pushes, expected, at_least, in src[start..end], budget, inout receipts)
         .unwrap_or(INVALID);
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());

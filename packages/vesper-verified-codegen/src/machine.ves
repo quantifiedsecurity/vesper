@@ -195,23 +195,23 @@ pub fn is_slot_reload_after(current: M, previous: M) -> bool {
 }
 
 fn m0(op: u8) -> M {
-    M { op: op, a: 0, b: 0, n: 0, n2: 0 }
+    M { op, a: 0, b: 0, n: 0, n2: 0 }
 }
 
 fn m1(op: u8, a: u8) -> M {
-    M { op: op, a: a, b: 0, n: 0, n2: 0 }
+    M { op, a, b: 0, n: 0, n2: 0 }
 }
 
 fn mn(op: u8, n: u64) -> M {
-    M { op: op, a: 0, b: 0, n: n, n2: 0 }
+    M { op, a: 0, b: 0, n, n2: 0 }
 }
 
 fn ld(r: u8, loc: u8, n: u64) -> M {
-    M { op: M_LD, a: r, b: loc, n: n, n2: 0 }
+    M { op: M_LD, a: r, b: loc, n, n2: 0 }
 }
 
 fn st(loc: u8, n: u64, r: u8) -> M {
-    M { op: M_ST, a: r, b: loc, n: n, n2: 0 }
+    M { op: M_ST, a: r, b: loc, n, n2: 0 }
 }
 
 fn imm(r: u8, w: u64) -> M {
@@ -236,7 +236,7 @@ fn narrow_mask(kind: u8) -> u64 {
 }
 
 // `ld r0 a; ld r1 b; <body>; st dst r0` (`binary`).
-fn binary(inout r#out: ChunkSeq[M], a: u64, b: u64, in body: ChunkSeq[M], dst: u64) {
+fn binary(inout r#out: ChunkSeq[M], a: u64, b: u64, in body: Slice[M], dst: u64) {
     r#out.push(ld(R0, L_SLOT, a));
     r#out.push(ld(R1, L_SLOT, b));
     for i in 0..body.len() {
@@ -288,7 +288,7 @@ pub fn select(in row: Lir, inout r#out: ChunkSeq[M]) {
             body.push(m0(M_TRAP_ZERO));
             body.push(m1(M_REM, s));
         }
-        binary(inout r#out, row.f2, row.f3, in body, row.f1);
+        binary(inout r#out, row.f2, row.f3, in body.as_slice(), row.f1);
     } else if t == LIR_WRAPPING {
         let mut body = ChunkSeq::new[M]();
         body.push(m1(M_WRAP, row.op));
@@ -297,11 +297,11 @@ pub fn select(in row: Lir, inout r#out: ChunkSeq[M]) {
             body.push(imm(R2, mask));
             body.push(m0(M_AND_R2));
         }
-        binary(inout r#out, row.f2, row.f3, in body, row.f1);
+        binary(inout r#out, row.f2, row.f3, in body.as_slice(), row.f1);
     } else if t == LIR_BITWISE {
         let mut body = ChunkSeq::new[M]();
         body.push(m1(M_BIT, row.op));
-        binary(inout r#out, row.f2, row.f3, in body, row.f1);
+        binary(inout r#out, row.f2, row.f3, in body.as_slice(), row.f1);
     } else if t == LIR_NEG {
         r#out.push(ld(R0, L_SLOT, row.f2));
         r#out.push(m1(M_NEG_CHK, sign(row.kind)));
@@ -313,11 +313,11 @@ pub fn select(in row: Lir, inout r#out: ChunkSeq[M]) {
     } else if t == LIR_COMPARE {
         let mut body = ChunkSeq::new[M]();
         body.push(M { op: M_CMP, a: row.op, b: sign(row.kind), n: 0, n2: 0 });
-        binary(inout r#out, row.f2, row.f3, in body, row.f1);
+        binary(inout r#out, row.f2, row.f3, in body.as_slice(), row.f1);
     } else if t == LIR_FARITH {
         let mut body = ChunkSeq::new[M]();
         body.push(m1(M_FOP, row.op));
-        binary(inout r#out, row.f2, row.f3, in body, row.f1);
+        binary(inout r#out, row.f2, row.f3, in body.as_slice(), row.f1);
     } else if t == LIR_FNEG {
         r#out.push(ld(R0, L_SLOT, row.f2));
         r#out.push(m0(M_FNEG));
@@ -325,7 +325,7 @@ pub fn select(in row: Lir, inout r#out: ChunkSeq[M]) {
     } else if t == LIR_FCOMPARE {
         let mut body = ChunkSeq::new[M]();
         body.push(m1(M_FCMP, row.op));
-        binary(inout r#out, row.f2, row.f3, in body, row.f1);
+        binary(inout r#out, row.f2, row.f3, in body.as_slice(), row.f1);
     } else if t == LIR_STORE_OUT {
         // `StoreOut { index, src }`
         r#out.push(ld(R0, L_SLOT, row.f2));
@@ -371,18 +371,78 @@ pub fn select(in row: Lir, inout r#out: ChunkSeq[M]) {
     }
 }
 
-fn put(inout r#out: ChunkSeq[u8], in s: Str) {
-    r#out.extend(in s.as_bytes());
+// Harness output is a byte count followed by little-endian words. The
+// scratch bytes hold a single formatted row or a validation diagnostic.
+pub struct PackedText {
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+    pending: u64,
+    shift: u32,
+    length: u64,
+}
+
+const BYTE_BITS: u32 = 8;
+const WORD_BITS: u32 = 64;
+
+pub fn packed_text() -> PackedText {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    PackedText { words, bytes: ChunkSeq::new[u8](), pending: 0, shift: 0, length: 0 }
+}
+
+impl PackedText {
+    pub fn push(inout self.{words, pending, shift, length}, byte: u8) {
+        self.pending = self.pending | wrapping_shl_u64(widen_u64(byte), self.shift);
+        self.shift = self.shift +% BYTE_BITS;
+        self.length = self.length +% 1;
+        if self.shift == WORD_BITS {
+            self.words.push(self.pending);
+            self.shift = 0;
+            self.pending = 0;
+        }
+    }
+
+    pub fn flush(inout self) {
+        for i in 0..self.bytes.len() {
+            let b = self.bytes.try_get(i).unwrap_or(0);
+            self.push(b);
+        }
+        self.bytes.clear();
+    }
+
+    fn decimal(inout self, v: u64) {
+        if v >= 10 {
+            self.decimal(v / 10);
+        }
+        self.push(wrapping_u8((v % 10) +% 48));
+    }
+}
+
+pub fn finish_text(sink text: PackedText) -> ChunkSeq[u64] {
+    let mut t = text;
+    t.flush();
+    if t.shift != 0 {
+        t.words.push(t.pending);
+    }
+    let _ = t.words.try_set(0, t.length);
+    t.words
+}
+
+fn put(inout r#out.{length, pending, shift, words}: PackedText, in s: Str) {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        r#out.push(bytes.try_get(i).unwrap_or(0));
+    }
 }
 
 pub fn put_decimal(inout r#out: ChunkSeq[u8], v: u64) {
     if v >= 10 {
         put_decimal(inout r#out, v / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(v % 10, 48)));
+    r#out.push(wrapping_u8((v % 10) +% 48));
 }
 
-fn put_kind(inout r#out: ChunkSeq[u8], k: u8) {
+fn put_kind(inout r#out.{length, pending, shift, words}: PackedText, k: u8) {
     if k == K_U8 {
         put(inout r#out, "u8");
     } else if k == K_U32 {
@@ -399,7 +459,7 @@ fn put_kind(inout r#out: ChunkSeq[u8], k: u8) {
 }
 
 // The name of an ArithOp, WrapOp or FloatOp.
-fn put_op(inout r#out: ChunkSeq[u8], op: u8) {
+fn put_op(inout r#out.{length, pending, shift, words}: PackedText, op: u8) {
     if op == OP_ADD {
         put(inout r#out, "add");
     } else if op == OP_SUB {
@@ -413,7 +473,7 @@ fn put_op(inout r#out: ChunkSeq[u8], op: u8) {
     }
 }
 
-fn put_bit(inout r#out: ChunkSeq[u8], op: u8) {
+fn put_bit(inout r#out.{length, pending, shift, words}: PackedText, op: u8) {
     if op == BIT_AND {
         put(inout r#out, "and");
     } else if op == BIT_OR {
@@ -423,7 +483,7 @@ fn put_bit(inout r#out: ChunkSeq[u8], op: u8) {
     }
 }
 
-fn put_cond(inout r#out: ChunkSeq[u8], c: u8) {
+fn put_cond(inout r#out.{length, pending, shift, words}: PackedText, c: u8) {
     if c == C_EQ {
         put(inout r#out, "eq");
     } else if c == C_NE {
@@ -439,7 +499,7 @@ fn put_cond(inout r#out: ChunkSeq[u8], c: u8) {
     }
 }
 
-fn put_sign(inout r#out: ChunkSeq[u8], s: u8) {
+fn put_sign(inout r#out.{length, pending, shift, words}: PackedText, s: u8) {
     if s == S_S {
         put(inout r#out, "s");
     } else {
@@ -447,7 +507,7 @@ fn put_sign(inout r#out: ChunkSeq[u8], s: u8) {
     }
 }
 
-fn put_trap(inout r#out: ChunkSeq[u8], k: u8) {
+fn put_trap(inout r#out.{length, pending, shift, words}: PackedText, k: u8) {
     if k == T_OVERFLOW {
         put(inout r#out, "ovf");
     } else if k == T_DIV0 {
@@ -459,12 +519,12 @@ fn put_trap(inout r#out: ChunkSeq[u8], k: u8) {
     }
 }
 
-fn put_reg(inout r#out: ChunkSeq[u8], r: u8) {
+fn put_reg(inout r#out.{length, pending, shift, words}: PackedText, r: u8) {
     r#out.push(114);
-    r#out.push(wrapping_add(r, 48));
+    r#out.push(r +% 48);
 }
 
-fn put_loc(inout r#out: ChunkSeq[u8], loc: u8, n: u64) {
+fn put_loc(inout r#out: PackedText, loc: u8, n: u64) {
     if loc == L_SLOT {
         r#out.push(115);
     } else if loc == L_OUT {
@@ -472,16 +532,16 @@ fn put_loc(inout r#out: ChunkSeq[u8], loc: u8, n: u64) {
     } else {
         r#out.push(105);
     }
-    put_decimal(inout r#out, n);
+    r#out.decimal(n);
 }
 
-fn put_label(inout r#out: ChunkSeq[u8], l: u64) {
+fn put_label(inout r#out: PackedText, l: u64) {
     r#out.push(76);
-    put_decimal(inout r#out, l);
+    r#out.decimal(l);
 }
 
 // `M`'s `Display`: the text lean/VerifiedCodegen.lean prints.
-pub fn put_m(inout r#out: ChunkSeq[u8], in m: M) {
+pub fn put_m(inout r#out: PackedText, in m: M) {
     let o = m.op;
     if o == M_LD {
         put(inout r#out, "ld ");
@@ -497,7 +557,7 @@ pub fn put_m(inout r#out: ChunkSeq[u8], in m: M) {
         put(inout r#out, "li ");
         put_reg(inout r#out, m.a);
         r#out.push(32);
-        put_decimal(inout r#out, m.n);
+        r#out.decimal(m.n);
     } else if o == M_ADD_CHK {
         put(inout r#out, "addchk ");
         put_sign(inout r#out, m.a);
@@ -544,10 +604,10 @@ pub fn put_m(inout r#out: ChunkSeq[u8], in m: M) {
         put_cond(inout r#out, m.a);
     } else if o == M_LDH {
         put(inout r#out, "ldh ");
-        put_decimal(inout r#out, m.n);
+        r#out.decimal(m.n);
     } else if o == M_STH {
         put(inout r#out, "sth ");
-        put_decimal(inout r#out, m.n);
+        r#out.decimal(m.n);
     } else if o == M_LABEL {
         put(inout r#out, "label ");
         put_label(inout r#out, m.n);
@@ -562,7 +622,7 @@ pub fn put_m(inout r#out: ChunkSeq[u8], in m: M) {
         put_label(inout r#out, m.n);
     } else if o == M_ENTER {
         put(inout r#out, "enter ");
-        put_decimal(inout r#out, m.n);
+        r#out.decimal(m.n);
     } else if o == M_LEAVE {
         put(inout r#out, "leave");
     } else if o == M_TRAP {
@@ -580,7 +640,7 @@ pub fn put_m(inout r#out: ChunkSeq[u8], in m: M) {
 }
 
 // The selected sequence of `row`, as `<m>; <m>; ...`.
-pub fn put_selected(inout r#out: ChunkSeq[u8], in row: Lir) {
+pub fn put_selected(inout r#out: PackedText, in row: Lir) {
     let mut ms = ChunkSeq::new[M]();
     select(in row, inout ms);
     for i in 0..ms.len() {
@@ -596,10 +656,10 @@ pub fn put_selected(inout r#out: ChunkSeq[u8], in row: Lir) {
 }
 
 fn row(tag: u8, op: u8, kind: u8, f1: u64, f2: u64, f3: u64) -> Lir {
-    Lir { tag: tag, op: op, kind: kind, f1: f1, f2: f2, f3: f3 }
+    Lir { tag, op, kind, f1, f2, f3 }
 }
 
-fn line(inout r#out: ChunkSeq[u8], in r: Lir) {
+fn line(inout r#out: PackedText, in r: Lir) {
     put(inout r#out, ": ");
     put_selected(inout r#out, in r);
     r#out.push(10);
@@ -608,7 +668,7 @@ fn line(inout r#out: ChunkSeq[u8], in r: Lir) {
 // `table_listing`: every row kind at fixed slots (`dst = 0`, `a = 1`,
 // `b = 2`), in the canonical order of `table_rows`, one
 // `<row>: <m>; <m>; ...` line each.
-pub fn table_listing(inout r#out: ChunkSeq[u8]) {
+pub fn table_listing(inout r#out: PackedText) {
     put(inout r#out, "const");
     line(inout r#out, in row(LIR_CONST, 0, 0, 0, 7, 0));
     put(inout r#out, "move");

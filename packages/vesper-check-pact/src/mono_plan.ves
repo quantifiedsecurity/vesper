@@ -14,7 +14,7 @@ use @vesper/check-data::world::{MonoIndex, mono_index_new};
 use self::decl::{Conf, Decls, Gen, Sig, TRef, TraitRow};
 use self::mono_check::{
     CxPool, MonoDiags, MonoTables, check_obligations, close_bounded, closed, diags_new, get_call_cx,
-    get_fn_cx, is_dyn_generic, push_diag, read_box_coercions, read_mono_tables
+    get_fn_cx, is_dyn_generic, push_diag, finish_diag, read_box_coercions, read_mono_tables
 };
 use self::resolve::{
     CxHeader, boxed_trait_name, conf_at, failure_msg, find_trait_idx, gen_at,
@@ -434,9 +434,10 @@ fn callee_evidence(
         let targ_start = w(u32_at(in mono.bnd_arg_start, bound_idx));
         let targ_count = w(u32_at(in mono.bnd_arg_count, bound_idx));
         let mut args = ChunkSeq::with_capacity[u32](targ_count);
+        args.resize(targ_count, 0);
         for ai in 0..targ_count {
             let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
-            args.push(substitute(inout sess.ctx.types, raw_arg, in callee_vars));
+            let _ = args.try_set(ai, substitute(inout sess.ctx.types, raw_arg, in callee_vars));
         }
         let (ok, evidence) = select_evidence(
             inout sess,
@@ -479,13 +480,17 @@ fn plan_instance(
     let gen_start = w(u32_at(in mono.fn_gen_start, origin_idx));
     let gen_count = w(u32_at(in mono.fn_gen_count, origin_idx));
     let mut types = ChunkSeq::new[u32]();
+    types.resize(gen_count, 0);
+    let mut type_count: u64 = 0;
     for gi in 0..gen_count {
         let gen_name = u32_at(in mono.gen_names, add(gen_start, gi));
         let arg_ty = vars.get(gen_name);
         if arg_ty != NONE32 {
-            types.push(arg_ty);
+            let _ = types.try_set(type_count, arg_ty);
+            type_count = type_count +% 1;
         }
     }
+    types.truncate(type_count);
     let cached = find_inst(in plan, n32(origin_idx), in types, in evidence);
     if cached != NONE32 {
         return cached;
@@ -499,14 +504,14 @@ fn plan_instance(
         }
     }
     if depth > MAX_MONO_DEPTH || plan.index.full(n32(origin_idx)) || !fits {
-        let mut msg = ChunkSeq::new[u8]();
-        put_str(inout msg, "instantiating '");
-        put_sym_bytes(in sess.ctx.names, origin_sym, inout msg);
+        let message_start = errors.msg_bytes.len();
+        put_str(inout errors.msg_bytes, "instantiating '");
+        put_sym_bytes(in sess.ctx.names, origin_sym, inout errors.msg_bytes);
         put_str(
-            inout msg,
+            inout errors.msg_bytes,
             "' recursively creates unboundedly many instances (polymorphic recursion); monomorphization stops after 64 nested instances or type arguments of 256 nodes"
         );
-        push_diag(inout errors, CODE_E0615, span_start, span_end, in msg);
+        finish_diag(inout errors, CODE_E0615, span_start, span_end, message_start);
         return origin_sym;
     }
     let mut name_bytes = ChunkSeq::new[u8]();
@@ -723,9 +728,7 @@ fn plan_dyn_coercions(
     let origin_cx = get_fn_cx(in pool, origin_idx);
     let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
     let mut taken = ChunkSeq::new[bool]();
-    for _ in 0..dyn_names.len() {
-        taken.push(false);
-    }
+    taken.resize(dyn_names.len(), false);
     // The parameters in generic-name order.
     for _ in 0..dyn_names.len() {
         let mut best = NONE64;
@@ -769,20 +772,20 @@ fn plan_dyn_coercions(
                 node.name
             );
             if source != tr {
-                let mut msg = ChunkSeq::new[u8]();
-                put_str(inout msg, "cannot pass `dyn ");
+                let message_start = errors.msg_bytes.len();
+                put_str(inout errors.msg_bytes, "cannot pass `dyn ");
                 if source == NONE32 {
-                    put_str(inout msg, "?");
+                    put_str(inout errors.msg_bytes, "?");
                 } else {
-                    put_sym_bytes(in sess.ctx.names, source, inout msg);
+                    put_sym_bytes(in sess.ctx.names, source, inout errors.msg_bytes);
                 }
-                put_str(inout msg, "` as `dyn ");
-                put_sym_bytes(in sess.ctx.names, tr, inout msg);
+                put_str(inout errors.msg_bytes, "` as `dyn ");
+                put_sym_bytes(in sess.ctx.names, tr, inout errors.msg_bytes);
                 put_str(
-                    inout msg,
+                    inout errors.msg_bytes,
                     "`: a forwarded object keeps its vtable, so the traits must be the same"
                 );
-                push_diag(inout errors, CODE_E0608, span_start, span_end, in msg);
+                finish_diag(inout errors, CODE_E0608, span_start, span_end, message_start);
             }
             continue;
         }
@@ -801,16 +804,16 @@ fn plan_dyn_coercions(
             // Lending a boxed object: it carries its own vtable, which fits
             // only the same instantiated trait.
             if source != tr {
-                let mut msg = ChunkSeq::new[u8]();
-                put_str(inout msg, "cannot pass ");
-                display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
-                put_str(inout msg, " as `dyn ");
-                put_sym_bytes(in sess.ctx.names, tr, inout msg);
+                let message_start = errors.msg_bytes.len();
+                put_str(inout errors.msg_bytes, "cannot pass ");
+                display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+                put_str(inout errors.msg_bytes, " as `dyn ");
+                put_sym_bytes(in sess.ctx.names, tr, inout errors.msg_bytes);
                 put_str(
-                    inout msg,
+                    inout errors.msg_bytes,
                     "`: a boxed object keeps its vtable, so the traits must be the same"
                 );
-                push_diag(inout errors, CODE_E0608, span_start, span_end, in msg);
+                finish_diag(inout errors, CODE_E0608, span_start, span_end, message_start);
             }
             continue;
         }
@@ -852,7 +855,15 @@ fn plan_dyn_coercions(
 }
 
 fn record_dyn_param(
-    inout plan: PlanState,
+    inout plan.{
+        dc_arg,
+        dc_callee,
+        dc_caller,
+        dc_generic,
+        dc_how,
+        dc_span_end,
+        dc_span_start
+    }: PlanState,
     caller: u32,
     span_start: u64,
     span_end: u64,
@@ -921,7 +932,7 @@ fn carries_function(in types: Types, in decls: Decls, ty: u32, depth: u64) -> bo
 // Whether a vtable slot of `trait_row`'s method `sig` for `ty` passes a
 // function value: its receiver or another parameter, or its result.
 fn slot_carries_function(
-    inout sess: PactSession,
+    inout sess.{ctx.names, ctx.types, decls}: PactSession,
     in sig: Sig,
     ty: u32,
     row: TraitRow,
@@ -984,16 +995,16 @@ fn plan_dyn_vtable(
         }
     }
     if open {
-        let mut msg = ChunkSeq::new[u8]();
-        put_str(inout msg, "cannot build the vtable of ");
-        display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
-        put_str(inout msg, " as `dyn ");
-        put_sym_bytes(in sess.ctx.names, tr, inout msg);
+        let message_start = errors.msg_bytes.len();
+        put_str(inout errors.msg_bytes, "cannot build the vtable of ");
+        display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+        put_str(inout errors.msg_bytes, " as `dyn ");
+        put_sym_bytes(in sess.ctx.names, tr, inout errors.msg_bytes);
         put_str(
-            inout msg,
+            inout errors.msg_bytes,
             "` here: the type is not known before instantiation; bound the type parameter by the trait so the function is monomorphized"
         );
-        push_diag(inout errors, CODE_E0633, span_start, span_end, in msg);
+        finish_diag(inout errors, CODE_E0633, span_start, span_end, message_start);
         return;
     }
     let tr_idx = find_trait_idx(in sess.decls, tr);
@@ -1002,8 +1013,9 @@ fn plan_dyn_vtable(
     }
     let mut args = ChunkSeq::new[u32]();
     if application != NONE32 {
+        args.resize(w(sess.ctx.types.node(application).n), 0);
         for i in 0..w(sess.ctx.types.node(application).n) {
-            args.push(sess.ctx.types.arg(application, i));
+            let _ = args.try_set(i, sess.ctx.types.arg(application, i));
         }
     }
     let (ok, conf_idx) = select_evidence(
@@ -1027,16 +1039,16 @@ fn plan_dyn_vtable(
     if existing != NONE32 {
         let i = w(existing);
         if u64_at(in plan.vt_conf, i) != conf_idx {
-            let mut msg = ChunkSeq::new[u8]();
-            put_str(inout msg, "cannot build a second vtable of ");
-            display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
-            put_str(inout msg, " as `dyn ");
-            put_sym_bytes(in sess.ctx.names, tr, inout msg);
+            let message_start = errors.msg_bytes.len();
+            put_str(inout errors.msg_bytes, "cannot build a second vtable of ");
+            display(in sess.ctx.types, in sess.ctx.names, ty, inout errors.msg_bytes);
+            put_str(inout errors.msg_bytes, " as `dyn ");
+            put_sym_bytes(in sess.ctx.names, tr, inout errors.msg_bytes);
             put_str(
-                inout msg,
+                inout errors.msg_bytes,
                 "` under another model: a program has one vtable per object type and type"
             );
-            push_diag(inout errors, CODE_E0633, span_start, span_end, in msg);
+            finish_diag(inout errors, CODE_E0633, span_start, span_end, message_start);
         }
         return;
     }
@@ -1073,16 +1085,16 @@ fn plan_dyn_vtable(
     plan.vt_slot_start.push(slot_start);
     plan.vt_slot_count.push(trait_row.method_count);
     if carries {
-        let mut msg = ChunkSeq::new[u8]();
-        put_str(inout msg, "cannot build the vtable of ");
-        display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
-        put_str(inout msg, " as `dyn ");
-        put_sym_bytes(in sess.ctx.names, tr, inout msg);
+        let message_start = plan.late.msg_bytes.len();
+        put_str(inout plan.late.msg_bytes, "cannot build the vtable of ");
+        display(in sess.ctx.types, in sess.ctx.names, ty, inout plan.late.msg_bytes);
+        put_str(inout plan.late.msg_bytes, " as `dyn ");
+        put_sym_bytes(in sess.ctx.names, tr, inout plan.late.msg_bytes);
         put_str(
-            inout msg,
+            inout plan.late.msg_bytes,
             "`: a method passes a function value (in `self` or another parameter or its result), which a vtable slot cannot carry yet"
         );
-        push_diag(inout plan.late, CODE_E0630, span_start, span_end, in msg);
+        finish_diag(inout plan.late, CODE_E0630, span_start, span_end, message_start);
     }
     plan.vt_trait.push(tr);
     plan.vt_application.push(application);
@@ -1109,6 +1121,10 @@ fn plan_body(
     let mut local_span_start = ChunkSeq::new[u64]();
     let mut local_span_end = ChunkSeq::new[u64]();
     let mut local_target = ChunkSeq::new[u32]();
+    local_span_start.resize(call_count, 0);
+    local_span_end.resize(call_count, 0);
+    local_target.resize(call_count, 0);
+    let mut rewrite_count: u64 = 0;
     for ci in 0..call_count {
         let call_idx = add(call_start, ci);
         let call_span_start = u64_at(in mono.call_span_start, call_idx);
@@ -1121,6 +1137,11 @@ fn plan_body(
         // The call's `dyn` parameters and the types it gives them.
         let mut dyn_names = ChunkSeq::new[u32]();
         let mut dyn_tys = ChunkSeq::new[u32]();
+        let mut dyn_count: u64 = 0;
+        if has_dyn {
+            dyn_names.resize(var_count, 0);
+            dyn_tys.resize(var_count, 0);
+        }
         for vi in 0..var_count {
             let var_idx = add(var_start, vi);
             let var_name = u32_at(in mono.call_var_name, var_idx);
@@ -1128,13 +1149,16 @@ fn plan_body(
             let subst_var_ty = substitute(inout sess.ctx.types, raw_var_ty, in origin_vars);
             let var_ty = default_type(inout sess.ctx.types, subst_var_ty);
             if has_dyn && is_dyn_generic(in sess.ctx.names, var_name) {
-                dyn_names.push(var_name);
-                dyn_tys.push(var_ty);
+                let _ = dyn_names.try_set(dyn_count, var_name);
+                let _ = dyn_tys.try_set(dyn_count, var_ty);
+                dyn_count = dyn_count +% 1;
                 continue;
             }
             vars.set(var_name, var_ty);
         }
         if has_dyn {
+            dyn_names.truncate(dyn_count);
+            dyn_tys.truncate(dyn_count);
             plan_dyn_coercions(
                 inout sess,
                 in mono,
@@ -1190,10 +1214,11 @@ fn plan_body(
             let trait_row = trait_at(in sess.decls, tr_idx);
             let infer_ty = sess.ctx.types.infer;
             let mut args = ChunkSeq::with_capacity[u32](w(trait_row.gen_count));
+            args.resize(w(trait_row.gen_count), 0);
             for gi in 0..w(trait_row.gen_count) {
                 let generic = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), gi));
                 let arg = vars.get(generic.name);
-                args.push(if arg != NONE32 { arg } else { infer_ty });
+                let _ = args.try_set(gi, if arg != NONE32 { arg } else { infer_ty });
             }
             let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
             let (ok, conf_idx) = select_evidence(
@@ -1233,9 +1258,10 @@ fn plan_body(
                 inout plan,
                 inout errors
             );
-            local_span_start.push(call_span_start);
-            local_span_end.push(call_span_end);
-            local_target.push(target);
+            let _ = local_span_start.try_set(rewrite_count, call_span_start);
+            let _ = local_span_end.try_set(rewrite_count, call_span_end);
+            let _ = local_target.try_set(rewrite_count, target);
+            rewrite_count = rewrite_count +% 1;
         } else if u8_at(in bounded, callee) != 0 {
             let mut any_open = false;
             for vi in 0..vars.vals.len() {
@@ -1245,11 +1271,17 @@ fn plan_body(
                 }
             }
             if any_open {
-                let mut msg = ChunkSeq::new[u8]();
-                put_str(inout msg, "cannot infer the type arguments of '");
-                put_sym_bytes(in sess.ctx.names, callee_sym, inout msg);
-                put_str(inout msg, "' here; annotate them");
-                push_diag(inout errors, CODE_E0607, call_span_start, call_span_end, in msg);
+                let message_start = errors.msg_bytes.len();
+                put_str(inout errors.msg_bytes, "cannot infer the type arguments of '");
+                put_sym_bytes(in sess.ctx.names, callee_sym, inout errors.msg_bytes);
+                put_str(inout errors.msg_bytes, "' here; annotate them");
+                finish_diag(
+                    inout errors,
+                    CODE_E0607,
+                    call_span_start,
+                    call_span_end,
+                    message_start
+                );
                 continue;
             }
             let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
@@ -1281,9 +1313,10 @@ fn plan_body(
                 inout plan,
                 inout errors
             );
-            local_span_start.push(call_span_start);
-            local_span_end.push(call_span_end);
-            local_target.push(target);
+            let _ = local_span_start.try_set(rewrite_count, call_span_start);
+            let _ = local_span_end.try_set(rewrite_count, call_span_end);
+            let _ = local_target.try_set(rewrite_count, target);
+            rewrite_count = rewrite_count +% 1;
         }
     }
     // The boxed-object coercions (`box_coercions_in`): each concrete value
@@ -1328,7 +1361,7 @@ fn plan_body(
             plan.bx_vtable.push(find_vtable(in sess, in plan, box_trait, box_ty, application));
         }
     }
-    for i in 0..local_span_start.len() {
+    for i in 0..rewrite_count {
         plan.rw_caller.push(caller_sym);
         plan.rw_span_start.push(u64_at(in local_span_start, i));
         plan.rw_span_end.push(u64_at(in local_span_end, i));
@@ -1350,15 +1383,16 @@ fn mono_plan_body(
     let mut mono = tables;
     let fn_count = mono.fn_names.len();
     let mut fn_has_dyn = ChunkSeq::with_capacity[u8](fn_count);
-    for _ in 0..fn_count {
-        fn_has_dyn.push(if reader.word(in bytes) != 0 { 1 } else { 0 });
+    fn_has_dyn.resize(fn_count, 0);
+    for i in 0..fn_count {
+        let _ = fn_has_dyn.try_set(i, if reader.word(in bytes) != 0 { 1 } else { 0 });
     }
     read_box_coercions(inout reader, in bytes, inout mono, in nmap, in tmap);
     let mut errors = diags_new();
     let bounded = close_bounded(in sess.ctx.types, in sess.ctx.names, in mono, inout errors);
     check_obligations(inout sess, in mono, in pool, inout errors);
     let mut plan = plan_state_new();
-    if errors.codes.len() == 0 {
+    if errors.codes.is_empty() {
         let empty_vars = vars_new();
         let empty_ev = ChunkSeq::new[u64]();
         for fi in 0..fn_count {
@@ -1527,16 +1561,16 @@ pub struct MonoPlan {
 fn copy_diag(in from: MonoDiags, i: u64, inout into: MonoDiags) {
     let start = w(u32_at(in from.msg_start, i));
     let len = w(u32_at(in from.msg_len, i));
-    let mut msg = ChunkSeq::with_capacity[u8](len);
+    let message_start = into.msg_bytes.len();
     for k in 0..len {
-        msg.push(u8_at(in from.msg_bytes, add(start, k)));
+        into.msg_bytes.push(u8_at(in from.msg_bytes, add(start, k)));
     }
-    push_diag(
+    finish_diag(
         inout into,
         u8_at(in from.codes, i),
         u64_at(in from.span_start, i),
         u64_at(in from.span_end, i),
-        in msg
+        message_start
     );
 }
 
@@ -1576,15 +1610,16 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
     let mut mono = tables;
     let fn_count = mono.fn_names.len();
     let mut fn_has_dyn = ChunkSeq::with_capacity[u8](fn_count);
-    for _ in 0..fn_count {
-        fn_has_dyn.push(if reader.word(in bytes) != 0 { 1 } else { 0 });
+    fn_has_dyn.resize(fn_count, 0);
+    for i in 0..fn_count {
+        let _ = fn_has_dyn.try_set(i, if reader.word(in bytes) != 0 { 1 } else { 0 });
     }
     read_box_coercions(inout reader, in bytes, inout mono, in nmap, in tmap);
     let mut errors = diags_new();
     let bounded = close_bounded(in sess.ctx.types, in sess.ctx.names, in mono, inout errors);
     check_obligations(inout sess, in mono, in pool, inout errors);
     let mut plan = plan_state_new();
-    if errors.codes.len() == 0 {
+    if errors.codes.is_empty() {
         let empty_vars = vars_new();
         let empty_ev = ChunkSeq::new[u64]();
         for fi in 0..fn_count {
@@ -1608,7 +1643,7 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         }
     }
     let mut result = MonoPlan {
-        ok: errors.codes.len() == 0,
+        ok: errors.codes.is_empty(),
         bounded: ChunkSeq::new[u32](),
         clone_origin: ChunkSeq::new[u32](),
         clone_name: ChunkSeq::new[u32](),
@@ -1642,7 +1677,7 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         bx_span_start: ChunkSeq::new[u64](),
         bx_span_end: ChunkSeq::new[u64](),
         bx_vtable: ChunkSeq::new[u32](),
-        errors: errors,
+        errors,
         late_errors: diags_new()
     };
     if !result.ok {

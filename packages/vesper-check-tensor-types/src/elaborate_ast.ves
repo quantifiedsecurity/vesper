@@ -14,11 +14,11 @@
 // rest.
 
 use @vesper/ast::{
-    Ast, ast_new, none, ListRef, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode,
-    ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode,
-    EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode,
-    ConfNode, ModelUseNode, BoundNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at,
-    lit_at, LIT_BYTE_STRING, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PROJECTION_BRANCH_WORDS,
+    Ast, ast_new, none, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode, ParamNode,
+    EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode,
+    ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode,
+    ModelUseNode, BoundNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at, lit_at,
+    LIT_BYTE_STRING, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PROJECTION_BRANCH_WORDS,
     PROJECTION_BRANCH_PATH
 };
 use @vesper/ast::lower::{lower_source};
@@ -132,6 +132,7 @@ impl Elaborated {
 struct Copier {
     ast: Ast,
     names: ChunkSeq[u32],
+    pending_params: ChunkSeq[u32],
     // Whether tensor types are erased (the module; not the prelude).
     erase: bool,
     // Added to every span copied (the prelude's move).
@@ -143,12 +144,12 @@ struct Copier {
     unsupported: bool
 }
 
-fn begin_module(inout c: Copier, in src: Ast) {
+fn begin_module(inout c.{names}: Copier, in src: Ast) {
     c.names.clear();
     c.names.resize(src.names.len(), NONE);
 }
 
-fn name(inout c: Copier, in src: Ast, sym: u32) -> u32 {
+fn name(inout c.{ast.names, names}: Copier, in src: Ast, sym: u32) -> u32 {
     if sym == NONE {
         return NONE;
     }
@@ -162,32 +163,38 @@ fn name(inout c: Copier, in src: Ast, sym: u32) -> u32 {
     id
 }
 
-fn intern_text(inout c: Copier, in text: Str) -> u32 {
+fn intern_text(inout c.{ast.names}: Copier, in text: Str) -> u32 {
     c.ast.names.intern(in text).id()
 }
 
 fn sp(in c: Copier, span: u32) -> u32 {
-    wrapping_add(span, c.shift)
-}
-
-fn make_list(inout c: Copier, in ids: ChunkSeq[u32]) -> u32 {
-    let n = ids.len();
-    if n == 0 {
-        return 0;
-    }
-    let first = wrapping_u32(c.ast.pool.len());
-    c.ast.pool.extend(in ids.as_slice());
-    c.ast.lists.alloc(ListRef { first: first, len: wrapping_u32(n) }).raw()
+    span +% c.shift
 }
 
 // The next synthetic span, standing for `orig_start..orig_end`.
-fn syn_span(inout c: Copier, orig_start: u64, orig_end: u64) -> u32 {
+fn syn_span(
+    inout c.{next, orig_ends, orig_starts, syn_starts}: Copier,
+    orig_start: u64,
+    orig_end: u64
+) -> u32 {
     let start = c.next;
     c.next = add(start, SPAN_STRIDE);
     c.syn_starts.push(start);
     c.orig_starts.push(orig_start);
     c.orig_ends.push(orig_end);
     wrapping_u32(start)
+}
+
+// Calls and functions interleave two lists. While the AST stages the
+// type arguments or generics, stage the value arguments or parameters here.
+fn finish_params(inout c.{ast.lists, ast.pool, pending_params}: Copier, mark: u64) -> u32 {
+    let end = c.pending_params.len();
+    if end == mark {
+        return 0;
+    }
+    let list = c.ast.append_list(in c.pending_params[mark..end]);
+    c.pending_params.truncate(mark);
+    list
 }
 
 fn empty_expr() -> ExprNode {
@@ -211,24 +218,25 @@ fn erased_position(in cx: Cx, adt: u32, idx: u64) -> bool {
     false
 }
 
-fn copy_lit(inout c: Copier, in src: Ast, li: u32) -> u32 {
+fn copy_lit(inout c.{ast.lits, ast.names, names}: Copier, in src: Ast, li: u32) -> u32 {
     let v = lit_at(in src, li);
     let mut bits = v.bits;
     if v.kind == LIT_STRING || v.kind == LIT_BYTE_STRING {
         bits = widen_u64(name(inout c, in src, wrapping_u32(v.bits)));
     }
-    c.ast.lits.alloc(Lit { kind: v.kind, neg: v.neg, bits: bits, hi: v.hi }).raw()
+    c.ast.lits.alloc(Lit { kind: v.kind, neg: v.neg, bits, hi: v.hi }).raw()
 }
 
 fn copy_types(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, list) {
-        ids.push(copy_type(inout c, in src, in st, in cx, list_at(in src, list, i)));
+        let id_word = copy_type(inout c, in src, in st, in cx, list_at(in src, list, i));
+        c.ast.list_word(id_word);
     }
-    make_list(inout c, in ids)
+    c.ast.finish_list(ids_mark)
 }
 
-fn named_type(inout c: Copier, sym: u32, args: u32) -> u32 {
+fn named_type(inout c.{ast.types}: Copier, sym: u32, args: u32) -> u32 {
     c.ast.types.alloc(TypeNode { kind: TYPE_NAMED, a: sym, b: args, c: 0, d: 0 }).raw()
 }
 
@@ -256,14 +264,15 @@ fn copy_type(inout c: Copier, in src: Ast, in st: St, in cx: Cx, t: u32) -> u32 
                     .raw();
             }
             let sym = name(inout c, in src, n.a);
-            let mut ids = ChunkSeq::new[u32]();
+            let ids_mark = c.ast.list_mark();
             for i in 0..arg_count {
                 if erased_position(in cx, key, i) {
                     continue;
                 }
-                ids.push(copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i)));
+                let id_word = copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i));
+                c.ast.list_word(id_word);
             }
-            let args = make_list(inout c, in ids);
+            let args = c.ast.finish_list(ids_mark);
             return named_type(inout c, sym, args);
         }
         let sym = name(inout c, in src, n.a);
@@ -274,21 +283,21 @@ fn copy_type(inout c: Copier, in src: Ast, in st: St, in cx: Cx, t: u32) -> u32 
     if n.kind == TYPE_TUPLE {
         row.a = copy_types(inout c, in src, in st, in cx, n.a);
     } else if n.kind == TYPE_FUNCTION {
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = c.ast.list_mark();
         let pairs = list_len(in src, n.a) / FUNCTION_PARAM_WORDS;
         for i in 0..pairs {
-            let first = wrapping_mul(i, FUNCTION_PARAM_WORDS);
-            words.push(list_at(in src, n.a, first));
+            let first = i *% FUNCTION_PARAM_WORDS;
+            c.ast.list_word(list_at(in src, n.a, first));
             let ty = copy_type(
                 inout c,
                 in src,
                 in st,
                 in cx,
-                list_at(in src, n.a, wrapping_add(first, FUNCTION_PARAM_TYPE))
+                list_at(in src, n.a, first +% FUNCTION_PARAM_TYPE)
             );
-            words.push(ty);
+            c.ast.list_word(ty);
         }
-        row.a = make_list(inout c, in words);
+        row.a = c.ast.finish_list(words_mark);
         row.b = copy_type(inout c, in src, in st, in cx, n.b);
         row.c = copy_effects(inout c, in src, in st, in cx, n.c);
         row.d = n.d;
@@ -310,28 +319,30 @@ fn copy_effect(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u3
     } else {
         copy_types(inout c, in src, in st, in cx, n.args)
     };
-    c.ast.effect_nodes.alloc(EffectNode { label: label, name: sym, args: args }).raw()
+    c.ast.effect_nodes.alloc(EffectNode { label, name: sym, args }).raw()
 }
 
 fn copy_effects(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 {
     let n = effectsn(in src, e);
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, n.instances) {
-        ids.push(copy_effect(inout c, in src, in st, in cx, list_at(in src, n.instances, i)));
+        let id_word = copy_effect(inout c, in src, in st, in cx, list_at(in src, n.instances, i));
+        c.ast.list_word(id_word);
     }
-    let instances = make_list(inout c, in ids);
+    let instances = c.ast.finish_list(ids_mark);
     let tail = name(inout c, in src, n.tail);
-    c.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+    c.ast.effects.alloc(EffectsNode { instances, tail }).raw()
 }
 
 // ---------------------------------------------------------------- patterns
 
 fn copy_pats(inout c: Copier, in src: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, list) {
-        ids.push(copy_pat(inout c, in src, list_at(in src, list, i)));
+        let id_word = copy_pat(inout c, in src, list_at(in src, list, i));
+        c.ast.list_word(id_word);
     }
-    make_list(inout c, in ids)
+    c.ast.finish_list(ids_mark)
 }
 
 fn copy_pat(inout c: Copier, in src: Ast, p: u32) -> u32 {
@@ -356,15 +367,15 @@ fn copy_pat(inout c: Copier, in src: Ast, p: u32) -> u32 {
         row.b = copy_pat(inout c, in src, n.b);
     } else if n.kind == PAT_CONSTRUCTOR {
         row.a = name(inout c, in src, n.a);
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = c.ast.list_mark();
         for i in 0..(list_len(in src, n.b) / PAIR) {
-            let first = wrapping_mul(i, PAIR);
+            let first = i *% PAIR;
             let field = name(inout c, in src, list_at(in src, n.b, first));
-            words.push(field);
-            let inner = copy_pat(inout c, in src, list_at(in src, n.b, wrapping_add(first, 1)));
-            words.push(inner);
+            c.ast.list_word(field);
+            let inner = copy_pat(inout c, in src, list_at(in src, n.b, first +% 1));
+            c.ast.list_word(inner);
         }
-        row.b = make_list(inout c, in words);
+        row.b = c.ast.finish_list(words_mark);
         row.c = n.c;
     }
     c.ast.pats.alloc(row).raw()
@@ -372,12 +383,17 @@ fn copy_pat(inout c: Copier, in src: Ast, p: u32) -> u32 {
 
 // ---------------------------------------------------------------- expressions
 
-fn copy_projection_path(inout c: Copier, in src: Ast, path: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+fn copy_projection_path(
+    inout c.{ast.lists, ast.names, ast.pool, ast.list_spare, names}: Copier,
+    in src: Ast,
+    path: u32
+) -> u32 {
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, path) {
-        ids.push(name(inout c, in src, list_at(in src, path, i)));
+        let id_word = name(inout c, in src, list_at(in src, path, i));
+        c.ast.list_word(id_word);
     }
-    make_list(inout c, in ids)
+    c.ast.finish_list(ids_mark)
 }
 
 // A parameter. A closure's drops its projection passes, as elaborate.rs does.
@@ -391,28 +407,28 @@ fn copy_param(
 ) -> u32 {
     let n = paramn(in src, p);
     let sym = name(inout c, in src, n.name);
-    let mut paths = ChunkSeq::new[u32]();
+    let paths_mark = c.ast.list_mark();
     for i in 0..list_len(in src, n.projections) {
         let path = copy_projection_path(inout c, in src, list_at(in src, n.projections, i));
-        paths.push(path);
+        c.ast.list_word(path);
     }
-    let projections = make_list(inout c, in paths);
-    let mut passes = ChunkSeq::new[u32]();
+    let projections = c.ast.finish_list(paths_mark);
+    let passes_mark = c.ast.list_mark();
     if keep_passes {
         for i in 0..list_len(in src, n.projection_passes) {
-            passes.push(list_at(in src, n.projection_passes, i));
+            c.ast.list_word(list_at(in src, n.projection_passes, i));
         }
     }
-    let projection_passes = make_list(inout c, in passes);
+    let projection_passes = c.ast.finish_list(passes_mark);
     let ty = copy_type(inout c, in src, in st, in cx, n.ty);
     c.ast
         .params
         .alloc(ParamNode {
             name: sym,
             pass: n.pass,
-            projections: projections,
-            projection_passes: projection_passes,
-            ty: ty,
+            projections,
+            projection_passes,
+            ty,
             start: sp(in c, n.start),
             end: sp(in c, n.end)
         })
@@ -424,7 +440,7 @@ fn copy_clause(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u
     let sym = name(inout c, in src, n.name);
     let pats = copy_pats(inout c, in src, n.pats);
     let body = copy_expr(inout c, in src, in st, in cx, n.body);
-    c.ast.clauses.alloc(ClauseNode { name: sym, pats: pats, body: body }).raw()
+    c.ast.clauses.alloc(ClauseNode { name: sym, pats, body }).raw()
 }
 
 fn copy_stmt(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
@@ -435,27 +451,25 @@ fn copy_stmt(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32
         let value = copy_expr(inout c, in src, in st, in cx, n.value);
         return c.ast
             .stmts
-            .alloc(StmtNode { kind: n.kind, pat: pat, ty: ty, value: value, mutable: n.mutable })
+            .alloc(StmtNode { kind: n.kind, pat, ty, value, mutable: n.mutable })
             .raw();
     }
     let value = copy_expr(inout c, in src, in st, in cx, n.value);
-    c.ast
-        .stmts
-        .alloc(StmtNode { kind: n.kind, pat: NONE, ty: NONE, value: value, mutable: false })
-        .raw()
+    c.ast.stmts.alloc(StmtNode { kind: n.kind, pat: NONE, ty: NONE, value, mutable: false }).raw()
 }
 
 fn copy_exprs(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, list) {
-        ids.push(copy_expr(inout c, in src, in st, in cx, list_at(in src, list, i)));
+        let id_word = copy_expr(inout c, in src, in st, in cx, list_at(in src, list, i));
+        c.ast.list_word(id_word);
     }
-    make_list(inout c, in ids)
+    c.ast.finish_list(ids_mark)
 }
 
 // An argument passed by value: what a hidden dimension is.
-fn plain_arg(inout c: Copier, expr: u32) -> u32 {
-    c.ast.args.alloc(ArgNode { pass: PASS_IN, explicit: false, expr: expr, projections: 0 }).raw()
+fn plain_arg(inout c.{ast.args}: Copier, expr: u32) -> u32 {
+    c.ast.args.alloc(ArgNode { pass: PASS_IN, explicit: false, expr, projections: 0 }).raw()
 }
 
 // The argument `arg` of the module being copied.
@@ -464,37 +478,29 @@ fn copy_arg(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 
     let expr = copy_expr(inout c, in src, in st, in cx, arg.expr);
     let mut projections: u32 = 0;
     if arg.projections != 0 {
-        let mut branches = ChunkSeq::new[u32]();
+        let branches_mark = c.ast.list_mark();
         for j in 0..(list_len(in src, arg.projections) / PROJECTION_BRANCH_WORDS) {
-            let at = wrapping_mul(j, PROJECTION_BRANCH_WORDS);
+            let at = j *% PROJECTION_BRANCH_WORDS;
             let pass = list_at(in src, arg.projections, at);
-            let path = list_at(in src, arg.projections, wrapping_add(at, PROJECTION_BRANCH_PATH));
-            branches.push(pass);
+            let path = list_at(in src, arg.projections, at +% PROJECTION_BRANCH_PATH);
+            c.ast.list_word(pass);
             let copied = copy_projection_path(inout c, in src, path);
-            branches.push(copied);
+            c.ast.list_word(copied);
         }
-        projections = make_list(inout c, in branches);
+        projections = c.ast.finish_list(branches_mark);
     }
-    c.ast
-        .args
-        .alloc(ArgNode {
-            pass: arg.pass,
-            explicit: arg.explicit,
-            expr: expr,
-            projections: projections
-        })
-        .raw()
+    c.ast.args.alloc(ArgNode { pass: arg.pass, explicit: arg.explicit, expr, projections }).raw()
 }
 
-fn syn_expr(inout c: Copier, kind: u8, span: u32, a: u32, b: u32, third: u32) -> u32 {
+fn syn_expr(inout c.{ast.exprs}: Copier, kind: u8, span: u32, a: u32, b: u32, third: u32) -> u32 {
     c.ast
         .exprs
         .alloc(ExprNode {
-            kind: kind,
+            kind,
             start: span,
-            end: wrapping_add(span, wrapping_u32(SPAN_WIDTH)),
-            a: a,
-            b: b,
+            end: span +% wrapping_u32(SPAN_WIDTH),
+            a,
+            b,
             c: third,
             d: 0,
             e: 0
@@ -502,14 +508,19 @@ fn syn_expr(inout c: Copier, kind: u8, span: u32, a: u32, b: u32, third: u32) ->
         .raw()
 }
 
-fn int_literal(inout c: Copier, value: u64, orig_start: u64, orig_end: u64) -> u32 {
+fn int_literal(
+    inout c.{ast.exprs, ast.lits, next, orig_ends, orig_starts, syn_starts}: Copier,
+    value: u64,
+    orig_start: u64,
+    orig_end: u64
+) -> u32 {
     let span = syn_span(inout c, orig_start, orig_end);
     let lit = c.ast.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: value, hi: 0 }).raw();
     syn_expr(inout c, EX_LITERAL, span, lit, 0, 0)
 }
 
 // The hidden parameter `$dim_<var>`.
-fn dim_param_name(inout c: Copier, in st: St, var: u32) -> u32 {
+fn dim_param_name(inout c.{ast.names}: Copier, in st: St, var: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     put(inout text, in DIM_PARAM_PREFIX);
     st.names.write(var, inout text);
@@ -522,12 +533,41 @@ fn dim_param_name(inout c: Copier, in st: St, var: u32) -> u32 {
 
 // `Lower::dim`: a constant times the product of its factors, as
 // `wrapping_mul` calls from the left.
-fn dim_expr(inout c: Copier, in st: St, dim: u32, orig_start: u64, orig_end: u64) -> u32 {
+fn dim_expr(
+    inout c.{
+        ast.args,
+        ast.exprs,
+        ast.lists,
+        ast.lits,
+        ast.names,
+        ast.pool,
+        ast.list_spare,
+        next,
+        orig_ends,
+        orig_starts,
+        syn_starts
+    }: Copier,
+    in st: St,
+    dim: u32,
+    orig_start: u64,
+    orig_end: u64
+) -> u32 {
     let node = dim_node(in st, dim);
     let var_count = widen_u64(node.factor_count);
+    let mut count = if node.coeff != 1 || var_count == 0 {
+        1u64
+    } else {
+        0u64
+    };
+    for i in 0..var_count {
+        count = add(count, widen_u64(dim_exp_at(in st, dim, i)));
+    }
     let mut factors = ChunkSeq::new[u32]();
+    factors.resize(count, 0);
+    let mut index = 0u64;
     if node.coeff != 1 || var_count == 0 {
-        factors.push(int_literal(inout c, node.coeff, orig_start, orig_end));
+        let _ = factors.try_set(index, int_literal(inout c, node.coeff, orig_start, orig_end));
+        index = add(index, 1);
     }
     for i in 0..var_count {
         let var = dim_var_at(in st, dim, i);
@@ -535,7 +575,8 @@ fn dim_expr(inout c: Copier, in st: St, dim: u32, orig_start: u64, orig_end: u64
         for _ in 0..exp {
             let span = syn_span(inout c, orig_start, orig_end);
             let sym = dim_param_name(inout c, in st, var);
-            factors.push(syn_expr(inout c, EX_NAME, span, sym, 0, 0));
+            let _ = factors.try_set(index, syn_expr(inout c, EX_NAME, span, sym, 0, 0));
+            index = add(index, 1);
         }
     }
     let mut acc = u32_at(in factors, 0);
@@ -544,10 +585,12 @@ fn dim_expr(inout c: Copier, in st: St, dim: u32, orig_start: u64, orig_end: u64
         let call_span = syn_span(inout c, orig_start, orig_end);
         let mul = intern_text(inout c, in MUL_FUNCTION);
         let callee = syn_expr(inout c, EX_NAME, callee_span, mul, 0, 0);
-        let mut args = ChunkSeq::new[u32]();
-        args.push(plain_arg(inout c, acc));
-        args.push(plain_arg(inout c, u32_at(in factors, i)));
-        let arg_list = make_list(inout c, in args);
+        let args_mark = c.ast.list_mark();
+        let arg_word = plain_arg(inout c, acc);
+        c.ast.list_word(arg_word);
+        let arg_word = plain_arg(inout c, u32_at(in factors, i));
+        c.ast.list_word(arg_word);
+        let arg_list = c.ast.finish_list(args_mark);
         acc = syn_expr(inout c, EX_CALL, call_span, callee, 0, arg_list);
     }
     acc
@@ -568,7 +611,19 @@ fn dims_field(i: u64) -> Str {
 
 // `Lower::dims_value`: the `Dims` struct of a reshape or fill target.
 fn dims_value(
-    inout c: Copier,
+    inout c.{
+        ast.args,
+        ast.exprs,
+        ast.lists,
+        ast.lits,
+        ast.names,
+        ast.pool,
+        ast.list_spare,
+        next,
+        orig_ends,
+        orig_starts,
+        syn_starts
+    }: Copier,
     in st: St,
     in cx: Cx,
     dims_start: u64,
@@ -576,12 +631,13 @@ fn dims_value(
     orig_start: u64,
     orig_end: u64
 ) -> u32 {
-    let mut words = ChunkSeq::new[u32]();
+    let words_mark = c.ast.list_mark();
     let rank_span = syn_span(inout c, orig_start, orig_end);
     let rank_lit = c.ast.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: dims_len, hi: 0 }).raw();
     let rank = syn_expr(inout c, EX_LITERAL, rank_span, rank_lit, 0, 0);
-    words.push(intern_text(inout c, in DIMS_RANK));
-    words.push(rank);
+    let word = intern_text(inout c, in DIMS_RANK);
+    c.ast.list_word(word);
+    c.ast.list_word(rank);
     for i in 0..MAX_RANK {
         let value = if i < dims_len {
             let dim = u32_at(in cx.elab_dims, add(dims_start, i));
@@ -590,12 +646,13 @@ fn dims_value(
             int_literal(inout c, 1, orig_start, orig_end)
         };
         let field_text = dims_field(i);
-        words.push(intern_text(inout c, in field_text));
-        words.push(value);
+        let word = intern_text(inout c, in field_text);
+        c.ast.list_word(word);
+        c.ast.list_word(value);
     }
     let span = syn_span(inout c, orig_start, orig_end);
     let struct_name = intern_text(inout c, in DIMS_STRUCT);
-    let fields = make_list(inout c, in words);
+    let fields = c.ast.finish_list(words_mark);
     syn_expr(inout c, EX_STRUCT, span, struct_name, fields, 0)
 }
 
@@ -621,8 +678,8 @@ fn copy_call(
     } else {
         u8_at(in cx.elab_kinds, idx)
     };
-    let mut types = ChunkSeq::new[u32]();
-    let mut args = ChunkSeq::new[u32]();
+    let types_mark = c.ast.list_mark();
+    let args_mark = c.pending_params.len();
     let type_count = list_len(in src, n.b);
     if kind == ELAB_DIMS {
         let dims_start = w(u32_at(in cx.elab_dims_starts, idx));
@@ -630,7 +687,8 @@ fn copy_call(
         for i in 0..dims_len {
             let dim = u32_at(in cx.elab_dims, add(dims_start, i));
             let value = dim_expr(inout c, in st, dim, start, end);
-            args.push(plain_arg(inout c, value));
+            let arg_word = plain_arg(inout c, value);
+            c.pending_params.push(arg_word);
         }
         // A call that spells all its type arguments keeps those of type kind.
         let callee = expr_at(in src, n.a);
@@ -641,13 +699,14 @@ fn copy_call(
                 let generics_start = w(u32_at(in cx.sig_generic_starts, w(sig)));
                 for i in 0..type_count {
                     if u8_at(in cx.sig_generic_kinds, add(generics_start, i)) == KD_TYPE {
-                        types.push(copy_type(
+                        let type_word = copy_type(
                             inout c,
                             in src,
                             in st,
                             in cx,
                             list_at(in src, n.b, i)
-                        ));
+                        );
+                        c.ast.list_word(type_word);
                     }
                 }
                 filtered = true;
@@ -655,31 +714,37 @@ fn copy_call(
         }
         if !filtered {
             for i in 0..type_count {
-                types.push(copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i)));
+                let type_word = copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i));
+                c.ast.list_word(type_word);
             }
         }
         for i in 0..list_len(in src, n.c) {
-            args.push(copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i)));
+            let arg_word = copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i));
+            c.pending_params.push(arg_word);
         }
     } else if kind == ELAB_SHAPE {
         for i in 0..list_len(in src, n.c) {
-            args.push(copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i)));
+            let arg_word = copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i));
+            c.pending_params.push(arg_word);
         }
         let dims_start = w(u32_at(in cx.elab_dims_starts, idx));
         let dims_len = w(u32_at(in cx.elab_dims_lens, idx));
         let value = dims_value(inout c, in st, in cx, dims_start, dims_len, start, end);
-        args.push(plain_arg(inout c, value));
+        let arg_word = plain_arg(inout c, value);
+        c.pending_params.push(arg_word);
     } else {
         for i in 0..type_count {
-            types.push(copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i)));
+            let type_word = copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i));
+            c.ast.list_word(type_word);
         }
         for i in 0..list_len(in src, n.c) {
-            args.push(copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i)));
+            let arg_word = copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i));
+            c.pending_params.push(arg_word);
         }
     }
     row.a = copy_expr(inout c, in src, in st, in cx, n.a);
-    row.b = make_list(inout c, in types);
-    row.c = make_list(inout c, in args);
+    row.b = c.ast.finish_list(types_mark);
+    row.c = finish_params(inout c, args_mark);
     row
 }
 
@@ -707,27 +772,22 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
         row.a = copy_exprs(inout c, in src, in st, in cx, n.a);
     } else if n.kind == EX_STRUCT {
         row.a = name(inout c, in src, n.a);
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = c.ast.list_mark();
         for i in 0..(list_len(in src, n.b) / PAIR) {
-            let first = wrapping_mul(i, PAIR);
+            let first = i *% PAIR;
             let field = name(inout c, in src, list_at(in src, n.b, first));
-            words.push(field);
-            let value = copy_expr(
-                inout c,
-                in src,
-                in st,
-                in cx,
-                list_at(in src, n.b, wrapping_add(first, 1))
-            );
-            words.push(value);
+            c.ast.list_word(field);
+            let value = copy_expr(inout c, in src, in st, in cx, list_at(in src, n.b, first +% 1));
+            c.ast.list_word(value);
         }
-        row.b = make_list(inout c, in words);
+        row.b = c.ast.finish_list(words_mark);
     } else if n.kind == EX_BLOCK {
-        let mut ids = ChunkSeq::new[u32]();
+        let ids_mark = c.ast.list_mark();
         for i in 0..list_len(in src, n.a) {
-            ids.push(copy_stmt(inout c, in src, in st, in cx, list_at(in src, n.a, i)));
+            let id_word = copy_stmt(inout c, in src, in st, in cx, list_at(in src, n.a, i));
+            c.ast.list_word(id_word);
         }
-        row.a = make_list(inout c, in ids);
+        row.a = c.ast.finish_list(ids_mark);
         row.b = copy_expr(inout c, in src, in st, in cx, n.b);
         // The borrowed places of a push generator expansion are not carried over.
         if n.d != 0 && n.d != NONE {
@@ -757,27 +817,29 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
         row.c = copy_expr(inout c, in src, in st, in cx, n.c);
     } else if n.kind == EX_MATCH {
         row.a = copy_expr(inout c, in src, in st, in cx, n.a);
-        let mut words = ChunkSeq::new[u32]();
+        let words_mark = c.ast.list_mark();
         for i in 0..(list_len(in src, n.b) / PAIR) {
-            let first = wrapping_mul(i, PAIR);
+            let first = i *% PAIR;
             let pat = copy_pat(inout c, in src, list_at(in src, n.b, first));
-            words.push(pat);
-            let arm = copy_expr(
+            c.ast.list_word(pat);
+            let arm = copy_expr(inout c, in src, in st, in cx, list_at(in src, n.b, first +% 1));
+            c.ast.list_word(arm);
+        }
+        row.b = c.ast.finish_list(words_mark);
+    } else if n.kind == EX_CLOSURE {
+        let params_mark = c.ast.list_mark();
+        for i in 0..list_len(in src, n.a) {
+            let param_word = copy_param(
                 inout c,
                 in src,
                 in st,
                 in cx,
-                list_at(in src, n.b, wrapping_add(first, 1))
+                list_at(in src, n.a, i),
+                false
             );
-            words.push(arm);
+            c.ast.list_word(param_word);
         }
-        row.b = make_list(inout c, in words);
-    } else if n.kind == EX_CLOSURE {
-        let mut params = ChunkSeq::new[u32]();
-        for i in 0..list_len(in src, n.a) {
-            params.push(copy_param(inout c, in src, in st, in cx, list_at(in src, n.a, i), false));
-        }
-        row.a = make_list(inout c, in params);
+        row.a = c.ast.finish_list(params_mark);
         row.b = n.b;
         row.c = copy_type(inout c, in src, in st, in cx, n.c);
         row.d = copy_effects(inout c, in src, in st, in cx, n.d);
@@ -792,11 +854,12 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
             row.c = copy_expr(inout c, in src, in st, in cx, n.c);
         }
         row.d = copy_expr(inout c, in src, in st, in cx, n.d);
-        let mut ids = ChunkSeq::new[u32]();
+        let ids_mark = c.ast.list_mark();
         for i in 0..list_len(in src, n.e) {
-            ids.push(copy_clause(inout c, in src, in st, in cx, list_at(in src, n.e, i)));
+            let id_word = copy_clause(inout c, in src, in st, in cx, list_at(in src, n.e, i));
+            c.ast.list_word(id_word);
         }
-        row.e = make_list(inout c, in ids);
+        row.e = c.ast.finish_list(ids_mark);
     } else if n.kind == EX_LOOP {
         row.a = copy_expr(inout c, in src, in st, in cx, n.a);
     } else if n.kind == EX_FOR {
@@ -818,7 +881,7 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
 
 // ---------------------------------------------------------------- items
 
-fn copy_generic(inout c: Copier, in src: Ast, id: u32) -> u32 {
+fn copy_generic(inout c.{ast.generics, ast.names, names}: Copier, in src: Ast, id: u32) -> u32 {
     let g = genericn(in src, id);
     let sym = name(inout c, in src, g.name);
     c.ast.generics.alloc(GenericNode { name: sym, bound: g.bound, row: g.row }).raw()
@@ -829,44 +892,43 @@ fn copy_adt(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 
     let n = adtn(in src, id);
     let key = nm(in st, n.name);
     let sym = name(inout c, in src, n.name);
-    let mut generics = ChunkSeq::new[u32]();
+    let generics_mark = c.ast.list_mark();
     for i in 0..list_len(in src, n.generics) {
         if c.erase && erased_position(in cx, key, i) {
             continue;
         }
-        generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+        let generic_word = copy_generic(inout c, in src, list_at(in src, n.generics, i));
+        c.ast.list_word(generic_word);
     }
-    let generic_list = make_list(inout c, in generics);
-    let mut variants = ChunkSeq::new[u32]();
+    let generic_list = c.ast.finish_list(generics_mark);
+    let variants_mark = c.ast.list_mark();
     for v in 0..list_len(in src, n.variants) {
         let variant = variantn(in src, list_at(in src, n.variants, v));
         let variant_name = name(inout c, in src, variant.name);
-        let mut fields = ChunkSeq::new[u32]();
+        let fields_mark = c.ast.list_mark();
         for k in 0..list_len(in src, variant.fields) {
             let field = fieldn(in src, list_at(in src, variant.fields, k));
             let field_name = name(inout c, in src, field.name);
             let ty = copy_type(inout c, in src, in st, in cx, field.ty);
-            fields.push(
-                c.ast
-                    .fields
-                    .alloc(FieldNode {
-                        name: field_name,
-                        ty: ty,
-                        modality: field.modality,
-                        temperature: field.temperature
-                    })
-                    .raw()
-            );
+            let field_word = c.ast
+                .fields
+                .alloc(FieldNode {
+                    name: field_name,
+                    ty,
+                    modality: field.modality,
+                    temperature: field.temperature
+                })
+                .raw();
+            c.ast.list_word(field_word);
         }
-        let field_list = make_list(inout c, in fields);
-        variants.push(
-            c.ast
-                .variants
-                .alloc(VariantNode { name: variant_name, fields: field_list, named: variant.named })
-                .raw()
-        );
+        let field_list = c.ast.finish_list(fields_mark);
+        let variant_word = c.ast
+            .variants
+            .alloc(VariantNode { name: variant_name, fields: field_list, named: variant.named })
+            .raw();
+        c.ast.list_word(variant_word);
     }
-    let variant_list = make_list(inout c, in variants);
+    let variant_list = c.ast.finish_list(variants_mark);
     c.ast
         .adts
         .alloc(AdtNode {
@@ -899,8 +961,8 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
         c.erase = false;
     }
     let sym = name(inout c, in src, n.name);
-    let mut generics = ChunkSeq::new[u32]();
-    let mut params = ChunkSeq::new[u32]();
+    let generics_mark = c.ast.list_mark();
+    let params_mark = c.pending_params.len();
     if row != NONE {
         let generics_start = w(u32_at(in cx.sig_generic_starts, w(row)));
         let generic_count = w(u32_at(in cx.sig_generic_counts, w(row)));
@@ -920,7 +982,8 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
                 keep = generic_kind == KD_TYPE;
             }
             if keep {
-                generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+                let generic_word = copy_generic(inout c, in src, list_at(in src, n.generics, i));
+                c.ast.list_word(generic_word);
             }
         }
         for k in 0..generic_count {
@@ -935,31 +998,39 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
             );
             let ty_name = intern_text(inout c, in DIM_TYPE);
             let ty = named_type(inout c, ty_name, 0);
-            params.push(
-                c.ast
-                    .params
-                    .alloc(ParamNode {
-                        name: param_name,
-                        pass: PASS_IN,
-                        projections: 0,
-                        projection_passes: 0,
-                        ty: ty,
-                        start: span,
-                        end: wrapping_add(span, wrapping_u32(SPAN_WIDTH))
-                    })
-                    .raw()
-            );
+            let param_word = c.ast
+                .params
+                .alloc(ParamNode {
+                    name: param_name,
+                    pass: PASS_IN,
+                    projections: 0,
+                    projection_passes: 0,
+                    ty,
+                    start: span,
+                    end: span +% wrapping_u32(SPAN_WIDTH)
+                })
+                .raw();
+            c.pending_params.push(param_word);
         }
     } else {
         for i in 0..list_len(in src, n.generics) {
-            generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+            let generic_word = copy_generic(inout c, in src, list_at(in src, n.generics, i));
+            c.ast.list_word(generic_word);
         }
     }
     for i in 0..list_len(in src, n.params) {
-        params.push(copy_param(inout c, in src, in st, in cx, list_at(in src, n.params, i), true));
+        let param_word = copy_param(
+            inout c,
+            in src,
+            in st,
+            in cx,
+            list_at(in src, n.params, i),
+            true
+        );
+        c.pending_params.push(param_word);
     }
-    let generic_list = make_list(inout c, in generics);
-    let param_list = make_list(inout c, in params);
+    let generic_list = c.ast.finish_list(generics_mark);
+    let param_list = finish_params(inout c, params_mark);
     let result = copy_type(inout c, in src, in st, in cx, n.result);
     let effects = copy_effects(inout c, in src, in st, in cx, n.effects);
     let body = copy_expr(inout c, in src, in st, in cx, n.body);
@@ -971,9 +1042,9 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
             fip: n.fip,
             generics: generic_list,
             params: param_list,
-            result: result,
-            effects: effects,
-            body: body,
+            result,
+            effects,
+            body,
             start: sp(in c, n.start),
             end: sp(in c, n.end)
         })
@@ -984,16 +1055,18 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
 fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
     let n = effdecln(in src, id);
     let sym = name(inout c, in src, n.name);
-    let mut generics = ChunkSeq::new[u32]();
+    let generics_mark = c.ast.list_mark();
     for i in 0..list_len(in src, n.generics) {
-        generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+        let generic_word = copy_generic(inout c, in src, list_at(in src, n.generics, i));
+        c.ast.list_word(generic_word);
     }
-    let generic_list = make_list(inout c, in generics);
-    let mut ops = ChunkSeq::new[u32]();
+    let generic_list = c.ast.finish_list(generics_mark);
+    let ops_mark = c.ast.list_mark();
     for i in 0..list_len(in src, n.ops) {
-        ops.push(copy_function(inout c, in src, in st, in cx, list_at(in src, n.ops, i)));
+        let op_word = copy_function(inout c, in src, in st, in cx, list_at(in src, n.ops, i));
+        c.ast.list_word(op_word);
     }
-    let op_list = make_list(inout c, in ops);
+    let op_list = c.ast.finish_list(ops_mark);
     c.ast
         .effect_decls
         .alloc(EffectDeclNode {
@@ -1015,12 +1088,17 @@ fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
 // trait or a conformance keep their types and bodies, and no function signature
 // of the tensor analysis (keyed by name) applies to them.
 
-fn copy_generics(inout c: Copier, in src: Ast, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+fn copy_generics(
+    inout c.{ast.generics, ast.lists, ast.names, ast.pool, ast.list_spare, names}: Copier,
+    in src: Ast,
+    list: u32
+) -> u32 {
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, list) {
-        ids.push(copy_generic(inout c, in src, list_at(in src, list, i)));
+        let id_word = copy_generic(inout c, in src, list_at(in src, list, i));
+        c.ast.list_word(id_word);
     }
-    make_list(inout c, in ids)
+    c.ast.finish_list(ids_mark)
 }
 
 fn copy_trait_ref(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
@@ -1034,9 +1112,9 @@ fn copy_trait_ref(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -
     c.ast
         .trait_refs
         .alloc(TraitRefNode {
-            package: package,
+            package,
             name: trait_name,
-            args: args,
+            args,
             start: sp(in c, n.start),
             end: sp(in c, n.end)
         })
@@ -1044,11 +1122,12 @@ fn copy_trait_ref(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -
 }
 
 fn copy_methods(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
-    let mut ids = ChunkSeq::new[u32]();
+    let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, list) {
-        ids.push(copy_function(inout c, in src, in st, in cx, list_at(in src, list, i)));
+        let id_word = copy_function(inout c, in src, in st, in cx, list_at(in src, list, i));
+        c.ast.list_word(id_word);
     }
-    make_list(inout c, in ids)
+    c.ast.finish_list(ids_mark)
 }
 
 fn copy_impl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
@@ -1057,7 +1136,7 @@ fn copy_impl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32
     let ty = copy_type(inout c, in src, in st, in cx, n.ty);
     let generics = copy_generics(inout c, in src, n.generics);
     let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
-    c.ast.impls.alloc(ImplNode { ty: ty, generics: generics, methods: methods }).raw()
+    c.ast.impls.alloc(ImplNode { ty, generics, methods }).raw()
 }
 
 fn copy_trait(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
@@ -1075,35 +1154,34 @@ fn copy_trait(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u3
     );
     let trait_name = name(inout c, in src, n.name);
     let generics = copy_generics(inout c, in src, n.generics);
-    let mut assoc = ChunkSeq::new[u32]();
+    let assoc_mark = c.ast.list_mark();
     for k in 0..list_len(in src, n.assoc) {
         let d = src.assoc_decls.get_or(
             idx_from_raw[AssocDeclNode](list_at(in src, n.assoc, k)),
             AssocDeclNode { name: none(), bound: 0, start: 0, end: 0 }
         );
         let decl_name = name(inout c, in src, d.name);
-        assoc.push(
-            c.ast
-                .assoc_decls
-                .alloc(AssocDeclNode {
-                    name: decl_name,
-                    bound: d.bound,
-                    start: sp(in c, d.start),
-                    end: sp(in c, d.end)
-                })
-                .raw()
-        );
+        let assoc_word = c.ast
+            .assoc_decls
+            .alloc(AssocDeclNode {
+                name: decl_name,
+                bound: d.bound,
+                start: sp(in c, d.start),
+                end: sp(in c, d.end)
+            })
+            .raw();
+        c.ast.list_word(assoc_word);
     }
-    let assoc_list = make_list(inout c, in assoc);
+    let assoc_list = c.ast.finish_list(assoc_mark);
     let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
     c.ast
         .traits
         .alloc(TraitNode {
             name: trait_name,
             public: n.public,
-            generics: generics,
+            generics,
             assoc: assoc_list,
-            methods: methods,
+            methods,
             start: sp(in c, n.start),
             end: sp(in c, n.end)
         })
@@ -1130,7 +1208,7 @@ fn copy_conformance(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
     let generics = copy_generics(inout c, in src, n.generics);
     let trait_ref = copy_trait_ref(inout c, in src, in st, in cx, n.trait_ref);
     let self_ty = copy_type(inout c, in src, in st, in cx, n.self_ty);
-    let mut wheres = ChunkSeq::new[u32]();
+    let wheres_mark = c.ast.list_mark();
     for k in 0..list_len(in src, n.wheres) {
         let w = src.wheres.get_or(
             idx_from_raw[WhereNode](list_at(in src, n.wheres, k)),
@@ -1138,20 +1216,14 @@ fn copy_conformance(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
         );
         let ty = copy_type(inout c, in src, in st, in cx, w.ty);
         let tr = copy_trait_ref(inout c, in src, in st, in cx, w.trait_ref);
-        wheres.push(
-            c.ast
-                .wheres
-                .alloc(WhereNode {
-                    ty: ty,
-                    trait_ref: tr,
-                    start: sp(in c, w.start),
-                    end: sp(in c, w.end)
-                })
-                .raw()
-        );
+        let where_word = c.ast
+            .wheres
+            .alloc(WhereNode { ty, trait_ref: tr, start: sp(in c, w.start), end: sp(in c, w.end) })
+            .raw();
+        c.ast.list_word(where_word);
     }
-    let where_list = make_list(inout c, in wheres);
-    let mut binds = ChunkSeq::new[u32]();
+    let where_list = c.ast.finish_list(wheres_mark);
+    let binds_mark = c.ast.list_mark();
     for k in 0..list_len(in src, n.assoc) {
         let b = src.assoc_binds.get_or(
             idx_from_raw[AssocBindNode](list_at(in src, n.assoc, k)),
@@ -1159,31 +1231,30 @@ fn copy_conformance(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
         );
         let bind_name = name(inout c, in src, b.name);
         let ty = copy_type(inout c, in src, in st, in cx, b.ty);
-        binds.push(
-            c.ast
-                .assoc_binds
-                .alloc(AssocBindNode {
-                    name: bind_name,
-                    ty: ty,
-                    start: sp(in c, b.start),
-                    end: sp(in c, b.end)
-                })
-                .raw()
-        );
+        let bind_word = c.ast
+            .assoc_binds
+            .alloc(AssocBindNode {
+                name: bind_name,
+                ty,
+                start: sp(in c, b.start),
+                end: sp(in c, b.end)
+            })
+            .raw();
+        c.ast.list_word(bind_word);
     }
-    let assoc = make_list(inout c, in binds);
+    let assoc = c.ast.finish_list(binds_mark);
     let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
     c.ast
         .confs
         .alloc(ConfNode {
-            model: model,
+            model,
             public: n.public,
-            generics: generics,
-            trait_ref: trait_ref,
-            self_ty: self_ty,
+            generics,
+            trait_ref,
+            self_ty,
             wheres: where_list,
-            assoc: assoc,
-            methods: methods,
+            assoc,
+            methods,
             start: sp(in c, n.start),
             end: sp(in c, n.end)
         })
@@ -1202,7 +1273,7 @@ fn copy_model_uses(inout c: Copier, in src: Ast) {
         let id = c.ast
             .model_uses
             .alloc(ModelUseNode {
-                model: model,
+                model,
                 start: sp(in c, u.start),
                 end: sp(in c, u.end),
                 scope_start: sp(in c, u.scope_start),
@@ -1227,11 +1298,11 @@ fn copy_bounds(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
         let id = c.ast
             .bounds
             .alloc(BoundNode {
-                param: param,
-                trait_ref: trait_ref,
+                param,
+                trait_ref,
                 start: sp(in c, b.start),
                 end: sp(in c, b.end),
-                owner: owner
+                owner
             })
             .raw();
         c.ast.m_bounds.push(id);
@@ -1269,7 +1340,7 @@ fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
             c.unsupported = true;
             item.node
         };
-        let id = c.ast.items.alloc(ItemNode { kind: item.kind, node: node }).raw();
+        let id = c.ast.items.alloc(ItemNode { kind: item.kind, node }).raw();
         c.ast.m_items.push(id);
     }
 }
@@ -1352,6 +1423,7 @@ pub fn elaborate_ast(in src: Ast, in st: St, in cx: Cx) -> Elaborated {
     let mut c = Copier {
         ast: ast_new(),
         names: ChunkSeq::new[u32](),
+        pending_params: ChunkSeq::new[u32](),
         erase: false,
         shift: 0,
         next: base,
@@ -1385,6 +1457,7 @@ pub fn elaborate_ast(in src: Ast, in st: St, in cx: Cx) -> Elaborated {
     let Copier {
         ast: ast,
         names: _,
+        pending_params: _,
         erase: _,
         shift: _,
         next: _,
@@ -1393,13 +1466,5 @@ pub fn elaborate_ast(in src: Ast, in st: St, in cx: Cx) -> Elaborated {
         orig_ends: orig_ends,
         unsupported: _
     } = c;
-    Elaborated {
-        ast: ast,
-        base: base,
-        prelude_base: prelude_base,
-        syn_starts: syn_starts,
-        orig_starts: orig_starts,
-        orig_ends: orig_ends,
-        unsupported: unsupported
-    }
+    Elaborated { ast, base, prelude_base, syn_starts, orig_starts, orig_ends, unsupported }
 }

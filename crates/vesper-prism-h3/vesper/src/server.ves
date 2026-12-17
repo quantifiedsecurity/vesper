@@ -104,19 +104,48 @@ fn stream_held_bytes(in s: ServerCore, idx: u64) -> u64 {
     if phase == PHASE_DELIVERED || phase == PHASE_TUNNEL {
         rx
     } else {
-        wrapping_add(rx, q_len(in s.conn.pool, word(in s.r_body_q.as_slice(), idx)))
+        rx +% q_len(in s.conn.pool, word(in s.r_body_q.as_slice(), idx))
     }
 }
 
 pub fn server_buffered_request_bytes(in s: ServerCore) -> u64 {
     let mut sum: u64 = 0;
     for i in 0..s.r_id.len() {
-        sum = wrapping_add(sum, stream_held_bytes(in s, i));
+        sum = sum +% stream_held_bytes(in s, i);
     }
     sum
 }
 
-fn remove_request_at(inout s: ServerCore, idx: u64) {
+fn remove_request_at(
+    inout s.{
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
+    idx: u64
+) {
     let rxq = word(in s.r_rx_q.as_slice(), idx);
     let bq = word(in s.r_body_q.as_slice(), idx);
     let hq = word(in s.r_head_q.as_slice(), idx);
@@ -154,32 +183,85 @@ fn is_server_initiated(id: u64) -> bool {
     (id & 1) != 0
 }
 
-fn push_hev_record(inout s: ServerCore, kind: u64, words: Slice[u64]) {
+fn begin_hev_record(
+    inout s.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ServerCore,
+    kind: u64
+) {
     s.conn.hev.kinds.push(kind);
     s.conn.hev.wpos.push(s.conn.hev.words.len());
-    for i in 0..words.len() {
-        s.conn.hev.words.push(word(in words, i));
-    }
 }
 
-fn push_hev_2(inout s: ServerCore, kind: u64, w0: u64, w1: u64) {
+fn push_hev_2(
+    inout s.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ServerCore,
+    kind: u64,
+    w0: u64,
+    w1: u64
+) {
     s.conn.hev.kinds.push(kind);
     s.conn.hev.wpos.push(s.conn.hev.words.len());
     s.conn.hev.words.push(w0);
     s.conn.hev.words.push(w1);
 }
 
-fn push_hev_1(inout s: ServerCore, kind: u64, w0: u64) {
+fn push_hev_1(
+    inout s.{conn.hev.kinds, conn.hev.words, conn.hev.wpos}: ServerCore,
+    kind: u64,
+    w0: u64
+) {
     s.conn.hev.kinds.push(kind);
     s.conn.hev.wpos.push(s.conn.hev.words.len());
     s.conn.hev.words.push(w0);
 }
 
-pub fn server_accept(inout s: ServerCore, id: u64) -> Result[Unit, ConnectionError] {
+pub fn server_accept(
+    inout s.{
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.next_peer_bidi,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.stats.streams_rejected,
+        conn.stats.rejected,
+        conn.unparsed,
+        next_request_id,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q,
+        conn.cfg.max_concurrent_requests,
+        goaway_sent
+    }: ServerCore,
+    id: u64
+) -> Result[Unit, ConnectionError] {
     if is_server_initiated(id) {
         return Result::Err(ConnectionError::BadStreamId(id));
     }
-    s.next_request_id = max64(s.next_request_id, wrapping_add(id, 4));
+    s.next_request_id = max64(s.next_request_id, id +% 4);
     s.conn.next_peer_bidi = s.next_request_id;
     if !goaway_allows(s.goaway_sent, id) || s.r_id.len() >= s.conn.cfg.max_concurrent_requests {
         push_cmd(inout s.conn.cmd, CMD_RESET, id, CODE_REQUEST_REJECTED);
@@ -218,7 +300,15 @@ pub fn server_accept(inout s: ServerCore, id: u64) -> Result[Unit, ConnectionErr
     Result::Ok(())
 }
 
-pub fn server_report_goaway(inout s: ServerCore) {
+pub fn server_report_goaway(
+    inout s.{
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        goaway_reported,
+        conn.goaway_received
+    }: ServerCore
+) {
     match s.conn.goaway_received {
         Option::Some(g) => {
             let need = match s.goaway_reported {
@@ -234,7 +324,67 @@ pub fn server_report_goaway(inout s: ServerCore) {
     }
 }
 
-fn malformed(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
+fn malformed(
+    inout s.{
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_cap_len,
+        conn.sess.s_cap_mode,
+        conn.sess.s_cap_q,
+        conn.sess.s_cap_rem,
+        conn.sess.s_cap_ty,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.s_kind,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.malformed,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64,
+    code: u64
+) {
     s.conn.stats.malformed = inc(s.conn.stats.malformed);
     core_cancel_stream(inout s.conn, inout dec, id);
     push_cmd(inout s.conn.cmd, CMD_STOP_SENDING, id, code);
@@ -276,7 +426,7 @@ fn malformed(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
 }
 
 fn pack_req_head_to_pool(
-    inout s: ServerCore,
+    inout s.{conn.pool}: ServerCore,
     parts: RequestParts,
     in bytes: Slice[u8],
     byte_off: u64,
@@ -330,17 +480,23 @@ fn pack_req_head_to_pool(
     let total_bytes = sec_total_bytes(in meta, meta_start, count);
     put_u64_le(inout b, total_bytes);
     for k in 0..count {
-        let m = wrapping_mul(wrapping_add(meta_start, k), 3);
+        let m = (meta_start +% k) *% 3;
         put_u64_le(inout b, word(in meta, m));
         put_u64_le(inout b, word(in meta, inc(m)));
-        put_u64_le(inout b, word(in meta, wrapping_add(m, 2)));
+        put_u64_le(inout b, word(in meta, m +% 2));
     }
-    b.extend(in bytes[byte_off..wrapping_add(byte_off, total_bytes)]);
+    b.extend(in bytes[byte_off..(byte_off +% total_bytes)]);
     q_push(inout s.conn.pool, 0, in b.as_slice())
 }
 
 fn push_direct_req_event(
-    inout s: ServerCore,
+    inout s.{
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos
+    }: ServerCore,
     event_kind: u64,
     stream_id: u64,
     extra: u64,
@@ -353,16 +509,16 @@ fn push_direct_req_event(
 ) {
     let base = s.conn.hev.bytes.len();
     let total_bytes = sec_total_bytes(in meta, meta_start, count);
-    s.conn.hev.bytes.extend(in bytes[byte_off..wrapping_add(byte_off, total_bytes)]);
+    s.conn.hev.bytes.extend(in bytes[byte_off..(byte_off +% total_bytes)]);
     let pseudo_bytes = sec_total_bytes(in meta, meta_start, parts.pseudo);
-    let reg_boff = wrapping_add(base, pseudo_bytes);
+    let reg_boff = base +% pseudo_bytes;
     let moff = s.conn.hev.meta.len() / 3;
-    let reg_count = wrapping_sub(count, parts.pseudo);
+    let reg_count = count -% parts.pseudo;
     for k in parts.pseudo..count {
-        let m = wrapping_mul(wrapping_add(meta_start, k), 3);
+        let m = (meta_start +% k) *% 3;
         s.conn.hev.meta.push(word(in meta, m));
         s.conn.hev.meta.push(word(in meta, inc(m)));
-        s.conn.hev.meta.push(word(in meta, wrapping_add(m, 2)));
+        s.conn.hev.meta.push(word(in meta, m +% 2));
     }
     let mut has_auth: u64 = 0;
     let mut auth_lo: u64 = 0;
@@ -370,8 +526,8 @@ fn push_direct_req_event(
     match parts.authority {
         Option::Some(sp) => {
             has_auth = 1;
-            auth_lo = wrapping_add(base, sp.lo);
-            auth_hi = wrapping_add(base, sp.hi);
+            auth_lo = base +% sp.lo;
+            auth_hi = base +% sp.hi;
         }
         Option::None => {}
     }
@@ -381,8 +537,8 @@ fn push_direct_req_event(
     match parts.protocol {
         Option::Some(sp) => {
             has_proto = 1;
-            proto_lo = wrapping_add(base, sp.lo);
-            proto_hi = wrapping_add(base, sp.hi);
+            proto_lo = base +% sp.lo;
+            proto_hi = base +% sp.hi;
         }
         Option::None => {}
     }
@@ -395,30 +551,74 @@ fn push_direct_req_event(
         }
         Option::None => {}
     }
-    let mut w = ChunkSeq::with_capacity[u64](18);
-    w.push(stream_id);
-    w.push(extra);
-    w.push(wrapping_add(base, parts.method.lo));
-    w.push(wrapping_add(base, parts.method.hi));
-    w.push(wrapping_add(base, parts.scheme.lo));
-    w.push(wrapping_add(base, parts.scheme.hi));
-    w.push(has_auth);
-    w.push(auth_lo);
-    w.push(auth_hi);
-    w.push(wrapping_add(base, parts.path.lo));
-    w.push(wrapping_add(base, parts.path.hi));
-    w.push(has_proto);
-    w.push(proto_lo);
-    w.push(proto_hi);
-    w.push(has_cl);
-    w.push(cl);
-    w.push(moff);
-    w.push(reg_count);
-    w.push(reg_boff);
-    push_hev_record(inout s, event_kind, w.as_slice());
+    begin_hev_record(inout s, event_kind);
+    s.conn.hev.words.push(stream_id);
+    s.conn.hev.words.push(extra);
+    s.conn.hev.words.push(base +% parts.method.lo);
+    s.conn.hev.words.push(base +% parts.method.hi);
+    s.conn.hev.words.push(base +% parts.scheme.lo);
+    s.conn.hev.words.push(base +% parts.scheme.hi);
+    s.conn.hev.words.push(has_auth);
+    s.conn.hev.words.push(auth_lo);
+    s.conn.hev.words.push(auth_hi);
+    s.conn.hev.words.push(base +% parts.path.lo);
+    s.conn.hev.words.push(base +% parts.path.hi);
+    s.conn.hev.words.push(has_proto);
+    s.conn.hev.words.push(proto_lo);
+    s.conn.hev.words.push(proto_hi);
+    s.conn.hev.words.push(has_cl);
+    s.conn.hev.words.push(cl);
+    s.conn.hev.words.push(moff);
+    s.conn.hev.words.push(reg_count);
+    s.conn.hev.words.push(reg_boff);
 }
 
-fn deliver_whole(inout s: ServerCore, inout dec: DecoderCore, id: u64) {
+fn deliver_whole(
+    inout s.{
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sess,
+        conn.sev,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64
+) {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
         return;
@@ -460,84 +660,105 @@ fn deliver_whole(inout s: ServerCore, inout dec: DecoderCore, id: u64) {
     let total_bytes = get_u64_le(in hs, 128);
 
     let meta_at: u64 = 136;
-    let bytes_at = wrapping_add(meta_at, wrapping_mul(count, 24));
+    let bytes_at = meta_at +% (count *% 24);
     let mut pseudo_bytes: u64 = 0;
     let moff = s.conn.hev.meta.len() / 3;
     for k in 0..count {
-        let p = wrapping_add(meta_at, wrapping_mul(k, 24));
+        let p = meta_at +% (k *% 24);
         let nl = get_u64_le(in hs, p);
-        let vl = get_u64_le(in hs, wrapping_add(p, 8));
-        let sens = get_u64_le(in hs, wrapping_add(p, 16));
+        let vl = get_u64_le(in hs, p +% 8);
+        let sens = get_u64_le(in hs, p +% 16);
         if k < pseudo {
-            pseudo_bytes = wrapping_add(pseudo_bytes, wrapping_add(nl, vl));
+            pseudo_bytes = pseudo_bytes +% (nl +% vl);
         } else {
             s.conn.hev.meta.push(nl);
             s.conn.hev.meta.push(vl);
             s.conn.hev.meta.push(sens);
         }
     }
-    let reg_count = wrapping_sub(count, pseudo);
+    let reg_count = count -% pseudo;
     let base = s.conn.hev.bytes.len();
-    s.conn.hev.bytes.extend(in hb[bytes_at..wrapping_add(bytes_at, total_bytes)]);
-    let reg_boff = wrapping_add(base, pseudo_bytes);
+    s.conn.hev.bytes.extend(in hb[bytes_at..(bytes_at +% total_bytes)]);
+    let reg_boff = base +% pseudo_bytes;
 
     let body_res = q_drain_all_to(inout s.conn.pool, bq, inout s.conn.hev.bytes);
     let trl = unpack_fields_to_hev(inout s.conn, tq);
 
-    let mut w = ChunkSeq::with_capacity[u64](23);
-    w.push(id);
-    w.push(0);
-    w.push(wrapping_add(base, m_lo));
-    w.push(wrapping_add(base, m_hi));
-    w.push(wrapping_add(base, sc_lo));
-    w.push(wrapping_add(base, sc_hi));
-    w.push(has_auth);
-    w.push(
-        if has_auth != 0 {
-            wrapping_add(base, au_lo)
-        } else {
-            0
-        }
-    );
-    w.push(
-        if has_auth != 0 {
-            wrapping_add(base, au_hi)
-        } else {
-            0
-        }
-    );
-    w.push(wrapping_add(base, pa_lo));
-    w.push(wrapping_add(base, pa_hi));
-    w.push(has_proto);
-    w.push(
-        if has_proto != 0 {
-            wrapping_add(base, pr_lo)
-        } else {
-            0
-        }
-    );
-    w.push(
-        if has_proto != 0 {
-            wrapping_add(base, pr_hi)
-        } else {
-            0
-        }
-    );
-    w.push(has_cl);
-    w.push(cl);
-    w.push(moff);
-    w.push(reg_count);
-    w.push(reg_boff);
-    w.push(body_res.off);
-    w.push(body_res.len);
-    w.push(trl.meta_off);
-    w.push(trl.count);
-    w.push(trl.byte_off);
-    push_hev_record(inout s, HEV_REQUEST, w.as_slice());
+    begin_hev_record(inout s, HEV_REQUEST);
+    s.conn.hev.words.push(id);
+    s.conn.hev.words.push(0);
+    s.conn.hev.words.push(base +% m_lo);
+    s.conn.hev.words.push(base +% m_hi);
+    s.conn.hev.words.push(base +% sc_lo);
+    s.conn.hev.words.push(base +% sc_hi);
+    s.conn.hev.words.push(has_auth);
+    s.conn.hev.words.push(if has_auth != 0 { base +% au_lo } else { 0 });
+    s.conn.hev.words.push(if has_auth != 0 { base +% au_hi } else { 0 });
+    s.conn.hev.words.push(base +% pa_lo);
+    s.conn.hev.words.push(base +% pa_hi);
+    s.conn.hev.words.push(has_proto);
+    s.conn.hev.words.push(if has_proto != 0 { base +% pr_lo } else { 0 });
+    s.conn.hev.words.push(if has_proto != 0 { base +% pr_hi } else { 0 });
+    s.conn.hev.words.push(has_cl);
+    s.conn.hev.words.push(cl);
+    s.conn.hev.words.push(moff);
+    s.conn.hev.words.push(reg_count);
+    s.conn.hev.words.push(reg_boff);
+    s.conn.hev.words.push(body_res.off);
+    s.conn.hev.words.push(body_res.len);
+    s.conn.hev.words.push(trl.meta_off);
+    s.conn.hev.words.push(trl.count);
+    s.conn.hev.words.push(trl.byte_off);
 }
 
 fn fields(
-    inout s: ServerCore,
+    inout s.{
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sess,
+        conn.sev,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q,
+        conn.cfg.max_body_bytes,
+        conn.cfg.streaming_request_bodies,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions
+    }: ServerCore,
     inout dec: DecoderCore,
     id: u64,
     trailers: bool,
@@ -553,7 +774,7 @@ fn fields(
     }
     build_msg_meta(in meta, meta_start, count, inout s.conn.msg_meta);
     let total_bytes = sec_total_bytes(in meta, meta_start, count);
-    let bslice = bytes[byte_off..wrapping_add(byte_off, total_bytes)];
+    let bslice = bytes[byte_off..(byte_off +% total_bytes)];
 
     if trailers {
         match message_check_trailers(in bslice, in s.conn.msg_meta.as_slice()) {
@@ -734,7 +955,54 @@ fn is_head_bytes(in b: Slice[u8]) -> bool {
 }
 
 fn section(
-    inout s: ServerCore,
+    inout s.{
+        conn.cfg.max_body_bytes,
+        conn.cfg.streaming_request_bodies,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff,
     id: u64,
@@ -799,7 +1067,48 @@ fn section(
 }
 
 fn request_fin(
-    inout s: ServerCore,
+    inout s.{
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sess,
+        conn.sev,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
     inout dec: DecoderCore,
     id: u64
 ) -> Result[Unit, ConnectionError] {
@@ -863,7 +1172,59 @@ fn request_fin(
 }
 
 fn request_frames(
-    inout s: ServerCore,
+    inout s.{
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.streaming_request_bodies,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.stats.unknown_frames,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q,
+        conn.cfg.max_frame_payload,
+        conn.next_peer_bidi,
+        conn.server
+    }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff,
     id: u64
@@ -980,7 +1341,7 @@ fn request_frames(
                 if step.in_scratch {
                     swap(inout hdr_buf, inout s.conn.scratch);
                 } else {
-                    let hi = wrapping_add(step.off, step.len);
+                    let hi = step.off +% step.len;
                     hdr_buf.extend(in s.conn.pool.data[step.off..hi]);
                     let next_q = q_consume(inout s.conn.pool, step.rx_q, step.len);
                     let _uq = s.r_rx_q.try_set(f.idx, next_q);
@@ -1023,14 +1384,14 @@ fn request_frames(
                 let tr = q_transfer(inout s.conn.pool, step.rx_q, bq, dlen);
                 let _uq = s.r_rx_q.try_set(f.idx, tr.from_q);
                 let _ub = s.r_body_q.try_set(f.idx, tr.to_q);
-                let bt = wrapping_add(word(in s.r_body_total.as_slice(), f.idx), dlen);
+                let bt = word(in s.r_body_total.as_slice(), f.idx) +% dlen;
                 let _bt = s.r_body_total.try_set(f.idx, bt);
                 if (flags & RF_HAS_CL) != 0 && bt > word(in s.r_cl.as_slice(), f.idx) {
                     malformed(inout s, inout dec, id, CODE_MESSAGE_ERROR);
                     return Result::Ok(());
                 }
                 if phase == PHASE_STREAMING && dlen > 0 && (flags & RF_NOTIFIED) == 0 {
-                    let _nf = s.r_flags.try_set(f.idx, flags | RF_FRAMED | RF_NOTIFIED);
+                    let _nf = s.r_flags.try_set(f.idx, flags | (RF_FRAMED | RF_NOTIFIED));
                     push_hev_1(inout s, HEV_BODY_READABLE, id);
                 }
             } else if phase == PHASE_TUNNEL {
@@ -1074,7 +1435,64 @@ fn request_frames(
 }
 
 pub fn server_drain_unblocked(
-    inout s: ServerCore,
+    inout s.{
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.max_frame_payload,
+        conn.cfg.streaming_request_bodies,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.next_peer_bidi,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions,
+        conn.server,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.stats.unknown_frames,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff
 ) -> Result[Unit, ConnectionError] {
@@ -1107,27 +1525,15 @@ pub fn server_drain_unblocked(
                         PHASE_BODY
                     };
                     let _sp = s.r_phase.try_set(f.idx, np);
-                    let total_bytes = sec_total_bytes(in s.conn.unb_meta.as_slice(), moff, count);
-                    let mut ubytes = ChunkSeq::new[u8]();
-                    ubytes.extend(in s.conn.unb_bytes[boff..wrapping_add(boff, total_bytes)]);
-                    let mut umeta = ChunkSeq::with_capacity[u64](wrapping_mul(count, 3));
-                    for k in 0..wrapping_mul(count, 3) {
-                        umeta.push(
-                            word(
-                                in s.conn.unb_meta.as_slice(),
-                                wrapping_add(wrapping_mul(moff, 3), k),
-                            ),
-                        );
-                    }
                     fields(
                         inout s,
                         inout dec,
                         id,
                         trailers,
-                        in ubytes.as_slice(),
-                        0,
-                        in umeta.as_slice(),
-                        0,
+                        in s.conn.unb_bytes.as_slice(),
+                        boff,
+                        in s.conn.unb_meta.as_slice(),
+                        moff,
                         count
                     );
                     match request_frames(inout s, inout dec, in h, id) {
@@ -1200,7 +1606,59 @@ pub fn server_read_plan(in s: ServerCore, id: u64, scratch_len: u64) -> ServerRe
 }
 
 pub fn server_on_read_data(
-    inout s: ServerCore,
+    inout s.{
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.max_frame_payload,
+        conn.cfg.streaming_request_bodies,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.next_peer_bidi,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions,
+        conn.server,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.stats.unknown_frames,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff,
     id: u64,
@@ -1231,14 +1689,75 @@ pub fn server_on_read_data(
     Result::Ok(())
 }
 
-pub fn server_on_zero_allowance(inout s: ServerCore, id: u64) {
+pub fn server_on_zero_allowance(inout s.{budget_blocked, r_id, r_phase}: ServerCore, id: u64) {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if f.found && word(in s.r_phase.as_slice(), f.idx) != PHASE_STREAMING {
         s.budget_blocked = true;
     }
 }
 
-pub fn server_on_peer_reset(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
+pub fn server_on_peer_reset(
+    inout s.{
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.resets_received,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64,
+    code: u64
+) {
     s.conn.stats.resets_received = inc(s.conn.stats.resets_received);
     core_cancel_stream(inout s.conn, inout dec, id);
     let f = bsearch_u64(in s.r_id.as_slice(), id);
@@ -1298,7 +1817,7 @@ pub fn server_relieve_budget(inout s: ServerCore, inout dec: DecoderCore) {
     let mut streaming: u64 = 0;
     for i in 0..s.r_id.len() {
         if word(in s.r_phase.as_slice(), i) == PHASE_STREAMING {
-            streaming = wrapping_add(streaming, stream_held_bytes(in s, i));
+            streaming = streaming +% stream_held_bytes(in s, i);
         }
     }
     if streaming > 0 {
@@ -1309,7 +1828,7 @@ pub fn server_relieve_budget(inout s: ServerCore, inout dec: DecoderCore) {
         if i == 0 {
             return;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let phase = word(in s.r_phase.as_slice(), i);
         if !phase_handed_out(phase) && stream_held_bytes(in s, i) > 0 {
             let id = word(in s.r_id.as_slice(), i);
@@ -1320,7 +1839,45 @@ pub fn server_relieve_budget(inout s: ServerCore, inout dec: DecoderCore) {
     }
 }
 
-pub fn server_on_write_failures(inout s: ServerCore) {
+pub fn server_on_write_failures(
+    inout s.{
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.unparsed,
+        conn.write_fail_codes,
+        conn.write_fail_ids,
+        r_flags,
+        r_reply,
+        r_id,
+        r_phase
+    }: ServerCore
+) {
     let n = s.conn.write_fail_ids.len();
     let empty = ChunkSeq::new[u8]();
     for i in 0..n {
@@ -1357,12 +1914,88 @@ pub fn server_on_write_failures(inout s: ServerCore) {
     s.conn.write_fail_codes.clear();
 }
 
-pub fn server_on_leaked(inout s: ServerCore, inout dec: DecoderCore, id: u64) {
+pub fn server_on_leaked(
+    inout s.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.leaked_responders,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_flags,
+        r_id,
+        r_phase,
+        r_reply
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64
+) {
     s.conn.stats.leaked_responders = inc(s.conn.stats.leaked_responders);
     server_reset_request(inout s, inout dec, id, CODE_INTERNAL_ERROR);
 }
 
-pub fn server_retire(inout s: ServerCore) {
+pub fn server_retire(
+    inout s.{
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.sess.s_cap_len,
+        conn.sess.s_cap_mode,
+        conn.sess.s_cap_q,
+        conn.sess.s_cap_rem,
+        conn.sess.s_cap_ty,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.s_kind,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q,
+        conn.r#out
+    }: ServerCore
+) {
     let mut i: u64 = 0;
     loop {
         if i >= s.r_id.len() {
@@ -1383,7 +2016,17 @@ pub fn server_retire(inout s: ServerCore) {
     }
 }
 
-pub fn server_shutdown(inout s: ServerCore) {
+pub fn server_shutdown(
+    inout s.{
+        conn.has_local,
+        conn.local_control,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        goaway_sent,
+        next_request_id
+    }: ServerCore
+) {
     let id = s.next_request_id;
     let send = match s.goaway_sent {
         Option::Some(g) => id < g,
@@ -1396,7 +2039,7 @@ pub fn server_shutdown(inout s: ServerCore) {
 }
 
 pub fn server_read_body_pre(
-    inout s: ServerCore,
+    inout s.{conn.pool, conn.scratch, r_body_q, r_flags, r_id, r_phase, r_reply}: ServerCore,
     id: u64,
     max_n: u64
 ) -> Result[BodyReadStep, SendError] {
@@ -1424,12 +2067,12 @@ pub fn server_read_body_pre(
     let need_read = d.len > 0 && !fin;
     Result::Ok(BodyReadStep {
         len: d.len,
-        end: end,
-        need_read: need_read,
+        end,
+        need_read,
     })
 }
 
-pub fn server_read_body_post(inout s: ServerCore, id: u64) {
+pub fn server_read_body_post(inout s.{r_flags, conn.pool, r_body_q, r_id}: ServerCore, id: u64) {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
         return;
@@ -1442,7 +2085,10 @@ pub fn server_read_body_post(inout s: ServerCore, id: u64) {
     }
 }
 
-pub fn server_take_trailers(inout s: ServerCore, id: u64) -> UnpackedFields {
+pub fn server_take_trailers(
+    inout s.{conn.hev.bytes, conn.hev.meta, conn.pool, conn.scratch, r_trl_q, r_id}: ServerCore,
+    id: u64
+) -> UnpackedFields {
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if !f.found {
         return UnpackedFields {
@@ -1477,7 +2123,7 @@ fn is_cl_name(in b: Slice[u8], lo: u64, nl: u64) -> bool {
     }
     let target = "content-length".as_bytes();
     for i in 0..14 {
-        if byte(in b, wrapping_add(lo, i)) != byte(in target, i) {
+        if byte(in b, lo +% i) != byte(in target, i) {
             return false;
         }
     }
@@ -1485,7 +2131,7 @@ fn is_cl_name(in b: Slice[u8], lo: u64, nl: u64) -> bool {
 }
 
 fn check_response_fields(
-    inout s: ServerCore,
+    inout s.{conn.msg_meta}: ServerCore,
     in bytes: Slice[u8],
     in meta: Slice[u64]
 ) -> Option[SendError] {
@@ -1493,7 +2139,7 @@ fn check_response_fields(
     let mut at: u64 = 0;
     s.conn.msg_meta.clear();
     for i in 0..count {
-        let m = wrapping_mul(i, 3);
+        let m = i *% 3;
         let nl = word(in meta, m);
         let vl = word(in meta, inc(m));
         if nl > 0 && byte(in bytes, at) == ASCII_COLON {
@@ -1505,7 +2151,7 @@ fn check_response_fields(
         s.conn.msg_meta.push(nl);
         s.conn.msg_meta.push(vl);
         s.conn.msg_meta.push(at);
-        at = wrapping_add(at, wrapping_add(nl, vl));
+        at = at +% (nl +% vl);
     }
     match message_check_trailers(in bytes, in s.conn.msg_meta.as_slice()) {
         Option::Some(e) => Option::Some(SendError::InvalidResponse(e)),
@@ -1514,7 +2160,13 @@ fn check_response_fields(
 }
 
 fn build_and_encode_response(
-    inout s: ServerCore,
+    inout s.{
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.msg_meta,
+        conn.cfg.max_stream_buffer
+    }: ServerCore,
     inout enc: EncoderCore,
     in h: Huff,
     id: u64,
@@ -1525,38 +2177,44 @@ fn build_and_encode_response(
     cl: u64,
     reserve: u64,
 ) -> Result[Unit, SendError] {
-    let mut fbytes = ChunkSeq::with_capacity[u8](wrapping_add(bytes.len(), 64));
-    let mut fmeta = ChunkSeq::with_capacity[u64](wrapping_add(meta.len(), 6));
+    s.conn.scratch.clear();
+    s.conn.msg_meta.clear();
     let status_name = ":status".as_bytes();
-    fbytes.extend(in status_name);
-    push_status_ascii(inout fbytes, status);
-    fmeta.push(7);
-    fmeta.push(3);
-    fmeta.push(0);
+    s.conn.scratch.extend(in status_name);
+    push_status_ascii(inout s.conn.scratch, status);
+    s.conn.msg_meta.push(7);
+    s.conn.msg_meta.push(3);
+    s.conn.msg_meta.push(0);
 
-    fbytes.extend(in bytes);
-    fmeta.extend(in meta);
+    s.conn.scratch.extend(in bytes);
+    s.conn.msg_meta.extend(in meta);
 
     if has_cl
         && !(status == HttpStatus::NoContent || (status == HttpStatus::NotModified && cl == 0))
     {
         let cl_name = "content-length".as_bytes();
-        fbytes.extend(in cl_name);
-        let dlen = push_u64_ascii(inout fbytes, cl);
-        fmeta.push(14);
-        fmeta.push(dlen);
-        fmeta.push(0);
+        s.conn.scratch.extend(in cl_name);
+        let dlen = push_u64_ascii(inout s.conn.scratch, cl);
+        s.conn.msg_meta.push(14);
+        s.conn.msg_meta.push(dlen);
+        s.conn.msg_meta.push(0);
     }
 
-    let bound = headers_frame_bound_meta(in fmeta.as_slice(), fmeta.len() / 3);
+    let bound = headers_frame_bound_meta(in s.conn.msg_meta.as_slice(), s.conn.msg_meta.len() / 3);
     let budget = sat_sub(
         s.conn.cfg.max_stream_buffer,
         out_queued(in s.conn.r#out, in s.conn.pool, id),
     );
-    if wrapping_add(bound, reserve) > budget {
+    if (bound +% reserve) > budget {
         return Result::Err(SendError::BufferFull);
     }
-    let block = enc_encode(inout enc, in h, id, in fbytes.as_slice(), in fmeta.as_slice());
+    let block = enc_encode(
+        inout enc,
+        in h,
+        id,
+        in s.conn.scratch.as_slice(),
+        in s.conn.msg_meta.as_slice()
+    );
     s.conn.scratch.clear();
     let _ok = put_record(inout s.conn.scratch, headers_type(), in block.as_slice());
     out_queue(inout s.conn.r#out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
@@ -1682,10 +2340,10 @@ pub fn server_send_data(
     if word(in s.r_reply.as_slice(), idx) != REPLY_HEADERS {
         return Result::Err(SendError::StreamGone);
     }
-    if data.len() == 0 {
+    if data.is_empty() {
         return Result::Ok(());
     }
-    let total = wrapping_add(word(in s.r_reply_sent.as_slice(), idx), data.len());
+    let total = word(in s.r_reply_sent.as_slice(), idx) +% data.len();
     if (flags & RF_REPLY_HAS_CL) != 0 && total > word(in s.r_reply_cl.as_slice(), idx) {
         return Result::Err(SendError::InvalidResponse(MessageError::ContentLengthMismatch));
     }
@@ -1693,7 +2351,7 @@ pub fn server_send_data(
         s.conn.cfg.max_stream_buffer,
         out_queued(in s.conn.r#out, in s.conn.pool, id),
     );
-    if wrapping_add(data.len(), 9) > budget {
+    if (data.len() +% 9) > budget {
         return Result::Err(SendError::BufferFull);
     }
     let _ss = s.r_reply_sent.try_set(idx, total);
@@ -1801,11 +2459,7 @@ pub fn server_send_whole(
     if bodyless && body.len() > 0 {
         return Result::Err(SendError::InvalidResponse(MessageError::ContentLengthMismatch));
     }
-    let reserve = if wire_body > 0 {
-        wrapping_add(wire_body, 9)
-    } else {
-        0
-    };
+    let reserve = if wire_body > 0 { wire_body +% 9 } else { 0 };
     match server_send_headers(
         inout s,
         inout enc,
@@ -1870,12 +2524,43 @@ pub fn server_accept_session_send(
     )
 }
 
-pub fn server_accept_session_establish(inout s: ServerCore, id: u64) {
+pub fn server_accept_session_establish(
+    inout s.{
+        conn.pool,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.datagrams_received,
+        conn.sess.stats.streams_accepted,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev
+    }: ServerCore,
+    id: u64
+) {
     establish_session(inout s.conn.sess, inout s.conn.pool, inout s.conn.sev, id);
 }
 
 pub fn server_close_session(
-    inout s: ServerCore,
+    inout s.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool,
+        conn.sess,
+        conn.sev,
+        conn.stats.responses,
+        conn.unparsed,
+        r_reply,
+        conn.error,
+        r_id
+    }: ServerCore,
     id: u64,
     code: u32,
     in reason: Slice[u8]
@@ -1943,7 +2628,47 @@ pub fn server_close_session(
     Result::Ok(Option::None)
 }
 
-pub fn server_reset_request(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
+pub fn server_reset_request(
+    inout s.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_flags,
+        r_reply,
+        r_id,
+        r_phase
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64,
+    code: u64
+) {
     out_discard(inout s.conn.r#out, inout s.conn.pool, id);
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if f.found {

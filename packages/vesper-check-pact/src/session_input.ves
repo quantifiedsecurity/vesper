@@ -43,7 +43,7 @@ pub fn opt_sym(in nmap: ChunkSeq[u32], word: u64) -> u32 {
     if word == 0 {
         0
     } else {
-        inc32(u32_at(in nmap, wrapping_sub(word, 1)))
+        inc32(u32_at(in nmap, word -% 1))
     }
 }
 
@@ -88,18 +88,18 @@ pub fn read_session_meta(
     }
 
     SessionMeta {
-        pkg_name: pkg_name,
-        pkg_ver: pkg_ver,
-        max_depth: max_depth,
-        max_steps: max_steps,
-        max_fix: max_fix,
-        fingerprint: fingerprint,
-        prelude_adts: prelude_adts,
-        eff_local: eff_local,
-        eff_name: eff_name,
-        eff_gen_start: eff_gen_start,
-        eff_gen_count: eff_gen_count,
-        eff_gens: eff_gens
+        pkg_name,
+        pkg_ver,
+        max_depth,
+        max_steps,
+        max_fix,
+        fingerprint,
+        prelude_adts,
+        eff_local,
+        eff_name,
+        eff_gen_start,
+        eff_gen_count,
+        eff_gens
     }
 }
 
@@ -135,88 +135,158 @@ pub fn read_q_names(
     inout nmap: ChunkSeq[u32]
 ) {
     let count = reader.word(in bytes);
-    for _ in 0..count {
+    let base = nmap.len();
+    nmap.resize(base +% count, 0);
+    for index in 0..count {
         let len = reader.word(in bytes);
         let start = reader.pos;
-        let symbol = names.intern(in bytes[start..wrapping_add(start, len)]);
-        nmap.push(symbol);
-        let padded = wrapping_mul(wrapping_add(len, 7) / 8, 8);
-        reader.pos = wrapping_add(start, padded);
+        let symbol = names.intern(in bytes[start..(start +% len)]);
+        let _ = nmap.try_set(base +% index, symbol);
+        let padded = ((len +% 7) / 8) *% 8;
+        reader.pos = start +% padded;
     }
+}
+
+// A batch owns these translation tables. Different queries number their
+// symbols and types independently, so reset both before reading a header.
+pub struct QueryMaps {
+    pub names: ChunkSeq[u32],
+    pub types: ChunkSeq[u32]
+}
+
+pub fn query_maps() -> QueryMaps {
+    QueryMaps { names: ChunkSeq::new[u32](), types: ChunkSeq::new[u32]() }
+}
+
+impl QueryMaps {
+    pub fn read(
+        inout self,
+        inout reader: Reader,
+        in bytes: Slice[u8],
+        inout ctx.{names, types}: Ctx
+    ) {
+        self.names.clear();
+        self.types.clear();
+        read_q_names(inout reader, in bytes, inout ctx.names, inout self.names);
+        read_q_types(inout reader, in bytes, inout ctx, in self.names, inout self.types);
+    }
+}
+
+// The function's arguments remain live while its effect row is decoded.
+// Each table can reuse these four buffers for every type it interns.
+struct TypeBuffers {
+    args: ChunkSeq[u32],
+    passes: ChunkSeq[u8],
+    effects: ChunkSeq[EffNode],
+    effect_args: ChunkSeq[u32]
 }
 
 fn read_q_row(
     inout reader: Reader,
     in bytes: Slice[u8],
-    inout ctx: Ctx,
+    inout ctx.{types}: Ctx,
     in nmap: ChunkSeq[u32],
-    in tmap: ChunkSeq[u32]
+    in tmap: ChunkSeq[u32],
+    inout buffers.{effects, effect_args}: TypeBuffers
 ) -> u32 {
     let count = reader.word(in bytes);
-    let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    buffers.effects.clear();
+    buffers.effect_args.clear();
     for _ in 0..count {
         let label = opt_sym(in nmap, reader.word(in bytes));
         let name = sym(in nmap, reader.word(in bytes));
         let arg_count = reader.word(in bytes);
-        let arg_start = n32(args.len());
+        let arg_start = n32(buffers.effect_args.len());
         for _ in 0..arg_count {
-            args.push(u32_at(in tmap, reader.word(in bytes)));
+            buffers.effect_args.push(u32_at(in tmap, reader.word(in bytes)));
         }
-        effs.push(EffNode { label: label, name: name, a: arg_start, n: n32(arg_count) });
+        buffers.effects.push(EffNode { label, name, a: arg_start, n: n32(arg_count) });
     }
     let tail = opt_sym(in nmap, reader.word(in bytes));
-    ctx.types.mk_row(in effs, in args, tail)
+    ctx.types.mk_row(in buffers.effects, in buffers.effect_args, tail)
 }
+
+const Q_LITERAL: u64 = 0;
+const Q_NAMED: u64 = 1;
+const Q_TUPLE: u64 = 2;
+const Q_FUNCTION: u64 = 3;
+const Q_ROW: u64 = 4;
 
 pub fn read_q_types(
     inout reader: Reader,
     in bytes: Slice[u8],
-    inout ctx: Ctx,
+    inout ctx.{types}: Ctx,
     in nmap: ChunkSeq[u32],
     inout tmap: ChunkSeq[u32]
 ) {
     let count = reader.word(in bytes);
-    for _ in 0..count {
+    let mut buffers = TypeBuffers {
+        args: ChunkSeq::new[u32](),
+        passes: ChunkSeq::new[u8](),
+        effects: ChunkSeq::new[EffNode](),
+        effect_args: ChunkSeq::new[u32]()
+    };
+    let base = tmap.len();
+    tmap.resize(base +% count, 0);
+    for index in 0..count {
         let kind = reader.word(in bytes);
         let mut id: u32 = 0;
-        if kind == 0 {
+        if kind == Q_LITERAL {
             let neg = reader.word(in bytes) != 0;
             id = ctx.types.literal(neg, reader.word(in bytes));
-        } else if kind == 1 {
-            let name = sym(in nmap, reader.word(in bytes));
+        } else if kind == Q_NAMED || kind == Q_TUPLE {
+            let name = if kind == Q_NAMED {
+                sym(in nmap, reader.word(in bytes))
+            } else {
+                0
+            };
             let arg_count = reader.word(in bytes);
-            let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](arg_count);
+            buffers.args.clear();
+            buffers.args.reserve(arg_count);
             for _ in 0..arg_count {
-                args.push(u32_at(in tmap, reader.word(in bytes)));
+                buffers.args.push(u32_at(in tmap, reader.word(in bytes)));
             }
-            id = ctx.types.named(name, in args);
-        } else if kind == 2 {
+            id = if kind == Q_NAMED {
+                ctx.types.named(name, in buffers.args)
+            } else {
+                ctx.types.tuple(in buffers.args)
+            };
+        } else if kind == Q_FUNCTION {
             let arg_count = reader.word(in bytes);
-            let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](arg_count);
+            buffers.args.clear();
+            buffers.passes.clear();
+            buffers.args.reserve(arg_count);
+            buffers.passes.reserve(arg_count);
             for _ in 0..arg_count {
-                args.push(u32_at(in tmap, reader.word(in bytes)));
-            }
-            id = ctx.types.tuple(in args);
-        } else if kind == 3 {
-            let arg_count = reader.word(in bytes);
-            let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](arg_count);
-            let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](arg_count);
-            for _ in 0..arg_count {
-                passes.push(wrapping_u8(reader.word(in bytes)));
-                args.push(u32_at(in tmap, reader.word(in bytes)));
+                buffers.passes.push(wrapping_u8(reader.word(in bytes)));
+                buffers.args.push(u32_at(in tmap, reader.word(in bytes)));
             }
             let result = u32_at(in tmap, reader.word(in bytes));
-            let row = read_q_row(inout reader, in bytes, inout ctx, in nmap, in tmap);
+            let row = read_q_row(
+                inout reader,
+                in bytes,
+                inout ctx,
+                in nmap,
+                in tmap,
+                inout buffers
+            );
             let mode = wrapping_u8(reader.word(in bytes));
-            id = ctx.types.mk_with(K_FN, mode, 0, in args, in passes, result, row, 0);
-        } else if kind == 4 {
-            let row = read_q_row(inout reader, in bytes, inout ctx, in nmap, in tmap);
+            id = ctx.types
+                .mk_with(K_FN, mode, 0, in buffers.args, in buffers.passes, result, row, 0);
+        } else if kind == Q_ROW {
+            let row = read_q_row(
+                inout reader,
+                in bytes,
+                inout ctx,
+                in nmap,
+                in tmap,
+                inout buffers
+            );
             id = ctx.types.row_type(row);
         } else {
             id = ctx.types.infer;
         }
-        tmap.push(id);
+        let _ = tmap.try_set(base +% index, id);
     }
 }
 
@@ -234,19 +304,13 @@ fn read_q_goal(
     for _ in 0..arg_count {
         let is_row = reader.word(in bytes) != 0;
         let ty = u32_at(in tmap, reader.word(in bytes));
-        args.push(QArg { is_row: is_row, ty: ty });
+        args.push(QArg { is_row, ty });
     }
     let brand_opt = opt_sym(in nmap, reader.word(in bytes));
-    QGoal {
-        self_ty: self_ty,
-        trait_name: trait_name,
-        brand_opt: brand_opt,
-        arg_start: arg_start,
-        arg_count: n32(arg_count)
-    }
+    QGoal { self_ty, trait_name, brand_opt, arg_start, arg_count: n32(arg_count) }
 }
 
-pub fn read_query(in bytes: Slice[u8], inout ctx: Ctx) -> QuerySpec {
+pub fn read_query(in bytes: Slice[u8], inout ctx.{names, types}: Ctx) -> QuerySpec {
     let mut reader = Reader { pos: 0 };
     let mut nmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
     read_q_names(inout reader, in bytes, inout ctx.names, inout nmap);
@@ -259,7 +323,7 @@ pub fn read_query(in bytes: Slice[u8], inout ctx: Ctx) -> QuerySpec {
         let name = sym(in nmap, reader.word(in bytes));
         let bound = wrapping_u8(reader.word(in bytes));
         let row = reader.word(in bytes) != 0;
-        env_params.push(Gen { name: name, bound: bound, row: row });
+        env_params.push(Gen { name, bound, row });
     }
 
     let assumption_count = reader.word(in bytes);
@@ -293,15 +357,15 @@ pub fn read_query(in bytes: Slice[u8], inout ctx: Ctx) -> QuerySpec {
     let goal = read_q_goal(inout reader, in bytes, in nmap, in tmap, inout args);
 
     QuerySpec {
-        env_params: env_params,
-        assumptions: assumptions,
-        args: args,
-        scope_at: scope_at,
-        scope_len: scope_len,
-        scope_models: scope_models,
-        infer_names: infer_names,
-        infer_kinds: infer_kinds,
-        goal: goal
+        env_params,
+        assumptions,
+        args,
+        scope_at,
+        scope_len,
+        scope_models,
+        infer_names,
+        infer_kinds,
+        goal
     }
 }
 

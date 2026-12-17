@@ -66,8 +66,8 @@ pub linear struct GrpcHttp2Response {
 
 fn push_be(inout output: ChunkSeq[u8], value: u64, width: u64) {
     for index in 0..width {
-        let remaining = wrapping_sub(width, wrapping_add(index, 1));
-        let shift = wrapping_mul(wrapping_u32(remaining), BITS_PER_BYTE);
+        let remaining = width -% (index +% 1);
+        let shift = wrapping_u32(remaining) *% BITS_PER_BYTE;
         output.push(wrapping_u8(wrapping_shr_u64(value, shift)));
     }
 }
@@ -78,13 +78,13 @@ fn client_stream_id(stream_id: u32) -> bool {
 
 fn hpack_string_size(length: u64) -> u64 {
     if length < HPACK_INTEGER_MASK {
-        return wrapping_add(length, 1);
+        return length +% 1;
     }
-    let mut remaining = wrapping_sub(length, HPACK_INTEGER_MASK);
-    let mut size = wrapping_add(length, 2);
+    let mut remaining = length -% HPACK_INTEGER_MASK;
+    let mut size = length +% 2;
     while remaining > HPACK_INTEGER_MASK {
         remaining = wrapping_shr_u64(remaining, HPACK_INTEGER_BITS);
-        size = wrapping_add(size, 1);
+        size = size +% 1;
     }
     size
 }
@@ -95,7 +95,7 @@ fn hpack_string(inout output: ChunkSeq[u8], in bytes: Slice[u8]) {
         output.push(wrapping_u8(length));
     } else {
         output.push(wrapping_u8(HPACK_INTEGER_MASK));
-        let mut remaining = wrapping_sub(length, HPACK_INTEGER_MASK);
+        let mut remaining = length -% HPACK_INTEGER_MASK;
         while remaining > HPACK_INTEGER_MASK {
             output.push(wrapping_u8(remaining & HPACK_INTEGER_MASK) | HPACK_CONTINUATION_BIT);
             remaining = wrapping_shr_u64(remaining, HPACK_INTEGER_BITS);
@@ -112,11 +112,11 @@ fn content_type(inout output: ChunkSeq[u8]) {
 }
 
 fn content_type_size() -> u64 {
-    wrapping_add(CONTENT_TYPE_NAME_BYTES, hpack_string_size(CONTENT_TYPE.len()))
+    CONTENT_TYPE_NAME_BYTES +% hpack_string_size(CONTENT_TYPE.len())
 }
 
 fn valid_authority_bytes(in authority: Slice[u8]) -> bool {
-    if authority.len() == 0 {
+    if authority.is_empty() {
         return false;
     }
     for byte in authority {
@@ -182,16 +182,12 @@ pub fn encode_unary_grpc_http2_request(
     {
         return Option::None;
     }
-    let static_size = wrapping_add(
-        wrapping_add(REQUEST_PREFIX_BYTES, content_type_size()),
-        wrapping_add(hpack_string_size(TE_NAME.len()), hpack_string_size(TE_VALUE.len()))
-    );
-    let length = wrapping_add(
-        static_size,
-        wrapping_add(hpack_string_size(authority.len()), hpack_string_size(path.len()))
-    );
+    let static_size = (REQUEST_PREFIX_BYTES +% content_type_size())
+        +% (hpack_string_size(TE_NAME.len()) +% hpack_string_size(TE_VALUE.len()));
+    let length = static_size
+        +% (hpack_string_size(authority.len()) +% hpack_string_size(path.len()));
     if length > max_frame_payload
-        || wrapping_add(FRAME_HEADER_BYTES, length) > max_output_bytes
+        || (FRAME_HEADER_BYTES +% length) > max_output_bytes
         || !valid_authority_bytes(in authority.as_bytes())
         || !valid_rpc_path(in path.as_bytes())
     {
@@ -232,15 +228,15 @@ pub fn open_grpc_http2_response(
     max_output_bytes: u64
 ) -> Option[(GrpcHttp2Response, ChunkSeq[u8])] {
     // Indexed :status, literal content-type name index, and a string length.
-    let length = wrapping_add(1, content_type_size());
-    if !client_stream_id(stream_id) || wrapping_add(FRAME_HEADER_BYTES, length) > max_output_bytes {
+    let length = 1 +% content_type_size();
+    if !client_stream_id(stream_id) || (FRAME_HEADER_BYTES +% length) > max_output_bytes {
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();
     frame_header(inout output, stream_id, length, HEADERS_FRAME, END_HEADERS);
     output.push(HPACK_INDEXED_STATUS_200);
     content_type(inout output);
-    Option::Some((GrpcHttp2Response { stream_id: stream_id }, output))
+    Option::Some((GrpcHttp2Response { stream_id }, output))
 }
 
 // Split one complete uncompressed gRPC envelope into bounded DATA frames.
@@ -282,7 +278,7 @@ fn append_grpc_http2_data(
     last_flags: u8
 ) -> bool {
     let length = envelope.len();
-    if length > available_window || length > wrapping_sub(max_output_bytes, output.len()) {
+    if length > available_window || length > (max_output_bytes -% output.len()) {
         return false;
     }
     let (_, tail) = match decode_grpc_frame(in envelope, 0, length) {
@@ -294,17 +290,17 @@ fn append_grpc_http2_data(
     }
     let mut cursor = 0;
     while cursor < length {
-        let remaining = wrapping_sub(length, cursor);
+        let remaining = length -% cursor;
         let chunk = if remaining < max_frame_payload {
             remaining
         } else {
             max_frame_payload
         };
-        let budget = wrapping_sub(max_output_bytes, output.len());
-        if budget < FRAME_HEADER_BYTES || chunk > wrapping_sub(budget, FRAME_HEADER_BYTES) {
+        let budget = max_output_bytes -% output.len();
+        if budget < FRAME_HEADER_BYTES || chunk > (budget -% FRAME_HEADER_BYTES) {
             return false;
         }
-        let end = wrapping_add(cursor, chunk);
+        let end = cursor +% chunk;
         let flags = if end == length { last_flags } else { NO_FLAGS };
         frame_header(inout output, stream_id, chunk, DATA_FRAME, flags);
         output.extend(in envelope[cursor..end]);
@@ -314,7 +310,7 @@ fn append_grpc_http2_data(
 }
 
 fn decimal_digit(value: u32) -> u8 {
-    wrapping_add(ASCII_ZERO, wrapping_u8(value))
+    ASCII_ZERO +% wrapping_u8(value)
 }
 
 // End the response with a literal grpc-status trailer. Failure returns
@@ -326,8 +322,8 @@ pub fn finish_grpc_http2_response(
 ) -> Result[ChunkSeq[u8], GrpcHttp2Response] {
     // New literal name, name length and value length.
     let status_bytes = if status < DECIMAL_RADIX { 1 } else { 2 };
-    let length = wrapping_add(wrapping_add(TRAILER_PREFIX_BYTES, STATUS_NAME.len()), status_bytes);
-    if status > MAX_GRPC_STATUS || wrapping_add(FRAME_HEADER_BYTES, length) > max_output_bytes {
+    let length = (TRAILER_PREFIX_BYTES +% STATUS_NAME.len()) +% status_bytes;
+    if status > MAX_GRPC_STATUS || (FRAME_HEADER_BYTES +% length) > max_output_bytes {
         return Result::Err(response);
     }
     let GrpcHttp2Response { stream_id } = response;

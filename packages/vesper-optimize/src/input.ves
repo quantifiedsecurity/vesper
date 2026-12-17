@@ -19,7 +19,7 @@ pub struct Reader {
 impl Reader {
     pub fn word(inout self, in bytes: Slice[u8]) -> u64 {
         let value = bytes.try_read_u64_le(self.pos).unwrap_or(0);
-        self.pos = wrapping_add(self.pos, 8);
+        self.pos = self.pos +% 8;
         value
     }
 
@@ -96,7 +96,7 @@ pub fn cap_at(in caps: ChunkSeq[u64], i: u32) -> u64 {
     caps.try_get(widen_u64(i)).unwrap_or(0)
 }
 
-fn push_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
+fn push_list(inout ast.{lists, pool}: Ast, in words: Slice[u32]) -> u32 {
     let n = words.len();
     if n == 0 {
         return 0;
@@ -108,17 +108,22 @@ fn push_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
             Option::None => {}
         }
     }
-    let list = ast.lists.alloc(ListRef { first: first, len: wrapping_u32(n) });
+    let list = ast.lists.alloc(ListRef { first, len: wrapping_u32(n) });
     list.raw()
 }
 
 fn node(kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> ExprNode {
-    ExprNode { kind: kind, start: start, end: end, a: a, b: b, c: c, d: 0, e: 0 }
+    ExprNode { kind, start, end, a, b, c, d: 0, e: 0 }
 }
 
 // Appends an expression to the tree with its two capacities; returns its
 // index.
-pub fn add_expr(inout tree: Tree, expr: ExprNode, primary_cap: u64, args_cap: u64) -> u32 {
+pub fn add_expr(
+    inout tree.{args_cap, ast.exprs, primary_cap}: Tree,
+    expr: ExprNode,
+    primary_cap: u64,
+    args_cap: u64
+) -> u32 {
     let id = tree.ast.exprs.alloc(expr);
     tree.primary_cap.push(primary_cap);
     tree.args_cap.push(args_cap);
@@ -127,25 +132,36 @@ pub fn add_expr(inout tree: Tree, expr: ExprNode, primary_cap: u64, args_cap: u6
 
 // An integer literal node of `value` (in the AST's sign and magnitude
 // form).
-pub fn add_int(inout tree: Tree, value: i128, start: u32, end: u32) -> u32 {
+pub fn add_int(
+    inout tree.{args_cap, ast.exprs, ast.lits, primary_cap}: Tree,
+    value: i128,
+    start: u32,
+    end: u32
+) -> u32 {
     let neg = value < 0;
     // `i128::MIN` negates to itself; its magnitude 2^127 is that bit pattern.
     let magnitude = wrapping_u128(if neg { wrapping_neg_i128(value) } else { value });
     let lit = tree.ast.lits.alloc(Lit {
         kind: 1,
-        neg: neg,
+        neg,
         bits: wrapping_u64(magnitude),
         hi: wrapping_u64(magnitude >> 64)
     });
     add_expr(inout tree, node(1, start, end, lit.raw(), 0, 0), 0, 0)
 }
 
-pub fn add_name(inout tree: Tree, sym: u32, len: u64, start: u32, end: u32) -> u32 {
+pub fn add_name(
+    inout tree.{args_cap, ast.exprs, primary_cap}: Tree,
+    sym: u32,
+    len: u64,
+    start: u32,
+    end: u32
+) -> u32 {
     add_expr(inout tree, node(2, start, end, sym, 0, 0), len, 0)
 }
 
 pub fn add_binary(
-    inout tree: Tree,
+    inout tree.{args_cap, ast.exprs, primary_cap}: Tree,
     op: u32,
     cap: u64,
     left: u32,
@@ -158,7 +174,7 @@ pub fn add_binary(
 
 // A two-argument call `callee(in left, in right)` with no type arguments.
 pub fn add_call2(
-    inout tree: Tree,
+    inout tree.{args_cap, ast.args, ast.exprs, ast.lists, ast.pool, primary_cap}: Tree,
     callee: u32,
     left: u32,
     right: u32,
@@ -174,7 +190,7 @@ pub fn add_call2(
     let mut words = ChunkSeq::new[u32]();
     words.push(left_arg.raw());
     words.push(right_arg.raw());
-    let args = push_list(inout tree.ast, in words);
+    let args = push_list(inout tree.ast, in words.as_slice());
     add_expr(inout tree, node(6, start, end, callee, 0, args), 0, 2)
 }
 
@@ -195,16 +211,16 @@ pub fn sym_of(in tree: Tree, name_index: u64) -> u32 {
 }
 
 // Names: a count, then each name's byte length and bytes, padded to words.
-pub fn read_names(inout reader: Reader, in input: Str, inout tree: Tree) {
+pub fn read_names(inout reader: Reader, in input: Str, inout tree.{ast.names, symbols}: Tree) {
     let bytes = input.as_bytes();
     tree.symbols.clear();
     let count = reader.word(in bytes);
     for i in 0..count {
         let len = reader.word(in bytes);
         let start = reader.pos;
-        let sym = tree.ast.names.intern(in input[start..wrapping_add(start, len)]);
+        let sym = tree.ast.names.intern(in input[start..(start +% len)]);
         tree.symbols.push(sym.id());
-        reader.pos = wrapping_add(start, wrapping_mul(wrapping_add(len, 7) / 8, 8));
+        reader.pos = start +% (((len +% 7) / 8) *% 8);
     }
 }
 
@@ -216,13 +232,13 @@ pub fn read_names_text(
     in bytes: Slice[u8],
     in text: Str,
     inout text_offset: u64,
-    inout tree: Tree
+    inout tree.{ast.names, symbols}: Tree
 ) {
     tree.symbols.clear();
     let count = reader.word(in bytes);
     for i in 0..count {
         let len = reader.word(in bytes);
-        let end = wrapping_add(text_offset, len);
+        let end = text_offset +% len;
         let sym = tree.ast.names.intern(in text[text_offset..end]);
         tree.symbols.push(sym.id());
         text_offset = end;
@@ -254,7 +270,7 @@ pub fn read_exprs(
             let neg = reader.word(in bytes) != 0;
             let bits = reader.word(in bytes);
             let hi = reader.word(in bytes);
-            let lit = tree.ast.lits.alloc(Lit { kind: lit_kind, neg: neg, bits: bits, hi: hi });
+            let lit = tree.ast.lits.alloc(Lit { kind: lit_kind, neg, bits, hi });
             add_expr(inout tree, node(1, start, end, lit.raw(), 0, 0), 0, 0)
         } else if kind == 2 {
             let sym = sym_of(in tree, reader.word(in bytes));
@@ -271,21 +287,18 @@ pub fn read_exprs(
                 let ty = tree.ast.types.alloc(TypeNode { kind: 5, a: 0, b: 0, c: 0, d: 0 });
                 type_words.push(ty.raw());
             }
-            let types = push_list(inout tree.ast, in type_words);
+            let types = push_list(inout tree.ast, in type_words.as_slice());
             let mut arg_words = ChunkSeq::new[u32]();
             for j in 0..arg_count {
                 let pass = wrapping_u8(reader.word(in bytes));
                 let explicit = reader.word(in bytes) != 0;
                 let arg_expr = mapped(in map, reader.word(in bytes));
-                let arg = tree.ast.args.alloc(ArgNode {
-                    pass: pass,
-                    explicit: explicit,
-                    expr: arg_expr,
-                    projections: 0
-                });
+                let arg = tree.ast
+                    .args
+                    .alloc(ArgNode { pass, explicit, expr: arg_expr, projections: 0 });
                 arg_words.push(arg.raw());
             }
-            let args = push_list(inout tree.ast, in arg_words);
+            let args = push_list(inout tree.ast, in arg_words.as_slice());
             add_expr(inout tree, node(6, start, end, callee, types, args), types_cap, args_cap)
         } else if kind == 11 {
             let op = sym_of(in tree, reader.word(in bytes));
@@ -315,7 +328,7 @@ pub fn read_types(inout reader: Reader, in bytes: Slice[u8], inout types: ChunkS
         let start = reader.word32(in bytes);
         let end = reader.word32(in bytes);
         let code = wrapping_u8(reader.word(in bytes));
-        types.push(TypeRow { start: start, end: end, code: code });
+        types.push(TypeRow { start, end, code });
     }
 }
 
@@ -327,7 +340,7 @@ pub fn type_code(in types: ChunkSeq[TypeRow], start: u32, end: u32) -> u8 {
         if lo >= hi {
             return 0;
         }
-        let mid = wrapping_add(lo, (wrapping_sub(hi, lo)) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let row = match types.try_get(mid) {
             Option::Some(v) => v,
             Option::None => return 0,
@@ -336,7 +349,7 @@ pub fn type_code(in types: ChunkSeq[TypeRow], start: u32, end: u32) -> u8 {
             return row.code;
         }
         if row.start < start || (row.start == start && row.end < end) {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -368,13 +381,13 @@ pub fn read_cert(inout reader: Reader, in bytes: Slice[u8], inout cert: Cert) {
         let w2 = reader.word(in bytes);
         let w3 = reader.word(in bytes);
         let row = if tag == 0 {
-            TermRow { kind: kind, tag: 0, op: 0, value: wide(w1, w2), a: 0, b: 0 }
+            TermRow { kind, tag: 0, op: 0, value: wide(w1, w2), a: 0, b: 0 }
         } else if tag == 1 {
-            TermRow { kind: kind, tag: 1, op: 0, value: 0, a: wrapping_u32(w1), b: 0 }
+            TermRow { kind, tag: 1, op: 0, value: 0, a: wrapping_u32(w1), b: 0 }
         } else {
             TermRow {
-                kind: kind,
-                tag: tag,
+                kind,
+                tag,
                 op: wrapping_u8(w1),
                 value: 0,
                 a: wrapping_u32(w2),
@@ -397,8 +410,8 @@ pub fn read_cert(inout reader: Reader, in bytes: Slice[u8], inout cert: Cert) {
         let w6 = reader.word(in bytes);
         let row = if tag == 1 {
             ProofRow {
-                from: from,
-                to: to,
+                from,
+                to,
                 tag: 1,
                 rule: w1,
                 b0: w2,
@@ -406,15 +419,15 @@ pub fn read_cert(inout reader: Reader, in bytes: Slice[u8], inout cert: Cert) {
                 b2: w4,
                 len: w5,
                 has_guard: w6 != 0,
-                guard: wrapping_u32(wrapping_sub(w6, 1)),
+                guard: wrapping_u32(w6 -% 1),
                 p0: 0,
                 p1: 0
             }
         } else {
             ProofRow {
-                from: from,
-                to: to,
-                tag: tag,
+                from,
+                to,
+                tag,
                 rule: 0,
                 b0: 0,
                 b1: 0,

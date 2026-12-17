@@ -104,24 +104,29 @@ const BUILT: u64 = 0;
 /// reservation.
 const MEMORY_RESERVATION_OPTION: &str = "memory-reservation";
 /// The address space Wasmtime reserves for each linear memory of the port
-/// and exe builders: the exe builder's 16 GiB memory64 ceiling, above the
-/// port builder's 8 GiB heap. Reserving it commits no RAM. Under Wasmtime's
+/// builder and precompiled tools. Reserving it commits no RAM. Under Wasmtime's
 /// smaller default, a 64-bit heap that grows past its reservation moves:
 /// Wasmtime copies the whole accessible heap into a new mapping, so both are
 /// resident for a moment and the copy commits every page. hybrid_driver's
 /// first port-builder process peaked at 13.2 GB that way, for an 8 GiB heap
 /// (#6459).
 pub const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The raw, single-threaded executable builder has a private 35-bit heap.
+const EXE_RESERVATION_BYTES: u64 = 1 << 35;
 
 /// The Wasmtime options that reserve [`MEMORY_RESERVATION_BYTES`] for each
 /// linear memory, on a 64-bit host (none on a 32-bit one, whose address
 /// space cannot hold it). A precompiled component must be compiled with the
 /// same options it runs with: Wasmtime refuses to load it otherwise.
 pub fn memory_reservation_args() -> Vec<String> {
+    reservation_args(MEMORY_RESERVATION_BYTES)
+}
+
+fn reservation_args(bytes: u64) -> Vec<String> {
     if cfg!(target_pointer_width = "64") {
         vec![
             "-O".to_string(),
-            format!("{MEMORY_RESERVATION_OPTION}={MEMORY_RESERVATION_BYTES}"),
+            format!("{MEMORY_RESERVATION_OPTION}={bytes}"),
         ]
     } else {
         Vec::new()
@@ -224,6 +229,14 @@ fn check_serial_version(version: &[u8]) -> Result<(), String> {
 /// Start each raw builder phase on the selected host. An explicit serial
 /// selection must never run another engine, even for an explicit Request.
 pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, String> {
+    builder_with_reservation(runtime, backend, MEMORY_RESERVATION_BYTES)
+}
+
+fn builder_with_reservation(
+    runtime: &Path,
+    backend: Backend,
+    bytes: u64,
+) -> Result<Command, String> {
     if let Some(serial) = serial_path(backend) {
         let canonical = |path: &Path| {
             path.canonicalize()
@@ -255,7 +268,7 @@ pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, Stri
     }
     // Keep Wasmtime's reservation identical across compilation and execution.
     let mut command = Command::new(runtime);
-    command.arg("run").args(memory_reservation_args());
+    command.arg("run").args(reservation_args(bytes));
     Ok(command)
 }
 
@@ -850,7 +863,8 @@ impl ExeHost {
     ) -> Result<Command, String> {
         match self {
             Self::Wasmtime => {
-                let mut command = builder_command(wasmtime, backend)?;
+                let mut command =
+                    builder_with_reservation(wasmtime, backend, EXE_RESERVATION_BYTES)?;
                 for (key, value) in env {
                     command.arg("--env").arg(format!("{key}={value}"));
                 }
@@ -1427,6 +1441,27 @@ mod host_tests {
             let host = ExeHost::select(runner, None, Backend::Cranelift).unwrap();
             assert_eq!(host, ExeHost::Wasmtime);
         }
+    }
+
+    #[test]
+    fn only_the_raw_executable_builder_reserves_the_larger_heap() {
+        let compiler = builder_command(Path::new("wasmtime"), Backend::Cranelift).unwrap();
+        let exe = ExeHost::Wasmtime
+            .command(
+                Path::new("wasmtime"),
+                Backend::Cranelift,
+                Path::new("/sandbox"),
+                &[],
+                Path::new("exe-builder.wasm"),
+            )
+            .unwrap();
+        let expected = |bytes| {
+            let mut prefix = vec![String::from("run")];
+            prefix.extend(reservation_args(bytes));
+            prefix
+        };
+        assert_eq!(args(&compiler), expected(MEMORY_RESERVATION_BYTES));
+        assert!(args(&exe).starts_with(&expected(EXE_RESERVATION_BYTES)));
     }
 
     #[test]

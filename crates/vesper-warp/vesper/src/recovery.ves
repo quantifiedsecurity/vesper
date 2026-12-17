@@ -75,31 +75,23 @@ fn app_space() -> u64 {
 
 // `x * k` saturating, for the constant factors recovery uses.
 fn sat_mul3(x: u64) -> u64 {
-    if x > u64_max() / 3 {
-        u64_max()
-    } else {
-        wrapping_mul(x, 3)
-    }
+    if x > u64_max() / 3 { u64_max() } else { x *% 3 }
 }
 
 fn sat_mul4(x: u64) -> u64 {
-    if x > u64_max() / 4 {
-        u64_max()
-    } else {
-        wrapping_mul(x, 4)
-    }
+    if x > u64_max() / 4 { u64_max() } else { x *% 4 }
 }
 
 fn sat_mul1000(x: u64) -> u64 {
     if x > u64_max() / NS_PER_US {
         u64_max()
     } else {
-        wrapping_mul(x, NS_PER_US)
+        x *% NS_PER_US
     }
 }
 
 fn sat_sub(a: u64, b: u64) -> u64 {
-    if b > a { 0 } else { wrapping_sub(a, b) }
+    if b > a { 0 } else { a -% b }
 }
 
 fn max64(a: u64, b: u64) -> u64 {
@@ -116,7 +108,7 @@ fn rem(a: u64, b: u64) -> u64 {
     } else if a < b {
         a
     } else {
-        let r = wrapping_sub(a, b);
+        let r = a -% b;
         if r < b { r } else { a % b }
     }
 }
@@ -134,15 +126,19 @@ pub fn rtt_new(initial_rtt_ns: u64) -> Rtt {
     }
 }
 
+fn abs_diff(a: u64, b: u64) -> u64 {
+    max64(a, b) -% min64(a, b)
+}
+
 // `(3a + b) / 4` and `(7a + b) / 8` exactly, without a wider type.
 fn three_quarters(a: u64, b: u64) -> u64 {
-    let lo = wrapping_shr_u64(wrapping_add(wrapping_mul(a & 3, 3), b & 3), 2);
-    wrapping_add(wrapping_add(wrapping_mul(wrapping_shr_u64(a, 2), 3), wrapping_shr_u64(b, 2)), lo)
+    let lo = wrapping_shr_u64(((a & 3) *% 3) +% (b & 3), 2);
+    (((wrapping_shr_u64(a, 2) *% 3) +% wrapping_shr_u64(b, 2)) +% lo)
 }
 
 fn seven_eighths(a: u64, b: u64) -> u64 {
-    let lo = wrapping_shr_u64(wrapping_add(wrapping_mul(a & 7, 7), b & 7), 3);
-    wrapping_add(wrapping_add(wrapping_mul(wrapping_shr_u64(a, 3), 7), wrapping_shr_u64(b, 3)), lo)
+    let lo = wrapping_shr_u64(((a & 7) *% 7) +% (b & 7), 3);
+    (((wrapping_shr_u64(a, 3) *% 7) +% wrapping_shr_u64(b, 3)) +% lo)
 }
 
 pub fn rtt_update(inout r: Rtt, latest_ns: u64, ack_delay_ns: u64) {
@@ -156,15 +152,11 @@ pub fn rtt_update(inout r: Rtt, latest_ns: u64, ack_delay_ns: u64) {
     }
     r.min = min64(r.min, latest_ns);
     let adjusted = if latest_ns >= sat_add(r.min, ack_delay_ns) {
-        wrapping_sub(latest_ns, ack_delay_ns)
+        latest_ns -% ack_delay_ns
     } else {
         latest_ns
     };
-    let diff = if r.smoothed > adjusted {
-        wrapping_sub(r.smoothed, adjusted)
-    } else {
-        wrapping_sub(adjusted, r.smoothed)
-    };
+    let diff = abs_diff(r.smoothed, adjusted);
     r.rttvar = three_quarters(r.rttvar, diff);
     r.smoothed = seven_eighths(r.smoothed, adjusted);
 }
@@ -182,7 +174,7 @@ pub fn rtt_loss_delay_ns(in r: Rtt) -> u64 {
 // RFC 9000 §19.3: the encoded ACK Delay in nanoseconds, saturating.
 pub fn rec_ack_delay_ns(encoded: u64, exponent: u8) -> u64 eff [Fail[RecErr]] {
     if exponent > MAX_ACK_DELAY_EXPONENT {
-        Fail::raise(RecErr::BadAckDelayExponent { exponent: exponent });
+        Fail::raise(RecErr::BadAckDelayExponent { exponent });
     }
     let e = widen_u32(exponent);
     let shifted = wrapping_shl_u64(encoded, e);
@@ -207,13 +199,13 @@ pub fn rec_new(
     amp: bool,
 ) -> RecState {
     RecState {
-        max_ack_delay_ns: max_ack_delay_ns,
-        initial_rtt_ns: initial_rtt_ns,
-        cap: cap,
+        max_ack_delay_ns,
+        initial_rtt_ns,
+        cap,
         pto_count: 0,
         bytes_in_flight: 0,
-        confirmed: confirmed,
-        pcav: pcav,
+        confirmed,
+        pcav,
         has_handshake_keys: keys,
         at_amplification_limit: amp,
         has_first_sample: false,
@@ -262,7 +254,7 @@ fn sp_set(inout spaces: Slice[RecSpace], i: u64, s: RecSpace) {
 
 // The slot of record `k` of space `i`.
 fn slot(in st: RecState, in s: RecSpace, i: u64, k: u64) -> u64 {
-    wrapping_add(wrapping_mul(i, st.cap), rem(wrapping_add(s.head, k), st.cap))
+    (i *% st.cap) +% rem(s.head +% k, st.cap)
 }
 
 fn ent_get(in ents: Slice[RecEntry], at: u64) -> RecEntry {
@@ -272,12 +264,18 @@ fn ent_get(in ents: Slice[RecEntry], at: u64) -> RecEntry {
     }
 }
 
-fn emit(inout st: RecState, inout evs: Slice[RecEvent], kind: u8, e: RecEntry, count: u64) {
+fn emit(
+    inout st.{n_events}: RecState,
+    inout evs: Slice[RecEvent],
+    kind: u8,
+    e: RecEntry,
+    count: u64
+) {
     evs.try_set(
         st.n_events,
-        RecEvent { kind: kind, pn: e.pn, sent_ns: e.sent_ns, bytes: e.bytes, count: count }
+        RecEvent { kind, pn: e.pn, sent_ns: e.sent_ns, bytes: e.bytes, count }
     );
-    st.n_events = wrapping_add(st.n_events, 1);
+    st.n_events = st.n_events +% 1;
 }
 
 fn pop_tombstones(in st: RecState, inout s: RecSpace, in ents: Slice[RecEntry], i: u64) {
@@ -289,8 +287,8 @@ fn pop_tombstones(in st: RecState, inout s: RecSpace, in ents: Slice[RecEntry], 
         if e.status != acked_st() && e.status != lost_st() {
             break;
         }
-        s.head = rem(wrapping_add(s.head, 1), st.cap);
-        s.len = wrapping_sub(s.len, 1);
+        s.head = rem(s.head +% 1, st.cap);
+        s.len = s.len -% 1;
     }
 }
 
@@ -435,7 +433,7 @@ pub fn rec_clear_space(
     for k in 0..s.len {
         let e = ent_get(in ents, slot(in st, in s, i, k));
         if e.status == in_flight_st() && e.in_flight {
-            removed = wrapping_add(removed, widen_u64(e.bytes));
+            removed = removed +% widen_u64(e.bytes);
         }
     }
     s.head = 0;
@@ -447,7 +445,7 @@ pub fn rec_clear_space(
     s.has_last_ack_eliciting = false;
     s.ack_eliciting_in_flight = 0;
     sp_set(inout spaces, i, s);
-    st.bytes_in_flight = wrapping_sub(st.bytes_in_flight, removed);
+    st.bytes_in_flight = st.bytes_in_flight -% removed;
     st.pto_count = 0;
     set_timer(inout st, in r, in spaces, now_ns);
     removed
@@ -503,14 +501,14 @@ pub fn rec_on_packet_sent(
             status: in_flight_st()
         }
     );
-    s.len = wrapping_add(s.len, 1);
+    s.len = s.len +% 1;
     if pkt.ack_eliciting {
         s.has_last_ack_eliciting = true;
         s.last_ack_eliciting_ns = pkt.sent_ns;
-        s.ack_eliciting_in_flight = wrapping_add(s.ack_eliciting_in_flight, 1);
+        s.ack_eliciting_in_flight = s.ack_eliciting_in_flight +% 1;
     }
     sp_set(inout spaces, i, s);
-    st.bytes_in_flight = wrapping_add(st.bytes_in_flight, widen_u64(pkt.bytes));
+    st.bytes_in_flight = st.bytes_in_flight +% widen_u64(pkt.bytes);
     set_timer(inout st, in r, in spaces, pkt.sent_ns);
 }
 
@@ -528,9 +526,9 @@ fn partition_point(
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         if ent_get(in ents, slot(in st, in s, i, mid)).pn < smallest {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -574,8 +572,8 @@ fn mark_range(
             ents.try_set(at, e);
             m.lo = min64(m.lo, j);
             m.hi = max64(m.hi, j);
-            m.newly_acked = wrapping_add(m.newly_acked, 1);
-            m.newly_acked_bytes = wrapping_add(m.newly_acked_bytes, widen_u64(e.bytes));
+            m.newly_acked = m.newly_acked +% 1;
+            m.newly_acked_bytes = m.newly_acked_bytes +% widen_u64(e.bytes);
             if e.ack_eliciting {
                 m.any_ack_eliciting = true;
             }
@@ -585,7 +583,7 @@ fn mark_range(
                 m.largest_sent_ns = e.sent_ns;
             }
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
 }
 
@@ -617,7 +615,7 @@ fn detect_lost(
     }
     let largest_acked = s.largest_acked;
     let has_lost_send_time = now_ns >= loss_delay;
-    let lost_send_time = wrapping_sub(now_ns, loss_delay);
+    let lost_send_time = now_ns -% loss_delay;
     let mut has_streak = false;
     let mut streak_start: u64 = 0;
     for k in 0..s.len {
@@ -634,12 +632,12 @@ fn detect_lost(
             if by_time || by_count {
                 e.status = lost_st();
                 ents.try_set(at, e);
-                batch.lost = wrapping_add(batch.lost, 1);
+                batch.lost = batch.lost +% 1;
                 if e.in_flight {
-                    batch.lost_bytes = wrapping_add(batch.lost_bytes, widen_u64(e.bytes));
-                    st.bytes_in_flight = wrapping_sub(st.bytes_in_flight, widen_u64(e.bytes));
+                    batch.lost_bytes = batch.lost_bytes +% widen_u64(e.bytes);
+                    st.bytes_in_flight = st.bytes_in_flight -% widen_u64(e.bytes);
                     if e.ack_eliciting {
-                        s.ack_eliciting_in_flight = wrapping_sub(s.ack_eliciting_in_flight, 1);
+                        s.ack_eliciting_in_flight = s.ack_eliciting_in_flight -% 1;
                     }
                     emit(inout st, inout evs, ev_lost(), e, 0);
                 }
@@ -648,7 +646,7 @@ fn detect_lost(
                         has_streak = true;
                         streak_start = e.sent_ns;
                     }
-                    if wrapping_sub(e.sent_ns, streak_start) >= pc_duration {
+                    if (e.sent_ns -% streak_start) >= pc_duration {
                         batch.persistent_congestion = true;
                     }
                 }
@@ -739,7 +737,7 @@ pub fn rec_on_ack_received(
             }
         }
     } else if first_range <= largest {
-        let mut smallest = wrapping_sub(largest, first_range);
+        let mut smallest = largest -% first_range;
         mark_range(in st, in s, inout ents, i, smallest, largest, inout m);
         let mut at: u64 = 0;
         for k in 0..count {
@@ -784,7 +782,7 @@ pub fn rec_on_ack_received(
     if has_ecn {
         let mut s2 = sp_get(in spaces, i);
         if ecn_ce > s2.ecn_ce {
-            r#out.ecn_ce_increase = wrapping_sub(ecn_ce, s2.ecn_ce);
+            r#out.ecn_ce_increase = ecn_ce -% s2.ecn_ce;
             s2.ecn_ce = ecn_ce;
             sp_set(inout spaces, i, s2);
             emit(inout st, inout evs, ev_ecn_ce(), no_entry(), r#out.ecn_ce_increase);
@@ -809,14 +807,14 @@ pub fn rec_on_ack_received(
             e.status = acked_st();
             ents.try_set(at, e);
             if e.in_flight {
-                st.bytes_in_flight = wrapping_sub(st.bytes_in_flight, widen_u64(e.bytes));
+                st.bytes_in_flight = st.bytes_in_flight -% widen_u64(e.bytes);
                 if e.ack_eliciting {
-                    s3.ack_eliciting_in_flight = wrapping_sub(s3.ack_eliciting_in_flight, 1);
+                    s3.ack_eliciting_in_flight = s3.ack_eliciting_in_flight -% 1;
                 }
                 emit(inout st, inout evs, ev_acked(), e, 0);
             }
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     pop_tombstones(in st, inout s3, in ents, i);
     sp_set(inout spaces, i, s3);
@@ -867,7 +865,7 @@ pub fn rec_on_timeout(
         r#out.packets = 2;
     }
     if st.pto_count != U32_MAX {
-        st.pto_count = wrapping_add(st.pto_count, 1);
+        st.pto_count = st.pto_count +% 1;
     }
     set_timer(inout st, in r, in spaces, now_ns);
     r#out

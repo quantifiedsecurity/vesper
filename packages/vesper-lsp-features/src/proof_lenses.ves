@@ -39,18 +39,18 @@ fn word(in bytes: Slice[u8], inout reader: Rd) -> u64 {
         Option::Some(value) => value,
         Option::None => 0,
     };
-    reader.pos = wrapping_add(reader.pos, 8);
+    reader.pos = reader.pos +% 8;
     value
 }
 
 // The next `len` bytes of the blob: their offset.
 fn take(inout blob_cursor: Rd, len: u64) -> u64 {
     let at = blob_cursor.pos;
-    blob_cursor.pos = wrapping_add(blob_cursor.pos, len);
+    blob_cursor.pos = blob_cursor.pos +% len;
     at
 }
 
-fn g64(in column: ChunkSeq[u64], i: u64) -> u64 {
+fn g64(in column: Slice[u64], i: u64) -> u64 {
     match column.try_get(i) {
         Option::Some(x) => x,
         Option::None => 0,
@@ -67,15 +67,13 @@ fn bt(in bytes: Slice[u8], i: u64) -> u8 {
 fn same(in bytes: Slice[u8], lhs_at: u64, rhs_at: u64, n: u64) -> bool {
     let words = n >> 3;
     for word_index in 0..words {
-        let i = wrapping_mul(word_index, 8);
-        if bytes.try_read_u64_le(wrapping_add(lhs_at, i))
-            != bytes.try_read_u64_le(wrapping_add(rhs_at, i))
-        {
+        let i = word_index *% 8;
+        if bytes.try_read_u64_le(lhs_at +% i) != bytes.try_read_u64_le(rhs_at +% i) {
             return false;
         }
     }
-    for i in wrapping_mul(words, 8)..n {
-        if bt(in bytes, wrapping_add(lhs_at, i)) != bt(in bytes, wrapping_add(rhs_at, i)) {
+    for i in (words *% 8)..n {
+        if bt(in bytes, lhs_at +% i) != bt(in bytes, rhs_at +% i) {
             return false;
         }
     }
@@ -86,8 +84,8 @@ fn same(in bytes: Slice[u8], lhs_at: u64, rhs_at: u64, n: u64) -> bool {
 fn compare(in bytes: Slice[u8], x: u64, xn: u64, y: u64, yn: u64) -> i64 {
     let common_len = if xn < yn { xn } else { yn };
     for i in 0..common_len {
-        let lhs_byte = bt(in bytes, wrapping_add(x, i));
-        let rhs_byte = bt(in bytes, wrapping_add(y, i));
+        let lhs_byte = bt(in bytes, x +% i);
+        let rhs_byte = bt(in bytes, y +% i);
         if lhs_byte < rhs_byte {
             return -1;
         }
@@ -110,7 +108,7 @@ fn is(in bytes: Slice[u8], at: u64, len: u64, in expected: Str) -> bool {
         return false;
     }
     for i in 0..len {
-        if bt(in bytes, wrapping_add(at, i)) != bt(in expected_bytes, i) {
+        if bt(in bytes, at +% i) != bt(in expected_bytes, i) {
             return false;
         }
     }
@@ -122,7 +120,7 @@ fn put(inout r#out: ChunkSeq[u8], in s: Str) {
 }
 
 fn put_span(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], at: u64, len: u64) {
-    r#out.extend(in bytes[at..wrapping_add(at, len)]);
+    r#out.extend(in bytes[at..(at +% len)]);
 }
 
 const ONES: u64 = 72340172838076673;
@@ -130,21 +128,21 @@ const HIGHS: u64 = 9259542123273814144;
 
 // Whether a byte of `x` is 0.
 fn has_zero(x: u64) -> bool {
-    (wrapping_sub(x, ONES) & ~x & HIGHS) != 0
+    ((x -% ONES) & ~x & HIGHS) != 0
 }
 
 // Whether a byte of `w` is a control byte, `"` or `\\`.
 fn special(w: u64) -> bool {
-    (wrapping_sub(w, wrapping_mul(ONES, 32)) & ~w & HIGHS) != 0
-        || has_zero(w ^ wrapping_mul(ONES, 34))
-        || has_zero(w ^ wrapping_mul(ONES, 92))
+    ((w -% (ONES *% 32)) & ~w & HIGHS) != 0
+        || has_zero(w ^ (ONES *% 34))
+        || has_zero(w ^ (ONES *% 92))
 }
 
 // `bytes[at..at+len]` as a JSON string with serde_json's escapes (json.ves
 // `put_string`), copying the runs between escaped bytes whole.
 pub fn put_json(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], at: u64, len: u64) {
     r#out.push(34);
-    let end = wrapping_add(at, len);
+    let end = at +% len;
     let mut run = at;
     let mut i = at;
     loop {
@@ -152,22 +150,22 @@ pub fn put_json(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], at: u64, len: u6
             break;
         }
         // Eight bytes at a time while none needs an escape.
-        if wrapping_add(i, 8) <= end {
+        if (i +% 8) <= end {
             let w = match bytes.try_read_u64_le(i) {
                 Option::Some(w) => w,
                 Option::None => 0,
             };
             if !special(w) {
-                i = wrapping_add(i, 8);
+                i = i +% 8;
                 continue;
             }
         }
         let ch = bt(in bytes, i);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if ch == 34 || ch == 92 || ch < 32 {
-            let i = wrapping_sub(i, 1);
+            let i = i -% 1;
             r#out.extend(in bytes[run..i]);
-            run = wrapping_add(i, 1);
+            run = i +% 1;
             r#out.push(92);
             if ch == 34 || ch == 92 {
                 r#out.push(ch);
@@ -196,7 +194,7 @@ pub fn put_json(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], at: u64, len: u6
 fn put_hash(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], at: u64) {
     r#out.push(34);
     for i in 0..32 {
-        let byte = bt(in bytes, wrapping_add(at, i));
+        let byte = bt(in bytes, at +% i);
         r#out.push(hex(byte >> 4));
         r#out.push(hex(byte & 15));
     }
@@ -249,7 +247,7 @@ struct Ledger {
 
 fn ledger(cap: u64) -> Ledger {
     Ledger {
-        cap: cap,
+        cap,
         clock: 0,
         key: ChunkSeq::new[u64](),
         fn_name_at: ChunkSeq::new[u64](),
@@ -285,9 +283,9 @@ fn find(
     fn_name_len: u64
 ) -> u64 {
     for i in 0..outcomes.key.len() {
-        if g64(in outcomes.fn_name_len, i) == fn_name_len
-            && same(in bytes, g64(in outcomes.key, i), key, 32)
-            && same(in bytes, g64(in outcomes.fn_name_at, i), fn_name_at, fn_name_len)
+        if g64(in outcomes.fn_name_len.as_slice(), i) == fn_name_len
+            && same(in bytes, g64(in outcomes.key.as_slice(), i), key, 32)
+            && same(in bytes, g64(in outcomes.fn_name_at.as_slice(), i), fn_name_at, fn_name_len)
         {
             return i;
         }
@@ -307,17 +305,17 @@ fn status(
         return not_attempted();
     }
     Status {
-        code: g64(in outcomes.code, i),
-        detail_at: g64(in outcomes.detail_at, i),
-        detail_len: g64(in outcomes.detail_len, i),
-        reason_at: g64(in outcomes.reason_at, i),
-        reason_len: g64(in outcomes.reason_len, i)
+        code: g64(in outcomes.code.as_slice(), i),
+        detail_at: g64(in outcomes.detail_at.as_slice(), i),
+        detail_len: g64(in outcomes.detail_len.as_slice(), i),
+        reason_at: g64(in outcomes.reason_at.as_slice(), i),
+        reason_len: g64(in outcomes.reason_len.as_slice(), i)
     }
 }
 
 fn swap_out(inout column: ChunkSeq[u64], i: u64) {
-    let last = wrapping_sub(column.len(), 1);
-    let _ = column.try_set(i, g64(in column, last));
+    let last = column.len() -% 1;
+    let _ = column.try_set(i, g64(in column.as_slice(), last));
     column.truncate(last);
 }
 
@@ -329,14 +327,14 @@ fn record(
     fn_name_len: u64,
     new_status: Status
 ) {
-    outcomes.clock = wrapping_add(outcomes.clock, 1);
+    outcomes.clock = outcomes.clock +% 1;
     let mut i = find(in outcomes, in bytes, key, fn_name_at, fn_name_len);
     if i == NONE {
         if outcomes.key.len() >= outcomes.cap {
             let mut oldest: u64 = NONE;
             let mut low: u64 = NONE;
             for j in 0..outcomes.stamp.len() {
-                let stamp = g64(in outcomes.stamp, j);
+                let stamp = g64(in outcomes.stamp.as_slice(), j);
                 if oldest == NONE || stamp < low {
                     oldest = j;
                     low = stamp;
@@ -395,7 +393,7 @@ struct Outcome {
     semantic_status: ChunkSeq[Status]
 }
 
-fn st_at(in column: ChunkSeq[Status], i: u64) -> Status {
+fn st_at(in column: Slice[Status], i: u64) -> Status {
     match column.try_get(i) {
         Option::Some(found) => found,
         Option::None => not_attempted(),
@@ -407,13 +405,7 @@ fn read_status(in bytes: Slice[u8], inout reader: Rd, inout blob_cursor: Rd, cod
     let reason_len = word(in bytes, inout reader);
     let detail_at = take(inout blob_cursor, detail_len);
     let reason_at = take(inout blob_cursor, reason_len);
-    Status {
-        code: code,
-        detail_at: detail_at,
-        detail_len: detail_len,
-        reason_at: reason_at,
-        reason_len: reason_len
-    }
+    Status { code, detail_at, detail_len, reason_at, reason_len }
 }
 
 fn outcome() -> Outcome {
@@ -488,13 +480,13 @@ fn record_outcome(
             inout proofs,
             in bytes,
             job.source,
-            g64(in job.extract_fn_at, i),
-            g64(in job.extract_fn_len, i),
-            st_at(in job.extract_status, i)
+            g64(in job.extract_fn_at.as_slice(), i),
+            g64(in job.extract_fn_len.as_slice(), i),
+            st_at(in job.extract_status.as_slice(), i)
         );
     }
     for i in 0..job.semantic_fn_at.len() {
-        let semantic_status = st_at(in job.semantic_status, i);
+        let semantic_status = st_at(in job.semantic_status.as_slice(), i);
         if semantic_status.code == FAILED
             && !is(in bytes, semantic_status.detail_at, semantic_status.detail_len, in "prove")
             && !is(in bytes, semantic_status.detail_at, semantic_status.detail_len, in "kernel")
@@ -504,9 +496,9 @@ fn record_outcome(
         record(
             inout models,
             in bytes,
-            g64(in job.semantic_key, i),
-            g64(in job.semantic_fn_at, i),
-            g64(in job.semantic_fn_len, i),
+            g64(in job.semantic_key.as_slice(), i),
+            g64(in job.semantic_fn_at.as_slice(), i),
+            g64(in job.semantic_fn_len.as_slice(), i),
             semantic_status
         );
     }
@@ -597,8 +589,8 @@ fn put_proof_result(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in job: Outc
     }
     if job.requested == 2 {
         for i in 0..job.semantic_fn_at.len() {
-            if g64(in job.semantic_fn_len, i) == job.req_len
-                && same(in bytes, g64(in job.semantic_fn_at, i), job.req_at, job.req_len)
+            if g64(in job.semantic_fn_len.as_slice(), i) == job.req_len
+                && same(in bytes, g64(in job.semantic_fn_at.as_slice(), i), job.req_at, job.req_len)
             {
                 put_result(
                     inout r#out,
@@ -606,8 +598,8 @@ fn put_proof_result(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in job: Outc
                     true,
                     job.req_at,
                     job.req_len,
-                    g64(in job.semantic_key, i),
-                    st_at(in job.semantic_status, i),
+                    g64(in job.semantic_key.as_slice(), i),
+                    st_at(in job.semantic_status.as_slice(), i),
                     COMMAND,
                     in job
                 );
@@ -629,10 +621,10 @@ fn put_proof_result(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in job: Outc
     }
     let mut found_status = not_attempted();
     for i in 0..job.extract_fn_at.len() {
-        if g64(in job.extract_fn_len, i) == job.req_len
-            && same(in bytes, g64(in job.extract_fn_at, i), job.req_at, job.req_len)
+        if g64(in job.extract_fn_len.as_slice(), i) == job.req_len
+            && same(in bytes, g64(in job.extract_fn_at.as_slice(), i), job.req_at, job.req_len)
         {
-            found_status = st_at(in job.extract_status, i);
+            found_status = st_at(in job.extract_status.as_slice(), i);
             break;
         }
     }
@@ -690,10 +682,10 @@ fn put_proof_status(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in doc: Doc,
             inout r#out,
             in bytes,
             false,
-            g64(in job.extract_fn_at, i),
-            g64(in job.extract_fn_len, i),
+            g64(in job.extract_fn_at.as_slice(), i),
+            g64(in job.extract_fn_len.as_slice(), i),
             job.source,
-            st_at(in job.extract_status, i),
+            st_at(in job.extract_status.as_slice(), i),
             BACKGROUND,
             in job
         );
@@ -707,10 +699,10 @@ fn put_proof_status(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in doc: Doc,
             inout r#out,
             in bytes,
             true,
-            g64(in job.semantic_fn_at, i),
-            g64(in job.semantic_fn_len, i),
-            g64(in job.semantic_key, i),
-            st_at(in job.semantic_status, i),
+            g64(in job.semantic_fn_at.as_slice(), i),
+            g64(in job.semantic_fn_len.as_slice(), i),
+            g64(in job.semantic_key.as_slice(), i),
+            st_at(in job.semantic_status.as_slice(), i),
             BACKGROUND,
             in job
         );
@@ -775,11 +767,11 @@ fn model_of(in doc: Doc, in bytes: Slice[u8], fn_name_at: u64, fn_name_len: u64)
         if lo >= hi {
             return NONE;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         let order = compare(
             in bytes,
-            g64(in doc.model_name_at, mid),
-            g64(in doc.model_name_len, mid),
+            g64(in doc.model_name_at.as_slice(), mid),
+            g64(in doc.model_name_len.as_slice(), mid),
             fn_name_at,
             fn_name_len
         );
@@ -787,7 +779,7 @@ fn model_of(in doc: Doc, in bytes: Slice[u8], fn_name_at: u64, fn_name_len: u64)
             return mid;
         }
         if order < 0 {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -798,12 +790,12 @@ fn model_of(in doc: Doc, in bytes: Slice[u8], fn_name_at: u64, fn_name_len: u64)
 fn put_chars(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], at: u64, len: u64, max: u64) {
     let mut chars: u64 = 0;
     for i in 0..len {
-        let byte = bt(in bytes, wrapping_add(at, i));
+        let byte = bt(in bytes, at +% i);
         if (byte & 192) != 128 {
             if chars == max {
                 return;
             }
-            chars = wrapping_add(chars, 1);
+            chars = chars +% 1;
         }
         r#out.push(byte);
     }
@@ -865,8 +857,8 @@ fn put_code_lenses(
         MAX_LENSES
     };
     for i in 0..lens_count {
-        let fn_name_at = g64(in doc.fn_name_at, i);
-        let fn_name_len = g64(in doc.fn_name_len, i);
+        let fn_name_at = g64(in doc.fn_name_at.as_slice(), i);
+        let fn_name_len = g64(in doc.fn_name_len.as_slice(), i);
         let extract_status = status(in proofs, in bytes, source, fn_name_at, fn_name_len);
         title.truncate(0);
         if extract_status.code == NOT_ATTEMPTED {
@@ -881,7 +873,7 @@ fn put_code_lenses(
             put(inout title, in "Lean: ");
             put(inout title, status_name(extract_status.code));
         }
-        let pos = match lens_position(in doc, g64(in doc.fn_start, i)) {
+        let pos = match lens_position(in doc, g64(in doc.fn_start.as_slice(), i)) {
             Result::Ok(pos) => pos,
             Result::Err(_) => {
                 r#out.truncate(mark);
@@ -907,9 +899,9 @@ fn put_code_lenses(
         if model_row == NONE {
             continue;
         }
-        let ok = g64(in doc.model_ok, model_row) == 1;
-        let model_value_at = g64(in doc.model_value_at, model_row);
-        let model_value_len = g64(in doc.model_value_len, model_row);
+        let ok = g64(in doc.model_ok.as_slice(), model_row) == 1;
+        let model_value_at = g64(in doc.model_value_at.as_slice(), model_row);
+        let model_value_len = g64(in doc.model_value_len.as_slice(), model_row);
         let model_status = if ok {
             status(in models, in bytes, model_value_at, fn_name_at, fn_name_len)
         } else {
@@ -978,7 +970,7 @@ pub fn proof_lenses(in input: Str) -> ChunkSeq[u64] {
 pub fn proof_lenses_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut reader = Rd { pos: 0 };
     let words = word(in bytes, inout reader);
-    let mut blob_cursor = Rd { pos: wrapping_mul(words, 8) };
+    let mut blob_cursor = Rd { pos: words *% 8 };
     let limits = Limits {
         max_source_bytes: narrow_usize(word(in bytes, inout reader)),
         max_lines: narrow_usize(word(in bytes, inout reader)),
@@ -999,7 +991,7 @@ pub fn proof_lenses_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let rounds = word(in bytes, inout reader);
     let uri_at = take(inout blob_cursor, uri_len);
     let doc_at = take(inout blob_cursor, doc_len);
-    let text = match String::from_utf8(in bytes[doc_at..wrapping_add(doc_at, doc_len)]) {
+    let text = match String::from_utf8(in bytes[doc_at..(doc_at +% doc_len)]) {
         Option::Some(decoded) => decoded,
         Option::None => String::new(),
     };
@@ -1014,11 +1006,11 @@ pub fn proof_lenses_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         }
     };
     let mut doc = Doc {
-        uri_at: uri_at,
-        uri_len: uri_len,
-        version: version,
-        text: text,
-        lines: lines,
+        uri_at,
+        uri_len,
+        version,
+        text,
+        lines,
         max_work: limits.max_work,
         fn_name_at: ChunkSeq::new[u64](),
         fn_name_len: ChunkSeq::new[u64](),

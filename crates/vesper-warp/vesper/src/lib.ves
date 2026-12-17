@@ -617,11 +617,15 @@ pub fn received_ack_delay(
     rx_ack_delay(in s, now_ns, ack_delay_exponent)
 }
 
-pub fn received_on_ack_sent(inout s: RxState) {
+pub fn received_on_ack_sent(inout s.{deadline_ns, has_deadline, unacked_ack_eliciting}: RxState) {
     rx_on_ack_sent(inout s)
 }
 
-pub fn received_on_ack_of_ack(inout s: RxState, inout ranges: Slice[AckRange], x: u64) {
+pub fn received_on_ack_of_ack(
+    inout s.{floor, has_floor, len}: RxState,
+    inout ranges: Slice[AckRange],
+    x: u64
+) {
     rx_on_ack_of_ack(inout s, inout ranges, x)
 }
 
@@ -999,11 +1003,15 @@ pub fn send_buf_write(inout s: SendSt, inout data: Slice[u8], in src: Slice[u8])
     sb_write(inout s, inout data, in src)
 }
 
-pub fn send_buf_next_lost(inout s: SendSt, inout lost: Slice[u64], max: u64) -> LostRange {
+pub fn send_buf_next_lost(
+    inout s.{base, cap, lost_hint, next}: SendSt,
+    inout lost: Slice[u64],
+    max: u64
+) -> LostRange {
     sb_next_lost(inout s, inout lost, max)
 }
 
-pub fn send_buf_take_new(inout s: SendSt, max: u64) -> LostRange {
+pub fn send_buf_take_new(inout s.{end, next}: SendSt, max: u64) -> LostRange {
     sb_take_new(inout s, max)
 }
 
@@ -1012,7 +1020,7 @@ pub fn send_buf_copy_out(in data: Slice[u8], off: u64, inout r#out: Slice[u8]) {
 }
 
 pub fn send_buf_on_ack(
-    inout s: SendSt,
+    inout s.{base, cap, next}: SendSt,
     inout acked: Slice[u64],
     inout lost: Slice[u64],
     off: u64,
@@ -1022,7 +1030,7 @@ pub fn send_buf_on_ack(
 }
 
 pub fn send_buf_on_lost(
-    inout s: SendSt,
+    inout s.{base, cap, lost_hint, next}: SendSt,
     inout lost: Slice[u64],
     in acked: Slice[u64],
     off: u64,
@@ -1054,7 +1062,7 @@ pub fn recv_buf_insert(
 }
 
 pub fn recv_buf_read(
-    inout s: RecvSt,
+    inout s.{cap, contig, read}: RecvSt,
     in data: Slice[u8],
     inout have: Slice[u64],
     inout r#out: Slice[u8]
@@ -1062,7 +1070,7 @@ pub fn recv_buf_read(
     rb_read(inout s, in data, inout have, inout r#out)
 }
 
-pub fn recv_buf_reset_for_reuse(inout s: RecvSt, inout have: Slice[u64]) {
+pub fn recv_buf_reset_for_reuse(inout s.{contig, highest, read}: RecvSt, inout have: Slice[u64]) {
     rb_reset_for_reuse(inout s, inout have)
 }
 
@@ -1257,7 +1265,7 @@ const WARP_U64_MAX: u64 = 0xffffffffffffffff;
 const WARP_AMP_FACTOR: u64 = 3;
 
 fn sat_add_u64(a: u64, b: u64) -> u64 {
-    let s = wrapping_add(a, b);
+    let s = a +% b;
     if s < a {
         return WARP_U64_MAX;
     }
@@ -1268,7 +1276,7 @@ fn sat_mul_3(a: u64) -> u64 {
     if a > 6148914691236517205 {
         return WARP_U64_MAX;
     }
-    wrapping_mul(a, WARP_AMP_FACTOR)
+    (a *% WARP_AMP_FACTOR)
 }
 
 pub fn handshake_amp_allows(validated: bool, sent: u64, received: u64, bytes: u64) -> bool {
@@ -1293,10 +1301,7 @@ pub fn cc_bbr_clamp_edt(next: u64, now_ns: u64, max_lead_ns: u64) -> u64 {
 const WARP_PN_NOT_FOUND: u64 = 0xffffffffffffffff;
 
 fn warp_g64(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 pub fn warp_find_pn(in pns: Slice[u64], pn: u64) -> u64 {
@@ -1307,9 +1312,9 @@ pub fn warp_find_pn(in pns: Slice[u64], pn: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if warp_g64(in pns, mid) < pn {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -1350,7 +1355,7 @@ pub fn cc_tcp_ack_step(
     } else {
         snap_remaining
     };
-    let rem = wrapping_u32(wrapping_sub(widen_u64(snap_remaining), widen_u64(bytes)));
+    let rem = wrapping_u32(widen_u64(snap_remaining) -% widen_u64(bytes));
     out_step.try_set(0, bytes);
     out_step.try_set(1, rem);
     rem == 0
@@ -1381,7 +1386,7 @@ pub fn endpoint_config_check(
     if headroom > frame_size {
         return 3;
     }
-    let room = wrapping_u32(wrapping_sub(widen_u64(frame_size), widen_u64(headroom)));
+    let room = wrapping_u32(widen_u64(frame_size) -% widen_u64(headroom));
     if max_datagram > room {
         return 3;
     }
@@ -1421,7 +1426,7 @@ pub fn endpoint_negotiate_idle_timeout(ours_ns: u64, peer_idle_ms: u64) -> u64 {
     let peer_idle = if peer_idle_ms > max_u64 / ns_per_ms {
         max_u64
     } else {
-        wrapping_mul(peer_idle_ms, ns_per_ms)
+        peer_idle_ms *% ns_per_ms
     };
     if ours_ns == 0 {
         return peer_idle;
@@ -1476,7 +1481,7 @@ pub fn endpoint_max_ack_delay_ms(max_ack_delay_ns: u64) -> u64 {
     if max_ack_delay_ns == 0 {
         return 0;
     }
-    wrapping_add(wrapping_sub(max_ack_delay_ns, 1) / 1000000, 1)
+    (((max_ack_delay_ns -% 1) / 1000000) +% 1)
 }
 
 pub fn cc_bbr_next_edt_ns(
@@ -1499,7 +1504,7 @@ pub fn lifecycle_cids_active_local(table_retired: bool, local_count: u64) -> u64
     if table_retired {
         return local_count;
     }
-    wrapping_add(local_count, 1)
+    (local_count +% 1)
 }
 
 pub fn lifecycle_cids_spare_peer(in seqs: Slice[u64], active_peer_seq: u64) -> u64 {
@@ -1520,7 +1525,7 @@ pub fn lifecycle_cids_spare_peer(in seqs: Slice[u64], active_peer_seq: u64) -> u
             best_idx = i;
             best_seq = seq;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     best_idx
 }
@@ -1554,7 +1559,7 @@ pub fn lifecycle_cids_add_peer_check(
             }
             return 2;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if new_seq < retire_prior_to {
         return 1;
@@ -1681,7 +1686,7 @@ pub fn lifecycle_encode_addr(family: u8, in ip: Slice[u8], port: u64, inout dst:
             break;
         }
         let _ = dst.try_set(i, 0);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if family != 0 {
         let _ = dst.try_set(0, family);
@@ -1695,8 +1700,8 @@ pub fn lifecycle_encode_addr(family: u8, in ip: Slice[u8], port: u64, inout dst:
                 Some(v) => v,
                 None => break
             };
-            let _ = dst.try_set(wrapping_add(1, j), b);
-            j = wrapping_add(j, 1);
+            let _ = dst.try_set(1 +% j, b);
+            j = j +% 1;
         }
         let _ = dst.try_set(17, wrapping_u8(port >> 8));
         let _ = dst.try_set(18, wrapping_u8(port & 255));
@@ -1772,7 +1777,7 @@ pub fn endpoint_stateless_reset_len(
     if !enabled || dcid_len == 0 || received_len == 0 {
         return 0;
     }
-    let sub1 = wrapping_sub(received_len, 1);
+    let sub1 = received_len -% 1;
     let len = if sub1 < max_len { sub1 } else { max_len };
     if len < min_len {
         return 0;
@@ -1781,7 +1786,7 @@ pub fn endpoint_stateless_reset_len(
 }
 
 pub fn endpoint_stateless_reset_first_byte(b: u8, fixed_bit: u8, header_form: u8) -> u8 {
-    let mask = wrapping_u8(wrapping_sub(255, widen_u64(header_form | fixed_bit)));
+    let mask = wrapping_u8(255 -% widen_u64(header_form | fixed_bit));
     fixed_bit | (b & mask)
 }
 
@@ -1813,9 +1818,9 @@ pub fn cc_snapshots_len(in has_state: Slice[bool]) -> u64 {
             None => false
         };
         if present {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     count
 }
@@ -1876,5 +1881,5 @@ pub fn endpoint_raw_stream_budget(app_out_len: u64, overhead: u64) -> u64 {
     if app_out_len < overhead {
         return 0;
     }
-    wrapping_sub(app_out_len, overhead)
+    (app_out_len -% overhead)
 }

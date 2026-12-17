@@ -62,7 +62,15 @@ fn declaration(
         return false;
     }
     let target = p.pos;
-    if !take_word(inout p, in src, in name) || !words(inout p, in src, in signature) {
+    if !take_word(inout p, in src, in name) {
+        return false;
+    }
+    let header = if rule == Rule::Empty {
+        clear_signature(inout p, in src, in signature)
+    } else {
+        signature
+    };
+    if !words(inout p, in src, in header) {
         return false;
     }
     if spells(in p, in src, in "ensures") {
@@ -73,7 +81,7 @@ fn declaration(
         if !take_word(inout p, in src, in "ensures") || !words(inout p, in src, in post) {
             return false;
         }
-        g = Goal { target: target, start: start, end: p.last_end, rule: rule, changed: false };
+        g = Goal { target, start, end: p.last_end, rule, changed: false };
     }
     take_word(inout p, in src, in "{")
 }
@@ -81,7 +89,7 @@ fn declaration(
 fn choice(
     inout p: Parser,
     in src: Slice[u8],
-    inout g: Goal,
+    inout g.{changed, start, target}: Goal,
     in name: Str,
     in expected: Str,
     in other: Str
@@ -107,7 +115,16 @@ fn probes(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
         && words(
             inout p,
             in src,
-            in "if i >= count { Option :: Some ( count ) } else { match keys . try_get ( wrapping_add ( base , i ) ) {"
+            in "if i >= count { Option :: Some ( count ) } else { match keys . try_get ("
+        )
+        && words(
+            inout p,
+            in src,
+            in if spells(in p, in src, in "base") {
+                "base +% i ) {"
+            } else {
+                "wrapping_add ( base , i ) ) {"
+            }
         )
         && words(
             inout p,
@@ -142,6 +159,19 @@ fn probes(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in src,
             in "row_probe ( in keys , base , n , i , | in x | less ( in key , in x ) ) }"
         )
+}
+
+fn clear_signature(inout p: Parser, in src: Slice[u8], in plain: Str) -> Str {
+    let saved = p.pos;
+    let end = p.last_end;
+    let projected = words(inout p, in src, in "( inout self .");
+    p.pos = saved;
+    p.last_end = end;
+    if projected {
+        "( inout self . { height , icount , ikeys , ikids , lcount , len , lkeys , lnext , lprev , lvids , root , vals , vkeys } )"
+    } else {
+        plain
+    }
 }
 
 fn reset(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
@@ -274,15 +304,30 @@ fn reads(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in "result == if wrapping_add ( wrapping_mul ( node , 17 ) , slot ) < self . ikids . len ( ) { self . ikids [ wrapping_add ( wrapping_mul ( node , 17 ) , slot ) ] } else { none_id ( ) }",
             Rule::Read
         )
-        && words(
-            inout p,
-            in src,
-            in "at ( in self . ikids . as_slice ( ) , wrapping_add ( wrapping_mul ( node ,"
-        )
-        && take_word(inout p, in src, in CHILD_STRIDE)
-        && words(inout p, in src, in ") , slot ) ,")
+        && words(inout p, in src, in "at ( in self . ikids . as_slice ( ) ,")
+        && offset(inout p, in src, false)
+        && take_word(inout p, in src, in ",")
         && choice(inout p, in src, inout g, in "kid", in SENTINEL, in "0")
         && words(inout p, in src, in ") }")
+}
+
+fn product(inout p: Parser, in src: Slice[u8], in base: Str, in stride: Str, prefix: bool) -> bool {
+    (!prefix || words(inout p, in src, in "wrapping_mul ("))
+        && take_word(inout p, in src, in base)
+        && take_word(inout p, in src, in if prefix { "," } else { "*%" })
+        && take_word(inout p, in src, in stride)
+        && (!prefix || take_word(inout p, in src, in ")"))
+}
+
+fn offset(inout p: Parser, in src: Slice[u8], leaf: bool) -> bool {
+    let prefix = take_word(inout p, in src, in "wrapping_add");
+    let base = if leaf { "leaf" } else { "node" };
+    let stride = if leaf { KEY_STRIDE } else { CHILD_STRIDE };
+    (!prefix || take_word(inout p, in src, in "("))
+        && product(inout p, in src, in base, in stride, prefix)
+        && take_word(inout p, in src, in if prefix { "," } else { "+%" })
+        && take_word(inout p, in src, in if leaf { "pos" } else { "slot" })
+        && (!prefix || take_word(inout p, in src, in ")"))
 }
 
 fn scan(inout p: Parser, in src: Slice[u8], inout g: Goal, leaf: bool) -> bool {
@@ -296,11 +341,7 @@ fn scan(inout p: Parser, in src: Slice[u8], inout g: Goal, leaf: bool) -> bool {
             in "result <= self . leaf_count ( leaf )",
             Rule::Scan
         )
-            || !words(
-                inout p,
-                in src,
-                in "let n = self . leaf_count ( leaf ) ; let base = wrapping_mul ( leaf ,"
-            )
+            || !words(inout p, in src, in "let n = self . leaf_count ( leaf ) ; let base =")
         {
             return false;
         }
@@ -316,13 +357,14 @@ fn scan(inout p: Parser, in src: Slice[u8], inout g: Goal, leaf: bool) -> bool {
         || !words(
             inout p,
             in src,
-            in "let n = at ( in self . icount . as_slice ( ) , node , 0 ) ; let base = wrapping_mul ( node ,"
+            in "let n = at ( in self . icount . as_slice ( ) , node , 0 ) ; let base ="
         )
     {
         return false;
     }
-    take_word(inout p, in src, in KEY_STRIDE)
-        && words(inout p, in src, in ") ; let mut i : u64 = 0 ; loop { match")
+    let prefix = spells(in p, in src, in "wrapping_mul");
+    product(inout p, in src, in if leaf { "leaf" } else { "node" }, in KEY_STRIDE, prefix)
+        && words(inout p, in src, in "; let mut i : u64 = 0 ; loop { match")
         && (
             if leaf {
                 words(inout p, in src, in "leaf_probe ( in self . lkeys ,")
@@ -334,8 +376,18 @@ fn scan(inout p: Parser, in src: Slice[u8], inout g: Goal, leaf: bool) -> bool {
         && words(
             inout p,
             in src,
-            in "Option :: Some ( bound ) => { break bound ; } , Option :: None => { i = wrapping_add ( i , 1 ) ; } , } } }"
+            in "Option :: Some ( bound ) => { break bound ; } , Option :: None => { i ="
         )
+        && words(
+            inout p,
+            in src,
+            in if spells(in p, in src, in "i") {
+                "i +% 1"
+            } else {
+                "wrapping_add ( i , 1 )"
+            }
+        )
+        && words(inout p, in src, in "; } , } } }")
 }
 
 fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
@@ -351,8 +403,18 @@ fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
         && words(
             inout p,
             in src,
-            in "let mut node = self . root ; let mut h = self . height ; loop { if h == 0 { break node ; } node = self . kid ( node , self . child_slot ( node , k ) ) ; h = wrapping_sub ( h , 1 ) ; } } pub"
+            in "let mut node = self . root ; let mut h = self . height ; loop { if h == 0 { break node ; } node = self . kid ( node , self . child_slot ( node , k ) ) ; h ="
         )
+        && words(
+            inout p,
+            in src,
+            in if spells(in p, in src, in "h") {
+                "h -% 1"
+            } else {
+                "wrapping_sub ( h , 1 )"
+            }
+        )
+        && words(inout p, in src, in "; } } pub")
         && declaration(
             inout p,
             in src,
@@ -368,16 +430,12 @@ fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in src,
             in "let leaf = self . find_leaf ( k ) ; let n = self . leaf_count ( leaf ) ; let pos = self . leaf_pos ( leaf , k ) ;"
         )
+        && words(inout p, in src, in "if pos >= n { return none_id ( ) ; } let i =")
+        && offset(inout p, in src, true)
         && words(
             inout p,
             in src,
-            in "if pos >= n { return none_id ( ) ; } let i = wrapping_add ( wrapping_mul ( leaf ,"
-        )
-        && take_word(inout p, in src, in KEY_STRIDE)
-        && words(
-            inout p,
-            in src,
-            in ") , pos ) ; match self . lkeys . try_get ( i ) { Option :: Some ( found ) => { match found . cmp ( k ) {"
+            in "; match self . lkeys . try_get ( i ) { Option :: Some ( found ) => { match found . cmp ( k ) {"
         )
         && words(
             inout p,
@@ -596,7 +654,7 @@ pub fn check(
     }
     let status = obligation(in g, budget, inout receipts).unwrap_or(INVALID);
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: g.start, end: g.end });
+        return Option::Some(Report { status, start: g.start, end: g.end });
     }
     if emit {
         output.extend(in erased.as_slice());

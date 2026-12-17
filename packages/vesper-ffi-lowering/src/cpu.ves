@@ -54,11 +54,11 @@ fn at(in bytes: Slice[u8], i: u64) -> u8 {
 // Whether `bytes[from..]` is `text`.
 fn rest_is(in bytes: Slice[u8], from: u64, in text: Str) -> bool {
     let want = text.as_bytes();
-    if wrapping_sub(bytes.len(), from) != want.len() || from > bytes.len() {
+    if (bytes.len() -% from) != want.len() || from > bytes.len() {
         return false;
     }
     for i in 0..want.len() {
-        if at(in bytes, wrapping_add(from, i)) != at(in want, i) {
+        if at(in bytes, from +% i) != at(in want, i) {
             return false;
         }
     }
@@ -82,29 +82,84 @@ pub fn has_prefix(in bytes: Slice[u8]) -> bool {
 
 fn hex_digit(ascii: u8) -> u8 {
     if ascii >= 97 {
-        wrapping_u8(wrapping_add(wrapping_sub(widen_u64(ascii), 97), 10))
+        wrapping_u8((widen_u64(ascii) -% 97) +% 10)
     } else {
-        wrapping_u8(wrapping_sub(widen_u64(ascii), 48))
+        wrapping_u8(widen_u64(ascii) -% 48)
+    }
+}
+
+// The longest x86 leaf is CPUID (31 bytes). The longest Arm leaf
+// contains six four-byte instructions including its return.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const SECOND_WORD: u64 = 1;
+const THIRD_WORD: u64 = 2;
+const FOURTH_WORD: u64 = 3;
+
+struct Leaf {
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+    len: u64
+}
+
+fn empty_leaf() -> Leaf {
+    Leaf { first: 0, second: 0, third: 0, fourth: 0, len: 0 }
+}
+
+fn byte_shift(i: u64) -> u32 {
+    wrapping_u32((i % WORD_BYTES) *% BYTE_BITS)
+}
+
+impl Leaf {
+    fn push(inout self, byte: u8) {
+        let bits = wrapping_shl_u64(widen_u64(byte), byte_shift(self.len));
+        let slot = self.len / WORD_BYTES;
+        if slot == 0 {
+            self.first = self.first | bits;
+        } else if slot == SECOND_WORD {
+            self.second = self.second | bits;
+        } else if slot == THIRD_WORD {
+            self.third = self.third | bits;
+        } else {
+            self.fourth = self.fourth | bits;
+        }
+        self.len = self.len +% 1;
+    }
+
+    fn byte(in self, index: u64) -> u8 {
+        let slot = index / WORD_BYTES;
+        let bits = if slot == FOURTH_WORD {
+            self.fourth
+        } else if slot == THIRD_WORD {
+            self.third
+        } else if slot == SECOND_WORD {
+            self.second
+        } else {
+            self.first
+        };
+        wrapping_u8(wrapping_shr_u64(bits, byte_shift(index)))
     }
 }
 
 // The bytes written as hex pairs in `text`.
-fn hex(inout r#out: ChunkSeq[u8], in text: Str) {
+fn hex(inout r#out: Leaf, in text: Str) {
     let digits = text.as_bytes();
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= digits.len() {
+        if (i +% 1) >= digits.len() {
             break;
         }
         let hi = hex_digit(at(in digits, i));
-        let lo = hex_digit(at(in digits, wrapping_add(i, 1)));
-        r#out.push(wrapping_u8(wrapping_add(widen_u64(hi) << 4, widen_u64(lo))));
-        i = wrapping_add(i, 2);
+        let lo = hex_digit(at(in digits, i +% 1));
+        r#out.push(wrapping_u8((widen_u64(hi) << 4) +% widen_u64(lo)));
+        i = i +% 2;
     }
 }
 
 // An AArch64 instruction word, little-endian.
-fn word(inout r#out: ChunkSeq[u8], instr: u64) {
+fn word(inout r#out: Leaf, instr: u64) {
     r#out.push(wrapping_u8(instr & 255));
     r#out.push(wrapping_u8((instr >> 8) & 255));
     r#out.push(wrapping_u8((instr >> 16) & 255));
@@ -115,6 +170,15 @@ fn word(inout r#out: ChunkSeq[u8], instr: u64) {
 // code is appended to `code`; ARCH_NONE when it is not one of this
 // module's functions.
 pub fn cpu_function(in symbol: Slice[u8], inout code: ChunkSeq[u8]) -> u64 {
+    let mut leaf = empty_leaf();
+    let arch = encode_leaf(in symbol, inout leaf);
+    for i in 0..leaf.len {
+        code.push(leaf.byte(i));
+    }
+    arch
+}
+
+fn encode_leaf(in symbol: Slice[u8], inout code: Leaf) -> u64 {
     if !has_prefix(in symbol) {
         return ARCH_NONE;
     }
@@ -199,10 +263,60 @@ pub fn cpu_function(in symbol: Slice[u8], inout code: ChunkSeq[u8]) -> u64 {
     ARCH_AARCH64
 }
 
-fn put(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
-    for i in 0..bytes.len() {
-        r#out.push(at(in bytes, i));
+const UNKNOWN_CPU: Str = "' is not a @vesper-std/cpu function";
+const WRONG_CPU: Str = "' is an ";
+const REQUESTED_CPU: Str = " instruction; this target is ";
+const APOSTROPHE: u8 = 39;
+
+fn arch_name(arch: u64) -> Str {
+    if arch == ARCH_X86_64 {
+        "x86_64"
+    } else {
+        "aarch64"
     }
+}
+
+fn append_text(inout words: ChunkSeq[u64], in text: Slice[u8]) {
+    for i in 0..text.len() {
+        words.push(widen_u64(at(in text, i)));
+    }
+}
+
+// Emit the probe wire format directly. Error text can be arbitrarily
+// long, while the leaf instructions always fit the fixed buffer.
+pub fn cpu_words(in symbol: Slice[u8], target: u64, in target_name: Slice[u8]) -> ChunkSeq[u64] {
+    let mut leaf = empty_leaf();
+    let arch = encode_leaf(in symbol, inout leaf);
+    let mut words = ChunkSeq::new[u64]();
+    if arch != ARCH_NONE && arch == target {
+        words.push(arch);
+        words.push(leaf.len);
+        for i in 0..leaf.len {
+            words.push(widen_u64(leaf.byte(i)));
+        }
+        words.push(0);
+        return words;
+    }
+    words.push(ARCH_NONE);
+    words.push(0);
+    let length_slot = words.len();
+    words.push(0);
+    let start = words.len();
+    if has_prefix(in symbol) {
+        words.push(widen_u64(APOSTROPHE));
+        append_text(inout words, in symbol);
+        if arch == ARCH_NONE {
+            append_text(inout words, in UNKNOWN_CPU.as_bytes());
+        } else {
+            append_text(inout words, in WRONG_CPU.as_bytes());
+            append_text(inout words, in arch_name(arch).as_bytes());
+            append_text(inout words, in REQUESTED_CPU.as_bytes());
+            append_text(inout words, in target_name);
+        }
+    }
+    let length = words.len() -% start;
+    let _ = words.try_set(length_slot, length);
+    words
 }
 
 // `cpu::code_for`: the code of `symbol` for a target whose architecture
@@ -220,24 +334,20 @@ pub fn code_for(
     let want = cpu_function(in symbol, inout code);
     if want == ARCH_NONE {
         if has_prefix(in symbol) {
-            error.push(39);
-            put(inout error, in symbol);
-            put(inout error, in "' is not a @vesper-std/cpu function".as_bytes());
+            error.push(APOSTROPHE);
+            error.extend(in symbol);
+            error.extend(in UNKNOWN_CPU.as_bytes());
         }
         return ARCH_NONE;
     }
     if target != want {
         code.clear();
-        error.push(39);
-        put(inout error, in symbol);
-        put(inout error, in "' is an ".as_bytes());
-        if want == ARCH_X86_64 {
-            put(inout error, in "x86_64".as_bytes());
-        } else {
-            put(inout error, in "aarch64".as_bytes());
-        }
-        put(inout error, in " instruction; this target is ".as_bytes());
-        put(inout error, in target_name);
+        error.push(APOSTROPHE);
+        error.extend(in symbol);
+        error.extend(in WRONG_CPU.as_bytes());
+        error.extend(in arch_name(want).as_bytes());
+        error.extend(in REQUESTED_CPU.as_bytes());
+        error.extend(in target_name);
         return ARCH_NONE;
     }
     want

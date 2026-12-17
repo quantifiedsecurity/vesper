@@ -83,28 +83,25 @@ fn max(a: u64, b: u64) -> u64 {
     if a > b { a } else { b }
 }
 
-fn at(in s: ChunkSeq[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+fn at(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
 }
 
 // `a + b`, or None when it overflows.
 fn add(a: u64, b: u64) -> Option[u64] {
-    if a > wrapping_sub(U64_MAX, b) {
+    if a > (U64_MAX -% b) {
         Option::None
     } else {
-        Option::Some(wrapping_add(a, b))
+        Option::Some(a +% b)
     }
 }
 
 // SplitMix64: advance the state and return the next output.
 pub fn splitmix_next(inout state: u64) -> u64 {
-    state = wrapping_add(state, SPLITMIX_GAMMA);
+    state = state +% SPLITMIX_GAMMA;
     let mut z = state;
-    z = wrapping_mul(z ^ (z >> 30), SPLITMIX_MUL1);
-    z = wrapping_mul(z ^ (z >> 27), SPLITMIX_MUL2);
+    z = (z ^ (z >> 30)) *% SPLITMIX_MUL1;
+    z = (z ^ (z >> 27)) *% SPLITMIX_MUL2;
     z ^ (z >> 31)
 }
 
@@ -121,23 +118,20 @@ pub fn name_seed(seed: u64, in name: Str) -> u64 {
     let n = bytes.len();
     let mut h = FNV_OFFSET;
     for i in 0..n {
-        let b = match bytes.try_get(i) {
-            Option::Some(b) => b,
-            Option::None => 0,
-        };
-        h = wrapping_mul(h ^ widen_u64(b), FNV_PRIME);
+        let b = bytes.try_get(i).unwrap_or(0);
+        h = (h ^ widen_u64(b)) *% FNV_PRIME;
     }
-    h ^ ((seed << SEED_ROTATION) | (seed >> wrapping_sub(64, SEED_ROTATION)))
+    h ^ ((seed << SEED_ROTATION) | (seed >> (64 -% SEED_ROTATION)))
 }
 
 // Stationary probability of the Bad state, in ppm (rounded down).
 pub fn stationary_bad_ppm(good_to_bad_ppm: u32, bad_to_good_ppm: u32) -> u32 {
     let g = widen_u64(good_to_bad_ppm);
-    let total = wrapping_add(g, widen_u64(bad_to_good_ppm));
+    let total = g +% widen_u64(bad_to_good_ppm);
     if total == 0 {
         0
     } else {
-        wrapping_u32(wrapping_mul(g, PPM) / total)
+        wrapping_u32((g *% PPM) / total)
     }
 }
 
@@ -149,17 +143,14 @@ pub fn stationary_loss_ppm(
     loss_bad_ppm: u32
 ) -> u32 {
     let bad = widen_u64(stationary_bad_ppm(good_to_bad_ppm, bad_to_good_ppm));
-    let good = wrapping_sub(PPM, bad);
-    let sum = wrapping_add(
-        wrapping_mul(good, widen_u64(loss_good_ppm)),
-        wrapping_mul(bad, widen_u64(loss_bad_ppm))
-    );
+    let good = PPM -% bad;
+    let sum = (good *% widen_u64(loss_good_ppm)) +% (bad *% widen_u64(loss_bad_ppm));
     wrapping_u32(sum / PPM)
 }
 
 pub fn link_state_new(params: LinkParams, seed: u64, in name: Str) -> LinkState {
     LinkState {
-        params: params,
+        params,
         rng: name_seed(seed, in name),
         bad: false,
         departures: ChunkSeq::new[u64](),
@@ -169,23 +160,23 @@ pub fn link_state_new(params: LinkParams, seed: u64, in name: Str) -> LinkState 
 
 pub fn link_state_clone(in l: LinkState) -> LinkState {
     let n = l.departures.len();
-    let mut departures: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_sub(n, l.head));
+    let mut departures: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n -% l.head);
     for i in l.head..n {
-        departures.push(at(in l.departures, i));
+        departures.push(at(in l.departures.as_slice(), i));
     }
-    LinkState { params: l.params, rng: l.rng, bad: l.bad, departures: departures, head: 0 }
+    LinkState { params: l.params, rng: l.rng, bad: l.bad, departures, head: 0 }
 }
 
 // The same state: configuration, generator, chain state and queue.
 pub fn link_state_same(in a: LinkState, in b: LinkState) -> bool {
-    let na = wrapping_sub(a.departures.len(), a.head);
-    let nb = wrapping_sub(b.departures.len(), b.head);
+    let na = a.departures.len() -% a.head;
+    let nb = b.departures.len() -% b.head;
     if a.rng != b.rng || a.bad != b.bad || na != nb {
         return false;
     }
     for i in 0..na {
-        if at(in a.departures, wrapping_add(a.head, i))
-            != at(in b.departures, wrapping_add(b.head, i))
+        if at(in a.departures.as_slice(), a.head +% i)
+            != at(in b.departures.as_slice(), b.head +% i)
         {
             return false;
         }
@@ -205,9 +196,9 @@ fn served_until(in l: LinkState, t: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
-        if at(in l.departures, mid) <= t {
-            lo = wrapping_add(mid, 1);
+        let mid = lo +% ((hi -% lo) >> 1);
+        if at(in l.departures.as_slice(), mid) <= t {
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -217,7 +208,7 @@ fn served_until(in l: LinkState, t: u64) -> u64 {
 
 // Datagrams queued in the bottleneck at `at_ns`.
 pub fn link_state_queued_at(in l: LinkState, at_ns: u64) -> u32 {
-    wrapping_u32(wrapping_sub(l.departures.len(), served_until(in l, at_ns)))
+    wrapping_u32(l.departures.len() -% served_until(in l, at_ns))
 }
 
 // Service time of a datagram of `bytes`, rounded up (at least 1 ns). The
@@ -228,19 +219,19 @@ pub fn link_state_service_ns(in l: LinkState, bytes: u32) -> u64 {
 
 fn service_ns(rate_bytes_per_sec: u64, bytes: u32) -> u64 {
     let rate = max(rate_bytes_per_sec, 1);
-    let n = wrapping_mul(widen_u64(bytes), NS_PER_SEC);
+    let n = widen_u64(bytes) *% NS_PER_SEC;
     let mut ns = 0;
     if rate != 0 {
         ns = n / rate;
         if n % rate != 0 {
-            ns = wrapping_add(ns, 1);
+            ns = ns +% 1;
         }
     }
     max(ns, 1)
 }
 
 // Whether the next datagram is duplicated (one draw).
-pub fn link_state_duplicates(inout l: LinkState) -> bool {
+pub fn link_state_duplicates(inout l.{rng, params.duplicate_ppm}: LinkState) -> bool {
     splitmix_chance(inout l.rng, l.params.duplicate_ppm)
 }
 
@@ -253,9 +244,9 @@ fn discard_served(inout l: LinkState, now_ns: u64) {
         l.head = 0;
     } else if l.head >= COMPACT_AT {
         for i in l.head..n {
-            l.departures.try_set(wrapping_sub(i, l.head), at(in l.departures, i));
+            l.departures.try_set(i -% l.head, at(in l.departures.as_slice(), i));
         }
-        l.departures.truncate(wrapping_sub(n, l.head));
+        l.departures.truncate(n -% l.head);
         l.head = 0;
     }
 }
@@ -264,13 +255,13 @@ fn discard_served(inout l: LinkState, now_ns: u64) {
 fn insert_departure(inout l: LinkState, departure: u64) {
     let index = served_until(in l, departure);
     l.departures.push(departure);
-    let mut i = wrapping_sub(l.departures.len(), 1);
+    let mut i = l.departures.len() -% 1;
     loop {
         if i <= index {
             break;
         }
-        l.departures.try_set(i, at(in l.departures, wrapping_sub(i, 1)));
-        i = wrapping_sub(i, 1);
+        l.departures.try_set(i, at(in l.departures.as_slice(), i -% 1));
+        i = i -% 1;
     }
     l.departures.try_set(index, departure);
 }
@@ -321,7 +312,7 @@ pub fn link_state_transmit(
     }
     let n = l.departures.len();
     let start = if n > l.head {
-        max(at(in l.departures, wrapping_sub(n, 1)), at_ns)
+        max(at(in l.departures.as_slice(), n -% 1), at_ns)
     } else {
         at_ns
     };
@@ -348,12 +339,7 @@ pub fn link_state_transmit(
         },
     };
     insert_departure(inout l, departure);
-    TransmitOutcome::Delivered(
-        ge_bad,
-        wrapping_sub(departure, at_ns),
-        reorder_extra_ns,
-        arrive_at_ns
-    )
+    TransmitOutcome::Delivered(ge_bad, departure -% at_ns, reorder_extra_ns, arrive_at_ns)
 }
 
 // SHA-256 of `bytes` (program.rs `sha256_hex`, before hex).
@@ -461,7 +447,7 @@ fn same_words(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
         return false;
     }
     for i in 0..n {
-        if at(in a, i) != at(in b, i) {
+        if at(in a.as_slice(), i) != at(in b.as_slice(), i) {
             return false;
         }
     }
@@ -471,10 +457,10 @@ fn same_words(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
 // Remove the `width` words at `start`, keeping the order of the rest.
 fn remove_words(inout s: ChunkSeq[u64], start: u64, width: u64) {
     let n = s.len();
-    for i in wrapping_add(start, width)..n {
-        s.try_set(wrapping_sub(i, width), at(in s, i));
+    for i in (start +% width)..n {
+        s.try_set(i -% width, at(in s.as_slice(), i));
     }
-    s.truncate(wrapping_sub(n, width));
+    s.truncate(n -% width);
 }
 
 fn min(a: u64, b: u64) -> u64 {
@@ -485,7 +471,7 @@ fn min(a: u64, b: u64) -> u64 {
 fn endpoint_index(in n: NetState, endpoint: u64) -> u64 {
     let count = n.endpoints.len();
     for i in 0..count {
-        if at(in n.endpoints, i) == endpoint {
+        if at(in n.endpoints.as_slice(), i) == endpoint {
             return i;
         }
     }
@@ -503,15 +489,15 @@ fn partition_at(in n: NetState, a: u64, b: u64) -> (u64, bool) {
         if i >= len {
             return (len, false);
         }
-        let x = at(in n.partitions, i);
-        let y = at(in n.partitions, wrapping_add(i, 1));
+        let x = at(in n.partitions.as_slice(), i);
+        let y = at(in n.partitions.as_slice(), i +% 1);
         if x == lo && y == hi {
             return (i, true);
         }
         if x > lo || (x == lo && y > hi) {
             return (i, false);
         }
-        i = wrapping_add(i, PAIR_WORDS);
+        i = i +% PAIR_WORDS;
     }
 }
 
@@ -537,15 +523,15 @@ pub fn net_state_new(
         queued.push(0);
     }
     NetState {
-        max_in_flight: max_in_flight,
-        max_inbox: max_inbox,
-        max_message_bytes: max_message_bytes,
-        default_delay_ns: default_delay_ns,
+        max_in_flight,
+        max_inbox,
+        max_message_bytes,
+        default_delay_ns,
         next_message: 1,
         delays: d,
         endpoints: e,
-        reserved: reserved,
-        queued: queued,
+        reserved,
+        queued,
         partitions: ChunkSeq::new[u64](),
         flight: ChunkSeq::new[u64](),
         inbox: ChunkSeq::new[u64](),
@@ -606,10 +592,10 @@ pub fn net_state_delay(in n: NetState, from: u64, to: u64) -> u64 {
         if i >= len {
             return n.default_delay_ns;
         }
-        if at(in n.delays, i) == from && at(in n.delays, wrapping_add(i, 1)) == to {
-            return at(in n.delays, wrapping_add(i, 2));
+        if at(in n.delays.as_slice(), i) == from && at(in n.delays.as_slice(), i +% 1) == to {
+            return at(in n.delays.as_slice(), i +% 2);
         }
-        i = wrapping_add(i, DELAY_WORDS);
+        i = i +% DELAY_WORDS;
     }
 }
 
@@ -627,13 +613,13 @@ pub fn net_state_partition(inout n: NetState, a: u64, b: u64) -> bool {
         if i <= index {
             break;
         }
-        let from = wrapping_sub(i, PAIR_WORDS);
-        n.partitions.try_set(i, at(in n.partitions, from));
-        n.partitions.try_set(wrapping_add(i, 1), at(in n.partitions, wrapping_add(from, 1)));
+        let from = i -% PAIR_WORDS;
+        n.partitions.try_set(i, at(in n.partitions.as_slice(), from));
+        n.partitions.try_set(i +% 1, at(in n.partitions.as_slice(), from +% 1));
         i = from;
     }
     n.partitions.try_set(index, min(a, b));
-    n.partitions.try_set(wrapping_add(index, 1), max(a, b));
+    n.partitions.try_set(index +% 1, max(a, b));
     true
 }
 
@@ -661,29 +647,29 @@ pub fn net_state_send(
     }
     let id = n.next_message;
     let delay = net_state_delay(in n, from, to);
-    let deliver_at_ns = if now_ns > wrapping_sub(U64_MAX, delay) {
+    let deliver_at_ns = if now_ns > (U64_MAX -% delay) {
         U64_MAX
     } else {
-        wrapping_add(now_ns, delay)
+        now_ns +% delay
     };
     if net_state_is_partitioned(in n, from, to) {
-        n.next_message = wrapping_add(id, 1);
+        n.next_message = id +% 1;
         return SendOutcome::Dropped(id, deliver_at_ns, DROP_PARTITIONED);
     }
     if !destination_up {
-        n.next_message = wrapping_add(id, 1);
+        n.next_message = id +% 1;
         return SendOutcome::Dropped(id, deliver_at_ns, DROP_DESTINATION_DOWN);
     }
     if n.flight.len() / FLIGHT_WORDS >= n.max_in_flight {
         return SendOutcome::InFlightFull;
     }
     let e = endpoint_index(in n, to);
-    let reserved = at(in n.reserved, e);
-    if wrapping_add(reserved, at(in n.queued, e)) >= n.max_inbox {
+    let reserved = at(in n.reserved.as_slice(), e);
+    if (reserved +% at(in n.queued.as_slice(), e)) >= n.max_inbox {
         return SendOutcome::InboxFull;
     }
-    n.next_message = wrapping_add(id, 1);
-    n.reserved.try_set(e, wrapping_add(reserved, 1));
+    n.next_message = id +% 1;
+    n.reserved.try_set(e, reserved +% 1);
     n.flight.push(id);
     n.flight.push(from);
     n.flight.push(to);
@@ -698,16 +684,16 @@ pub fn net_state_arrive(inout n: NetState, id: u64, destination_up: bool) -> Arr
         if i >= len {
             return ArriveOutcome::Unknown;
         }
-        if at(in n.flight, i) == id {
+        if at(in n.flight.as_slice(), i) == id {
             break;
         }
-        i = wrapping_add(i, FLIGHT_WORDS);
+        i = i +% FLIGHT_WORDS;
     }
-    let from = at(in n.flight, wrapping_add(i, 1));
-    let to = at(in n.flight, wrapping_add(i, 2));
+    let from = at(in n.flight.as_slice(), i +% 1);
+    let to = at(in n.flight.as_slice(), i +% 2);
     remove_words(inout n.flight, i, FLIGHT_WORDS);
     let e = endpoint_index(in n, to);
-    n.reserved.try_set(e, wrapping_sub(at(in n.reserved, e), 1));
+    n.reserved.try_set(e, at(in n.reserved.as_slice(), e) -% 1);
     if net_state_is_partitioned(in n, from, to) {
         return ArriveOutcome::Dropped(DROP_PARTITIONED);
     }
@@ -716,13 +702,13 @@ pub fn net_state_arrive(inout n: NetState, id: u64, destination_up: bool) -> Arr
     }
     let w = first_of(in n.waiters, to);
     if w < n.waiters.len() {
-        let request = at(in n.waiters, wrapping_add(w, 1));
+        let request = at(in n.waiters.as_slice(), w +% 1);
         remove_words(inout n.waiters, w, PAIR_WORDS);
         return ArriveOutcome::Delivered(request);
     }
     n.inbox.push(to);
     n.inbox.push(id);
-    n.queued.try_set(e, wrapping_add(at(in n.queued, e), 1));
+    n.queued.try_set(e, at(in n.queued.as_slice(), e) +% 1);
     ArriveOutcome::Queued
 }
 
@@ -732,10 +718,10 @@ fn first_of(in pairs: ChunkSeq[u64], endpoint: u64) -> u64 {
     let len = pairs.len();
     let mut i: u64 = 0;
     loop {
-        if i >= len || at(in pairs, i) == endpoint {
+        if i >= len || at(in pairs.as_slice(), i) == endpoint {
             return i;
         }
-        i = wrapping_add(i, PAIR_WORDS);
+        i = i +% PAIR_WORDS;
     }
 }
 
@@ -748,10 +734,10 @@ fn values_of(in pairs: ChunkSeq[u64], endpoint: u64) -> ChunkSeq[u64] {
         if i >= len {
             return r#out;
         }
-        if at(in pairs, i) == endpoint {
-            r#out.push(at(in pairs, wrapping_add(i, 1)));
+        if at(in pairs.as_slice(), i) == endpoint {
+            r#out.push(at(in pairs.as_slice(), i +% 1));
         }
-        i = wrapping_add(i, PAIR_WORDS);
+        i = i +% PAIR_WORDS;
     }
 }
 
@@ -761,31 +747,33 @@ pub fn net_state_take_queued(inout n: NetState, endpoint: u64) -> u64 {
     if i >= n.inbox.len() {
         return NO_MESSAGE;
     }
-    let id = at(in n.inbox, wrapping_add(i, 1));
+    let id = at(in n.inbox.as_slice(), i +% 1);
     remove_words(inout n.inbox, i, PAIR_WORDS);
     let e = endpoint_index(in n, endpoint);
-    n.queued.try_set(e, wrapping_sub(at(in n.queued, e), 1));
+    n.queued.try_set(e, at(in n.queued.as_slice(), e) -% 1);
     id
 }
 
-pub fn net_state_wait(inout n: NetState, endpoint: u64, request: u64) {
+pub fn net_state_wait(inout n.{waiters}: NetState, endpoint: u64, request: u64) {
     n.waiters.push(endpoint);
     n.waiters.push(request);
 }
 
 // Remove a waiting request (for a timeout). Returns whether it waited.
-pub fn net_state_cancel_wait(inout n: NetState, endpoint: u64, request: u64) -> bool {
+pub fn net_state_cancel_wait(inout n.{waiters}: NetState, endpoint: u64, request: u64) -> bool {
     let len = n.waiters.len();
     let mut i: u64 = 0;
     loop {
         if i >= len {
             return false;
         }
-        if at(in n.waiters, i) == endpoint && at(in n.waiters, wrapping_add(i, 1)) == request {
+        if at(in n.waiters.as_slice(), i) == endpoint
+            && at(in n.waiters.as_slice(), i +% 1) == request
+        {
             remove_words(inout n.waiters, i, PAIR_WORDS);
             return true;
         }
-        i = wrapping_add(i, PAIR_WORDS);
+        i = i +% PAIR_WORDS;
     }
 }
 
@@ -799,11 +787,11 @@ pub fn net_state_crash(inout n: NetState, endpoint: u64) {
         if i >= len {
             break;
         }
-        if at(in n.inbox, i) != endpoint {
-            keep.push(at(in n.inbox, i));
-            keep.push(at(in n.inbox, wrapping_add(i, 1)));
+        if at(in n.inbox.as_slice(), i) != endpoint {
+            keep.push(at(in n.inbox.as_slice(), i));
+            keep.push(at(in n.inbox.as_slice(), i +% 1));
         }
-        i = wrapping_add(i, PAIR_WORDS);
+        i = i +% PAIR_WORDS;
     }
     n.inbox = keep;
     let mut kept: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n.waiters.len());
@@ -813,11 +801,11 @@ pub fn net_state_crash(inout n: NetState, endpoint: u64) {
         if j >= wlen {
             break;
         }
-        if at(in n.waiters, j) != endpoint {
-            kept.push(at(in n.waiters, j));
-            kept.push(at(in n.waiters, wrapping_add(j, 1)));
+        if at(in n.waiters.as_slice(), j) != endpoint {
+            kept.push(at(in n.waiters.as_slice(), j));
+            kept.push(at(in n.waiters.as_slice(), j +% 1));
         }
-        j = wrapping_add(j, PAIR_WORDS);
+        j = j +% PAIR_WORDS;
     }
     n.waiters = kept;
     let e = endpoint_index(in n, endpoint);
@@ -843,8 +831,8 @@ pub fn net_state_in_flight(in n: NetState) -> ChunkSeq[u64] {
         if i >= len {
             return r#out;
         }
-        r#out.push(at(in n.flight, i));
-        i = wrapping_add(i, FLIGHT_WORDS);
+        r#out.push(at(in n.flight.as_slice(), i));
+        i = i +% FLIGHT_WORDS;
     }
 }
 
@@ -923,11 +911,8 @@ struct WalRecovery {
     scan: ScanResult
 }
 
-fn byte_of(in s: ChunkSeq[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
 }
 
 fn copy_bytes(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
@@ -941,9 +926,9 @@ fn same_bytes(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
 }
 
 // Append `frames[start..end]` to the medium.
-fn persist(inout w: WalState, start: u64, end: u64) {
+fn persist(inout w.{durable, frames}: WalState, start: u64, end: u64) {
     for i in start..end {
-        w.durable.push(byte_of(in w.frames, i));
+        w.durable.push(byte_of(in w.frames.as_slice(), i));
     }
 }
 
@@ -951,7 +936,7 @@ fn persist(inout w: WalState, start: u64, end: u64) {
 fn pending_bytes(in w: WalState, count: u64) -> u64 {
     let mut total: u64 = 0;
     for i in 0..count {
-        total = wrapping_add(total, at(in w.pending, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)));
+        total = total +% at(in w.pending.as_slice(), (i *% PAIR_WORDS) +% 1);
     }
     total
 }
@@ -961,10 +946,10 @@ fn drop_pending(inout w: WalState, count: u64) {
     let bytes = pending_bytes(in w, count);
     let n = w.frames.len();
     for i in bytes..n {
-        w.frames.try_set(wrapping_sub(i, bytes), byte_of(in w.frames, i));
+        w.frames.try_set(i -% bytes, byte_of(in w.frames.as_slice(), i));
     }
-    w.frames.truncate(wrapping_sub(n, bytes));
-    remove_words(inout w.pending, 0, wrapping_mul(count, PAIR_WORDS));
+    w.frames.truncate(n -% bytes);
+    remove_words(inout w.pending, 0, count *% PAIR_WORDS);
 }
 
 fn pending_count(in w: WalState) -> u64 {
@@ -973,9 +958,9 @@ fn pending_count(in w: WalState) -> u64 {
 
 pub fn wal_state_new(max_records: u64, max_bytes: u64, max_record_bytes: u64) -> WalState {
     WalState {
-        max_records: max_records,
-        max_bytes: max_bytes,
-        max_record_bytes: max_record_bytes,
+        max_records,
+        max_bytes,
+        max_record_bytes,
         durable: ChunkSeq::new[u8](),
         view: ChunkSeq::new[u64](),
         pending: ChunkSeq::new[u64](),
@@ -1051,7 +1036,7 @@ pub fn wal_state_durable_lsn(in w: WalState) -> u64 {
     if n == 0 {
         0
     } else {
-        at(in w.view, wrapping_sub(n, 1))
+        at(in w.view.as_slice(), n -% 1)
     }
 }
 
@@ -1075,7 +1060,7 @@ pub fn wal_state_view_lsns(in w: WalState) -> ChunkSeq[u64] {
 pub fn wal_state_in_flight_lsns(in w: WalState) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](w.in_flight);
     for i in 0..w.in_flight {
-        r#out.push(at(in w.pending, wrapping_mul(i, PAIR_WORDS)));
+        r#out.push(at(in w.pending.as_slice(), i *% PAIR_WORDS));
     }
     r#out
 }
@@ -1091,9 +1076,9 @@ pub fn wal_state_request(in w: WalState) -> u64 {
 // LSNs of the volatile region, oldest first.
 pub fn wal_state_volatile_lsns(in w: WalState) -> ChunkSeq[u64] {
     let count = pending_count(in w);
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_sub(count, w.in_flight));
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count -% w.in_flight);
     for i in w.in_flight..count {
-        r#out.push(at(in w.pending, wrapping_mul(i, PAIR_WORDS)));
+        r#out.push(at(in w.pending.as_slice(), i *% PAIR_WORDS));
     }
     r#out
 }
@@ -1103,7 +1088,7 @@ pub fn wal_state_volatile_lsns(in w: WalState) -> ChunkSeq[u64] {
 pub fn wal_state_recover(inout w: WalState) -> WalRecovery {
     let scan = scan_bytes(in w.durable.as_slice());
     if w.recovered {
-        return WalRecovery { ok: false, scan: scan };
+        return WalRecovery { ok: false, scan };
     }
     w.durable.truncate(scan.valid_bytes);
     w.view.clear();
@@ -1113,12 +1098,12 @@ pub fn wal_state_recover(inout w: WalState) -> WalRecovery {
         if i >= triples {
             break;
         }
-        w.view.push(at(in scan.records, i));
-        i = wrapping_add(i, 3);
+        w.view.push(at(in scan.records.as_slice(), i));
+        i = i +% 3;
     }
-    w.next_lsn = wrapping_add(wal_state_durable_lsn(in w), 1);
+    w.next_lsn = wal_state_durable_lsn(in w) +% 1;
     w.recovered = true;
-    WalRecovery { ok: true, scan: scan }
+    WalRecovery { ok: true, scan }
 }
 
 pub fn wal_recovery_ok(in r: WalRecovery) -> bool {
@@ -1148,9 +1133,9 @@ pub fn wal_state_check_append(in w: WalState, len: u64) -> WalResult {
     if len > w.max_record_bytes || len > U32_MAX {
         return WalResult::RecordTooLarge(len, w.max_record_bytes);
     }
-    let records = wrapping_add(wrapping_add(w.view.len(), pending_count(in w)), 1);
-    let used = wrapping_add(w.durable.len(), w.frames.len());
-    let bytes = wrapping_add(wrapping_add(used, WAL_FRAME_HEADER_BYTES), len);
+    let records = (w.view.len() +% pending_count(in w)) +% 1;
+    let used = w.durable.len() +% w.frames.len();
+    let bytes = (used +% WAL_FRAME_HEADER_BYTES) +% len;
     if records > w.max_records || bytes > w.max_bytes {
         return WalResult::LogFull(records, bytes);
     }
@@ -1167,7 +1152,7 @@ pub fn wal_state_append(inout w: WalState, in payload: Str) -> WalResult {
         },
     }
     let lsn = w.next_lsn;
-    w.next_lsn = wrapping_add(lsn, 1);
+    w.next_lsn = lsn +% 1;
     let frame = frame_bytes(lsn, in bytes);
     w.pending.push(lsn);
     w.pending.push(frame.len());
@@ -1207,7 +1192,7 @@ pub fn wal_state_complete_flush(inout w: WalState) -> WalResult {
     let count = w.in_flight;
     persist(inout w, 0, pending_bytes(in w, count));
     for i in 0..count {
-        w.view.push(at(in w.pending, wrapping_mul(i, PAIR_WORDS)));
+        w.view.push(at(in w.pending.as_slice(), i *% PAIR_WORDS));
     }
     drop_pending(inout w, count);
     w.in_flight = 0;
@@ -1217,7 +1202,7 @@ pub fn wal_state_complete_flush(inout w: WalState) -> WalResult {
 
 // The device reported failure: the batch returns, oldest first, to the
 // front of the volatile region (it is already there in `pending`).
-pub fn wal_state_fail_flush(inout w: WalState) -> WalResult {
+pub fn wal_state_fail_flush(inout w.{flushing, in_flight}: WalState) -> WalResult {
     if !w.flushing {
         return WalResult::NoFlushInFlight;
     }
@@ -1237,23 +1222,23 @@ pub fn wal_state_crash(inout w: WalState, persisted: u64, torn: u64) -> WalCrash
     persist(inout w, 0, whole);
     let mut torn_bytes: u64 = 0;
     if persisted < in_flight && torn > 0 {
-        let frame_len = at(in w.pending, wrapping_add(wrapping_mul(persisted, PAIR_WORDS), 1));
-        torn_bytes = min(torn, wrapping_sub(frame_len, 1));
-        persist(inout w, whole, wrapping_add(whole, torn_bytes));
+        let frame_len = at(in w.pending.as_slice(), (persisted *% PAIR_WORDS) +% 1);
+        torn_bytes = min(torn, frame_len -% 1);
+        persist(inout w, whole, whole +% torn_bytes);
     }
-    let volatile_lost = wrapping_sub(pending_count(in w), in_flight);
+    let volatile_lost = pending_count(in w) -% in_flight;
     w.pending.clear();
     w.frames.clear();
     w.view.clear();
     w.in_flight = 0;
     w.flushing = false;
     w.recovered = false;
-    w.generation = wrapping_add(w.generation, 1);
+    w.generation = w.generation +% 1;
     WalCrash {
-        volatile_lost: volatile_lost,
+        volatile_lost,
         in_flight_records: in_flight,
         persisted_records: persisted,
-        torn_bytes: torn_bytes
+        torn_bytes
     }
 }
 
@@ -1292,24 +1277,15 @@ pub fn parse_short_header(in bytes: Slice[u8]) -> (u32, u8, u64, u32) {
     if bytes.len() < SHORT_HEADER_BYTES {
         return (ERR_TRUNCATED, 0, 0, 0);
     }
-    let first = match bytes.try_get(0) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    };
+    let first = bytes.try_get(0).unwrap_or(0);
     if (first & FORM_BIT) != 0 {
         return (ERR_LONG_HEADER, 0, 0, 0);
     }
     if (first & FIXED_BIT) == 0 {
         return (ERR_FIXED_BIT, 0, 0, 0);
     }
-    let dcid = match bytes.try_read_u64_be(DCID_AT) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let pn = match bytes.try_read_u32_be(PN_AT) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let dcid = bytes.try_read_u64_be(DCID_AT).unwrap_or(0);
+    let pn = bytes.try_read_u32_be(PN_AT).unwrap_or(0);
     (QUIC_OK, first, dcid, pn)
 }
 
@@ -1324,61 +1300,58 @@ pub fn parse_ack(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         return r#out;
     }
     let n = bytes.len();
-    let kind = match bytes.try_get(SHORT_HEADER_BYTES) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    };
+    let kind = bytes.try_get(SHORT_HEADER_BYTES).unwrap_or(0);
     if n <= SHORT_HEADER_BYTES || kind != ACK_FRAME_TYPE {
         r#out.push(widen_u64(ERR_NOT_ACK));
         return r#out;
     }
-    let payload_len = wrapping_sub(n, SHORT_HEADER_BYTES);
+    let payload_len = n -% SHORT_HEADER_BYTES;
     // The fixed fields, at offsets from the frame type.
-    let base = wrapping_add(SHORT_HEADER_BYTES, 1);
+    let base = SHORT_HEADER_BYTES +% 1;
     let fixed = widen_u64(ACK_FRAME_FIXED_BYTES);
     if payload_len < fixed {
         r#out.push(widen_u64(ERR_BAD_ACK));
         return r#out;
     }
     let largest = be64(in bytes, base);
-    let ack_delay_ns = be64(in bytes, wrapping_add(base, 8));
-    let count = match bytes.try_read_u32_be(wrapping_add(base, 16)) {
+    let ack_delay_ns = be64(in bytes, base +% 8);
+    let count = match bytes.try_read_u32_be(base +% 16) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
     };
-    let first = be64(in bytes, wrapping_add(base, 20));
+    let first = be64(in bytes, base +% 20);
     if largest > MAX_PACKET_NUMBER || first > largest {
         r#out.push(widen_u64(ERR_BAD_ACK));
         return r#out;
     }
     let mut hi = largest;
-    let mut lo = wrapping_sub(hi, first);
-    if wrapping_mul(count, ACK_RANGE_BYTES) > payload_len {
+    let mut lo = hi -% first;
+    if (count *% ACK_RANGE_BYTES) > payload_len {
         r#out.push(widen_u64(ERR_BAD_ACK));
         return r#out;
     }
     let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
     ranges.push(lo);
     ranges.push(hi);
-    let mut at_byte = wrapping_add(SHORT_HEADER_BYTES, fixed);
+    let mut at_byte = SHORT_HEADER_BYTES +% fixed;
     for _ in 0..count {
-        if wrapping_add(at_byte, ACK_RANGE_BYTES) > n {
+        if (at_byte +% ACK_RANGE_BYTES) > n {
             r#out.push(widen_u64(ERR_BAD_ACK));
             return r#out;
         }
         let gap = be64(in bytes, at_byte);
-        let len = be64(in bytes, wrapping_add(at_byte, 8));
-        at_byte = wrapping_add(at_byte, ACK_RANGE_BYTES);
-        if gap > lo || wrapping_sub(lo, gap) < ACK_GAP_BIAS {
+        let len = be64(in bytes, at_byte +% 8);
+        at_byte = at_byte +% ACK_RANGE_BYTES;
+        if gap > lo || (lo -% gap) < ACK_GAP_BIAS {
             r#out.push(widen_u64(ERR_BAD_ACK));
             return r#out;
         }
-        hi = wrapping_sub(wrapping_sub(lo, gap), ACK_GAP_BIAS);
+        hi = (lo -% gap) -% ACK_GAP_BIAS;
         if len > hi {
             r#out.push(widen_u64(ERR_BAD_ACK));
             return r#out;
         }
-        lo = wrapping_sub(hi, len);
+        lo = hi -% len;
         ranges.push(lo);
         ranges.push(hi);
     }
@@ -1391,15 +1364,12 @@ pub fn parse_ack(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 fn be64(in bytes: Slice[u8], at: u64) -> u64 {
-    match bytes.try_read_u64_be(at) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    bytes.try_read_u64_be(at).unwrap_or(0)
 }
 
 fn push_be64(inout r#out: ChunkSeq[u8], v: u64) {
     let at = r#out.len();
-    r#out.resize(wrapping_add(at, 8), 0);
+    r#out.resize(at +% 8, 0);
     r#out.try_write_u64_be(at, v);
 }
 
@@ -1415,25 +1385,22 @@ pub fn ack_frame_bytes(in ranges: Slice[u64], ack_delay_ns: u64) -> ChunkSeq[u8]
     push_be64(inout r#out, hi0);
     push_be64(inout r#out, ack_delay_ns);
     let at = r#out.len();
-    r#out.resize(wrapping_add(at, 4), 0);
-    r#out.try_write_u32_be(at, wrapping_u32(wrapping_sub(pairs, 1)));
-    push_be64(inout r#out, wrapping_sub(hi0, lo0));
+    r#out.resize(at +% 4, 0);
+    r#out.try_write_u32_be(at, wrapping_u32(pairs -% 1));
+    push_be64(inout r#out, hi0 -% lo0);
     let mut prev_lo = lo0;
     for i in 1..pairs {
-        let lo = word_of(in ranges, wrapping_mul(i, PAIR_WORDS));
-        let hi = word_of(in ranges, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
-        push_be64(inout r#out, wrapping_sub(wrapping_sub(prev_lo, hi), ACK_GAP_BIAS));
-        push_be64(inout r#out, wrapping_sub(hi, lo));
+        let lo = word_of(in ranges, i *% PAIR_WORDS);
+        let hi = word_of(in ranges, (i *% PAIR_WORDS) +% 1);
+        push_be64(inout r#out, (prev_lo -% hi) -% ACK_GAP_BIAS);
+        push_be64(inout r#out, hi -% lo);
         prev_lo = lo;
     }
     r#out
 }
 
 fn word_of(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // The bytes of a datagram's materialised head.
@@ -1443,35 +1410,26 @@ pub fn short_header(first_byte: u8, dcid: u64, pkt_num: u64) -> ChunkSeq[u8] {
     push_be64(inout r#out, dcid);
     // Truncation to the low 32 bits is the wire encoding (4-byte PN field).
     let at = r#out.len();
-    r#out.resize(wrapping_add(at, 4), 0);
+    r#out.resize(at +% 4, 0);
     r#out.try_write_u32_be(at, wrapping_u32(pkt_num));
     r#out
 }
 
 // Bytes of an ACK datagram carrying `ranges` ranges.
 pub fn ack_datagram_len(ranges: u32) -> u32 {
-    let extra = if ranges > 0 {
-        wrapping_sub(ranges, 1)
-    } else {
-        0
-    };
-    wrapping_add(
-        wrapping_add(wrapping_u32(SHORT_HEADER_BYTES), ACK_FRAME_FIXED_BYTES),
-        wrapping_mul(wrapping_u32(ACK_RANGE_BYTES), extra)
-    )
+    let extra = if ranges > 0 { ranges -% 1 } else { 0 };
+    ((wrapping_u32(SHORT_HEADER_BYTES) +% ACK_FRAME_FIXED_BYTES)
+        +% (wrapping_u32(ACK_RANGE_BYTES) *% extra))
 }
 
 // Add `pn` to `(lo, hi)` word pairs kept largest first, merging
 // neighbours, and keep at most `max` ranges (the oldest are forgotten).
 pub fn record_pn(in ranges: Slice[u64], pn: u64, max: u64) -> ChunkSeq[u64] {
     let pairs = ranges.len() / PAIR_WORDS;
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(
-        ranges.len(),
-        PAIR_WORDS
-    ));
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ranges.len() +% PAIR_WORDS);
     for i in 0..pairs {
-        let lo = word_of(in ranges, wrapping_mul(i, PAIR_WORDS));
-        let hi = word_of(in ranges, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+        let lo = word_of(in ranges, i *% PAIR_WORDS);
+        let hi = word_of(in ranges, (i *% PAIR_WORDS) +% 1);
         if lo <= pn && pn <= hi {
             r#out.extend(in ranges);
             return r#out;
@@ -1481,12 +1439,9 @@ pub fn record_pn(in ranges: Slice[u64], pn: u64, max: u64) -> ChunkSeq[u64] {
     // merging as the Rust sort-and-fold does: a range absorbs the next one
     // when the next one's high end is at least its low end minus one.
     let mut inserted = false;
-    for i in 0..wrapping_add(pairs, 1) {
+    for i in 0..(pairs +% 1) {
         let (lo, hi) = if i < pairs {
-            (
-                word_of(in ranges, wrapping_mul(i, PAIR_WORDS)),
-                word_of(in ranges, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1))
-            )
+            (word_of(in ranges, i *% PAIR_WORDS), word_of(in ranges, (i *% PAIR_WORDS) +% 1))
         } else {
             (0, 0)
         };
@@ -1498,7 +1453,7 @@ pub fn record_pn(in ranges: Slice[u64], pn: u64, max: u64) -> ChunkSeq[u64] {
             merge_range(inout r#out, lo, hi);
         }
     }
-    let keep = wrapping_mul(min(max, r#out.len() / PAIR_WORDS), PAIR_WORDS);
+    let keep = min(max, r#out.len() / PAIR_WORDS) *% PAIR_WORDS;
     r#out.truncate(keep);
     r#out
 }
@@ -1508,9 +1463,9 @@ pub fn record_pn(in ranges: Slice[u64], pn: u64, max: u64) -> ChunkSeq[u64] {
 fn merge_range(inout r#out: ChunkSeq[u64], lo: u64, hi: u64) {
     let n = r#out.len();
     if n >= PAIR_WORDS {
-        let last_lo = at(in r#out, wrapping_sub(n, PAIR_WORDS));
-        if wrapping_add(hi, 1) >= last_lo {
-            r#out.try_set(wrapping_sub(n, PAIR_WORDS), min(last_lo, lo));
+        let last_lo = at(in r#out.as_slice(), n -% PAIR_WORDS);
+        if (hi +% 1) >= last_lo {
+            r#out.try_set(n -% PAIR_WORDS, min(last_lo, lo));
             return;
         }
     }
@@ -1531,7 +1486,7 @@ pub fn sim_process_table_crash(inout t: ProcessTable, p: u64) -> (u8, u64) {
     process_table_crash(inout t, p)
 }
 
-pub fn sim_process_table_restart(inout t: ProcessTable, p: u64) -> (u8, u64) {
+pub fn sim_process_table_restart(inout t.{epochs, up}: ProcessTable, p: u64) -> (u8, u64) {
     process_table_restart(inout t, p)
 }
 
@@ -1669,20 +1624,17 @@ const ASCII_LOWER_A_MINUS_10: u8 = 87;
 
 fn hex_nibble(n: u8) -> u8 {
     if n < HEX_DECIMAL_LIMIT {
-        wrapping_add(ASCII_ZERO, n)
+        ASCII_ZERO +% n
     } else {
-        wrapping_add(ASCII_LOWER_A_MINUS_10, n)
+        ASCII_LOWER_A_MINUS_10 +% n
     }
 }
 
 pub fn sim_umem_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let n = bytes.len();
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(n, 2));
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n *% 2);
     for i in 0..n {
-        let b = match bytes.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let b = bytes.try_get(i).unwrap_or(0);
         r#out.push(hex_nibble((b >> HEX_NIBBLE_SHIFT) & HEX_RADIX_MASK));
         r#out.push(hex_nibble(b & HEX_RADIX_MASK));
     }
@@ -1719,7 +1671,7 @@ pub fn sim_warp_burst_packet(
         head.resize(TRUNCATED_DATAGRAM_BYTES, 0);
         wrapping_u32(TRUNCATED_DATAGRAM_BYTES)
     } else {
-        wrapping_add(payload_bytes, wrapping_u32(SHORT_HEADER_BYTES))
+        payload_bytes +% wrapping_u32(SHORT_HEADER_BYTES)
     };
     (kind, len, head)
 }
@@ -1756,7 +1708,7 @@ pub fn warp_peer_clone(in p: WarpPeerState) -> WarpPeerState {
     let mut ranges: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](p.ranges.len());
     ranges.extend(in p.ranges.as_slice());
     WarpPeerState {
-        ranges: ranges,
+        ranges,
         unacked: p.unacked,
         first_unacked_ns: p.first_unacked_ns,
         has_armed: p.has_armed,
@@ -1777,11 +1729,11 @@ pub fn warp_peer_on_recv(
     if p.unacked == 0 {
         p.first_unacked_ns = now_ns;
     }
-    p.unacked = wrapping_add(p.unacked, 1);
+    p.unacked = p.unacked +% 1;
     if p.unacked >= ack_every {
         (PEER_ACTION_SEND_ACK, 0, 0)
     } else if !p.has_armed {
-        p.generation = wrapping_add(p.generation, 1);
+        p.generation = p.generation +% 1;
         p.has_armed = true;
         p.armed = p.generation;
         match add(now_ns, max_ack_delay_ns) {
@@ -1798,7 +1750,7 @@ pub fn warp_peer_delay_due(in p: WarpPeerState, generation: u64) -> bool {
 }
 
 pub fn warp_peer_begin_ack(
-    inout p: WarpPeerState,
+    inout p.{armed, has_armed, unacked, first_unacked_ns, ranges}: WarpPeerState,
     cid: u64,
     pkt_num: u64,
     now_ns: u64
@@ -1807,7 +1759,7 @@ pub fn warp_peer_begin_ack(
     p.has_armed = false;
     p.armed = 0;
     let delay = if now_ns >= p.first_unacked_ns {
-        wrapping_sub(now_ns, p.first_unacked_ns)
+        now_ns -% p.first_unacked_ns
     } else {
         0
     };
@@ -1838,10 +1790,10 @@ const FLOW_ERR_LAST_BURST: u8 = 4;
 const FLOW_ERR_PN_RANGE: u8 = 5;
 
 fn add_u32(a: u32, b: u32) -> Option[u32] {
-    if a > wrapping_sub(wrapping_u32(U32_MAX), b) {
+    if a > (wrapping_u32(U32_MAX) -% b) {
         Option::None
     } else {
-        Option::Some(wrapping_add(a, b))
+        Option::Some(a +% b)
     }
 }
 
@@ -1851,7 +1803,7 @@ fn mul_u64(a: u64, b: u64) -> Option[u64] {
     } else if a > U64_MAX / b {
         Option::None
     } else {
-        Option::Some(wrapping_mul(a, b))
+        Option::Some(a *% b)
     }
 }
 
@@ -1869,7 +1821,7 @@ pub fn sim_validate_warp_ack_path(
         || max_ranges > MAX_ACK_RANGES
     {
         ACK_PATH_BOUNDS
-    } else if ack_datagram_len(max_ranges) > wrapping_sub(frame_bytes, headroom) {
+    } else if ack_datagram_len(max_ranges) > (frame_bytes -% headroom) {
         ACK_PATH_TOO_LARGE
     } else {
         ACK_PATH_OK
@@ -1893,7 +1845,7 @@ pub fn sim_validate_warp_flow(
     if malformed_ppm > PPM_U32 || unknown_cid_ppm > PPM_U32 {
         return (FLOW_ERR_PPM, acc_packets);
     }
-    let payload_limit = wrapping_sub(frame_bytes, headroom);
+    let payload_limit = frame_bytes -% headroom;
     let fit = match add_u32(payload_bytes, wrapping_u32(SHORT_HEADER_BYTES)) {
         Option::Some(len) => len <= payload_limit,
         Option::None => false,
@@ -1909,7 +1861,7 @@ pub fn sim_validate_warp_flow(
         Option::Some(n) => n,
         Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
     };
-    let last_ok = match mul_u64(wrapping_sub(bursts, 1), burst_interval_ns) {
+    let last_ok = match mul_u64(bursts -% 1, burst_interval_ns) {
         Option::Some(span) => match add(span, start_ns) {
             Option::Some(t) => t <= max_virtual_ns,
             Option::None => false,
@@ -2052,10 +2004,7 @@ pub fn sim_valid_task_name(in name: Str) -> bool {
         return false;
     }
     for i in 0..n {
-        let b: u8 = match bytes.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let b: u8 = bytes.try_get(i).unwrap_or(0);
         if b == ASCII_AT {
             return false;
         }
@@ -2073,11 +2022,11 @@ pub fn sim_event_budget_allows(
     if trace_len > max_events {
         return false;
     }
-    let rem_after_trace: u64 = wrapping_sub(max_events, trace_len);
+    let rem_after_trace: u64 = max_events -% trace_len;
     if model_trace_len > rem_after_trace {
         return false;
     }
-    additional <= wrapping_sub(rem_after_trace, model_trace_len)
+    additional <= (rem_after_trace -% model_trace_len)
 }
 
 const SCENARIO_MAX_SCRIPT_ENTRIES: u64 = 4096;
@@ -2097,7 +2046,7 @@ pub fn sim_validate_scenario_counts(
     if initial_tasks > SCENARIO_MAX_TASKS {
         return COUNTS_BAD_TASKS;
     }
-    if restart_tasks > wrapping_sub(SCENARIO_MAX_TASKS, initial_tasks) {
+    if restart_tasks > (SCENARIO_MAX_TASKS -% initial_tasks) {
         return COUNTS_BAD_TASKS;
     }
     COUNTS_OK
@@ -2169,14 +2118,8 @@ pub fn sim_valid_scenario_format(in format: Str) -> bool {
         return false;
     }
     for i in 0..n {
-        let a: u8 = match actual.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let b: u8 = match expected.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let a: u8 = actual.try_get(i).unwrap_or(0);
+        let b: u8 = expected.try_get(i).unwrap_or(0);
         if a != b {
             return false;
         }

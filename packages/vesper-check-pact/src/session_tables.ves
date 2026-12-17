@@ -174,12 +174,14 @@ pub fn empty_tables() -> Tables {
 pub struct DiagSink {
     pub invalid: ChunkSeq[u8],
     pub unsupported: ChunkSeq[u8],
+    pub message: ChunkSeq[u8],
 }
 
 pub fn diag_sink_new() -> DiagSink {
     DiagSink {
         invalid: ChunkSeq::new[u8](),
         unsupported: ChunkSeq::new[u8](),
+        message: ChunkSeq::new[u8](),
     }
 }
 
@@ -356,8 +358,20 @@ fn local_item_span(in decls: Decls, is_adt: bool, name: u32) -> (u64, u64) {
 }
 
 // Builds `Tables`, deriving constructor mode schemes and checking Phase 1 names.
+const TUPLE_ARITY_LIMIT: u64 = 13;
+
+copy struct TypeCandidate {
+    origin: u8,
+    tag: u8,
+    pkg: u64,
+    name: u32,
+    adt_idx: u32,
+    span_start: u64,
+    span_end: u64
+}
+
 pub fn build_tables(
-    inout ctx: Ctx,
+    inout ctx.{names, types, world}: Ctx,
     in decls: Decls,
     in fe: Fe,
     in meta: SessionMeta,
@@ -390,10 +404,12 @@ pub fn build_tables(
     // 1. Collect and sort `traits`, `impls`, `models`.
     let mut trait_idxs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut trait_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    trait_idxs.resize(decls.traits.len(), 0);
+    trait_syms.resize(decls.traits.len(), 0);
     for i in 0..decls.traits.len() {
         let trait_row = decls.trait_row(i);
-        trait_idxs.push(n32(i));
-        trait_syms.push(trait_row.name);
+        let _ = trait_idxs.try_set(i, n32(i));
+        let _ = trait_syms.try_set(i, trait_row.name);
         if !valid_ident(in ctx.names, trait_row.name) {
             emit_line(
                 inout r#sink.invalid,
@@ -413,7 +429,7 @@ pub fn build_tables(
     }
     sort_u32_pairs(in ctx.names, inout trait_syms, inout trait_idxs);
     for i in 1..trait_syms.len() {
-        if u32_at(in trait_syms, wrapping_sub(i, 1)) == u32_at(in trait_syms, i) {
+        if u32_at(in trait_syms, i -% 1) == u32_at(in trait_syms, i) {
             emit_line(
                 inout r#sink.invalid,
                 "E0601",
@@ -435,13 +451,26 @@ pub fn build_tables(
     let mut im_sym: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut mo_acc: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut mo_sym: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut im_count: u64 = 0;
+    let mut mo_count: u64 = 0;
+    for j in 0..fe.acc_conf.len() {
+        if fe.acc_model.try_get(j).unwrap_or(false) {
+            mo_count = inc(mo_count);
+        }
+    }
+    mo_acc.resize(mo_count, 0);
+    mo_sym.resize(mo_count, 0);
+    im_acc.resize(fe.acc_conf.len() -% mo_count, 0);
+    im_sym.resize(fe.acc_conf.len() -% mo_count, 0);
+    mo_count = 0;
     for j in 0..fe.acc_conf.len() {
         let is_model = fe.acc_model.try_get(j).unwrap_or(false);
         let path_sym = u32_at(in fe.acc_path, j);
         let acc_conf = decls.conf(w(u32_at(in fe.acc_conf, j)));
         if is_model {
-            mo_acc.push(n32(j));
-            mo_sym.push(path_sym);
+            let _ = mo_acc.try_set(mo_count, n32(j));
+            let _ = mo_sym.try_set(mo_count, path_sym);
+            mo_count = inc(mo_count);
             if !valid_ident(in ctx.names, path_sym) {
                 emit_line(
                     inout r#sink.invalid,
@@ -459,8 +488,9 @@ pub fn build_tables(
                 );
             }
         } else {
-            im_acc.push(n32(j));
-            im_sym.push(path_sym);
+            let _ = im_acc.try_set(im_count, n32(j));
+            let _ = im_sym.try_set(im_count, path_sym);
+            im_count = inc(im_count);
             if !valid_key(in ctx.names, path_sym) {
                 emit_line(
                     inout r#sink.invalid,
@@ -482,7 +512,7 @@ pub fn build_tables(
     sort_u32_pairs(in ctx.names, inout im_sym, inout im_acc);
     sort_u32_pairs(in ctx.names, inout mo_sym, inout mo_acc);
     for i in 1..im_sym.len() {
-        if u32_at(in im_sym, wrapping_sub(i, 1)) == u32_at(in im_sym, i) {
+        if u32_at(in im_sym, i -% 1) == u32_at(in im_sym, i) {
             emit_line(
                 inout r#sink.invalid,
                 "E0601",
@@ -500,7 +530,7 @@ pub fn build_tables(
         }
     }
     for i in 1..mo_sym.len() {
-        if u32_at(in mo_sym, wrapping_sub(i, 1)) == u32_at(in mo_sym, i) {
+        if u32_at(in mo_sym, i -% 1) == u32_at(in mo_sym, i) {
             emit_line(
                 inout r#sink.invalid,
                 "E0601",
@@ -567,8 +597,9 @@ pub fn build_tables(
 
     // 2. Collect and sort `effects`.
     let mut ef_order: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](meta.eff_name.len());
+    ef_order.resize(meta.eff_name.len(), 0);
     for i in 0..meta.eff_name.len() {
-        ef_order.push(n32(i));
+        let _ = ef_order.try_set(i, n32(i));
     }
     for i in 1..ef_order.len() {
         let mut j = i;
@@ -576,7 +607,7 @@ pub fn build_tables(
             if j == 0 {
                 break;
             }
-            let prev = wrapping_sub(j, 1);
+            let prev = j -% 1;
             let prev_entry = w(u32_at(in ef_order, prev));
             let cur_entry = w(u32_at(in ef_order, j));
             let prev_pkg = if is_eff_local(in meta, prev_entry) {
@@ -649,13 +680,20 @@ pub fn build_tables(
     collect_effect_slots(inout ctx, in decls, inout tables);
 
     // 3. Collect and sort pending `types`.
-    let mut cand_origin: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut cand_tag: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut cand_pkg: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut cand_sym: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut cand_adt: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut cand_span_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut cand_span_end: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut candidates = ChunkSeq::new[TypeCandidate]();
+    // The fixed prefix consists of primitives, unit, ChunkSeq and nonempty tuples.
+    let prefix = PRIMITIVE_COUNT +% 1 +% TUPLE_ARITY_LIMIT;
+    let mut type_count: u64 = 0;
+    let blank = TypeCandidate {
+        origin: ORIGIN_UNIT,
+        tag: M_COPY,
+        pkg: tables.builtin_pkg,
+        name: 0,
+        adt_idx: NONE32,
+        span_start: 0,
+        span_end: 0
+    };
+    candidates.resize(prefix +% meta.prelude_adts.len() +% decls.items.len(), blank);
 
     for i in 0..PRIMITIVE_COUNT {
         let prim_sym = intern_primitive_at(inout ctx.names, i);
@@ -664,41 +702,65 @@ pub fn build_tables(
         } else {
             M_COPY
         };
-        cand_origin.push(ORIGIN_PRIMITIVE);
-        cand_tag.push(prim_mode);
-        cand_pkg.push(tables.builtin_pkg);
-        cand_sym.push(prim_sym);
-        cand_adt.push(NONE32);
-        cand_span_start.push(0);
-        cand_span_end.push(0);
+        let _ = candidates.try_set(
+            type_count,
+            TypeCandidate {
+                origin: ORIGIN_PRIMITIVE,
+                tag: prim_mode,
+                pkg: tables.builtin_pkg,
+                name: prim_sym,
+                adt_idx: NONE32,
+                span_start: 0,
+                span_end: 0
+            }
+        );
+        type_count = inc(type_count);
     }
     let unit_sym = ctx.names.intern(in "Unit".as_bytes());
-    cand_origin.push(ORIGIN_UNIT);
-    cand_tag.push(M_COPY);
-    cand_pkg.push(tables.builtin_pkg);
-    cand_sym.push(unit_sym);
-    cand_adt.push(NONE32);
-    cand_span_start.push(0);
-    cand_span_end.push(0);
+    let _ = candidates.try_set(
+        type_count,
+        TypeCandidate {
+            origin: ORIGIN_UNIT,
+            tag: M_COPY,
+            pkg: tables.builtin_pkg,
+            name: unit_sym,
+            adt_idx: NONE32,
+            span_start: 0,
+            span_end: 0
+        }
+    );
+    type_count = inc(type_count);
 
     let chunk_seq_sym = ctx.names.intern(in CHUNK_SEQ_TYPE.as_bytes());
-    cand_origin.push(ORIGIN_CHUNK_SEQ);
-    cand_tag.push(M_AFFINE);
-    cand_pkg.push(tables.builtin_pkg);
-    cand_sym.push(chunk_seq_sym);
-    cand_adt.push(NONE32);
-    cand_span_start.push(0);
-    cand_span_end.push(0);
+    let _ = candidates.try_set(
+        type_count,
+        TypeCandidate {
+            origin: ORIGIN_CHUNK_SEQ,
+            tag: M_AFFINE,
+            pkg: tables.builtin_pkg,
+            name: chunk_seq_sym,
+            adt_idx: NONE32,
+            span_start: 0,
+            span_end: 0
+        }
+    );
+    type_count = inc(type_count);
 
-    for tuple_len in 1..13 {
+    for tuple_len in 1..TUPLE_ARITY_LIMIT {
         let tuple_sym = intern_tuple_name(inout ctx.names, tuple_len);
-        cand_origin.push(ORIGIN_TUPLE);
-        cand_tag.push(wrapping_u8(tuple_len));
-        cand_pkg.push(tables.builtin_pkg);
-        cand_sym.push(tuple_sym);
-        cand_adt.push(NONE32);
-        cand_span_start.push(0);
-        cand_span_end.push(0);
+        let _ = candidates.try_set(
+            type_count,
+            TypeCandidate {
+                origin: ORIGIN_TUPLE,
+                tag: wrapping_u8(tuple_len),
+                pkg: tables.builtin_pkg,
+                name: tuple_sym,
+                adt_idx: NONE32,
+                span_start: 0,
+                span_end: 0
+            }
+        );
+        type_count = inc(type_count);
     }
 
     for i in 0..meta.prelude_adts.len() {
@@ -706,13 +768,19 @@ pub fn build_tables(
         if !is_primitive_name(in ctx.names, name) {
             let adt_id = ctx.world.lookup(name);
             if adt_id != NONE32 {
-                cand_origin.push(ORIGIN_ADT);
-                cand_tag.push(0);
-                cand_pkg.push(tables.builtin_pkg);
-                cand_sym.push(name);
-                cand_adt.push(adt_id);
-                cand_span_start.push(0);
-                cand_span_end.push(0);
+                let _ = candidates.try_set(
+                    type_count,
+                    TypeCandidate {
+                        origin: ORIGIN_ADT,
+                        tag: 0,
+                        pkg: tables.builtin_pkg,
+                        name,
+                        adt_idx: adt_id,
+                        span_start: 0,
+                        span_end: 0
+                    }
+                );
+                type_count = inc(type_count);
             }
         }
     }
@@ -722,63 +790,63 @@ pub fn build_tables(
         if item.adt {
             let adt_id = ctx.world.lookup(item.name);
             if adt_id != NONE32 {
-                cand_origin.push(ORIGIN_ADT);
-                cand_tag.push(0);
-                cand_pkg.push(tables.local_pkg);
-                cand_sym.push(item.name);
-                cand_adt.push(adt_id);
-                cand_span_start.push(item.span_start);
-                cand_span_end.push(item.span_end);
+                let _ = candidates.try_set(
+                    type_count,
+                    TypeCandidate {
+                        origin: ORIGIN_ADT,
+                        tag: 0,
+                        pkg: tables.local_pkg,
+                        name: item.name,
+                        adt_idx: adt_id,
+                        span_start: item.span_start,
+                        span_end: item.span_end
+                    }
+                );
+                type_count = inc(type_count);
             }
         }
     }
 
-    let type_count = cand_sym.len();
-    let mut ty_ord: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](type_count);
-    for i in 0..type_count {
-        ty_ord.push(n32(i));
-    }
     for i in 1..type_count {
         let mut j = i;
         loop {
             if j == 0 {
                 break;
             }
-            let prev = wrapping_sub(j, 1);
-            let prev_entry = w(u32_at(in ty_ord, prev));
-            let cur_entry = w(u32_at(in ty_ord, j));
+            let prev = j -% 1;
+            let prev_entry = candidates.try_get(prev).unwrap_or(blank);
+            let cur_entry = candidates.try_get(j).unwrap_or(blank);
             if cmp_entry(
                 in ctx.names,
-                u64_at(in cand_pkg, prev_entry),
-                u32_at(in cand_sym, prev_entry),
-                u64_at(in cand_pkg, cur_entry),
-                u32_at(in cand_sym, cur_entry)
+                prev_entry.pkg,
+                prev_entry.name,
+                cur_entry.pkg,
+                cur_entry.name
             )
                 != 2
             {
                 break;
             }
-            let prev_slot = u32_at(in ty_ord, prev);
-            let cur_slot = u32_at(in ty_ord, j);
-            let _ = ty_ord.try_set(prev, cur_slot);
-            let _ = ty_ord.try_set(j, prev_slot);
+
+            let _ = candidates.try_set(prev, cur_entry);
+            let _ = candidates.try_set(j, prev_entry);
             j = prev;
         }
     }
 
-    for _ in 0..13 {
+    for _ in 0..TUPLE_ARITY_LIMIT {
         tables.tuple_ctor_ids.push(0);
     }
 
     for ctor_id in 0..type_count {
-        let cand_idx = w(u32_at(in ty_ord, ctor_id));
-        let origin = u8_at(in cand_origin, cand_idx);
-        let tag = u8_at(in cand_tag, cand_idx);
-        let pkg = u64_at(in cand_pkg, cand_idx);
-        let name = u32_at(in cand_sym, cand_idx);
-        let adt_idx = u32_at(in cand_adt, cand_idx);
-        let span_start = u64_at(in cand_span_start, cand_idx);
-        let span_end = u64_at(in cand_span_end, cand_idx);
+        let candidate = candidates.try_get(ctor_id).unwrap_or(blank);
+        let origin = candidate.origin;
+        let tag = candidate.tag;
+        let pkg = candidate.pkg;
+        let name = candidate.name;
+        let adt_idx = candidate.adt_idx;
+        let span_start = candidate.span_start;
+        let span_end = candidate.span_end;
 
         tables.ty_origin.push(origin);
         tables.ty_tuple_k.push(tag);
@@ -843,23 +911,23 @@ pub fn build_tables(
                     tables.ty_joins.push(u32_at(in scheme.joins, j_i));
                 }
             } else {
-                let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                r#sink.message.clear();
                 if scheme.status == SCHEME_TOO_MANY_COMBOS {
-                    msg.push(96);
-                    put_sym(inout msg, in ctx.names, adt.name);
-                    put_str(inout msg, "` has ");
-                    put_num(inout msg, scheme.non_row_count);
+                    r#sink.message.push(96);
+                    put_sym(inout r#sink.message, in ctx.names, adt.name);
+                    put_str(inout r#sink.message, "` has ");
+                    put_num(inout r#sink.message, scheme.non_row_count);
                     put_str(
-                        inout msg,
+                        inout r#sink.message,
                         " type parameters; verifying its mode scheme against the checker needs more than "
                     );
-                    put_num(inout msg, MAX_MODE_COMBINATIONS);
-                    put_str(inout msg, " argument-mode combinations");
+                    put_num(inout r#sink.message, MAX_MODE_COMBINATIONS);
+                    put_str(inout r#sink.message, " argument-mode combinations");
                 } else {
-                    put_str(inout msg, "the checker's mode of `");
-                    put_sym(inout msg, in ctx.names, adt.name);
+                    put_str(inout r#sink.message, "the checker's mode of `");
+                    put_sym(inout r#sink.message, in ctx.names, adt.name);
                     put_str(
-                        inout msg,
+                        inout r#sink.message,
                         "` cannot be represented as `base ⊔ joined arguments`; Pact's ModeScheme cannot represent it"
                     );
                 }
@@ -869,7 +937,7 @@ pub fn build_tables(
                     0,
                     0,
                     "BRIDGE0002",
-                    in msg.as_slice(),
+                    in r#sink.message.as_slice(),
                     in tables,
                     in ctx.names,
                     true,
@@ -897,7 +965,7 @@ fn sort_u32_pairs(in names: Names, inout syms: ChunkSeq[u32], inout vals: ChunkS
             if j == 0 {
                 break;
             }
-            let prev = wrapping_sub(j, 1);
+            let prev = j -% 1;
             if cmp_sym_ascii(in names, u32_at(in syms, prev), u32_at(in syms, j)) != 2 {
                 break;
             }
@@ -940,7 +1008,12 @@ pub fn resolve_type_id(in tables: Tables, in names: Names, site_pkg: u64, name: 
 
 // Source conformance heads introduce rigid slots in the declaring package.
 // Insert each distinct pair in name order so allocation is independent of source order.
-fn insert_effect_slot(inout tables: Tables, in names: Names, label: u32, effect: u64) {
+fn insert_effect_slot(
+    inout tables.{slot_effects, slot_labels, ef_name}: Tables,
+    in names: Names,
+    label: u32,
+    effect: u64
+) {
     let effect_name = u32_at(in tables.ef_name, effect);
     let mut position = tables.slot_labels.len();
     for i in 0..tables.slot_labels.len() {
@@ -963,7 +1036,7 @@ fn insert_effect_slot(inout tables: Tables, in names: Names, label: u32, effect:
     tables.slot_labels.push(label);
     tables.slot_effects.push(effect);
     while i > position {
-        let previous = wrapping_sub(i, 1);
+        let previous = i -% 1;
         let other_label = u32_at(in tables.slot_labels, previous);
         let other_effect = u64_at(in tables.slot_effects, previous);
         let _ = tables.slot_labels.try_set(i, other_label);
@@ -974,7 +1047,7 @@ fn insert_effect_slot(inout tables: Tables, in names: Names, label: u32, effect:
     let _ = tables.slot_effects.try_set(position, effect);
 }
 
-fn collect_effect_slots(inout ctx: Ctx, in decls: Decls, inout tables: Tables) {
+fn collect_effect_slots(inout ctx.{names, types}: Ctx, in decls: Decls, inout tables: Tables) {
     for i in 0..decls.confs.len() {
         let tref = decls.tref(w(decls.conf(i).tref));
         for j in 0..w(tref.arg_count) {
@@ -984,7 +1057,7 @@ fn collect_effect_slots(inout ctx: Ctx, in decls: Decls, inout tables: Tables) {
                 for k in 0..w(row.n) {
                     let member = ctx.types.effect_at(add(w(row.a), k));
                     if member.label != 0 {
-                        let label = wrapping_sub(member.label, 1);
+                        let label = member.label -% 1;
                         let effect = resolve_effect_id(in tables, tables.local_pkg, member.name);
                         if effect != NONE64 && valid_ident(in ctx.names, label) {
                             insert_effect_slot(inout tables, in ctx.names, label, effect);
@@ -1141,7 +1214,7 @@ fn try_rename_token(
     in names: Names,
     inout r#out: ChunkSeq[u8]
 ) -> u64 {
-    if at > 0 && is_ascii_alnum(u8_at_slice(in bytes, wrapping_sub(at, 1))) {
+    if at > 0 && is_ascii_alnum(u8_at_slice(in bytes, at -% 1)) {
         return 0;
     }
     for kind in 0..6 {
@@ -1158,10 +1231,7 @@ fn try_rename_token(
                 if ch < 48 || ch > 57 {
                     break;
                 }
-                id_value = wrapping_add(
-                    wrapping_mul(id_value, 10),
-                    widen_u64(wrapping_sub(ch, 48))
-                );
+                id_value = (id_value *% 10) +% widen_u64(ch -% 48);
                 end = inc(end);
             }
             if end > start && write_id_name(in tables, in names, kind, id_value, inout r#out) {
@@ -1290,9 +1360,10 @@ pub fn render_query_text(
     in tables: Tables,
     in names: Names,
     in ph_names: ChunkSeq[u32],
+    inout renamed: ChunkSeq[u8],
     inout r#out: ChunkSeq[u8]
 ) {
-    let mut renamed: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](raw.len());
+    renamed.clear();
     rename_ids(in raw, in tables, in names, inout renamed);
     let renamed_bytes = renamed.as_slice();
     let mut i: u64 = 0;
@@ -1313,7 +1384,7 @@ pub fn render_query_text(
                 if digit < 48 || digit > 57 {
                     break;
                 }
-                index = wrapping_add(wrapping_mul(index, 10), widen_u64(wrapping_sub(digit, 48)));
+                index = (index *% 10) +% widen_u64(digit -% 48);
                 end = inc(end);
             }
             if end > start && index < ph_names.len() {

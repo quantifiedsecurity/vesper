@@ -61,6 +61,7 @@ const TEXT_CHECK_FAILED: Str = "source check failed: ";
 // The first byte of a diagnostic code is `E`; the digits that follow.
 const CODE_PREFIX: Str = "E";
 const CODE_DIGITS: u64 = 4;
+const DECIMAL_RADIX: u64 = 10;
 const ASCII_ZERO: u8 = 48;
 
 // The bytes of `push_diag_fields`' layout: a u64 count, then per diagnostic
@@ -80,16 +81,11 @@ pub struct DocRun {
 }
 
 pub fn declined_run(json: bool) -> DocRun {
-    DocRun { declined: true, error: ChunkSeq::new[u8](), json: json, stdout: ChunkSeq::new[u8]() }
+    DocRun { declined: true, error: ChunkSeq::new[u8](), json, stdout: ChunkSeq::new[u8]() }
 }
 
 pub fn failed_run(in message: Slice[u8], json: bool) -> DocRun {
-    DocRun {
-        declined: false,
-        error: cut_message(in message),
-        json: json,
-        stdout: ChunkSeq::new[u8]()
-    }
+    DocRun { declined: false, error: cut_message(in message), json, stdout: ChunkSeq::new[u8]() }
 }
 
 pub fn failed_text(in message: Str, json: bool) -> DocRun {
@@ -110,7 +106,7 @@ fn cut_message(in message: Slice[u8]) -> ChunkSeq[u8] {
         if end == 0 || (c & UTF8_CONT_MASK) != UTF8_CONT_TAG {
             break;
         }
-        end = wrapping_sub(end, 1);
+        end = end -% 1;
     }
     buf.extend(in message[0..end]);
     buf.extend(in TRUNCATED.as_bytes());
@@ -141,11 +137,11 @@ pub struct Request {
 
 fn arg_is(in packed: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
     let w = word.as_bytes();
-    if wrapping_sub(end, start) != w.len() {
+    if (end -% start) != w.len() {
         return false;
     }
     for i in 0..w.len() {
-        if packed.try_get(wrapping_add(start, i)).unwrap_or(0) != w.try_get(i).unwrap_or(1) {
+        if packed.try_get(start +% i).unwrap_or(0) != w.try_get(i).unwrap_or(1) {
             return false;
         }
     }
@@ -236,7 +232,7 @@ fn request_of(in packed: Slice[u8]) -> Request {
             r.input_start = start;
             r.input_end = end;
         }
-        start = wrapping_add(i, 1);
+        start = i +% 1;
     }
     r
 }
@@ -251,7 +247,7 @@ pub struct Source {
 fn source_failed(in message: Slice[u8]) -> Source {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     error.extend(in message);
-    Source { bytes: ChunkSeq::new[u8](), error: error, failed: true }
+    Source { bytes: ChunkSeq::new[u8](), error, failed: true }
 }
 
 // `read_file(path, limit)` of src/doc_commands.rs.
@@ -261,7 +257,7 @@ pub fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
         if meta.kind != kind_file() {
             source_failed(in TEXT_NOT_REGULAR.as_bytes())
         } else {
-            let opened = read_nofollow_limit(in path, wrapping_add(MAX_SOURCE_BYTES, 1));
+            let opened = read_nofollow_limit(in path, MAX_SOURCE_BYTES +% 1);
             if !opened.id.regular || opened.id.size > MAX_SOURCE_BYTES {
                 source_failed(in TEXT_FILE_LIMIT.as_bytes())
             } else if opened.bytes.len() > MAX_SOURCE_BYTES {
@@ -290,14 +286,14 @@ fn word_at(in b: Slice[u8], at: u64) -> u64 {
 pub fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let code_len = word_at(in fields, WORD_BYTES);
-    let code_at = wrapping_add(WORD_BYTES, WORD_BYTES);
-    let msg_len_at = wrapping_add(code_at, code_len);
+    let code_at = WORD_BYTES +% WORD_BYTES;
+    let msg_len_at = code_at +% code_len;
     let msg_len = word_at(in fields, msg_len_at);
-    let msg_at = wrapping_add(msg_len_at, WORD_BYTES);
-    buf.extend(in fields[code_at..wrapping_add(code_at, code_len)]);
+    let msg_at = msg_len_at +% WORD_BYTES;
+    buf.extend(in fields[code_at..(code_at +% code_len)]);
     buf.push(58);
     buf.push(32);
-    buf.extend(in fields[msg_at..wrapping_add(msg_at, msg_len)]);
+    buf.extend(in fields[msg_at..(msg_at +% msg_len)]);
     buf
 }
 
@@ -330,7 +326,7 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
     };
     let mut job = job_new();
     if request.wcsd {
-        if request.target.len() == 0 {
+        if request.target.is_empty() {
             return failed_text(
                 in "WCSD needs --target or a configured Cranelift host target",
                 request.json
@@ -344,18 +340,20 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
         }
         job.target.extend(in request.target.as_slice());
     }
-    if !dir && request.baseline.len() != 0 {
+    if !dir && !request.baseline.is_empty() {
         return failed_text(in "--baseline requires a package directory", request.json);
     }
-    if dir && (request.wire.len() != 0 || request.query.len() != 0 || request.output.len() != 0) {
+    if dir
+        && (!request.wire.is_empty() || !request.query.is_empty() || !request.output.is_empty())
+    {
         return failed_text(
             in "a package directory takes --json or --bundle (not -o, --query or --wire)",
             request.json
         );
     }
-    if request.wire.len() != 0 {
+    if !request.wire.is_empty() {
         self::wire::read(inout job.wire, in request.wire.as_slice());
-        if job.wire.error.len() != 0 {
+        if !job.wire.error.is_empty() {
             let mut msg = ChunkSeq::new[u8]();
             msg.extend(in request.wire.as_slice());
             msg.extend(in ": ".as_bytes());
@@ -363,15 +361,15 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
             return failed_run(in msg.as_slice(), request.json);
         }
     }
-    if request.query.len() != 0 {
+    if !request.query.is_empty() {
         self::structural::read(inout job.search.structural, in request.query.as_slice());
-        if job.search.structural.error.len() != 0 {
+        if !job.search.structural.error.is_empty() {
             return failed_run(in job.search.structural.error.as_slice(), request.json);
         }
     }
     if request.has_search {
         self::query::parse(inout job.search.pattern, in request.search.as_slice());
-        if job.search.pattern.error.len() != 0 {
+        if !job.search.pattern.error.is_empty() {
             let mut msg = ChunkSeq::new[u8]();
             msg.extend(in "invalid search query: ".as_bytes());
             msg.extend(in job.search.pattern.error.as_slice());
@@ -383,11 +381,11 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
         return declined_run(request.json);
     }
     let error = self::proofs::load(in request, inout job.proofs);
-    if error.len() != 0 {
+    if !error.is_empty() {
         return failed_text(in error, request.json);
     }
     if arg_is(in packed, 0, request.input_end, in STORE_OLEAN) {
-        if job.proofs.certificates.len() == 0 || request.root.len() == 0 {
+        if job.proofs.certificates.is_empty() || request.root.is_empty() {
             return failed_text(in "no accepted .olean certificates to store", request.json);
         }
         let mut result = ChunkSeq::new[u8]();
@@ -413,7 +411,7 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
         return failed_run(in source.error.as_slice(), request.json);
     }
     let run = checked_source(in source.bytes.as_slice(), request.json, inout job);
-    if run.declined || run.error.len() != 0 {
+    if run.declined || !run.error.is_empty() {
         return run;
     }
     write_output(in request, in job, sink run)
@@ -431,17 +429,17 @@ pub fn checked_source(
     // `source_preflight`.
     let mut lex_diags = diags_new();
     let tokens = lex_raw(in bytes, inout lex_diags);
-    if lex_diags.code.len() != 0 {
+    if !lex_diags.code.is_empty() {
         let err = lexing_error(in lex_diags);
         return failed_run(in err.as_slice(), json);
     }
     let over = budget_error(in tokens);
-    if over.len() != 0 {
+    if !over.is_empty() {
         return failed_run(in over.as_slice(), json);
     }
     // `parser::parse`: the first diagnostic fails the run.
     let lowered = lower_source(in text.as_str());
-    if lowered.p.d.code.len() != 0 {
+    if !lowered.p.d.code.is_empty() {
         let code = lowered.p.d.code.try_get(0).unwrap_or(0);
         let from = widen_u64(lowered.p.d.at.try_get(0).unwrap_or(0));
         let to = if lowered.p.d.at.len() > 1 {
@@ -449,15 +447,20 @@ pub fn checked_source(
         } else {
             lowered.p.d.text.len()
         };
-        let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push_decimal(inout digits, widen_u64(code));
+        let mut decimal = widen_u64(code);
+        let mut width: u64 = 1;
+        while decimal >= DECIMAL_RADIX {
+            decimal = decimal / DECIMAL_RADIX;
+            width = width +% 1;
+        }
+
         let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
         err.extend(in TEXT_PARSE_FAILED.as_bytes());
         err.extend(in CODE_PREFIX.as_bytes());
-        for _ in digits.len()..CODE_DIGITS {
+        for _ in width..CODE_DIGITS {
             err.push(ASCII_ZERO);
         }
-        err.extend(in digits.as_slice());
+        push_decimal(inout err, widen_u64(code));
         err.push(58);
         err.push(32);
         extend_range(inout err, in lowered.p.d.text.as_slice(), from, to);
@@ -469,7 +472,7 @@ pub fn checked_source(
     if lowered.ast.m_items.len() > MAX_ITEMS {
         return failed_text(in TEXT_ITEM_BUDGET, json);
     }
-    let walked = ast_walk(in lowered.ast, job.package_checked);
+    let walked = ast_walk(in lowered.ast, job.package_checked, inout job.walk);
     if walked.status == WALK_REFUSED {
         return failed_run(in walked.error.as_slice(), json);
     }
@@ -495,13 +498,13 @@ pub fn checked_source(
         }
     }
     let report = report_json(in lowered.ast, in bytes, in tokens, json, inout job);
-    if job.error.len() != 0 {
+    if !job.error.is_empty() {
         return failed_run(in job.error.as_slice(), json);
     }
     if report.declined {
         return declined_run(json);
     }
-    DocRun { declined: false, error: ChunkSeq::new[u8](), json: json, stdout: report.bytes }
+    DocRun { declined: false, error: ChunkSeq::new[u8](), json, stdout: report.bytes }
 }
 
 // The JSON envelope `run` prints for an error under `--json`:

@@ -28,8 +28,8 @@ pub fn place(inout b: Book, size: u64, align: u64, fresh_base: u64, fresh_cap: u
         let c = chunk_at(in b, cur);
         let start = fit(c, size, align);
         if start != MAX_U64 {
-            set_cursor(inout b, cur, wrapping_add(start, size));
-            return Place::At { chunk: cur, prior: c.cursor, start: start };
+            set_cursor(inout b, cur, start +% size);
+            return Place::At { chunk: cur, prior: c.cursor, start };
         }
     }
     place_spare_or_fresh(inout b, size, align, fresh_base, fresh_cap)
@@ -69,7 +69,7 @@ fn place_spare_or_fresh(
     // as available to it.
     let mut spare_bytes: u64 = 0;
     for i in first_spare..n {
-        spare_bytes = wrapping_add(spare_bytes, chunk_at(in b, i).cap);
+        spare_bytes = spare_bytes +% chunk_at(in b, i).cap;
     }
     let growth = if first_spare == 0 {
         b.cfg.initial
@@ -78,17 +78,13 @@ fn place_spare_or_fresh(
         let doubled = if last > ISIZE_MAX {
             MAX_U64
         } else {
-            wrapping_mul(last, GROWTH_FACTOR)
+            last *% GROWTH_FACTOR
         };
         min(doubled, b.cfg.max_chunk)
     };
-    let reserved = wrapping_sub(b.reserved, spare_bytes);
-    let remaining = wrapping_sub(b.cfg.max_reserved, reserved);
-    let exceeded = Fault::CapacityExceeded {
-        requested: size,
-        reserved: reserved,
-        limit: b.cfg.max_reserved
-    };
+    let reserved = b.reserved -% spare_bytes;
+    let remaining = b.cfg.max_reserved -% reserved;
+    let exceeded = Fault::CapacityExceeded { requested: size, reserved, limit: b.cfg.max_reserved };
     if size > remaining {
         return Place::Fail(exceeded);
     }
@@ -104,7 +100,7 @@ fn place_spare_or_fresh(
         return Place::Need { cap: capacity, align: lay };
     }
     let c = Chunk { base: fresh_base, cap: fresh_cap, align: lay, cursor: 0 };
-    b.reserved = wrapping_add(b.reserved, fresh_cap);
+    b.reserved = b.reserved +% fresh_cap;
     let start = fit(c, size, align);
     if fresh_cap != capacity || start == MAX_U64 {
         queue_release(inout b, c);
@@ -124,11 +120,10 @@ pub fn book_rewind(inout b: Book, serial: u64) -> Result[u64, Fault] {
     if pos == MAX_U64 {
         return Result::Err(Fault::Stale);
     }
-    let record = match b.marks.try_get(pos) {
-        Option::Some(m) => m,
-        Option::None => {
-            return Result::Err(Fault::Stale);
-        },
+    let record = if let Option::Some(m) = b.marks.try_get(pos) {
+        m
+    } else {
+        return Result::Err(Fault::Stale);
     };
     let floor = record.slot_len;
     let mut count: u64 = 0;

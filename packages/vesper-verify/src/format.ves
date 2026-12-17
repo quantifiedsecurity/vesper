@@ -209,10 +209,10 @@ fn res(r: u64) -> ProofFail {
 // `a + b` and `a * b`, or `U64_MAX` when either overflows (then an
 // "emitter arithmetic" error).
 fn add(a: u64, b: u64) -> u64 {
-    if a == U64_MAX || b == U64_MAX || a > wrapping_sub(U64_MAX, b) {
+    if a == U64_MAX || b == U64_MAX || a > (U64_MAX -% b) {
         U64_MAX
     } else {
-        wrapping_add(a, b)
+        a +% b
     }
 }
 
@@ -235,7 +235,7 @@ struct Pre {
     fail: ProofFail
 }
 
-fn pre_charge(inout p: Pre, amount: u64, in l: ProofLimits) -> bool {
+fn pre_charge(inout p.{fail, work}: Pre, amount: u64, in l: ProofLimits) -> bool {
     p.work = add(p.work, amount);
     if p.work == U64_MAX {
         p.fail = res(R_E_ARITHMETIC);
@@ -253,11 +253,11 @@ fn text_start(in m: Model, t: u64) -> u64 {
     if t == 0 {
         0
     } else {
-        word(in m.text_ends, wrapping_sub(t, 1))
+        word(in m.text_ends.as_slice(), t -% 1)
     }
 }
 
-fn word(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn word(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -291,14 +291,12 @@ fn quoted_bytes(in s: Slice[u8], a: u64, b: u64) -> u64 {
                     1
                 }
             );
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         } else if c0 < UTF8_LEAD3 {
             // Two bytes: U+0080..U+07FF; U+0080..U+009F are controls.
-            let c1 = byte(in s, wrapping_add(i, 1));
-            let cp = wrapping_add(
-                wrapping_mul(widen_u64(c0) % LEAD2_PAYLOAD, CONT_PAYLOAD),
-                widen_u64(c1) % CONT_PAYLOAD
-            );
+            let c1 = byte(in s, i +% 1);
+            let cp = ((widen_u64(c0) % LEAD2_PAYLOAD) *% CONT_PAYLOAD)
+                +% (widen_u64(c1) % CONT_PAYLOAD);
             n = add(
                 n,
                 if cp < C1_END {
@@ -307,10 +305,10 @@ fn quoted_bytes(in s: Slice[u8], a: u64, b: u64) -> u64 {
                     UTF8_TWO_BYTES
                 }
             );
-            i = wrapping_add(i, UTF8_TWO_BYTES);
+            i = i +% UTF8_TWO_BYTES;
         } else if c0 < UTF8_LEAD4 {
-            let c1 = byte(in s, wrapping_add(i, 1));
-            let c2 = byte(in s, wrapping_add(i, 2));
+            let c1 = byte(in s, i +% 1);
+            let c2 = byte(in s, i +% 2);
             n = add(
                 n,
                 if c0 == SEPARATOR_LEAD
@@ -322,10 +320,10 @@ fn quoted_bytes(in s: Slice[u8], a: u64, b: u64) -> u64 {
                     UTF8_THREE_BYTES
                 }
             );
-            i = wrapping_add(i, UTF8_THREE_BYTES);
+            i = i +% UTF8_THREE_BYTES;
         } else {
             n = add(n, UTF8_FOUR_BYTES);
-            i = wrapping_add(i, UTF8_FOUR_BYTES);
+            i = i +% UTF8_FOUR_BYTES;
         }
     }
     n
@@ -358,14 +356,14 @@ fn visit(
     }
     p.ast_nodes = add(p.ast_nodes, AST_NODES_PER_NODE);
     let k = kind(in m, at);
-    let arg = word(in m.arg, at);
-    at = wrapping_add(at, 1);
+    let arg = word(in m.arg.as_slice(), at);
+    at = at +% 1;
     let mut child_depth: u64 = 0;
     if k == D_TEXT || k == D_COMMENT {
         let a = text_start(in m, t);
-        let b = word(in m.text_ends, t);
-        t = wrapping_add(t, 1);
-        let len = wrapping_sub(b, a);
+        let b = word(in m.text_ends.as_slice(), t);
+        t = t +% 1;
+        let len = b -% a;
         p.text = add(p.text, len);
         if p.text > l.max_text_bytes {
             p.fail = res(R_E_TEXT);
@@ -510,7 +508,7 @@ struct W {
     pool: ChunkSeq[u8]
 }
 
-fn w(inout e: W, v: u64) {
+fn w(inout e.{words}: W, v: u64) {
     e.words.push(v);
 }
 
@@ -531,7 +529,7 @@ fn name(inout e: W, rooted: bool, in parts: Str) {
     let mut n: u64 = 1;
     for i in 0..b.len() {
         if byte(in b, i) == DOT {
-            n = wrapping_add(n, 1);
+            n = n +% 1;
         }
     }
     w(inout e, n);
@@ -539,7 +537,7 @@ fn name(inout e: W, rooted: bool, in parts: Str) {
     for i in 0..b.len() {
         if byte(in b, i) == DOT {
             text(inout e, in b[a..i]);
-            a = wrapping_add(i, 1);
+            a = i +% 1;
         }
     }
     text(inout e, in b[a..b.len()]);
@@ -558,7 +556,7 @@ fn local(inout e: W, in v: Str) {
 
 // The head of `Term::app(function, args)`: tag, argument count, then the
 // function's size (patched by `app_end`) and the function.
-fn app(inout e: W, args: u64) -> u64 {
+fn app(inout e.{words}: W, args: u64) -> u64 {
     w(inout e, Term::App);
     w(inout e, args);
     let size = e.words.len();
@@ -567,11 +565,11 @@ fn app(inout e: W, args: u64) -> u64 {
     size
 }
 
-fn app_end(inout e: W, size: u64) {
-    let _ = e.words.try_set(size, wrapping_sub(wrapping_sub(e.words.len(), size), 1));
+fn app_end(inout e.{words}: W, size: u64) {
+    let _ = e.words.try_set(size, (e.words.len() -% size) -% 1);
 }
 
-fn positional(inout e: W) {
+fn positional(inout e.{words}: W) {
     w(inout e, POSITIONAL);
 }
 
@@ -590,40 +588,24 @@ fn string_term(inout e: W, in s: Slice[u8]) {
     text(inout e, in s);
 }
 
-// The decimal digits of `n`.
-fn decimal(n: u64) -> ChunkSeq[u8] {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut v = n;
-    loop {
-        digits.push(wrapping_u8(wrapping_add(widen_u64(DIGIT_ZERO), v % DECIMAL_RADIX)));
-        v = v / DECIMAL_RADIX;
-        if v == 0 {
-            break;
-        }
+fn append_decimal(inout dst: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_RADIX {
+        append_decimal(inout dst, n / DECIMAL_RADIX);
     }
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](digits.len());
-    let mut i = digits.len();
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = wrapping_sub(i, 1);
-        r#out.push(byte(in digits.as_slice(), i));
-    }
-    r#out
+    dst.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL_RADIX));
 }
 
 // `doc_term` of the node at `at`.
 fn doc_term(inout e: W, in m: Model, inout at: u64, inout t: u64) {
     let k = kind(in m, at);
-    let arg = word(in m.arg, at);
-    at = wrapping_add(at, 1);
+    let arg = word(in m.arg.as_slice(), at);
+    at = at +% 1;
     if k == D_NIL {
         ctor(inout e, "nil");
     } else if k == D_TEXT || k == D_COMMENT {
         let a = text_start(in m, t);
-        let b = word(in m.text_ends, t);
-        t = wrapping_add(t, 1);
+        let b = word(in m.text_ends.as_slice(), t);
+        t = t +% 1;
         let s = app(inout e, 1);
         if k == D_TEXT {
             ctor(inout e, "text");
@@ -645,8 +627,10 @@ fn doc_term(inout e: W, in m: Model, inout at: u64, inout t: u64) {
         app_end(inout e, s);
         positional(inout e);
         w(inout e, Term::Nat);
-        let digits = decimal(arg);
-        text(inout e, in digits.as_slice());
+        let start = e.pool.len();
+        append_decimal(inout e.pool, arg);
+        e.words.push(start);
+        e.words.push(e.pool.len() -% start);
         positional(inout e);
         doc_term(inout e, in m, inout at, inout t);
     } else if k == D_CONCAT {
@@ -798,7 +782,7 @@ pub fn emit(in v: Verified, in l: ProofLimits) -> Emitted {
     }
     let mut lean: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](b.len());
     lean.extend(in b);
-    Emitted { fail: none(), lean: lean }
+    Emitted { fail: none(), lean }
 }
 
 // `ProofError`'s `Display`.
@@ -866,8 +850,7 @@ fn fmt_error(inout r#out: ChunkSeq[u8], e: FmtFail) {
     let c = fail_code(e);
     if c == E_SYNTAX {
         put_str(inout r#out, "Syntax { offset: ");
-        let d = decimal(fail_offset(e));
-        r#out.extend(in d.as_slice());
+        append_decimal(inout r#out, fail_offset(e));
         put_str(inout r#out, " }");
         return;
     }

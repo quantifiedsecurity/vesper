@@ -114,7 +114,7 @@ pub fn tnt_from_bools(in taken: Slice[bool]) -> Option[Tnt] {
         i = i +% 1;
     }
     Option::Some(Tnt {
-        bits: bits,
+        bits,
         count: wrapping_u8(taken.len()),
     })
 }
@@ -243,9 +243,9 @@ fn need_bytes(in bytes: Slice[u8], offset: u64, needed: u64) -> Result[u64, PtEr
     };
     if available < needed {
         Result::Err(PtError::PtTruncated {
-            offset: offset,
-            needed: needed,
-            available: available,
+            offset,
+            needed,
+            available,
         })
     } else {
         Result::Ok(needed)
@@ -314,7 +314,7 @@ fn decode_cyc(in bytes: Slice[u8], offset: u64) -> Result[PtPacketAt, PtError] {
         let b = byte_at(in bytes, (offset +% len));
         let chunk = widen_u64(b >> 1);
         if shift >= 64 || (shift > 57 && shr(chunk, (64 -% shift)) != 0) {
-            return Result::Err(PtError::CycOverflow { offset: offset });
+            return Result::Err(PtError::CycOverflow { offset });
         }
         cycles = cycles | shl(chunk, shift);
         shift = shift +% 7;
@@ -322,14 +322,14 @@ fn decode_cyc(in bytes: Slice[u8], offset: u64) -> Result[PtPacketAt, PtError] {
         more = (b & 1) == 1;
     }
     Result::Ok(PtPacketAt {
-        offset: offset,
-        len: len,
-        packet: PtPacket::Cyc { cycles: cycles },
+        offset,
+        len,
+        packet: PtPacket::Cyc { cycles },
     })
 }
 
 fn decode_extended(
-    inout st: PtState,
+    inout st.{last_ip}: PtState,
     in bytes: Slice[u8],
     offset: u64,
 ) -> Result[PtPacketAt, PtError] {
@@ -344,23 +344,23 @@ fn decode_extended(
             Result::Err(e) => return Result::Err(e),
         }
         if !is_psb_at(in bytes, offset) {
-            return Result::Err(PtError::MalformedPsb { offset: offset });
+            return Result::Err(PtError::MalformedPsb { offset });
         }
         st.last_ip = 0;
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 16,
             packet: PtPacket::Psb,
         });
     }
     if op == 0x23 {
-        return Result::Ok(PtPacketAt { offset: offset, len: 2, packet: PtPacket::PsbEnd });
+        return Result::Ok(PtPacketAt { offset, len: 2, packet: PtPacket::PsbEnd });
     }
     if op == 0xf3 {
-        return Result::Ok(PtPacketAt { offset: offset, len: 2, packet: PtPacket::Ovf });
+        return Result::Ok(PtPacketAt { offset, len: 2, packet: PtPacket::Ovf });
     }
     if op == 0x83 {
-        return Result::Ok(PtPacketAt { offset: offset, len: 2, packet: PtPacket::TraceStop });
+        return Result::Ok(PtPacketAt { offset, len: 2, packet: PtPacket::TraceStop });
     }
     if op == 0xa3 {
         match need_bytes(in bytes, offset, 8) {
@@ -369,20 +369,20 @@ fn decode_extended(
         }
         let payload = read_le(in bytes, (offset +% 2), 6);
         if payload == 0 {
-            return Result::Err(PtError::EmptyTnt { offset: offset });
+            return Result::Err(PtError::EmptyTnt { offset });
         }
         let stop = highest_bit_u64(payload);
         if stop == 0 {
-            return Result::Err(PtError::EmptyTnt { offset: offset });
+            return Result::Err(PtError::EmptyTnt { offset });
         }
         let tnt = Tnt {
             bits: payload & (shl(1, widen_u64(stop)) -% 1),
             count: stop,
         };
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 8,
-            packet: PtPacket::Tnt { tnt: tnt, long: true },
+            packet: PtPacket::Tnt { tnt, long: true },
         });
     }
     if op == 0x43 {
@@ -392,7 +392,7 @@ fn decode_extended(
         }
         let payload = read_le(in bytes, (offset +% 2), 6);
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 8,
             packet: PtPacket::Pip {
                 cr3: (payload & bit_not_u64(1)) << 4,
@@ -406,10 +406,10 @@ fn decode_extended(
             Result::Err(e) => return Result::Err(e),
         }
         if byte_at(in bytes, (offset +% 3)) != 0 {
-            return Result::Err(PtError::ReservedBits { offset: offset });
+            return Result::Err(PtError::ReservedBits { offset });
         }
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 4,
             packet: PtPacket::Cbr { ratio: byte_at(in bytes, (offset +% 2)) },
         });
@@ -425,24 +425,27 @@ fn decode_extended(
         let b5 = byte_at(in bytes, (offset +% 5));
         let b6 = byte_at(in bytes, (offset +% 6));
         if b4 != 0 || (b6 & 0xfe) != 0 {
-            return Result::Err(PtError::ReservedBits { offset: offset });
+            return Result::Err(PtError::ReservedBits { offset });
         }
         let ctc = wrapping_u16(widen_u64(b2) | (widen_u64(b3) << 8));
         let fc = wrapping_u16(widen_u64(b5) | (widen_u64(b6 & 1) << 8));
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 7,
-            packet: PtPacket::Tma { ctc: ctc, fast_counter: fc },
+            packet: PtPacket::Tma { ctc, fast_counter: fc },
         });
     }
-    Result::Err(PtError::UnknownExtended { offset: offset, opcode: op })
+    Result::Err(PtError::UnknownExtended { offset, opcode: op })
 }
 
-fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtError] {
+fn decode_one(
+    inout st.{last_ip, pos}: PtState,
+    in bytes: Slice[u8]
+) -> Result[PtPacketAt, PtError] {
     let offset = st.pos;
     let b0 = byte_at(in bytes, offset);
     if b0 == 0x00 {
-        return Result::Ok(PtPacketAt { offset: offset, len: 1, packet: PtPacket::Pad });
+        return Result::Ok(PtPacketAt { offset, len: 1, packet: PtPacket::Pad });
     }
     if b0 == 0x02 {
         return decode_extended(inout st, in bytes, offset);
@@ -450,20 +453,20 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
     if (b0 & 1) == 0 {
         let payload = b0 >> 1;
         if payload == 0 {
-            return Result::Err(PtError::UnknownPacket { offset: offset, byte: b0 });
+            return Result::Err(PtError::UnknownPacket { offset, byte: b0 });
         }
         let stop = highest_bit_u64(widen_u64(payload));
         if stop == 0 {
-            return Result::Err(PtError::UnknownPacket { offset: offset, byte: b0 });
+            return Result::Err(PtError::UnknownPacket { offset, byte: b0 });
         }
         let tnt = Tnt {
             bits: widen_u64(payload) & (shl(1, widen_u64(stop)) -% 1),
             count: stop,
         };
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 1,
-            packet: PtPacket::Tnt { tnt: tnt, long: false },
+            packet: PtPacket::Tnt { tnt, long: false },
         });
     }
     if (b0 & 0x03) == 0x03 {
@@ -475,7 +478,7 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
             Result::Err(e) => return Result::Err(e),
         }
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 8,
             packet: PtPacket::Tsc { tsc: read_le(in bytes, (offset +% 1), 7) },
         });
@@ -486,7 +489,7 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
             Result::Err(e) => return Result::Err(e),
         }
         return Result::Ok(PtPacketAt {
-            offset: offset,
+            offset,
             len: 2,
             packet: PtPacket::Mtc { ctc: byte_at(in bytes, (offset +% 1)) },
         });
@@ -500,10 +503,10 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
         let leaf = m >> 5;
         if leaf == 0 {
             if (m & 0x1c) != 0 {
-                return Result::Err(PtError::ReservedBits { offset: offset });
+                return Result::Err(PtError::ReservedBits { offset });
             }
             return Result::Ok(PtPacketAt {
-                offset: offset,
+                offset,
                 len: 2,
                 packet: PtPacket::ModeExec {
                     cs_l: (m & 1) == 1,
@@ -513,10 +516,10 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
         }
         if leaf == 1 {
             if (m & 0x1c) != 0 {
-                return Result::Err(PtError::ReservedBits { offset: offset });
+                return Result::Err(PtError::ReservedBits { offset });
             }
             return Result::Ok(PtPacketAt {
-                offset: offset,
+                offset,
                 len: 2,
                 packet: PtPacket::ModeTsx {
                     in_tx: (m & 1) == 1,
@@ -524,7 +527,7 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
                 },
             });
         }
-        return Result::Err(PtError::ReservedMode { offset: offset, leaf: leaf });
+        return Result::Err(PtError::ReservedMode { offset, leaf });
     }
     let low5 = b0 & 0x1f;
     let kind = if low5 == 0x0d {
@@ -536,13 +539,12 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
     } else if low5 == 0x1d {
         IpPacketKind::Fup
     } else {
-        return Result::Err(PtError::UnknownPacket { offset: offset, byte: b0 });
+        return Result::Err(PtError::UnknownPacket { offset, byte: b0 });
     };
     let ip_b = b0 >> 5;
     let compression = match from_ip_bytes(ip_b) {
         Option::Some(c) => c,
-        Option::None =>
-            return Result::Err(PtError::ReservedIpBytes { offset: offset, ip_bytes: ip_b }),
+        Option::None => return Result::Err(PtError::ReservedIpBytes { offset, ip_bytes: ip_b }),
     };
     let n = ip_payload_len(compression);
     match need_bytes(in bytes, offset, (1 +% n)) {
@@ -557,12 +559,12 @@ fn decode_one(inout st: PtState, in bytes: Slice[u8]) -> Result[PtPacketAt, PtEr
         Option::None => {}
     }
     Result::Ok(PtPacketAt {
-        offset: offset,
+        offset,
         len: (1 +% n),
         packet: PtPacket::Ip {
-            kind: kind,
-            compression: compression,
-            ip: ip,
+            kind,
+            compression,
+            ip,
         },
     })
 }

@@ -14,6 +14,7 @@
 // and declarations are rows, renaming texts live in one byte pool, and an
 // environment entry names its fresh name by purpose and number.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/ast::{
     Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ParamNode, PatNode,
     StmtNode, TraitNode, EX_FIELD, EX_NAME, expr_at, list_at, list_len, none, pat_at
@@ -60,6 +61,7 @@ const S_SINK: u64 = 4;
 const NW: u64 = 6;
 
 pub struct Fx {
+    scratch: WorkVectors,
     failed: bool,
     msg: ChunkSeq[u8],
     // The parsed text (`source`) and its core tokens: rows of kind,
@@ -89,7 +91,7 @@ pub struct Fx {
     mark: ChunkSeq[u8]
 }
 
-fn fail(inout flow: Fx, in text: Slice[u8]) {
+fn fail(inout flow.{failed, msg}: Fx, in text: Slice[u8]) {
     if !flow.failed {
         flow.failed = true;
         flow.msg.clear();
@@ -104,15 +106,15 @@ fn ntok(in flow: Fx) -> u64 {
 }
 
 fn tok_k(in flow: Fx, i: u64) -> u8 {
-    wrapping_u8(w64(in flow.tokens, wrapping_mul(i, 3)))
+    wrapping_u8(w64(in flow.tokens, i *% 3))
 }
 
 fn tok_s(in flow: Fx, i: u64) -> u64 {
-    w64(in flow.tokens, inc(wrapping_mul(i, 3)))
+    w64(in flow.tokens, inc(i *% 3))
 }
 
 fn tok_e(in flow: Fx, i: u64) -> u64 {
-    w64(in flow.tokens, add(wrapping_mul(i, 3), 2))
+    w64(in flow.tokens, add(i *% 3, 2))
 }
 
 fn lex_rows(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
@@ -245,14 +247,20 @@ fn push_fresh(inout r#out: ChunkSeq[u8], in mark: ChunkSeq[u8], purpose: u64, n:
     push_decimal(inout r#out, n);
 }
 
-fn fresh(inout flow: Fx) -> u64 {
+fn fresh(inout flow.{fresh}: Fx) -> u64 {
     flow.fresh = inc(flow.fresh);
     flow.fresh
 }
 
 // `self.rename(r, text)`: a renaming of the skeleton's `s..e` (source
 // offsets), replacing any earlier one of the same range.
-fn rename(inout flow: Fx, in skeleton: Sk, start: u64, end: u64, in text: ChunkSeq[u8]) {
+fn rename(
+    inout flow.{literals, pool}: Fx,
+    in skeleton: Sk,
+    start: u64,
+    end: u64,
+    in text: ChunkSeq[u8]
+) {
     if start < PREFIX_LEN || end > add(PREFIX_LEN, skeleton.src.len()) {
         return;
     }
@@ -310,7 +318,7 @@ fn slot_at(in flow: Fx, in skeleton: Sk, start: u64) -> u64 {
             return NONE;
         }
         let mid = add(lo, sub(hi, lo) >> 1);
-        let slot_start = w64(in skeleton.slots, inc(wrapping_mul(mid, 3)));
+        let slot_start = w64(in skeleton.slots, inc(mid *% 3));
         if slot_start == rel_start {
             return mid;
         }
@@ -323,7 +331,7 @@ fn slot_at(in flow: Fx, in skeleton: Sk, start: u64) -> u64 {
 }
 
 fn slot_hole(in skeleton: Sk, slot: u64) -> u64 {
-    w64(in skeleton.slots, wrapping_mul(slot, 3))
+    w64(in skeleton.slots, slot *% 3)
 }
 
 const CAPTURE_PASS: u64 = 2;
@@ -372,14 +380,14 @@ fn pass_name(inout message: ChunkSeq[u8], pass: u64) {
 // ---------------------------------------------------------------- nodes
 
 fn nd(in flow: Fx, node: u64, field: u64) -> u64 {
-    w64(in flow.nodes, add(wrapping_mul(node, NW), field))
+    w64(in flow.nodes, add(node *% NW, field))
 }
 
-fn nd_set(inout flow: Fx, node: u64, field: u64, value: u64) {
-    flow.nodes.try_set(add(wrapping_mul(node, NW), field), value);
+fn nd_set(inout flow.{nodes}: Fx, node: u64, field: u64, value: u64) {
+    flow.nodes.try_set(add(node *% NW, field), value);
 }
 
-fn push_node(inout flow: Fx, parent: u64, edge: u64, start: u64, end: u64) -> u64 {
+fn push_node(inout flow.{nodes}: Fx, parent: u64, edge: u64, start: u64, end: u64) -> u64 {
     let id = flow.nodes.len() / NW;
     flow.nodes.push(parent);
     flow.nodes.push(edge);
@@ -482,23 +490,23 @@ fn env_push(inout env: ChunkSeq[u64], sym: u32, purpose: u64, number: u64) {
     env.push(number);
 }
 
-fn env_len(in env: ChunkSeq[u64]) -> u64 {
+fn env_len(in env: Slice[u64]) -> u64 {
     env.len() / 3
 }
 
 fn env_truncate(inout env: ChunkSeq[u64], n: u64) {
-    env.truncate(wrapping_mul(n, 3));
+    env.truncate(n *% 3);
 }
 
 // The newest entry of `sym`, or NONE.
 fn env_find(in env: ChunkSeq[u64], sym: u32) -> u64 {
-    let mut entry = env_len(in env);
+    let mut entry = env_len(in env.as_slice());
     loop {
         if entry == 0 {
             return NONE;
         }
         entry = sub(entry, 1);
-        if w64(in env, wrapping_mul(entry, 3)) == widen_u64(sym) {
+        if w64(in env, entry *% 3) == widen_u64(sym) {
             return entry;
         }
     }
@@ -544,20 +552,18 @@ fn pattern_using(
         }
         let found = env_find(in alts, pat_node.a);
         let (purpose, num) = if found != NONE {
-            (
-                w64(in alts, inc(wrapping_mul(found, 3))),
-                w64(in alts, add(wrapping_mul(found, 3), 2))
-            )
+            (w64(in alts, inc(found *% 3)), w64(in alts, add(found *% 3, 2)))
         } else {
             (F_LOCAL, fresh(inout flow))
         };
-        let mut text = ChunkSeq::new[u8]();
+        let mut text = take_vector[u8](inout flow.scratch.bytes);
         if short {
             push_range(inout text, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
             text.extend(in ": ".as_bytes());
         }
         push_fresh(inout text, in flow.mark, purpose, num);
         rename(inout flow, in skeleton, start, end, in text);
+        return_vector[u8](inout flow.scratch.bytes, sink text);
         env_push(inout env, pat_node.a, purpose, num);
     } else if pat_node.kind == 4 {
         for i in 0..list_len(in ast, pat_node.a) {
@@ -665,35 +671,19 @@ fn pass_of_slice(in flow: Fx, in skeleton: Sk, start: u64, end: u64) -> u64 {
     if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
         return 0;
     }
-    let mut text = ChunkSeq::new[u8]();
-    push_range(inout text, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
-    if bytes_eq(in text, in "in".as_bytes()) {
+    let bytes = skeleton.src.as_slice();
+    let text = bytes[sub(start, PREFIX_LEN)..sub(end, PREFIX_LEN)];
+    if text.eq(in "in".as_bytes()) {
         S_IN
-    } else if bytes_eq(in text, in "inout".as_bytes()) {
+    } else if text.eq(in "inout".as_bytes()) {
         S_INOUT
-    } else if bytes_eq(in text, in "out".as_bytes()) {
+    } else if text.eq(in "out".as_bytes()) {
         S_OUT
-    } else if bytes_eq(in text, in "sink".as_bytes()) {
+    } else if text.eq(in "sink".as_bytes()) {
         S_SINK
     } else {
         0
     }
-}
-
-fn bytes_eq(in left: ChunkSeq[u8], in right: Slice[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    for j in 0..left.len() {
-        let byte = match right.try_get(j) {
-            Option::Some(byte) => byte,
-            Option::None => 0,
-        };
-        if b8(in left, j) != byte {
-            return false;
-        }
-    }
-    true
 }
 
 // ---------------------------------------------------------------- walk
@@ -727,7 +717,7 @@ fn walk_kids_tuple(
     }
 }
 
-fn set_earlier(inout flow: Fx, child: u64, earlier: bool) {
+fn set_earlier(inout flow.{nodes}: Fx, child: u64, earlier: bool) {
     nd_set(inout flow, child, 5, if earlier { 1 } else { 0 });
 }
 
@@ -752,14 +742,14 @@ fn walk(
     let parent = node;
     let nested = is_nested(in flow, start, end);
     let operand_edge = if nested { E_CONDITIONAL } else { E_ALWAYS };
-    let outer = env_len(in env);
+    let outer = env_len(in env.as_slice());
     let kind = expr_node.kind;
     if kind == 2 {
         let slot = slot_at(in flow, in skeleton, start);
         if slot != NONE {
             let hole = slot_hole(in skeleton, slot);
             // `marker == n`: the mark, then the hole number.
-            let mut marker = ChunkSeq::new[u8]();
+            let mut marker = take_vector[u8](inout flow.scratch.bytes);
             marker.extend(in flow.mark.as_slice());
             push_decimal(inout marker, hole);
             if name_is(in ast, expr_node.a, in marker.as_slice()) {
@@ -767,17 +757,19 @@ fn walk(
                 flow.usages.push(slot);
                 flow.usages.push(node);
             }
+            return_vector[u8](inout flow.scratch.bytes, sink marker);
         } else {
             let found = env_find(in env, expr_node.a);
             if found != NONE && slice_is(in flow, in skeleton, start, end, in ast, expr_node.a) {
-                let mut text = ChunkSeq::new[u8]();
+                let mut text = take_vector[u8](inout flow.scratch.bytes);
                 push_fresh(
                     inout text,
                     in flow.mark,
-                    w64(in env, inc(wrapping_mul(found, 3))),
-                    w64(in env, add(wrapping_mul(found, 3), 2))
+                    w64(in env, inc(found *% 3)),
+                    w64(in env, add(found *% 3, 2))
                 );
                 rename(inout flow, in skeleton, start, end, in text);
+                return_vector[u8](inout flow.scratch.bytes, sink text);
             }
         }
     } else if kind == 1 || kind == 22 {
@@ -827,7 +819,7 @@ fn walk(
                     {
                         let first = w64(in flow.literals, add(lit << 2, 2));
                         let len = w64(in flow.literals, add(lit << 2, 3));
-                        let mut text = ChunkSeq::new[u8]();
+                        let mut text = take_vector[u8](inout flow.scratch.bytes);
                         push_range(inout text, in skeleton.src, rel_start, rel_end);
                         text.extend(in ": ".as_bytes());
                         push_range(inout text, in flow.pool, first, add(first, len));
@@ -835,6 +827,7 @@ fn walk(
                         flow.pool.extend(in text.as_slice());
                         flow.literals.try_set(add(lit << 2, 2), new_first);
                         flow.literals.try_set(add(lit << 2, 3), text.len());
+                        return_vector[u8](inout flow.scratch.bytes, sink text);
                         break;
                     }
                 }
@@ -1070,8 +1063,8 @@ fn walk(
             if flow.failed {
                 return;
             }
-            let mut bindings = ChunkSeq::new[u64]();
-            for q in wrapping_mul(outer, 3)..env.len() {
+            let mut bindings = take_vector[u64](inout flow.scratch.words);
+            for q in (outer *% 3)..env.len() {
                 bindings.push(w64(in env, q));
             }
             env_truncate(inout env, outer);
@@ -1088,6 +1081,7 @@ fn walk(
                 );
                 env_truncate(inout env, outer);
             }
+            return_vector[u64](inout flow.scratch.words, sink bindings);
             i = alt_end;
         }
     } else if kind == 15 {
@@ -1122,7 +1116,7 @@ fn walk(
             let mut hit = NONE;
             let mut hit_end = NONE;
             for tok in 0..(fragment_toks.len() / 3) {
-                let row = wrapping_mul(tok, 3);
+                let row = tok *% 3;
                 let kind = wrapping_u8(w64(in fragment_toks, row));
                 let tok_start = w64(in fragment_toks, inc(row));
                 let tok_end = w64(in fragment_toks, add(row, 2));
@@ -1137,9 +1131,10 @@ fn walk(
             if hit != NONE {
                 let name_start = add(param_start, hit);
                 let num = fresh(inout flow);
-                let mut text = ChunkSeq::new[u8]();
+                let mut text = take_vector[u8](inout flow.scratch.bytes);
                 push_fresh(inout text, in flow.mark, F_PARAM, num);
                 rename(inout flow, in skeleton, name_start, add(param_start, hit_end), in text);
+                return_vector[u8](inout flow.scratch.bytes, sink text);
                 env_push(inout env, param.name, F_PARAM, num);
             }
         }
@@ -1165,7 +1160,7 @@ fn walk(
         if flow.failed {
             return;
         }
-        let base = env_len(in env);
+        let base = env_len(in env.as_slice());
         for i in 0..list_len(in ast, expr_node.e) {
             let clause = clause_of(in ast, list_at(in ast, expr_node.e, i));
             for q in 0..list_len(in ast, clause.pats) {
@@ -1240,7 +1235,7 @@ fn function(
     if fnode.body == none() {
         return;
     }
-    let mut names = ChunkSeq::new[u64]();
+    let mut names = take_vector[u64](inout flow.scratch.words);
     if !wrapped {
         for i in 0..list_len(in ast, fnode.params) {
             let param = param_of(in ast, list_at(in ast, fnode.params, i));
@@ -1267,7 +1262,7 @@ fn function(
                     )
                 {
                     let num = fresh(inout flow);
-                    let mut text = ChunkSeq::new[u8]();
+                    let mut text = take_vector[u8](inout flow.scratch.bytes);
                     push_fresh(inout text, in flow.mark, F_PARAM, num);
                     rename(
                         inout flow,
@@ -1276,6 +1271,7 @@ fn function(
                         tok_e(in flow, tok),
                         in text
                     );
+                    return_vector[u8](inout flow.scratch.bytes, sink text);
                     env_push(inout names, param.name, F_PARAM, num);
                     break;
                 }
@@ -1284,6 +1280,7 @@ fn function(
         }
     }
     walk(inout flow, in skeleton, in caps, in ast, fnode.body, NONE, E_ALWAYS, inout names);
+    return_vector[u64](inout flow.scratch.words, sink names);
     if flow.failed {
         return;
     }
@@ -1292,12 +1289,12 @@ fn function(
     swap(inout uses, inout flow.usages);
     for id in 0..nholes {
         // This hole's usages, as (slot, path) rows over a path pool.
-        let mut rows = ChunkSeq::new[u64]();
-        let mut paths = ChunkSeq::new[u64]();
+        let mut rows = take_vector[u64](inout flow.scratch.words);
+        let mut paths = take_vector[u64](inout flow.scratch.words);
         let mut written = false;
         for usage in 0..(uses.len() / 3) {
-            if w64(in uses, wrapping_mul(usage, 3)) == id {
-                let slot = w64(in uses, inc(wrapping_mul(usage, 3)));
+            if w64(in uses, usage *% 3) == id {
+                let slot = w64(in uses, inc(usage *% 3));
                 if b8(in flow.writes, slot) == 1 {
                     written = true;
                 }
@@ -1308,10 +1305,10 @@ fn function(
             continue;
         }
         for usage in 0..(uses.len() / 3) {
-            if w64(in uses, wrapping_mul(usage, 3)) == id {
-                let slot = w64(in uses, inc(wrapping_mul(usage, 3)));
-                let node = w64(in uses, add(wrapping_mul(usage, 3), 2));
-                let mut chain = ChunkSeq::new[u64]();
+            if w64(in uses, usage *% 3) == id {
+                let slot = w64(in uses, inc(usage *% 3));
+                let node = w64(in uses, add(usage *% 3, 2));
+                let mut chain = take_vector[u64](inout flow.scratch.words);
                 let mut ancestor = node;
                 chain.push(ancestor);
                 loop {
@@ -1333,9 +1330,12 @@ fn function(
                     j = sub(j, 1);
                     paths.push(w64(in chain, j));
                 }
+                return_vector[u64](inout flow.scratch.words, sink chain);
             }
         }
         plan(inout flow, in skeleton, in caps, id, in rows, in paths, 0, rows.len() / 3, 0);
+        return_vector[u64](inout flow.scratch.words, sink rows);
+        return_vector[u64](inout flow.scratch.words, sink paths);
         if flow.failed {
             return;
         }
@@ -1344,14 +1344,14 @@ fn function(
 
 // Node `step` of use `usage`'s path, or NONE.
 fn path_at(in rows: ChunkSeq[u64], in paths: ChunkSeq[u64], usage: u64, step: u64) -> u64 {
-    if step >= w64(in rows, add(wrapping_mul(usage, 3), 2)) {
+    if step >= w64(in rows, add(usage *% 3, 2)) {
         return NONE;
     }
-    w64(in paths, add(w64(in rows, inc(wrapping_mul(usage, 3))), step))
+    w64(in paths, add(w64(in rows, inc(usage *% 3)), step))
 }
 
 fn path_len(in rows: ChunkSeq[u64], usage: u64) -> u64 {
-    w64(in rows, add(wrapping_mul(usage, 3), 2))
+    w64(in rows, add(usage *% 3, 2))
 }
 
 // `self.plan(id, uses[from..from + count], depth)`.
@@ -1451,7 +1451,7 @@ fn plan(
             seen.resize(flow.field_keys.len(), false);
             let mut disjoint = true;
             for usage in from..add(from, count) {
-                let slot = w64(in rows, wrapping_mul(usage, 3));
+                let slot = w64(in rows, usage *% 3);
                 let key = widen_u64(flow.out_fields.try_get(slot).unwrap_or(none()));
                 if seen.try_get(key) != Option::Some(false) {
                     disjoint = false;
@@ -1534,7 +1534,7 @@ fn plan(
     flow.decls.push(num);
     flow.decls.push(if lazy { 1 } else { 0 });
     for usage in from..add(from, count) {
-        let slot = w64(in rows, wrapping_mul(usage, 3));
+        let slot = w64(in rows, usage *% 3);
         flow.memo.try_set(slot, num);
         flow.lazy.try_set(slot, if lazy { 1 } else { 0 });
     }
@@ -1546,6 +1546,7 @@ fn plan(
 // (start, end, value start, value end, from tail) and places (start, end,
 // pass).
 pub struct Rd {
+    scratch: WorkVectors,
     failed: bool,
     msg: ChunkSeq[u8],
     text: ChunkSeq[u8],
@@ -1554,7 +1555,7 @@ pub struct Rd {
     places: ChunkSeq[u64]
 }
 
-fn rd_fail(inout rendered: Rd, in text: Slice[u8]) {
+fn rd_fail(inout rendered.{failed, msg}: Rd, in text: Slice[u8]) {
     if !rendered.failed {
         rendered.failed = true;
         rendered.msg.clear();
@@ -1563,7 +1564,7 @@ fn rd_fail(inout rendered: Rd, in text: Slice[u8]) {
 }
 
 // `bounded(out, s, max)`'s check.
-pub fn rd_room(inout rendered: Rd, n: u64, max: u64) -> bool {
+pub fn rd_room(inout rendered.{failed, msg, text}: Rd, n: u64, max: u64) -> bool {
     let left = if rendered.text.len() > max {
         0
     } else {
@@ -1576,7 +1577,7 @@ pub fn rd_room(inout rendered: Rd, n: u64, max: u64) -> bool {
     true
 }
 
-fn rd_push(inout rendered: Rd, in bytes: Slice[u8], max: u64) -> bool {
+fn rd_push(inout rendered.{failed, msg, text}: Rd, in bytes: Slice[u8], max: u64) -> bool {
     if !rd_room(inout rendered, bytes.len(), max) {
         return false;
     }
@@ -1584,7 +1585,7 @@ fn rd_push(inout rendered: Rd, in bytes: Slice[u8], max: u64) -> bool {
     true
 }
 
-fn rd_push_seq(inout rendered: Rd, in bytes: ChunkSeq[u8], max: u64) -> bool {
+fn rd_push_seq(inout rendered.{failed, msg, text}: Rd, in bytes: ChunkSeq[u8], max: u64) -> bool {
     rd_push(inout rendered, in bytes.as_slice(), max)
 }
 
@@ -1594,7 +1595,7 @@ fn invocation_tag(in invocation: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let mut head = ChunkSeq::new[u8]();
     let mut head_end = NONE;
     for i in 0..(tokens.len() / 3) {
-        let row = wrapping_mul(i, 3);
+        let row = i *% 3;
         let kind = wrapping_u8(w64(in tokens, row));
         if trivia_kind(kind) {
             continue;
@@ -1614,7 +1615,7 @@ fn invocation_tag(in invocation: ChunkSeq[u8]) -> ChunkSeq[u8] {
 
 // `Rendered::hole(h, max)`.
 fn rd_hole(
-    inout rendered: Rd,
+    inout rendered.{failed, holes, msg, origins, places, text}: Rd,
     in skeleton: Sk,
     in caps: Caps,
     in invocation: ChunkSeq[u8],
@@ -1651,7 +1652,7 @@ fn rd_hole(
     };
     let place_start = rendered.text.len();
     if group != TAG_EXPR {
-        if tag_head.len() == 0 {
+        if tag_head.is_empty() {
             tag_head = invocation_tag(in invocation);
         }
         if !rd_push_seq(inout rendered, in tag_head, max) {
@@ -1728,20 +1729,22 @@ fn emit(
     in invocation: ChunkSeq[u8],
     in tail: ChunkSeq[u8],
     in mark: ChunkSeq[u8],
-    in edits: ChunkSeq[u64],
+    sink edits: ChunkSeq[u64],
     in pool: ChunkSeq[u8],
     in memo: ChunkSeq[u64],
     in lazy: ChunkSeq[u8]
 ) -> Rd {
-    let mut eds = ChunkSeq::new[u64]();
-    eds.extend(in edits.as_slice());
+    let mut eds = edits;
+
     let toks = lex_rows(in skeleton.src);
     let tok_count = toks.len() / 3;
     let mut commas = ChunkSeq::new[u64]();
+    commas.resize(tok_count, 0);
+    let mut comma_count = 0u64;
     for slot in 0..(skeleton.slots.len() / 3) {
         let hole = slot_hole(in skeleton, slot);
-        let slot_start = w64(in skeleton.slots, inc(wrapping_mul(slot, 3)));
-        let slot_end = w64(in skeleton.slots, add(wrapping_mul(slot, 3), 2));
+        let slot_start = w64(in skeleton.slots, inc(slot *% 3));
+        let slot_end = w64(in skeleton.slots, add(slot *% 3, 2));
         let cap = hole_cap(in skeleton, hole);
         if sort_in(in caps, cap, in "args".as_bytes())
             || sort_in(in caps, cap, in "pats".as_bytes())
@@ -1774,30 +1777,29 @@ fn emit(
                 // `tokens.partition_point(|t| t.span.end <= slot.span.end)`.
                 let mut tok: u64 = 0;
                 loop {
-                    if tok >= tok_count || w64(in toks, add(wrapping_mul(tok, 3), 2)) > slot_end {
+                    if tok >= tok_count || w64(in toks, add(tok *% 3, 2)) > slot_end {
                         break;
                     }
                     tok = inc(tok);
                 }
                 loop {
-                    if tok >= tok_count
-                        || !trivia_kind(wrapping_u8(w64(in toks, wrapping_mul(tok, 3))))
-                    {
+                    if tok >= tok_count || !trivia_kind(wrapping_u8(w64(in toks, tok *% 3))) {
                         break;
                     }
                     tok = inc(tok);
                 }
-                if tok < tok_count && wrapping_u8(w64(in toks, wrapping_mul(tok, 3))) == k_comma() {
-                    let comma_start = w64(in toks, inc(wrapping_mul(tok, 3)));
-                    let comma_end = w64(in toks, add(wrapping_mul(tok, 3), 2));
+                if tok < tok_count && wrapping_u8(w64(in toks, tok *% 3)) == k_comma() {
+                    let comma_start = w64(in toks, inc(tok *% 3));
+                    let comma_end = w64(in toks, add(tok *% 3, 2));
                     let mut seen = false;
-                    for comma in 0..commas.len() {
+                    for comma in 0..comma_count {
                         if w64(in commas, comma) == comma_start {
                             seen = true;
                         }
                     }
                     if !seen {
-                        commas.push(comma_start);
+                        let _ = commas.try_set(comma_count, comma_start);
+                        comma_count = inc(comma_count);
                         push_edit(inout eds, comma_start, comma_end, ED_LITERAL, 0, 0, 0, 0);
                     }
                 }
@@ -1814,19 +1816,20 @@ fn emit(
     }
     // A stable sort by (start, end).
     let edit_count = eds.len() / EW;
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = commas;
+    order.resize(edit_count, 0);
     for edit in 0..edit_count {
-        let mut at = order.len();
-        order.push(edit);
+        let mut at = edit;
+
         loop {
             if at == 0 {
                 break;
             }
             let prev = w64(in order, sub(at, 1));
-            let prev_start = w64(in eds, wrapping_mul(prev, EW));
-            let prev_end = w64(in eds, inc(wrapping_mul(prev, EW)));
-            let cur_start = w64(in eds, wrapping_mul(edit, EW));
-            let cur_end = w64(in eds, inc(wrapping_mul(edit, EW)));
+            let prev_start = w64(in eds, prev *% EW);
+            let prev_end = w64(in eds, inc(prev *% EW));
+            let cur_start = w64(in eds, edit *% EW);
+            let cur_end = w64(in eds, inc(edit *% EW));
             if !(cur_start < prev_start || cur_start == prev_start && cur_end < prev_end) {
                 break;
             }
@@ -1837,6 +1840,7 @@ fn emit(
     }
     let max = skeleton.max_bytes;
     let mut rendered = Rd {
+        scratch: work_vectors(),
         failed: false,
         msg: ChunkSeq::new[u8](),
         text: ChunkSeq::new[u8](),
@@ -1846,25 +1850,24 @@ fn emit(
     };
     let mut pos: u64 = 0;
     let mut tag_head = ChunkSeq::new[u8]();
+    let source = skeleton.src.as_slice();
     for rank in 0..edit_count {
         let edit = w64(in order, rank);
-        let row = wrapping_mul(edit, EW);
+        let row = edit *% EW;
         let start = w64(in eds, row);
         let end = w64(in eds, inc(row));
         if start < pos {
             rd_fail(inout rendered, in "overlapping sugar template edits".as_bytes());
             return rendered;
         }
-        let mut gap = ChunkSeq::new[u8]();
-        push_range(inout gap, in skeleton.src, pos, start);
-        if !rd_push_seq(inout rendered, in gap, max) {
+        if !rd_push(inout rendered, in source[pos..start], max) {
             return rendered;
         }
         let kind = w64(in eds, add(row, 2));
         let a = w64(in eds, add(row, 3));
         let b = w64(in eds, add(row, 4));
         if kind == ED_LITERAL {
-            let mut text = ChunkSeq::new[u8]();
+            let mut text = take_vector[u8](inout rendered.scratch.bytes);
             if a == NONE {
                 push_fresh(inout text, in mark, F_ONCE, b);
             } else {
@@ -1873,6 +1876,7 @@ fn emit(
             if !rd_push_seq(inout rendered, in text, max) {
                 return rendered;
             }
+            return_vector[u8](inout rendered.scratch.bytes, sink text);
         } else if kind == ED_HOLE {
             if !rd_hole(
                 inout rendered,
@@ -1887,9 +1891,9 @@ fn emit(
                 return rendered;
             }
         } else if kind == ED_LAZY_USE {
-            let mut name = ChunkSeq::new[u8]();
+            let mut name = take_vector[u8](inout rendered.scratch.bytes);
             push_fresh(inout name, in mark, F_ONCE, b);
-            let mut text = ChunkSeq::new[u8]();
+            let mut text = take_vector[u8](inout rendered.scratch.bytes);
             text.extend(in "({ match ".as_bytes());
             text.extend(in name.as_slice());
             text.extend(in " { Option::Some(".as_bytes());
@@ -1914,7 +1918,8 @@ fn emit(
             ) {
                 return rendered;
             }
-            let mut suffix = ChunkSeq::new[u8]();
+            let mut suffix = text;
+            suffix.clear();
             suffix.extend(in "; ".as_bytes());
             suffix.extend(in name.as_slice());
             suffix.extend(in " = Option::Some(".as_bytes());
@@ -1925,15 +1930,17 @@ fn emit(
             if !rd_push_seq(inout rendered, in suffix, max) {
                 return rendered;
             }
+            return_vector[u8](inout rendered.scratch.bytes, sink name);
+            return_vector[u8](inout rendered.scratch.bytes, sink suffix);
         } else {
             let block = w64(in eds, add(row, 5)) == 1;
             let is_lazy = w64(in eds, add(row, 6)) == 1;
-            let mut name = ChunkSeq::new[u8]();
+            let mut name = take_vector[u8](inout rendered.scratch.bytes);
             push_fresh(inout name, in mark, F_ONCE, b);
             if block && !rd_push(inout rendered, in "{ ".as_bytes(), max) {
                 return rendered;
             }
-            let mut text = ChunkSeq::new[u8]();
+            let mut text = take_vector[u8](inout rendered.scratch.bytes);
             if is_lazy {
                 text.extend(in "let mut ".as_bytes());
                 text.extend(in name.as_slice());
@@ -1946,6 +1953,8 @@ fn emit(
             if !rd_push_seq(inout rendered, in text, max) {
                 return rendered;
             }
+            return_vector[u8](inout rendered.scratch.bytes, sink name);
+            return_vector[u8](inout rendered.scratch.bytes, sink text);
             if !rd_hole(
                 inout rendered,
                 in skeleton,
@@ -1969,17 +1978,20 @@ fn emit(
         }
         pos = end;
     }
-    let mut rest = ChunkSeq::new[u8]();
-    push_range(inout rest, in skeleton.src, pos, skeleton.src.len());
-    rd_push_seq(inout rendered, in rest, max);
+    rd_push(inout rendered, in source[pos..source.len()], max);
+
     rendered
 }
 
 // The spans of the CST's sugar call and expression macro nodes (kinds
 // 208-210, 218, 221-223, 225) of the parse in `l`.
-fn nested_spans(in events: ChunkSeq[u32], in toks: @vesper/front::Tokens) -> ChunkSeq[u64] {
+fn nested_spans(
+    inout words: ChunkSeq[ChunkSeq[u64]],
+    in events: Slice[u32],
+    in toks: @vesper/front::Tokens
+) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
-    let mut open = ChunkSeq::new[u64]();
+    let mut open = take_vector[u64](inout words);
     let mut offset: u64 = 0;
     for i in 0..events.len() {
         let event = match events.try_get(i) {
@@ -2010,14 +2022,15 @@ fn nested_spans(in events: ChunkSeq[u32], in toks: @vesper/front::Tokens) -> Chu
             offset = token_end(in toks, event);
         }
     }
+    return_vector[u64](inout words, sink open);
     r#out
 }
 
 // A repeated identifier hole has a distinct marker per iteration. Map
 // each to its captured spelling before testing fields for disjointness.
 fn out_keys(
-    inout flow: Fx,
-    inout ast: Ast,
+    inout flow.{field_keys, out_fields, scratch.bytes, stable_out, mark, writes}: Fx,
+    inout ast.{names}: Ast,
     in skeleton: Sk,
     in caps: Caps,
     in invocation: ChunkSeq[u8],
@@ -2058,7 +2071,7 @@ fn out_keys(
             flow.stable_out.try_set(i, stable);
             continue;
         }
-        let mut marker = ChunkSeq::new[u8]();
+        let mut marker = take_vector[u8](inout flow.scratch.bytes);
         marker.extend(in flow.mark.as_slice());
         push_decimal(inout marker, i);
         if let Option::Some(name) = String::from_utf8(in marker.as_slice()) {
@@ -2073,6 +2086,7 @@ fn out_keys(
                 }
             }
         }
+        return_vector[u8](inout flow.scratch.bytes, sink marker);
     }
     flow.field_keys.resize(ast.names.len(), none());
 }
@@ -2087,6 +2101,7 @@ pub fn render(
 ) -> Rd {
     let nslots = skeleton.slots.len() / 3;
     let mut flow = Fx {
+        scratch: work_vectors(),
         failed: false,
         msg: ChunkSeq::new[u8](),
         src: ChunkSeq::new[u8](),
@@ -2110,30 +2125,29 @@ pub fn render(
     flow.writes.resize(nslots, 0);
     flow.memo.resize(nslots, 0);
     flow.lazy.resize(nslots, 0);
-    let mut wrapped_text = ChunkSeq::new[u8]();
-    wrapped_text.extend(in PREFIX.as_bytes());
-    wrapped_text.extend(in skeleton.src.as_slice());
-    wrapped_text.extend(in "\n}".as_bytes());
-    let mut source = match String::from_utf8(in wrapped_text.as_slice()) {
+    flow.src.extend(in PREFIX.as_bytes());
+    flow.src.extend(in skeleton.src.as_slice());
+    flow.src.extend(in "\n}".as_bytes());
+    let mut source = match String::from_utf8(in flow.src.as_slice()) {
         Option::Some(text) => text,
         Option::None => String::new(),
     };
     let mut wrapped = true;
     let mut lowered = lower_source(in source.as_str());
-    if lowered.p.d.code.len() != 0 {
+    if !lowered.p.d.code.is_empty() {
         lowered = lower_template_source(in source.as_str());
         if lowered.p.t.rejected {
             return refused_rd(in lowered.p.d);
         }
     }
-    if lowered.p.d.code.len() != 0 {
+    if !lowered.p.d.code.is_empty() {
         // The prefix's width keeps every offset the same.
-        let mut padded = ChunkSeq::new[u8]();
+        flow.src.clear();
         for i in 0..PREFIX_LEN {
-            padded.push(32);
+            flow.src.extend(in " ".as_bytes());
         }
-        padded.extend(in skeleton.src.as_slice());
-        source = match String::from_utf8(in padded.as_slice()) {
+        flow.src.extend(in skeleton.src.as_slice());
+        source = match String::from_utf8(in flow.src.as_slice()) {
             Option::Some(text) => text,
             Option::None => String::new(),
         };
@@ -2143,12 +2157,18 @@ pub fn render(
         }
         wrapped = false;
     }
-    flow.src.extend(in source.as_bytes());
-    flow.nested = nested_spans(in lowered.p.ev, in lowered.p.t);
+    if source.as_bytes().is_empty() {
+        flow.src.clear();
+    }
+    flow.nested = nested_spans(
+        inout flow.scratch.words,
+        in lowered.p.ev.as_slice(),
+        in lowered.p.t
+    );
     flow.tokens = lex_rows(in flow.src);
     let mut ast = lowered.ast;
     out_keys(inout flow, inout ast, in skeleton, in caps, in invocation, in tail);
-    if lowered.p.d.code.len() == 0 && ast.m_items.len() != 0 {
+    if lowered.p.d.code.is_empty() && !ast.m_items.is_empty() {
         for i in 0..ast.m_items.len() {
             let item = ast.items.get_or(
                 idx_from_raw[ItemNode](match ast.m_items.try_get(i) {
@@ -2244,12 +2264,12 @@ pub fn render(
         let toks = lex_rows(in skeleton.src);
         let mut binders = false;
         for tok in 0..(toks.len() / 3) {
-            let kind = wrapping_u8(w64(in toks, wrapping_mul(tok, 3)));
+            let kind = wrapping_u8(w64(in toks, tok *% 3));
             if kind == k_let() || kind == k_fat_arrow() || kind == k_inout() || kind == k_sink() {
                 binders = true;
             }
         }
-        let mut ids = ChunkSeq::new[u64]();
+        let mut ids = take_vector[u64](inout flow.scratch.words);
         let mut count: u64 = 0;
         for slot in 0..nslots {
             let hole = slot_hole(in skeleton, slot);
@@ -2271,20 +2291,21 @@ pub fn render(
                 in "cannot prove hygiene and single evaluation for this non-core sugar template"
             );
         }
-        let none_edits = ChunkSeq::new[u64]();
+        ids.clear();
+
         return emit(
             in skeleton,
             in caps,
             in invocation,
             in tail,
             in mark,
-            in none_edits,
+            sink ids,
             in flow.pool,
             in flow.memo,
             in flow.lazy
         );
     }
-    let mut edits = ChunkSeq::new[u64]();
+    let mut edits = take_vector[u64](inout flow.scratch.words);
     for lit in 0..(flow.literals.len() >> 2) {
         push_edit(
             inout edits,
@@ -2301,18 +2322,19 @@ pub fn render(
     // at a common start opens the widest wrapper first.
     let decl_count = flow.decls.len() / 5;
     let mut order = ChunkSeq::new[u64]();
+    order.resize(decl_count, 0);
     for i in 0..decl_count {
-        let mut at = order.len();
-        order.push(i);
+        let mut at = i;
+
         loop {
             if at == 0 {
                 break;
             }
             let prev = w64(in order, sub(at, 1));
-            let prev_start = w64(in flow.decls, wrapping_mul(prev, 5));
-            let prev_end = w64(in flow.decls, inc(wrapping_mul(prev, 5)));
-            let cur_start = w64(in flow.decls, wrapping_mul(i, 5));
-            let cur_end = w64(in flow.decls, inc(wrapping_mul(i, 5)));
+            let prev_start = w64(in flow.decls, prev *% 5);
+            let prev_end = w64(in flow.decls, inc(prev *% 5));
+            let cur_start = w64(in flow.decls, i *% 5);
+            let cur_end = w64(in flow.decls, inc(i *% 5));
             // `Reverse(end)` with `None < Some`: NONE (None) sorts last.
             let later = if cur_end == NONE {
                 false
@@ -2331,11 +2353,11 @@ pub fn render(
     }
     for rank in 0..decl_count {
         let decl = w64(in order, rank);
-        let start = w64(in flow.decls, wrapping_mul(decl, 5));
-        let end = w64(in flow.decls, inc(wrapping_mul(decl, 5)));
-        let id = w64(in flow.decls, add(wrapping_mul(decl, 5), 2));
-        let num = w64(in flow.decls, add(wrapping_mul(decl, 5), 3));
-        let lazy = w64(in flow.decls, add(wrapping_mul(decl, 5), 4));
+        let start = w64(in flow.decls, decl *% 5);
+        let end = w64(in flow.decls, inc(decl *% 5));
+        let id = w64(in flow.decls, add(decl *% 5, 2));
+        let num = w64(in flow.decls, add(decl *% 5, 3));
+        let lazy = w64(in flow.decls, add(decl *% 5, 4));
         push_edit(
             inout edits,
             start,
@@ -2358,7 +2380,7 @@ pub fn render(
         in invocation,
         in tail,
         in mark,
-        in edits,
+        sink edits,
         in flow.pool,
         in flow.memo,
         in flow.lazy
@@ -2366,7 +2388,12 @@ pub fn render(
 }
 
 pub fn refused_text(in message: ChunkSeq[u8]) -> Rd {
+    refused_bytes(in message.as_slice())
+}
+
+fn refused_bytes(in message: Slice[u8]) -> Rd {
     let mut rendered = Rd {
+        scratch: work_vectors(),
         failed: true,
         msg: ChunkSeq::new[u8](),
         text: ChunkSeq::new[u8](),
@@ -2374,14 +2401,12 @@ pub fn refused_text(in message: ChunkSeq[u8]) -> Rd {
         origins: ChunkSeq::new[u64](),
         places: ChunkSeq::new[u64]()
     };
-    rendered.msg.extend(in message.as_slice());
+    rendered.msg.extend(in message);
     rendered
 }
 
 pub fn refused_str(in message: Str) -> Rd {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in message.as_bytes());
-    refused_text(in bytes)
+    refused_bytes(in message.as_bytes())
 }
 
 // A lexer refusal of the template-scopes parse: its E0003 message.
@@ -2391,9 +2416,6 @@ pub fn refused_rd(in diag: @vesper/front::Diags) -> Rd {
     } else {
         diag.text.len()
     };
-    let mut message = ChunkSeq::new[u8]();
-    for j in w32(in diag.at, 0)..end {
-        message.push(b8(in diag.text, j));
-    }
-    refused_text(in message)
+    let bytes = diag.text.as_slice();
+    refused_bytes(in bytes[w32(in diag.at, 0)..end])
 }

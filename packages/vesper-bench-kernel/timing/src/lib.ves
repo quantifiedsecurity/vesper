@@ -140,16 +140,18 @@ fn alloc_end(inout images: Images, arm: Arm) eff [Ffi[BenchImage]] {
     if images.alloc {
         let end = alloc_now(in images, arm);
         let start = images.alloc_start;
-        images.alloc_values.push(wrapping_sub(end.allocations, start.allocations));
-        images.alloc_values.push(wrapping_sub(end.reallocations, start.reallocations));
-        images.alloc_values.push(wrapping_sub(end.frees, start.frees));
-        images.alloc_values.push(wrapping_sub(end.bytes, start.bytes));
+        images.alloc_values.push(end.allocations -% start.allocations);
+        images.alloc_values.push(end.reallocations -% start.reallocations);
+        images.alloc_values.push(end.frees -% start.frees);
+        images.alloc_values.push(end.bytes -% start.bytes);
     }
 }
 
 // Before a window, each event group's read and enable. A group that fails
 // keeps its failure for the window's report; the window itself goes on.
-fn events_begin(inout images: Images) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
+fn events_begin(
+    inout images.{starts, groups}: Images
+) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     images.starts.clear();
     for i in 0..images.groups.len() {
         match images.groups.try_get(i) {
@@ -163,7 +165,9 @@ fn events_begin(inout images: Images) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys
 }
 
 // After a window, each group's counts since its start, or why not.
-fn events_end(inout images: Images) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
+fn events_end(
+    inout images.{event_errno, event_status, event_values, groups, starts}: Images
+) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
     for i in 0..images.groups.len() {
         let group = match images.groups.try_get(i) {
             Option::Some(g) => g,
@@ -190,7 +194,11 @@ fn events_end(inout images: Images) eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]]
     }
 }
 
-fn call(inout images: Images, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+fn call(
+    inout images
+        .{baseline, candidate, error, left.runs, left.target, right.runs, right.target}: Images,
+    arm: Arm
+) -> Option[u64] eff [Ffi[BenchImage]] {
     let value = match arm {
         Arm::Baseline => invoke(inout images.left),
         Arm::Candidate => invoke(inout images.right),
@@ -219,9 +227,9 @@ fn finish(
     last: Option[Scalar],
     prior: u64
 ) -> ArmEvidence eff [Ffi[BenchImage]] {
-    let calls = wrapping_sub(run_count(in kernel), prior);
+    let calls = run_count(in kernel) -% prior;
     let close = unload(sink kernel);
-    ArmEvidence { calls: calls, last: last, close: close }
+    ArmEvidence { calls, last, close }
 }
 
 // The real host: both images, the monotonic clock and, when asked, the
@@ -342,12 +350,12 @@ fn fold_values(
     inout pairs: ChunkSeq[Sample]
 ) eff [Fail[PortError]] {
     for epoch in 0..epochs {
-        let at = wrapping_mul(wrapping_add(warmup, epoch), WINDOWS_PER_EPOCH);
+        let at = (warmup +% epoch) *% WINDOWS_PER_EPOCH;
         pairs.push(fold_epoch(
             values.try_get(at).unwrap_or(0),
-            values.try_get(wrapping_add(at, FIRST_CANDIDATE)).unwrap_or(0),
-            values.try_get(wrapping_add(at, SECOND_CANDIDATE)).unwrap_or(0),
-            values.try_get(wrapping_add(at, LAST_WINDOW)).unwrap_or(0),
+            values.try_get(at +% FIRST_CANDIDATE).unwrap_or(0),
+            values.try_get(at +% SECOND_CANDIDATE).unwrap_or(0),
+            values.try_get(at +% LAST_WINDOW).unwrap_or(0),
             operations
         ));
     }
@@ -440,18 +448,18 @@ pub fn measure_observed(
     let left_prior = run_count(in left);
     let right_prior = run_count(in right);
     let mut images = Images {
-        left: left,
-        right: right,
+        left,
+        right,
         baseline: Option::None,
         candidate: Option::None,
         error: Option::None,
-        observing: observing,
-        group: group,
-        rdpmc: rdpmc,
-        aarch64: aarch64,
-        pages: pages,
-        kpc: kpc,
-        session: session,
+        observing,
+        group,
+        rdpmc,
+        aarch64,
+        pages,
+        kpc,
+        session,
         token: no_token(),
         start: zero_read(),
         cycles: ChunkSeq::new[u64](),
@@ -539,13 +547,7 @@ pub fn measure_observed(
     observed.event_status = event_status;
     observed.event_errno = event_errno;
     observed.alloc_values = alloc_values;
-    Evidence {
-        measurement: measurement,
-        baseline: a,
-        candidate: b,
-        error: error,
-        observed: observed
-    }
+    Evidence { measurement, baseline: a, candidate: b, error, observed }
 }
 
 // Time only. The caller must also check both close results before publishing

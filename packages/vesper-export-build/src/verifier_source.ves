@@ -49,7 +49,7 @@ fn literal(kind: u64) -> u32 {
     }
 }
 
-fn patterns(in a: Ast, inout p: Prog) -> bool {
+fn patterns(in a: Ast, inout p.{pats, pool}: Prog) -> bool {
     for i in 0..a.pts.len() {
         let pat = a.pt(i);
         let mut row = PatNode { kind: PAT_WILD, start: pat.s0, end: pat.s1, a: 0, b: 0, c: 0 };
@@ -69,7 +69,7 @@ fn patterns(in a: Ast, inout p: Prog) -> bool {
                 row.a = n32(pat.a);
                 row.b = n32(p.pool.len());
                 row.c = n32(pat.n);
-                words = wrapping_mul(pat.n, PAIR_WORDS);
+                words = pat.n *% PAIR_WORDS;
             }
             for j in 0..words {
                 p.pool.push(n32(a.px(add(pat.b, j))));
@@ -85,7 +85,12 @@ fn patterns(in a: Ast, inout p: Prog) -> bool {
 // The checker visits the initial state, handled expression, return clause
 // and every operation clause. Keep patterns in their own pool ranges so
 // the fixed-width clause rows remain adjacent.
-fn handler(in a: Ast, inout p: Prog, index: u64, inout row: ExprNode) -> bool {
+fn handler(
+    in a: Ast,
+    inout p.{pool, pats}: Prog,
+    index: u64,
+    inout row.{a, b, c, d, e, kind}: ExprNode
+) -> bool {
     let h = match a.hds.try_get(index) {
         Option::Some(h) => h,
         Option::None => return false,
@@ -139,7 +144,11 @@ fn handler(in a: Ast, inout p: Prog, index: u64, inout row: ExprNode) -> bool {
 // Resumability and the types of operation arguments are semantic input to
 // the handler walk. Native declarations keep signatures, without bodies or
 // source spans. The operation itself has no further declared effects.
-fn effect_declarations(in a: Ast, inout c: Ctx, inout p: Prog) {
+fn effect_declarations(
+    in a: Ast,
+    inout c.{types}: Ctx,
+    inout p.{eff_by_name, effs, gens, ops, params}: Prog
+) {
     let empty = c.types.row_type(c.types.empty_row);
     for i in 0..a.effs.len() {
         let decl = a.effect_decl(i);
@@ -182,7 +191,12 @@ fn effect_declarations(in a: Ast, inout c: Ctx, inout p: Prog) {
     }
 }
 
-fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
+fn project(
+    in a: Ast,
+    inout c.{types, world}: Ctx,
+    inout p.{exprs, pats, pool}: Prog,
+    e: Ex
+) -> bool {
     let kind = e.kind;
     let mut row = ExprNode {
         kind: 0,
@@ -218,11 +232,11 @@ fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
         row.c = n32(e.n);
         for j in 0..e.n {
             if kind == X_CALL {
-                let at = add(e.b, wrapping_mul(j, CALL_ARG_WORDS));
+                let at = add(e.b, j *% CALL_ARG_WORDS);
                 p.pool.push(widen_u32(call_arg_mode_pass(a.x(at))));
                 p.pool.push(n32(a.x(add(at, CALL_ARG_VALUE_OFFSET))));
             } else {
-                let at = add(e.b, wrapping_mul(j, PAIR_WORDS));
+                let at = add(e.b, j *% PAIR_WORDS);
                 p.pool.push(n32(a.x(at)));
                 p.pool.push(n32(a.x(add(at, 1))));
             }
@@ -233,7 +247,7 @@ fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
         row.b = n32(e.n);
         row.c = n32(e.b);
         for j in 0..e.n {
-            let at = add(e.a, wrapping_mul(j, BLOCK_STATEMENT_WORDS));
+            let at = add(e.a, j *% BLOCK_STATEMENT_WORDS);
             let is_let = a.x(at) == LET_STATEMENT;
             let value = a.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
             let init = a.ex(value);
@@ -299,7 +313,12 @@ fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
     true
 }
 
-fn functions(in a: Ast, inout c: Ctx, inout p: Prog, count: u64) -> bool {
+fn functions(
+    in a: Ast,
+    inout c: Ctx,
+    inout p.{fun_by_key, funs, params}: Prog,
+    count: u64
+) -> bool {
     let mut order = ChunkSeq::new[u64]();
     for i in 0..count {
         let mut j = i;
@@ -308,7 +327,7 @@ fn functions(in a: Ast, inout c: Ctx, inout p: Prog, count: u64) -> bool {
             if j == 0 {
                 break;
             }
-            let prev = wrapping_sub(j, 1);
+            let prev = j -% 1;
             let other = order.try_get(prev).unwrap_or(0);
             if cmp_names(in c, a.function(other).key, a.function(i).key) <= 0 {
                 break;
@@ -337,7 +356,7 @@ fn functions(in a: Ast, inout c: Ctx, inout p: Prog, count: u64) -> bool {
             start: span.start,
             end: span.end,
             result: f.result,
-            row: row,
+            row,
             carried: row,
             body: if f.has_body { n32(f.body) } else { NONE32 },
             param_start: n32(at),
@@ -356,7 +375,7 @@ fn source_snapshot(
     inout file: ChunkSeq[u8],
     inout text: ChunkSeq[u8]
 ) -> bool {
-    if graph.len() == 0 {
+    if graph.is_empty() {
         return false;
     }
     let mut loader = st_new();
@@ -376,7 +395,7 @@ fn source_snapshot(
         if first > last || last > graph.len() {
             return false;
         }
-        let limit = add(base, add(wrapping_sub(last, first), 1));
+        let limit = add(base, add(last -% first, 1));
         if limit <= base || limit > graph.len() {
             return false;
         }
@@ -386,7 +405,7 @@ fn source_snapshot(
         if !text.try_copy_from(base, in graph[first..last]) {
             return false;
         }
-        if file.len() == 0 && i == w(loader.root_mod) {
+        if file.is_empty() && i == w(loader.root_mod) {
             let display = match loader.file_display.try_get(index) {
                 Option::Some(value) => value,
                 Option::None => return false,
@@ -394,7 +413,7 @@ fn source_snapshot(
             put_sym(inout file, in loader.interner, display);
         }
     }
-    file.len() != 0 && text.len() != 0
+    ! file.is_empty() && !text.is_empty()
 }
 
 pub fn verifier_source(
@@ -463,7 +482,7 @@ pub fn verifier_source(
     let syms = syms_new(inout lw.low.ctx);
     let mut walk = walk_new(syms);
     let diagnostics = check_world(inout lw.low.ctx, in p, inout walk);
-    if diagnostics.len() != 0 {
+    if !diagnostics.is_empty() {
         return ChunkSeq::new[u8]();
     }
     let mut file = ChunkSeq::new[u8]();

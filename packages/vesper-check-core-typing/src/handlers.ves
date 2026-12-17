@@ -3,6 +3,7 @@
 // handler's outgoing effects (`world.handler_effects`), inferred to a fixed
 // point with the function results.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
@@ -38,7 +39,7 @@ const P_SINK: u8 = 2;
 // The handler's inferred effects (`world.handler_effects`, sorted by name
 // and label) as an empty function type, or NONE32 before inference.
 fn handler_effects(ex: Ex) -> u32 {
-    wrapping_sub(n32(ex.mag >> HANDLER_ROW_SHIFT), 1)
+    n32(ex.mag >> HANDLER_ROW_SHIFT) -% 1
 }
 
 // `Checker::handle` between its observations: the handler observes its
@@ -91,11 +92,11 @@ pub fn handle_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 // The handler's effects the round before: this checker's, else the
 // input's, else none yet (`world.handler_effects.get` of a world not
 // checked yet: the continuation's row is the outgoing effects alone).
-fn inferred_row(inout ck: Ck, ex: Ex) -> u32 {
+fn inferred_row(inout ck.{ctx.types, row_spans, row_types}: Ck, ex: Ex) -> u32 {
     let input = handler_effects(ex);
     for i in 0..ck.row_types.len() {
-        if u64_at(in ck.row_spans, wrapping_mul(i, 2)) == ex.start
-            && u64_at(in ck.row_spans, inc(wrapping_mul(i, 2))) == ex.end
+        if u64_at(in ck.row_spans, i *% 2) == ex.start
+            && u64_at(in ck.row_spans, inc(i *% 2)) == ex.end
         {
             return u32_at(in ck.row_types, i);
         }
@@ -110,7 +111,7 @@ fn inferred_row(inout ck: Ck, ex: Ex) -> u32 {
 }
 
 // A row as the empty function type that carries it.
-fn row_type(inout ck: Ck, row: u32) -> u32 {
+fn row_type(inout ck.{ctx.types}: Ck, row: u32) -> u32 {
     let no_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let unit = ck.ctx.types.unit;
     ck.ctx.types.mk(TyKind::Fn, TyMode::Copy, HANDLER_ROW_CARRIER, in no_params, unit, row, 0)
@@ -118,10 +119,10 @@ fn row_type(inout ck: Ck, row: u32) -> u32 {
 
 // `Checker::handler_effects.insert`: the handler's outgoing effects this
 // round (a later check of the same handler replaces an earlier one).
-fn record_row(inout ck: Ck, ex: Ex, used: u32, ty: u32) {
+fn record_row(inout ck.{next_spans, next_types, next_used}: Ck, ex: Ex, used: u32, ty: u32) {
     for i in 0..ck.next_types.len() {
-        if u64_at(in ck.next_spans, wrapping_mul(i, 2)) == ex.start
-            && u64_at(in ck.next_spans, inc(wrapping_mul(i, 2))) == ex.end
+        if u64_at(in ck.next_spans, i *% 2) == ex.start
+            && u64_at(in ck.next_spans, inc(i *% 2)) == ex.end
         {
             let ok = ck.next_types.try_set(i, ty);
             let ok_used = ck.next_used.try_set(i, used);
@@ -138,7 +139,7 @@ fn record_row(inout ck: Ck, ex: Ex, used: u32, ty: u32) {
 // capability) and clauses observed, sorted by name and label, as an
 // empty function type; NONE32 when they are unknown.
 fn outgoing_row(inout ck: Ck) -> u32 {
-    let top = match ck.handler_obs.try_get(wrapping_sub(ck.handler_obs.len(), 1)) {
+    let top = match ck.handler_obs.try_get(ck.handler_obs.len() -% 1) {
         Option::Some(h) => h,
         Option::None => return NONE32,
     };
@@ -178,7 +179,7 @@ fn outgoing_row(inout ck: Ck) -> u32 {
         order = next;
     }
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..order.len() {
         let inst = match order.try_get(i) {
             Option::Some(o) => o,
@@ -191,7 +192,9 @@ fn outgoing_row(inout ck: Ck) -> u32 {
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
     let row = ck.ctx.types.mk_row(in effs, in args, top.tail);
-    row_type(inout ck, row)
+    let checked_result = row_type(inout ck, row);
+    return_vector[u32](inout ck.work.ids, sink args);
+    checked_result
 }
 
 // `(&a.name, &a.label) < (&b.name, &b.label)`: names as text, then no
@@ -210,7 +213,7 @@ fn inst_before(in ck: Ck, a: Inst, b: Inst) -> bool {
     if b.label == 0 {
         return false;
     }
-    text_cmp(in ck, wrapping_sub(a.label, 1), wrapping_sub(b.label, 1)) < 0
+    text_cmp(in ck, a.label -% 1, b.label -% 1) < 0
 }
 
 // Byte order of two symbols' text: -1, 0 or 1.
@@ -263,8 +266,8 @@ pub fn observe_tail(inout ck: Ck, tail: u32) {
 }
 
 // The innermost handler's observed effects are incomplete.
-pub fn mark_unknown(inout ck: Ck) {
-    let top = wrapping_sub(ck.handler_obs.len(), 1);
+pub fn mark_unknown(inout ck.{handler_obs}: Ck) {
+    let top = ck.handler_obs.len() -% 1;
     match ck.handler_obs.try_get(top) {
         Option::Some(h) => {
             let marked = HandlerObs {
@@ -280,7 +283,7 @@ pub fn mark_unknown(inout ck: Ck) {
 }
 
 // A row's effect as an `Inst` (its arguments copied to `inst_args`).
-fn row_inst(inout ck: Ck, eff: EffNode) -> Inst {
+fn row_inst(inout ck.{inst_args, ctx.types}: Ck, eff: EffNode) -> Inst {
     let start = n32(ck.inst_args.len());
     for j in 0..w(eff.n) {
         ck.inst_args.push(item(in ck.ctx.types, add(w(eff.a), j)));
@@ -298,7 +301,7 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
     if inferred == NONE32 {
         return NONE32;
     }
-    let top = match ck.handler_obs.try_get(wrapping_sub(ck.handler_obs.len(), 1)) {
+    let top = match ck.handler_obs.try_get(ck.handler_obs.len() -% 1) {
         Option::Some(h) => h,
         Option::None => return NONE32,
     };
@@ -333,7 +336,7 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
         }
     }
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..order.len() {
         let inst = match order.try_get(i) {
             Option::Some(o) => o,
@@ -345,7 +348,9 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
         }
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
-    ck.ctx.types.mk_row(in effs, in args, tail)
+    let checked_result = ck.ctx.types.mk_row(in effs, in args, tail);
+    return_vector[u32](inout ck.work.ids, sink args);
+    checked_result
 }
 
 fn scalar_word(in ck: Ck, ty: u32) -> bool {
@@ -353,8 +358,8 @@ fn scalar_word(in ck: Ck, ty: u32) -> bool {
 }
 
 // Drops the handler's own capability from its body's observed effects.
-fn drop_observed_cap(inout ck: Ck, cap_label: u32) {
-    let top = match ck.handler_obs.try_get(wrapping_sub(ck.handler_obs.len(), 1)) {
+fn drop_observed_cap(inout ck.{handler_observed, handler_obs}: Ck, cap_label: u32) {
+    let top = match ck.handler_obs.try_get(ck.handler_obs.len() -% 1) {
         Option::Some(h) => h,
         Option::None => return,
     };
@@ -383,7 +388,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     // `Region` effect; a hand-written handler of it is refused.
     let mut region = false;
     if is_qualified(in ck, ex.y, REGION_EFFECT) && region_active(inout ck) {
-        if !region_block(inout ck, ex) {
+        if !region_block(in ck, ex) {
             error(
                 inout ck,
                 "E0797 the built-in Region effect cannot be handled by hand",
@@ -457,8 +462,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     put(inout cap_text, HANDLER_CAP_PREFIX);
     put_u64(inout cap_text, ex.start);
     let cap_label = inc32w(ck.ctx.names.intern(in cap_text.as_slice()));
-    ck.handler_caps
-        .push(Inst { name: ex.y, label: cap_label, arg_start: arg_start, arg_count: ex.m });
+    ck.handler_caps.push(Inst { name: ex.y, label: cap_label, arg_start, arg_count: ex.m });
     let aliases = ck.alias_from.len();
     let label = handler_label(in ck, ex);
     if label != 0 {
@@ -482,12 +486,12 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let body_ty = expr(inout ck, ex.x);
     if region {
-        ck.barriers.truncate(wrapping_sub(ck.barriers.len(), 1));
+        ck.barriers.truncate(ck.barriers.len() -% 1);
     }
     if blocks_return {
-        ck.no_return = wrapping_sub(ck.no_return, 1);
+        ck.no_return = ck.no_return -% 1;
     }
-    ck.handler_caps.truncate(wrapping_sub(ck.handler_caps.len(), 1));
+    ck.handler_caps.truncate(ck.handler_caps.len() -% 1);
     drop_observed_cap(inout ck, cap_label);
     ck.alias_from.truncate(aliases);
     ck.alias_to.truncate(aliases);
@@ -508,10 +512,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
     }
     let return_ty = if ex.z != NONE32 {
-        let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        parts.push(body_ty);
-        parts.push(state_ty);
-        ck.ctx.types.tuple(in parts)
+        ck.ctx.types.tuple2(body_ty, state_ty)
     } else {
         body_ty
     };
@@ -548,7 +549,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let generic = ck.gen(add(w(decl.generic_start), i));
         vars.set(generic.name, u32_at(in ck.targs, add(w(ex.b), i)));
     }
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut seen: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for c in 1..w(ex.n) {
         let clause = clause_at(in ck, add(w(ex.a), c));
         let body_ex = ck.ex(clause.body);
@@ -579,8 +580,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             continue;
         }
         let sig = ck.fsig(op);
-        let mut ts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut ts: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+        let mut passes: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
         for i in 0..w(sig.param_count) {
             let param = ck.param(add(w(sig.param_start), i));
             let ty = substitute(inout ck.ctx.types, param.ty, in vars);
@@ -595,12 +596,12 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         // handler's inferred effects, linear for a linear effect. Before
         // inference its row is unknown, so a clause that uses it skips at
         // the use.
-        let mut resume: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut resume = take_vector[u32](inout ck.work.ids);
         resume.push(substitute(inout ck.ctx.types, sig.result, in vars));
         let continuation = if resume_effects == NONE32 {
             ck.ctx.types.mk(TyKind::Fn, 0, HANDLER_CONTINUATION, in resume, r#out, 0, 0)
         } else {
-            let mut resume_passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut resume_passes: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
             resume_passes.push(P_SINK);
             if ex.z != NONE32 {
                 resume.push(state_ty);
@@ -609,7 +610,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             let effect_index = ck.ctx.world.effect_index(decl.name);
             let mut projected = false;
             if clause.pat_count != 0 {
-                let last = wrapping_sub(add(w(clause.pat_start), w(clause.pat_count)), 1);
+                let last = add(w(clause.pat_start), w(clause.pat_count)) -% 1;
                 let pat = u32_at(in ck.clause_pats, last);
                 if ck.pats.pat(pat).kind == P_BIND {
                     projected = projects_continuation(in ck, ck.patx(pat).name, body_ex);
@@ -629,7 +630,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             } else {
                 TyMode::Affine
             };
-            ck.ctx.types.mk_with(
+            let checked_result = ck.ctx.types.mk_with(
                 TyKind::Fn,
                 resume_mode,
                 HANDLER_CONTINUATION,
@@ -638,8 +639,11 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 r#out,
                 resume_effects,
                 0
-            )
+            );
+            return_vector[u8](inout ck.work.bytes, sink resume_passes);
+            checked_result
         };
+        return_vector[u32](inout ck.work.ids, sink resume);
         ts.push(continuation);
         passes.push(P_SINK);
         if w(clause.pat_count) != ts.len() {
@@ -691,6 +695,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         if holds_wide(in ck, r#out) {
             constrain_literals(inout ck, clause.body, r#out);
         }
+        return_vector[u32](inout ck.work.ids, sink ts);
+        return_vector[u8](inout ck.work.bytes, sink passes);
     }
     for i in 0..w(decl.op_count) {
         if region {
@@ -708,16 +714,18 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             fail(inout ck, "E0405 missing handler clause '$n'", w(short), 0, 0, ex.start, ex.end);
         }
     }
-    ck.handlers = wrapping_sub(ck.handlers, 1);
-    ck.no_return = wrapping_sub(ck.no_return, 1);
-    ck.barriers.truncate(wrapping_sub(ck.barriers.len(), 1));
+    ck.handlers = ck.handlers -% 1;
+    ck.no_return = ck.no_return -% 1;
+    ck.barriers.truncate(ck.barriers.len() -% 1);
     ck.loop_floor = floor;
     ck.floor_kind = floor_kind;
-    r#out
+    let checked_result = r#out;
+    return_vector[u32](inout ck.work.ids, sink seen);
+    checked_result
 }
 
 // Whether a clause pattern is irrefutable for `ty`.
-fn clause_pattern(inout ck: Ck, pat: u32, ty: u32) -> bool {
+fn clause_pattern(inout ck.{ctx.names, ctx.types, pats, ctx.world}: Ck, pat: u32, ty: u32) -> bool {
     irrefutable(inout ck.ctx.types, inout ck.ctx.names, in ck.ctx.world, inout ck.pats, pat, ty)
 }
 
@@ -729,7 +737,7 @@ fn bind_continuation(inout ck: Ck, pat: u32, ty: u32) {
         let extra = ck.patx(pat);
         ck.env.push(Bind {
             name: extra.name,
-            ty: ty,
+            ty,
             pass: P_SINK,
             pat: CONTINUATION,
             bound_bytes_view: false,
@@ -744,13 +752,13 @@ fn bind_continuation(inout ck: Ck, pat: u32, ty: u32) {
 // The operation's own name in an `Eff::op` symbol: the text after its last
 // path separator, or all of it when the symbol is already the bare name (as
 // the editor session's table may hold it).
-pub fn op_short_name(inout ck: Ck, full: u32) -> u32 {
+pub fn op_short_name(inout ck.{ctx.names}: Ck, full: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(full, inout text);
     let mut skip: u64 = 0;
     for i in 1..text.len() {
-        if u8_at(in text, i) == PATH_COLON && u8_at(in text, wrapping_sub(i, 1)) == PATH_COLON {
-            skip = wrapping_add(i, 1);
+        if u8_at(in text, i) == PATH_COLON && u8_at(in text, i -% 1) == PATH_COLON {
+            skip = i +% 1;
         }
     }
     let mut short = ChunkSeq::new[u8]();
@@ -774,14 +782,14 @@ pub fn rows_differ(in ck: Ck) -> bool {
 }
 
 // `H start end type` per handler whose effects are known.
-pub fn write_rows(inout ck: Ck) {
+pub fn write_rows(inout ck.{r#out, ctx.names, ctx.types, next_spans, next_types}: Ck) {
     for i in 0..ck.next_types.len() {
         let ty = u32_at(in ck.next_types, i);
         if ty != NONE32 {
             put(inout ck.r#out, "H ");
-            put_u64(inout ck.r#out, u64_at(in ck.next_spans, wrapping_mul(i, 2)));
+            put_u64(inout ck.r#out, u64_at(in ck.next_spans, i *% 2));
             ck.r#out.push(32);
-            put_u64(inout ck.r#out, u64_at(in ck.next_spans, inc(wrapping_mul(i, 2))));
+            put_u64(inout ck.r#out, u64_at(in ck.next_spans, inc(i *% 2)));
             ck.r#out.push(32);
             debug_type(in ck.ctx.types, in ck.ctx.names, ty, inout ck.r#out);
             ck.r#out.push(10);
@@ -794,8 +802,8 @@ pub fn write_rows(inout ck: Ck) {
 // NONE32 when they are unknown or the handler was not checked.
 pub fn handler_row(in ck: Ck, start: u64, end: u64) -> u32 {
     for i in 0..ck.next_types.len() {
-        if u64_at(in ck.next_spans, wrapping_mul(i, 2)) == start
-            && u64_at(in ck.next_spans, inc(wrapping_mul(i, 2))) == end
+        if u64_at(in ck.next_spans, i *% 2) == start
+            && u64_at(in ck.next_spans, inc(i *% 2)) == end
         {
             return u32_at(in ck.next_types, i);
         }

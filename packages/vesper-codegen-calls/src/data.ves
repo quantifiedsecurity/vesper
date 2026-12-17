@@ -209,11 +209,7 @@ impl Calls {
     // The function named `sym` as an index, or NONE32.
     pub fn function(in self, sym: u32) -> u32 {
         let stored = u32_at(in self.fn_by_name, w(sym));
-        if stored == 0 {
-            NONE32
-        } else {
-            wrapping_sub(stored, 1)
-        }
+        if stored == 0 { NONE32 } else { stored -% 1 }
     }
 
     pub fn param(in self, i: u64) -> ParamInfo {
@@ -249,7 +245,7 @@ impl Calls {
 
     // The vtable slot a stub is called through; only for a stub.
     pub fn stub_slot(in self, sym: u32) -> u64 {
-        wrapping_sub(widen_u64(u32_at(in self.stubs, w(sym))), 1)
+        widen_u64(u32_at(in self.stubs, w(sym))) -% 1
     }
 
     pub fn uses_caller_slot_name(in self, sym: u32) -> bool {
@@ -264,7 +260,7 @@ impl Calls {
     }
 
     pub fn method(in self, i: u64) -> VarsRow {
-        vars_row(in self.methods, i)
+        vars_row(in self.methods.as_slice(), i)
     }
 
     // The `dyn` parameters of function `sym` (`dyn_objects.params[sym]`), or
@@ -274,7 +270,7 @@ impl Calls {
         if stored == 0 {
             return VarsRow { s0: 0, s1: 0, name: sym, pair_start: 0, pair_count: 0 };
         }
-        vars_row(in self.dyn_params, w(wrapping_sub(stored, 1)))
+        vars_row(in self.dyn_params.as_slice(), w(stored -% 1))
     }
 
     // `world.calls.get(&(s0, s1))`, or a row with no pairs.
@@ -285,19 +281,19 @@ impl Calls {
             if lo >= hi {
                 break;
             }
-            let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
-            let row = vars_row(in self.calls, mid);
+            let mid = lo +% ((hi -% lo) / 2);
+            let row = vars_row(in self.calls.as_slice(), mid);
             if row.s0 < s0 || (row.s0 == s0 && row.s1 < s1) {
                 lo = inc(mid);
             } else {
                 hi = mid;
             }
         }
-        let row = vars_row(in self.calls, lo);
+        let row = vars_row(in self.calls.as_slice(), lo);
         if lo < self.calls.len() && row.s0 == s0 && row.s1 == s1 {
             row
         } else {
-            VarsRow { s0: s0, s1: s1, name: 0, pair_start: 0, pair_count: 0 }
+            VarsRow { s0, s1, name: 0, pair_start: 0, pair_count: 0 }
         }
     }
 
@@ -316,7 +312,7 @@ impl Calls {
     }
 }
 
-fn vars_row(in rows: ChunkSeq[VarsRow], i: u64) -> VarsRow {
+fn vars_row(in rows: Slice[VarsRow], i: u64) -> VarsRow {
     match rows.try_get(i) {
         Option::Some(row) => row,
         Option::None => VarsRow { s0: 0, s1: 0, name: 0, pair_start: 0, pair_count: 0 },
@@ -336,7 +332,7 @@ fn read_pairs(
     inout pos: u64,
     in bytes: Slice[u8],
     in ctx: Ctx,
-    inout calls: Calls,
+    inout calls.{pair_keys, pair_tys}: Calls,
     count: u64
 ) -> u32 {
     let start = n32(calls.pair_keys.len());
@@ -396,7 +392,12 @@ pub fn empty_calls() -> Calls {
     }
 }
 
-fn read_effect_decls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx, inout calls: Calls) {
+fn read_effect_decls_at(
+    inout pos: u64,
+    in bytes: Slice[u8],
+    in ctx: Ctx,
+    inout calls.{effect_decls, effect_ops, effect_params}: Calls
+) {
     let eff_count = next_word(inout pos, in bytes);
     for ei in 0..eff_count {
         let name = sym(in ctx, next_word(inout pos, in bytes));
@@ -413,22 +414,22 @@ fn read_effect_decls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx, inout 
                 let param_name = sym(in ctx, next_word(inout pos, in bytes));
                 let pass = wrapping_u8(next_word(inout pos, in bytes));
                 let param_ty = ty(in ctx, next_word(inout pos, in bytes));
-                calls.effect_params.push(ParamInfo { name: param_name, pass: pass, ty: param_ty });
+                calls.effect_params.push(ParamInfo { name: param_name, pass, ty: param_ty });
             }
             let result = ty(in ctx, next_word(inout pos, in bytes));
             calls.effect_ops.push(EffectOpInfo {
                 name: op_name,
                 generics: op_generics,
-                param_start: param_start,
+                param_start,
                 param_count: n32(param_count),
-                result: result,
+                result,
             });
         }
         calls.effect_decls.push(EffectDeclInfo {
-            name: name,
-            linear: linear,
-            generics: generics,
-            op_start: op_start,
+            name,
+            linear,
+            generics,
+            op_start,
             op_count: n32(op_count),
         });
     }
@@ -465,29 +466,25 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
             let param_name = sym(in ctx, next_word(inout pos, in bytes));
             let pass = wrapping_u8(next_word(inout pos, in bytes));
             let param_ty = ty(in ctx, next_word(inout pos, in bytes));
-            calls.params.push(ParamInfo { name: param_name, pass: pass, ty: param_ty });
+            calls.params.push(ParamInfo { name: param_name, pass, ty: param_ty });
         }
         let result = ty(in ctx, next_word(inout pos, in bytes));
         let row_ty = ty(in ctx, next_word(inout pos, in bytes));
         let row = ctx.types.node(row_ty).r2;
         let body = next_word(inout pos, in bytes);
-        let root = if body == 0 {
-            NONE32
-        } else {
-            n32(wrapping_sub(body, 1))
-        };
+        let root = if body == 0 { NONE32 } else { n32(body -% 1) };
         set_by_symbol(inout calls.fn_by_name, name, inc32(n32(calls.fns.len())));
         calls.fns.push(FnInfo {
-            name: name,
-            fip: fip,
-            s0: s0,
-            s1: s1,
-            generic_start: generic_start,
+            name,
+            fip,
+            s0,
+            s1,
+            generic_start,
             generic_count: n32(generic_count),
-            param_start: param_start,
+            param_start,
             param_count: n32(param_count),
-            result: result,
-            row: row,
+            result,
+            row,
             body: root
         });
     }
@@ -500,18 +497,11 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
         let expr_sym = if sym_word == 0 {
             0
         } else {
-            sym(in ctx, wrapping_sub(sym_word, 1))
+            sym(in ctx, sym_word -% 1)
         };
         let children = n32(next_word(inout pos, in bytes));
         let size = n32(next_word(inout pos, in bytes));
-        calls.exprs.push(ExprNode {
-            kind: kind,
-            s0: s0,
-            s1: s1,
-            sym: expr_sym,
-            children: children,
-            size: size
-        });
+        calls.exprs.push(ExprNode { kind, s0, s1, sym: expr_sym, children, size });
     }
     let call_count = next_word(inout pos, in bytes);
     for i in 0..call_count {
@@ -519,13 +509,7 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
         let s1 = next_word(inout pos, in bytes);
         let pair_count = next_word(inout pos, in bytes);
         let pair_start = read_pairs(inout pos, in bytes, in ctx, inout calls, pair_count);
-        calls.calls.push(VarsRow {
-            s0: s0,
-            s1: s1,
-            name: 0,
-            pair_start: pair_start,
-            pair_count: n32(pair_count)
-        });
+        calls.calls.push(VarsRow { s0, s1, name: 0, pair_start, pair_count: n32(pair_count) });
     }
     let dyn_count = next_word(inout pos, in bytes);
     for i in 0..dyn_count {
@@ -537,7 +521,7 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
             s0: 0,
             s1: 0,
             name: func_sym,
-            pair_start: pair_start,
+            pair_start,
             pair_count: n32(pair_count)
         });
     }
@@ -556,16 +540,13 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
                 s0: 0,
                 s1: 0,
                 name: method,
-                pair_start: pair_start,
+                pair_start,
                 pair_count: n32(pair_count)
             });
         }
-        calls.vtables.push(VTableRow {
-            object: object,
-            self_ty: self_ty,
-            method_start: method_start,
-            method_count: n32(method_count)
-        });
+        calls
+            .vtables
+            .push(VTableRow { object, self_ty, method_start, method_count: n32(method_count) });
     }
     read_names_into(inout pos, in bytes, in ctx, inout calls.caller_slot_fns);
     let task_count = next_word(inout pos, in bytes);
@@ -573,7 +554,7 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
         let entry = sym(in ctx, next_word(inout pos, in bytes));
         let flags = next_word(inout pos, in bytes);
         calls.tasks.push(Task {
-            entry: entry,
+            entry,
             optimize: (flags & TASK_OPTIMIZE) != 0,
             trace_host: (flags & TASK_TRACE_HOST) != 0,
             library: (flags & TASK_LIBRARY) != 0,
@@ -599,7 +580,7 @@ fn row_types(in t: Types) -> ChunkSeq[u32] {
     let mut by_row = zero_slots(t.rows.len());
     let mut id = t.nodes.len();
     while id != 0 {
-        id = wrapping_sub(id, 1);
+        id = id -% 1;
         let node = t.node(n32(id));
         if node.kind == TyKind::Row {
             let _ = by_row.try_set(w(node.r2), n32(id));
@@ -626,7 +607,7 @@ fn row_type_of(in t: Types, in by_row: ChunkSeq[u32], row: u32) -> u64 {
 fn put_pairs(in calls: Calls, start: u32, count: u32, inout o: ChunkSeq[u64]) {
     o.push(widen_u64(count));
     for i in 0..widen_u64(count) {
-        let at = wrapping_add(widen_u64(start), i);
+        let at = widen_u64(start) +% i;
         o.push(widen_u64(u32_at(in calls.pair_keys, at)));
         o.push(widen_u64(u32_at(in calls.pair_tys, at)));
     }
@@ -660,7 +641,7 @@ fn put_stub_set(in table: ChunkSeq[u32], inout o: ChunkSeq[u64]) {
         let kept = u32_at(in table, s);
         if kept != 0 {
             o.push(s);
-            o.push(wrapping_sub(widen_u64(kept), 1));
+            o.push(widen_u64(kept) -% 1);
         }
     }
 }
@@ -681,14 +662,14 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
     if calls.view_spans_known {
         world_flags = world_flags | WORLD_VIEW_SPANS;
     }
-    if calls.effect_decls.len() != 0 {
+    if !calls.effect_decls.is_empty() {
         world_flags = world_flags | WORLD_EFFECT_DECLS;
     }
     o.push(world_flags);
     if calls.view_spans_known {
         put_view_spans(inout o, in calls.view_spans);
     }
-    if calls.effect_decls.len() != 0 {
+    if !calls.effect_decls.is_empty() {
         o.push(calls.effect_decls.len());
         for ei in 0..calls.effect_decls.len() {
             let ef = match calls.effect_decls.try_get(ei) {
@@ -700,7 +681,7 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
             o.push(widen_u64(ef.generics));
             o.push(widen_u64(ef.op_count));
             for oi in 0..widen_u64(ef.op_count) {
-                let op = match calls.effect_ops.try_get(wrapping_add(widen_u64(ef.op_start), oi)) {
+                let op = match calls.effect_ops.try_get(widen_u64(ef.op_start) +% oi) {
                     Option::Some(op) => op,
                     Option::None => break,
                 };
@@ -708,10 +689,7 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
                 o.push(widen_u64(op.generics));
                 o.push(widen_u64(op.param_count));
                 for pi in 0..widen_u64(op.param_count) {
-                    let pm = match calls
-                        .effect_params
-                        .try_get(wrapping_add(widen_u64(op.param_start), pi))
-                    {
+                    let pm = match calls.effect_params.try_get(widen_u64(op.param_start) +% pi) {
                         Option::Some(pm) => pm,
                         Option::None => ParamInfo { name: 0, pass: 0, ty: 0 },
                     };
@@ -736,14 +714,11 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
         o.push(f.s1);
         o.push(widen_u64(f.generic_count));
         for j in 0..widen_u64(f.generic_count) {
-            o.push(widen_u64(u32_at(
-                in calls.generics,
-                wrapping_add(widen_u64(f.generic_start), j)
-            )));
+            o.push(widen_u64(u32_at(in calls.generics, widen_u64(f.generic_start) +% j)));
         }
         o.push(widen_u64(f.param_count));
         for j in 0..widen_u64(f.param_count) {
-            let p = match calls.params.try_get(wrapping_add(widen_u64(f.param_start), j)) {
+            let p = match calls.params.try_get(widen_u64(f.param_start) +% j) {
                 Option::Some(p) => p,
                 Option::None => ParamInfo { name: 0, pass: 0, ty: 0 },
             };
@@ -804,7 +779,7 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
         o.push(widen_u64(v.self_ty));
         o.push(widen_u64(v.method_count));
         for j in 0..widen_u64(v.method_count) {
-            let m = match calls.methods.try_get(wrapping_add(widen_u64(v.method_start), j)) {
+            let m = match calls.methods.try_get(widen_u64(v.method_start) +% j) {
                 Option::Some(m) => m,
                 Option::None => break,
             };
@@ -837,6 +812,24 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
     }
 }
 
+// Retain only the current section in word form as the encoded bytes grow.
+struct EncodedSections {
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+impl EncodedSections {
+    fn flush(inout self) {
+        let start = self.bytes.len();
+        self.bytes.resize(start +% (self.words.len() *% WORD_BYTES), 0);
+        for i in 0..self.words.len() {
+            let word = u64_at(in self.words.as_slice(), i);
+            let _ = self.bytes.try_write_u64_le(start +% (i *% WORD_BYTES), word);
+        }
+        self.words.clear();
+    }
+}
+
 // A calls input read and written back: the context, the program and the
 // calls section as this package's writers spell them (#2659's check that
 // a Stage 2-written input reads as the Rust-encoded one did).
@@ -845,20 +838,20 @@ pub fn calls_input_round_trip(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let c = read_ctx(inout r, in bytes);
     let p = read_program(inout r, in bytes, in c);
     let calls = read_calls(inout r, in bytes, in c);
-    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_names(inout o, in c.names);
-    put_types(inout o, in c.types);
-    put_world(in c.world, inout o);
-    put_program_section(in p, inout o);
-    put_calls(in calls, in c.types, inout o);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.resize(wrapping_mul(o.len(), WORD_BYTES), 0);
-    for i in 0..o.len() {
-        let ok = r#out.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in o, i));
-    }
-    r#out
+    let mut encoded = EncodedSections { words: ChunkSeq::new[u64](), bytes: ChunkSeq::new[u8]() };
+    put_names(inout encoded.words, in c.names);
+    encoded.flush();
+    put_types(inout encoded.words, in c.types);
+    encoded.flush();
+    put_world(in c.world, inout encoded.words);
+    encoded.flush();
+    put_program_section(in p, inout encoded.words);
+    encoded.flush();
+    put_calls(in calls, in c.types, inout encoded.words);
+    encoded.flush();
+    encoded.bytes
 }
 
-fn u64_at(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn u64_at(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }

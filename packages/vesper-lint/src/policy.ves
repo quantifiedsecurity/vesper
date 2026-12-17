@@ -198,14 +198,14 @@ copy struct Budget {
     value_bytes: u64
 }
 
-fn charge(inout b: Budget, n: u64) eff [Fail[LintFail]] {
+fn charge(inout b.{work, lim.work}: Budget, n: u64) eff [Fail[LintFail]] {
     b.work = cadd(b.work, n, P_WORK_OVERFLOW);
     if b.work > b.lim.work {
         fail(P_WORK_LIMIT);
     }
 }
 
-fn text(inout b: Budget, n: u64) eff [Fail[LintFail]] {
+fn text(inout b.{lim.work, value_bytes, work, lim.bytes}: Budget, n: u64) eff [Fail[LintFail]] {
     b.value_bytes = cadd(b.value_bytes, n, P_BYTE_OVERFLOW);
     if b.value_bytes > b.lim.bytes {
         fail(P_DECODED_LIMIT);
@@ -264,11 +264,11 @@ fn atom_stop(c: u64) -> bool {
 fn string_end(in s: Slice[u8], start: u64) -> u64 eff [Fail[LintFail]] {
     let n = s.len();
     let delim = at(in s, start);
-    let multiline = wrapping_add(start, ML_DELIM) <= n
+    let multiline = (start +% ML_DELIM) <= n
         && at(in s, inc(start)) == delim
-        && at(in s, wrapping_add(start, 2)) == delim;
+        && at(in s, start +% 2) == delim;
     let mut i = if multiline {
-        wrapping_add(start, ML_DELIM)
+        start +% ML_DELIM
     } else {
         inc(start)
     };
@@ -292,7 +292,7 @@ fn string_end(in s: Slice[u8], start: u64) -> u64 eff [Fail[LintFail]] {
                 }
                 end = inc(end);
             }
-            let run = wrapping_sub(end, i);
+            let run = end -% i;
             if run >= ML_DELIM {
                 if run > MAX_QUOTE_RUN {
                     fail(P_QUOTE_RUN);
@@ -308,7 +308,11 @@ fn string_end(in s: Slice[u8], start: u64) -> u64 eff [Fail[LintFail]] {
     0
 }
 
-fn lexical(in s: Slice[u8], inout b: Budget, inout r#out: ChunkSeq[u8]) eff [Fail[LintFail]] {
+fn lexical(
+    in s: Slice[u8],
+    inout b.{lim.work, work, lim.bytes, lim.nodes, lim.tokens}: Budget,
+    inout r#out: ChunkSeq[u8]
+) eff [Fail[LintFail]] {
     let n = s.len();
     if n > b.lim.bytes {
         fail(P_INPUT_BYTES);
@@ -397,7 +401,7 @@ copy struct Frame {
     value_depth: u64
 }
 
-fn tok(in t: ChunkSeq[u8], i: u64) -> u8 {
+fn tok(in t: Slice[u8], i: u64) -> u8 {
     match t.try_get(i) {
         Option::Some(k) => k,
         // No token: not a kind any rule matches.
@@ -413,36 +417,32 @@ fn check_depth(depth: u64, in b: Budget) eff [Fail[LintFail]] {
 
 // `header`: the index after the header and its depth.
 fn header(in t: ChunkSeq[u8], start: u64, inout b: Budget) -> (u64, u64) eff [Fail[LintFail]] {
-    let array = tok(in t, inc(start)) == T_LEFT_ARRAY;
-    let mut i = if array {
-        wrapping_add(start, 2)
-    } else {
-        inc(start)
-    };
+    let array = tok(in t.as_slice(), inc(start)) == T_LEFT_ARRAY;
+    let mut i = if array { start +% 2 } else { inc(start) };
     let mut parts: u64 = 0;
     let mut expect = true;
     loop {
         if i >= t.len() {
             break;
         }
-        let k = tok(in t, i);
+        let k = tok(in t.as_slice(), i);
         charge(inout b, 1);
         if (k == T_ATOM || k == T_STRING) && expect {
             parts = inc(parts);
             expect = false;
-            check_depth(wrapping_mul(parts, DEPTH_PER_PART), in b);
+            check_depth(parts *% DEPTH_PER_PART, in b);
         } else if k == T_DOT && !expect {
             expect = true;
         } else {
             if k == T_RIGHT_ARRAY && !expect {
                 if array {
-                    if tok(in t, inc(i)) != T_RIGHT_ARRAY {
+                    if tok(in t.as_slice(), inc(i)) != T_RIGHT_ARRAY {
                         fail(P_AOT_HEADER);
                     }
                     charge(inout b, 1);
                     i = inc(i);
                 }
-                return (inc(i), wrapping_mul(parts, DEPTH_PER_PART));
+                return (inc(i), parts *% DEPTH_PER_PART);
             }
             fail(P_HEADER);
         }
@@ -453,19 +453,11 @@ fn header(in t: ChunkSeq[u8], start: u64, inout b: Budget) -> (u64, u64) eff [Fa
 }
 
 fn new_frame(kind: u8, depth: u64) -> Frame {
-    Frame {
-        kind: kind,
-        depth: depth,
-        key: 0,
-        expect_key: true,
-        value: kind == C_ARRAY,
-        value_depth: depth
-    }
+    Frame { kind, depth, key: 0, expect_key: true, value: kind == C_ARRAY, value_depth: depth }
 }
 
 // `preflight`: the number of tokens.
-fn preflight(in s: Slice[u8], inout b: Budget) -> u64 eff [Fail[LintFail]] {
-    let mut t = ChunkSeq::new[u8]();
+fn preflight(in s: Slice[u8], inout b: Budget, inout t: ChunkSeq[u8]) -> u64 eff [Fail[LintFail]] {
     lexical(in s, inout b, inout t);
     let n = t.len();
     let mut root = new_frame(C_TABLE, 0);
@@ -477,9 +469,9 @@ fn preflight(in s: Slice[u8], inout b: Budget) -> u64 eff [Fail[LintFail]] {
             break;
         }
         charge(inout b, 1);
-        let kind = tok(in t, i);
+        let kind = tok(in t.as_slice(), i);
         if kind == T_NEWLINE {
-            if stack.len() == 0 {
+            if stack.is_empty() {
                 root.key = 0;
                 root.expect_key = true;
                 root.value = false;
@@ -488,7 +480,7 @@ fn preflight(in s: Slice[u8], inout b: Budget) -> u64 eff [Fail[LintFail]] {
             i = inc(i);
             continue;
         }
-        if line_start && stack.len() == 0 && kind == T_LEFT_ARRAY && !root.value && root.key == 0 {
+        if line_start && stack.is_empty() && kind == T_LEFT_ARRAY && !root.value && root.key == 0 {
             let (next, depth) = header(in t, i, inout b);
             i = next;
             root.depth = depth;
@@ -496,8 +488,8 @@ fn preflight(in s: Slice[u8], inout b: Budget) -> u64 eff [Fail[LintFail]] {
             continue;
         }
         line_start = false;
-        let nested = stack.len() != 0;
-        let top = wrapping_sub(stack.len(), 1);
+        let nested = !stack.is_empty();
+        let top = stack.len() -% 1;
         let mut frame = if nested {
             match stack.try_get(top) {
                 Option::Some(f) => f,
@@ -510,19 +502,12 @@ fn preflight(in s: Slice[u8], inout b: Budget) -> u64 eff [Fail[LintFail]] {
             if (kind == T_ATOM || kind == T_STRING) && frame.expect_key {
                 frame.key = inc(frame.key);
                 frame.expect_key = false;
-                check_depth(
-                    wrapping_add(frame.depth, wrapping_mul(frame.key, DEPTH_PER_PART)),
-                    in b
-                );
+                check_depth(frame.depth +% (frame.key *% DEPTH_PER_PART), in b);
             } else if kind == T_DOT && !frame.expect_key {
                 frame.expect_key = true;
             } else if kind == T_EQ && !frame.expect_key {
                 frame.value = true;
-                frame
-                    .value_depth = wrapping_add(
-                        frame.depth,
-                        wrapping_mul(frame.key, DEPTH_PER_PART)
-                    );
+                frame.value_depth = frame.depth +% (frame.key *% DEPTH_PER_PART);
             } else {
                 if kind == T_RIGHT_TABLE && frame.kind == C_TABLE && frame.key == 0 && nested {
                     stack.truncate(top);
@@ -575,7 +560,7 @@ fn preflight(in s: Slice[u8], inout b: Budget) -> u64 eff [Fail[LintFail]] {
         }
         i = inc(i);
     }
-    if stack.len() != 0 {
+    if !stack.is_empty() {
         fail(P_UNCLOSED);
     }
     n
@@ -634,6 +619,10 @@ struct Toml {
     text: ChunkSeq[u8],
     // The parsed key path: (start, len, hash) per part.
     path: ChunkSeq[u64],
+    // Nested inline tables retain the outer key paths until their values finish.
+    saved_paths: ChunkSeq[u64],
+    saved_values: ChunkSeq[u32],
+    digits: ChunkSeq[u8],
     current: u32,
     pos: u64
 }
@@ -657,24 +646,17 @@ fn ent(in t: Toml, id: u32) -> TEnt {
     }
 }
 
-fn set_node(inout t: Toml, id: u32, n: TNode) {
+fn set_node(inout t.{nodes}: Toml, id: u32, n: TNode) {
     t.nodes.try_set(widen_u64(id), n);
 }
 
-fn new_node(inout t: Toml, kind: u8, implicit: bool, dotted: bool) -> u32 {
+fn new_node(inout t.{nodes}: Toml, kind: u8, implicit: bool, dotted: bool) -> u32 {
     let id = wrapping_u32(t.nodes.len());
-    t.nodes.push(TNode {
-        kind: kind,
-        implicit: implicit,
-        dotted: dotted,
-        first: NONE,
-        last: NONE,
-        count: 0
-    });
+    t.nodes.push(TNode { kind, implicit, dotted, first: NONE, last: NONE, count: 0 });
     id
 }
 
-fn scalar(inout t: Toml, kind: u8) -> u32 {
+fn scalar(inout t.{nodes}: Toml, kind: u8) -> u32 {
     new_node(inout t, kind, false, false)
 }
 
@@ -685,8 +667,8 @@ fn append(inout t: Toml, c: u32, kstart: u64, klen: u64, hash: u64, child: u32) 
     t.ents.push(TEnt {
         kstart: wrapping_u32(kstart),
         klen: wrapping_u32(klen),
-        hash: hash,
-        child: child,
+        hash,
+        child,
         next: NONE
     });
     let mut n = node(in t, c);
@@ -698,7 +680,7 @@ fn append(inout t: Toml, c: u32, kstart: u64, klen: u64, hash: u64, child: u32) 
         t.ents.try_set(widen_u64(n.last), l);
     }
     n.last = e;
-    n.count = wrapping_add(n.count, 1);
+    n.count = n.count +% 1;
     set_node(inout t, c, n);
 }
 
@@ -707,9 +689,7 @@ fn key_eq(in t: Toml, a: u64, alen: u64, b: u64, blen: u64) -> bool {
         return false;
     }
     for i in 0..alen {
-        if at(in t.text.as_slice(), wrapping_add(a, i))
-            != at(in t.text.as_slice(), wrapping_add(b, i))
-        {
+        if at(in t.text.as_slice(), a +% i) != at(in t.text.as_slice(), b +% i) {
             return false;
         }
     }
@@ -758,7 +738,7 @@ fn unlink(inout t: Toml, c: u32, e: u32) {
     if n.last == e {
         n.last = prev;
     }
-    n.count = wrapping_sub(n.count, 1);
+    n.count = n.count -% 1;
     set_node(inout t, c, n);
     let mut x = ent(in t, e);
     x.next = NONE;
@@ -768,7 +748,7 @@ fn unlink(inout t: Toml, c: u32, e: u32) {
 fn fnv(in t: Toml, start: u64, len: u64) -> u64 {
     let mut h: u64 = FNV_OFFSET;
     for i in 0..len {
-        h = wrapping_mul(h ^ at(in t.text.as_slice(), wrapping_add(start, i)), FNV_PRIME);
+        h = (h ^ at(in t.text.as_slice(), start +% i)) *% FNV_PRIME;
     }
     h
 }
@@ -778,10 +758,10 @@ fn cur(in s: Slice[u8], in t: Toml) -> u64 {
 }
 
 fn peek_at(in s: Slice[u8], in t: Toml, k: u64) -> u64 {
-    at(in s, wrapping_add(t.pos, k))
+    at(in s, t.pos +% k)
 }
 
-fn bump(inout t: Toml) {
+fn bump(inout t.{pos}: Toml) {
     t.pos = inc(t.pos);
 }
 
@@ -797,11 +777,11 @@ fn is_hex(c: u64) -> bool {
 
 fn hex_val(c: u64) -> u64 {
     if is_digit(c) {
-        wrapping_sub(c, Ascii::Zero)
+        c -% Ascii::Zero
     } else if c >= Ascii::LowerA {
-        wrapping_sub(c, Ascii::LowerHexBase)
+        c -% Ascii::LowerHexBase
     } else {
-        wrapping_sub(c, Ascii::UpperHexBase)
+        c -% Ascii::UpperHexBase
     }
 }
 
@@ -821,7 +801,7 @@ fn newline(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
     if c == Ascii::Lf {
         bump(inout t);
     } else if c == Ascii::Cr && peek_at(in s, in t, 1) == Ascii::Lf {
-        t.pos = wrapping_add(t.pos, 2);
+        t.pos = t.pos +% 2;
     } else {
         terr();
     }
@@ -875,7 +855,7 @@ fn ws_comment_newline(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
 }
 
 // Appends the UTF-8 encoding of scalar `v` to the decoded text.
-fn push_char(inout t: Toml, v: u64) {
+fn push_char(inout t.{text}: Toml, v: u64) {
     if v < 128 {
         t.text.push(wrapping_u8(v));
     } else if v < 2048 {
@@ -919,7 +899,7 @@ fn escape(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
             if !is_hex(d) {
                 terr();
             }
-            v = wrapping_add(wrapping_mul(v, 16), hex_val(d));
+            v = (v *% 16) +% hex_val(d);
             bump(inout t);
         }
         if v > 1114111 || (v >= 55296 && v <= 57343) {
@@ -1008,7 +988,7 @@ fn ml_quotes(in s: Slice[u8], inout t: Toml, q: u64) -> bool {
     }
     // `opt(mlb_quotes(DELIM))` then the delimiter: the quotes past the
     // first five stay in the input.
-    for i in 0..wrapping_sub(run, ML_DELIM) {
+    for i in 0..(run -% ML_DELIM) {
         t.text.push(wrapping_u8(q));
     }
     true
@@ -1114,7 +1094,7 @@ fn simple_key(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
             terr();
         }
     }
-    let len = wrapping_sub(t.text.len(), start);
+    let len = t.text.len() -% start;
     t.path.push(start);
     t.path.push(len);
     t.path.push(fnv(in t, start, len));
@@ -1140,11 +1120,11 @@ fn path_parts(in t: Toml) -> u64 {
 }
 
 fn part(in t: Toml, i: u64) -> (u64, u64, u64) {
-    let j = wrapping_mul(i, PART_WORDS);
+    let j = i *% PART_WORDS;
     (
         word(in t.path.as_slice(), j),
         word(in t.path.as_slice(), inc(j)),
-        word(in t.path.as_slice(), wrapping_add(j, 2))
+        word(in t.path.as_slice(), j +% 2)
     )
 }
 
@@ -1189,7 +1169,7 @@ fn descend(
 // path into `table`.
 fn insert_keyval(inout t: Toml, table: u32, value: u32, inline: bool) eff [Fail[LintFail]] {
     let n = path_parts(in t);
-    let parent = wrapping_sub(n, 1);
+    let parent = n -% 1;
     let target = descend(inout t, table, parent, true, inline);
     if node(in t, target).dotted == (parent == 0) {
         terr();
@@ -1226,9 +1206,9 @@ fn digits(in s: Slice[u8], inout t: Toml, n: u64, inout v: u64) -> bool {
         if !is_digit(d) {
             return false;
         }
-        x = wrapping_add(wrapping_mul(x, 10), wrapping_sub(d, Ascii::Zero));
+        x = (x *% 10) +% (d -% Ascii::Zero);
     }
-    t.pos = wrapping_add(t.pos, n);
+    t.pos = t.pos +% n;
     v = x;
     true
 }
@@ -1335,22 +1315,16 @@ fn date_time(in s: Slice[u8], inout t: Toml) -> bool eff [Fail[LintFail]] {
 
 // Digits with single underscores between them (`_` must be followed by a
 // digit, a cut). The first must already be checked by the caller.
-fn digit_run(
-    in s: Slice[u8],
-    inout t: Toml,
-    hex: bool,
-    radix_max: u64,
-    inout r#out: ChunkSeq[u8]
-) eff [Fail[LintFail]] {
+fn digit_run(in s: Slice[u8], inout t: Toml, hex: bool, radix_max: u64) eff [Fail[LintFail]] {
     loop {
         let c = cur(in s, in t);
         let ok = if hex {
             is_hex(c)
         } else {
-            is_digit(c) && wrapping_sub(c, Ascii::Zero) <= radix_max
+            is_digit(c) && (c -% Ascii::Zero) <= radix_max
         };
         if ok {
-            r#out.push(wrapping_u8(c));
+            t.digits.push(wrapping_u8(c));
             bump(inout t);
         } else if c == Ascii::Underscore {
             bump(inout t);
@@ -1358,7 +1332,7 @@ fn digit_run(
             let dok = if hex {
                 is_hex(d)
             } else {
-                is_digit(d) && wrapping_sub(d, Ascii::Zero) <= radix_max
+                is_digit(d) && (d -% Ascii::Zero) <= radix_max
             };
             if !dok {
                 terr();
@@ -1371,13 +1345,8 @@ fn digit_run(
 
 // `dec_int`: false on a backtrack; the digits (sign excluded) go to `out`
 // and `neg` tells the sign.
-fn dec_int(
-    in s: Slice[u8],
-    inout t: Toml,
-    inout r#out: ChunkSeq[u8],
-    inout neg: bool
-) -> bool eff [Fail[LintFail]] {
-    r#out.clear();
+fn dec_int(in s: Slice[u8], inout t: Toml, inout neg: bool) -> bool eff [Fail[LintFail]] {
+    t.digits.clear();
     let c = cur(in s, in t);
     neg = false;
     if c == Ascii::Plus || c == Ascii::Minus {
@@ -1386,12 +1355,12 @@ fn dec_int(
     }
     let d = cur(in s, in t);
     if d >= Ascii::One && d <= Ascii::Nine {
-        r#out.push(wrapping_u8(d));
+        t.digits.push(wrapping_u8(d));
         bump(inout t);
-        digit_run(in s, inout t, false, 9, inout r#out);
+        digit_run(in s, inout t, false, 9);
         true
     } else if d == Ascii::Zero {
-        r#out.push(48);
+        t.digits.push(48);
         bump(inout t);
         true
     } else {
@@ -1400,14 +1369,14 @@ fn dec_int(
 }
 
 // `zero_prefixable_int`, a cut: at least one digit.
-fn zp_int(in s: Slice[u8], inout t: Toml, inout r#out: ChunkSeq[u8]) eff [Fail[LintFail]] {
+fn zp_int(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
     let d = cur(in s, in t);
     if !is_digit(d) {
         terr();
     }
-    r#out.push(wrapping_u8(d));
+    t.digits.push(wrapping_u8(d));
     bump(inout t);
-    digit_run(in s, inout t, false, 9, inout r#out);
+    digit_run(in s, inout t, false, 9);
 }
 
 // The smallest decimal that rounds to f64 infinity, 2^1024 - 2^970
@@ -1435,7 +1404,7 @@ fn overflows(in d: ChunkSeq[u8], exp: i64) -> bool {
     }
     // The value is 0.d[lead..] * 10^(exp - lead); the threshold is
     // 0.T * 10^309.
-    let e = wrapping_sub(exp, wrapping_i64(lead));
+    let e = exp -% wrapping_i64(lead);
     if e < 309 {
         return false;
     }
@@ -1446,8 +1415,8 @@ fn overflows(in d: ChunkSeq[u8], exp: i64) -> bool {
     let m = th.len();
     let mut i: u64 = 0;
     loop {
-        let a = if wrapping_add(lead, i) < n {
-            at(in d.as_slice(), wrapping_add(lead, i))
+        let a = if (lead +% i) < n {
+            at(in d.as_slice(), lead +% i)
         } else {
             48
         };
@@ -1455,7 +1424,7 @@ fn overflows(in d: ChunkSeq[u8], exp: i64) -> bool {
         if a != b {
             return a > b;
         }
-        if wrapping_add(lead, i) >= n && i >= m {
+        if (lead +% i) >= n && i >= m {
             return true;
         }
         i = inc(i);
@@ -1467,19 +1436,18 @@ fn overflows(in d: ChunkSeq[u8], exp: i64) -> bool {
 // `special_float`), false on a backtrack.
 fn float(in s: Slice[u8], inout t: Toml) -> bool eff [Fail[LintFail]] {
     let start = t.pos;
-    let mut ip = ChunkSeq::new[u8]();
+
     let mut neg = false;
-    if dec_int(in s, inout t, inout ip, inout neg) {
+    if dec_int(in s, inout t, inout neg) {
         let c = cur(in s, in t);
         if c == Ascii::LowerE || c == Ascii::UpperE || c == Ascii::Dot {
             // The significand's digits and the decimal exponent of the
             // point after the integer part.
-            let mut sig = ChunkSeq::new[u8]();
-            sig.extend(in ip.as_slice());
-            let point = ip.len();
+
+            let point = t.digits.len();
             if c == Ascii::Dot {
                 bump(inout t);
-                zp_int(in s, inout t, inout sig);
+                zp_int(in s, inout t);
             }
             let mut exp: i64 = 0;
             let e = cur(in s, in t);
@@ -1491,21 +1459,19 @@ fn float(in s: Slice[u8], inout t: Toml) -> bool eff [Fail[LintFail]] {
                     eneg = sc == Ascii::Minus;
                     bump(inout t);
                 }
-                let mut ed = ChunkSeq::new[u8]();
-                zp_int(in s, inout t, inout ed);
+                let exponent_at = t.digits.len();
+                zp_int(in s, inout t);
                 // Saturate: beyond a few thousand the result is decided.
                 let mut v: i64 = 0;
-                for i in 0..ed.len() {
+                for i in exponent_at..t.digits.len() {
                     if v < 100000 {
-                        v = wrapping_add(
-                            wrapping_mul(v, 10),
-                            wrapping_i64(wrapping_sub(at(in ed.as_slice(), i), 48))
-                        );
+                        v = (v *% 10) +% wrapping_i64(at(in t.digits.as_slice(), i) -% 48);
                     }
                 }
+                t.digits.truncate(exponent_at);
                 exp = if eneg { wrapping_neg_i64(v) } else { v };
             }
-            if !neg && overflows(in sig, wrapping_add(exp, wrapping_i64(point))) {
+            if !neg && overflows(in t.digits, exp +% wrapping_i64(point)) {
                 terr();
             }
             return true;
@@ -1523,7 +1489,7 @@ fn float(in s: Slice[u8], inout t: Toml) -> bool eff [Fail[LintFail]] {
     if (a == Ascii::LowerI && b == Ascii::LowerN && d == Ascii::LowerF)
         || (a == Ascii::LowerN && b == Ascii::LowerA && d == Ascii::LowerN)
     {
-        t.pos = wrapping_add(t.pos, 3);
+        t.pos = t.pos +% 3;
         return true;
     }
     false
@@ -1540,14 +1506,14 @@ fn fits(in d: ChunkSeq[u8], r: u64, max: u64) -> bool {
     } else {
         max / 2
     };
-    let rest = wrapping_sub(max, wrapping_mul(lim, r));
+    let rest = max -% (lim *% r);
     let mut v: u64 = 0;
     for i in 0..d.len() {
         let x = hex_val(at(in d.as_slice(), i));
         if v > lim || (v == lim && x > rest) {
             return false;
         }
-        v = wrapping_add(wrapping_mul(v, r), x);
+        v = (v *% r) +% x;
     }
     true
 }
@@ -1557,9 +1523,9 @@ fn integer(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
     let i64_max: u64 = 9223372036854775807;
     let c = cur(in s, in t);
     let p = peek_at(in s, in t, 1);
-    let mut ds = ChunkSeq::new[u8]();
+    t.digits.clear();
     if c == Ascii::Zero && (p == Ascii::LowerX || p == Ascii::LowerO || p == Ascii::LowerB) {
-        t.pos = wrapping_add(t.pos, 2);
+        t.pos = t.pos +% 2;
         let hex = p == Ascii::LowerX;
         let r: u64 = if p == Ascii::LowerX {
             16
@@ -1572,23 +1538,23 @@ fn integer(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
         let first = if hex {
             is_hex(d)
         } else {
-            is_digit(d) && wrapping_sub(d, Ascii::Zero) < r
+            is_digit(d) && (d -% Ascii::Zero) < r
         };
         if !first {
             terr();
         }
-        digit_run(in s, inout t, hex, wrapping_sub(r, 1), inout ds);
-        if !fits(in ds, r, i64_max) {
+        digit_run(in s, inout t, hex, r -% 1);
+        if !fits(in t.digits, r, i64_max) {
             terr();
         }
         return;
     }
     let mut neg = false;
-    if !dec_int(in s, inout t, inout ds, inout neg) {
+    if !dec_int(in s, inout t, inout neg) {
         terr();
     }
     let max = if neg { inc(i64_max) } else { i64_max };
-    if !fits(in ds, 10, max) {
+    if !fits(in t.digits, 10, max) {
         terr();
     }
 }
@@ -1609,7 +1575,7 @@ fn string_value(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     let start = t.text.len();
     let q = cur(in s, in t);
     if peek_at(in s, in t, 1) == q && peek_at(in s, in t, 2) == q {
-        t.pos = wrapping_add(t.pos, 3);
+        t.pos = t.pos +% 3;
         if q == Ascii::Quote {
             ml_basic_string(in s, inout t);
         } else {
@@ -1623,7 +1589,7 @@ fn string_value(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     let id = scalar(inout t, N_STRING);
     let mut n = node(in t, id);
     n.first = wrapping_u32(start);
-    n.count = wrapping_u32(wrapping_sub(t.text.len(), start));
+    n.count = wrapping_u32(t.text.len() -% start);
     set_node(inout t, id, n);
     id
 }
@@ -1700,8 +1666,8 @@ fn inline_table(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     }
     t.pos = save;
     // The key paths of the pairs, kept while their values parse.
-    let mut paths = ChunkSeq::new[u64]();
-    let mut values = ChunkSeq::new[u32]();
+    let path_base = t.saved_paths.len();
+    let value_base = t.saved_values.len();
     loop {
         key(in s, inout t);
         if cur(in s, in t) != Ascii::Equals {
@@ -1709,10 +1675,11 @@ fn inline_table(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
         }
         bump(inout t);
         skip_ws(in s, inout t);
-        paths.push(t.path.len());
-        paths.extend(in t.path.as_slice());
+        let path_len = t.path.len();
+        t.saved_paths.push(path_len);
+        t.saved_paths.extend(in t.path.as_slice());
         let v = value(in s, inout t);
-        values.push(v);
+        t.saved_values.push(v);
         skip_ws(in s, inout t);
         let c = cur(in s, in t);
         if c == Ascii::Comma {
@@ -1726,26 +1693,29 @@ fn inline_table(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
         }
     }
     // `table_from_pairs`.
-    let mut j: u64 = 0;
-    for k in 0..values.len() {
-        let n = word(in paths.as_slice(), j);
+    let mut j = path_base;
+    for k in value_base..t.saved_values.len() {
+        let n = word(in t.saved_paths.as_slice(), j);
         j = inc(j);
         t.path.clear();
         for i in 0..n {
-            t.path.push(word(in paths.as_slice(), j));
+            let part = word(in t.saved_paths.as_slice(), j);
+            t.path.push(part);
             j = inc(j);
         }
-        let v = u32_at(in values, k);
+        let v = u32_at(in t.saved_values, k);
         insert_keyval(inout t, id, v, true);
     }
+    t.saved_paths.truncate(path_base);
+    t.saved_values.truncate(value_base);
     id
 }
 
 // `[a.b]` (`on_std_header`): `path` holds the header's key.
 fn std_header(inout t: Toml, root: u32) eff [Fail[LintFail]] {
     let n = path_parts(in t);
-    let parent = descend(inout t, root, wrapping_sub(n, 1), false, false);
-    let (ks, kl, h) = part(in t, wrapping_sub(n, 1));
+    let parent = descend(inout t, root, n -% 1, false, false);
+    let (ks, kl, h) = part(in t, n -% 1);
     let e = lookup(in t, parent, ks, kl, h);
     if e == NONE {
         let table = new_node(inout t, N_TABLE, false, false);
@@ -1771,8 +1741,8 @@ fn std_header(inout t: Toml, root: u32) eff [Fail[LintFail]] {
 // `[[a.b]]` (`on_array_header`).
 fn array_header(inout t: Toml, root: u32) eff [Fail[LintFail]] {
     let n = path_parts(in t);
-    let parent = descend(inout t, root, wrapping_sub(n, 1), false, false);
-    let (ks, kl, h) = part(in t, wrapping_sub(n, 1));
+    let parent = descend(inout t, root, n -% 1, false, false);
+    let (ks, kl, h) = part(in t, n -% 1);
     let e = lookup(in t, parent, ks, kl, h);
     let aot = if e == NONE {
         let a = new_node(inout t, N_AOT, false, false);
@@ -1808,12 +1778,12 @@ fn parse_toml(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
             line_ending(in s, inout t);
         } else if c == Ascii::LBracket {
             if peek_at(in s, in t, 1) == Ascii::LBracket {
-                t.pos = wrapping_add(t.pos, 2);
+                t.pos = t.pos +% 2;
                 key(in s, inout t);
                 if cur(in s, in t) != Ascii::RBracket || peek_at(in s, in t, 1) != Ascii::RBracket {
                     terr();
                 }
-                t.pos = wrapping_add(t.pos, 2);
+                t.pos = t.pos +% 2;
                 line_trailing(in s, inout t);
                 array_header(inout t, root);
             } else {
@@ -1836,12 +1806,13 @@ fn parse_toml(in s: Slice[u8], inout t: Toml) eff [Fail[LintFail]] {
             bump(inout t);
             skip_ws(in s, inout t);
             // The value may hold inline tables, which use `path`.
-            let mut keep = ChunkSeq::new[u64]();
-            keep.extend(in t.path.as_slice());
+            let base = t.saved_paths.len();
+            t.saved_paths.extend(in t.path.as_slice());
             let v = value(in s, inout t);
             line_trailing(in s, inout t);
             t.path.clear();
-            t.path.extend(in keep.as_slice());
+            t.path.extend(in t.saved_paths[base..t.saved_paths.len()]);
+            t.saved_paths.truncate(base);
             let current = t.current;
             insert_keyval(inout t, current, v, false);
         }
@@ -1860,9 +1831,7 @@ fn marker_first(in t: Toml) -> bool {
             if widen_u64(e.klen) == m.len() {
                 let mut same = true;
                 for i in 0..m.len() {
-                    if at(in t.text.as_slice(), wrapping_add(widen_u64(e.kstart), i))
-                        != at(in m, i)
-                    {
+                    if at(in t.text.as_slice(), widen_u64(e.kstart) +% i) != at(in m, i) {
                         same = false;
                     }
                 }
@@ -1883,8 +1852,8 @@ fn key_lt(in t: Toml, a: u32, b: u32) -> bool {
     let yl = widen_u64(y.klen);
     let n = if xl < yl { xl } else { yl };
     for i in 0..n {
-        let p = at(in t.text.as_slice(), wrapping_add(widen_u64(x.kstart), i));
-        let q = at(in t.text.as_slice(), wrapping_add(widen_u64(y.kstart), i));
+        let p = at(in t.text.as_slice(), widen_u64(x.kstart) +% i);
+        let q = at(in t.text.as_slice(), widen_u64(y.kstart) +% i);
         if p != q {
             return p < q;
         }
@@ -1902,17 +1871,17 @@ fn sorted_entries(in t: Toml, c: u32, inout r#out: ChunkSeq[u32]) {
         }
         // Insertion into the sorted tail (keys are distinct).
         r#out.push(e);
-        let mut j = wrapping_sub(r#out.len(), 1);
+        let mut j = r#out.len() -% 1;
         loop {
             if j <= base {
                 break;
             }
-            let prev = u32_at(in r#out, wrapping_sub(j, 1));
+            let prev = u32_at(in r#out, j -% 1);
             if !key_lt(in t, e, prev) {
                 break;
             }
             r#out.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         r#out.try_set(j, e);
         e = ent(in t, e).next;
@@ -1924,21 +1893,30 @@ fn is_table(k: u8) -> bool {
 }
 
 // `validate_value` over the tree from the root.
-fn validate_tree(in t: Toml, inout b: Budget) eff [Fail[LintFail]] {
+struct PolicyScratch {
+    stack: ChunkSeq[u64],
+    order: ChunkSeq[u32]
+}
+
+fn validate_tree(
+    in t: Toml,
+    inout scratch: PolicyScratch,
+    inout b.{lim.bytes, lim.work, nodes, value_bytes, work, lim.depth, lim.nodes}: Budget
+) eff [Fail[LintFail]] {
     // Pending (node, depth) pairs.
-    let mut stack = ChunkSeq::new[u64]();
-    stack.push(0);
-    stack.push(0);
+
+    scratch.stack.push(0);
+    scratch.stack.push(0);
     let mut enqueued: u64 = 1;
-    let mut order = ChunkSeq::new[u32]();
+
     loop {
-        let n = stack.len();
+        let n = scratch.stack.len();
         if n == 0 {
             break;
         }
-        let depth = word(in stack.as_slice(), wrapping_sub(n, 1));
-        let id = wrapping_u32(word(in stack.as_slice(), wrapping_sub(n, 2)));
-        stack.truncate(wrapping_sub(n, 2));
+        let depth = word(in scratch.stack.as_slice(), n -% 1);
+        let id = wrapping_u32(word(in scratch.stack.as_slice(), n -% 2));
+        scratch.stack.truncate(n -% 2);
         charge(inout b, 1);
         b.nodes = inc(b.nodes);
         if depth > b.lim.depth || b.nodes > b.lim.nodes {
@@ -1961,16 +1939,16 @@ fn validate_tree(in t: Toml, inout b: Budget) eff [Fail[LintFail]] {
             }
             charge(inout b, len);
             if is_table(x.kind) {
-                order.clear();
-                sorted_entries(in t, id, inout order);
-                for i in 0..order.len() {
-                    let e = ent(in t, u32_at(in order, i));
+                scratch.order.clear();
+                sorted_entries(in t, id, inout scratch.order);
+                for i in 0..scratch.order.len() {
+                    let e = ent(in t, u32_at(in scratch.order, i));
                     if widen_u64(e.klen) > 128 {
                         fail(P_KEY_BYTES);
                     }
                     text(inout b, widen_u64(e.klen));
-                    stack.push(widen_u64(e.child));
-                    stack.push(inc(depth));
+                    scratch.stack.push(widen_u64(e.child));
+                    scratch.stack.push(inc(depth));
                 }
             } else {
                 let mut e = x.first;
@@ -1979,8 +1957,8 @@ fn validate_tree(in t: Toml, inout b: Budget) eff [Fail[LintFail]] {
                         break;
                     }
                     let y = ent(in t, e);
-                    stack.push(widen_u64(y.child));
-                    stack.push(inc(depth));
+                    scratch.stack.push(widen_u64(y.child));
+                    scratch.stack.push(inc(depth));
                     e = y.next;
                 }
             }
@@ -2147,8 +2125,8 @@ fn decimal_code(in code: Str) -> u64 {
     let bytes = code.as_bytes();
     let mut number: u64 = 0;
     for i in 1..bytes.len() {
-        let digit = wrapping_sub(at(in bytes, i), Ascii::Zero);
-        number = wrapping_add(wrapping_mul(number, DECIMAL_BASE), digit);
+        let digit = at(in bytes, i) -% Ascii::Zero;
+        number = (number *% DECIMAL_BASE) +% digit;
     }
     number
 }
@@ -2328,7 +2306,7 @@ fn text_is(in t: Toml, start: u64, len: u64, in w: Str) -> bool {
         return false;
     }
     for i in 0..len {
-        if at(in t.text.as_slice(), wrapping_add(start, i)) != at(in b, i) {
+        if at(in t.text.as_slice(), start +% i) != at(in b, i) {
             return false;
         }
     }
@@ -2379,8 +2357,8 @@ fn read_severity(in t: Toml, e: TEnt) -> u64 eff [Fail[LintFail]] {
 fn extract_groups(
     in t: Toml,
     entry: TEnt,
-    inout b: Budget,
-    inout groups: ChunkSeq[u64]
+    inout b.{lim.work, work}: Budget,
+    inout scratch: PolicyScratch
 ) eff [Fail[LintFail]] {
     let table = node(in t, entry.child);
     if !is_table(table.kind) {
@@ -2389,11 +2367,11 @@ fn extract_groups(
     if widen_u64(table.count) > Group::Count {
         fail(P_GROUP_COUNT);
     }
-    let mut entries = ChunkSeq::new[u32]();
-    sorted_entries(in t, entry.child, inout entries);
-    for i in 0..entries.len() {
+    let base = scratch.order.len();
+    sorted_entries(in t, entry.child, inout scratch.order);
+    for i in base..scratch.order.len() {
         charge(inout b, 1);
-        let e = ent(in t, u32_at(in entries, i));
+        let e = ent(in t, u32_at(in scratch.order, i));
         let severity = read_severity(in t, e);
         let mut group: u64 = 0;
         while group < Group::Count && !entry_is(in t, e, in group_name(group)) {
@@ -2402,8 +2380,9 @@ fn extract_groups(
         if group == Group::Count {
             fail(P_UNKNOWN_GROUP);
         }
-        groups.try_set(group, severity);
+        scratch.stack.try_set(group, severity);
     }
+    scratch.order.truncate(base);
 }
 
 fn extract_rules(
@@ -2411,7 +2390,8 @@ fn extract_rules(
     table: u32,
     hierarchical: bool,
     count: u64,
-    inout b: Budget,
+    inout b.{lim.work, work}: Budget,
+    inout scratch: PolicyScratch,
     inout levels: ChunkSeq[u64]
 ) eff [Fail[LintFail]] {
     let value = node(in t, table);
@@ -2424,21 +2404,22 @@ fn extract_rules(
         NONE
     };
     let extra = if group_entry == NONE { 0 } else { 1 };
-    if widen_u64(value.count) > wrapping_add(count, extra) {
+    if widen_u64(value.count) > (count +% extra) {
         fail(P_RULE_COUNT);
     }
-    let mut rules = ChunkSeq::new[u32]();
-    sorted_entries(in t, table, inout rules);
-    let mut groups = ChunkSeq::new[u64]();
+    let base = scratch.order.len();
+    sorted_entries(in t, table, inout scratch.order);
+    // The validation stack is empty. Reuse it for group defaults.
+    scratch.stack.clear();
     if hierarchical {
-        groups.resize(Group::Count, Severity::None);
+        scratch.stack.resize(Group::Count, Severity::None);
     }
-    for i in 0..rules.len() {
+    for i in base..scratch.order.len() {
         charge(inout b, 1);
-        let entry = u32_at(in rules, i);
+        let entry = u32_at(in scratch.order, i);
         let e = ent(in t, entry);
         if entry == group_entry {
-            extract_groups(in t, e, inout b, inout groups);
+            extract_groups(in t, e, inout b, inout scratch);
         } else {
             let severity = read_severity(in t, e);
             if widen_u64(e.klen) > KEY_BYTES_LIMIT {
@@ -2465,7 +2446,7 @@ fn extract_rules(
         levels.try_set(inc(count), explicit);
         for lint in 0..count {
             if !mask_has(explicit, lint) {
-                let severity = word(in groups.as_slice(), lint_group(lint));
+                let severity = word(in scratch.stack.as_slice(), lint_group(lint));
                 if severity != Severity::None {
                     levels.try_set(lint, severity);
                     mark(inout levels, count, lint);
@@ -2473,13 +2454,15 @@ fn extract_rules(
             }
         }
     }
+    scratch.order.truncate(base);
 }
 
 fn extract(
     in t: Toml,
     hierarchical: bool,
     count: u64,
-    inout b: Budget,
+    inout b.{lim.work, work}: Budget,
+    inout scratch: PolicyScratch,
     inout levels: ChunkSeq[u64]
 ) eff [Fail[LintFail]] {
     let lints = get_key(in t, 0, in "lints");
@@ -2490,14 +2473,22 @@ fn extract(
     if !is_table(node(in t, lt).kind) {
         fail(P_LINTS_SHAPE);
     }
-    let mut sections = ChunkSeq::new[u32]();
-    sorted_entries(in t, lt, inout sections);
-    for i in 0..sections.len() {
+    scratch.order.clear();
+    sorted_entries(in t, lt, inout scratch.order);
+    for i in 0..scratch.order.len() {
         charge(inout b, 1);
-        let se = ent(in t, u32_at(in sections, i));
+        let se = ent(in t, u32_at(in scratch.order, i));
         let value = node(in t, se.child);
         if entry_is(in t, se, in "vesper") {
-            extract_rules(in t, se.child, hierarchical, count, inout b, inout levels);
+            extract_rules(
+                in t,
+                se.child,
+                hierarchical,
+                count,
+                inout b,
+                inout scratch,
+                inout levels
+            );
         } else if text_is(in t, widen_u64(se.kstart), widen_u64(se.klen), in "plugins") {
             if !is_table(value.kind) {
                 fail(P_PLUGINS_SHAPE);
@@ -2520,7 +2511,7 @@ pub fn parse_policy(
     nodes: u64,
     work: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
-    let lim = Limits { bytes: bytes, depth: depth, tokens: tokens, nodes: nodes, work: work };
+    let lim = Limits { bytes, depth, tokens, nodes, work };
     parse_with_limits(in source, in lim, false)
 }
 
@@ -2534,7 +2525,7 @@ pub fn parse_hierarchical_policy(
     nodes: u64,
     work: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
-    let lim = Limits { bytes: bytes, depth: depth, tokens: tokens, nodes: nodes, work: work };
+    let lim = Limits { bytes, depth, tokens, nodes, work };
     parse_with_limits(in source, in lim, true)
 }
 
@@ -2599,22 +2590,28 @@ fn parse_with_limits(
     hierarchical: bool
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     validate_limits(in lim);
-    let mut b = Budget { lim: lim, work: 0, nodes: 0, value_bytes: 0 };
+    let mut b = Budget { lim, work: 0, nodes: 0, value_bytes: 0 };
     let s = source.as_bytes();
-    let ntokens = preflight(in s, inout b);
+
     let mut t = Toml {
         nodes: ChunkSeq::new[TNode](),
         ents: ChunkSeq::new[TEnt](),
         text: ChunkSeq::new[u8](),
         path: ChunkSeq::new[u64](),
+        saved_paths: ChunkSeq::new[u64](),
+        saved_values: ChunkSeq::new[u32](),
+        digits: ChunkSeq::new[u8](),
         current: 0,
         pos: 0
     };
+    let ntokens = preflight(in s, inout b, inout t.digits);
+    t.digits.clear();
     parse_toml(in s, inout t);
     if !hierarchical && marker_first(in t) {
         fail(P_UNSUPPORTED);
     }
-    validate_tree(in t, inout b);
+    let mut scratch = PolicyScratch { stack: ChunkSeq::new[u64](), order: ChunkSeq::new[u32]() };
+    validate_tree(in t, inout scratch, inout b);
     let count = if hierarchical {
         Lint::Count
     } else {
@@ -2625,7 +2622,7 @@ fn parse_with_limits(
     } else {
         inc(count)
     };
-    let mut levels = ChunkSeq::with_capacity[u64](wrapping_add(usage, Usage::Words));
+    let mut levels = ChunkSeq::with_capacity[u64](usage +% Usage::Words);
     levels.resize(usage, Severity::None);
     for lint in 0..count {
         if hierarchical {
@@ -2634,7 +2631,7 @@ fn parse_with_limits(
             levels.try_set(lint, Severity::Warn);
         }
     }
-    extract(in t, hierarchical, count, inout b, inout levels);
+    extract(in t, hierarchical, count, inout b, inout scratch, inout levels);
     levels.push(b.value_bytes);
     levels.push(ntokens);
     levels.push(b.nodes);

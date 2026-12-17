@@ -125,10 +125,10 @@ fn u(x: usize) -> u64 {
 }
 
 fn add(a: u64, b: u64, r: Resource) -> u64 eff [Fail[Error]] {
-    if a > wrapping_sub(MAX_U64, b) {
+    if a > (MAX_U64 -% b) {
         Fail::raise(Error::Budget(r));
     }
-    wrapping_add(a, b)
+    (a +% b)
 }
 
 fn mul(a: u64, b: u64, r: Resource) -> u64 eff [Fail[Error]] {
@@ -188,17 +188,11 @@ pub fn validate(in l: Limits) -> Unit eff [Fail[Error]] {
 // Byte and word access.
 
 fn byte(in t: Slice[u8], i: u64) -> u8 {
-    match t.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    t.try_get(i).unwrap_or(0)
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
-    match w.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    w.try_get(i).unwrap_or(0)
 }
 
 // The UTF-8 length of the char whose first byte is `b`.
@@ -243,7 +237,7 @@ pub fn line_table(
             break;
         }
         let at = match bytes[i..n].find_either(Ascii::Cr, Ascii::Lf) {
-            Option::Some(k) => wrapping_add(i, k),
+            Option::Some(k) => i +% k,
             Option::None => n,
         };
         if at >= n {
@@ -251,12 +245,12 @@ pub fn line_table(
         }
         table.push(start);
         table.push(at);
-        i = wrapping_add(at, 1);
+        i = at +% 1;
         if byte(in bytes, at) == Ascii::Cr && i < n && byte(in bytes, i) == Ascii::Lf {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         start = i;
-        count = wrapping_add(count, 1);
+        count = count +% 1;
     }
     bound(count, limits.max_lines, Resource::Lines);
     bound(
@@ -281,9 +275,9 @@ pub fn offset(
     if line >= count {
         Fail::raise(Error::LineOutOfBounds);
     }
-    let at = wrapping_add(line, line);
+    let at = line +% line;
     let start = word(in lines, at);
-    let end = word(in lines, wrapping_add(at, 1));
+    let end = word(in lines, at +% 1);
     let bytes = text.as_bytes();
     let target = widen_u64(p.character);
     let cap = u(max_work);
@@ -295,7 +289,7 @@ pub fn offset(
             break;
         }
         let len = utf8_len(byte(in bytes, i));
-        used = wrapping_add(used, len);
+        used = used +% len;
         if used > cap {
             Fail::raise(Error::Budget(Resource::Work));
         }
@@ -303,9 +297,9 @@ pub fn offset(
             return narrow_usize(i);
         }
         let next = if len == 4 {
-            wrapping_add(utf16, PAIR_UNITS)
+            utf16 +% PAIR_UNITS
         } else {
-            wrapping_add(utf16, 1)
+            utf16 +% 1
         };
         if next > MAX_U32 {
             Fail::raise(Error::CharacterOutOfBounds);
@@ -314,7 +308,7 @@ pub fn offset(
             Fail::raise(Error::SurrogateInterior);
         }
         utf16 = next;
-        i = wrapping_add(i, len);
+        i = i +% len;
     }
     if utf16 == target {
         narrow_usize(end)
@@ -331,9 +325,9 @@ fn lines_through(in lines: Slice[u64], offset: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
-        if word(in lines, wrapping_add(mid, mid)) <= offset {
-            lo = wrapping_add(mid, 1);
+        let mid = lo +% ((hi -% lo) >> 1);
+        if word(in lines, mid +% mid) <= offset {
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -361,22 +355,22 @@ pub fn position(
     if through == 0 {
         Fail::raise(Error::ByteOutOfBounds);
     }
-    let line = wrapping_sub(through, 1);
-    let start = word(in lines, wrapping_add(line, line));
-    let end = word(in lines, wrapping_add(wrapping_add(line, line), 1));
+    let line = through -% 1;
+    let start = word(in lines, line +% line);
+    let end = word(in lines, (line +% line) +% 1);
     if at > end {
         Fail::raise(Error::LineEndingInterior);
     }
-    bound(wrapping_sub(at, start), max_work, Resource::Work);
+    bound(at -% start, max_work, Resource::Work);
     // UTF-16 units: one per char start, plus one more per 4-byte char.
     let mut character: u64 = 0;
     for i in start..at {
         let b = byte(in bytes, i);
         if !is_continuation(b) {
             character = if b >= 240 {
-                wrapping_add(character, PAIR_UNITS)
+                character +% PAIR_UNITS
             } else {
-                wrapping_add(character, 1)
+                character +% 1
             };
         }
     }
@@ -401,7 +395,7 @@ pub fn range(
     }
     let start = position(in text, in lines, max_work, span.start);
     let end = position(in text, in lines, max_work, span.end);
-    Range { start: start, end: end }
+    Range { start, end }
 }
 
 // `LineIndex::span`.
@@ -418,7 +412,7 @@ pub fn span(
     }
     let start = offset(in text, in lines, max_work, r.start);
     let end = offset(in text, in lines, max_work, r.end);
-    ByteSpan { start: start, end: end }
+    ByteSpan { start, end }
 }
 
 // Edits.
@@ -436,11 +430,11 @@ fn same_bytes(
     off: u64,
     len: u64
 ) -> bool {
-    if wrapping_sub(end, start) != len {
+    if (end -% start) != len {
         return false;
     }
     for i in 0..len {
-        if byte(in text, wrapping_add(start, i)) != byte(in pool, wrapping_add(off, i)) {
+        if byte(in text, start +% i) != byte(in pool, off +% i) {
             return false;
         }
     }
@@ -469,12 +463,12 @@ fn check_edits(
     let mut removed: u64 = 0;
     let mut inserted: u64 = 0;
     for i in 0..count {
-        let at = wrapping_add(from, wrapping_mul(i, Edit::Words));
+        let at = from +% (i *% Edit::Words);
         let start = word(in edits, at);
-        let end = word(in edits, wrapping_add(at, Edit::End));
-        let exp_off = word(in edits, wrapping_add(at, Edit::ExpOff));
-        let exp_len = word(in edits, wrapping_add(at, Edit::ExpLen));
-        let rep_len = word(in edits, wrapping_add(at, Edit::RepLen));
+        let end = word(in edits, at +% Edit::End);
+        let exp_off = word(in edits, at +% Edit::ExpOff);
+        let exp_len = word(in edits, at +% Edit::ExpLen);
+        let rep_len = word(in edits, at +% Edit::RepLen);
         work = charge(work, add(exp_len, rep_len, Resource::Work), cap);
         work = charge(work, mul(n, SCANS, Resource::Work), cap);
         let checked = range(
@@ -487,16 +481,16 @@ fn check_edits(
             Fail::raise(Error::SourceMismatch);
         }
         total_text = add(total_text, add(exp_len, rep_len, Resource::Text), Resource::Text);
-        removed = add(removed, wrapping_sub(end, start), Resource::Output);
+        removed = add(removed, end -% start, Resource::Output);
         inserted = add(inserted, rep_len, Resource::Output);
         let cap_u = u(cap);
         let start_empty = start == end;
-        if work <= cap_u && wrapping_sub(cap_u, work) >= i {
-            work = wrapping_add(work, i);
+        if work <= cap_u && (cap_u -% work) >= i {
+            work = work +% i;
             let mut other = from;
             for j in 0..i {
                 let b_start = word(in edits, other);
-                let b_end = word(in edits, wrapping_add(other, Edit::End));
+                let b_end = word(in edits, other +% Edit::End);
                 // Adjacent nonempty edits are allowed; insertions at a shared
                 // boundary are not.
                 if start == b_start
@@ -506,14 +500,14 @@ fn check_edits(
                 {
                     Fail::raise(Error::OverlappingEdits);
                 }
-                other = wrapping_add(other, Edit::Words);
+                other = other +% Edit::Words;
             }
         } else {
             let mut other = from;
             for j in 0..i {
                 work = charge(work, 1, cap);
                 let b_start = word(in edits, other);
-                let b_end = word(in edits, wrapping_add(other, Edit::End));
+                let b_end = word(in edits, other +% Edit::End);
                 if start == b_start
                     || (start < b_end && b_start < end)
                     || (start_empty && start == b_end)
@@ -521,7 +515,7 @@ fn check_edits(
                 {
                     Fail::raise(Error::OverlappingEdits);
                 }
-                other = wrapping_add(other, Edit::Words);
+                other = other +% Edit::Words;
             }
         }
     }
@@ -535,7 +529,7 @@ fn check_edits(
     if removed > n {
         Fail::raise(Error::OverlappingEdits);
     }
-    let output = add(wrapping_sub(n, removed), inserted, Resource::Output);
+    let output = add(n -% removed, inserted, Resource::Output);
     bound(output, limits.max_output_bytes, Resource::Output);
     work = charge(work, add(n, output, Resource::Work), cap);
     work = charge(work, total_text, cap);
@@ -580,13 +574,13 @@ pub fn edits_apply(in text: Str, in replace: Slice[u64], in pool: Str, output: u
     let mut at: u64 = 0;
     let count = replace.len() / Repl::Words;
     for i in 0..count {
-        let w = wrapping_mul(i, Repl::Words);
+        let w = i *% Repl::Words;
         let start = word(in replace, w);
-        let end = word(in replace, wrapping_add(w, Repl::End));
-        let len = word(in replace, wrapping_add(w, Repl::Len));
+        let end = word(in replace, w +% Repl::End);
+        let len = word(in replace, w +% Repl::Len);
         r#out.push_str(text[cursor..start]);
-        r#out.push_str(pool[at..wrapping_add(at, len)]);
-        at = wrapping_add(at, len);
+        r#out.push_str(pool[at..(at +% len)]);
+        at = at +% len;
         cursor = end;
     }
     r#out.push_str(text[cursor..text.len()]);
@@ -655,11 +649,11 @@ pub fn diagnostics_check(
     let mut at: u64 = 0;
     for d in 0..count {
         let code_len = word(in data, at);
-        let message_len = word(in data, wrapping_add(at, Diag::MessageLen));
-        let help_len = word(in data, wrapping_add(at, Diag::HelpLen));
-        let label_count = word(in data, wrapping_add(at, Diag::Labels));
-        let fix_count = word(in data, wrapping_add(at, Diag::Fixes));
-        at = wrapping_add(at, Diag::Words);
+        let message_len = word(in data, at +% Diag::MessageLen);
+        let help_len = word(in data, at +% Diag::HelpLen);
+        let label_count = word(in data, at +% Diag::Labels);
+        let fix_count = word(in data, at +% Diag::Fixes);
+        at = at +% Diag::Words;
         if code_len == 0 || message_len == 0 || label_count == 0 {
             Fail::raise(Error::InvalidDiagnostic);
         }
@@ -667,13 +661,7 @@ pub fn diagnostics_check(
         bound(labels, limits.max_labels, Resource::Labels);
         let mut primary = false;
         for l in 0..label_count {
-            if (word(
-                in data,
-                wrapping_add(at, wrapping_add(wrapping_mul(l, Label::Words), Label::Message))
-            )
-                & PRIMARY_BIT)
-                != 0
-            {
+            if (word(in data, at +% ((l *% Label::Words) +% Label::Message)) & PRIMARY_BIT) != 0 {
                 primary = true;
             }
         }
@@ -697,9 +685,9 @@ pub fn diagnostics_check(
         for l in 0..label_count {
             work = charge(work, mul(n, SCANS, Resource::Work), cap);
             let start = word(in data, at);
-            let end = word(in data, wrapping_add(at, Label::End));
-            let message = word(in data, wrapping_add(at, Label::Message)) & LABEL_LEN_MASK;
-            at = wrapping_add(at, Label::Words);
+            let end = word(in data, at +% Label::End);
+            let message = word(in data, at +% Label::Message) & LABEL_LEN_MASK;
+            at = at +% Label::Words;
             let checked = range(
                 in text,
                 in lines,
@@ -710,9 +698,9 @@ pub fn diagnostics_check(
         }
         for f in 0..fix_count {
             let id_len = word(in data, at);
-            let title_len = word(in data, wrapping_add(at, Fix::TitleLen));
-            let edits = word(in data, wrapping_add(at, Fix::Edits));
-            at = wrapping_add(at, Fix::Words);
+            let title_len = word(in data, at +% Fix::TitleLen);
+            let edits = word(in data, at +% Fix::Edits);
+            at = at +% Fix::Words;
             if id_len == 0 || title_len == 0 || edits == 0 {
                 Fail::raise(Error::InvalidDiagnostic);
             }
@@ -732,12 +720,12 @@ pub fn diagnostics_check(
             metadata = add(metadata, u(totals.metadata), Resource::Metadata);
             total_text = add(total_text, add(id_len, title_len, Resource::Text), Resource::Text);
             for e in 0..edits {
-                let w = wrapping_add(at, wrapping_mul(e, Edit::Words));
-                let exp_len = word(in data, wrapping_add(w, Edit::ExpLen));
-                let rep_len = word(in data, wrapping_add(w, Edit::RepLen));
+                let w = at +% (e *% Edit::Words);
+                let exp_len = word(in data, w +% Edit::ExpLen);
+                let rep_len = word(in data, w +% Edit::RepLen);
                 total_text = add(total_text, add(exp_len, rep_len, Resource::Text), Resource::Text);
             }
-            at = wrapping_add(at, wrapping_mul(edits, Edit::Words));
+            at = at +% (edits *% Edit::Words);
         }
     }
     bound(total_text, limits.max_text_bytes, Resource::Text);

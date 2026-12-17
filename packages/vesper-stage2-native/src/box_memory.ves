@@ -4,7 +4,7 @@ use @vesper/native-backend::scalar::{
     TRAP_VALUE
 };
 use @vesper/place-ir-lower::lower::{L};
-use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, w};
 use @vesper/place-ir::{FnRow, InstRow};
 use self::box_flow::{new_box};
 use self::call_graph::{ARGUMENT_VALUE, CallGraph, NativeImport, call_argument};
@@ -50,19 +50,17 @@ pub fn allocate_cells(count: u64, runtime: BoxRuntime, inout m: Function) -> u64
 }
 
 pub fn allocate(in low: L, source: u64, block: u64, runtime: BoxRuntime, inout m: Function) -> u64 {
-    let mut fields = ChunkSeq::new[u64]();
-    if !product_cells(in low, source, in m, inout fields)
-        || fields.len() == 0
+    let mut fields = take_vector[u64](inout m.work.words);
+    if !product_cells(in low, source, inout m, inout fields)
+        || fields.is_empty()
         || fields.len() > MAX_RESULT_CELLS
     {
         return NO_VALUE;
     }
     let address = allocate_cells(fields.len(), runtime, inout m);
-    if store_fields(in fields, address, block, inout m) {
-        address
-    } else {
-        NO_VALUE
-    }
+    let stored = store_fields(in fields, address, block, inout m);
+    return_vector(inout m.work.words, sink fields);
+    if stored { address } else { NO_VALUE }
 }
 
 pub fn take(in low: L, source: u64, dest: u64, block: u64, free: u64, inout m: Function) -> bool {
@@ -90,7 +88,22 @@ pub fn take(in low: L, source: u64, dest: u64, block: u64, free: u64, inout m: F
     true
 }
 
-pub fn plan_take(in low: L, row: FnRow, inst: InstRow, block: u64, inout m: Function) -> bool {
+pub fn plan_take(
+    in low: L,
+    row: FnRow,
+    inst: InstRow,
+    block: u64,
+    inout m.{
+        arguments,
+        bindings,
+        kinds,
+        product_indices,
+        products,
+        sequence,
+        values,
+        pending_products
+    }: Function
+) -> bool {
     let ty = match declared_value_type(in low, row, m.arguments, low.program.op(inst.a)) {
         Option::Some(ty) => ty,
         Option::None => return false,
@@ -115,13 +128,7 @@ pub fn plan_take(in low: L, row: FnRow, inst: InstRow, block: u64, inout m: Func
     m.values.push(value_new(block));
     m.product_indices.push(NO_VALUE);
     !is_aggregate(kind)
-        || plan_product(
-            in low,
-            PendingProduct { value: value, ty: payload },
-            block,
-            NO_VALUE,
-            inout m
-        )
+        || plan_product(in low, PendingProduct { value, ty: payload }, block, NO_VALUE, inout m)
             != 0
 }
 
@@ -130,13 +137,13 @@ pub fn lower_take(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> bool {
     let name = match box_name(in low, add(inst.a, BIND_PATTERN), add(inst.a, inst.n)) {
         Option::Some(name) => name,
         Option::None => return false,
     };
-    let dest = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
+    let dest = w(u32_at(in m.bindings, w(name))) -% 1;
     let source = add(m.arguments, low.program.op(inst.a));
     if dest == NO_VALUE {
         return false;
@@ -150,7 +157,7 @@ pub fn lower_create(
     inst: InstRow,
     block: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph.{imports, pending}: CallGraph
 ) -> bool {
     let payload = match box_payload(in low, inst.ty) {
         Option::Some(ty) => ty,
@@ -179,12 +186,6 @@ pub fn lower_create(
     if allocator == NO_VALUE || exit == NO_VALUE {
         return false;
     }
-    let address = allocate(
-        in low,
-        source,
-        block,
-        BoxRuntime { calloc: allocator, exit: exit },
-        inout m
-    );
+    let address = allocate(in low, source, block, BoxRuntime { calloc: allocator, exit }, inout m);
     address != NO_VALUE && m.define(add(m.arguments, w(inst.dest)), block, address)
 }

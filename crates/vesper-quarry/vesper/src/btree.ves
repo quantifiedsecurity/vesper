@@ -37,21 +37,18 @@ pub fn get_u8(in b: Slice[u8], idx: u64) -> u64 {
 }
 
 fn rd16(in b: Slice[u8], off: u64) -> u64 {
-    get_u8(in b, off) | (get_u8(in b, wrapping_add(off, 1)) << 8)
+    get_u8(in b, off) | (get_u8(in b, off +% 1) << 8)
 }
 
 fn rd32(in b: Slice[u8], off: u64) -> u64 {
     get_u8(in b, off)
-        | (get_u8(in b, wrapping_add(off, 1)) << 8)
-        | (get_u8(in b, wrapping_add(off, 2)) << 16)
-        | (get_u8(in b, wrapping_add(off, 3)) << 24)
+        | (get_u8(in b, off +% 1) << 8)
+        | (get_u8(in b, off +% 2) << 16)
+        | (get_u8(in b, off +% 3) << 24)
 }
 
 pub fn rd64(in b: Slice[u8], off: u64) -> u64 {
-    match b.try_read_u64_le(off) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    b.try_read_u64_le(off).unwrap_or(0)
 }
 
 fn key_le(a_r: u64, a_t: u64, b_r: u64, b_t: u64) -> bool {
@@ -63,12 +60,9 @@ fn key_le(a_r: u64, a_t: u64, b_r: u64, b_t: u64) -> bool {
 // next page id]. Returns STEP_DOWN (fetch `st[ST_NEXT]`, remember the page
 // with child index `st[ST_INDEX]`), STEP_LEAF, or an error code.
 pub fn descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
-    let expect = match st.try_get(ST_EXPECT) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let expect = st.try_get(ST_EXPECT).unwrap_or(0);
     let lvl = get_u8(in b, LEVEL_OFF);
-    if expect != 0 && wrapping_sub(expect, 1) != lvl {
+    if expect != 0 && (expect -% 1) != lvl {
         return STEP_CHILD_LEVEL;
     }
     let kind = get_u8(in b, KIND_OFF);
@@ -78,14 +72,8 @@ pub fn descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
     if kind != KIND_INTERNAL {
         return STEP_BAD_KIND;
     }
-    let rowid = match st.try_get(ST_ROWID) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let inv_ts = match st.try_get(ST_INV_TS) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let rowid = st.try_get(ST_ROWID).unwrap_or(0);
+    let inv_ts = st.try_get(ST_INV_TS).unwrap_or(0);
     let n = rd16(in b, COUNT_OFF);
     let mut lo: u64 = 0;
     let mut hi: u64 = n;
@@ -93,22 +81,22 @@ pub fn descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
-        let koff = wrapping_add(KEY_OFF, mid << 4);
-        if key_le(rd64(in b, koff), rd64(in b, wrapping_add(koff, 8)), rowid, inv_ts) {
-            lo = wrapping_add(mid, 1);
+        let mid = lo +% ((hi -% lo) >> 1);
+        let koff = KEY_OFF +% (mid << 4);
+        if key_le(rd64(in b, koff), rd64(in b, koff +% 8), rowid, inv_ts) {
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
     }
     let depth = match st.try_get(ST_DEPTH) {
-        Option::Some(v) => wrapping_add(v, 1),
+        Option::Some(v) => v +% 1,
         Option::None => 1,
     };
-    st.try_set(ST_EXPECT, wrapping_add(wrapping_sub(lvl, 1) & BYTE_MASK, 1));
+    st.try_set(ST_EXPECT, ((lvl -% 1) & BYTE_MASK) +% 1);
     st.try_set(ST_DEPTH, depth);
     st.try_set(ST_INDEX, lo);
-    st.try_set(ST_NEXT, rd32(in b, wrapping_add(CHILD_OFF, lo << 2)));
+    st.try_set(ST_NEXT, rd32(in b, CHILD_OFF +% (lo << 2)));
     if depth > MAX_DEPTH {
         return STEP_TOO_DEEP;
     }
@@ -188,31 +176,31 @@ pub fn latch_key(in b: Slice[u8], inout dst: Slice[u64]) {
         write_latch_key(inout dst, LATCH_REACHABLE, 0, 0, 0);
         return;
     }
-    let mut at = wrapping_add(LEAF_TYPES_OFF, ncols);
-    at = wrapping_add(at, at & 1);
+    let mut at = LEAF_TYPES_OFF +% ncols;
+    at = at +% (at & 1);
     let dir = at;
-    let bm = wrapping_add(c, BITMAP_ROUND) >> BITMAP_SHIFT;
-    at = wrapping_add(at, wrapping_mul(DIR_ENTRY_BYTES, c));
-    at = wrapping_add(at, bm);
+    let bm = (c +% BITMAP_ROUND) >> BITMAP_SHIFT;
+    at = at +% (DIR_ENTRY_BYTES *% c);
+    at = at +% bm;
     let keys = at;
-    at = wrapping_add(at, wrapping_mul(KEY_BYTES, c));
-    at = wrapping_add(at, wrapping_mul(TOMB_BYTES, c));
+    at = at +% (KEY_BYTES *% c);
+    at = at +% (TOMB_BYTES *% c);
     let mut valid_cols = true;
     for i in 0..ncols {
-        let w = col_width(get_u8(in b, wrapping_add(LEAF_TYPES_OFF, i)));
+        let w = col_width(get_u8(in b, LEAF_TYPES_OFF +% i));
         if w == 0 {
             valid_cols = false;
             break;
         }
-        at = wrapping_add(at, wrapping_add(bm, wrapping_mul(c, w)));
+        at = at +% (bm +% (c *% w));
     }
     if !valid_cols || at > PAGE_SIZE {
         write_latch_key(inout dst, LATCH_REACHABLE, 0, 0, 0);
         return;
     }
     let slot = rd16(in b, dir);
-    let ko = wrapping_add(keys, wrapping_mul(KEY_BYTES, slot));
-    if wrapping_add(ko, KEY_BYTES) > PAGE_SIZE {
+    let ko = keys +% (KEY_BYTES *% slot);
+    if (ko +% KEY_BYTES) > PAGE_SIZE {
         write_latch_key(inout dst, LATCH_REACHABLE, 0, 0, 0);
         return;
     }
@@ -221,7 +209,7 @@ pub fn latch_key(in b: Slice[u8], inout dst: Slice[u64]) {
         LATCH_REACHABLE,
         0,
         rd64(in b, ko),
-        rd64(in b, wrapping_add(ko, U64_BYTES)),
+        rd64(in b, ko +% U64_BYTES),
     );
 }
 
@@ -229,19 +217,19 @@ const LEAF_MIN_FILL_DIVISOR: u64 = 3;
 const INTERNAL_MIN_FILL_DIVISOR: u64 = 2;
 
 pub fn leaf_sufficient_fill(n: u64, cap: u64) -> bool {
-    n > 0 && wrapping_mul(LEAF_MIN_FILL_DIVISOR, n) >= cap
+    n > 0 && (LEAF_MIN_FILL_DIVISOR *% n) >= cap
 }
 
 pub fn internal_sufficient_fill(keys: u64, fanout: u64) -> bool {
-    keys > 0 && wrapping_mul(INTERNAL_MIN_FILL_DIVISOR, keys) >= fanout
+    keys > 0 && (INTERNAL_MIN_FILL_DIVISOR *% keys) >= fanout
 }
 
 pub fn sibling_pair(i: u64, parent_keys: u64, inout out_pair: Slice[u64]) {
     if i < parent_keys {
         out_pair.try_set(0, i);
-        out_pair.try_set(1, wrapping_add(i, 1));
+        out_pair.try_set(1, i +% 1);
     } else {
-        out_pair.try_set(0, wrapping_sub(i, 1));
+        out_pair.try_set(0, i -% 1);
         out_pair.try_set(1, i);
     }
 }
@@ -270,19 +258,13 @@ pub fn prev_leaf_anchor(in path: Slice[u64], inout out_anchor: Slice[u64]) -> bo
         if len < PATH_PAIR_STRIDE {
             return false;
         }
-        let pid_off = wrapping_sub(len, PATH_PAIR_STRIDE);
-        let idx_off = wrapping_sub(len, 1);
-        let idx = match path.try_get(idx_off) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let pid_off = len -% PATH_PAIR_STRIDE;
+        let idx_off = len -% 1;
+        let idx = path.try_get(idx_off).unwrap_or(0);
         if idx > 0 {
-            let pid = match path.try_get(pid_off) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+            let pid = path.try_get(pid_off).unwrap_or(0);
             out_anchor.try_set(0, pid);
-            out_anchor.try_set(1, wrapping_sub(idx, 1));
+            out_anchor.try_set(1, idx -% 1);
             return true;
         }
         len = pid_off;

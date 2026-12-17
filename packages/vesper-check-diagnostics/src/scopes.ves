@@ -4,6 +4,7 @@
 // a name the source spells as a type, or as a row tail, appears outside
 // every declaration of it.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{
     Ast, AdtNode, ConfNode, EffectDeclNode, EffectNode, EffectsNode, FnNode, GenericNode, ImplNode,
     ItemNode, TraitNode, TypeNode, expr_at, list_at, list_len, none, type_at
@@ -42,8 +43,8 @@ const EXPR_HANDLE: u8 = 16;
 // `regions::WATERMARK_TYPE`, `regions::REGION_EFFECT`) and the reserved
 // vector namespaces.
 use @vesper/check-data::names::{
-    REGION_BOX_NAME, REGION_REF_NAME, REGION_SLICE_NAME, SLOT_ARENA_NAME, NODE_ID_NAME,
-    WATERMARK_NAME
+    REGION_BOX_NAME, REGION_REF_NAME, REGION_SEQ_NAME, REGION_SLICE_NAME, SLOT_ARENA_NAME,
+    NODE_ID_NAME, WATERMARK_NAME
 };
 const REGION_EFFECT: Str = "Region";
 const VECTOR_NAMESPACE: Str = "Vec::";
@@ -115,7 +116,7 @@ fn same_word(in word: Slice[u8], in want: Str) -> bool {
 }
 
 fn all_digits(in word: Slice[u8]) -> bool {
-    if word.len() == 0 {
+    if word.is_empty() {
         return false;
     }
     for i in 0..word.len() {
@@ -323,11 +324,11 @@ fn declared_at(in a: Ast, at: u64, name: u32, receiver: bool) -> bool {
 }
 
 fn same_bytes(in s: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
-    if wrapping_add(at, word.len()) > s.len() {
+    if (at +% word.len()) > s.len() {
         return false;
     }
     for k in 0..word.len() {
-        if byte_at(in s, wrapping_add(at, k)) != byte_at(in word, k) {
+        if byte_at(in s, at +% k) != byte_at(in word, k) {
             return false;
         }
     }
@@ -374,25 +375,25 @@ fn outside_uses(
             break;
         }
         let c = byte_at(in source, at);
-        if c == SLASH && byte_at(in source, wrapping_add(at, 1)) == SLASH {
+        if c == SLASH && byte_at(in source, at +% 1) == SLASH {
             for step in 0..source.len() {
                 if at >= source.len() || byte_at(in source, at) == NEWLINE {
                     break;
                 }
-                at = wrapping_add(at, 1);
+                at = at +% 1;
             }
             continue;
         }
         if c == QUOTE {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
             for step in 0..source.len() {
                 if at >= source.len() {
                     break;
                 }
                 let d = byte_at(in source, at);
-                at = wrapping_add(at, 1);
+                at = at +% 1;
                 if d == BACKSLASH {
-                    at = wrapping_add(at, 1);
+                    at = at +% 1;
                 } else if d == QUOTE {
                     break;
                 }
@@ -401,11 +402,11 @@ fn outside_uses(
         }
         if !ident_byte(c) {
             if c == OPEN_BRACKET {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             } else if c == CLOSE_BRACKET && depth > 0 {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
-            at = wrapping_add(at, 1);
+            at = at +% 1;
             continue;
         }
         let from = at;
@@ -413,16 +414,16 @@ fn outside_uses(
             if !ident_byte(byte_at(in source, k)) {
                 break;
             }
-            at = wrapping_add(k, 1);
+            at = k +% 1;
         }
-        if wrapping_sub(at, from) == word.len()
+        if (at -% from) == word.len()
             && same_bytes(in source, from, in word)
             && !(bracketed && depth == 0)
             && !declared_at(in items, from, name, receiver)
             && !(label && label_scoped(in a, from, name))
             && !(label && depth == 1 && region_actual(in a, in source, from, at, name))
         {
-            uses = wrapping_add(uses, 1);
+            uses = uses +% 1;
             if first_only {
                 return uses;
             }
@@ -444,7 +445,7 @@ pub fn type_uses_outside(
     outside_uses(in items, in items, in source, in word, name, false, false, bracketed, false)
 }
 
-fn contains32(in s: ChunkSeq[u32], v: u32) -> bool {
+fn contains32(in s: Slice[u32], v: u32) -> bool {
     for i in 0..s.len() {
         match s.try_get(i) {
             Option::Some(x) => {
@@ -468,7 +469,7 @@ fn foreign_library(in a: Ast, in word: Slice[u8]) -> bool {
         }
         let text = name_text(in a, n.name);
         let full = text.as_bytes();
-        if full.len() == wrapping_add(head.len(), word.len())
+        if full.len() == (head.len() +% word.len())
             && same_bytes(in full, 0, in head)
             && same_bytes(in full, head.len(), in word)
         {
@@ -494,10 +495,10 @@ pub fn unscoped_generic(
     in items: Ast,
     in explained: ChunkSeq[u32]
 ) -> bool {
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut names: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     // The nodes naming a projection's trait and associated type are not types
     // the source spells.
-    let mut projected: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut projected: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..a.types.len() {
         let t = type_at(in a, wrapping_u32(i));
         if t.kind == TYPE_NAMED && name_is(in a, t.a, PROJECTION_TYPE) {
@@ -525,18 +526,18 @@ pub fn unscoped_generic(
         );
         if t.kind == TYPE_NAMED
             && t.a != none()
-            && !contains32(in names, t.a)
-            && !contains32(in projected, wrapping_u32(i))
+            && !contains32(in names.as_slice(), t.a)
+            && !contains32(in projected.as_slice(), wrapping_u32(i))
             && !name_is(in a, t.a, PROJECTION_TYPE)
         {
             names.push(t.a);
         }
     }
-    let mut tails: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut tails: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     // The row tails that are the region label of a `RegionBox[r, T]` or
     // `Watermark[r]` (`regions::normalize` resolves them in scope).
     let region_rows = region_label_rows(in a);
-    let mut labels: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut labels: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..a.effects.len() {
         let e = a.effects.get_or(
             idx_from_raw[EffectsNode](wrapping_u32(i)),
@@ -545,15 +546,15 @@ pub fn unscoped_generic(
         if e.tail == none() {
             continue;
         }
-        if contains32(in region_rows, wrapping_u32(i)) {
-            if !contains32(in labels, e.tail) {
+        if contains32(in region_rows.as_slice(), wrapping_u32(i)) {
+            if !contains32(in labels.as_slice(), e.tail) {
                 labels.push(e.tail);
             }
-        } else if !contains32(in tails, e.tail) {
+        } else if !contains32(in tails.as_slice(), e.tail) {
             tails.push(e.tail);
         }
     }
-    let mut traits: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut traits: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..a.traits.len() {
         traits.push(trait_at(in a, wrapping_u32(i)).name);
     }
@@ -564,8 +565,8 @@ pub fn unscoped_generic(
             Option::Some(name) => {
                 // A name an alias shares with a generic parameter is scoped
                 // by the alias expansion; its source text is no evidence.
-                if !contains32(in traits, name)
-                    && !contains32(in a.shadowed, name)
+                if !contains32(in traits.as_slice(), name)
+                    && !contains32(in a.shadowed.as_slice(), name)
                     && unscoped(inout ck, in a, in items, in b, name, false, in explained)
                 {
                     return true;
@@ -584,7 +585,7 @@ pub fn unscoped_generic(
             Option::None => {},
         }
     }
-    if labels.len() != 0 && !region_active(inout ck) {
+    if !labels.is_empty() && !region_active(inout ck) {
         return true;
     }
     for i in 0..labels.len() {
@@ -593,7 +594,7 @@ pub fn unscoped_generic(
                 let text = name_text(in a, name);
                 let word = text.as_bytes();
                 // A label the declared sites account for (unknown_types.ves).
-                if contains32(in explained, ck.ctx.names.intern(in word)) {
+                if contains32(in explained.as_slice(), ck.ctx.names.intern(in word)) {
                     continue;
                 }
                 // A label is spelled only inside an effect row or a type's
@@ -606,6 +607,11 @@ pub fn unscoped_generic(
             Option::None => {},
         }
     }
+    return_vector[u32](inout ck.work.ids, sink names);
+    return_vector[u32](inout ck.work.ids, sink projected);
+    return_vector[u32](inout ck.work.ids, sink tails);
+    return_vector[u32](inout ck.work.ids, sink labels);
+    return_vector[u32](inout ck.work.ids, sink traits);
     false
 }
 
@@ -633,7 +639,7 @@ fn unscoped(
     }
     let sym = ck.ctx.names.intern(in word);
     // An unknown type the declared sites account for (unknown_types.ves).
-    if !tail && contains32(in explained, sym) {
+    if !tail && contains32(in explained.as_slice(), sym) {
         return false;
     }
     if !tail {
@@ -661,7 +667,7 @@ fn unscoped(
     // `Isa::supported` is never read as a type: the entry's own row (E1404)
     // checks it.
     if !tail {
-        let profile_uses = isa_profile_uses(inout ck, sym);
+        let profile_uses = isa_profile_uses(in ck, sym);
         if profile_uses != 0
             && type_uses_outside(in items, in b, in word, name, false) == profile_uses
         {
@@ -710,6 +716,7 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
             && !text_is(in a, t.a, WATERMARK_NAME)
             && !text_is(in a, t.a, REGION_REF_NAME)
             && !text_is(in a, t.a, REGION_SLICE_NAME)
+            && !text_is(in a, t.a, REGION_SEQ_NAME)
             && !text_is(in a, t.a, SLOT_ARENA_NAME)
             && !text_is(in a, t.a, NODE_ID_NAME)
         {
@@ -750,7 +757,7 @@ fn row_declares_region(in a: Ast, row: u32, name: u32) -> bool {
 fn after_space(in source: Slice[u8], start: u64) -> u64 {
     let mut next = start;
     while next < source.len() && byte_at(in source, next) <= SPACE {
-        next = wrapping_add(next, 1);
+        next = next +% 1;
     }
     next
 }
@@ -764,10 +771,10 @@ fn region_actual(in a: Ast, in source: Slice[u8], start: u64, end: u64, name: u3
     if byte_at(in source, colon) != COLON {
         return false;
     }
-    let effect = after_space(in source, wrapping_add(colon, 1));
+    let effect = after_space(in source, colon +% 1);
     let region = REGION_EFFECT.as_bytes();
     if !same_bytes(in source, effect, in region)
-        || ident_byte(byte_at(in source, wrapping_add(effect, region.len())))
+        || ident_byte(byte_at(in source, effect +% region.len()))
     {
         return false;
     }
@@ -826,8 +833,14 @@ fn label_scoped(in a: Ast, at: u64, name: u32) -> bool {
 // shape `[T, N]` of a call of a reserved vector path, whose shapes
 // `maybe_invalid_type` and core typing check. Such a number is an unknown
 // type (E0101).
-pub fn stray_numeric_type(in a: Ast) -> bool {
-    let mut shapes: ChunkSeq[u32] = ChunkSeq::new[u32]();
+pub fn stray_numeric_type(in a: Ast, inout ck.{work.ids}: Ck) -> bool {
+    let mut shapes = take_vector[u32](inout ck.work.ids);
+    let stray = numeric_type_outside_shape(in a, inout shapes);
+    return_vector[u32](inout ck.work.ids, sink shapes);
+    stray
+}
+
+fn numeric_type_outside_shape(in a: Ast, inout shapes: ChunkSeq[u32]) -> bool {
     for i in 0..a.types.len() {
         let t = type_at(in a, wrapping_u32(i));
         if t.kind == TYPE_NAMED
@@ -857,7 +870,7 @@ pub fn stray_numeric_type(in a: Ast) -> bool {
         }
         let text = name_text(in a, t.a);
         let word = text.as_bytes();
-        if all_digits(in word) && !contains32(in shapes, wrapping_u32(i)) {
+        if all_digits(in word) && !contains32(in shapes.as_slice(), wrapping_u32(i)) {
             return true;
         }
     }

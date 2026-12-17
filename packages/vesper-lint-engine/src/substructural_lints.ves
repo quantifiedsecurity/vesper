@@ -22,9 +22,11 @@ use @vesper/front::parse::{integer_word};
 use @vesper/front::util::{integer_suffix_start};
 use @vesper/lint::{LintFail, analyze_modes};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir-lower::ops::{SEQ_FINISH_LABEL};
 use self::idioms::{
-    IdiomFinding, binary_local_replacement, nested_mask_replacement, MODE, MODE_INOUT, MODE_SINK,
-    MODE_DROP_ADVICE, FIELD_PATH_SEPARATOR, BIND_KIND, BIND_SLOT, READ_PASS, STMT_LET
+    IdiomFinding, lends_exclusive_view, binary_local_replacement, nested_mask_replacement, MODE,
+    MODE_INOUT, MODE_SINK, MODE_DROP_ADVICE, FIELD_PATH_SEPARATOR, BIND_KIND, BIND_SLOT, READ_PASS,
+    STMT_LET, pattern_token
 };
 
 const VIEW_COPY: u64 = 105;
@@ -67,7 +69,6 @@ const MIXED_I32: u8 = 15;
 const MIXED_I64: u8 = 16;
 const SIMD_EQUAL: u8 = 17;
 const FACTOR_SHIFT: u8 = 18;
-const FACTOR_TOKENS: u64 = 9;
 // Shift chains encode counts 0..63 above CANONICAL_SHIFT_CHAIN_BASE.
 const SYMBOLIC_BASE: u8 = 96;
 const MAX_VARIANT: u64 = 255;
@@ -218,7 +219,7 @@ pub fn substructural_replacement(
             in bytes,
             item.start,
             item.end,
-            widen_u64(wrapping_sub(item.variant, SYMBOLIC_BASE))
+            widen_u64(item.variant -% SYMBOLIC_BASE)
         );
     }
     if item.variant >= CANONICAL_SHIFT_CHAIN_BASE
@@ -294,18 +295,13 @@ fn finding(
     end: u64,
     variant: u8
 ) {
-    found.push(IdiomFinding {
-        code: code,
-        function_index: fi,
-        start: start,
-        end: end,
-        variant: variant
-    });
+    found.push(IdiomFinding { code, function_index: fi, start, end, variant });
 }
 
 fn inout_modes(
+    in ast: Ast,
     in facts: LintFacts,
-    functions: u64,
+    in sorted: ChunkSeq[u32],
     source_len: u64,
     inout found: ChunkSeq[IdiomFinding]
 ) {
@@ -326,25 +322,43 @@ fn inout_modes(
         return v => v,
         raise(_e, _) => ChunkSeq::new[u64](),
     };
+    append_inout_modes(in ast, in result, in sorted, source_len, inout found);
+}
+
+pub fn append_inout_modes(
+    in ast: Ast,
+    in result: ChunkSeq[u64],
+    in sorted: ChunkSeq[u32],
+    source_len: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
     let mut at = MODE_ROWS;
     for _i in 0..result.try_get(MODE_COUNT).unwrap_or(0) {
-        if wrapping_add(at, MODE_HEADER_WORDS) > result.len() {
+        if (at +% MODE_HEADER_WORDS) > result.len() {
             break;
         }
         let fi = result.try_get(at).unwrap_or(NO_ROW);
-        let start = result.try_get(wrapping_add(at, MODE_START)).unwrap_or(0);
-        let end = result.try_get(wrapping_add(at, MODE_END)).unwrap_or(0);
-        if fi < functions && start < end && end <= source_len {
+        let start = result.try_get(at +% MODE_START).unwrap_or(0);
+        let end = result.try_get(at +% MODE_END).unwrap_or(0);
+        if fi < sorted.len()
+            && start < end
+            && end <= source_len
+            && !lends_exclusive_view(
+                in ast,
+                lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none())),
+                start
+            )
+        {
             finding(inout found, MODE, fi, start, end, MODE_INOUT);
         }
-        let n = result.try_get(wrapping_add(at, MODE_MESSAGE_LEN)).unwrap_or(0);
-        let packed = wrapping_add(n, wrapping_sub(BYTES_PER_WORD, 1)) / BYTES_PER_WORD;
-        at = wrapping_add(wrapping_add(at, MODE_HEADER_WORDS), packed);
+        let n = result.try_get(at +% MODE_MESSAGE_LEN).unwrap_or(0);
+        let packed = (n +% (BYTES_PER_WORD -% 1)) / BYTES_PER_WORD;
+        at = (at +% MODE_HEADER_WORDS) +% packed;
     }
 }
 
 fn operand(in world: LintWorld, inst: InstRow, offset: u64) -> u64 {
-    world.l.program.op(wrapping_add(inst.a, offset))
+    world.l.program.op(inst.a +% offset)
 }
 
 fn name_is(in world: LintWorld, sym: u64, in text: Str) -> bool {
@@ -354,7 +368,7 @@ fn name_is(in world: LintWorld, sym: u64, in text: Str) -> bool {
 fn row_for(in world: LintWorld, in facts: LintFacts, fi: u64) -> Option[FnRow] {
     let start = facts.name_starts.try_get(fi).unwrap_or(NO_ROW);
     let len = facts.name_lens.try_get(fi).unwrap_or(0);
-    let end = wrapping_add(start, len);
+    let end = start +% len;
     if start >= end || end > facts.blob.len() {
         return Option::None;
     }
@@ -362,23 +376,22 @@ fn row_for(in world: LintWorld, in facts: LintFacts, fi: u64) -> Option[FnRow] {
     if name == none() {
         return Option::None;
     }
-    for i in 0..world.l.program.fn_count() {
-        let row = world.l.program.function(i);
-        if row.name == name {
-            return Option::Some(row);
-        }
+    let i = world.rows.try_get(widen_u64(name))?;
+    if i == NO_ROW {
+        Option::None
+    } else {
+        Option::Some(world.l.program.function(i))
     }
-    Option::None
 }
 
 fn explicit_sink(in tokens: Tokens, start: u64) -> bool {
     let mut lo: u64 = 0;
     let mut hi = tokens.start.len();
     while lo < hi {
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         let pos = widen_u64(tokens.start.try_get(mid).unwrap_or(none()));
         if pos < start {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -433,7 +446,7 @@ pub fn mode_tokens(
         if callee.kind != EX_NAME || callee.a != f.name {
             continue;
         }
-        references = wrapping_add(references, 1);
+        references = references +% 1;
         let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, call.c, parameter)))?;
         if list_len(in ast, arg.projections) != 0 {
             return Option::None;
@@ -450,7 +463,7 @@ pub fn mode_tokens(
             if at == 0 {
                 return Option::None;
             }
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
             let kind = simd_token_kind(in tokens, at);
             if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
                 continue;
@@ -470,13 +483,13 @@ pub fn mode_tokens(
         if lo >= hi || hi > bytes.len() {
             continue;
         }
-        let raw = wrapping_add(lo, 2);
+        let raw = lo +% 2;
         if bytes[lo..hi].eq(in name.as_slice())
             || (raw < hi
                 && bytes[lo..raw].eq(in "r#".as_bytes())
                 && bytes[raw..hi].eq(in name.as_slice()))
         {
-            mentions = wrapping_add(mentions, 1);
+            mentions = mentions +% 1;
         }
     }
     if references == mentions {
@@ -505,6 +518,14 @@ fn mode_bounds(in ast: Ast, in world: LintWorld, f: FnNode) -> Bounds {
 
 // A move, destructive bind or mutation on any path keeps the owning
 // mode. Lifted bodies can capture the slot without a Read in this row.
+struct ModeScratch {
+    parameters: ChunkSeq[u64],
+    owned: ChunkSeq[u64],
+    unique: ChunkSeq[u64],
+    lifted: ChunkSeq[u64],
+    roots: ChunkSeq[u64],
+}
+
 fn sink_modes(
     in ast: Ast,
     in world: LintWorld,
@@ -512,6 +533,7 @@ fn sink_modes(
     f: FnNode,
     row: FnRow,
     fi: u64,
+    inout scratch: ModeScratch,
     inout found: ChunkSeq[IdiomFinding]
 ) {
     if row.bc == 0 {
@@ -522,33 +544,35 @@ fn sink_modes(
         return;
     }
     let bounds = mode_bounds(in ast, in world, f);
-    let mut parameters = ChunkSeq::new[u64]();
+    scratch.parameters.clear();
     for i in 0..n {
         if let Option::Some(p) = ast.params
             .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
         {
             if p.pass == TyPass::Inout {
                 let spelling = lint_name_bytes(in ast, p.name);
-                parameters.push(widen_u64(world.l.ctx.names.lookup(in spelling.as_slice())));
+                scratch
+                    .parameters
+                    .push(widen_u64(world.l.ctx.names.lookup(in spelling.as_slice())));
             }
         }
     }
-    let mut unique = ChunkSeq::new[u64]();
-    let mut owned = ChunkSeq::new[u64]();
-    let mut lifted = ChunkSeq::new[u64]();
+    scratch.unique.clear();
+    scratch.owned.clear();
+    scratch.lifted.clear();
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
             let inst = instruction_at(in world, block, j);
             if inst.op == Op::Closure || inst.op == Op::Handle {
-                lifted.push(wrapping_add(block.i0, j));
+                scratch.lifted.push(block.i0 +% j);
             }
             if inst.op == Op::Read && operand(in world, inst, READ_PASS) != TyPass::In {
                 let name = operand(in world, inst, 0);
-                owned.push(name);
+                scratch.owned.push(name);
                 // Reading a copy through an exclusive reference does not
                 // consume the loan. An owning parameter has a stricter rule.
-                if has_root(in parameters, name)
+                if has_root(in scratch.parameters.as_slice(), name)
                     && (operand(in world, inst, READ_PASS) != TyPass::Sink
                         || read_mode(
                             in world.l.ctx.types,
@@ -559,7 +583,7 @@ fn sink_modes(
                         )
                             != TyMode::Copy)
                 {
-                    unique.push(name);
+                    scratch.unique.push(name);
                 }
             } else if inst.op == Op::Write {
                 let dest = wrapping_u32(operand(in world, inst, 0));
@@ -575,27 +599,29 @@ fn sink_modes(
                 if slot == none() {
                     return;
                 }
-                owned.push(widen_u64(slot));
-                unique.push(widen_u64(slot));
+                scratch.owned.push(widen_u64(slot));
+                scratch.unique.push(widen_u64(slot));
             }
         }
     }
     let mut work: u64 = 0;
     let views = ChunkSeq::new[u64]();
-    let mut at = wrapping_add(row.ha, 1);
+    let mut at = row.ha +% 1;
     for _i in 0..n {
         let name = world.l.program.op(at);
-        let pass = world.l.program.op(wrapping_add(at, PARAM_PASS));
-        let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
-        let ty_at = wrapping_add(wrapping_add(at, PARAM_TYPE_BASE), paths);
+        let pass = world.l.program.op(at +% PARAM_PASS);
+        let paths = world.l.program.op(at +% PARAM_PATH_COUNT);
+        let ty_at = (at +% PARAM_TYPE_BASE) +% paths;
         let ty = wrapping_u32(world.l.program.op(ty_at));
-        let start = world.l.program.op(wrapping_add(ty_at, PARAM_START_AFTER_TYPE));
-        let end = world.l.program.op(wrapping_add(ty_at, PARAM_END_AFTER_TYPE));
-        at = wrapping_add(wrapping_add(at, PARAM_FIXED_WORDS), paths);
+        let start = world.l.program.op(ty_at +% PARAM_START_AFTER_TYPE);
+        let end = world.l.program.op(ty_at +% PARAM_END_AFTER_TYPE);
+        at = (at +% PARAM_FIXED_WORDS) +% paths;
         // analyze_modes conservatively stops at every access barrier.
         // Recover inout facts only for rows containing such a barrier,
         // then account for captures using the lifted formals below.
-        let exclusive = pass == TyPass::Inout && has_root(in parameters, name) && lifted.len() != 0;
+        let exclusive = pass == TyPass::Inout
+            && has_root(in scratch.parameters.as_slice(), name)
+            && !scratch.lifted.is_empty();
         if (!exclusive && (pass != TyPass::Sink || paths != 0))
             || world.l.ctx.types.kind(ty) == TyKind::Infer
             || start >= end
@@ -605,20 +631,20 @@ fn sink_modes(
             continue;
         }
         let mut only_shared = if exclusive {
-            !has_root(in unique, name)
+            !has_root(in scratch.unique.as_slice(), name)
         } else {
-            !has_root(in owned, name)
+            !has_root(in scratch.owned.as_slice(), name)
         };
         // The lift alias table includes every visible local. Only actual
         // captures or explicit moves invalidate this particular parameter.
-        if only_shared && lifted.len() != 0 {
-            let mut roots = ChunkSeq::new[u64]();
-            roots.push(name);
-            for index in lifted.as_slice() {
+        if only_shared && !scratch.lifted.is_empty() {
+            scratch.roots.clear();
+            scratch.roots.push(name);
+            for index in scratch.lifted.as_slice() {
                 if captures_allocation(
                     in world,
                     world.l.program.inst(index),
-                    in roots,
+                    in scratch.roots,
                     in views,
                     inout work
                 ) {
@@ -627,7 +653,7 @@ fn sink_modes(
                 }
             }
         }
-        if only_shared {
+        if only_shared && (!exclusive || !lends_exclusive_view(in ast, f, start)) {
             let mode = read_mode(
                 in world.l.ctx.types,
                 in world.l.ctx.names,
@@ -682,15 +708,15 @@ fn private_mode_owner(in ast: Ast, id: u32, f: FnNode) -> bool {
 // also demotable. Missing or indirect callees never produce an edge.
 fn forwarded_to(
     in world: LintWorld,
-    in formals: ChunkSeq[ModeFormal],
+    in formals: Slice[ModeFormal],
     source: ModeFormal,
     call: InstRow,
     arg: u64
 ) -> Option[u64] {
     let at = arg_offset(arg);
     if operand(in world, call, at) != source.pass
-        || operand(in world, call, wrapping_add(at, ARG_ROOT)) != wrapping_add(source.slot, 1)
-        || world.l.program.path(operand(in world, call, wrapping_add(at, ARG_PATH))).n != 0
+        || operand(in world, call, at +% ARG_ROOT) != (source.slot +% 1)
+        || world.l.program.path(operand(in world, call, at +% ARG_PATH)).n != 0
     {
         return Option::None;
     }
@@ -713,18 +739,19 @@ fn mode_edges(
     index: u64,
     formal: ModeFormal,
     inout edges: ChunkSeq[ModeEdge],
+    inout slots: ChunkSeq[u64],
     inout work: u64
 ) -> bool {
-    let mut slots = ChunkSeq::new[u64]();
+    slots.clear();
     slots.push(formal.slot);
     let empty = ChunkSeq::new[u64]();
     let mut forwarding = ChunkSeq::new[bool]();
     let mut pending: u64 = 0;
     for b in 0..formal.row.bc {
-        let block = world.l.program.block(wrapping_add(formal.row.b0, b));
+        let block = world.l.program.block(formal.row.b0 +% b);
         for j in 0..block.ic {
             let inst = instruction_at(in world, block, j);
-            work = wrapping_add(work, wrapping_add(1, inst.n));
+            work = work +% (1 +% inst.n);
             if work > MAX_WORK {
                 return false;
             }
@@ -732,7 +759,7 @@ fn mode_edges(
                 && write_touches_allocation(
                     in world,
                     wrapping_u32(operand(in world, inst, 0)),
-                    in slots
+                    in slots.as_slice()
                 )
             {
                 return false;
@@ -765,27 +792,33 @@ fn mode_edges(
                 }
                 let id = widen_u64(inst.dest);
                 if id >= forwarding.len() {
-                    forwarding.resize(wrapping_add(id, 1), false);
+                    forwarding.resize(id +% 1, false);
                 }
                 let _ = forwarding.try_set(id, true);
-                pending = wrapping_add(pending, 1);
+                pending = pending +% 1;
             } else if pending != 0 && inst.op == Op::Call {
                 for arg in 0..operand(in world, inst, ARG_COUNT) {
-                    let value = operand(in world, inst, wrapping_add(arg_offset(arg), ARG_VALUE));
+                    let value = operand(in world, inst, arg_offset(arg) +% ARG_VALUE);
                     if !forwarding.try_get(value).unwrap_or(false) {
                         continue;
                     }
-                    work = wrapping_add(work, formals.len());
+                    work = work +% formals.len();
                     if work > MAX_WORK {
                         return false;
                     }
-                    let to = match forwarded_to(in world, in formals, formal, inst, arg) {
+                    let to = match forwarded_to(
+                        in world,
+                        in formals.as_slice(),
+                        formal,
+                        inst,
+                        arg
+                    ) {
                         Option::Some(target) => target,
                         Option::None => return false,
                     };
-                    edges.push(ModeEdge { from: index, to: to });
+                    edges.push(ModeEdge { from: index, to });
                     let _ = forwarding.try_set(value, false);
-                    pending = wrapping_sub(pending, 1);
+                    pending = pending -% 1;
                 }
             }
         }
@@ -804,8 +837,9 @@ fn forwarded_modes(
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    in sorted: ChunkSeq[u32],
+    in sorted: Slice[u32],
     in facts: LintFacts,
+    inout slots: ChunkSeq[u64],
     inout found: ChunkSeq[IdiomFinding]
 ) {
     let mut formals = ChunkSeq::new[ModeFormal]();
@@ -821,19 +855,19 @@ fn forwarded_modes(
             Option::None => continue,
         };
         let bounds = mode_bounds(in ast, in world, f);
-        let mut at = wrapping_add(row.ha, 1);
+        let mut at = row.ha +% 1;
         for index in 0..world.l.program.op(row.ha) {
             let slot = world.l.program.op(at);
-            let pass = world.l.program.op(wrapping_add(at, PARAM_PASS));
-            let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
-            let base = wrapping_add(wrapping_add(at, PARAM_TYPE_BASE), paths);
-            at = wrapping_add(wrapping_add(at, PARAM_FIXED_WORDS), paths);
+            let pass = world.l.program.op(at +% PARAM_PASS);
+            let paths = world.l.program.op(at +% PARAM_PATH_COUNT);
+            let base = (at +% PARAM_TYPE_BASE) +% paths;
+            at = (at +% PARAM_FIXED_WORDS) +% paths;
             if paths != 0 || (pass != TyPass::Sink && pass != TyPass::Inout) {
                 continue;
             }
             let ty = wrapping_u32(world.l.program.op(base));
-            let start = world.l.program.op(wrapping_add(base, PARAM_START_AFTER_TYPE));
-            let end = world.l.program.op(wrapping_add(base, PARAM_END_AFTER_TYPE));
+            let start = world.l.program.op(base +% PARAM_START_AFTER_TYPE);
+            let end = world.l.program.op(base +% PARAM_END_AFTER_TYPE);
             if start >= end || end > bytes.len() || world.l.ctx.types.kind(ty) == TyKind::Infer {
                 continue;
             }
@@ -850,15 +884,18 @@ fn forwarded_modes(
             {
                 continue;
             }
-            work = wrapping_add(work, wrapping_add(tokens.kind.len(), ast.exprs.len()));
+            work = work +% (tokens.kind.len() +% ast.exprs.len());
             if work > MAX_WORK {
                 return;
+            }
+            if pass == TyPass::Inout && lends_exclusive_view(in ast, f, start) {
+                continue;
             }
             let item = IdiomFinding {
                 code: MODE,
                 function_index: fi,
-                start: start,
-                end: end,
+                start,
+                end,
                 variant: if pass == TyPass::Sink {
                     MODE_SINK
                 } else {
@@ -871,6 +908,8 @@ fn forwarded_modes(
         }
     }
     let mut enabled = ChunkSeq::new[bool]();
+    enabled.resize(formals.len(), false);
+
     let mut edges = ChunkSeq::new[ModeEdge]();
     for i in 0..formals.len() {
         let formal = match formals.try_get(i) {
@@ -879,14 +918,25 @@ fn forwarded_modes(
         };
         let id = sorted.try_get(formal.item.function_index).unwrap_or(none());
         let bounds = mode_bounds(in ast, in world, lint_fn_node(in ast, id));
-        enabled
-            .push(mode_edges(in world, in bounds, in formals, i, formal, inout edges, inout work));
+        let _ = enabled.try_set(
+            i,
+            mode_edges(
+                in world,
+                in bounds,
+                in formals,
+                i,
+                formal,
+                inout edges,
+                inout slots,
+                inout work
+            )
+        );
     }
     let mut changed = true;
     while changed {
         changed = false;
         for edge in edges.as_slice() {
-            work = wrapping_add(work, 1);
+            work = work +% 1;
             if work > MAX_WORK {
                 return;
             }
@@ -929,7 +979,7 @@ fn forwarded_modes(
 }
 
 fn arg_offset(i: u64) -> u64 {
-    wrapping_add(ARG_START, wrapping_mul(i, ARG_WORDS))
+    ARG_START +% (i *% ARG_WORDS)
 }
 
 fn builtin(
@@ -955,12 +1005,19 @@ fn seq(in world: LintWorld, inst: InstRow, in label: Str, args: u64) -> bool {
     builtin(in world, inst, Op::Seq, PoolKind::MakeSeq, in label, args)
 }
 
-fn checked_sequence_get(in world: LintWorld, inst: InstRow) -> bool {
-    if inst.op != Op::Seq || inst.n != arg_offset(2) || operand(in world, inst, ARG_COUNT) != 2 {
+fn checked_sequence_op(in world: LintWorld, inst: InstRow, in label: Str, args: u64) -> bool {
+    if inst.op != Op::Seq
+        || inst.n != arg_offset(args)
+        || operand(in world, inst, ARG_COUNT) != args
+    {
         return false;
     }
     let pool = world.l.program.pool_row(operand(in world, inst, 0));
-    pool.kind == PoolKind::MakeSeq && name_is(in world, widen_u64(pool.label), in SEQ_GET)
+    pool.kind == PoolKind::MakeSeq && name_is(in world, widen_u64(pool.label), in label)
+}
+
+fn checked_sequence_get(in world: LintWorld, inst: InstRow) -> bool {
+    checked_sequence_op(in world, inst, in SEQ_GET, 2)
 }
 
 fn rooted_read(in world: LintWorld, inst: InstRow, root: u64, pass: u8) -> bool {
@@ -981,27 +1038,27 @@ fn uses_arg(
 ) -> bool {
     let at = arg_offset(i);
     operand(in world, inst, at) == widen_u64(pass)
-        && operand(in world, inst, wrapping_add(at, ARG_VALUE)) == widen_u64(value.dest)
-        && operand(in world, inst, wrapping_add(at, ARG_ROOT)) == root
-        && world.l.program.path(operand(in world, inst, wrapping_add(at, ARG_PATH))).n == 0
+        && operand(in world, inst, at +% ARG_VALUE) == widen_u64(value.dest)
+        && operand(in world, inst, at +% ARG_ROOT) == root
+        && world.l.program.path(operand(in world, inst, at +% ARG_PATH)).n == 0
 }
 
 fn instruction_at(in world: LintWorld, block: BlockRow, i: u64) -> InstRow {
-    world.l.program.inst(wrapping_add(block.i0, i))
+    world.l.program.inst(block.i0 +% i)
 }
 
 fn parameter_has_type(in world: LintWorld, row: FnRow, read: InstRow, pass: u8) -> bool {
-    let mut at = wrapping_add(row.ha, 1);
+    let mut at = row.ha +% 1;
     for _i in 0..world.l.program.op(row.ha) {
-        let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
+        let paths = world.l.program.op(at +% PARAM_PATH_COUNT);
         if paths == 0
             && world.l.program.op(at) == operand(in world, read, 0)
-            && world.l.program.op(wrapping_add(at, PARAM_PASS)) == widen_u64(pass)
-            && world.l.program.op(wrapping_add(at, PARAM_TYPE_BASE)) == widen_u64(read.ty)
+            && world.l.program.op(at +% PARAM_PASS) == widen_u64(pass)
+            && world.l.program.op(at +% PARAM_TYPE_BASE) == widen_u64(read.ty)
         {
             return true;
         }
-        at = wrapping_add(wrapping_add(at, PARAM_FIXED_WORDS), paths);
+        at = (at +% PARAM_FIXED_WORDS) +% paths;
     }
     false
 }
@@ -1029,17 +1086,19 @@ fn inspection_uses(
     tmp: u64,
     dst: InstRow,
     inout reborrow_end: u64,
+    inout roots: ChunkSeq[u64],
+    inout reads: ChunkSeq[bool],
     inout work: u64
 ) -> Option[bool] {
-    let mut reads = ChunkSeq::new[bool]();
+    reads.clear();
     let mut pending: u64 = 0;
     let mut inspected = false;
     let mut direct = true;
-    let mut roots = ChunkSeq::new[u64]();
+    roots.clear();
     roots.push(tmp);
     let views = ChunkSeq::new[u64]();
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
             let inst = instruction_at(in world, block, j);
             if (inst.op == Op::Handle || inst.op == Op::Closure)
@@ -1051,16 +1110,16 @@ fn inspection_uses(
                 && write_touches_allocation(
                     in world,
                     wrapping_u32(operand(in world, inst, 0)),
-                    in roots
+                    in roots.as_slice()
                 )
             {
                 return Option::None;
             }
-            work = wrapping_add(work, wrapping_add(1, roots.len()));
+            work = work +% (1 +% roots.len());
             if work > MAX_WORK {
                 return Option::None;
             }
-            if inst.op == Op::Read && has_root(in roots, operand(in world, inst, 0)) {
+            if inst.op == Op::Read && has_root(in roots.as_slice(), operand(in world, inst, 0)) {
                 if inst.dest == dst.dest {
                     continue;
                 }
@@ -1069,9 +1128,9 @@ fn inspection_uses(
                 // borrow, projection, return or destructure is not an alias.
                 if rooted_read(in world, inst, receiver, TyPass::Sink)
                     && inst.ty == dst.ty
-                    && wrapping_add(j, 1) < block.ic
+                    && (j +% 1) < block.ic
                 {
-                    let bind = instruction_at(in world, block, wrapping_add(j, 1));
+                    let bind = instruction_at(in world, block, j +% 1);
                     if bind.op == Op::Bind
                         && bind.n == SIMPLE_BIND_WORDS
                         && operand(in world, bind, BIND_KIND) == Pat::Bind
@@ -1086,19 +1145,19 @@ fn inspection_uses(
                 }
                 let id = widen_u64(inst.dest);
                 if id >= reads.len() {
-                    reads.resize(wrapping_add(id, 1), false);
+                    reads.resize(id +% 1, false);
                 }
                 let _ = reads.try_set(id, true);
-                pending = wrapping_add(pending, 1);
+                pending = pending +% 1;
             } else if inst.op == Op::Seq && inst.n >= arg_offset(1) {
-                let value = operand(in world, inst, wrapping_add(ARG_START, ARG_VALUE));
+                let value = operand(in world, inst, ARG_START +% ARG_VALUE);
                 if !reads.try_get(value).unwrap_or(false) {
                     continue;
                 }
                 if operand(in world, inst, ARG_START) != widen_u64(TyPass::In)
                     || !has_root(
-                        in roots,
-                        wrapping_sub(operand(in world, inst, wrapping_add(ARG_START, ARG_ROOT)), 1)
+                        in roots.as_slice(),
+                        operand(in world, inst, ARG_START +% ARG_ROOT) -% 1
                     )
                 {
                     return Option::None;
@@ -1109,9 +1168,9 @@ fn inspection_uses(
                     // consumer. Replace its explicit reborrow at the same
                     // argument position, preserving evaluation order.
                     let mut consumed = false;
-                    for next in wrapping_add(j, 1)..block.ic {
+                    for next in (j +% 1)..block.ic {
                         let probe = instruction_at(in world, block, next);
-                        work = wrapping_add(work, wrapping_add(probe.n, 1));
+                        work = work +% (probe.n +% 1);
                         if work > MAX_WORK {
                             return Option::None;
                         }
@@ -1146,7 +1205,7 @@ fn inspection_uses(
                     return Option::None;
                 }
                 let _ = reads.try_set(value, false);
-                pending = wrapping_sub(pending, 1);
+                pending = pending -% 1;
                 inspected = true;
             }
         }
@@ -1167,19 +1226,20 @@ fn stable_copy_source(
     start: u64,
     src: InstRow,
     exclusive: bool,
+    inout roots: ChunkSeq[u64],
     inout work: u64
 ) -> bool {
     let root = operand(in world, src, 0);
-    let mut roots = ChunkSeq::new[u64]();
+    roots.clear();
     roots.push(root);
     let views = ChunkSeq::new[u64]();
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
-            if b == 0 && j <= wrapping_add(start, COPY_EXTEND) {
+            if b == 0 && j <= (start +% COPY_EXTEND) {
                 continue;
             }
-            work = wrapping_add(work, 1);
+            work = work +% 1;
             if work > MAX_WORK {
                 return false;
             }
@@ -1200,7 +1260,7 @@ fn stable_copy_source(
                 && write_touches_allocation(
                     in world,
                     wrapping_u32(operand(in world, inst, 0)),
-                    in roots
+                    in roots.as_slice()
                 )
             {
                 return false;
@@ -1220,37 +1280,38 @@ fn copy_chain(
     block: BlockRow,
     start: u64,
     src: InstRow,
+    inout roots: ChunkSeq[u64],
     inout work: u64
 ) -> u8 {
     let mut at = start;
     let mut next = src;
     let mut count: u64 = 1;
     while at >= COPY_SETUP && count < MAX_COPY_CHAIN && work < MAX_WORK {
-        at = wrapping_sub(at, COPY_SETUP);
+        at = at -% COPY_SETUP;
         let slot = operand(in world, next, 0);
         while at > 0 {
-            let candidate = instruction_at(in world, block, wrapping_add(at, COPY_BIND));
+            let candidate = instruction_at(in world, block, at +% COPY_BIND);
             if candidate.op == Op::Bind
                 && candidate.n == SIMPLE_BIND_WORDS
                 && operand(in world, candidate, BIND_SLOT) == slot
             {
                 break;
             }
-            work = wrapping_add(work, 1);
+            work = work +% 1;
             if work > MAX_WORK {
                 return VIEW_DIRECT;
             }
-            at = wrapping_sub(at, 1);
+            at = at -% 1;
         }
         let fresh = instruction_at(in world, block, at);
         if !seq(in world, fresh, in SEQ_NEW, 0) || fresh.ty != next.ty {
             break;
         }
-        let bind = instruction_at(in world, block, wrapping_add(at, COPY_BIND));
-        let dst = instruction_at(in world, block, wrapping_add(at, COPY_DST_READ));
-        let read = instruction_at(in world, block, wrapping_add(at, COPY_SRC_READ));
-        let view = instruction_at(in world, block, wrapping_add(at, COPY_SRC_SLICE));
-        let extend = instruction_at(in world, block, wrapping_add(at, COPY_EXTEND));
+        let bind = instruction_at(in world, block, at +% COPY_BIND);
+        let dst = instruction_at(in world, block, at +% COPY_DST_READ);
+        let read = instruction_at(in world, block, at +% COPY_SRC_READ);
+        let view = instruction_at(in world, block, at +% COPY_SRC_SLICE);
+        let extend = instruction_at(in world, block, at +% COPY_EXTEND);
         let tmp = operand(in world, next, 0);
         let root = operand(in world, read, 0);
         if bind.op != Op::Bind
@@ -1263,16 +1324,16 @@ fn copy_chain(
             || root == tmp
             || read.ty != next.ty
             || !seq(in world, view, in SEQ_AS_SLICE, 1)
-            || !uses_arg(in world, view, 0, read, TyPass::In, wrapping_add(root, 1))
+            || !uses_arg(in world, view, 0, read, TyPass::In, root +% 1)
             || !seq(in world, extend, in SEQ_EXTEND, 2)
-            || !uses_arg(in world, extend, 0, dst, TyPass::Inout, wrapping_add(tmp, 1))
+            || !uses_arg(in world, extend, 0, dst, TyPass::Inout, tmp +% 1)
             || !uses_arg(in world, extend, 1, view, TyPass::In, 0)
-            || !stable_copy_source(in world, row, at, next, true, inout work)
-            || !stable_copy_source(in world, row, at, read, false, inout work)
+            || !stable_copy_source(in world, row, at, next, true, inout roots, inout work)
+            || !stable_copy_source(in world, row, at, read, false, inout roots, inout work)
         {
             break;
         }
-        count = wrapping_add(count, 1);
+        count = count +% 1;
         next = read;
     }
     if count == 1 {
@@ -1287,6 +1348,8 @@ fn redundant_view_copy(
     f: FnNode,
     row: FnRow,
     fi: u64,
+    inout roots: ChunkSeq[u64],
+    inout reads: ChunkSeq[bool],
     inout found: ChunkSeq[IdiomFinding]
 ) {
     if row.bc == 0 {
@@ -1297,7 +1360,7 @@ fn redundant_view_copy(
         return;
     }
     let mut work: u64 = 0;
-    for start in 0..wrapping_sub(block.ic, COPY_EXTEND) {
+    for start in 0..(block.ic -% COPY_EXTEND) {
         if work >= MAX_WORK {
             break;
         }
@@ -1306,7 +1369,7 @@ fn redundant_view_copy(
         if !reserved && !seq(in world, fresh, in SEQ_NEW, 0) {
             continue;
         }
-        let bind = instruction_at(in world, block, wrapping_add(start, COPY_BIND));
+        let bind = instruction_at(in world, block, start +% COPY_BIND);
         let owner = world.l.ctx.types.node(fresh.ty);
         if owner.kind != TyKind::Named
             || owner.name != world.l.ctx.world.k.chunk_seq
@@ -1332,10 +1395,10 @@ fn redundant_view_copy(
             continue;
         }
         let tmp = operand(in world, bind, BIND_SLOT);
-        let dst = instruction_at(in world, block, wrapping_add(start, COPY_DST_READ));
-        let src = instruction_at(in world, block, wrapping_add(start, COPY_SRC_READ));
-        let view = instruction_at(in world, block, wrapping_add(start, COPY_SRC_SLICE));
-        let extend = instruction_at(in world, block, wrapping_add(start, COPY_EXTEND));
+        let dst = instruction_at(in world, block, start +% COPY_DST_READ);
+        let src = instruction_at(in world, block, start +% COPY_SRC_READ);
+        let view = instruction_at(in world, block, start +% COPY_SRC_SLICE);
+        let extend = instruction_at(in world, block, start +% COPY_EXTEND);
         let src_root = operand(in world, src, 0);
         if !rooted_read(in world, dst, tmp, TyPass::Inout)
             || dst.ty != fresh.ty
@@ -1344,9 +1407,9 @@ fn redundant_view_copy(
             || src.ty != fresh.ty
             || !seq(in world, view, in SEQ_AS_SLICE, 1)
             || world.l.ctx.types.arg(view.ty, 0) != element
-            || !uses_arg(in world, view, 0, src, TyPass::In, wrapping_add(src_root, 1))
+            || !uses_arg(in world, view, 0, src, TyPass::In, src_root +% 1)
             || !seq(in world, extend, in SEQ_EXTEND, 2)
-            || !uses_arg(in world, extend, 0, dst, TyPass::Inout, wrapping_add(tmp, 1))
+            || !uses_arg(in world, extend, 0, dst, TyPass::Inout, tmp +% 1)
             || !uses_arg(in world, extend, 1, view, TyPass::In, 0)
             || extend.s0 >= extend.s1
             || extend.s0 < widen_u64(f.start)
@@ -1355,7 +1418,7 @@ fn redundant_view_copy(
             continue;
         }
         if !parameter_has_type(in world, row, src, TyPass::In)
-            && !stable_copy_source(in world, row, start, src, false, inout work)
+            && !stable_copy_source(in world, row, start, src, false, inout roots, inout work)
         {
             continue;
         }
@@ -1366,6 +1429,8 @@ fn redundant_view_copy(
             tmp,
             dst,
             inout reborrow_end,
+            inout roots,
+            inout reads,
             inout work
         ) {
             if direct && !reserved && reborrow_end > extend.s1 && reborrow_end <= widen_u64(f.end) {
@@ -1375,7 +1440,7 @@ fn redundant_view_copy(
             // A reservation may have observable failure behavior. An explicit
             // reborrow also needs separate method rewrites on the view.
             let variant = if direct && !reserved {
-                copy_chain(in world, row, block, start, src, inout work)
+                copy_chain(in world, row, block, start, src, inout roots, inout work)
             } else {
                 VIEW_ADVICE
             };
@@ -1404,7 +1469,7 @@ fn view_link(
     if index == 0 {
         return Option::None;
     }
-    let setup = allocation_stmt(in ast, body, wrapping_sub(index, 1))?;
+    let setup = allocation_stmt(in ast, body, index -% 1)?;
     let slot = pat_at(in ast, setup.pat);
     let constructor = expr_at(in ast, setup.value);
     let append = allocation_stmt(in ast, body, index)?;
@@ -1435,7 +1500,7 @@ fn view_link(
     }
     let mut at = token_lower_bound(in tokens, widen_u64(constructor.start));
     while at > 0 && simd_token_kind(in tokens, at) != k_let() {
-        at = wrapping_sub(at, 1);
+        at = at -% 1;
     }
     if simd_token_kind(in tokens, at) != k_let()
         || simd_token_start(in tokens, at) < widen_u64(body.start)
@@ -1466,7 +1531,7 @@ fn view_link(
         source: receiver.a,
         start: simd_token_start(in tokens, at),
         end: widen_u64(extend.end),
-        view: view
+        view
     })
 }
 
@@ -1509,18 +1574,18 @@ pub fn view_copy_replacement(
             if pos < COPY_STATEMENTS {
                 return Option::None;
             }
-            pos = wrapping_sub(pos, COPY_STATEMENTS);
+            pos = pos -% COPY_STATEMENTS;
             loop {
                 if pos == 0 {
                     return Option::None;
                 }
-                let setup = allocation_stmt(in ast, body, wrapping_sub(pos, 1))?;
+                let setup = allocation_stmt(in ast, body, pos -% 1)?;
                 let slot = pat_at(in ast, setup.pat);
                 if setup.kind == STMT_LET && slot.kind == PAT_BIND && slot.a == next.source {
                     break;
                 }
                 adjacent = false;
-                pos = wrapping_sub(pos, 1);
+                pos = pos -% 1;
             }
             let before = view_link(in ast, in tokens, in bytes, body, pos)?;
             if before.end >= next.start {
@@ -1542,7 +1607,7 @@ pub fn view_copy_replacement(
         let first = next;
         let mut cursor = first.start;
         for j in 0..count {
-            let link = links.try_get(wrapping_sub(wrapping_sub(count, 1), j))?;
+            let link = links.try_get((count -% 1) -% j)?;
             if adjacent && link.end != last.end {
                 continue;
             }
@@ -1603,11 +1668,13 @@ fn local_sequence_use(
 ) -> bool {
     if inst.op != Op::Seq
         || inst.n < arg_offset(1)
-        || operand(in world, inst, wrapping_add(ARG_START, ARG_ROOT)) != wrapping_add(root, 1)
-        || world.l.program.path(operand(in world, inst, wrapping_add(ARG_START, ARG_PATH))).n != 0
+        || operand(in world, inst, ARG_START +% ARG_ROOT) != (root +% 1)
+        || world.l.program.path(operand(in world, inst, ARG_START +% ARG_PATH)).n != 0
     {
         return false;
     }
+    // Finish consumes the empty owner locally, including a sequence
+    // of linear elements. It cannot transfer storage to the caller.
     seq(in world, inst, in SEQ_LEN, 1)
         || seq(in world, inst, in SEQ_AS_SLICE, 1)
         || seq(in world, inst, in SEQ_PUSH, 2)
@@ -1615,6 +1682,7 @@ fn local_sequence_use(
         || seq(in world, inst, in SEQ_EXTEND, 2)
         || seq(in world, inst, in SEQ_POP, 1)
         || seq(in world, inst, in SEQ_CLEAR, 1)
+        || checked_sequence_op(in world, inst, in SEQ_FINISH_LABEL, 1)
         || seq(in world, inst, in SEQ_TRUNCATE, 2)
         || seq(in world, inst, in SEQ_RESIZE, 3)
         || seq(in world, inst, in SEQ_TRY_SET, 3)
@@ -1628,7 +1696,7 @@ fn local_view_use(in world: LintWorld, inst: InstRow, scalar_elements: bool) -> 
     if inst.op != Op::Seq
         || inst.n < arg_offset(1)
         || operand(in world, inst, ARG_START) != widen_u64(TyPass::In)
-        || world.l.program.path(operand(in world, inst, wrapping_add(ARG_START, ARG_PATH))).n != 0
+        || world.l.program.path(operand(in world, inst, ARG_START +% ARG_PATH)).n != 0
     {
         return false;
     }
@@ -1643,7 +1711,7 @@ fn local_view_use(in world: LintWorld, inst: InstRow, scalar_elements: bool) -> 
 fn track_value(inout values: ChunkSeq[u64], dest: u32, place: u64) -> bool {
     let index = widen_u64(dest);
     if index >= values.len() {
-        values.resize(wrapping_add(index, 1), 0);
+        values.resize(index +% 1, 0);
     }
     if values.try_get(index).unwrap_or(0) != 0 {
         return false;
@@ -1653,23 +1721,19 @@ fn track_value(inout values: ChunkSeq[u64], dest: u32, place: u64) -> bool {
 }
 
 fn track_root(inout roots: ChunkSeq[u64], root: u64) -> bool {
-    if has_root(in roots, root) {
+    if has_root(in roots.as_slice(), root) {
         return false;
     }
     roots.push(root);
     true
 }
 
-fn allocation_value(in values: ChunkSeq[u64], index: u64) -> u64 {
+fn allocation_value(in values: Slice[u64], index: u64) -> u64 {
     values.try_get(index).unwrap_or(0)
 }
 
 fn allocation_root(place: u64) -> u64 {
-    if place == NO_ROW {
-        NO_ROW
-    } else {
-        wrapping_sub(place, 1)
-    }
+    if place == NO_ROW { NO_ROW } else { place -% 1 }
 }
 
 fn box_pattern_consumes(in world: LintWorld, inst: InstRow) -> bool {
@@ -1679,8 +1743,8 @@ fn box_pattern_consumes(in world: LintWorld, inst: InstRow) -> bool {
     {
         return false;
     }
-    let name = operand(in world, inst, wrapping_add(BIND_KIND, PAT_CTOR_NAME));
-    operand(in world, inst, wrapping_add(BIND_KIND, PAT_CTOR_COUNT)) == 1
+    let name = operand(in world, inst, BIND_KIND +% PAT_CTOR_NAME);
+    operand(in world, inst, BIND_KIND +% PAT_CTOR_COUNT) == 1
         && (name_is(in world, name, in BOX_PATTERN)
             || name_is(in world, name, in QUALIFIED_BOX_PATTERN))
 }
@@ -1694,17 +1758,14 @@ const BLOCK_INCOMING_PAIR: u64 = 2;
 
 fn allocation_join(in world: LintWorld, row: FnRow, block: BlockRow) -> u32 {
     let to = world.l.program.op(block.ta);
-    if to >= row.bc || world.l.program.op(wrapping_add(block.ta, JUMP_COUNT)) != 1 {
+    if to >= row.bc || world.l.program.op(block.ta +% JUMP_COUNT) != 1 {
         return none();
     }
-    let target = world.l.program.block(wrapping_add(row.b0, to));
-    let incoming = world.l.program.op(wrapping_add(target.ha, 1));
-    let at = wrapping_add(
-        wrapping_add(target.ha, BLOCK_TOKEN_HEADER),
-        wrapping_mul(incoming, BLOCK_INCOMING_PAIR)
-    );
+    let target = world.l.program.block(row.b0 +% to);
+    let incoming = world.l.program.op(target.ha +% 1);
+    let at = (target.ha +% BLOCK_TOKEN_HEADER) +% (incoming *% BLOCK_INCOMING_PAIR);
     if world.l.program.op(at) == 1 {
-        wrapping_u32(world.l.program.op(wrapping_add(at, 1)))
+        wrapping_u32(world.l.program.op(at +% 1))
     } else {
         none()
     }
@@ -1716,7 +1777,15 @@ copy struct AllocationParameter {
     view: bool
 }
 
+struct AllocationFrame {
+    values: ChunkSeq[u64],
+    views: ChunkSeq[u64],
+    roots: ChunkSeq[u64],
+    view_roots: ChunkSeq[u64]
+}
+
 struct AllocationProof {
+    spare: ChunkSeq[AllocationFrame],
     active: ChunkSeq[AllocationParameter],
     used: bool,
     grew: bool
@@ -1737,15 +1806,15 @@ fn local_allocation_call(
     inout proof: AllocationProof,
     inout work: u64
 ) -> bool {
-    let first = wrapping_add(ARG_START, ARG_VALUE);
-    if offset < first || wrapping_sub(offset, first) % ARG_WORDS != 0 {
+    let first = ARG_START +% ARG_VALUE;
+    if offset < first || (offset -% first) % ARG_WORDS != 0 {
         return false;
     }
-    let index = wrapping_sub(offset, first) / ARG_WORDS;
+    let index = (offset -% first) / ARG_WORDS;
     let count = operand(in world, inst, ARG_COUNT);
     let arg = arg_offset(index);
     if index >= count
-        || world.l.program.path(operand(in world, inst, wrapping_add(arg, ARG_PATH))).n != 0
+        || world.l.program.path(operand(in world, inst, arg +% ARG_PATH)).n != 0
         || proof.active.len() >= MAX_CALL_DEPTH
     {
         return false;
@@ -1757,7 +1826,7 @@ fn local_allocation_call(
         }
     }
     for i in 0..world.l.program.fn_count() {
-        work = wrapping_add(work, 1);
+        work = work +% 1;
         if work > MAX_WORK {
             return false;
         }
@@ -1768,16 +1837,14 @@ fn local_allocation_call(
         if row.bc == 0 || world.l.program.op(row.ha) != count {
             return false;
         }
-        let mut at = wrapping_add(row.ha, 1);
+        let mut at = row.ha +% 1;
         for _j in 0..index {
-            let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
-            at = wrapping_add(at, wrapping_add(PARAM_FIXED_WORDS, paths));
+            let paths = world.l.program.op(at +% PARAM_PATH_COUNT);
+            at = at +% (PARAM_FIXED_WORDS +% paths);
         }
-        let pass = world.l.program.op(wrapping_add(at, PARAM_PASS));
-        let ty = wrapping_u32(world.l.program.op(wrapping_add(at, PARAM_TYPE_BASE)));
-        if world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT)) != 0
-            || pass != operand(in world, inst, arg)
-        {
+        let pass = world.l.program.op(at +% PARAM_PASS);
+        let ty = wrapping_u32(world.l.program.op(at +% PARAM_TYPE_BASE));
+        if world.l.program.op(at +% PARAM_PATH_COUNT) != 0 || pass != operand(in world, inst, arg) {
             return false;
         }
         if view {
@@ -1793,7 +1860,7 @@ fn local_allocation_call(
             return false;
         }
         let depth = proof.active.len();
-        proof.active.push(AllocationParameter { function: callee, parameter: index, view: view });
+        proof.active.push(AllocationParameter { function: callee, parameter: index, view });
         let local = nonescaping_allocation(
             in world,
             row,
@@ -1830,22 +1897,22 @@ fn captures_allocation(
         CLOSURE_ALIASES
     };
     let count = operand(in world, inst, header);
-    let start = wrapping_add(header, 1);
-    let moves = wrapping_add(start, wrapping_mul(count, HANDLER_PAIR));
+    let start = header +% 1;
+    let moves = start +% (count *% HANDLER_PAIR);
     if moves >= inst.n {
         return true;
     }
-    for i in wrapping_add(moves, 1)..inst.n {
-        if world.l.program.tag(wrapping_add(inst.a, i)) == Tag::Name {
+    for i in (moves +% 1)..inst.n {
+        if world.l.program.tag(inst.a +% i) == Tag::Name {
             let slot = operand(in world, inst, i);
-            if has_root(in roots, slot) || has_root(in views, slot) {
+            if has_root(in roots.as_slice(), slot) || has_root(in views.as_slice(), slot) {
                 return true;
             }
         }
     }
     let mut seen = false;
     for i in 0..world.l.ast.fns.len() {
-        work = wrapping_add(work, 1);
+        work = work +% 1;
         if work > MAX_WORK {
             return true;
         }
@@ -1859,20 +1926,20 @@ fn captures_allocation(
         }
         seen = true;
         for j in 0..lifted.param_count {
-            work = wrapping_add(work, wrapping_add(count, 1));
+            work = work +% (count +% 1);
             if work > MAX_WORK {
                 return true;
             }
-            let name = widen_u64(world.l.ast.param(wrapping_add(lifted.param_start, j)).name);
+            let name = widen_u64(world.l.ast.param(lifted.param_start +% j).name);
             let mut slot = name;
             for k in 0..count {
-                let at = wrapping_add(start, wrapping_mul(k, HANDLER_PAIR));
+                let at = start +% (k *% HANDLER_PAIR);
                 if operand(in world, inst, at) == name {
-                    slot = operand(in world, inst, wrapping_add(at, 1));
+                    slot = operand(in world, inst, at +% 1);
                     break;
                 }
             }
-            if has_root(in roots, slot) || has_root(in views, slot) {
+            if has_root(in roots.as_slice(), slot) || has_root(in views.as_slice(), slot) {
                 return true;
             }
         }
@@ -1888,18 +1955,18 @@ fn local_assignment(in world: LintWorld, row: FnRow, inst: InstRow, inout work: 
     if !name_is(in world, operand(in world, inst, 1), in "=") {
         return false;
     }
-    let mut at = wrapping_add(row.ha, 1);
+    let mut at = row.ha +% 1;
     for _ in 0..world.l.program.op(row.ha) {
         if world.l.program.op(at) == slot {
             return false;
         }
-        let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
-        at = wrapping_add(at, wrapping_add(PARAM_FIXED_WORDS, paths));
+        let paths = world.l.program.op(at +% PARAM_PATH_COUNT);
+        at = at +% (PARAM_FIXED_WORDS +% paths);
     }
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
-            work = wrapping_add(work, 1);
+            work = work +% 1;
             if work > MAX_WORK {
                 return false;
             }
@@ -1930,25 +1997,64 @@ fn nonescaping_allocation(
     inout proof: AllocationProof,
     inout work: u64
 ) -> bool {
-    let mut values = ChunkSeq::new[u64]();
-    let mut views = ChunkSeq::new[u64]();
-    let mut roots = ChunkSeq::new[u64]();
-    let mut view_roots = ChunkSeq::new[u64]();
+    // A recursive call must retain its caller's aliases. Reuse the
+    // frame at each depth across sibling calls and allocation candidates.
+    let mut frame = match proof.spare.pop() {
+        Option::Some(frame) => frame,
+        Option::None => AllocationFrame {
+            values: ChunkSeq::new[u64](),
+            views: ChunkSeq::new[u64](),
+            roots: ChunkSeq::new[u64](),
+            view_roots: ChunkSeq::new[u64]()
+        },
+    };
+    frame.values.clear();
+    frame.views.clear();
+    frame.roots.clear();
+    frame.view_roots.clear();
+    let local = check_allocation_uses(
+        in world,
+        row,
+        fresh,
+        parameter,
+        view_parameter,
+        boxed,
+        scalar_elements,
+        inout frame,
+        inout proof,
+        inout work
+    );
+    proof.spare.push(sink frame);
+    local
+}
+
+fn check_allocation_uses(
+    in world: LintWorld,
+    row: FnRow,
+    fresh: InstRow,
+    parameter: u64,
+    view_parameter: bool,
+    boxed: bool,
+    scalar_elements: bool,
+    inout frame: AllocationFrame,
+    inout proof: AllocationProof,
+    inout work: u64
+) -> bool {
     if parameter == NO_ROW {
-        let _ = track_value(inout values, fresh.dest, NO_ROW);
+        let _ = track_value(inout frame.values, fresh.dest, NO_ROW);
     } else if view_parameter {
-        view_roots.push(parameter);
+        frame.view_roots.push(parameter);
     } else {
-        roots.push(parameter);
+        frame.roots.push(parameter);
     }
     let mut changed = true;
     while changed {
         changed = false;
         for b in 0..row.bc {
-            let block = world.l.program.block(wrapping_add(row.b0, b));
+            let block = world.l.program.block(row.b0 +% b);
             for j in 0..block.ic {
                 let inst = instruction_at(in world, block, j);
-                work = wrapping_add(work, 1);
+                work = work +% 1;
                 if work > MAX_WORK {
                     return false;
                 }
@@ -1958,30 +2064,30 @@ fn nonescaping_allocation(
                 {
                     let value = operand(in world, inst, BIND_VALUE);
                     let root = operand(in world, inst, BIND_SLOT);
-                    if allocation_value(in values, value) != 0 {
-                        changed = track_root(inout roots, root) || changed;
-                    } else if allocation_value(in views, value) != 0 {
-                        changed = track_root(inout view_roots, root) || changed;
+                    if allocation_value(in frame.values.as_slice(), value) != 0 {
+                        changed = track_root(inout frame.roots, root) || changed;
+                    } else if allocation_value(in frame.views.as_slice(), value) != 0 {
+                        changed = track_root(inout frame.view_roots, root) || changed;
                     }
                 } else if inst.op == Op::Write {
                     let value = operand(in world, inst, WRITE_VALUE);
-                    let owner = allocation_value(in values, value) != 0;
-                    let view = allocation_value(in views, value) != 0;
+                    let owner = allocation_value(in frame.values.as_slice(), value) != 0;
+                    let view = allocation_value(in frame.views.as_slice(), value) != 0;
                     if owner || view {
                         if !local_assignment(in world, row, inst, inout work) {
                             return false;
                         }
                         let slot = operand(in world, inst, 0);
                         if owner {
-                            changed = track_root(inout roots, slot) || changed;
+                            changed = track_root(inout frame.roots, slot) || changed;
                         } else {
-                            changed = track_root(inout view_roots, slot) || changed;
+                            changed = track_root(inout frame.view_roots, slot) || changed;
                         }
                     }
                 } else if inst.op == Op::Read {
                     let root = operand(in world, inst, 0);
-                    let owner = has_root(in roots, root);
-                    let view = has_root(in view_roots, root);
+                    let owner = has_root(in frame.roots.as_slice(), root);
+                    let view = has_root(in frame.view_roots.as_slice(), root);
                     if !owner && !view {
                         continue;
                     }
@@ -1990,15 +2096,15 @@ fn nonescaping_allocation(
                     {
                         return false;
                     }
-                    let place = wrapping_add(root, 1);
+                    let place = root +% 1;
                     if owner {
-                        changed = track_value(inout values, inst.dest, place) || changed;
+                        changed = track_value(inout frame.values, inst.dest, place) || changed;
                     } else {
-                        changed = track_value(inout views, inst.dest, place) || changed;
+                        changed = track_value(inout frame.views, inst.dest, place) || changed;
                     }
                 } else if !boxed && seq(in world, inst, in SEQ_AS_SLICE, 1) {
-                    let arg = operand(in world, inst, wrapping_add(ARG_START, ARG_VALUE));
-                    let owner = allocation_value(in values, arg);
+                    let arg = operand(in world, inst, ARG_START +% ARG_VALUE);
+                    let owner = allocation_value(in frame.values.as_slice(), arg);
                     if owner != 0
                         && local_sequence_use(
                             in world,
@@ -2007,58 +2113,68 @@ fn nonescaping_allocation(
                             scalar_elements
                         )
                     {
-                        changed = track_value(inout views, inst.dest, NO_ROW) || changed;
+                        changed = track_value(inout frame.views, inst.dest, NO_ROW) || changed;
                     }
                 }
-                if wrapping_add(roots.len(), view_roots.len()) > MAX_ESCAPE_ROOTS {
+                if (frame.roots.len() +% frame.view_roots.len()) > MAX_ESCAPE_ROOTS {
                     return false;
                 }
             }
             if block.term == Term::Jump && block.tn > JUMP_VALUE {
-                let id = world.l.program.op(wrapping_add(block.ta, JUMP_VALUE));
-                let owner = allocation_value(in values, id) != 0;
-                let view = allocation_value(in views, id) != 0;
+                let id = world.l.program.op(block.ta +% JUMP_VALUE);
+                let owner = allocation_value(in frame.values.as_slice(), id) != 0;
+                let view = allocation_value(in frame.views.as_slice(), id) != 0;
                 if owner || view {
                     let joined = allocation_join(in world, row, block);
                     if joined == none() {
                         return false;
                     }
                     if owner {
-                        changed = track_value(inout values, joined, NO_ROW) || changed;
+                        changed = track_value(inout frame.values, joined, NO_ROW) || changed;
                     } else {
-                        changed = track_value(inout views, joined, NO_ROW) || changed;
+                        changed = track_value(inout frame.views, joined, NO_ROW) || changed;
                     }
                 }
             }
         }
     }
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
             let inst = instruction_at(in world, block, j);
-            work = wrapping_add(work, wrapping_add(1, inst.n));
+            work = work +% (1 +% inst.n);
             if work > MAX_WORK {
                 return false;
             }
             // These instructions can contain captures outside SSA operands.
             if ((inst.op == Op::Closure || inst.op == Op::Handle)
-                && captures_allocation(in world, inst, in roots, in view_roots, inout work))
+                && captures_allocation(
+                    in world,
+                    inst,
+                    in frame.roots,
+                    in frame.view_roots,
+                    inout work
+                ))
                 || (inst.op == Op::Loop && inst.n != 0)
             {
                 return false;
             }
             if inst.op == Op::Write {
                 let dest = wrapping_u32(operand(in world, inst, 0));
-                if (write_touches_allocation(in world, dest, in roots)
-                    || (view_roots.len() != 0
-                        && write_touches_allocation(in world, dest, in view_roots)))
+                if (write_touches_allocation(in world, dest, in frame.roots.as_slice())
+                    || (!frame.view_roots.is_empty()
+                        && write_touches_allocation(
+                            in world,
+                            dest,
+                            in frame.view_roots.as_slice()
+                        )))
                     && !local_assignment(in world, row, inst, inout work)
                 {
                     return false;
                 }
             }
             for i in 0..inst.n {
-                if world.l.program.tag(wrapping_add(inst.a, i)) != Tag::Value
+                if world.l.program.tag(inst.a +% i) != Tag::Value
                     || (inst.op == Op::Handle
                         && i == HANDLER_STATE
                         && operand(in world, inst, 0) == 0)
@@ -2066,8 +2182,8 @@ fn nonescaping_allocation(
                     continue;
                 }
                 let value = operand(in world, inst, i);
-                let owner = allocation_value(in values, value);
-                let view = allocation_value(in views, value) != 0;
+                let owner = allocation_value(in frame.values.as_slice(), value);
+                let view = allocation_value(in frame.views.as_slice(), value) != 0;
                 if owner == 0 && !view {
                     continue;
                 }
@@ -2079,7 +2195,7 @@ fn nonescaping_allocation(
                 // A scalar extend copies elements, not the view backing.
                 if view
                     && scalar_elements
-                    && i == wrapping_add(arg_offset(1), ARG_VALUE)
+                    && i == (arg_offset(1) +% ARG_VALUE)
                     && seq(in world, inst, in SEQ_EXTEND, 2)
                     && operand(in world, inst, arg_offset(1)) == widen_u64(TyPass::In)
                 {
@@ -2110,7 +2226,7 @@ fn nonescaping_allocation(
                     }
                     continue;
                 }
-                if i != wrapping_add(ARG_START, ARG_VALUE) {
+                if i != (ARG_START +% ARG_VALUE) {
                     return false;
                 }
                 if view {
@@ -2138,19 +2254,19 @@ fn nonescaping_allocation(
                 }
             }
         }
-        work = wrapping_add(work, wrapping_add(1, block.tn));
+        work = work +% (1 +% block.tn);
         if work > MAX_WORK {
             return false;
         }
         for i in 0..block.tn {
-            let at = wrapping_add(block.ta, i);
+            let at = block.ta +% i;
             if world.l.program.tag(at) == Tag::Value {
                 let value = world.l.program.op(at);
                 if block.term == Term::Jump && i == JUMP_VALUE {
                     continue;
                 }
-                if allocation_value(in views, value) != 0
-                    || (allocation_value(in values, value) != 0
+                if allocation_value(in frame.views.as_slice(), value) != 0
+                    || (allocation_value(in frame.values.as_slice(), value) != 0
                         && !(boxed && i == 0 && block.term == Term::Match))
                 {
                     return false;
@@ -2161,7 +2277,7 @@ fn nonescaping_allocation(
     true
 }
 
-fn has_root(in roots: ChunkSeq[u64], root: u64) -> bool {
+fn has_root(in roots: Slice[u64], root: u64) -> bool {
     for i in 0..roots.len() {
         if roots.try_get(i) == Option::Some(root) {
             return true;
@@ -2170,7 +2286,7 @@ fn has_root(in roots: ChunkSeq[u64], root: u64) -> bool {
     false
 }
 
-fn write_touches_allocation(in world: LintWorld, dest: u32, in roots: ChunkSeq[u64]) -> bool {
+fn write_touches_allocation(in world: LintWorld, dest: u32, in roots: Slice[u64]) -> bool {
     let dest_len = world.l.ctx.names.size(dest);
     if dest_len == 0 {
         return true;
@@ -2202,11 +2318,11 @@ fn positive_argument(
     arg: u64,
     inout work: u64
 ) -> bool {
-    let argument = operand(in world, call, wrapping_add(arg_offset(arg), ARG_VALUE));
+    let argument = operand(in world, call, arg_offset(arg) +% ARG_VALUE);
     let mut prev = index;
     while prev > 0 && work < MAX_WORK {
-        prev = wrapping_sub(prev, 1);
-        work = wrapping_add(work, 1);
+        prev = prev -% 1;
+        work = work +% 1;
         let inst = instruction_at(in world, block, prev);
         if widen_u64(inst.dest) == argument {
             return inst.op == Op::Const
@@ -2229,8 +2345,14 @@ fn allocation_to_region(
     if f.fip {
         return;
     }
+    let mut proof = AllocationProof {
+        spare: ChunkSeq::new[AllocationFrame](),
+        active: ChunkSeq::new[AllocationParameter](),
+        used: false,
+        grew: false
+    };
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
             if work >= MAX_WORK {
                 return;
@@ -2262,11 +2384,9 @@ fn allocation_to_region(
             let scalar_elements = element.kind == TyKind::Named
                 && element.n == 0
                 && world.l.ctx.world.k.is_scalar(element.name);
-            let mut proof = AllocationProof {
-                active: ChunkSeq::new[AllocationParameter](),
-                used: false,
-                grew: !needs_growth
-            };
+            proof.used = false;
+            proof.grew = !needs_growth;
+
             if nonescaping_allocation(
                 in world,
                 row,
@@ -2337,7 +2457,7 @@ fn checked_word_sequence(
     let mut append = false;
     let mut read = false;
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for i in 0..block.ic {
             let inst = instruction_at(in world, block, i);
             if allocation_span(inst, ctor)
@@ -2383,8 +2503,8 @@ fn region_source_names_free(in tokens: Tokens, in bytes: Slice[u8], start: u64, 
         }
         let lo = simd_token_start(in tokens, i);
         let hi = token_end(in tokens, i);
-        let relative = if wrapping_sub(hi, lo) > 2 && bytes_at(in bytes, lo, in "r#".as_bytes()) {
-            wrapping_add(lo, 2)
+        let relative = if (hi -% lo) > 2 && bytes_at(in bytes, lo, in "r#".as_bytes()) {
+            lo +% 2
         } else {
             lo
         };
@@ -2411,8 +2531,8 @@ fn allocation_mentions_owner(
             break;
         }
         let hi = token_end(in tokens, i);
-        let raw = wrapping_sub(hi, lo) > 2 && bytes_at(in bytes, lo, in "r#".as_bytes());
-        let start = if raw { wrapping_add(lo, 2) } else { lo };
+        let raw = (hi -% lo) > 2 && bytes_at(in bytes, lo, in "r#".as_bytes());
+        let start = if raw { lo +% 2 } else { lo };
         if bytes[start..hi].eq(in name) {
             return true;
         }
@@ -2430,11 +2550,11 @@ fn capacity_value(
     depth: u64,
     inout work: u64
 ) -> Option[u64] {
-    work = wrapping_add(work, 1);
+    work = work +% 1;
     if depth >= REGION_CONST_DEPTH || work > MAX_WORK {
         return Option::None;
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     if e.kind == EX_LITERAL {
         let lit = lit_at(in ast, e.a);
         if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
@@ -2443,8 +2563,8 @@ fn capacity_value(
     } else if e.kind == EX_NAME {
         let mut cursor = before;
         while cursor > 0 {
-            cursor = wrapping_sub(cursor, 1);
-            work = wrapping_add(work, 1);
+            cursor = cursor -% 1;
+            work = work +% 1;
             if work > MAX_WORK {
                 return Option::None;
             }
@@ -2475,23 +2595,23 @@ fn capacity_value(
         let right = capacity_value(in ast, block, before, expr_at(in ast, e.c), next, inout work)?;
         let op = lint_name_bytes(in ast, e.a);
         if op.as_slice().eq(in "+%".as_bytes()) || op.as_slice().eq(in "+".as_bytes()) {
-            if left > wrapping_sub(NO_ROW, right) {
+            if left > (NO_ROW -% right) {
                 return Option::None;
             }
-            return Option::Some(wrapping_add(left, right));
+            return Option::Some(left +% right);
         }
         if op.as_slice().eq(in "-%".as_bytes()) || op.as_slice().eq(in "-".as_bytes()) {
             if left < right {
                 return Option::None;
             }
-            return Option::Some(wrapping_sub(left, right));
+            return Option::Some(left -% right);
         }
         if op.as_slice().eq(in "*%".as_bytes()) || op.as_slice().eq(in "*".as_bytes()) {
             // The product of two half-width operands fits in one word.
             if left > 4294967295 || right > 4294967295 {
                 return Option::None;
             }
-            return Option::Some(wrapping_mul(left, right));
+            return Option::Some(left *% right);
         }
     }
     Option::None
@@ -2542,12 +2662,12 @@ fn lone_push(in ast: Ast, block: ExprNode) -> Option[ExprNode] {
 // Balanced selection keeps the generated expression depth logarithmic.
 // Every value is evaluated in order before the lookup index is evaluated.
 fn emit_region_selection(inout result: ChunkSeq[u8], lo: u64, hi: u64) {
-    if wrapping_add(lo, 1) == hi {
+    if (lo +% 1) == hi {
         result.extend(in REGION_VALUE_NAME.as_bytes());
         push_decimal(inout result, lo);
         return;
     }
-    let split = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+    let split = lo +% ((hi -% lo) / 2);
     result.extend(in "if lint_region_index < ".as_bytes());
     push_decimal(inout result, split);
     result.extend(in " { ".as_bytes());
@@ -2591,8 +2711,8 @@ pub fn allocation_region_replacement(
     if at == NO_ROW {
         return Option::None;
     }
-    let first = wrapping_add(at, 1);
-    let mut count = wrapping_sub(total, first);
+    let first = at +% 1;
+    let mut count = total -% first;
     if count == 0 || count > MAX_REGION_WORDS {
         return Option::None;
     }
@@ -2675,7 +2795,7 @@ pub fn allocation_region_replacement(
             if high < low || (iter.c != 0 && high == NO_ROW) {
                 return Option::None;
             }
-            count = wrapping_add(wrapping_sub(high, low), if iter.c == 0 { 0 } else { 1 });
+            count = (high -% low) +% (if iter.c == 0 { 0 } else { 1 });
             if count == 0 || count > amount || count > MAX_REGION_WORDS {
                 return Option::None;
             }
@@ -2717,7 +2837,7 @@ pub fn allocation_region_replacement(
     }
     let mut delimiter = token_lower_bound(in tokens, widen_u64(ctor.end));
     while simd_token_kind(in tokens, delimiter) == k_whitespace() {
-        delimiter = wrapping_add(delimiter, 1);
+        delimiter = delimiter +% 1;
     }
     if simd_token_kind(in tokens, delimiter) != k_semi() {
         return Option::None;
@@ -2778,7 +2898,7 @@ pub fn allocation_region_replacement(
     } else {
         replacement.extend(in ") } else { Option::None } }".as_bytes());
     }
-    Option::Some(AllocationBody { start: start, end: end })
+    Option::Some(AllocationBody { start, end })
 }
 
 fn variant_index(in world: LintWorld, adt: Adt, qualified: u64) -> Option[u64] {
@@ -2789,7 +2909,7 @@ fn variant_index(in world: LintWorld, adt: Adt, qualified: u64) -> Option[u64] {
     text.extend(in PATH_SEP.as_bytes());
     let prefix = text.len();
     for i in 0..widen_u64(adt.vn) {
-        let index = wrapping_add(widen_u64(adt.va), i);
+        let index = widen_u64(adt.va) +% i;
         let variant = world.l.ctx.world.variant(index);
         world.l.ctx.names.write(variant.name, inout text);
         if world.l.ctx.names.spells(wrapping_u32(qualified), in text.as_slice()) {
@@ -2802,7 +2922,7 @@ fn variant_index(in world: LintWorld, adt: Adt, qualified: u64) -> Option[u64] {
 
 fn retained_field_index(in world: LintWorld, variant: Variant, name: u64) -> Option[u64] {
     for i in 0..widen_u64(variant.fc) {
-        let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), i));
+        let field = world.l.ctx.world.field(widen_u64(variant.fa) +% i);
         if widen_u64(field.name) == name {
             return Option::Some(i);
         }
@@ -2814,11 +2934,11 @@ fn retained_field_index(in world: LintWorld, variant: Variant, name: u64) -> Opt
 // generic instantiation. Resolve a bare formal against the matched enum
 // so a concrete argument can also match a non-generic destination field.
 fn fip_type(in world: LintWorld, adt: Adt, enum_ty: u32, variant: Variant, index: u64) -> u32 {
-    let ty = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), index)).ty;
+    let ty = world.l.ctx.world.field(widen_u64(variant.fa) +% index).ty;
     let t = world.l.ctx.types.node(ty);
     if t.kind == TyKind::Named && t.n == 0 {
         for i in 0..widen_u64(adt.gn) {
-            let formal = world.l.ctx.world.generic(wrapping_add(widen_u64(adt.ga), i));
+            let formal = world.l.ctx.world.generic(widen_u64(adt.ga) +% i);
             if !formal.row && formal.name == t.name {
                 return world.l.ctx.types.arg(enum_ty, i);
             }
@@ -2830,12 +2950,7 @@ fn fip_type(in world: LintWorld, adt: Adt, enum_ty: u32, variant: Variant, index
 // Every field occupies at least one word. If the shorter prefix of
 // field types is contained in the longer prefix, the offsets differ.
 // Incomparable prefixes can have coincident byte lengths.
-fn prefix_contains(
-    in longer: ChunkSeq[u32],
-    end: u64,
-    in shorter: ChunkSeq[u32],
-    count: u64
-) -> bool {
+fn prefix_contains(in longer: Slice[u32], end: u64, in shorter: Slice[u32], count: u64) -> bool {
     let mut used = ChunkSeq::new[bool]();
     used.resize(end, false);
     for i in 0..count {
@@ -2893,7 +3008,7 @@ pub fn copy_product_bytes(in world: LintWorld, ty: u32) -> u64 {
         in bounds
     );
     if mode == TyMode::Copy {
-        wrapping_mul(words, BYTES_PER_WORD)
+        words *% BYTES_PER_WORD
     } else {
         0
     }
@@ -2907,13 +3022,13 @@ fn payload_words(
     depth: u64,
     inout work: u64
 ) -> u64 {
-    work = wrapping_add(work, wrapping_add(1, scope));
+    work = work +% (1 +% scope);
     if depth > FIP_LAYOUT_DEPTH || work > MAX_WORK || ty == none() {
         return 0;
     }
     let t = world.l.ctx.types.node(ty);
     let k = world.l.ctx.world.k;
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     if t.kind == TyKind::Tuple {
         let mut size: u64 = 0;
         for i in 0..widen_u64(t.n) {
@@ -2925,7 +3040,7 @@ fn payload_words(
                 next,
                 inout work
             );
-            size = wrapping_add(size, part);
+            size = size +% part;
             if part == 0 || size > FIP_MAX_BYTES / BYTES_PER_WORD {
                 return 0;
             }
@@ -2940,7 +3055,7 @@ fn payload_words(
     }
     if t.n == 0 {
         for i in 0..scope {
-            if let Option::Some(arg) = env.try_get(wrapping_sub(wrapping_sub(scope, 1), i)) {
+            if let Option::Some(arg) = env.try_get((scope -% 1) -% i) {
                 if t.name == arg.formal {
                     return payload_words(
                         in world,
@@ -2989,22 +3104,18 @@ fn payload_words(
     }
     let mark = env.len();
     for i in 0..widen_u64(adt.gn) {
-        let formal = world.l.ctx.world.generic(wrapping_add(widen_u64(adt.ga), i));
-        env.push(LayoutActual {
-            formal: formal.name,
-            actual: world.l.ctx.types.arg(ty, i),
-            scope: scope
-        });
+        let formal = world.l.ctx.world.generic(widen_u64(adt.ga) +% i);
+        env.push(LayoutActual { formal: formal.name, actual: world.l.ctx.types.arg(ty, i), scope });
     }
     let inner = env.len();
     let mut max: u64 = 1;
     for i in 0..widen_u64(adt.vn) {
-        let variant = world.l.ctx.world.variant(wrapping_add(widen_u64(adt.va), i));
+        let variant = world.l.ctx.world.variant(widen_u64(adt.va) +% i);
         let mut size: u64 = if adt.is_enum { 1 } else { 0 };
         for j in 0..widen_u64(variant.fc) {
-            let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), j));
+            let field = world.l.ctx.world.field(widen_u64(variant.fa) +% j);
             let part = payload_words(in world, field.ty, inout env, inner, next, inout work);
-            size = wrapping_add(size, part);
+            size = size +% part;
             if part == 0 || size > FIP_MAX_BYTES / BYTES_PER_WORD {
                 env.truncate(mark);
                 return 0;
@@ -3027,7 +3138,7 @@ fn variant_offsets(
 ) -> ChunkSeq[u64] {
     let mut env = ChunkSeq::new[LayoutActual]();
     for i in 0..widen_u64(adt.gn) {
-        let formal = world.l.ctx.world.generic(wrapping_add(widen_u64(adt.ga), i));
+        let formal = world.l.ctx.world.generic(widen_u64(adt.ga) +% i);
         env.push(LayoutActual {
             formal: formal.name,
             actual: world.l.ctx.types.arg(enum_ty, i),
@@ -3039,9 +3150,9 @@ fn variant_offsets(
     let mut size: u64 = 1;
     for i in 0..widen_u64(variant.fc) {
         offsets.push(size);
-        let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), i));
+        let field = world.l.ctx.world.field(widen_u64(variant.fa) +% i);
         let width = payload_words(in world, field.ty, inout env, scope, 0, inout work);
-        size = wrapping_add(size, width);
+        size = size +% width;
         if width == 0 || size > FIP_MAX_BYTES / BYTES_PER_WORD {
             return ChunkSeq::new[u64]();
         }
@@ -3057,12 +3168,18 @@ fn fip_origins(
     in world: LintWorld,
     block: BlockRow,
     end: u64,
-    inout slots: ChunkSeq[u64]
+    in slots: Slice[u64]
 ) -> Option[ChunkSeq[u64]] {
     let mut origins = ChunkSeq::new[u64]();
+    // Each instruction can add at most one bind alias.
+    let mut names = ChunkSeq::new[u64]();
     let mut indices = ChunkSeq::new[u64]();
+    let mut count = slots.len();
+    names.resize(count +% end, NO_ROW);
+    indices.resize(count +% end, NO_ROW);
     for i in 0..slots.len() {
-        indices.push(i);
+        let _ = names.try_set(i, slots.try_get(i)?);
+        let _ = indices.try_set(i, i);
     }
     for i in 1..end {
         let inst = instruction_at(in world, block, i);
@@ -3076,13 +3193,14 @@ fn fip_origins(
             let value = operand(in world, inst, BIND_VALUE);
             let index = origins.try_get(value).unwrap_or(NO_ROW);
             if index != NO_ROW {
-                slots.push(operand(in world, inst, BIND_SLOT));
-                indices.push(index);
+                let _ = names.try_set(count, operand(in world, inst, BIND_SLOT));
+                let _ = indices.try_set(count, index);
+                count = count +% 1;
             }
         } else if inst.op == Op::Read {
             let name = operand(in world, inst, 0);
-            for j in 0..slots.len() {
-                if slots.try_get(j) != Option::Some(name) {
+            for j in 0..count {
+                if names.try_get(j) != Option::Some(name) {
                     continue;
                 }
                 if operand(in world, inst, READ_PASS) == widen_u64(TyPass::Inout) {
@@ -3091,7 +3209,7 @@ fn fip_origins(
                 if rooted_read(in world, inst, name, TyPass::Sink) {
                     let id = widen_u64(inst.dest);
                     if id >= origins.len() {
-                        origins.resize(wrapping_add(id, 1), NO_ROW);
+                        origins.resize(id +% 1, NO_ROW);
                     }
                     let _ = origins.try_set(id, indices.try_get(j).unwrap_or(NO_ROW));
                 }
@@ -3114,10 +3232,8 @@ fn fip_arm(
     if block.ic < 2 {
         return Option::None;
     }
-    let result = if block.term == Term::Jump
-        && world.l.program.op(wrapping_add(p, JUMP_COUNT)) == 1
-    {
-        world.l.program.op(wrapping_add(p, JUMP_VALUE))
+    let result = if block.term == Term::Jump && world.l.program.op(p +% JUMP_COUNT) == 1 {
+        world.l.program.op(p +% JUMP_VALUE)
     } else if block.term == Term::Return {
         world.l.program.op(p)
     } else {
@@ -3126,37 +3242,29 @@ fn fip_arm(
     let bind = instruction_at(in world, block, 0);
     let variant = if boxed { BOX_BIND_VARIANT } else { BIND_KIND };
     if bind.op != Op::Bind
-        || bind.n <= wrapping_add(variant, PAT_CTOR_COUNT)
+        || bind.n <= (variant +% PAT_CTOR_COUNT)
         || operand(in world, bind, BIND_VALUE) != widen_u64(matched.dest)
         || (boxed
             && (!box_pattern_consumes(in world, bind)
-                || !name_is(
-                    in world,
-                    operand(in world, bind, wrapping_sub(variant, 1)),
-                    in BOX_FIELD
-                )))
+                || !name_is(in world, operand(in world, bind, variant -% 1), in BOX_FIELD)))
         || operand(in world, bind, variant) != Pat::Constructor
     {
         return Option::None;
     }
-    let from = variant_index(
-        in world,
-        adt,
-        operand(in world, bind, wrapping_add(variant, PAT_CTOR_NAME))
-    )?;
+    let from = variant_index(in world, adt, operand(in world, bind, variant +% PAT_CTOR_NAME))?;
     let src = world.l.ctx.world.variant(from);
     let n = widen_u64(src.fc);
-    let fields = wrapping_add(variant, PAT_FIELDS);
+    let fields = variant +% PAT_FIELDS;
     // Index by source field declaration order; written pattern order is
     // not an offset. Every field has a distinct plain binder.
     let extra = if boxed { 3 } else { 2 };
     if n == 0
-        || operand(in world, bind, wrapping_add(variant, PAT_CTOR_COUNT)) != n
+        || operand(in world, bind, variant +% PAT_CTOR_COUNT) != n
         || block.ic < extra
         || block.ic > MAX_WORK
-        || wrapping_mul(block.ic, block.ic) > MAX_WORK
+        || (block.ic *% block.ic) > MAX_WORK
         || n > MAX_WORK
-        || wrapping_mul(n, n) > MAX_WORK
+        || (n *% n) > MAX_WORK
     {
         return Option::None;
     }
@@ -3168,15 +3276,15 @@ fn fip_arm(
             return Option::None;
         }
         let index = retained_field_index(in world, src, operand(in world, bind, at))?;
-        let kind = operand(in world, bind, wrapping_add(at, 1));
+        let kind = operand(in world, bind, at +% 1);
         if kind == Pat::Bind {
             if slots.try_get(index).unwrap_or(0) != NO_ROW {
                 return Option::None;
             }
-            let _ = slots.try_set(index, operand(in world, bind, wrapping_add(at, PAT_FIELD_SLOT)));
-            at = wrapping_add(at, PAT_FIELD_BIND_WORDS);
+            let _ = slots.try_set(index, operand(in world, bind, at +% PAT_FIELD_SLOT));
+            at = at +% PAT_FIELD_BIND_WORDS;
         } else if kind == Pat::Wild {
-            at = wrapping_add(at, FIP_FIELD_WILD_WORDS);
+            at = at +% FIP_FIELD_WILD_WORDS;
         } else {
             return Option::None;
         }
@@ -3184,9 +3292,9 @@ fn fip_arm(
     if at != bind.n {
         return Option::None;
     }
-    let data_at = wrapping_sub(block.ic, wrapping_sub(extra, 1));
+    let data_at = block.ic -% (extra -% 1);
     let data = instruction_at(in world, block, data_at);
-    let rebuild = instruction_at(in world, block, wrapping_sub(block.ic, 1));
+    let rebuild = instruction_at(in world, block, block.ic -% 1);
     if data.op != Op::Data
         || data.ty != enum_ty
         || rebuild.ty != matched.ty
@@ -3202,38 +3310,40 @@ fn fip_arm(
     let m = widen_u64(dst.fc);
     if m == 0
         || m > MAX_WORK
-        || wrapping_mul(m, m) > MAX_WORK
+        || (m *% m) > MAX_WORK
         || operand(in world, data, DATA_COUNT) != m
-        || data.n != wrapping_add(DATA_FIELDS, wrapping_mul(m, DATA_FIELD_WORDS))
+        || data.n != (DATA_FIELDS +% (m *% DATA_FIELD_WORDS))
     {
         return Option::None;
     }
     let mut work: u64 = 0;
     let old_offsets = variant_offsets(in world, adt, enum_ty, src, inout work);
     let new_offsets = variant_offsets(in world, adt, enum_ty, dst, inout work);
-    let concrete = old_offsets.len() != 0 && new_offsets.len() != 0;
+    let concrete = !old_offsets.is_empty() && !new_offsets.is_empty();
     if work > MAX_WORK || (concrete && old_offsets.try_get(n) != new_offsets.try_get(m)) {
         return Option::None;
     }
     let mut before = ChunkSeq::new[u32]();
     let mut after = ChunkSeq::new[u32]();
+    before.resize(n, none());
+    after.resize(m, none());
     for i in 0..n {
-        before.push(fip_type(in world, adt, enum_ty, src, i));
+        let _ = before.try_set(i, fip_type(in world, adt, enum_ty, src, i));
     }
     for i in 0..m {
-        after.push(fip_type(in world, adt, enum_ty, dst, i));
+        let _ = after.try_set(i, fip_type(in world, adt, enum_ty, dst, i));
     }
-    if !concrete && (n != m || !prefix_contains(in before, n, in after, n)) {
+    if !concrete && (n != m || !prefix_contains(in before.as_slice(), n, in after.as_slice(), n)) {
         return Option::None;
     }
-    let origins = fip_origins(in world, block, data_at, inout slots)?;
+    let origins = fip_origins(in world, block, data_at, in slots)?;
     let mut shifted = false;
     let mut used = ChunkSeq::new[bool]();
     used.resize(n, false);
     for i in 0..m {
-        let at = wrapping_add(DATA_FIELDS, wrapping_mul(i, DATA_FIELD_WORDS));
+        let at = DATA_FIELDS +% (i *% DATA_FIELD_WORDS);
         let to_index = retained_field_index(in world, dst, operand(in world, data, at))?;
-        let value = operand(in world, data, wrapping_add(at, DATA_FIELD_VALUE));
+        let value = operand(in world, data, at +% DATA_FIELD_VALUE);
         let from_index = origins.try_get(value).unwrap_or(NO_ROW);
         if from_index == NO_ROW {
             continue;
@@ -3247,9 +3357,11 @@ fn fip_arm(
         if concrete {
             shifted = shifted || old_offsets.try_get(from_index) != new_offsets.try_get(to_index);
         } else if from_index < to_index {
-            shifted = shifted || prefix_contains(in after, to_index, in before, from_index);
+            shifted = shifted
+                || prefix_contains(in after.as_slice(), to_index, in before.as_slice(), from_index);
         } else if to_index < from_index {
-            shifted = shifted || prefix_contains(in before, from_index, in after, to_index);
+            shifted = shifted
+                || prefix_contains(in before.as_slice(), from_index, in after.as_slice(), to_index);
         }
     }
     if shifted {
@@ -3270,7 +3382,7 @@ fn fip_layout(
     if f.fip || block.term != Term::Match || block.ic == 0 {
         return;
     }
-    let matched = instruction_at(in world, block, wrapping_sub(block.ic, 1));
+    let matched = instruction_at(in world, block, block.ic -% 1);
     let root = operand(in world, matched, 0);
     if world.l.program.op(block.ta) != widen_u64(matched.dest)
         || !rooted_read(in world, matched, root, TyPass::Sink)
@@ -3300,7 +3412,7 @@ fn fip_layout(
     // Terminator pattern words are interleaved with Tag::Block arm targets.
     // Only inspect actual targets, never an unrelated block with a Bind.
     for i in MATCH_ARMS..block.tn {
-        let at = wrapping_add(block.ta, i);
+        let at = block.ta +% i;
         if world.l.program.tag(at) != Tag::Block {
             continue;
         }
@@ -3308,7 +3420,7 @@ fn fip_layout(
         if target >= row.bc {
             continue;
         }
-        let arm = world.l.program.block(wrapping_add(row.b0, target));
+        let arm = world.l.program.block(row.b0 +% target);
         if let Option::Some(rebuild) = fip_arm(in world, arm, matched, enum_ty, adt, boxed) {
             if rebuild.s0 < rebuild.s1
                 && rebuild.s0 >= widen_u64(f.start)
@@ -3333,10 +3445,10 @@ fn returned_record(
 ) -> bool {
     let mut current = block;
     let mut result = widen_u64(inst.dest);
-    let mut at = wrapping_add(start, 1);
+    let mut at = start +% 1;
     for _ in 0..row.bc {
-        while wrapping_add(at, 1) < current.ic {
-            work = wrapping_add(work, 1);
+        while(at +% 1) < current.ic {
+            work = work +% 1;
             if work > MAX_WORK {
                 return false;
             }
@@ -3355,15 +3467,15 @@ fn returned_record(
             } else {
                 break;
             };
-            at = wrapping_add(at, 1);
+            at = at +% 1;
             let mut forwarded = false;
             while at < current.ic {
-                work = wrapping_add(work, 1);
+                work = work +% 1;
                 if work > MAX_WORK {
                     return false;
                 }
                 let next = instruction_at(in world, current, at);
-                at = wrapping_add(at, 1);
+                at = at +% 1;
                 if next.op == Op::Read && operand(in world, next, 0) == slot {
                     if next.ty != inst.ty || !rooted_read(in world, next, slot, TyPass::Sink) {
                         return false;
@@ -3393,12 +3505,12 @@ fn returned_record(
             return false;
         }
         let joined = allocation_join(in world, row, current);
-        if joined == none() || world.l.program.op(wrapping_add(current.ta, JUMP_VALUE)) != result {
+        if joined == none() || world.l.program.op(current.ta +% JUMP_VALUE) != result {
             return false;
         }
         result = widen_u64(joined);
         at = 0;
-        current = world.l.program.block(wrapping_add(row.b0, world.l.program.op(current.ta)));
+        current = world.l.program.block(row.b0 +% world.l.program.op(current.ta));
     }
     false
 }
@@ -3415,8 +3527,8 @@ fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> Ch
     let adt = world.l.ctx.world.adt(index);
 
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
-        work = wrapping_add(work, wrapping_add(block.ic, 1));
+        let block = world.l.program.block(row.b0 +% b);
+        work = work +% (block.ic +% 1);
         if work > MAX_WORK {
             return ChunkSeq::new[u64]();
         }
@@ -3438,7 +3550,7 @@ fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> Ch
                 continue;
             };
             let total = widen_u64(world.l.ctx.world.variant(variant).fc);
-            if inst.n == wrapping_add(DATA_FIELDS, wrapping_mul(total, DATA_FIELD_WORDS))
+            if inst.n == (DATA_FIELDS +% (total *% DATA_FIELD_WORDS))
                 && operand(in world, inst, DATA_COUNT) == total
                 && returned_record(in world, row, block, inst, i, inout work)
             {
@@ -3452,17 +3564,17 @@ fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> Ch
     while changed {
         changed = false;
         for i in 0..row.bc {
-            let b = wrapping_sub(wrapping_sub(row.bc, 1), i);
+            let b = (row.bc -% 1) -% i;
             if stops.try_get(b).unwrap_or(NO_ROW) != NO_ROW {
                 continue;
             }
-            let block = world.l.program.block(wrapping_add(row.b0, b));
-            work = wrapping_add(work, wrapping_add(block.tn, 1));
+            let block = world.l.program.block(row.b0 +% b);
+            work = work +% (block.tn +% 1);
             if work > MAX_WORK {
                 return ChunkSeq::new[u64]();
             }
             for j in 0..block.tn {
-                let at = wrapping_add(block.ta, j);
+                let at = block.ta +% j;
                 if world.l.program.tag(at) == Tag::Block
                     && stops.try_get(world.l.program.op(at)).unwrap_or(NO_ROW) != NO_ROW
                 {
@@ -3498,9 +3610,9 @@ fn hazard_move(in world: LintWorld, inst: InstRow, field: u64, in bounds: Bounds
             CLOSURE_ALIASES
         };
         let aliases = operand(in world, inst, offset);
-        let at = wrapping_add(wrapping_add(offset, 1), wrapping_mul(aliases, HANDLER_PAIR));
+        let at = (offset +% 1) +% (aliases *% HANDLER_PAIR);
         for i in 0..operand(in world, inst, at) {
-            let slot = wrapping_add(wrapping_add(at, 1), wrapping_mul(i, HANDLER_PAIR));
+            let slot = (at +% 1) +% (i *% HANDLER_PAIR);
             if operand(in world, inst, slot) == field {
                 return true;
             }
@@ -3529,15 +3641,12 @@ fn hazard_lift(in world: LintWorld, body: u64, in prefix: Str) -> Option[FnRow] 
     name.push(HANDLER_SEPARATOR);
     push_decimal(inout name, expr.s1);
     let symbol = world.l.ctx.names.lookup(in name.as_slice());
-    if symbol != none() {
-        for i in 0..world.l.program.fn_count() {
-            let row = world.l.program.function(i);
-            if row.name == symbol {
-                return Option::Some(row);
-            }
-        }
+    let i = world.rows.try_get(widen_u64(symbol))?;
+    if i == NO_ROW {
+        Option::None
+    } else {
+        Option::Some(world.l.program.function(i))
     }
-    Option::None
 }
 
 // Enter the checked handler body with its local failure capability.
@@ -3554,6 +3663,7 @@ fn hazard_handler(
     state: u8,
     handled: u8,
     depth: u64,
+    inout pending: ChunkSeq[u64],
     inout work: u64,
     inout found: ChunkSeq[IdiomFinding]
 ) {
@@ -3591,21 +3701,19 @@ fn hazard_handler(
                 state,
                 local,
                 none(),
-                wrapping_add(depth, 1),
+                depth +% 1,
+                inout pending,
                 inout work,
                 inout found
             );
         }
         if (state & HAZARD_MOVED) != 0 {
-            for j in 0..wrapping_add(hd.op_count, 1) {
-                let clause = world.l.ast.clause(wrapping_add(hd.return_clause, j));
+            for j in 0..(hd.op_count +% 1) {
+                let clause = world.l.ast.clause(hd.return_clause +% j);
                 if let Option::Some(body) = hazard_lift(in world, clause.body, in HANDLER_CLAUSE) {
                     let mut resume = none();
                     if j != 0 && clause.pattern_count != 0 {
-                        let last = wrapping_add(
-                            clause.pattern_start,
-                            wrapping_sub(clause.pattern_count, 1)
-                        );
+                        let last = clause.pattern_start +% (clause.pattern_count -% 1);
                         let pat = world.l.ast.pt(world.l.ast.x(last));
                         if pat.kind == Pat::Bind {
                             resume = wrapping_u32(pat.a);
@@ -3624,7 +3732,8 @@ fn hazard_handler(
                         state,
                         handled,
                         resume,
-                        wrapping_add(depth, 1),
+                        depth +% 1,
+                        inout pending,
                         inout work,
                         inout found
                     );
@@ -3650,8 +3759,8 @@ fn hazard_call(
     }
     let value = operand(in world, inst, 0);
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
-        work = wrapping_add(work, wrapping_add(block.ic, 1));
+        let block = world.l.program.block(row.b0 +% b);
+        work = work +% (block.ic +% 1);
         if work > MAX_WORK {
             return false;
         }
@@ -3668,7 +3777,7 @@ fn hazard_call(
             }
             let effects = world.l.ctx.types.row(callable.r2);
             for j in 0..widen_u64(effects.n) {
-                let effect = world.l.ctx.types.effect_at(wrapping_add(widen_u64(effects.a), j));
+                let effect = world.l.ctx.types.effect_at(widen_u64(effects.a) +% j);
                 if effect.n != 1
                     || !world.l.ctx.names.spells(effect.name, in "Fail".as_bytes())
                     || (effect.label == 0 && (handled & HAZARD_OVERFLOW) != 0)
@@ -3695,15 +3804,21 @@ fn hazard_call(
 // Follow concrete callees once per symbol. Declaring an unused Fail
 // capability alone does not put a moved field at risk. Outlined handler
 // bodies are distinct rows and do not leak handled failures into this walk.
-fn hazard_direct(in world: LintWorld, inst: InstRow, handled: u8, inout work: u64) -> bool {
-    let mut pending = ChunkSeq::new[u64]();
+fn hazard_direct(
+    in world: LintWorld,
+    inst: InstRow,
+    handled: u8,
+    inout pending: ChunkSeq[u64],
+    inout work: u64
+) -> bool {
+    pending.clear();
     pending.push(operand(in world, inst, 0));
     let mut next: u64 = 0;
     while next < pending.len() {
         let name = pending.try_get(next).unwrap_or(NO_ROW);
-        next = wrapping_add(next, 1);
+        next = next +% 1;
         for i in 0..world.l.program.fn_count() {
-            work = wrapping_add(work, 1);
+            work = work +% 1;
             if work > MAX_WORK {
                 return false;
             }
@@ -3712,8 +3827,8 @@ fn hazard_direct(in world: LintWorld, inst: InstRow, handled: u8, inout work: u6
                 continue;
             }
             for b in 0..row.bc {
-                let block = world.l.program.block(wrapping_add(row.b0, b));
-                work = wrapping_add(work, wrapping_add(block.ic, 1));
+                let block = world.l.program.block(row.b0 +% b);
+                work = work +% (block.ic +% 1);
                 if work > MAX_WORK {
                     return false;
                 }
@@ -3721,11 +3836,11 @@ fn hazard_direct(in world: LintWorld, inst: InstRow, handled: u8, inout work: u6
                     let op = instruction_at(in world, block, j);
                     if op.op == Op::Call {
                         let callee = operand(in world, op, 0);
-                        work = wrapping_add(work, pending.len());
+                        work = work +% pending.len();
                         if work > MAX_WORK {
                             return false;
                         }
-                        if !has_root(in pending, callee) {
+                        if !has_root(in pending.as_slice(), callee) {
                             pending.push(callee);
                         }
                     } else if op.op == Op::Indirect {
@@ -3757,6 +3872,7 @@ fn checked_arithmetic_checkpoint(
     in world: LintWorld,
     f: FnNode,
     row: FnRow,
+    inout pending: ChunkSeq[u64],
     inout work: u64,
     inst: InstRow,
     fi: u64,
@@ -3764,7 +3880,7 @@ fn checked_arithmetic_checkpoint(
     inout found: ChunkSeq[IdiomFinding]
 ) {
     let call = if inst.op == Op::Call {
-        hazard_direct(in world, inst, handled, inout work)
+        hazard_direct(in world, inst, handled, inout pending, inout work)
     } else {
         hazard_call(in world, row, inst, handled, inout work)
     };
@@ -3785,7 +3901,7 @@ fn checked_arithmetic_checkpoint(
         {
             // Multiple moved fields can share one failing instruction.
             for offset in 0..found.len() {
-                let idx = wrapping_sub(wrapping_sub(found.len(), 1), offset);
+                let idx = (found.len() -% 1) -% offset;
                 if let Option::Some(prior) = found.try_get(idx) {
                     if prior.code != CHECKED_ARITH_HAZARD || prior.function_index != fi {
                         break;
@@ -3817,6 +3933,7 @@ fn hazard_flow(
     handled: u8,
     resume: u32,
     depth: u64,
+    inout pending: ChunkSeq[u64],
     inout work: u64,
     inout found: ChunkSeq[IdiomFinding]
 ) {
@@ -3827,8 +3944,9 @@ fn hazard_flow(
     if depth == 0 {
         stops = hazard_stops(in world, row, record_ty, inout work);
     } else {
+        stops.resize(row.bc, NO_ROW);
         for i in 0..row.bc {
-            stops.push(world.l.program.block(wrapping_add(row.b0, i)).ic);
+            let _ = stops.try_set(i, world.l.program.block(row.b0 +% i).ic);
         }
     }
     if stops.try_get(start).unwrap_or(NO_ROW) == NO_ROW {
@@ -3839,19 +3957,19 @@ fn hazard_flow(
     if depth == 0 {
         for b in 0..row.bc {
             if stops.try_get(b).unwrap_or(NO_ROW) == NO_ROW {
-                let block = world.l.program.block(wrapping_add(row.b0, b));
+                let block = world.l.program.block(row.b0 +% b);
                 let _ = stops.try_set(b, block.ic);
             }
         }
     }
-    let mut pending = ChunkSeq::new[u64]();
+    pending.clear();
     let mut inputs = ChunkSeq::new[u8]();
     inputs.resize(row.bc, 0);
     let _ = inputs.try_set(start, initial);
     pending.push(start);
     while let Option::Some(b) = pending.pop() {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
-        work = wrapping_add(work, wrapping_add(block.ic, wrapping_add(block.tn, 1)));
+        let block = world.l.program.block(row.b0 +% b);
+        work = work +% (block.ic +% (block.tn +% 1));
         if work >= MAX_WORK {
             return;
         }
@@ -3866,7 +3984,7 @@ fn hazard_flow(
             continue;
         }
         for j in 0..block.tn {
-            let at = wrapping_add(block.ta, j);
+            let at = block.ta +% j;
             if world.l.program.tag(at) != Tag::Block {
                 continue;
             }
@@ -3881,12 +3999,13 @@ fn hazard_flow(
             }
         }
     }
+    // The worklist is drained. Handler recursion and direct-call checks can reuse it.
     for b in 0..row.bc {
         let mut state = inputs.try_get(b).unwrap_or(0);
         if state == 0 {
             continue;
         }
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         let begin = if b == start { first } else { 0 };
         let stop = stops.try_get(b).unwrap_or(NO_ROW);
         for j in begin..stop {
@@ -3903,6 +4022,7 @@ fn hazard_flow(
                     state,
                     handled,
                     depth,
+                    inout pending,
                     inout work,
                     inout found
                 );
@@ -3917,6 +4037,7 @@ fn hazard_flow(
                     in world,
                     f,
                     row,
+                    inout pending,
                     inout work,
                     inst,
                     fi,
@@ -3938,20 +4059,20 @@ fn hazard_binders(
     depth: u64,
     inout fields: ChunkSeq[u64]
 ) -> u64 {
-    if depth >= HAZARD_MAX_PATTERN_DEPTH || wrapping_add(pos, PAT_HEADER) > bind.n {
+    if depth >= HAZARD_MAX_PATTERN_DEPTH || (pos +% PAT_HEADER) > bind.n {
         return NO_ROW;
     }
     let kind = operand(in world, bind, pos);
-    let mut at = wrapping_add(pos, PAT_HEADER);
+    let mut at = pos +% PAT_HEADER;
     if kind == Pat::Wild {
         return at;
     }
     if kind == Pat::Bind && at < bind.n {
         fields.push(operand(in world, bind, at));
-        return wrapping_add(at, 1);
+        return at +% 1;
     }
     if kind == Pat::Constructor {
-        at = wrapping_add(pos, PAT_CTOR_COUNT);
+        at = pos +% PAT_CTOR_COUNT;
     } else if kind != Pat::Tuple {
         return NO_ROW;
     }
@@ -3959,12 +4080,12 @@ fn hazard_binders(
         return NO_ROW;
     }
     let count = operand(in world, bind, at);
-    at = wrapping_add(at, 1);
+    at = at +% 1;
     for _ in 0..count {
         if kind == Pat::Constructor {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
-        at = hazard_binders(in world, bind, at, wrapping_add(depth, 1), inout fields);
+        at = hazard_binders(in world, bind, at, depth +% 1, inout fields);
         if at == NO_ROW {
             return NO_ROW;
         }
@@ -3982,18 +4103,18 @@ fn hazard_scrutinee(
     value: u64
 ) -> Option[InstRow] {
     if i != 0 {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
-        return Option::Some(instruction_at(in world, block, wrapping_sub(i, 1)));
+        let block = world.l.program.block(row.b0 +% b);
+        return Option::Some(instruction_at(in world, block, i -% 1));
     }
     for j in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, j));
+        let block = world.l.program.block(row.b0 +% j);
         if block.term != Term::Match || block.ic == 0 || world.l.program.op(block.ta) != value {
             continue;
         }
         for k in 0..block.tn {
-            let at = wrapping_add(block.ta, k);
+            let at = block.ta +% k;
             if world.l.program.tag(at) == Tag::Block && world.l.program.op(at) == b {
-                return Option::Some(instruction_at(in world, block, wrapping_sub(block.ic, 1)));
+                return Option::Some(instruction_at(in world, block, block.ic -% 1));
             }
         }
     }
@@ -4015,8 +4136,8 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
     }
     let mut pending = ChunkSeq::new[HazardAlias]();
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
-        work = wrapping_add(work, wrapping_add(block.ic, 1));
+        let block = world.l.program.block(row.b0 +% b);
+        work = work +% (block.ic +% 1);
         if work > MAX_WORK {
             return false;
         }
@@ -4033,9 +4154,9 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
             Option::Some(value) => value,
             Option::None => return false,
         };
-        next = wrapping_add(next, 1);
-        let block = world.l.program.block(wrapping_add(row.b0, task.block));
-        work = wrapping_add(work, wrapping_add(block.ic, 1));
+        next = next +% 1;
+        let block = world.l.program.block(row.b0 +% task.block);
+        work = work +% (block.ic +% 1);
         if work > MAX_WORK {
             return false;
         }
@@ -4043,7 +4164,7 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
         let mut assigned = task.value;
         let mut killed = false;
         for j in 0..block.ic {
-            let at = wrapping_sub(wrapping_sub(block.ic, 1), j);
+            let at = (block.ic -% 1) -% j;
             let inst = instruction_at(in world, block, at);
             if assigned != NO_ROW {
                 if widen_u64(inst.dest) != assigned {
@@ -4088,8 +4209,8 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
         // A join argument is defined separately on every incoming edge.
         // A local place, by contrast, keeps its identity across each edge.
         for b in 0..row.bc {
-            let pred = world.l.program.block(wrapping_add(row.b0, b));
-            work = wrapping_add(work, wrapping_add(pred.tn, 1));
+            let pred = world.l.program.block(row.b0 +% b);
+            work = work +% (pred.tn +% 1);
             if work > MAX_WORK {
                 return false;
             }
@@ -4102,11 +4223,11 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
                 {
                     continue;
                 }
-                incoming = world.l.program.op(wrapping_add(pred.ta, JUMP_VALUE));
+                incoming = world.l.program.op(pred.ta +% JUMP_VALUE);
             } else {
                 let mut reaches = false;
                 for j in 0..pred.tn {
-                    let at = wrapping_add(pred.ta, j);
+                    let at = pred.ta +% j;
                     if world.l.program.tag(at) == Tag::Block
                         && world.l.program.op(at) == task.block
                     {
@@ -4119,7 +4240,7 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
                 }
             }
             let mut seen = false;
-            work = wrapping_add(work, pending.len());
+            work = work +% pending.len();
             if work > MAX_WORK {
                 return false;
             }
@@ -4137,22 +4258,28 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
     false
 }
 
+struct HazardScratch {
+    pending: ChunkSeq[u64],
+    fields: ChunkSeq[u64]
+}
+
 fn checked_arithmetic_hazard(
     in ast: Ast,
     in world: LintWorld,
     f: FnNode,
     row: FnRow,
     fi: u64,
+    inout scratch: HazardScratch,
     inout found: ChunkSeq[IdiomFinding]
 ) {
     if row.bc == 0 || row.bc > HAZARD_MAX_BLOCKS {
         return;
     }
     let bounds = mode_bounds(in ast, in world, f);
-    let fields_at = wrapping_add(BIND_KIND, PAT_FIELDS);
+    let fields_at = BIND_KIND +% PAT_FIELDS;
     let mut work: u64 = 0;
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for i in 0..block.ic {
             let bind = instruction_at(in world, block, i);
             if bind.op != Op::Bind
@@ -4174,7 +4301,7 @@ fn checked_arithmetic_hazard(
             {
                 continue;
             }
-            let ctor = operand(in world, bind, wrapping_add(BIND_KIND, PAT_CTOR_NAME));
+            let ctor = operand(in world, bind, BIND_KIND +% PAT_CTOR_NAME);
             if ctor != widen_u64(node.name) {
                 let index = world.l.ctx.world.lookup(node.name);
                 if index == none() {
@@ -4185,11 +4312,11 @@ fn checked_arithmetic_hazard(
                     continue;
                 }
             }
-            let mut fields = ChunkSeq::new[u64]();
-            if hazard_binders(in world, bind, BIND_KIND, 0, inout fields) != bind.n {
+            scratch.fields.clear();
+            if hazard_binders(in world, bind, BIND_KIND, 0, inout scratch.fields) != bind.n {
                 continue;
             }
-            for field in fields {
+            for field in scratch.fields.as_slice() {
                 if work >= MAX_WORK {
                     return;
                 }
@@ -4202,11 +4329,12 @@ fn checked_arithmetic_hazard(
                     in bounds,
                     record.ty,
                     b,
-                    wrapping_add(i, 1),
+                    i +% 1,
                     HAZARD_LIVE,
                     0,
                     none(),
                     0,
+                    inout scratch.pending,
                     inout work,
                     inout found
                 );
@@ -4236,7 +4364,7 @@ fn fixed_width(in world: LintWorld, ty: u32) -> u32 {
     }
 }
 
-fn definition(in world: LintWorld, in defs: ChunkSeq[u64], value: u64) -> Option[InstRow] {
+fn definition(in world: LintWorld, in defs: Slice[u64], value: u64) -> Option[InstRow] {
     let at = defs.try_get(value).unwrap_or(NO_ROW);
     if at == NO_ROW {
         Option::None
@@ -4246,7 +4374,7 @@ fn definition(in world: LintWorld, in defs: ChunkSeq[u64], value: u64) -> Option
 }
 
 fn word_mask(width: u32) -> u64 {
-    wrapping_shr_u64(NO_ROW, wrapping_sub(BITS_64, width))
+    wrapping_shr_u64(NO_ROW, BITS_64 -% width)
 }
 
 fn literal_mask(in world: LintWorld, inst: InstRow, width: u32) -> Option[u64] {
@@ -4291,7 +4419,7 @@ fn canonical_chain(
     let mut count: u64 = 0;
     let mut total: u64 = 0;
     loop {
-        work = wrapping_add(work, 1);
+        work = work +% 1;
         if work >= MAX_WORK
             || count == CANONICAL_CHAIN_LIMIT
             || node.fallible != 0
@@ -4300,20 +4428,20 @@ fn canonical_chain(
         {
             return Option::None;
         }
-        let right = definition(in world, in defs, operand(in world, node, RIGHT))?;
+        let right = definition(in world, in defs.as_slice(), operand(in world, node, RIGHT))?;
         let literal = literal_shift_count(in world, right)?;
         if shift {
-            if literal >= wrapping_sub(widen_u64(width), total) {
+            if literal >= (widen_u64(width) -% total) {
                 return Option::None;
             }
-            total = wrapping_add(total, literal);
+            total = total +% literal;
         } else if literal > word_mask(width) {
             return Option::None;
         } else if literal != word_mask(width) {
             identity = false;
         }
-        count = wrapping_add(count, 1);
-        let left = definition(in world, in defs, operand(in world, node, LEFT))?;
+        count = count +% 1;
+        let left = definition(in world, in defs.as_slice(), operand(in world, node, LEFT))?;
         if left.op != Op::Binary || operand(in world, left, 0) != sym {
             if count < 2 || left.op != Op::Read || left.ty != outer.ty || left.s0 != outer.s0 {
                 return Option::None;
@@ -4323,7 +4451,7 @@ fn canonical_chain(
         node = left;
     }
     if shift {
-        Option::Some(wrapping_add(CANONICAL_SHIFT_CHAIN_BASE, wrapping_u8(total)))
+        Option::Some(CANONICAL_SHIFT_CHAIN_BASE +% wrapping_u8(total))
     } else if identity {
         Option::Some(CANONICAL_MASK_IDENTITY)
     } else {
@@ -4356,7 +4484,7 @@ fn canonical_chain_replacement(
     let mut suffix = NO_ROW;
     let mut suffix_end = NO_ROW;
     let shift = item.variant >= CANONICAL_SHIFT_CHAIN_BASE;
-    for i in wrapping_add(first, 1)..tokens.start.len() {
+    for i in (first +% 1)..tokens.start.len() {
         let start = simd_token_start(in tokens, i);
         if start >= item.end {
             break;
@@ -4370,7 +4498,7 @@ fn canonical_chain_replacement(
         }
         let end = token_end(in tokens, i);
         if kind == k_r_paren() && current == NO_ROW && count != 0 {
-            closes = wrapping_add(closes, 1);
+            closes = closes +% 1;
             continue;
         }
         if kind != k_int() && kind != k_suffixed_int() {
@@ -4409,7 +4537,7 @@ fn canonical_chain_replacement(
             if !shift_operator(in op) || literal >= widen_u64(BITS_64) {
                 return Option::None;
             }
-            total = wrapping_add(total, literal);
+            total = total +% literal;
         } else if op.eq(in BIT_AND.as_bytes()) {
             total = if count == 0 { literal } else { total & literal };
         } else if op.eq(in BIT_OR.as_bytes()) {
@@ -4419,14 +4547,14 @@ fn canonical_chain_replacement(
         } else {
             return Option::None;
         }
-        count = wrapping_add(count, 1);
+        count = count +% 1;
         current = NO_ROW;
         last = end;
     }
     if last != item.end
         || current != NO_ROW
         || count < 2
-        || (shift && total != widen_u64(wrapping_sub(item.variant, CANONICAL_SHIFT_CHAIN_BASE)))
+        || (shift && total != widen_u64(item.variant -% CANONICAL_SHIFT_CHAIN_BASE))
     {
         return Option::None;
     }
@@ -4505,13 +4633,14 @@ fn simd_broadcast(
     in world: LintWorld,
     in defs: ChunkSeq[u64],
     inst: InstRow,
+    inout scratch: SymbolicScratch,
     inout work: u64
 ) -> Option[u8] {
     let count = operand(in world, inst, 1);
     if inst.fallible != 0
         || count < 2
         || count > MAX_VECTOR_LANES
-        || inst.n != wrapping_add(VECTOR_ARGS, count)
+        || inst.n != (VECTOR_ARGS +% count)
     {
         return Option::None;
     }
@@ -4524,7 +4653,11 @@ fn simd_broadcast(
     if !bytes_at(in world.l.ctx.names.text.as_slice(), start, in prefix) {
         return Option::None;
     }
-    let first = match definition(in world, in defs, operand(in world, inst, VECTOR_ARGS)) {
+    let first = match definition(
+        in world,
+        in defs.as_slice(),
+        operand(in world, inst, VECTOR_ARGS)
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -4532,8 +4665,8 @@ fn simd_broadcast(
     for i in 1..count {
         let value = match definition(
             in world,
-            in defs,
-            operand(in world, inst, wrapping_add(VECTOR_ARGS, i))
+            in defs.as_slice(),
+            operand(in world, inst, VECTOR_ARGS +% i)
         ) {
             Option::Some(value) => value,
             Option::None => return Option::None,
@@ -4542,7 +4675,14 @@ fn simd_broadcast(
             if first.op != Op::Read || value.ty != first.ty {
                 return Option::None;
             }
-            let reduced = symbolic_proof(in world, in defs, value, false, inout work)?;
+            let reduced = symbolic_proof(
+                in world,
+                in defs,
+                value,
+                false,
+                inout scratch,
+                inout work
+            )?;
             if !same_lane(in world, first, reduced) {
                 return Option::None;
             }
@@ -4568,9 +4708,9 @@ fn token_lower_bound(in tokens: Tokens, offset: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = tokens.start.len();
     while lo < hi {
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if simd_token_start(in tokens, mid) < offset {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -4590,19 +4730,31 @@ fn simd_broadcast_replacement(
         return Option::None;
     }
     let mut significant = ChunkSeq::new[u64]();
+    let limit = token_lower_bound(in tokens, item.end) -% lo;
+    significant.resize(
+        if limit < MAX_BROADCAST_TOKENS {
+            limit
+        } else {
+            MAX_BROADCAST_TOKENS
+        },
+        0
+    );
+    let mut count: u64 = 0;
     while lo < tokens.start.len() && simd_token_start(in tokens, lo) < item.end {
         let kind = simd_token_kind(in tokens, lo);
         if kind == k_comment() || kind == k_block_comment() {
             return Option::None;
         }
         if kind != k_whitespace() {
-            significant.push(lo);
-            if significant.len() > MAX_BROADCAST_TOKENS {
+            let _ = significant.try_set(count, lo);
+            count = count +% 1;
+            if count > MAX_BROADCAST_TOKENS {
                 return Option::None;
             }
         }
-        lo = wrapping_add(lo, 1);
+        lo = lo +% 1;
     }
+    significant.truncate(count);
     let vec = significant.try_get(0)?;
     let sep = significant.try_get(1)?;
     let method = significant.try_get(2)?;
@@ -4613,7 +4765,7 @@ fn simd_broadcast_replacement(
     let bracket = significant.try_get(7)?;
     let open = significant.try_get(8)?;
     let lane = significant.try_get(9)?;
-    let close_at = wrapping_sub(significant.len(), 1);
+    let close_at = significant.len() -% 1;
     let close = significant.try_get(close_at)?;
     if close_at < 12
         || simd_token_kind(in tokens, sep) != k_colon_colon()
@@ -4642,15 +4794,15 @@ fn simd_broadcast_replacement(
     let mut lane_end = token_end(in tokens, lane);
     let mut at: u64 = 10;
     while at < close_at && simd_token_kind(in tokens, significant.try_get(at)?) == k_dot() {
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         let field = significant.try_get(at)?;
         if lane_kind != k_lower() || simd_token_kind(in tokens, field) != k_lower() {
             return Option::None;
         }
         lane_end = token_end(in tokens, field);
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
-    let width = wrapping_sub(at, 9);
+    let width = at -% 9;
     let value = bytes[simd_token_start(in tokens, lane)..lane_end];
     if item.variant == SIMD_EQUAL {
         for i in at..close_at {
@@ -4665,16 +4817,16 @@ fn simd_broadcast_replacement(
         if simd_token_kind(in tokens, significant.try_get(at)?) != k_comma() {
             return Option::None;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         if at == close_at {
             break;
         }
         let start = simd_token_start(in tokens, significant.try_get(at)?);
-        at = wrapping_add(at, width);
+        at = at +% width;
         if at > close_at {
             return Option::None;
         }
-        let end = token_end(in tokens, significant.try_get(wrapping_sub(at, 1))?);
+        let end = token_end(in tokens, significant.try_get(at -% 1)?);
         if !bytes[start..end].eq(in value) {
             return Option::None;
         }
@@ -4730,7 +4882,7 @@ fn mixed_replacement(
     let mut op_at = NO_ROW;
     let mut op_end = NO_ROW;
     let mut last = NO_ROW;
-    for i in wrapping_add(first, 1)..tokens.start.len() {
+    for i in (first +% 1)..tokens.start.len() {
         let at = simd_token_start(in tokens, i);
         if at >= item.end {
             break;
@@ -4743,7 +4895,7 @@ fn mixed_replacement(
             continue;
         }
         if kind == k_r_paren() && op_at == NO_ROW && count != 0 {
-            closes = wrapping_add(closes, 1);
+            closes = closes +% 1;
             continue;
         }
         let end = token_end(in tokens, i);
@@ -4777,7 +4929,7 @@ fn mixed_replacement(
             flip = flip ^ literal;
         } else if literal < widen_u64(width) && shift_operator(in op) {
             if op.eq(in SHIFT_LEFT.as_bytes()) || op.eq(in WRAP_SHIFT_LEFT.as_bytes()) {
-                displacement = wrapping_add(displacement, literal);
+                displacement = displacement +% literal;
                 live = wrapping_shl_u64(live, wrapping_u32(literal)) & full;
                 flip = wrapping_shl_u64(flip, wrapping_u32(literal)) & full;
             } else {
@@ -4786,19 +4938,17 @@ fn mixed_replacement(
                 if signed && literal != 0 && ((live | flip) & sign_bit) != 0 {
                     return Option::None;
                 }
-                displacement = wrapping_sub(displacement, literal);
+                displacement = displacement -% literal;
                 live = wrapping_shr_u64(live, wrapping_u32(literal));
                 flip = wrapping_shr_u64(flip, wrapping_u32(literal));
             }
-            if displacement == 0
-                || displacement >= wrapping_add(widen_u64(width), widen_u64(width))
-            {
+            if displacement == 0 || displacement >= (widen_u64(width) +% widen_u64(width)) {
                 return Option::None;
             }
         } else {
             return Option::None;
         }
-        count = wrapping_add(count, 1);
+        count = count +% 1;
         op_at = NO_ROW;
         last = end;
     }
@@ -4813,16 +4963,21 @@ fn mixed_replacement(
     let mut cost: u64 = 0;
     let mut shifted = full;
     let mut body = ChunkSeq::new[u8]();
-    if displacement != widen_u64(width) && live != 0 {
+    let shift = displacement != widen_u64(width) && live != 0;
+    if closes == 0 && (shift || live != full || flip != 0) {
+        body.extend(in "(".as_bytes());
+        closes = 1;
+    }
+    if shift {
         body.extend(in "(".as_bytes());
     }
     body.extend(in bytes[item.start..token_end(in tokens, first)]);
-    if displacement != widen_u64(width) && live != 0 {
+    if shift {
         let left = displacement > widen_u64(width);
         let amount = if left {
-            wrapping_sub(displacement, widen_u64(width))
+            displacement -% widen_u64(width)
         } else {
-            wrapping_sub(widen_u64(width), displacement)
+            widen_u64(width) -% displacement
         };
         if left {
             shifted = wrapping_shl_u64(full, wrapping_u32(amount)) & full;
@@ -4842,7 +4997,7 @@ fn mixed_replacement(
         }
         body.extend(in " & ".as_bytes());
         push_decimal(inout body, live);
-        cost = wrapping_add(cost, 1);
+        cost = cost +% 1;
     }
     if flip != 0 {
         if use_or {
@@ -4851,21 +5006,16 @@ fn mixed_replacement(
             body.extend(in " ^ ".as_bytes());
         }
         push_decimal(inout body, flip);
-        cost = wrapping_add(cost, 1);
+        cost = cost +% 1;
     }
     if cost >= count {
         return Option::None;
     }
-    let mut rep = ChunkSeq::new[u8]();
-    if cost != 0 && closes == 0 {
-        rep.extend(in "(".as_bytes());
-        closes = 1;
-    }
-    rep.extend(in body.as_slice());
+
     for _ in 0..closes {
-        rep.extend(in ")".as_bytes());
+        body.extend(in ")".as_bytes());
     }
-    Option::Some(rep)
+    Option::Some(body)
 }
 
 // Check every node of the typed IR spine before interpreting the source
@@ -4901,7 +5051,7 @@ fn mixed_chain(
     let mut node = outer;
     let mut mixed = false;
     for _ in 0..CANONICAL_CHAIN_LIMIT {
-        work = wrapping_add(work, 1);
+        work = work +% 1;
         if work >= MAX_WORK || node.fallible != 0 || node.ty != outer.ty || node.s0 != outer.s0 {
             return Option::None;
         }
@@ -4917,11 +5067,11 @@ fn mixed_chain(
         {
             return Option::None;
         }
-        let right = definition(in world, in defs, operand(in world, node, RIGHT))?;
+        let right = definition(in world, in defs.as_slice(), operand(in world, node, RIGHT))?;
         if literal_shift_count(in world, right) == Option::None {
             return Option::None;
         }
-        node = definition(in world, in defs, operand(in world, node, LEFT))?;
+        node = definition(in world, in defs.as_slice(), operand(in world, node, LEFT))?;
         if node.op == Op::Read
             && mixed
             && node.ty == outer.ty
@@ -4970,11 +5120,18 @@ fn symbolic_op(in world: LintWorld, inst: InstRow) -> u8 {
     }
 }
 
+struct SymbolicScratch {
+    operands: ChunkSeq[u64],
+    symbols: ChunkSeq[u64],
+    program: ChunkSeq[MaskWord]
+}
+
 fn symbolic_proof(
     in world: LintWorld,
     in defs: ChunkSeq[u64],
     root: InstRow,
     zero: bool,
+    inout scratch: SymbolicScratch,
     inout work: u64
 ) -> Option[InstRow] {
     let width = fixed_width(in world, root.ty);
@@ -4982,24 +5139,24 @@ fn symbolic_proof(
     if width == 0 || op == 0 || work >= MAX_WORK {
         return Option::None;
     }
-    let mut pending = ChunkSeq::new[u64]();
-    pending.push(operand(in world, root, RIGHT));
-    pending.push(operand(in world, root, LEFT));
-    let mut program = ChunkSeq::new[MaskWord]();
-    let mut symbols = ChunkSeq::new[u64]();
+    scratch.operands.clear();
+    scratch.operands.push(operand(in world, root, RIGHT));
+    scratch.operands.push(operand(in world, root, LEFT));
+    scratch.program.clear();
+    scratch.symbols.clear();
     let mut valuations: u64 = 1;
-    while let Option::Some(key) = pending.pop() {
-        work = wrapping_add(work, wrapping_add(1, symbols.len()));
+    while let Option::Some(key) = scratch.operands.pop() {
+        work = work +% (1 +% scratch.symbols.len());
         if work >= MAX_WORK {
             return Option::None;
         }
-        let node = definition(in world, in defs, key & wrapping_sub(SYMBOLIC_VISITED, 1))?;
+        let node = definition(in world, in defs.as_slice(), key & (SYMBOLIC_VISITED -% 1))?;
         if node.ty != root.ty || node.fallible != 0 || node.s0 < root.s0 || node.s1 > root.s1 {
             return Option::None;
         }
         if node.op == Op::Const {
             let value = literal_mask(in world, node, width)?;
-            program.push(MaskWord { kind: SYMBOLIC_CONST, value });
+            scratch.program.push(MaskWord { kind: SYMBOLIC_CONST, value });
         } else if node.op == Op::Read {
             if world.l.program.path(operand(in world, node, READ_PATH)).n != 0
                 || operand(in world, node, READ_PROJECTION_COUNT) != 0
@@ -5007,50 +5164,50 @@ fn symbolic_proof(
                 return Option::None;
             }
             let mut bit: u64 = 1;
-            for id in symbols.as_slice() {
-                let other = definition(in world, in defs, id)?;
+            for id in scratch.symbols.as_slice() {
+                let other = definition(in world, in defs.as_slice(), id)?;
                 if same_lane(in world, node, other) {
                     break;
                 }
-                bit = wrapping_add(bit, bit);
+                bit = bit +% bit;
             }
             if bit == valuations {
-                symbols.push(key);
-                valuations = wrapping_add(valuations, valuations);
+                scratch.symbols.push(key);
+                valuations = valuations +% valuations;
                 if valuations > MAX_WORK {
                     return Option::None;
                 }
             }
-            program.push(MaskWord { kind: SYMBOLIC_READ, value: bit });
+            scratch.program.push(MaskWord { kind: SYMBOLIC_READ, value: bit });
         } else {
             let kind = symbolic_op(in world, node);
             if kind == 0 {
                 return Option::None;
             }
             if key >= SYMBOLIC_VISITED {
-                program.push(MaskWord { kind, value: 0 });
+                scratch.program.push(MaskWord { kind, value: 0 });
             } else {
-                pending.push(key | SYMBOLIC_VISITED);
-                pending.push(operand(in world, node, RIGHT));
-                pending.push(operand(in world, node, LEFT));
+                scratch.operands.push(key | SYMBOLIC_VISITED);
+                scratch.operands.push(operand(in world, node, RIGHT));
+                scratch.operands.push(operand(in world, node, LEFT));
             }
         }
     }
-    if symbols.len() == 0 {
+    if scratch.symbols.is_empty() {
         return Option::None;
     }
-    program.push(MaskWord { kind: op, value: 0 });
+    scratch.program.push(MaskWord { kind: op, value: 0 });
     let full = word_mask(width);
-    let mut stack = ChunkSeq::new[u64]();
-    let mut equal = wrapping_sub(valuations, 1);
+    scratch.operands.clear();
+    let mut equal = valuations -% 1;
     for valuation in 0..valuations {
-        work = wrapping_add(work, program.len());
+        work = work +% scratch.program.len();
         if work >= MAX_WORK {
             return Option::None;
         }
-        for word in program.as_slice() {
+        for word in scratch.program.as_slice() {
             if word.kind == SYMBOLIC_READ {
-                stack.push(
+                scratch.operands.push(
                     if (valuation & word.value) == 0 {
                         0
                     } else {
@@ -5058,10 +5215,10 @@ fn symbolic_proof(
                     }
                 );
             } else if word.kind == SYMBOLIC_CONST {
-                stack.push(word.value);
+                scratch.operands.push(word.value);
             } else {
-                let y = stack.pop()?;
-                let x = stack.pop()?;
+                let y = scratch.operands.pop()?;
+                let x = scratch.operands.pop()?;
                 let value = if word.kind == SYMBOLIC_AND {
                     x & y
                 } else if word.kind == SYMBOLIC_OR {
@@ -5069,10 +5226,10 @@ fn symbolic_proof(
                 } else {
                     x ^ y
                 };
-                stack.push(value);
+                scratch.operands.push(value);
             }
         }
-        let result = stack.pop()?;
+        let result = scratch.operands.pop()?;
         if zero {
             if result != 0 {
                 return Option::None;
@@ -5091,11 +5248,11 @@ fn symbolic_proof(
         }
     }
     let mut bit: u64 = 1;
-    for id in symbols.as_slice() {
+    for id in scratch.symbols.as_slice() {
         if (equal & bit) != 0 {
-            return definition(in world, in defs, id);
+            return definition(in world, in defs.as_slice(), id);
         }
-        bit = wrapping_add(bit, bit);
+        bit = bit +% bit;
     }
     Option::None
 }
@@ -5151,18 +5308,18 @@ fn symbolic_splice(
             if seen == ordinal {
                 rep.extend(in bytes[at..token_end(in tokens, i)]);
             }
-            seen = wrapping_add(seen, 1);
+            seen = seen +% 1;
         } else if kind == k_l_paren() {
-            opens = wrapping_add(opens, 1);
+            opens = opens +% 1;
         } else if kind == k_r_paren() {
             if opens == 0 {
-                closes = wrapping_add(closes, 1);
+                closes = closes +% 1;
             } else {
-                opens = wrapping_sub(opens, 1);
+                opens = opens -% 1;
             }
         }
     }
-    if rep.len() == 0 {
+    if rep.is_empty() {
         return Option::None;
     }
     let mut result = ChunkSeq::new[u8]();
@@ -5185,6 +5342,7 @@ fn symbolic_choice(
     left: InstRow,
     right: InstRow,
     shift: bool,
+    inout scratch: SymbolicScratch,
     inout work: u64
 ) -> Option[u8] {
     let selected = if shift {
@@ -5194,10 +5352,10 @@ fn symbolic_choice(
         {
             return Option::None;
         }
-        let _ = symbolic_proof(in world, in defs, right, true, inout work)?;
+        let _ = symbolic_proof(in world, in defs, right, true, inout scratch, inout work)?;
         left
     } else {
-        symbolic_proof(in world, in defs, root, false, inout work)?
+        symbolic_proof(in world, in defs, root, false, inout scratch, inout work)?
     };
     let mut rank: u64 = 0;
     for i in token_lower_bound(in tokens, root.s0)..tokens.start.len() {
@@ -5208,10 +5366,10 @@ fn symbolic_choice(
         if simd_token_kind(in tokens, i) == k_lower() {
             if start == selected.s0 && token_end(in tokens, i) == selected.s1 {
                 let _ = symbolic_splice(in tokens, in bytes, root.s0, root.s1, rank)?;
-                return Option::Some(wrapping_add(SYMBOLIC_BASE, wrapping_u8(rank)));
+                return Option::Some(SYMBOLIC_BASE +% wrapping_u8(rank));
             }
-            rank = wrapping_add(rank, 1);
-            if rank > wrapping_sub(MAX_VARIANT, widen_u64(SYMBOLIC_BASE)) {
+            rank = rank +% 1;
+            if rank > (MAX_VARIANT -% widen_u64(SYMBOLIC_BASE)) {
                 return Option::None;
             }
         }
@@ -5244,11 +5402,11 @@ fn factor_shift(in world: LintWorld, in defs: ChunkSeq[u64], a: InstRow, b: Inst
     let mut previous: Option[InstRow] = Option::None;
     for i in 0..2 {
         let op = if i == 0 { a } else { b };
-        let base = match definition(in world, in defs, operand(in world, op, LEFT)) {
+        let base = match definition(in world, in defs.as_slice(), operand(in world, op, LEFT)) {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        let count = match definition(in world, in defs, operand(in world, op, RIGHT)) {
+        let count = match definition(in world, in defs.as_slice(), operand(in world, op, RIGHT)) {
             Option::Some(value) => value,
             Option::None => return false,
         };
@@ -5277,28 +5435,19 @@ fn factor_shift_replacement(
     in bytes: Slice[u8],
     item: IdiomFinding
 ) -> Option[ChunkSeq[u8]] {
-    let mut at = token_lower_bound(in tokens, item.start);
-    let mut parts = ChunkSeq::new[u64]();
-    while at < tokens.start.len() && simd_token_start(in tokens, at) < item.end {
-        let kind = simd_token_kind(in tokens, at);
-        if kind == k_comment() || kind == k_block_comment() || item.end > bytes.len() {
-            return Option::None;
-        }
-        if kind != k_whitespace() {
-            parts.push(at);
-            if parts.len() > FACTOR_TOKENS {
-                return Option::None;
-            }
-        }
-        at = wrapping_add(at, 1);
+    if item.end > bytes.len() {
+        return Option::None;
     }
-    let x = parts.try_get(0)?;
-    let shift = parts.try_get(1)?;
-    let n = parts.try_get(2)?;
-    let op = parts.try_get(4)?;
-    let y = parts.try_get(6)?;
-    let other = parts.try_get(7)?;
-    let m = parts.try_get(8)?;
+    let mut at = token_lower_bound(in tokens, item.start);
+    let x = pattern_token(in tokens, inout at, item.end)?;
+    let shift = pattern_token(in tokens, inout at, item.end)?;
+    let n = pattern_token(in tokens, inout at, item.end)?;
+    let close = pattern_token(in tokens, inout at, item.end)?;
+    let op = pattern_token(in tokens, inout at, item.end)?;
+    let open = pattern_token(in tokens, inout at, item.end)?;
+    let y = pattern_token(in tokens, inout at, item.end)?;
+    let other = pattern_token(in tokens, inout at, item.end)?;
+    let m = pattern_token(in tokens, inout at, item.end)?;
     let direction = bytes[simd_token_start(in tokens, shift)..token_end(in tokens, shift)];
     let count = bytes[simd_token_start(in tokens, n)..token_end(in tokens, n)];
     let operator = bytes[simd_token_start(in tokens, op)..token_end(in tokens, op)];
@@ -5307,8 +5456,8 @@ fn factor_shift_replacement(
         || simd_token_kind(in tokens, x) != k_lower()
         || simd_token_kind(in tokens, y) != k_lower()
         || simd_token_kind(in tokens, n) != k_lower()
-        || simd_token_kind(in tokens, parts.try_get(3)?) != k_r_paren()
-        || simd_token_kind(in tokens, parts.try_get(5)?) != k_l_paren()
+        || simd_token_kind(in tokens, close) != k_r_paren()
+        || simd_token_kind(in tokens, open) != k_l_paren()
         || (!direction.eq(in WRAP_SHIFT_LEFT.as_bytes())
             && !direction.eq(in WRAP_SHIFT_RIGHT.as_bytes()))
         || !direction.eq(in bytes[simd_token_start(in tokens, other)..token_end(in tokens, other)])
@@ -5340,11 +5489,18 @@ fn canonicalize(
     in defs: ChunkSeq[u64],
     inst: InstRow,
     fi: u64,
+    inout scratch: SymbolicScratch,
     inout work: u64,
     inout found: ChunkSeq[IdiomFinding]
 ) {
     if inst.op == Op::Vector {
-        if let Option::Some(variant) = simd_broadcast(in world, in defs, inst, inout work) {
+        if let Option::Some(variant) = simd_broadcast(
+            in world,
+            in defs,
+            inst,
+            inout scratch,
+            inout work
+        ) {
             let item = IdiomFinding {
                 code: CANONICAL,
                 function_index: fi,
@@ -5356,8 +5512,8 @@ fn canonicalize(
                 if let Option::None = simd_broadcast_replacement(in tokens, in bytes, item) {
                     return;
                 }
-                while found.len() != 0 {
-                    let last = wrapping_sub(found.len(), 1);
+                while(!found.is_empty()) {
+                    let last = found.len() -% 1;
                     let prior = match found.try_get(last) {
                         Option::Some(value) => value,
                         Option::None => break,
@@ -5393,11 +5549,11 @@ fn canonicalize(
     if !and && !zero_identity && !shift {
         return;
     }
-    let right = match definition(in world, in defs, operand(in world, inst, RIGHT)) {
+    let right = match definition(in world, in defs.as_slice(), operand(in world, inst, RIGHT)) {
         Option::Some(i) => i,
         Option::None => return,
     };
-    let left = match definition(in world, in defs, operand(in world, inst, LEFT)) {
+    let left = match definition(in world, in defs.as_slice(), operand(in world, inst, LEFT)) {
         Option::Some(i) => i,
         Option::None => return,
     };
@@ -5428,13 +5584,13 @@ fn canonicalize(
             if and {
                 if let Option::Some(base) = definition(
                     in world,
-                    in defs,
+                    in defs.as_slice(),
                     operand(in world, left, LEFT)
                 ) {
                     if base.op == Op::Read {
                         if let Option::Some(inner) = definition(
                             in world,
-                            in defs,
+                            in defs.as_slice(),
                             operand(in world, left, RIGHT)
                         ) {
                             let mask = literal_mask(in world, inner, width).unwrap_or(0);
@@ -5450,8 +5606,8 @@ fn canonicalize(
             }
             // Keep one maximal representative of each left spine, otherwise
             // the shortest-span-first edit scheduler needs several passes.
-            if found.len() != 0 {
-                let last = wrapping_sub(found.len(), 1);
+            if !found.is_empty() {
+                let last = found.len() -% 1;
                 if let Option::Some(previous) = found.try_get(last) {
                     if previous.code == CANONICAL
                         && previous.function_index == fi
@@ -5476,9 +5632,9 @@ fn canonicalize(
                 variant
             };
             if let Option::Some(rep) = mixed_replacement(in tokens, in bytes, item) {
-                if rep.len() != 0 {
-                    while found.len() != 0 {
-                        let last = wrapping_sub(found.len(), 1);
+                if !rep.is_empty() {
+                    while(!found.is_empty()) {
+                        let last = found.len() -% 1;
                         let prior = match found.try_get(last) {
                             Option::Some(value) => value,
                             Option::None => break,
@@ -5512,10 +5668,11 @@ fn canonicalize(
             left,
             right,
             shift,
+            inout scratch,
             inout work
         ) {
-            while found.len() != 0 {
-                let last = wrapping_sub(found.len(), 1);
+            while(!found.is_empty()) {
+                let last = found.len() -% 1;
                 let prior = match found.try_get(last) {
                     Option::Some(value) => value,
                     Option::None => break,
@@ -5564,11 +5721,38 @@ pub fn substructural_findings(
     if facts.declined != 0 || sorted.len() != facts.name_starts.len() {
         return found;
     }
-    if facts.words.len() != 0 {
-        inout_modes(in facts, sorted.len(), bytes.len(), inout found);
+    if !facts.words.is_empty() {
+        inout_modes(in ast, in facts, in sorted, bytes.len(), inout found);
     }
-    let mut allocation_work = 0;
+    append_structural(in ast, in world, in tokens, in bytes, in sorted, in facts, inout found);
+    found
+}
+
+pub fn append_structural(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts,
+    inout found: ChunkSeq[IdiomFinding]
+) {
     let mut symbolic_work: u64 = 0;
+    let mut symbolic = SymbolicScratch {
+        operands: ChunkSeq::new[u64](),
+        symbols: ChunkSeq::new[u64](),
+        program: ChunkSeq::new[MaskWord]()
+    };
+    let mut hazards = HazardScratch { pending: ChunkSeq::new[u64](), fields: ChunkSeq::new[u64]() };
+    let mut modes = ModeScratch {
+        parameters: ChunkSeq::new[u64](),
+        owned: ChunkSeq::new[u64](),
+        unique: ChunkSeq::new[u64](),
+        lifted: ChunkSeq::new[u64](),
+        roots: ChunkSeq::new[u64](),
+    };
+
+    let mut reads = ChunkSeq::new[bool]();
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() {
@@ -5578,18 +5762,21 @@ pub fn substructural_findings(
             Option::Some(row) => row,
             Option::None => continue,
         };
-        sink_modes(in ast, in world, in tokens, f, row, fi, inout found);
+        sink_modes(in ast, in world, in tokens, f, row, fi, inout modes, inout found);
+        // Bound the proof for this body. Work in an earlier function
+        // must not remove allocation candidates from later declarations.
+        let mut allocation_work = 0;
         allocation_to_region(in world, f, row, fi, inout found, inout allocation_work);
-        redundant_view_copy(in world, f, row, fi, inout found);
-        checked_arithmetic_hazard(in ast, in world, f, row, fi, inout found);
+        redundant_view_copy(in world, f, row, fi, inout modes.roots, inout reads, inout found);
+        checked_arithmetic_hazard(in ast, in world, f, row, fi, inout hazards, inout found);
         // Only earlier same-block SSA definitions: no control-flow proof is
         // needed to locate the operands of a reported operation.
         let mut defs = ChunkSeq::new[u64]();
         for b in 0..row.bc {
-            let block = world.l.program.block(wrapping_add(row.b0, b));
+            let block = world.l.program.block(row.b0 +% b);
             fip_layout(in world, f, row, block, fi, inout found);
             for j in 0..block.ic {
-                let idx = wrapping_add(block.i0, j);
+                let idx = block.i0 +% j;
                 let inst = world.l.program.inst(idx);
                 if inst.s0 < inst.s1
                     && inst.s0 >= widen_u64(f.start)
@@ -5602,24 +5789,33 @@ pub fn substructural_findings(
                         in defs,
                         inst,
                         fi,
+                        inout symbolic,
                         inout symbolic_work,
                         inout found
                     );
                 }
                 let value = widen_u64(inst.dest);
                 if value >= defs.len() {
-                    defs.resize(wrapping_add(value, 1), NO_ROW);
+                    defs.resize(value +% 1, NO_ROW);
                 }
                 let _ = defs.try_set(value, idx);
             }
             for j in 0..block.ic {
-                let value = world.l.program.inst(wrapping_add(block.i0, j)).dest;
+                let value = world.l.program.inst(block.i0 +% j).dest;
                 let _ = defs.try_set(widen_u64(value), NO_ROW);
             }
         }
     }
-    forwarded_modes(in ast, in world, in tokens, in bytes, in sorted, in facts, inout found);
-    found
+    forwarded_modes(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        in sorted.as_slice(),
+        in facts,
+        inout modes.roots,
+        inout found
+    );
 }
 
 test {
@@ -5632,7 +5828,7 @@ test {
         let lower = lower_source(in source);
         let mut code: u64 = 0;
         let mut world = lint_world_of(in source, in lower.ast, inout code)?;
-        let facts = lint_facts(in lower.ast, inout world);
+        let facts = lint_facts(in lower.ast, in world);
         if facts.declined != 0 {
             return Option::None;
         }
@@ -5696,7 +5892,7 @@ test {
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let facts = lint_facts(in lower.ast, inout world);
+        let facts = lint_facts(in lower.ast, in world);
         if facts.declined != 0 {
             return false;
         }
@@ -5950,6 +6146,22 @@ test {
         match run(in source) {
             Option::Some(found) =>
                 !has(in found, MODE, 0, MODE_SINK) && !has(in found, MODE, 1, MODE_SINK),
+            Option::None => false,
+        }
+    }
+
+    fn test_mode_preserves_checked_index_writes() -> bool {
+        let source = "fn write(inout buf: ChunkSeq[u64]) { buf[? 0] = 1; }";
+        match run(in source) {
+            Option::Some(found) => !has(in found, MODE, 0, MODE_INOUT),
+            Option::None => false,
+        }
+    }
+
+    fn test_mode_distinguishes_exclusive_and_shared_subslices() -> bool {
+        let source = "fn edit(inout dst: Slice[u8]) { let _ = dst.try_set(0, 1); } fn forward(inout buf: Slice[u8], inout other: Slice[u8]) -> u64 { edit(inout buf[0..1]); other.len() }";
+        match run(in source) {
+            Option::Some(found) => found.len() == 1 && has(in found, MODE, 1, MODE_INOUT),
             Option::None => false,
         }
     }

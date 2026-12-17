@@ -84,12 +84,12 @@ fn diagnostic(in fields: Slice[u8], in category: Str, batch: bool) -> ChunkSeq[u
     put_u64(inout message, reader.word(in fields));
     put(inout message, in category);
     let code = reader.word(in fields);
-    let end = wrapping_add(reader.pos, code);
+    let end = reader.pos +% code;
     message.extend(in fields[reader.pos..end]);
     reader.pos = end;
     message.push(SPACE);
     let length = reader.word(in fields);
-    message.extend(in fields[reader.pos..wrapping_add(reader.pos, length)]);
+    message.extend(in fields[reader.pos..(reader.pos +% length)]);
     if batch {
         quoted(in "{\"compile_error\":", in message.as_slice())
     } else {
@@ -127,7 +127,7 @@ fn check_source(in source: Str, batch: bool) -> Option[ChunkSeq[u8]] {
 
 fn checked_names(in source: Str) -> Option[ChunkSeq[u8]] {
     let mut reply = check_source(in source, false)?;
-    if reply.len() != 0 {
+    if !reply.is_empty() {
         return Option::Some(reply);
     }
     let declarations = decls_bytes(in source)?;
@@ -138,7 +138,7 @@ fn checked_names(in source: Str) -> Option[ChunkSeq[u8]] {
             put(inout reply, in ",");
         }
         let start = world.fn_start.try_get(i)?;
-        let end = wrapping_add(start, world.fn_len.try_get(i)?);
+        let end = start +% world.fn_len.try_get(i)?;
         put_string(inout reply, in world.b[start..end]);
     }
     put(inout reply, in "]}");
@@ -273,22 +273,22 @@ fn tail(in world: Collected, in source: Slice[u8], in name: Str) -> ChunkSeq[u8]
     for i in widen_u64(f.start)..end {
         let b = byte_at(in source, i);
         if b == OPEN_PAREN {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if b == CLOSE_PAREN && depth != 0 {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
-                let mut start = wrapping_add(i, 1);
+                let mut start = i +% 1;
                 loop {
                     if start >= end || !space(byte_at(in source, start)) {
                         break;
                     }
-                    start = wrapping_add(start, 1);
+                    start = start +% 1;
                 }
                 loop {
-                    if start >= end || !space(byte_at(in source, wrapping_sub(end, 1))) {
+                    if start >= end || !space(byte_at(in source, end -% 1)) {
                         break;
                     }
-                    end = wrapping_sub(end, 1);
+                    end = end -% 1;
                 }
                 return quoted(in "{\"tail\":", in source[start..end]);
             }
@@ -378,7 +378,11 @@ fn evaluate(in program: Slice[u8], in doc: Doc, arguments: u64) -> Option[ChunkS
     Option::Some(reply)
 }
 
-fn program_for(inout session: Campaign, in name: Str, node: u32) -> Option[Entry] {
+fn program_for(
+    inout session.{entries, programs, fuel, source}: Campaign,
+    in name: Str,
+    node: u32
+) -> Option[Entry] {
     for i in 0..session.entries.len() {
         let e = session.entries.try_get(i)?;
         if e.node == node {
@@ -388,7 +392,7 @@ fn program_for(inout session: Campaign, in name: Str, node: u32) -> Option[Entry
     let input = run_input_bytes(in session.source.as_str(), in name, session.fuel)?;
     let start = session.programs.len();
     session.programs.extend(in input.as_slice());
-    let e = Entry { node: node, start: start, end: session.programs.len() };
+    let e = Entry { node, start, end: session.programs.len() };
     session.entries.push(e);
     Option::Some(e)
 }
@@ -446,10 +450,7 @@ fn check_batch(in source: Str, in name: Str, in doc: Doc) -> Option[ChunkSeq[u8]
     check_source(in wrapped.as_str(), true)
 }
 
-fn answer(
-    inout session: Campaign,
-    in doc: Doc
-) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[CodegenProgress]] {
+fn answer(inout session: Campaign, in doc: Doc) -> Option[ChunkSeq[u8]] {
     let request = root(in doc);
     let op = field(in doc, request, "op");
     if str_is(in doc, op, in OP_CHECK.as_bytes()) {
@@ -480,7 +481,7 @@ fn answer(
         };
         if batch {
             let reply = check_batch(in session.source.as_str(), in target_name.as_str(), in doc)?;
-            if reply.len() != 0 {
+            if !reply.is_empty() {
                 return Option::Some(reply);
             }
         }
@@ -550,10 +551,7 @@ fn send(sink reply: ChunkSeq[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     0
 }
 
-fn respond(
-    inout session: Campaign,
-    in line: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[CodegenProgress], Fail[PrintFailed]] {
+fn respond(inout session: Campaign, in line: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     let doc = parse(in line);
     if failed(in doc) {
         let mut message = ChunkSeq::new[u8]();
@@ -567,9 +565,7 @@ fn respond(
     }
 }
 
-fn serve(
-    inout session: Campaign
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[CodegenProgress], Fail[PrintFailed]] {
+fn serve(inout session: Campaign) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
     if os() == WASI_OS {
         return delegate();
     }
@@ -594,17 +590,18 @@ fn serve(
             let count = session.entries.len();
             let retained = image_count(in session.native);
             let mark = stage2_heap_mark();
-            let status = respond(inout session, in pending[start..wrapping_add(start, line.end)]);
+            let status = respond(inout session, in pending[start..(start +% line.end)]);
             if session.entries.len() == count && image_count(in session.native) == retained {
                 stage2_heap_reset(mark);
             }
             if status != 0 {
                 return status;
             }
-            start = wrapping_add(start, line.next);
-        } else if ended {
-            return 0;
+            start = start +% line.next;
         } else {
+            if ended {
+                return 0;
+            }
             if start == pending.len() {
                 pending.clear();
                 start = 0;
@@ -615,14 +612,14 @@ fn serve(
                 start = 0;
             }
             let at = pending.len();
-            pending.resize(wrapping_add(at, READ_CHUNK), 0);
+            pending.resize(at +% READ_CHUNK, 0);
             match read_wait(input, inout pending[at..pending.len()], WAIT_FOREVER) {
                 Result::Ok(n) => {
                     ended = n <= 0;
                     if ended {
                         pending.truncate(at);
                     } else {
-                        pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                        pending.truncate(at +% wrapping_u64(n));
                     }
                 },
                 Result::Err(_) => return delegate(),
@@ -634,7 +631,7 @@ fn serve(
 pub fn fuzz_serve(
     in path: Slice[u8],
     fuel: u64
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[CodegenProgress], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
     let mut bytes = ChunkSeq::new[u8]();
     let read_error = handle Fail[IoError] in {
         bytes = read_path(in path);
@@ -644,7 +641,7 @@ pub fn fuzz_serve(
         raise(e, _) => error_word(e),
     };
     if read_error != 0 {
-        let message = io_error_text(wrapping_sub(read_error, IO_ERROR_BASE));
+        let message = io_error_text(read_error -% IO_ERROR_BASE);
         let reply = error(in message.as_slice());
         return send(sink reply);
     }
@@ -657,7 +654,7 @@ pub fn fuzz_serve(
     };
     match check_source(in source.as_str(), false) {
         Option::Some(reply) => {
-            if reply.len() != 0 {
+            if !reply.is_empty() {
                 return send(sink reply);
             }
         },
@@ -666,9 +663,9 @@ pub fn fuzz_serve(
     let world = collected(in source.as_str());
     let mut session = Campaign {
         native: new_native(),
-        source: source,
-        world: world,
-        fuel: fuel,
+        source,
+        world,
+        fuel,
         entries: ChunkSeq::new[Entry](),
         programs: ChunkSeq::new[u8]()
     };

@@ -14,6 +14,7 @@
 // vector and `Box` operations. Closures and handlers nest functions
 // (`add_nested`), lowered after the world's.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use @vesper/check-data::util::{
     add, inc, n32, push_decimal, stage2_heap_limit, stage2_heap_mark, stage2_heap_reset,
@@ -42,9 +43,10 @@ use self::ast::{
     PT_MUTABLE, MATCH_WRITABLE, call_arg_mode_explicit, call_arg_mode_pass
 };
 use self::ops::{
-    SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_seq_type,
-    is_slice_type, is_stream_poll_stub, stream_object, owned_stream, resolve_seq_call,
-    resolve_seq_call_with_receiver, resolve_tiled, resolve_vector, seq_arg_pass, vector_method
+    SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_sequence_owner,
+    is_region_seq, is_slice_type, is_stream_poll_stub, stream_object, owned_stream,
+    resolve_seq_call, resolve_seq_call_with_receiver, resolve_tiled, resolve_vector, seq_arg_pass,
+    vector_method
 };
 
 use self::recursive_state::{
@@ -321,11 +323,11 @@ pub fn verification_region_capacity(in names: Names, symbol: u32) -> Option[u64]
         if byte < ASCII_ZERO || byte > ASCII_NINE {
             return Option::None;
         }
-        let digit = widen_u64(wrapping_sub(byte, ASCII_ZERO));
-        if capacity > wrapping_sub(NONE64, digit) / DECIMAL_RADIX {
+        let digit = widen_u64(byte -% ASCII_ZERO);
+        if capacity > (NONE64 -% digit) / DECIMAL_RADIX {
             return Option::None;
         }
-        capacity = wrapping_add(wrapping_mul(capacity, DECIMAL_RADIX), digit);
+        capacity = (capacity *% DECIMAL_RADIX) +% digit;
     }
     Option::Some(capacity)
 }
@@ -415,7 +417,7 @@ pub struct L {
     pub skipped: u64,
 }
 
-fn intern(inout ctx: Ctx, in text: Str) -> u32 {
+fn intern(inout ctx.{names}: Ctx, in text: Str) -> u32 {
     ctx.names.intern(in text.as_bytes())
 }
 
@@ -489,9 +491,9 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         seq_slice_get_sym: intern(inout ctx, "SliceGet"),
         fip_box_new_sym: intern(inout ctx, "BoxNew"),
         fip_box_new_in_caller_sym: intern(inout ctx, "BoxNewInCaller"),
-        ctx: ctx,
-        ast: ast,
-        program: program,
+        ctx,
+        ast,
+        program,
         path_map: ChunkSeq::new[u64](),
         owner: 0,
         next_id: 0,
@@ -525,53 +527,45 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
 
 fn alias_of(in l: L, sym: u32) -> u32 {
     let entry = u32_at(in l.aliases, w(sym));
-    if entry == 0 {
-        NONE32
-    } else {
-        wrapping_sub(entry, 1)
-    }
+    if entry == 0 { NONE32 } else { entry -% 1 }
 }
 
 fn has_alias(in l: L, sym: u32) -> bool {
     u32_at(in l.aliases, w(sym)) != 0
 }
 
-fn set_alias(inout l: L, sym: u32, slot: u32) {
+fn set_alias(inout l.{alias_trail, aliases}: L, sym: u32, slot: u32) {
     let old = u32_at(in l.aliases, w(sym));
     l.alias_trail.push(wrapping_shl_u64(w(sym), 32) | w(old));
-    set_by_symbol(inout l.aliases, sym, wrapping_add(slot, 1));
+    set_by_symbol(inout l.aliases, sym, slot +% 1);
 }
 
 // Undoes the alias changes after trail position `mark`.
-pub fn restore(inout l: L, mark: u64) {
+pub fn restore(inout l.{alias_trail, aliases}: L, mark: u64) {
     loop {
         let n = l.alias_trail.len();
         if n <= mark {
             break;
         }
-        let entry = u64_at(in l.alias_trail, wrapping_sub(n, 1));
+        let entry = u64_at(in l.alias_trail, n -% 1);
         set_by_symbol(inout l.aliases, n32(wrapping_shr_u64(entry, 32)), n32(entry & LOW32));
-        l.alias_trail.truncate(wrapping_sub(n, 1));
+        l.alias_trail.truncate(n -% 1);
     }
 }
 
-fn set_local(inout l: L, sym: u32, ty: u32) {
+fn set_local(inout l.{local_ty, locals}: L, sym: u32, ty: u32) {
     if u32_at(in l.local_ty, w(sym)) == 0 {
         l.locals.push(sym);
     }
-    set_by_symbol(inout l.local_ty, sym, wrapping_add(ty, 1));
+    set_by_symbol(inout l.local_ty, sym, ty +% 1);
 }
 
 fn local_of(in l: L, sym: u32) -> u32 {
     let entry = u32_at(in l.local_ty, w(sym));
-    if entry == 0 {
-        NONE32
-    } else {
-        wrapping_sub(entry, 1)
-    }
+    if entry == 0 { NONE32 } else { entry -% 1 }
 }
 
-fn mark_unbound(inout l: L, sym: u32) {
+fn mark_unbound(inout l.{unbound}: L, sym: u32) {
     set_by_symbol(inout l.unbound, sym, 1);
 }
 
@@ -581,21 +575,17 @@ fn is_unbound(in l: L, sym: u32) -> bool {
 
 fn cap_of(in l: L, label: u32) -> u32 {
     let entry = u32_at(in l.cap_effects, w(label));
-    if entry == 0 {
-        NONE32
-    } else {
-        wrapping_sub(entry, 1)
-    }
+    if entry == 0 { NONE32 } else { entry -% 1 }
 }
 
-pub fn fresh(inout l: L) -> u32 {
+pub fn fresh(inout l.{next_id, value_types}: L) -> u32 {
     let id = l.next_id;
-    l.next_id = wrapping_add(id, 1);
+    l.next_id = id +% 1;
     l.value_types.push(NONE32);
     id
 }
 
-pub fn set_val(inout l: L, value: u32, ty: u32) {
+pub fn set_val(inout l.{value_types}: L, value: u32, ty: u32) {
     let ok = l.value_types.try_set(w(value), ty);
 }
 
@@ -606,7 +596,7 @@ fn val_ty(in l: L, value: u32) -> u32 {
     }
 }
 
-fn put(inout l: L, word: u64, tag: u8) {
+fn put(inout l.{operand_tags, operands}: L, word: u64, tag: u8) {
     l.operands.push(word);
     l.operand_tags.push(tag);
 }
@@ -622,7 +612,7 @@ fn bk(in l: L, i: u64) -> Bk {
     }
 }
 
-pub fn new_block(inout l: L) -> u64 {
+pub fn new_block(inout l.{blocks}: L) -> u64 {
     let n = l.blocks.len();
     l.blocks.push(Bk { param: NONE32, term: Term::Unreachable, term_start: 0, term_count: 0 });
     n
@@ -639,7 +629,7 @@ fn set_term(inout l: L, block_id: u64, term: u8, ops_start: u64) {
     let mut row = bk(in l, block_id);
     row.term = term;
     row.term_start = ops_start;
-    row.term_count = wrapping_sub(l.operands.len(), ops_start);
+    row.term_count = l.operands.len() -% ops_start;
     let ok = l.blocks.try_set(block_id, row);
 }
 
@@ -664,15 +654,16 @@ fn branch(inout l: L, from: u64, condition: u32, then_block: u64, else_block: u6
 }
 
 // The program path of input path `input_path` (parameter projections).
-fn ppath(inout l: L, input_path: u64) -> u64 {
+fn ppath(inout l.{path_map, program.path_syms, program.paths, ast}: L, input_path: u64) -> u64 {
     let entry = u64_at(in l.path_map, input_path);
     if entry != 0 {
-        return wrapping_sub(entry, 1);
+        return entry -% 1;
     }
     let path_row = l.ast.path(input_path);
-    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut syms = ChunkSeq::with_capacity[u32](path_row.n);
+    syms.resize(path_row.n, 0);
     for k in 0..path_row.n {
-        syms.push(l.ast.psym(add(path_row.a, k)));
+        syms.try_set(k, l.ast.psym(add(path_row.a, k)));
     }
     let id = l.program.add_path(in syms);
     loop {
@@ -715,26 +706,23 @@ fn is_text(in l: L, ty: u32) -> bool {
         && (is_named(in l, ty, known.string) || is_named(in l, ty, known.str_))
 }
 
-fn bool_type(inout l: L) -> u32 {
+fn bool_type(inout l.{ctx.types, ctx.world.k.bool_}: L) -> u32 {
     let bool_sym = l.ctx.world.k.bool_;
     l.ctx.types.named0(bool_sym)
 }
 
 // `World::field(ty, path)` over program path `path`, or NONE32.
-fn field_type(inout l: L, root_ty: u32, path: u64) -> u32 {
+fn field_type(
+    inout l.{ctx.names, ctx.types, ctx.world, program}: L,
+    root_ty: u32,
+    path: u64
+) -> u32 {
     let path_row = l.program.path(path);
     let mut ty = root_ty;
     for k in 0..path_row.n {
         let name = l.program.path_name(path, k);
         let is_index_step = l.ctx.names.size(name) > 0 && l.ctx.names.byte(name, 0) == 91;
-        ty = field_step(
-            inout l.ctx.types,
-            inout l.ctx.names,
-            in l.ctx.world,
-            ty,
-            name,
-            is_index_step
-        );
+        ty = field_step(inout l.ctx.types, in l.ctx.names, in l.ctx.world, ty, name, is_index_step);
         if ty == NONE32 {
             return NONE32;
         }
@@ -749,12 +737,12 @@ fn name_bytes(in l: L, sym: u32, inout r#out: ChunkSeq[u8]) {
 }
 
 // The symbol spelled `bytes`, interned.
-fn intern_bytes(inout l: L, in bytes: ChunkSeq[u8]) -> u32 {
+fn intern_bytes(inout l.{ctx.names}: L, in bytes: ChunkSeq[u8]) -> u32 {
     l.ctx.names.intern(in bytes.as_slice())
 }
 
 // `World::constructor(name)`: (adt << 32 | variant), or NONE.
-fn ctor_of(inout l: L, sym: u32) -> u64 {
+fn ctor_of(in l: L, sym: u32) -> u64 {
     let size = l.ctx.names.size(sym);
     let mut count: u64 = 0;
     let mut sep_at: u64 = 0;
@@ -856,16 +844,16 @@ fn push_inst(inout l: L, op: u8, ops_start: u64, s0: u64, s1: u64, ty: u32, fall
     let action = state_action(in l, op, ops_start, fallible);
     let inst = In {
         block: l.cur_block,
-        dest: dest,
-        ty: ty,
-        s0: s0,
-        s1: s1,
-        fallible: fallible,
-        action: action,
+        dest,
+        ty,
+        s0,
+        s1,
+        fallible,
+        action,
         read: op == Op::Read,
-        op: op,
+        op,
         a: ops_start,
-        n: wrapping_sub(l.operands.len(), ops_start)
+        n: l.operands.len() -% ops_start
     };
     l.insts.push(inst);
     dest
@@ -906,7 +894,7 @@ pub fn unit(inout l: L, s0: u64, s1: u64) -> u32 {
     emit(inout l, Op::Unit, ops_start, s0, s1)
 }
 
-fn put_literal(inout l: L, kind: u64, lo: u64, hi: u64) {
+fn put_literal(inout l.{operand_tags, operands}: L, kind: u64, lo: u64, hi: u64) {
     put(inout l, kind, Tag::Raw);
     if kind == Lit::String || kind == Lit::ByteString {
         put(inout l, lo, Tag::Name);
@@ -931,7 +919,7 @@ fn read_paths(
     // In `!?` the Option payload and both Result constructors share one,
     // so its span type may describe the aggregate instead of the payload.
     // An unprojected read has the type of its own pattern binding.
-    if s0 == s1 && path == 0 && proj_paths.len() == 0 {
+    if s0 == s1 && path == 0 && proj_paths.is_empty() {
         let ty = local_of(in l, root);
         if ty != NONE32 && ty != l.ctx.types.infer {
             return emit_at(inout l, Op::Read, ops_start, s0, s1, ty);
@@ -940,7 +928,13 @@ fn read_paths(
     emit(inout l, Op::Read, ops_start, s0, s1)
 }
 
-fn put_read(inout l: L, root: u32, path: u64, pass: u8, in proj_paths: ChunkSeq[u64]) {
+fn put_read(
+    inout l.{operand_tags, operands}: L,
+    root: u32,
+    path: u64,
+    pass: u8,
+    in proj_paths: ChunkSeq[u64]
+) {
     put(inout l, w(root), Tag::Name);
     put(inout l, path, Tag::Path);
     put(inout l, widen_u64(pass), Tag::Raw);
@@ -963,16 +957,17 @@ pub fn read(
     s0: u64,
     s1: u64
 ) -> u32 {
-    let mut proj_paths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut proj_paths = ChunkSeq::with_capacity[u64](proj_count);
+    proj_paths.resize(proj_count, 0);
     for i in 0..proj_count {
         let input_path = l.ast.proj(add(proj_start, i));
         let id = ppath(inout l, input_path);
-        proj_paths.push(id);
+        proj_paths.try_set(i, id);
     }
     read_paths(inout l, root, path, pass, in proj_paths, s0, s1)
 }
 
-fn pool_entry(inout l: L, kind: u64, label: u32) -> u64 {
+fn pool_entry(inout l.{ast.pool_count, program}: L, kind: u64, label: u32) -> u64 {
     let n = l.program.pool.len();
     for i in l.ast.pool_count..n {
         let row = l.program.pool_row(i);
@@ -980,7 +975,7 @@ fn pool_entry(inout l: L, kind: u64, label: u32) -> u64 {
             return i;
         }
     }
-    l.program.pool.push(PoolRow { kind: kind, label: label });
+    l.program.pool.push(PoolRow { kind, label });
     n
 }
 
@@ -996,7 +991,7 @@ fn emit_pool_args(
     let pool_id = pool_entry(inout l, kind, label);
     let ops_start = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     if op == Op::Seq
         && kind == PoolKind::MakeSeq
         && l.ctx.names.spells(label, in SEQ_FINISH_LABEL.as_bytes())
@@ -1012,7 +1007,7 @@ fn emit_pool_args(
 // ----- patterns -------------------------------------------------------------------
 
 // `$for{k}{suffix}`, a hidden binding of the `k`th rewritten loop.
-fn hidden_for_name(inout l: L, k: u64, in suffix: Str) -> u32 {
+fn hidden_for_name(inout l.{ctx.names}: L, k: u64, in suffix: Str) -> u32 {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     bytes.extend(in "$for".as_bytes());
     push_decimal(inout bytes, k);
@@ -1020,7 +1015,7 @@ fn hidden_for_name(inout l: L, k: u64, in suffix: Str) -> u32 {
     intern_bytes(inout l, in bytes)
 }
 
-fn next_hidden_for(inout l: L) -> u64 {
+fn next_hidden_for(inout l.{hidden_for}: L) -> u64 {
     let k = l.hidden_for;
     l.hidden_for = inc(k);
     k
@@ -1090,12 +1085,12 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
         put(inout l, pat.n, Tag::Raw);
         let mut ctor = NONE64;
         if rename {
-            ctor = ctor_of(inout l, n32(pat.a));
+            ctor = ctor_of(in l, n32(pat.a));
         }
         if ctor == NONE64 {
             for i in 0..pat.n {
-                put(inout l, l.ast.px(add(pat.b, wrapping_mul(i, 2))), Tag::Name);
-                pattern(inout l, l.ast.px(add(pat.b, inc(wrapping_mul(i, 2)))), 0, false);
+                put(inout l, l.ast.px(add(pat.b, i *% 2)), Tag::Name);
+                pattern(inout l, l.ast.px(add(pat.b, inc(i *% 2))), 0, false);
             }
             return;
         }
@@ -1107,8 +1102,8 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
             vars_new()
         };
         for i in 0..pat.n {
-            let field = n32(l.ast.px(add(pat.b, wrapping_mul(i, 2))));
-            let child_id = l.ast.px(add(pat.b, inc(wrapping_mul(i, 2))));
+            let field = n32(l.ast.px(add(pat.b, i *% 2)));
+            let child_id = l.ast.px(add(pat.b, inc(i *% 2)));
             put(inout l, w(field), Tag::Name);
             let field_index = l.ctx.world.find_field(variant, field);
             if field_index == NONE32 {
@@ -1128,7 +1123,19 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
 // `ex` is not a place or its root is not a local), and the field path in
 // `path`.
 fn place(inout l: L, id: u64, inout path: ChunkSeq[u32], allow_index: bool) -> u32 {
-    let mut fields: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut fields = take_vector[u32](inout l.ctx.types.work.ids);
+    let root = place_fields(inout l, id, inout fields, allow_index);
+    if root != NONE32 {
+        let n = fields.len();
+        for i in 0..n {
+            path.push(u32_at(in fields, (n -% 1) -% i));
+        }
+    }
+    return_vector[u32](inout l.ctx.types.work.ids, sink fields);
+    root
+}
+
+fn place_fields(inout l: L, id: u64, inout fields: ChunkSeq[u32], allow_index: bool) -> u32 {
     let mut cur_id = id;
     loop {
         let ex = l.ast.ex(cur_id);
@@ -1157,15 +1164,7 @@ fn place(inout l: L, id: u64, inout path: ChunkSeq[u32], allow_index: bool) -> u
             if ex.kind != X_NAME {
                 return NONE32;
             }
-            let root = alias_of(in l, n32(ex.a));
-            if root == NONE32 {
-                return NONE32;
-            }
-            let n = fields.len();
-            for i in 0..n {
-                path.push(u32_at(in fields, wrapping_sub(wrapping_sub(n, 1), i)));
-            }
-            return root;
+            return alias_of(in l, n32(ex.a));
         }
     }
 }
@@ -1178,24 +1177,28 @@ fn argument_with(
     proj_count: u64,
     proj_field: u32
 ) -> Arg {
-    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut syms = take_vector[u32](inout l.ctx.types.work.ids);
     let root = place(inout l, id, inout syms, pass == TyPass::Inout);
     if root != NONE32 {
         let path = l.program.add_path(in syms);
         let ex = l.ast.ex(id);
         let value = if proj_field != NONE32 {
-            let mut single: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            single.push(proj_field);
-            let mut proj_paths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            proj_paths.push(l.program.add_path(in single));
-            read_paths(inout l, root, path, pass, in proj_paths, ex.s0, ex.s1)
+            syms.clear();
+            syms.push(proj_field);
+            let mut proj_paths = take_vector[u64](inout l.ctx.types.work.words);
+            proj_paths.push(l.program.add_path(in syms));
+            let projected = read_paths(inout l, root, path, pass, in proj_paths, ex.s0, ex.s1);
+            return_vector[u64](inout l.ctx.types.work.words, sink proj_paths);
+            projected
         } else {
             read(inout l, root, path, pass, proj_start, proj_count, ex.s0, ex.s1)
         };
-        return Arg { pass: pass, value: value, root: wrapping_add(root, 1), path: path };
+        return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+        return Arg { pass, value, root: root +% 1, path };
     }
+    return_vector[u32](inout l.ctx.types.work.ids, sink syms);
     let value = expr(inout l, id);
-    Arg { pass: pass, value: value, root: 0, path: 0 }
+    Arg { pass, value, root: 0, path: 0 }
 }
 
 // `Lower::argument`.
@@ -1207,7 +1210,7 @@ fn argument_proj(inout l: L, id: u64, pass: u8, proj_field: u32) -> Arg {
     argument_with(inout l, id, pass, 0, 0, proj_field)
 }
 
-fn put_args(inout l: L, in args: ChunkSeq[Arg]) {
+fn put_args(inout l.{operand_tags, operands}: L, in args: Slice[Arg]) {
     put(inout l, args.len(), Tag::Raw);
     for i in 0..args.len() {
         match args.try_get(i) {
@@ -1262,7 +1265,7 @@ fn suffixed_word(in l: L, ex: Ex) -> Option[(Ex, u32)] {
 pub fn expr(inout l: L, id: u64) -> u32 {
     let ex = l.ast.ex(id);
     let kind = ex.kind;
-    if l.scalar_resumes.len() != 0 && (kind == X_CLOSURE || kind == X_TRY || kind == X_FOR) {
+    if !l.scalar_resumes.is_empty() && (kind == X_CLOSURE || kind == X_TRY || kind == X_FOR) {
         l.skip = true;
         return unit(inout l, ex.s0, ex.s1);
     }
@@ -1275,7 +1278,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
                 return lower_abortive_scalar_handler(inout l, ex, abort);
             }
         }
-        let nested_scalar = l.scalar_resumes.len() != 0;
+        let nested_scalar = !l.scalar_resumes.is_empty();
         if l.verification_regions && !nested_scalar {
             if let Option::Some(marker) = region_begin(in l, ex) {
                 return lower_verification_region(inout l, ex, marker);
@@ -1349,7 +1352,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_NAME {
         let name_sym = n32(ex.a);
         if l.ctx.names.spells(name_sym, in OUT_STORAGE.as_bytes())
-            || (!has_alias(in l, name_sym) && ctor_of(inout l, name_sym) != NONE64)
+            || (!has_alias(in l, name_sym) && ctor_of(in l, name_sym) != NONE64)
         {
             let ops_start = l.operands.len();
             put(inout l, ex.a, Tag::Name);
@@ -1363,7 +1366,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return read(inout l, root, 0, TyPass::Sink, 0, 0, ex.s0, ex.s1);
     }
     if kind == X_TUPLE {
-        let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         for i in 0..ex.n {
             let value = expr(inout l, l.ast.x(add(ex.a, i)));
             values.push(value);
@@ -1373,25 +1376,29 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         for i in 0..ex.n {
             put(inout l, w(u32_at(in values, i)), Tag::Value);
         }
-        return emit(inout l, Op::Tuple, ops_start, ex.s0, ex.s1);
+        let checked_result = emit(inout l, Op::Tuple, ops_start, ex.s0, ex.s1);
+        return_vector[u32](inout l.ctx.types.work.ids, sink values);
+        return checked_result;
     }
     if kind == X_STRUCT {
-        let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         for i in 0..ex.n {
-            let value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, 2)))));
+            let value = expr(inout l, l.ast.x(add(ex.b, inc(i *% 2))));
             values.push(value);
         }
         let ops_start = l.operands.len();
         put(inout l, ex.a, Tag::Name);
         put(inout l, ex.n, Tag::Raw);
         for i in 0..ex.n {
-            put(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), Tag::Name);
+            put(inout l, l.ast.x(add(ex.b, i *% 2)), Tag::Name);
             put(inout l, w(u32_at(in values, i)), Tag::Value);
         }
-        return emit(inout l, Op::Data, ops_start, ex.s0, ex.s1);
+        let checked_result = emit(inout l, Op::Data, ops_start, ex.s0, ex.s1);
+        return_vector[u32](inout l.ctx.types.work.ids, sink values);
+        return checked_result;
     }
     if kind == X_FIELD {
-        let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         let root = place(inout l, id, inout syms, false);
         if root != NONE32 {
             let path = l.program.add_path(in syms);
@@ -1401,14 +1408,16 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         // field through the element in place: a copy of the element would be
         // dropped, and free what the sequence still holds.
         let site = element_bottom(inout l, id);
-        if site != NONE64 && !element_copy(inout l, site) {
+        if site != NONE64 && !element_copy(in l, site) {
             return lower_element_site(inout l, id, ex, site, TyPass::In);
         }
         let value = expr(inout l, ex.a);
         let ops_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
         put(inout l, ex.b, Tag::Name);
-        return emit(inout l, Op::Project, ops_start, ex.s0, ex.s1);
+        let checked_result = emit(inout l, Op::Project, ops_start, ex.s0, ex.s1);
+        return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+        return checked_result;
     }
     if kind == X_INDEX {
         let index_ex = l.ast.ex(ex.b);
@@ -1429,8 +1438,8 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         }
         let target = l.ast.ex(ex.a);
         let target_ty = span_type(in l, target.s0, target.s1);
-        if is_seq_type(in l.ctx, target_ty) || is_slice_type(in l.ctx, target_ty) {
-            let label = if is_seq_type(in l.ctx, target_ty) {
+        if is_sequence_owner(in l.ctx, target_ty) || is_slice_type(in l.ctx, target_ty) {
+            let label = if is_sequence_owner(in l.ctx, target_ty) {
                 l.seq_get_sym
             } else {
                 l.seq_slice_get_sym
@@ -1473,7 +1482,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
                 args.push(argument(inout l, ex.b, TyPass::In, 0, 0));
                 let ops_start = l.operands.len();
                 put(inout l, w(name), Tag::Name);
-                put_args(inout l, in args);
+                put_args(inout l, in args.as_slice());
                 put(inout l, 0, Tag::Raw);
                 put(inout l, w(capability), Tag::OptName);
                 return emit(inout l, Op::Call, ops_start, ex.s0, ex.s1);
@@ -1512,7 +1521,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
             return lower_element_site(inout l, id, ex, site, pass);
         }
         let value = expr(inout l, ex.c);
-        let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         let root = place(inout l, ex.b, inout syms, false);
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if root != NONE32 {
@@ -1527,7 +1536,9 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         put(inout l, w(display), Tag::Name);
         put(inout l, ex.a, Tag::Name);
         put(inout l, w(value), Tag::Value);
-        return emit(inout l, Op::Write, ops_start, ex.s0, ex.s1);
+        let checked_result = emit(inout l, Op::Write, ops_start, ex.s0, ex.s1);
+        return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+        return checked_result;
     }
     if kind == X_BLOCK {
         return block(inout l, ex);
@@ -1542,7 +1553,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_TRY {
         let value = expr(inout l, ex.a);
         if ex.b != 0 {
-            let result = n32(wrapping_sub(ex.b, 1));
+            let result = n32(ex.b -% 1);
             return lower_early_try(inout l, ex, value, result);
         }
         let result = val_ty(in l, value);
@@ -1619,11 +1630,12 @@ fn element_bottom(inout l: L, e: u64) -> u64 {
             if cur != e {
                 let base = l.ast.ex(ex.a);
                 let ty = span_type(in l, base.s0, base.s1);
-                if is_seq_type(in l.ctx, ty) || is_slice_type(in l.ctx, ty) {
-                    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                if is_sequence_owner(in l.ctx, ty) || is_slice_type(in l.ctx, ty) {
+                    let mut path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
                     if place(inout l, ex.a, inout path, false) != NONE32 {
                         found = cur;
                     }
+                    return_vector[u32](inout l.ctx.types.work.ids, sink path);
                 }
             }
             cur = ex.a;
@@ -1635,12 +1647,12 @@ fn element_bottom(inout l: L, e: u64) -> u64 {
 }
 
 // Whether the elements of the sequence indexed at `site` are copy.
-fn element_copy(inout l: L, site: u64) -> bool {
+fn element_copy(in l: L, site: u64) -> bool {
     let index = l.ast.ex(site);
     let base = l.ast.ex(index.a);
     let ty = span_type(in l, base.s0, base.s1);
     let elem = l.ctx.types.arg(ty, 0);
-    elem != l.ctx.types.infer && copy_type(inout l, elem)
+    elem != l.ctx.types.infer && copy_type(in l, elem)
 }
 
 // `Rewriter::receiver_pass`: how the method of the call `ex` borrows its
@@ -1656,7 +1668,7 @@ fn element_receiver_pass(inout l: L, ex: Ex, callee: Ex) -> u8 {
     path_text(in l, l.ctx.types.name(base_ty), n32(callee.b), inout text);
     let qualified = l.ctx.names.lookup(in text.as_slice());
     if qualified != NONE32 && is_fn(in l, qualified) {
-        let range = callee_params(inout l, qualified);
+        let range = callee_params(in l, qualified);
         if (range & LOW32) != 0 {
             return l.ast.param(wrapping_shr_u64(range, PARAM_RANGE_START_SHIFT)).pass;
         }
@@ -1676,18 +1688,18 @@ fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
         let site = element_bottom(inout l, callee.a);
         if site != NONE64 {
             let pass = element_receiver_pass(inout l, ex, callee);
-            if pass == TyPass::Inout || !element_copy(inout l, site) {
+            if pass == TyPass::Inout || !element_copy(in l, site) {
                 return (site, pass);
             }
         }
     }
     for i in 0..ex.n {
-        let pair_at = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let pair_at = add(ex.b, i *% CALL_ARG_WORDS);
         let mode = l.ast.x(pair_at);
         let pass = call_arg_mode_pass(mode);
         if call_arg_mode_explicit(mode) && pass != TyPass::Sink {
             let site = element_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)));
-            if site != NONE64 && (pass == TyPass::Inout || !element_copy(inout l, site)) {
+            if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
                 return (site, pass);
             }
         }
@@ -1697,8 +1709,13 @@ fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
 
 // Every element `Index` the assignment or call `ex` borrows through, in the
 // order `element_site` considers them.
-fn element_sites(inout l: L, ex: Ex) -> ChunkSeq[u64] {
-    let mut sites: ChunkSeq[u64] = ChunkSeq::new[u64]();
+fn element_sites(inout l: L, ex: Ex, anchor: u64) -> ChunkSeq[u64] {
+    let mut sites = take_vector[u64](inout l.ctx.types.work.words);
+    if ex.kind == X_FIELD {
+        // A field read borrows only through its anchor.
+        sites.push(anchor);
+        return sites;
+    }
     if ex.kind == X_ASSIGN {
         let site = element_bottom(inout l, ex.b);
         if site != NONE64 {
@@ -1711,18 +1728,18 @@ fn element_sites(inout l: L, ex: Ex) -> ChunkSeq[u64] {
         let site = element_bottom(inout l, callee.a);
         if site != NONE64 {
             let pass = element_receiver_pass(inout l, ex, callee);
-            if pass == TyPass::Inout || !element_copy(inout l, site) {
+            if pass == TyPass::Inout || !element_copy(in l, site) {
                 sites.push(site);
             }
         }
     }
     for i in 0..ex.n {
-        let pair_at = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let pair_at = add(ex.b, i *% CALL_ARG_WORDS);
         let mode = l.ast.x(pair_at);
         let pass = call_arg_mode_pass(mode);
         if call_arg_mode_explicit(mode) && pass != TyPass::Sink {
             let site = element_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)));
-            if site != NONE64 && (pass == TyPass::Inout || !element_copy(inout l, site)) {
+            if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
                 sites.push(site);
             }
         }
@@ -1761,7 +1778,7 @@ fn element_bind_operand(inout l: L, id: u64, inout ids: ChunkSeq[u64], inout old
 
 // The name of the local the place `e` (a chain of fields and indexes) is
 // rooted in, or NONE32.
-fn element_root_name(inout l: L, e: u64) -> u32 {
+fn element_root_name(in l: L, e: u64) -> u32 {
     let mut cur = e;
     loop {
         let ex = l.ast.ex(cur);
@@ -1776,7 +1793,7 @@ fn element_root_name(inout l: L, e: u64) -> u32 {
 // `Rewriter::hoisted`: whether the operand `e` of an anchor that views
 // elements of the sequences named `roots` mentions one, so that it must run
 // before the view lends the sequence.
-fn element_hoisted(inout l: L, e: u64, in roots: ChunkSeq[u32]) -> bool {
+fn element_hoisted(inout l.{ast, ctx.names, free_names}: L, e: u64, in roots: Slice[u32]) -> bool {
     if l.ast.ex(e).kind == X_LITERAL {
         return false;
     }
@@ -1796,14 +1813,14 @@ fn element_hoisted(inout l: L, e: u64, in roots: ChunkSeq[u32]) -> bool {
 
 // The value operands of the anchor `ex` that the view does not borrow: the
 // assigned value, or the arguments not written `in` or `inout`.
-fn element_operands(inout l: L, ex: Ex) -> ChunkSeq[u64] {
+fn element_operands(in l: L, ex: Ex) -> ChunkSeq[u64] {
     let mut operands: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if ex.kind == X_ASSIGN {
         operands.push(ex.c);
         return operands;
     }
     for i in 0..ex.n {
-        let pair_at = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let pair_at = add(ex.b, i *% CALL_ARG_WORDS);
         let mode = l.ast.x(pair_at);
         if !call_arg_mode_explicit(mode) || call_arg_mode_pass(mode) == TyPass::Sink {
             operands.push(l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)));
@@ -1822,24 +1839,14 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
     let base_ty = span_type(in l, base.s0, base.s1);
     let elem_ty = default_type(inout l.ctx.types, l.ctx.types.arg(base_ty, 0));
     let option = intern(inout l.ctx, OPTION_TYPE_NAME);
-    let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    targs.push(elem_ty);
-    let option_ty = l.ctx.types.named(option, in targs);
+    let option_ty = l.ctx.types.named1(option, elem_ty);
     // Every index the anchor borrows through is evaluated first, then the
     // operands that mention the sequence, each bound to a name the anchor
     // reads in its place, and only then is the sequence lent to the view.
     let outer = l.alias_trail.len();
-    let mut bound_ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bound_ids: ChunkSeq[u64] = take_vector[u64](inout l.ctx.types.work.words);
     let mut bound_exs: ChunkSeq[Ex] = ChunkSeq::new[Ex]();
-    let sites = if ex.kind == X_FIELD {
-        // A read of a field of the element: it borrows through `site` alone
-        // and has no operands of its own.
-        let mut only: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        only.push(site);
-        only
-    } else {
-        element_sites(inout l, ex)
-    };
+    let sites = element_sites(inout l, ex, site);
     for i in 0..sites.len() {
         match sites.try_get(i) {
             Option::Some(each) => {
@@ -1851,22 +1858,22 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
             Option::None => {},
         }
     }
-    let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut roots: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     for i in 0..sites.len() {
         match sites.try_get(i) {
-            Option::Some(each) => roots.push(element_root_name(inout l, l.ast.ex(each).a)),
+            Option::Some(each) => roots.push(element_root_name(in l, l.ast.ex(each).a)),
             Option::None => {},
         }
     }
     let operands = if ex.kind == X_FIELD {
         ChunkSeq::new[u64]()
     } else {
-        element_operands(inout l, ex)
+        element_operands(in l, ex)
     };
     for i in 0..operands.len() {
         match operands.try_get(i) {
             Option::Some(operand) => {
-                if element_hoisted(inout l, operand, in roots) {
+                if element_hoisted(inout l, operand, in roots.as_slice()) {
                     element_bind_operand(inout l, operand, inout bound_ids, inout bound_exs);
                 }
             },
@@ -1880,7 +1887,7 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
     let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
     let view_at = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     if pass == TyPass::Inout && !l.native_scalar_handlers {
         // The Wasm backend lends the receiver of the view of an element the
         // form changes (`try_get_mut`) `inout`, as it does the views of a
@@ -1955,7 +1962,7 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
     raise_args.push(Arg { pass: TyPass::Sink, value: error, root: 0, path: 0 });
     let call_at = l.operands.len();
     put(inout l, w(raise), Tag::Name);
-    put_args(inout l, in raise_args);
+    put_args(inout l, in raise_args.as_slice());
     put(inout l, 1, Tag::Raw);
     put(inout l, w(error_ty), Tag::Type);
     put(inout l, 0, Tag::OptName);
@@ -1974,7 +1981,11 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
             _ => {},
         }
     }
-    joined
+    let checked_result = joined;
+    return_vector[u64](inout l.ctx.types.work.words, sink sites);
+    return_vector[u64](inout l.ctx.types.work.words, sink bound_ids);
+    return_vector[u32](inout l.ctx.types.work.ids, sink roots);
+    checked_result
 }
 
 // `a.set(i, v)` on an array (a tuple of one repeated type): the element
@@ -2066,7 +2077,7 @@ fn array_index_assign(inout l: L, ex: Ex, target: Ex) -> u32 {
     put(inout l, w(index), Tag::Value);
     put(inout l, w(value), Tag::Value);
     let pair = emit(inout l, Op::Tuple, pair_start, target.s0, target.s1);
-    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     let root = place(inout l, target.a, inout syms, false);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if root != NONE32 {
@@ -2085,18 +2096,20 @@ fn array_index_assign(inout l: L, ex: Ex, target: Ex) -> u32 {
     put(inout l, w(display), Tag::Name);
     put(inout l, w(op), Tag::Name);
     put(inout l, w(pair), Tag::Value);
-    emit(inout l, Op::Write, ops_start, ex.s0, ex.s1)
+    let checked_result = emit(inout l, Op::Write, ops_start, ex.s0, ex.s1);
+    return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+    checked_result
 }
 
 fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
     let index = expr(inout l, l.ast.x(inc(ex.b)));
-    let value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(ARRAY_SET_VALUE_ARG, 2)))));
+    let value = expr(inout l, l.ast.x(add(ex.b, inc(ARRAY_SET_VALUE_ARG *% 2))));
     let pair_start = l.operands.len();
     put(inout l, ARRAY_SET_ARGS, Tag::Raw);
     put(inout l, w(index), Tag::Value);
     put(inout l, w(value), Tag::Value);
     let pair = emit(inout l, Op::Tuple, pair_start, callee.s0, callee.s1);
-    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     let root = place(inout l, callee.a, inout syms, false);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if root != NONE32 {
@@ -2114,7 +2127,9 @@ fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
     put(inout l, w(display), Tag::Name);
     put(inout l, w(op), Tag::Name);
     put(inout l, w(pair), Tag::Value);
-    emit(inout l, Op::Write, ops_start, ex.s0, ex.s1)
+    let checked_result = emit(inout l, Op::Write, ops_start, ex.s0, ex.s1);
+    return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+    checked_result
 }
 
 // A binary operand: string comparisons borrow their operands (§13).
@@ -2203,13 +2218,13 @@ fn lower_conditional(
 // no count.
 const TRY_PAYLOAD_PREFIX: Str = "$try";
 
-fn early_try_name(inout l: L, ex: Ex) -> u32 {
+fn early_try_name(inout l.{ctx.names}: L, ex: Ex) -> u32 {
     if ex.c == 0 {
         return NONE32;
     }
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.extend(in TRY_PAYLOAD_PREFIX.as_bytes());
-    push_decimal(inout text, wrapping_sub(ex.c, 1));
+    push_decimal(inout text, ex.c -% 1);
     intern_bytes(inout l, in text)
 }
 
@@ -2242,7 +2257,7 @@ fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     // Rust's desugaring puts the failure pattern, the payload binder and the
     // exit at the `?` token, the last byte of the expression.
     let mut question = ex;
-    question.s0 = wrapping_sub(ex.s1, 1);
+    question.s0 = ex.s1 -% 1;
     let source = early_try_name(inout l, ex);
     let ops_start = l.operands.len();
     put(inout l, w(value), Tag::Value);
@@ -2344,7 +2359,7 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
         args.push(Arg { pass: TyPass::Sink, value: payload, root: 0, path: 0 });
         let call_at = l.operands.len();
         put(inout l, w(raise), Tag::Name);
-        put_args(inout l, in args);
+        put_args(inout l, in args.as_slice());
         put(inout l, 1, Tag::Raw);
         put(inout l, w(l.ctx.types.arg(result, RESULT_ERROR_ARG)), Tag::Type);
         put(inout l, 0, Tag::OptName);
@@ -2357,13 +2372,26 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
     bind_try_payload(inout l, ex, value, ok, field, ok_ty, NONE32)
 }
 
-fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
+fn try_pattern(
+    inout l.{operand_tags, operands}: L,
+    ex: Ex,
+    constructor: u32,
+    field: u32,
+    bind: u32
+) {
     try_pattern_with(inout l, ex, ex, constructor, field, bind);
 }
 
 // `try_pattern` with the payload pattern at `payload`'s span, not the
 // constructor's (Rust's `?` desugaring puts the payload binder at the `?`).
-fn try_pattern_with(inout l: L, ex: Ex, payload: Ex, constructor: u32, field: u32, bind: u32) {
+fn try_pattern_with(
+    inout l.{operand_tags, operands}: L,
+    ex: Ex,
+    payload: Ex,
+    constructor: u32,
+    field: u32,
+    bind: u32
+) {
     try_constructor(inout l, ex, constructor, field);
     if field == NONE32 {
         return;
@@ -2377,7 +2405,7 @@ fn try_pattern_with(inout l: L, ex: Ex, payload: Ex, constructor: u32, field: u3
     }
 }
 
-fn try_constructor(inout l: L, ex: Ex, constructor: u32, field: u32) {
+fn try_constructor(inout l.{operand_tags, operands}: L, ex: Ex, constructor: u32, field: u32) {
     put(inout l, widen_u64(Pat::Constructor), Tag::Raw);
     put(inout l, ex.s0, Tag::SourceOffset);
     put(inout l, ex.s1, Tag::SourceOffset);
@@ -2392,7 +2420,7 @@ fn try_constructor(inout l: L, ex: Ex, constructor: u32, field: u32) {
     put(inout l, w(field), Tag::Name);
 }
 
-fn wild_pattern(inout l: L, ex: Ex) {
+fn wild_pattern(inout l.{operand_tags, operands}: L, ex: Ex) {
     put(inout l, w(Pat::Wild), Tag::Raw);
     put(inout l, ex.s0, Tag::SourceOffset);
     put(inout l, ex.s1, Tag::SourceOffset);
@@ -2464,7 +2492,7 @@ fn irrefutable_row(in l: L, pattern_id: u64) -> bool {
 // `ty`, as far as `check::matrix_covered` decides it for one column: a
 // wildcard or binding row, or a row of every variant of an enum whose
 // fields are all wildcards or bindings.
-fn group_covers(inout l: L, ex: Ex, start: u64, end: u64, ty: u32) -> bool {
+fn group_covers(in l: L, ex: Ex, start: u64, end: u64, ty: u32) -> bool {
     for i in start..end {
         if irrefutable_row(in l, l.ast.match_pattern(ex, i)) {
             return true;
@@ -2488,17 +2516,17 @@ fn group_covers(inout l: L, ex: Ex, start: u64, end: u64, ty: u32) -> bool {
         if pat.kind != Pat::Constructor {
             continue;
         }
-        let ctor = ctor_of(inout l, n32(pat.a));
+        let ctor = ctor_of(in l, n32(pat.a));
         if ctor == NONE64 {
             continue;
         }
         let mut plain = true;
         for f in 0..pat.n {
-            if !irrefutable_row(in l, l.ast.px(add(pat.b, inc(wrapping_mul(f, 2))))) {
+            if !irrefutable_row(in l, l.ast.px(add(pat.b, inc(f *% 2)))) {
                 plain = false;
             }
         }
-        let offset = wrapping_sub(ctor & LOW32, w(adt.va));
+        let offset = (ctor & LOW32) -% w(adt.va);
         if plain && offset < count {
             seen = seen | wrapping_shl_u64(1, n32(offset));
         }
@@ -2506,14 +2534,14 @@ fn group_covers(inout l: L, ex: Ex, start: u64, end: u64, ty: u32) -> bool {
     let all = if count == COVER_MASK_VARIANTS {
         ALL_VARIANTS_MASK
     } else {
-        wrapping_sub(wrapping_shl_u64(1, n32(count)), 1)
+        wrapping_shl_u64(1, n32(count)) -% 1
     };
     seen == all
 }
 
 // Record the rows of an unguarded group with the blocks they select.
 fn unguarded_rows(
-    inout l: L,
+    in l: L,
     ex: Ex,
     start: u64,
     end: u64,
@@ -2522,7 +2550,7 @@ fn unguarded_rows(
 ) {
     for i in start..end {
         unguarded.push(l.ast.match_pattern(ex, i));
-        unguarded.push(add(first_arm, wrapping_sub(i, start)));
+        unguarded.push(add(first_arm, i -% start));
     }
 }
 
@@ -2542,7 +2570,7 @@ fn match_group_dispatch(
     }
     let ops = l.operands.len();
     put(inout l, w(value), Tag::Value);
-    let rows = wrapping_sub(end, start);
+    let rows = end -% start;
     let earlier_rows = earlier.len() / EARLIER_ROW_WORDS;
     let total = add(rows, earlier_rows);
     put(
@@ -2557,12 +2585,12 @@ fn match_group_dispatch(
     // The group alone does not cover the scrutinee: the earlier unguarded
     // rows go first, to their own blocks (`Lowering::dispatch_match_group`).
     for k in 0..earlier_rows {
-        pattern(inout l, u64_at(in earlier, wrapping_mul(k, EARLIER_ROW_WORDS)), 0, false);
-        put(inout l, u64_at(in earlier, inc(wrapping_mul(k, EARLIER_ROW_WORDS))), Tag::Block);
+        pattern(inout l, u64_at(in earlier, k *% EARLIER_ROW_WORDS), 0, false);
+        put(inout l, u64_at(in earlier, inc(k *% EARLIER_ROW_WORDS)), Tag::Block);
     }
     for i in start..end {
         pattern(inout l, l.ast.match_pattern(ex, i), 0, false);
-        put(inout l, add(first, wrapping_sub(i, start)), Tag::Block);
+        put(inout l, add(first, i -% start), Tag::Block);
     }
     if fallback != NONE64 {
         wild_pattern(inout l, ex);
@@ -2590,20 +2618,22 @@ fn guarded_element_view(inout l: L, source: Ex) -> bool {
     }
     let receiver = l.ast.ex(callee.a);
     let ty = type_at(inout l, receiver.s0, receiver.s1);
-    if !is_seq_type(in l.ctx, ty) && !is_slice_type(in l.ctx, ty) {
+    if !is_sequence_owner(in l.ctx, ty) && !is_slice_type(in l.ctx, ty) {
         return false;
     }
-    let mut path = ChunkSeq::new[u32]();
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
     if place(inout l, callee.a, inout path, true) == NONE32 {
         return false;
     }
-    let elem = l.ctx.types.arg(ty, 0);
-    mut_view || (elem != l.ctx.types.infer && !copy_type(inout l, elem))
+    let elem = sequence_element(in l, ty);
+    let checked_result = mut_view || (elem != l.ctx.types.infer && !copy_type(in l, elem));
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    checked_result
 }
 
 fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let source = l.ast.ex(ex.a);
-    let mut path = ChunkSeq::new[u32]();
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
     let root = place(inout l, ex.a, inout path, false);
     let param = permission(in l, root);
     let lent = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
@@ -2613,7 +2643,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     // Matching a place of a borrowed binding borrows it only when its type
     // is not copy (`Checker::borrowed_scrutinee`); a copy scrutinee is bound
     // to an owned match slot.
-    let borrowed = (lent && !copy_type(inout l, value_ty)) || view;
+    let borrowed = (lent && !copy_type(in l, value_ty)) || view;
     let slot = if borrowed {
         NONE32
     } else {
@@ -2633,7 +2663,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     set_param(inout l, join, result);
     let mark = l.alias_trail.len();
     // The unguarded rows so far: (pattern, block) pairs.
-    let mut unguarded = ChunkSeq::new[u64]();
+    let mut unguarded = take_vector[u64](inout l.ctx.types.work.words);
     let none_earlier = ChunkSeq::new[u64]();
 
     let mut start: u64 = 0;
@@ -2658,8 +2688,8 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         // The standalone native backend lowers each terminator on its own, so
         // it keeps the old shape: a fallthrough and no earlier rows.
         let standalone = l.explicit_match_fallthrough;
-        let covered = !standalone && last_group && group_covers(inout l, ex, start, end, value_ty);
-        let completed = !standalone && last_group && unguarded.len() != 0 && !covered;
+        let covered = !standalone && last_group && group_covers(in l, ex, start, end, value_ty);
+        let completed = !standalone && last_group && !unguarded.is_empty() && !covered;
         let needs_fallthrough = standalone && !wildcard_group;
         let next_group = if last_group && !needs_fallthrough {
             NONE64
@@ -2678,7 +2708,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
             // Rust binds the guard rows at the condition's span.
             let condition_span = l.ast.ex(arm.a);
             for i in start..end {
-                l.cur_block = add(first_arm, wrapping_sub(i, start));
+                l.cur_block = add(first_arm, i -% start);
                 guard_match_bind(
                     inout l,
                     l.ast.match_pattern(ex, i),
@@ -2708,13 +2738,13 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
             );
             arm.b
         } else {
-            unguarded_rows(inout l, ex, start, end, first_arm, inout unguarded);
+            unguarded_rows(in l, ex, start, end, first_arm, inout unguarded);
             body
         };
         let body_block = new_block(inout l);
         let span = l.ast.ex(body);
         for i in start..end {
-            l.cur_block = add(first_arm, wrapping_sub(i, start));
+            l.cur_block = add(first_arm, i -% start);
             let owned = guard_match_read(inout l, slot, value, TyPass::Sink, source);
             guard_match_bind(
                 inout l,
@@ -2736,14 +2766,17 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         start = end;
     }
     l.cur_block = join;
-    result
+    let checked_result = result;
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    return_vector[u64](inout l.ctx.types.work.words, sink unguarded);
+    checked_result
 }
 
 fn scalar_match(inout l: L, ex: Ex) -> Option[u32] {
     let scrutinee = l.ast.ex(ex.a);
     let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
     let first = l.ast.pt(l.ast.x(ex.b));
-    let second_arm = wrapping_add(ex.b, MATCH_ARM_WORDS);
+    let second_arm = ex.b +% MATCH_ARM_WORDS;
     let second = l.ast.pt(l.ast.x(second_arm));
     if first.kind != Pat::Literal || l.ctx.types.kind(ty) != TyKind::Named {
         return Option::None;
@@ -2810,7 +2843,7 @@ fn scalar_word_table(inout l: L, ex: Ex) -> Option[u32] {
     {
         return Option::None;
     }
-    let last = wrapping_sub(ex.n, 1);
+    let last = ex.n -% 1;
     for i in 0..ex.n {
         let pat = l.ast.pt(l.ast.match_pattern(ex, i));
         let body = l.ast.ex(l.ast.match_body(ex, i));
@@ -2900,7 +2933,7 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     put(inout l, w(value), Tag::Value);
     put(inout l, ex.n, Tag::Raw);
     for i in 0..ex.n {
-        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, MATCH_ARM_WORDS))), 0, false);
+        pattern(inout l, l.ast.x(add(ex.b, i *% MATCH_ARM_WORDS)), 0, false);
         put(inout l, add(first_arm, i), Tag::Block);
     }
     set_term(inout l, l.cur_block, Term::Match, ops_start);
@@ -2913,9 +2946,9 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         restore(inout l, mark);
         let bind_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
-        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, MATCH_ARM_WORDS))), value_ty, true);
+        pattern(inout l, l.ast.x(add(ex.b, i *% MATCH_ARM_WORDS)), value_ty, true);
         let bind = emit(inout l, Op::Bind, bind_start, first_body.s0, first_body.s1);
-        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, MATCH_ARM_WORDS)))));
+        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(i *% MATCH_ARM_WORDS))));
         jump(inout l, l.cur_block, join, arm_value);
     }
     l.cur_block = join;
@@ -2926,7 +2959,7 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
 fn block(inout l: L, ex: Ex) -> u32 {
     let mark = l.alias_trail.len();
     for i in 0..ex.n {
-        let stmt_at = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+        let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
         let stmt_id = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
         let stmt_value = expr(inout l, stmt_id);
         let stmt_ex = l.ast.ex(stmt_id);
@@ -2987,7 +3020,7 @@ fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
 
 // The parameters (pms range) of the callee `name`: a world function's,
 // or an effect operation's (`Effect::op`); (start, count).
-fn callee_params(inout l: L, name: u32) -> u64 {
+fn callee_params(in l: L, name: u32) -> u64 {
     let func_index = l.ast.fn_index(name);
     if func_index != NONE64 {
         let func = l.ast.function(func_index);
@@ -3035,7 +3068,7 @@ fn callee_params(inout l: L, name: u32) -> u64 {
     // A foreign operation closed over its slice lengths
     // (`ffi_lowering::types::op_name`, `read$s`) passes as the open
     // operation it was made from (#2751).
-    let base = open_op(inout l, in op_bytes);
+    let base = open_op(in l, in op_bytes.as_slice());
     if base != NONE32 {
         for j in 0..eff_decl.op_count {
             let op_sig = l.ast.eop(add(eff_decl.op_start, j));
@@ -3049,7 +3082,7 @@ fn callee_params(inout l: L, name: u32) -> u64 {
 
 // The open operation named by `op`'s bytes before its last `$`
 // (`ffi_lowering::types::op_name`'s length suffix), or NONE32.
-fn open_op(inout l: L, in op: ChunkSeq[u8]) -> u32 {
+fn open_op(in l: L, in op: Slice[u8]) -> u32 {
     let mut cut = NONE64;
     for j in 0..op.len() {
         if op.try_get(j).unwrap_or(0) == DOLLAR {
@@ -3072,7 +3105,7 @@ fn lower_seq_call(inout l: L, ex: Ex, callee: Ex, seq_res: SeqRes) -> u32 {
         args.push(argument(inout l, callee.a, seq_res.receiver_pass, 0, 0));
     }
     for i in 0..ex.n {
-        let arg_id = l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))));
+        let arg_id = l.ast.x(add(ex.b, inc(i *% 2)));
         let pass = seq_arg_pass(seq_res.arg_mode, i);
         args.push(argument(inout l, arg_id, pass, 0, 0));
     }
@@ -3102,7 +3135,7 @@ fn lower_tiled_call(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u
     }
     let start: u64 = if tiled_res.skip_first { 1 } else { 0 };
     for i in start..ex.n {
-        let arg_id = l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))));
+        let arg_id = l.ast.x(add(ex.b, inc(i *% 2)));
         if receiver == NONE64 && tiled_res.is_receiver_first && i == 0 {
             args.push(argument_proj(
                 inout l,
@@ -3117,13 +3150,13 @@ fn lower_tiled_call(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u
     let pool_id = pool_entry(inout l, PoolKind::MakeTiled, tiled_res.label);
     let ops_start = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     put(inout l, w(tiled_res.region_cap), Tag::OptName);
     emit(inout l, Op::Tiled, ops_start, ex.s0, ex.s1)
 }
 
 fn lower_vector_call(inout l: L, ex: Ex, vector_res: VecRes) -> u32 {
-    let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     for i in 0..ex.n {
         if vector_res.const_lo < vector_res.const_hi
             && i >= vector_res.const_lo
@@ -3131,7 +3164,7 @@ fn lower_vector_call(inout l: L, ex: Ex, vector_res: VecRes) -> u32 {
         {
             continue;
         }
-        let arg_id = l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))));
+        let arg_id = l.ast.x(add(ex.b, inc(i *% 2)));
         let arg_ex = l.ast.ex(arg_id);
         let arg_ty = span_type(in l, arg_ex.s0, arg_ex.s1);
         let value = if arg_ty != NONE32 && l.ctx.types.name(arg_ty) == l.ctx.world.k.string {
@@ -3148,7 +3181,9 @@ fn lower_vector_call(inout l: L, ex: Ex, vector_res: VecRes) -> u32 {
     for i in 0..values.len() {
         put(inout l, w(u32_at(in values, i)), Tag::Value);
     }
-    emit(inout l, Op::Vector, ops_start, ex.s0, ex.s1)
+    let checked_result = emit(inout l, Op::Vector, ops_start, ex.s0, ex.s1);
+    return_vector[u32](inout l.ctx.types.work.ids, sink values);
+    checked_result
 }
 
 fn call(inout l: L, ex: Ex, id: u64) -> u32 {
@@ -3206,7 +3241,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     let mut receiver = NONE64;
     let mut capability: u32 = 0;
     if (ex.x & CALL_STREAM_WRITEBACK) != 0 {
-        capability = wrapping_add(l.ctx.names.intern(in STREAM_END_BORROW.as_bytes()), 1);
+        capability = l.ctx.names.intern(in STREAM_END_BORROW.as_bytes()) +% 1;
     }
     let mut name = NONE32;
     if callee.kind == X_NAME && !has_alias(in l, n32(callee.a)) {
@@ -3219,7 +3254,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         let known = l.ctx.world.k;
         if type_name == known.vec || type_name == known.mask {
             let path = vector_method(in l.ctx.names, type_name == known.mask, method);
-            if path.as_bytes().len() != 0 {
+            if !path.as_bytes().is_empty() {
                 // Reuse the path resolver with the receiver as operand zero.
                 let sym = l.ctx.names.intern(in path.as_bytes());
                 let mut call = ex;
@@ -3227,7 +3262,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
                 call.n = inc(ex.n);
                 l.ast.xs.push(call_arg_mode_word(TyPass::In, false));
                 l.ast.xs.push(callee.a);
-                for i in 0..wrapping_mul(ex.n, CALL_ARG_WORDS) {
+                for i in 0..(ex.n *% CALL_ARG_WORDS) {
                     let word = l.ast.x(add(ex.b, i));
                     l.ast.xs.push(word);
                 }
@@ -3259,7 +3294,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
             receiver = callee.a;
             name = intern_bytes(inout l, in text);
         } else if base.kind == X_NAME && cap_of(in l, n32(base.a)) != NONE32 {
-            capability = wrapping_add(n32(base.a), 1);
+            capability = n32(base.a) +% 1;
             let eff = cap_of(in l, n32(base.a));
             let mut eff_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
             path_text(in l, eff, method, inout eff_text);
@@ -3347,13 +3382,13 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
             ex.s1
         );
     }
-    if ctor_of(inout l, name) != NONE64 {
-        let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if ctor_of(in l, name) != NONE64 {
+        let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         for i in 0..ex.n {
-            let value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, 2)))));
+            let value = expr(inout l, l.ast.x(add(ex.b, inc(i *% 2))));
             values.push(value);
         }
-        let mut fields: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut fields: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         for i in 0..ex.n {
             let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
             push_decimal(inout digits, i);
@@ -3367,9 +3402,12 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
             put(inout l, w(u32_at(in fields, i)), Tag::Name);
             put(inout l, w(u32_at(in values, i)), Tag::Value);
         }
-        return emit(inout l, Op::Data, ops_start, ex.s0, ex.s1);
+        let checked_result = emit(inout l, Op::Data, ops_start, ex.s0, ex.s1);
+        return_vector[u32](inout l.ctx.types.work.ids, sink values);
+        return_vector[u32](inout l.ctx.types.work.ids, sink fields);
+        return checked_result;
     }
-    let param_range = callee_params(inout l, name);
+    let param_range = callee_params(in l, name);
     let param_start = wrapping_shr_u64(param_range, 32);
     let param_count = param_range & LOW32;
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
@@ -3382,7 +3420,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     for j in 0..ex.n {
         let arg = param_argument(
             inout l,
-            l.ast.x(add(ex.b, inc(wrapping_mul(j, 2)))),
+            l.ast.x(add(ex.b, inc(j *% 2))),
             param_start,
             param_count,
             i
@@ -3392,7 +3430,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     }
     let ops_start = l.operands.len();
     put(inout l, w(name), Tag::Name);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     put(inout l, ex.m, Tag::Raw);
     for j in 0..ex.m {
         put(inout l, l.ast.x(add(ex.c, j)), Tag::Type);
@@ -3430,7 +3468,17 @@ fn lent_function_type(in l: L, ty: u32) -> bool {
     ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Fn && l.ctx.types.node(ty).mode != TyMode::Copy
 }
 
-// A `ChunkSeq` place passed to a shared `Slice` operand is lent as its whole
+// Region sequences carry the capability before their element type.
+fn sequence_element(in l: L, ty: u32) -> u32 {
+    let index = if is_region_seq(in l.ctx, ty) {
+        1u64
+    } else {
+        0u64
+    };
+    l.ctx.types.arg(ty, index)
+}
+
+// A sequence place passed to a shared `Slice` operand is lent as its whole
 // view: Rust rewrites the argument to `place.as_slice()`
 // (`Checker::view_args`). The result carries `NO_VIEW_PASS` when `id` is not
 // such a place.
@@ -3438,11 +3486,13 @@ fn whole_view_argument(inout l: L, id: u64) -> Arg {
     let none = Arg { pass: NO_VIEW_PASS, value: 0, root: 0, path: 0 };
     let ex = l.ast.ex(id);
     let ty = span_type(in l, ex.s0, ex.s1);
-    if !is_seq_type(in l.ctx, ty) {
+    if !is_sequence_owner(in l.ctx, ty) {
         return none;
     }
-    let mut probe: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if place(inout l, id, inout probe, false) == NONE32 {
+    let mut probe = take_vector[u32](inout l.ctx.types.work.ids);
+    let root = place(inout l, id, inout probe, false);
+    return_vector[u32](inout l.ctx.types.work.ids, sink probe);
+    if root == NONE32 {
         return none;
     }
     let base = argument(inout l, id, TyPass::In, 0, 0);
@@ -3452,13 +3502,12 @@ fn whole_view_argument(inout l: L, id: u64) -> Arg {
     let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
     let ops_start = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
-    put_args(inout l, in args);
-    let mut elems: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    elems.push(l.ctx.types.arg(ty, 0));
+    put_args(inout l, in args.as_slice());
+    let elem = sequence_element(in l, ty);
     let slice_sym = l.ctx.world.k.slice;
-    let slice_ty = l.ctx.types.named(slice_sym, in elems);
+    let slice_ty = l.ctx.types.named1(slice_sym, elem);
     let value = push_inst(inout l, Op::Seq, ops_start, ex.s0, ex.s1, slice_ty, false);
-    Arg { pass: TyPass::In, value: value, root: 0, path: 0 }
+    Arg { pass: TyPass::In, value, root: 0, path: 0 }
 }
 
 fn indirect(inout l: L, ex: Ex, callee: Ex) -> u32 {
@@ -3470,7 +3519,7 @@ fn indirect(inout l: L, ex: Ex, callee: Ex) -> u32 {
     }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     for i in 0..ex.n {
-        let pair_at = add(ex.b, wrapping_mul(i, 2));
+        let pair_at = add(ex.b, i *% 2);
         let pass = if i < mode_count {
             l.ctx.types.param_pass(callee_ty, i)
         } else {
@@ -3491,7 +3540,7 @@ fn indirect(inout l: L, ex: Ex, callee: Ex) -> u32 {
     }
     let ops_start = l.operands.len();
     put(inout l, w(callable), Tag::Value);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     emit(inout l, Op::Indirect, ops_start, ex.s0, ex.s1)
 }
 
@@ -3513,7 +3562,7 @@ fn read_slot(inout l: L, slot: u32, s0: u64, ty: u32) -> u32 {
 }
 
 fn loop_target(in l: L) -> Lp {
-    match l.loops.try_get(wrapping_sub(l.loops.len(), 1)) {
+    match l.loops.try_get(l.loops.len() -% 1) {
         Option::Some(target) => target,
         Option::None => Lp { exit: 0, has_value: false, next: NONE64, cont_start: 0 },
     }
@@ -3521,7 +3570,7 @@ fn loop_target(in l: L) -> Lp {
 
 fn pop_loop(inout l: L) -> Lp {
     let target = loop_target(in l);
-    l.loops.truncate(wrapping_sub(l.loops.len(), 1));
+    l.loops.truncate(l.loops.len() -% 1);
     target
 }
 
@@ -3539,12 +3588,8 @@ fn control(inout l: L, ex: Ex) -> u32 {
         l.cur_block = header;
         let ops_start = l.operands.len();
         let loop_inst = emit_at(inout l, Op::Loop, ops_start, ex.s0, ex.s1, unit_ty);
-        l.loops.push(Lp {
-            exit: exit,
-            has_value: true,
-            next: header,
-            cont_start: l.continue_blocks.len()
-        });
+        l.loops
+            .push(Lp { exit, has_value: true, next: header, cont_start: l.continue_blocks.len() });
         let mark = l.alias_trail.len();
         let body = expr(inout l, ex.a);
         restore(inout l, mark);
@@ -3557,7 +3602,7 @@ fn control(inout l: L, ex: Ex) -> u32 {
         return lower_for(inout l, ex);
     }
     if ex.kind == X_BREAK {
-        if l.loops.len() == 0 {
+        if l.loops.is_empty() {
             return unit(inout l, ex.s0, ex.s1);
         }
         let target = loop_target(in l);
@@ -3575,7 +3620,7 @@ fn control(inout l: L, ex: Ex) -> u32 {
         return after_jump(inout l, ex);
     }
     if ex.kind == X_CONTINUE {
-        if l.loops.len() == 0 {
+        if l.loops.is_empty() {
             return unit(inout l, ex.s0, ex.s1);
         }
         let target = loop_target(in l);
@@ -3627,18 +3672,13 @@ fn bind_for_element(inout l: L, ex: Ex, pat_value: u32, elem_ty: u32) {
     let bind = emit_at(inout l, Op::Bind, bind_start, pat.s0, pat.s1, l.ctx.types.unit);
 }
 
-fn begin_for_body(inout l: L, exit: u64) {
-    l.loops.push(Lp {
-        exit: exit,
-        has_value: false,
-        next: NONE64,
-        cont_start: l.continue_blocks.len()
-    });
+fn begin_for_body(inout l.{loops, continue_blocks}: L, exit: u64) {
+    l.loops.push(Lp { exit, has_value: false, next: NONE64, cont_start: l.continue_blocks.len() });
 }
 
 fn finish_for_body(inout l: L, mark: u64) {
     let popped = pop_loop(inout l);
-    let mut continues: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut continues: ChunkSeq[u64] = take_vector[u64](inout l.ctx.types.work.words);
     for j in popped.cont_start..l.continue_blocks.len() {
         continues.push(u64_at(in l.continue_blocks, j));
     }
@@ -3653,6 +3693,7 @@ fn finish_for_body(inout l: L, mark: u64) {
         jump(inout l, l.cur_block, step, NONE32);
         l.cur_block = step;
     }
+    return_vector[u64](inout l.ctx.types.work.words, sink continues);
 }
 
 fn lower_for(inout l: L, ex: Ex) -> u32 {
@@ -3780,7 +3821,7 @@ fn select_static_text(inout l: L, iter: Ex, at: u32, text_ty: u32, pos: u64) -> 
 
 // The pattern of one `select_static_text` arm: the integer `index`, or `_`
 // for the last.
-fn static_text_pattern(inout l: L, index: u64, last: bool, pos: u64) {
+fn static_text_pattern(inout l.{operand_tags, operands}: L, index: u64, last: bool, pos: u64) {
     if last {
         put(inout l, widen_u64(Pat::Wild), Tag::Raw);
         put(inout l, pos, Tag::SourceOffset);
@@ -3809,7 +3850,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         && l.ctx.types.arity(iter_ty) > 0
     {
         ForSource::Array
-    } else if builtin && is_seq_type(in l.ctx, iter_ty) {
+    } else if builtin && is_sequence_owner(in l.ctx, iter_ty) {
         ForSource::Seq
     } else if builtin && is_slice_type(in l.ctx, iter_ty) {
         ForSource::Slice
@@ -3828,7 +3869,8 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         return unit(inout l, ex.s0, ex.s1);
     };
     let hidden = next_hidden_for(inout l);
-    let elem_ty = default_type(inout l.ctx.types, l.ctx.types.arg(iter_ty, 0));
+    let element = sequence_element(in l, iter_ty);
+    let elem_ty = default_type(inout l.ctx.types, element);
     // An array of string literals is not built: the Rust checker selects
     // the element by `match` on the loop index (`Plan::StaticText`), over an
     // index and bound of the default integer type.
@@ -3840,7 +3882,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     };
     let bool_ty = bool_type(inout l);
     let pos = iter.s0;
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     let in_place = source != ForSource::Array && place(inout l, ex.b, inout path, false) != NONE32;
     // `for x in xs.as_slice()` over a local the function may change is not
     // bound to a hidden binding: the view is read as the receiver of every
@@ -3895,7 +3937,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     branch(inout l, l.cur_block, condition, body_block, exit);
     l.cur_block = body_block;
     let at = read_slot(inout l, index, pos, index_ty);
-    let copy_sequence = source != ForSource::Array && copy_type(inout l, elem_ty);
+    let copy_sequence = source != ForSource::Array && copy_type(in l, elem_ty);
     let pat = l.ast.pt(ex.a);
     // A non-copy element is lent as a view of the element, whether the
     // sequence is a place or a hidden binding (`Plan::Seq { lend }`).
@@ -3985,15 +4027,18 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     if source == ForSource::Array && !static_text {
         // A temporary array is bound by `{ let $for0 = [..]; for .. {} }`,
         // whose last statement leaves the block's unit.
-        let mut temp_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut temp_path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         if place(inout l, ex.b, inout temp_path, false) == NONE32 {
             let _wrapper = unit(inout l, ex.s0, ex.s1);
         }
+        return_vector[u32](inout l.ctx.types.work.ids, sink temp_path);
     } else if source != ForSource::Array && seq_slot != NONE32 {
         // The same block around the hidden `let $for{n}_seq = iterable`.
         let _wrapper = unit(inout l, ex.s0, ex.s1);
     }
-    unit(inout l, ex.s0, ex.s1)
+    let checked_result = unit(inout l, ex.s0, ex.s1);
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    checked_result
 }
 
 // Whether `iter` is `base.as_slice()` of a sequence place rooted at a local
@@ -4008,15 +4053,20 @@ fn unbound_view(inout l: L, iter: Ex) -> bool {
     }
     let base = l.ast.ex(callee.a);
     let base_ty = span_type(in l, base.s0, base.s1);
-    if !is_seq_type(in l.ctx, base_ty) {
+    if !is_sequence_owner(in l.ctx, base_ty) {
         return false;
     }
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     let root = place(inout l, callee.a, inout path, false);
-    root != NONE32 && is_unbound(in l, root)
+    let checked_result = root != NONE32 && is_unbound(in l, root);
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    checked_result
 }
 
-fn copy_type(inout l: L, ty: u32) -> bool {
+fn copy_type(
+    in l.{ctx.types, ast, ctx.names, ctx.world, fn_generic_count, fn_generic_start}: L,
+    ty: u32
+) -> bool {
     let mut bounds = bounds_new();
     for i in 0..l.fn_generic_count {
         let generic = l.ast.generic(add(l.fn_generic_start, i));
@@ -4024,7 +4074,7 @@ fn copy_type(inout l: L, ty: u32) -> bool {
             bounds.set(generic.name, generic.bound);
         }
     }
-    mode_of(inout l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds) == TyMode::Copy
+    mode_of(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds) == TyMode::Copy
 }
 
 // The checked element loop reads Option[T] with try_get. Bind the original
@@ -4051,11 +4101,9 @@ fn checked_for_element(
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     args.push(for_receiver(inout l, ex.b, seq_slot, iter_ty, pos));
     let index = read_slot(inout l, local, pos, index_ty);
-    args.push(Arg { pass: TyPass::Sink, value: index, root: wrapping_add(local, 1), path: 0 });
+    args.push(Arg { pass: TyPass::Sink, value: index, root: local +% 1, path: 0 });
     let option = intern(inout l.ctx, "Option");
-    let mut types = ChunkSeq::new[u32]();
-    types.push(elem_ty);
-    let result_ty = l.ctx.types.named(option, in types);
+    let result_ty = l.ctx.types.named1(option, elem_ty);
     let label = intern(inout l.ctx, "TryGet");
     let item = seq_at(inout l, label, in args, pos, result_ty);
     let join = new_block(inout l);
@@ -4189,7 +4237,7 @@ fn stream_argument(inout l: L, ex: Ex, cursor: u32, ty: u32, pass: u8) -> Arg {
     let projections = ChunkSeq::new[u64]();
     put_read(inout l, cursor, 0, pass, in projections);
     let recv = emit_at(inout l, Op::Read, read_at, ex.s0, ex.s1, ty);
-    Arg { pass, value: recv, root: wrapping_add(cursor, 1), path: 0 }
+    Arg { pass, value: recv, root: cursor +% 1, path: 0 }
 }
 
 fn call_stream_method(
@@ -4205,7 +4253,7 @@ fn call_stream_method(
     args.push(receiver);
     let call_at = l.operands.len();
     put(inout l, w(method), Tag::Name);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     put(inout l, generic_count, Tag::Raw);
     let object = if is_stream_poll_stub(in l.ctx.names, method) {
         stream_object(in l.ctx.names, in l.ctx.types, receiver_ty)
@@ -4219,7 +4267,7 @@ fn call_stream_method(
         } else if i == 0 {
             receiver_ty
         } else {
-            l.ctx.types.arg(l.ctx.types.arg(object, 0), wrapping_sub(i, 1))
+            l.ctx.types.arg(l.ctx.types.arg(object, 0), i -% 1)
         };
         put(inout l, w(arg), Tag::Type);
     }
@@ -4239,7 +4287,7 @@ fn for_receiver(inout l: L, iter_id: u64, seq_slot: u32, iter_ty: u32, pos: u64)
     put(inout l, widen_u64(TyPass::In), Tag::Raw);
     put(inout l, 0, Tag::Raw);
     let value = emit_at(inout l, Op::Read, ops_start, pos, pos, iter_ty);
-    Arg { pass: TyPass::In, value: value, root: wrapping_add(seq_slot, 1), path: 0 }
+    Arg { pass: TyPass::In, value, root: seq_slot +% 1, path: 0 }
 }
 
 // A total sequence operation `label` over `args`, of type `ty`.
@@ -4247,7 +4295,7 @@ fn seq_at(inout l: L, label: u32, in args: ChunkSeq[Arg], pos: u64, ty: u32) -> 
     let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
     let ops_start = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
-    put_args(inout l, in args);
+    put_args(inout l, in args.as_slice());
     emit_at(inout l, Op::Seq, ops_start, pos, pos, ty)
 }
 
@@ -4293,20 +4341,20 @@ pub fn free_names_new() -> FreeNames {
     }
 }
 
-fn free_bind(inout state: FreeNames, sym: u32) {
-    set_by_symbol(inout state.bound, sym, wrapping_add(u32_at(in state.bound, w(sym)), 1));
+fn free_bind(inout state.{bound, bound_trail}: FreeNames, sym: u32) {
+    set_by_symbol(inout state.bound, sym, u32_at(in state.bound, w(sym)) +% 1);
     state.bound_trail.push(sym);
 }
 
-fn free_unbind(inout state: FreeNames, mark: u64) {
+fn free_unbind(inout state.{bound, bound_trail}: FreeNames, mark: u64) {
     loop {
         let n = state.bound_trail.len();
         if n <= mark {
             break;
         }
-        let sym = u32_at(in state.bound_trail, wrapping_sub(n, 1));
-        set_by_symbol(inout state.bound, sym, wrapping_sub(u32_at(in state.bound, w(sym)), 1));
-        state.bound_trail.truncate(wrapping_sub(n, 1));
+        let sym = u32_at(in state.bound_trail, n -% 1);
+        set_by_symbol(inout state.bound, sym, u32_at(in state.bound, w(sym)) -% 1);
+        state.bound_trail.truncate(n -% 1);
     }
 }
 
@@ -4321,12 +4369,12 @@ fn free_pattern(in a: Ast, inout state: FreeNames, pattern_id: u64) {
         }
     } else if pat.kind == Pat::Constructor {
         for i in 0..pat.n {
-            free_pattern(in a, inout state, a.px(add(pat.b, inc(wrapping_mul(i, 2)))));
+            free_pattern(in a, inout state, a.px(add(pat.b, inc(i *% 2))));
         }
     }
 }
 
-fn free_use(inout state: FreeNames, sym: u32, inout r#out: ChunkSeq[u64]) {
+fn free_use(in state: FreeNames, sym: u32, inout r#out: ChunkSeq[u64]) {
     if !state.collect_nodes && u32_at(in state.bound, w(sym)) == 0 {
         r#out.push(wrapping_shl_u64(w(sym), 32));
     }
@@ -4371,7 +4419,7 @@ fn free_walk(in a: Ast, inout state: FreeNames, id: u64, inout r#out: ChunkSeq[u
     let ex = a.ex(id);
     let kind = ex.kind;
     if kind == X_NAME {
-        free_use(inout state, n32(ex.a), inout r#out);
+        free_use(in state, n32(ex.a), inout r#out);
     } else if kind == X_TUPLE {
         for i in 0..ex.n {
             free_walk(in a, inout state, a.x(add(ex.a, i)), inout r#out);
@@ -4381,12 +4429,12 @@ fn free_walk(in a: Ast, inout state: FreeNames, id: u64, inout r#out: ChunkSeq[u
             free_walk(in a, inout state, ex.a, inout r#out);
         }
         for i in 0..ex.n {
-            free_walk(in a, inout state, a.x(add(ex.b, inc(wrapping_mul(i, 2)))), inout r#out);
+            free_walk(in a, inout state, a.x(add(ex.b, inc(i *% 2))), inout r#out);
         }
     } else if kind == X_BLOCK {
         let mark = state.bound_trail.len();
         for i in 0..ex.n {
-            let item_at = add(ex.a, wrapping_mul(i, 3));
+            let item_at = add(ex.a, i *% 3);
             free_walk(in a, inout state, a.x(add(item_at, 2)), inout r#out);
             if a.x(item_at) == 1 {
                 free_pattern(in a, inout state, a.x(inc(item_at)));
@@ -4483,7 +4531,7 @@ fn permission(in l: L, name: u32) -> u64 {
 // `Lower::capture_params`: names with a slot and a local type, as `sink`
 // parameters (or, `borrowed`, with the slot's permission).
 fn capture_params(
-    inout l: L,
+    in l: L,
     in names: ChunkSeq[u32],
     borrowed: bool,
     s0: u64,
@@ -4504,9 +4552,9 @@ fn capture_params(
                 pass: TyPass::Sink,
                 proj_start: 0,
                 proj_count: 0,
-                ty: ty,
-                s0: s0,
-                s1: s1
+                ty,
+                s0,
+                s1
             };
             if borrowed {
                 let param_index = permission(in l, slot);
@@ -4522,7 +4570,7 @@ fn capture_params(
     }
 }
 
-fn pm_at(in params: ChunkSeq[Pm], i: u64) -> Pm {
+fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
     match params.try_get(i) {
         Option::Some(param) => param,
         Option::None => Pm { name: 0, pass: 0, proj_start: 0, proj_count: 0, ty: 0, s0: 0, s1: 0 },
@@ -4535,10 +4583,10 @@ fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#out: C
     if pat.kind == Pat::Bind {
         r#out.push(Pm {
             name: n32(pat.a),
-            pass: pass,
+            pass,
             proj_start: 0,
             proj_count: 0,
-            ty: ty,
+            ty,
             s0: pat.s0,
             s1: pat.s1
         });
@@ -4551,7 +4599,7 @@ fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#out: C
             }
         }
     } else if pat.kind == Pat::Constructor {
-        let ctor = ctor_of(inout l, n32(pat.a));
+        let ctor = ctor_of(in l, n32(pat.a));
         if ctor == NONE64 {
             return;
         }
@@ -4563,8 +4611,8 @@ fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#out: C
             vars_new()
         };
         for i in 0..pat.n {
-            let field = n32(l.ast.px(add(pat.b, wrapping_mul(i, 2))));
-            let child_id = l.ast.px(add(pat.b, inc(wrapping_mul(i, 2))));
+            let field = n32(l.ast.px(add(pat.b, i *% 2)));
+            let child_id = l.ast.px(add(pat.b, inc(i *% 2)));
             let field_index = l.ctx.world.find_field(variant, field);
             if field_index != NONE32 {
                 let decl_ty = l.ctx.world.field(w(field_index)).ty;
@@ -4576,7 +4624,12 @@ fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#out: C
 }
 
 // `nested_name`: `${kind}_{start}_{end}` of the body's span.
-pub fn nested_name(inout l: L, kind: u8, s0: u64, s1: u64) -> u32 {
+pub fn nested_name(inout l.{ctx.names}: L, kind: u8, s0: u64, s1: u64) -> u32 {
+    let bytes = nested_spelling(kind, s0, s1);
+    intern_bytes(inout l, in bytes)
+}
+
+pub fn nested_spelling(kind: u8, s0: u64, s1: u64) -> ChunkSeq[u8] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if kind == NK_CLOSURE {
         bytes.extend(in "$closure_".as_bytes());
@@ -4588,7 +4641,7 @@ pub fn nested_name(inout l: L, kind: u8, s0: u64, s1: u64) -> u32 {
     push_decimal(inout bytes, s0);
     bytes.push(95);
     push_decimal(inout bytes, s1);
-    intern_bytes(inout l, in bytes)
+    bytes
 }
 
 // `Lower::add_nested`: appends the function to the table, to be lowered
@@ -4599,14 +4652,14 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
     let name = nested_name(inout l, kind, body_ex.s0, body_ex.s1);
     let param_start = l.ast.pms.len();
     for i in 0..params.len() {
-        let param_index = l.ast.add_param(pm_at(in params, i));
+        let param_index = l.ast.add_param(pm_at(in params.as_slice(), i));
     }
     let ext_start = l.ast.exts.len();
     let mut ext_count: u64 = 0;
     if kind == NK_BODY {
         let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for i in 0..params.len() {
-            let param = pm_at(in params, i);
+            let param = pm_at(in params.as_slice(), i);
             if param.pass == TyPass::Sink {
                 keys.push(wrapping_shl_u64(w(param.name), 32));
             }
@@ -4630,28 +4683,32 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
     let owner = if kind == NK_BODY { l.owner } else { name };
     l.ast.add_function(FnR {
         key: name,
-        name: name,
+        name,
         has_body: true,
         constant: false,
         fip: false,
-        body: body,
-        param_start: param_start,
+        body,
+        param_start,
         param_count: params.len(),
-        result: result,
-        effects: effects,
+        result,
+        effects,
         generic_start: l.fn_generic_start,
         generic_count: l.fn_generic_count,
-        cap_start: cap_start,
-        cap_count: cap_count,
-        owner: owner,
-        ext_start: ext_start,
-        ext_count: ext_count
+        cap_start,
+        cap_count,
+        owner,
+        ext_start,
+        ext_count
     });
 }
 
 // The free names of `body` (minus the bound ones), or false when a
 // foreign row hides some.
-pub fn free_names_of(inout l: L, body: u64, inout names: ChunkSeq[u32]) -> bool {
+pub fn free_names_of(
+    inout l.{free_names, ast, ctx.names}: L,
+    body: u64,
+    inout names: ChunkSeq[u32]
+) -> bool {
     let (found, known) = expression_free_names(in l.ast, in l.ctx.names, inout l.free_names, body);
     names = found;
     known
@@ -4715,7 +4772,7 @@ fn push_written(inout r#out: ChunkSeq[u32], name: u32) {
 
 // The argument `i` of call `ex`.
 fn call_argument(in l: L, ex: Ex, i: u64) -> u64 {
-    l.ast.x(add(add(ex.b, wrapping_mul(i, CALL_ARG_WORDS)), CALL_ARG_VALUE_OFFSET))
+    l.ast.x(add(add(ex.b, i *% CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET))
 }
 
 // The roots call `ex` writes: arguments of a parameter passed `inout`, and
@@ -4769,7 +4826,7 @@ fn call_written_roots(inout l: L, ex: Ex, inout r#out: ChunkSeq[u32]) {
         }
         return;
     }
-    let range = callee_params(inout l, name);
+    let range = callee_params(in l, name);
     let param_start = wrapping_shr_u64(range, PARAM_RANGE_START_SHIFT);
     let param_count = range & LOW32;
     let mut i: u64 = 0;
@@ -4803,7 +4860,7 @@ fn shadowed_at(in l: L, in nodes: ChunkSeq[u64], name: u32, at: u64) -> bool {
         let node = l.ast.ex(u64_at(in nodes, i));
         if node.kind == X_BLOCK {
             for j in 0..node.n {
-                let item_at = add(node.a, wrapping_mul(j, BLOCK_STATEMENT_WORDS));
+                let item_at = add(node.a, j *% BLOCK_STATEMENT_WORDS);
                 if l.ast.x(item_at) == BLOCK_LET {
                     let pattern_id = l.ast.x(add(item_at, BLOCK_STATEMENT_PATTERN_OFFSET));
                     // The binding is in scope after its initializer.
@@ -4932,7 +4989,7 @@ fn prepare_closure(inout l: L, ex: Ex) {
         return;
     }
     let mut params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
-    capture_params(inout l, in names, false, ex.s0, ex.s1, inout params);
+    capture_params(in l, in names, false, ex.s0, ex.s1, inout params);
     lent_written_captures(inout l, ex, inout params);
     let arity = l.ctx.types.arity(closure_ty);
     for i in 0..ex.n {
@@ -4950,7 +5007,11 @@ fn prepare_closure(inout l: L, ex: Ex) {
 
 // The capture parameters of handler clause `clause_id` (`clause_free_names`),
 // or false when a foreign row hides some.
-pub fn clause_free_names(inout l: L, clause_id: u64, inout names: ChunkSeq[u32]) -> bool {
+pub fn clause_free_names(
+    inout l.{ast, ctx.names, free_names}: L,
+    clause_id: u64,
+    inout names: ChunkSeq[u32]
+) -> bool {
     let clause = l.ast.clause(clause_id);
     let mark = l.free_names.bound_trail.len();
     for i in 0..clause.pattern_count {
@@ -4966,7 +5027,7 @@ fn clause_params(inout l: L, clause_id: u64, inout params: ChunkSeq[Pm]) -> bool
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let known = clause_free_names(inout l, clause_id, inout names);
     let body_ex = l.ast.ex(clause.body);
-    capture_params(inout l, in names, false, body_ex.s0, body_ex.s1, inout params);
+    capture_params(in l, in names, false, body_ex.s0, body_ex.s1, inout params);
     known
 }
 
@@ -5005,13 +5066,13 @@ fn prepare_handler(inout l: L, ex: Ex) {
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let known = free_names_of(inout l, handler_row.body, inout names);
     let mut body_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
-    capture_params(inout l, in names, true, body_ex.s0, body_ex.s1, inout body_params);
+    capture_params(in l, in names, true, body_ex.s0, body_ex.s1, inout body_params);
     if known {
         // the handled label names the effect inside the body only
         let label = if handler_row.label == 0 {
             NONE32
         } else {
-            wrapping_sub(handler_row.label, 1)
+            handler_row.label -% 1
         };
         let saved_cap = if label == NONE32 {
             0
@@ -5019,7 +5080,7 @@ fn prepare_handler(inout l: L, ex: Ex) {
             u32_at(in l.cap_effects, w(label))
         };
         if label != NONE32 {
-            set_by_symbol(inout l.cap_effects, label, wrapping_add(handler_row.eff_name, 1));
+            set_by_symbol(inout l.cap_effects, label, handler_row.eff_name +% 1);
             l.cap_labels.push(label);
         }
         add_nested(inout l, NK_BODY, handler_row.body, in body_params, body_type, outgoing);
@@ -5089,7 +5150,7 @@ fn prepare_handler(inout l: L, ex: Ex) {
                     let bind_name = n32(pat.a);
                     let mut done = false;
                     for k in 0..op_params.len() {
-                        let mut param_row = pm_at(in op_params, k);
+                        let mut param_row = pm_at(in op_params.as_slice(), k);
                         if !done && param_row.name == bind_name {
                             param_row.proj_start = sig_param.proj_start;
                             param_row.proj_count = sig_param.proj_count;
@@ -5146,7 +5207,7 @@ fn put_aliases(inout l: L) {
 }
 
 // Appends place (root, path symbols) to `out` as root, n, n symbols.
-fn add_place(inout l: L, root: u32, path: u64, proj: u64, inout r#out: ChunkSeq[u32]) {
+fn add_place(in l: L, root: u32, path: u64, proj: u64, inout r#out: ChunkSeq[u32]) {
     r#out.push(root);
     let path_row = l.program.path(path);
     let mut n = path_row.n;
@@ -5190,20 +5251,20 @@ fn has_place(in l: L, in places: ChunkSeq[u32], root: u32, path: u64) -> bool {
 
 // The moves of an instruction's operands at operands[moves_at..] (n, n x (root,
 // path)) into the `add_place` list.
-fn add_moves(inout l: L, moves_at: u64, inout r#out: ChunkSeq[u32]) {
+fn add_moves(in l: L, moves_at: u64, inout r#out: ChunkSeq[u32]) {
     let n = sop(in l, moves_at);
     for j in 0..n {
-        let pair_at = add(inc(moves_at), wrapping_mul(j, 2));
-        add_place(inout l, n32(sop(in l, pair_at)), sop(in l, inc(pair_at)), NONE64, inout r#out);
+        let pair_at = add(inc(moves_at), j *% 2);
+        add_place(in l, n32(sop(in l, pair_at)), sop(in l, inc(pair_at)), NONE64, inout r#out);
     }
 }
 
 // `world.moves` of a closure or handler (xs[moves_start..moves_start+2*move_count]) with
 // their roots renamed, leaving out the places in `initialized`.
 fn put_moves(inout l: L, moves_start: u64, move_count: u64, in initialized: ChunkSeq[u32]) {
-    let mut moves: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut moves: ChunkSeq[u64] = take_vector[u64](inout l.ctx.types.work.words);
     for i in 0..move_count {
-        let pair_at = add(moves_start, wrapping_mul(i, 2));
+        let pair_at = add(moves_start, i *% 2);
         let root = alias_of(in l, n32(l.ast.x(pair_at)));
         if root != NONE32 {
             let path = ppath(inout l, l.ast.x(inc(pair_at)));
@@ -5215,9 +5276,10 @@ fn put_moves(inout l: L, moves_start: u64, move_count: u64, in initialized: Chun
     }
     put(inout l, moves.len() / 2, Tag::Raw);
     for i in 0..moves.len() / 2 {
-        put(inout l, u64_at(in moves, wrapping_mul(i, 2)), Tag::Name);
-        put(inout l, u64_at(in moves, inc(wrapping_mul(i, 2))), Tag::Path);
+        put(inout l, u64_at(in moves, i *% 2), Tag::Name);
+        put(inout l, u64_at(in moves, inc(i *% 2)), Tag::Path);
     }
+    return_vector[u64](inout l.ctx.types.work.words, sink moves);
 }
 
 fn closure(inout l: L, ex: Ex) -> u32 {
@@ -5291,7 +5353,7 @@ fn handler_arithmetic(in l: L, ex: Ex) -> bool {
         || l.ctx.names.spells(sym, in WRAPPING_MUL_OPERATOR.as_bytes())
 }
 
-fn handler_binding(in bindings: ChunkSeq[HandlerBinding], sym: u32) -> u64 {
+fn handler_binding(in bindings: Slice[HandlerBinding], sym: u32) -> u64 {
     for i in 0..bindings.len() {
         if let Option::Some(binding) = bindings.try_get(i) {
             if binding.symbol == sym {
@@ -5303,7 +5365,7 @@ fn handler_binding(in bindings: ChunkSeq[HandlerBinding], sym: u32) -> u64 {
 }
 
 fn push_handler_term(
-    inout graph: HandlerGraph,
+    inout graph.{terms}: HandlerGraph,
     kind: u8,
     source: u64,
     sym: u32,
@@ -5347,7 +5409,7 @@ fn handler_term(
         }
         if scope.unit_result {
             for s in 0..ex.n {
-                let st = add(ex.a, wrapping_mul(s, BLOCK_STATEMENT_WORDS));
+                let st = add(ex.a, s *% BLOCK_STATEMENT_WORDS);
                 if l.ast.x(st) != BLOCK_EXPRESSION {
                     return NONE64;
                 }
@@ -5390,7 +5452,7 @@ fn handler_term(
         }
         if ex.kind == X_NAME {
             let sym = n32(ex.a);
-            let bound = handler_binding(in bindings, sym);
+            let bound = handler_binding(in bindings.as_slice(), sym);
             if bound != NONE64 {
                 return bound;
             }
@@ -5415,8 +5477,8 @@ fn handler_term(
     {
         let base = l.ast.ex(callee.a);
         if base.kind == X_NAME
-            && wrapping_add(n32(base.a), 1) == scope.label
-            && handler_binding(in bindings, n32(base.a)) == NONE64
+            && (n32(base.a) +% 1) == scope.label
+            && handler_binding(in bindings.as_slice(), n32(base.a)) == NONE64
             && !(outer && has_alias(in l, n32(base.a)))
         {
             if ex.n == 1 {
@@ -5445,7 +5507,7 @@ fn handler_term(
         return NONE64;
     }
     let sym = n32(callee.a);
-    if handler_binding(in bindings, sym) != NONE64 || (outer && has_alias(in l, sym)) {
+    if handler_binding(in bindings.as_slice(), sym) != NONE64 || (outer && has_alias(in l, sym)) {
         return NONE64;
     }
     if scope.unit_result
@@ -5546,7 +5608,7 @@ fn handler_term(
         let cap_matches = if scope.label == 0 {
             l.ast.cap(f.cap_start) == NONE64 && l.ast.cap(inc(f.cap_start)) == scope.effect
         } else {
-            wrapping_add(l.ast.cap(f.cap_start), 1) == scope.label
+            (l.ast.cap(f.cap_start) +% 1) == scope.label
                 && l.ast.cap(inc(f.cap_start)) == scope.effect
         };
         if !handles
@@ -5564,7 +5626,7 @@ fn handler_term(
         if param.ty != scope.ty || param.pass == TyPass::Inout || param.proj_count != 0 {
             return NONE64;
         }
-        let at = add(ex.b, add(wrapping_mul(i, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET));
+        let at = add(ex.b, add(i *% CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET));
         let arg = handler_term(
             in l,
             l.ast.x(at),
@@ -5585,11 +5647,11 @@ fn handler_term(
 
 fn emit_handler_terms(
     inout l: L,
-    in terms: ChunkSeq[HandlerTerm],
+    in terms: Slice[HandlerTerm],
     result: u64,
     resume: ActiveResume
 ) -> u32 {
-    let mut values = ChunkSeq::new[u32]();
+    let mut values = take_vector[u32](inout l.ctx.types.work.ids);
     let no_payload = ChunkSeq::new[u32]();
     for i in 0..terms.len() {
         if let Option::Some(t) = terms.try_get(i) {
@@ -5618,16 +5680,12 @@ fn emit_handler_terms(
             values.push(value);
         }
     }
-    u32_at(in values, result)
+    let checked_result = u32_at(in values, result);
+    return_vector[u32](inout l.ctx.types.work.ids, sink values);
+    checked_result
 }
 
-fn scalar_clause_term(
-    in l: L,
-    id: u64,
-    in bindings: ChunkSeq[u32],
-    depth: u64,
-    native: bool
-) -> bool {
+fn scalar_clause_term(in l: L, id: u64, in bindings: Slice[u32], depth: u64, native: bool) -> bool {
     if depth >= MAX_SCALAR_CLAUSE_DEPTH {
         return false;
     }
@@ -5658,7 +5716,7 @@ fn scalar_clause_term(
     }
 }
 
-fn pure_scalar_state_term(in l: L, id: u64, in bindings: ChunkSeq[u32], depth: u64) -> bool {
+fn pure_scalar_state_term(in l: L, id: u64, in bindings: Slice[u32], depth: u64) -> bool {
     if depth >= MAX_SCALAR_CLAUSE_DEPTH {
         return false;
     }
@@ -5710,7 +5768,7 @@ fn pure_scalar_state_term(in l: L, id: u64, in bindings: ChunkSeq[u32], depth: u
 }
 
 pub fn scalar_call_argument(in l: L, call: Ex, index: u64) -> Option[u64] {
-    let start = add(call.b, wrapping_mul(index, CALL_ARG_WORDS));
+    let start = add(call.b, index *% CALL_ARG_WORDS);
     let mode = l.ast.x(start);
     if mode != call_arg_mode_word(TyPass::In, false)
         && mode != call_arg_mode_word(TyPass::In, true)
@@ -5788,7 +5846,7 @@ fn scalar_helper_signature(in l: L, name: u32, arity: u64, resume: ActiveResume)
 pub fn scalar_resume_for(in l: L, operation: u32) -> Option[ActiveResume] {
     let mut active = l.scalar_resumes.len();
     while active > 0 {
-        active = wrapping_sub(active, 1);
+        active = active -% 1;
         let resume = l.scalar_resumes.try_get(active)?;
         if resume.operation == operation {
             return Option::Some(resume);
@@ -5797,7 +5855,7 @@ pub fn scalar_resume_for(in l: L, operation: u32) -> Option[ActiveResume] {
     Option::None
 }
 
-fn scalar_binding(in bindings: ChunkSeq[u32], name: u32) -> bool {
+fn scalar_binding(in bindings: Slice[u32], name: u32) -> bool {
     for binding in bindings {
         if binding == name {
             return true;
@@ -5816,7 +5874,10 @@ fn checked_helper_call(
     let call = l.ast.ex(id);
     let callee = l.ast.ex(call.a);
     let target = n32(callee.a);
-    if call.m != 0 || callee.kind != X_NAME || scalar_binding(in checked.bindings, target) {
+    if call.m != 0
+        || callee.kind != X_NAME
+        || scalar_binding(in checked.bindings.as_slice(), target)
+    {
         return false;
     }
     if target == checked.helper.key {
@@ -5872,7 +5933,7 @@ fn checked_helper_block(
 ) -> bool {
     let mark = checked.bindings.len();
     for i in 0..block.n {
-        let statement = add(block.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+        let statement = add(block.a, i *% BLOCK_STATEMENT_WORDS);
         let expression = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
         if !checked_helper_expr(in l, expression, resume, depth, inout checked) {
             return false;
@@ -5920,7 +5981,7 @@ fn checked_helper_expr(
         return checked_helper_expr(in l, expression.b, resume, child, inout checked);
     }
     if expression.kind == X_NAME {
-        return scalar_binding(in checked.bindings, n32(expression.a));
+        return scalar_binding(in checked.bindings.as_slice(), n32(expression.a));
     }
     if expression.kind == X_BLOCK {
         return checked_helper_block(in l, expression, resume, child, inout checked);
@@ -5969,7 +6030,7 @@ fn add_scalar_forward_step(
     in l: L,
     op: u32,
     right: ScalarForwardOperand,
-    inout plan: ScalarForwardPlan
+    inout plan.{steps}: ScalarForwardPlan
 ) -> bool {
     if plan.steps.len() >= MAX_SCALAR_FORWARD_STEPS
         || (!l.ctx.names.spells(op, in WRAPPING_ADD_TOKEN.as_bytes())
@@ -5977,7 +6038,7 @@ fn add_scalar_forward_step(
     {
         return false;
     }
-    plan.steps.push(ScalarForwardStep { op: op, right: right });
+    plan.steps.push(ScalarForwardStep { op, right });
     true
 }
 
@@ -6051,11 +6112,7 @@ fn scalar_forward_target(
     if callee.kind == X_NAME {
         let end = plan.steps.len();
         if end != result_start {
-            plan.hops.push(ScalarForwardHop {
-                result_start: result_start,
-                argument_start: argument_start,
-                end: end
-            });
+            plan.hops.push(ScalarForwardHop { result_start, argument_start, end });
         }
         Option::Some(n32(callee.a))
     } else {
@@ -6126,7 +6183,7 @@ fn scalar_clauses_for(
     if clause.pattern_count != clause_arity || clause.name != op.name {
         return Option::None;
     }
-    let continuation = l.ast.pt(l.ast.x(add(clause.pattern_start, wrapping_sub(clause_arity, 1))));
+    let continuation = l.ast.pt(l.ast.x(add(clause.pattern_start, clause_arity -% 1)));
     let resume = l.ast.ex(clause.body);
     if continuation.kind != Pat::Bind
         || resume.kind != X_CALL
@@ -6140,57 +6197,56 @@ fn scalar_clauses_for(
         return Option::None;
     }
     let payload = ScalarPayload { patterns: clause.pattern_start, count: op.param_count };
-    let mut bindings = ChunkSeq::new[u32]();
+    let mut bindings = ChunkSeq::with_capacity[u32](inc(payload.count));
+    bindings.resize(inc(payload.count), NONE32);
+    let mut used: u64 = 0;
     for index in 0..payload.count {
         let pattern = l.ast.pt(l.ast.x(add(payload.patterns, index)));
         let parameter = l.ast.param(add(op.param_start, index));
         let name = scalar_payload_name(in l, pattern, parameter, scalar)?;
         if name != NONE32 {
-            if name == n32(continuation.a) || scalar_binding(in bindings, name) {
+            if name == n32(continuation.a) || scalar_binding(in bindings.as_slice(), name) {
                 return Option::None;
             }
-            bindings.push(name);
+            bindings.try_set(used, name);
+            used = inc(used);
         }
     }
+    bindings.truncate(used);
     let mut qualified = ChunkSeq::new[u8]();
     path_text(in l, h.eff_name, op.name, inout qualified);
     let operation = l.ctx.names.lookup(in qualified.as_slice());
     let value = l.ast.x(add(resume.b, CALL_ARG_VALUE_OFFSET));
     if !h.has_state {
-        if unit_result || !scalar_clause_term(in l, value, in bindings, 0, native) {
+        if unit_result || !scalar_clause_term(in l, value, in bindings.as_slice(), 0, native) {
             return Option::None;
         }
-        return Option::Some(ScalarClause {
-            operation: operation,
-            payload: payload,
-            value: value,
-            update: Option::None
-        });
+        return Option::Some(ScalarClause { operation, payload, value, update: Option::None });
     }
     let previous = l.ast.pt(l.ast.x(add(clause.pattern_start, op.param_count)));
     if previous.kind != Pat::Bind
-        || scalar_binding(in bindings, n32(previous.a))
+        || scalar_binding(in bindings.as_slice(), n32(previous.a))
         || previous.a == continuation.a
     {
         return Option::None;
     }
     let next = l.ast.x(add(add(resume.b, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET));
     let previous = n32(previous.a);
-    bindings.push(previous);
+    bindings.resize(inc(used), previous);
     let valid_value = if unit_result {
         let val_ex = l.ast.ex(value);
         val_ex.kind == X_TUPLE && val_ex.n == 0
     } else {
-        scalar_clause_term(in l, value, in bindings, 0, native)
+        scalar_clause_term(in l, value, in bindings.as_slice(), 0, native)
     };
-    if !valid_value || !scalar_clause_term(in l, next, in bindings, 0, native) {
+    if !valid_value || !scalar_clause_term(in l, next, in bindings.as_slice(), 0, native) {
         return Option::None;
     }
     Option::Some(ScalarClause {
-        operation: operation,
-        payload: payload,
-        value: value,
-        update: Option::Some(ScalarStateUpdate { previous: previous, next: next })
+        operation,
+        payload,
+        value,
+        update: Option::Some(ScalarStateUpdate { previous, next })
     })
 }
 
@@ -6240,7 +6296,7 @@ fn scalar_return_state(
     if state_name.kind != Pat::Bind {
         return Option::None;
     }
-    let mut bindings = ChunkSeq::new[u32]();
+    let mut bindings = ChunkSeq::with_capacity[u32](binder.n);
     let body_sym = if unit_result {
         if (body_name.kind != Pat::Wild && body_name.kind != Pat::Bind)
             || (body_name.kind == Pat::Bind && body_name.a == state_name.a)
@@ -6257,7 +6313,7 @@ fn scalar_return_state(
         sym
     };
     bindings.push(n32(state_name.a));
-    if !scalar_clause_term(in l, ret.body, in bindings, 0, native) {
+    if !scalar_clause_term(in l, ret.body, in bindings.as_slice(), 0, native) {
         return Option::None;
     }
     if initializer.kind != X_NAME && scalar_literal(in l, initializer) == Option::None {
@@ -6287,9 +6343,9 @@ fn identity_slice_argument(in l: L, arg: Ex) -> bool {
     }
     let seq = span_type(in l, base.s0, base.s1);
     let view = span_type(in l, arg.s0, arg.s1);
-    is_seq_type(in l.ctx, seq)
+    is_sequence_owner(in l.ctx, seq)
         && is_slice_type(in l.ctx, view)
-        && l.ctx.types.arg(seq, 0) == l.ctx.types.arg(view, 0)
+        && sequence_element(in l, seq) == l.ctx.types.arg(view, 0)
         && !unresolved(in l.ctx.types, view)
 }
 
@@ -6333,7 +6389,7 @@ fn empty_identity_handler(in l: L, ex: Ex) -> bool {
         return false;
     }
     for i in 0..call.n {
-        let at = add(call.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let at = add(call.b, i *% CALL_ARG_WORDS);
         let mode = l.ast.x(at);
         if mode != call_arg_mode_word(TyPass::In, true)
             && mode != call_arg_mode_word(TyPass::In, false)
@@ -6429,13 +6485,7 @@ fn scalar_resume(in l: L, ex: Ex, native: bool) -> Option[ScalarHandler] {
         }
         clauses.push(scalar_clauses_for(in l, h, op, matched?, scalar_name, unit_result, native)?);
     }
-    Option::Some(ScalarHandler {
-        effect: effect.name,
-        ty: ty,
-        unit_result: unit_result,
-        clauses: clauses,
-        state: state
-    })
+    Option::Some(ScalarHandler { effect: effect.name, ty, unit_result, clauses, state })
 }
 
 pub fn emit_scalar(inout l: L, at: Ex, bits: u64, ty: u32) -> u32 {
@@ -6459,7 +6509,7 @@ fn bind_handler_scalar(inout l: L, at: Ex, slot: u32, value: u32, ty: u32) {
 fn lower_scalar_arguments(inout l: L, at: Ex) -> ChunkSeq[u32] {
     let mut supplied = ChunkSeq::new[u32]();
     for index in 0..at.n {
-        let start = add(at.b, wrapping_mul(index, CALL_ARG_WORDS));
+        let start = add(at.b, index *% CALL_ARG_WORDS);
         let arg = l.ast.x(add(start, CALL_ARG_VALUE_OFFSET));
         let value = argument(inout l, arg, TyPass::In, 0, 0).value;
         supplied.push(value);
@@ -6483,7 +6533,7 @@ fn scalar_recursive_step(
     } else {
         return Option::None;
     };
-    Option::Some(ScalarRecursion { call: id, collapsed_base: Option::None, bridges: bridges })
+    Option::Some(ScalarRecursion { call: id, collapsed_base: Option::None, bridges })
 }
 
 fn decreased_scalar_target(in l: L, helper: FnR, id: u64) -> Option[u32] {
@@ -6550,7 +6600,7 @@ fn scalar_bridge_edge(in l: L, forwarder: FnR) -> Option[(u64, u32)] {
         }
     }
     for i in 0..body.n {
-        let statement = add(body.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+        let statement = add(body.a, i *% BLOCK_STATEMENT_WORDS);
         let value = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
         if l.ast.x(statement) == BLOCK_LET {
             if let Option::Some(target) = unchanged_recursive_target(in l, forwarder, value) {
@@ -6579,7 +6629,7 @@ fn scalar_recursion_bridges(
         if !unshadowed_bridge_call(in l, forwarder, target) {
             return Option::None;
         }
-        bridges.push(ScalarRecursionBridge { helper: forwarder, call: call });
+        bridges.push(ScalarRecursionBridge { helper: forwarder, call });
         if target == helper.key {
             return Option::Some(sink bridges);
         }
@@ -6591,7 +6641,7 @@ fn scalar_recursion_bridges(
 fn unshadowed_bridge_call(in l: L, bridge: FnR, target: u32) -> bool {
     let body = l.ast.ex(bridge.body);
     for index in 0..body.n {
-        let statement = add(body.a, wrapping_mul(index, BLOCK_STATEMENT_WORDS));
+        let statement = add(body.a, index *% BLOCK_STATEMENT_WORDS);
         if l.ast.x(statement) != BLOCK_LET {
             continue;
         }
@@ -6643,13 +6693,13 @@ fn scalar_recursion(in l: L, helper: FnR, resume: ActiveResume) -> Option[Scalar
         // An empty prelude means traversing the descent has no effects. The
         // first reachable computation is then the base with rank zero.
         let mut recursion = recursion;
-        if descent.n == 0 && recursion.bridges.len() == 0 {
+        if descent.n == 0 && recursion.bridges.is_empty() {
             recursion.collapsed_base = Option::Some(branch.b);
         }
         return Option::Some(recursion);
     }
     for index in 0..descent.n {
-        let statement = add(descent.a, wrapping_mul(index, BLOCK_STATEMENT_WORDS));
+        let statement = add(descent.a, index *% BLOCK_STATEMENT_WORDS);
         if l.ast.x(statement) == BLOCK_LET {
             let initializer = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
             if let Option::Some(recursion) = scalar_recursive_step(
@@ -6709,7 +6759,7 @@ fn guarded_cycle_edge(in l: L, helper: FnR, descent: Ex) -> Option[(u64, u32)] {
         return Option::Some((descent.b, target));
     }
     for i in 0..descent.n {
-        let statement = add(descent.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+        let statement = add(descent.a, i *% BLOCK_STATEMENT_WORDS);
         if l.ast.x(statement) == BLOCK_LET {
             let call = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
             if let Option::Some(target) = decreased_scalar_target(in l, helper, call) {
@@ -6722,7 +6772,7 @@ fn guarded_cycle_edge(in l: L, helper: FnR, descent: Ex) -> Option[(u64, u32)] {
 
 fn guarded_cycle_updates(
     phase: u64,
-    in changes: ChunkSeq[ScalarStateTranslation],
+    in changes: Slice[ScalarStateTranslation],
     inout updates: ChunkSeq[GuardedCycleUpdate]
 ) -> bool {
     for change in changes {
@@ -6794,8 +6844,8 @@ fn guarded_cycle_summary(in l: L, entry: FnR, resume: ActiveResume) -> Option[Gu
         }
         let checked = check_guarded_cycle_member(in l, helper, target, resume)?;
         let step = scalar_recursion_segment(in l, helper, descent, call, resume.ty)?;
-        if !guarded_cycle_updates(phase, in step.before, inout plan.before)
-            || !guarded_cycle_updates(phase, in step.after, inout plan.after)
+        if !guarded_cycle_updates(phase, in step.before.as_slice(), inout plan.before)
+            || !guarded_cycle_updates(phase, in step.after.as_slice(), inout plan.after)
         {
             return Option::None;
         }
@@ -6826,7 +6876,7 @@ fn apply_guarded_cycle_updates(
     partial: u32,
     residue: u64,
     in supplied: ChunkSeq[u32],
-    in updates: ChunkSeq[GuardedCycleUpdate]
+    in updates: Slice[GuardedCycleUpdate]
 ) {
     let mut changes = ChunkSeq::new[ScalarStateTranslation]();
     for update in updates {
@@ -6860,7 +6910,7 @@ fn lower_guarded_cycle_residue(
         partial,
         residue,
         in supplied,
-        in plan.before
+        in plan.before.as_slice()
     );
     let Option::Some(phase) = plan.phases.try_get(residue) else {
         l.skip = true;
@@ -6893,7 +6943,7 @@ fn lower_guarded_cycle_residue(
         partial,
         residue,
         in supplied,
-        in plan.after
+        in plan.after.as_slice()
     );
     let mut i = 0u64;
     for step in plan.phases {
@@ -7017,7 +7067,7 @@ fn replay_scalar_recursion(
     let step = l.ast.ex(branch.c);
     let mut split = 0u64;
     while split < step.n {
-        let statement = add(step.a, wrapping_mul(split, BLOCK_STATEMENT_WORDS));
+        let statement = add(step.a, split *% BLOCK_STATEMENT_WORDS);
         if l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET)) == call {
             break;
         }
@@ -7026,7 +7076,7 @@ fn replay_scalar_recursion(
     let start = l.alias_trail.len();
     let depth = l.scalar_helpers.len();
     l.scalar_helpers.push(helper.key);
-    let mut scopes = ChunkSeq::new[u64]();
+    let mut scopes = take_vector[u64](inout l.ctx.types.work.words);
     let mut remaining = rank;
     let mut value = NONE32;
     loop {
@@ -7057,13 +7107,13 @@ fn replay_scalar_recursion(
             break;
         }
         for i in 0..split {
-            let statement = add(step.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let statement = add(step.a, i *% BLOCK_STATEMENT_WORDS);
             let id = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
             let prefix = expr(inout l, id);
             bind_statement(inout l, statement, l.ast.ex(id), prefix);
         }
         scopes.push(mark);
-        remaining = wrapping_sub(remaining, 1);
+        remaining = remaining -% 1;
     }
     while let Option::Some(mark) = scopes.pop() {
         if l.insts.len() >= MAX_SCALAR_INLINE_INSTRUCTIONS || l.skip {
@@ -7072,10 +7122,10 @@ fn replay_scalar_recursion(
             return recursive_marker(inout l, at, ty, Option::None);
         }
         if split < step.n {
-            let child = add(step.a, wrapping_mul(split, BLOCK_STATEMENT_WORDS));
+            let child = add(step.a, split *% BLOCK_STATEMENT_WORDS);
             bind_statement(inout l, child, l.ast.ex(call), value);
             for i in inc(split)..step.n {
-                let statement = add(step.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+                let statement = add(step.a, i *% BLOCK_STATEMENT_WORDS);
                 let id = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
                 let suffix = expr(inout l, id);
                 bind_statement(inout l, statement, l.ast.ex(id), suffix);
@@ -7085,7 +7135,9 @@ fn replay_scalar_recursion(
         restore(inout l, mark);
     }
     l.scalar_helpers.truncate(depth);
-    value
+    let checked_result = value;
+    return_vector[u64](inout l.ctx.types.work.words, sink scopes);
+    checked_result
 }
 
 fn periodic_state_marker(inout l: L, at: Ex, ty: u32, rank: u32, in samples: ChunkSeq[u32]) -> u32 {
@@ -7098,7 +7150,7 @@ fn periodic_state_marker(inout l: L, at: Ex, ty: u32, rank: u32, in samples: Chu
         let value = if index == 0 {
             rank
         } else {
-            u32_at(in samples, wrapping_sub(index, 1))
+            u32_at(in samples, index -% 1)
         };
         put(inout l, widen_u64(TyPass::In), Tag::Raw);
         put(inout l, w(value), Tag::Value);
@@ -7119,7 +7171,7 @@ fn scalar_periodic_recursion(
     rank: u32
 ) -> Option[u64] {
     if !l.verification_matches
-        || recursion.bridges.len() != 0
+        || !recursion.bridges.is_empty()
         || !is_named(in l, ty, l.ctx.world.k.u64_)
     {
         return Option::None;
@@ -7146,10 +7198,10 @@ fn scalar_periodic_recursion(
         return Option::None;
     }
     let state = operation.update?;
-    let mut names = ChunkSeq::new[u32]();
+    let mut names = take_vector[u32](inout l.ctx.types.work.ids);
     names.push(state.previous);
-    if !pure_scalar_state_term(in l, operation.value, in names, 0)
-        || !pure_scalar_state_term(in l, state.next, in names, 0)
+    if !pure_scalar_state_term(in l, operation.value, in names.as_slice(), 0)
+        || !pure_scalar_state_term(in l, state.next, in names.as_slice(), 0)
     {
         return Option::None;
     }
@@ -7158,7 +7210,7 @@ fn scalar_periodic_recursion(
     // Evaluate the checked finite prefix on private values. The marker needs
     // an equal pair of sampled states before extrapolating beyond the prefix.
     let mark = l.alias_trail.len();
-    let mut samples = ChunkSeq::new[u32]();
+    let mut samples = take_vector[u32](inout l.ctx.types.work.ids);
     let mut current = read(inout l, state.slot, 0, TyPass::In, 0, 0, at.s0, at.s1);
     samples.push(current);
     for _ in 1..SCALAR_RECURSION_STATE_SAMPLES {
@@ -7172,7 +7224,10 @@ fn scalar_periodic_recursion(
     restore(inout l, mark);
     let selected = periodic_state_marker(inout l, at, ty, rank, in samples);
     write_scalar_state(inout l, at, state.slot, selected);
-    Option::Some(branch.b)
+    let checked_result = Option::Some(branch.b);
+    return_vector[u32](inout l.ctx.types.work.ids, sink names);
+    return_vector[u32](inout l.ctx.types.work.ids, sink samples);
+    checked_result
 }
 
 fn bind_recursive_frame(
@@ -7241,7 +7296,7 @@ fn lower_recursive_abort_frame(
             apply_scalar_translation(inout l, at, ty, smaller, base, plan.normal.result)
         };
         bind_recursive_frame(inout l, at, formals.helper, ty, formals.cut, in supplied);
-        let statement = add(plan.descent.a, wrapping_mul(child, BLOCK_STATEMENT_WORDS));
+        let statement = add(plan.descent.a, child *% BLOCK_STATEMENT_WORDS);
         let id = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
         bind_statement(inout l, statement, l.ast.ex(id), child_result);
         start = inc(child);
@@ -7300,7 +7355,7 @@ fn lower_recursive_abort_frame(
         bind_recursive_frame(inout l, at, formals.helper, ty, formals.cut, in supplied);
     }
     for index in start..plan.stop {
-        let statement = add(plan.descent.a, wrapping_mul(index, BLOCK_STATEMENT_WORDS));
+        let statement = add(plan.descent.a, index *% BLOCK_STATEMENT_WORDS);
         let id = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
         let value = expr(inout l, id);
         bind_statement(inout l, statement, l.ast.ex(id), value);
@@ -7345,7 +7400,7 @@ fn lower_scalar_abort_recursion(
     enter_scalar_scope(inout l, in checked);
     l.scalar_helpers.push(checked.helper.key);
     l.cur_block = abort;
-    let formals = AbortFrame { helper: checked.helper, rank: rank, cut: cut, zero: zero };
+    let formals = AbortFrame { helper: checked.helper, rank, cut, zero };
     lower_recursive_abort_frame(inout l, at, ty, formals, in supplied, in plan);
 
     l.cur_block = normal;
@@ -7401,7 +7456,7 @@ fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveR
     if recursive_steps != 0
         && (id != recursion.call
             || recursive_base != Option::None
-            || l.scalar_helpers.try_get(wrapping_sub(depth, 1)) != Option::Some(helper.key))
+            || l.scalar_helpers.try_get(depth -% 1) != Option::Some(helper.key))
     {
         l.skip = true;
         return unit(inout l, at.s0, at.s1);
@@ -7531,14 +7586,14 @@ fn apply_scalar_forward_steps(
     ty: u32,
     input: u32,
     payload: u32,
-    in steps: ChunkSeq[ScalarForwardStep],
+    in steps: Slice[ScalarForwardStep],
     first: u64,
     end: u64
 ) -> u32 {
     let mut value = input;
     let mut next = end;
     while next > first {
-        next = wrapping_sub(next, 1);
+        next = next -% 1;
         let step = match steps.try_get(next) {
             Option::Some(step) => step,
             Option::None => {
@@ -7571,7 +7626,7 @@ fn lower_scalar_call(
     let mut supplied = lower_scalar_arguments(inout l, at);
     let mut payload = supplied.try_get(0).unwrap_or(NONE32);
     let ScalarForwardPlan { hops, steps } = plan;
-    let mut inputs = ChunkSeq::new[u32]();
+    let mut inputs = take_vector[u32](inout l.ctx.types.work.ids);
     for hop in hops {
         inputs.push(payload);
         payload = apply_scalar_forward_steps(
@@ -7580,7 +7635,7 @@ fn lower_scalar_call(
             resume.ty,
             payload,
             payload,
-            in steps,
+            in steps.as_slice(),
             hop.argument_start,
             hop.end
         );
@@ -7598,12 +7653,14 @@ fn lower_scalar_call(
             resume.ty,
             value,
             input,
-            in steps,
+            in steps.as_slice(),
             hop.result_start,
             hop.argument_start
         );
     }
-    value
+    let checked_result = value;
+    return_vector[u32](inout l.ctx.types.work.ids, sink inputs);
+    checked_result
 }
 
 fn lower_resumption(inout l: L, at: Ex, resume: ActiveResume, in supplied: ChunkSeq[u32]) -> u32 {
@@ -7681,11 +7738,8 @@ fn lower_scalar_handler(
     let mut result = NONE32;
     for clause in plan.clauses {
         let update = match (state_slot, clause.update) {
-            (Option::Some(slot), Option::Some(state)) => Option::Some(ActiveState {
-                slot: slot,
-                previous: state.previous,
-                next: state.next
-            }),
+            (Option::Some(slot), Option::Some(state)) =>
+                Option::Some(ActiveState { slot, previous: state.previous, next: state.next }),
             _ => Option::None,
         };
         let active = ActiveResume {
@@ -7695,12 +7749,12 @@ fn lower_scalar_handler(
             unit_result: plan.unit_result,
             payload: clause.payload,
             value: clause.value,
-            update: update
+            update
         };
         if result_node == NONE64 {
             l.scalar_resumes.push(active);
         } else {
-            result = emit_handler_terms(inout l, in terms, result_node, active);
+            result = emit_handler_terms(inout l, in terms.as_slice(), result_node, active);
         }
     }
     if result_node == NONE64 {
@@ -7834,7 +7888,7 @@ fn close_verification_regions(inout l: L, start: u64, end: u64) {
     let marker = l.ctx.names.intern(in VERIFICATION_REGION_END.as_bytes());
     // The lexical stack stays intact while lowering other control-flow edges.
     while depth != 0 {
-        depth = wrapping_sub(depth, 1);
+        depth = depth -% 1;
         match l.verification_region_labels.try_get(depth) {
             Option::Some(label) => region_boundary(inout l, marker, label, start, end),
             Option::None => l.skip = true,
@@ -7844,9 +7898,9 @@ fn close_verification_regions(inout l: L, start: u64, end: u64) {
 
 fn lower_verification_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     let h = l.ast.handler(ex.a);
-    let label = wrapping_sub(h.label, 1);
+    let label = h.label -% 1;
     let saved = u32_at(in l.cap_effects, w(label));
-    set_by_symbol(inout l.cap_effects, label, wrapping_add(h.eff_name, 1));
+    set_by_symbol(inout l.cap_effects, label, h.eff_name +% 1);
     region_boundary(inout l, marker, h.label, ex.s0, ex.s1);
     let depth = l.verification_region_labels.len();
     l.verification_region_labels.push(h.label);
@@ -7878,7 +7932,7 @@ fn handler_tail_move(in l: L, body: u64) -> u32 {
         return NONE32;
     }
     let root = alias_of(in l, n32(arg.a));
-    if is_seq_type(in l.ctx, local_of(in l, root)) {
+    if is_sequence_owner(in l.ctx, local_of(in l, root)) {
         root
     } else {
         NONE32
@@ -7888,7 +7942,7 @@ fn handler_tail_move(in l: L, body: u64) -> u32 {
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
-    let mut initialized: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut initialized: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
     let mut state_value: u32 = 0;
     if handler_row.has_state {
         let first_inst = l.insts.len();
@@ -7900,27 +7954,19 @@ fn handler(inout l: L, ex: Ex) -> u32 {
                 let path = sop(in l, inc(inst.a));
                 let proj_count = sop(in l, add(inst.a, 3));
                 if proj_count == 0 {
-                    add_place(inout l, root, path, NONE64, inout initialized);
+                    add_place(in l, root, path, NONE64, inout initialized);
                 } else {
                     for j in 0..proj_count {
                         let proj = sop(in l, add(add(inst.a, 4), j));
-                        add_place(inout l, root, path, proj, inout initialized);
+                        add_place(in l, root, path, proj, inout initialized);
                     }
                 }
             } else if inst.op == Op::Closure {
                 let arg_count = sop(in l, inc(inst.a));
-                add_moves(
-                    inout l,
-                    add(add(inst.a, 2), wrapping_mul(arg_count, 2)),
-                    inout initialized
-                );
+                add_moves(in l, add(add(inst.a, 2), arg_count *% 2), inout initialized);
             } else if inst.op == Op::Handle {
                 let arg_count = sop(in l, add(inst.a, 3));
-                add_moves(
-                    inout l,
-                    add(add(inst.a, 4), wrapping_mul(arg_count, 2)),
-                    inout initialized
-                );
+                add_moves(in l, add(add(inst.a, 4), arg_count *% 2), inout initialized);
             }
         }
     }
@@ -7942,12 +7988,34 @@ fn handler(inout l: L, ex: Ex) -> u32 {
         // Path zero is the whole binding.
         put(inout l, 0, Tag::Path);
     }
-    emit(inout l, Op::Handle, ops_start, ex.s0, ex.s1)
+    let checked_result = emit(inout l, Op::Handle, ops_start, ex.s0, ex.s1);
+    return_vector[u32](inout l.ctx.types.work.ids, sink initialized);
+    checked_result
 }
 
 // ----- functions ----------------------------------------------------------------------
 
-fn reset(inout l: L) {
+fn reset(
+    inout l.{
+        alias_trail,
+        aliases,
+        blocks,
+        cap_effects,
+        cap_labels,
+        continue_blocks,
+        cur_block,
+        insts,
+        local_ty,
+        locals,
+        loops,
+        next_id,
+        operand_tags,
+        operands,
+        skip,
+        unbound,
+        value_types
+    }: L
+) {
     l.next_id = 0;
     l.cur_block = 0;
     l.blocks.clear();
@@ -7989,9 +8057,9 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         }
     }
     for i in 0..func.cap_count {
-        let label = l.ast.cap(add(func.cap_start, wrapping_mul(i, 2)));
-        let eff = l.ast.cap(add(func.cap_start, inc(wrapping_mul(i, 2))));
-        set_by_symbol(inout l.cap_effects, label, wrapping_add(eff, 1));
+        let label = l.ast.cap(add(func.cap_start, i *% 2));
+        let eff = l.ast.cap(add(func.cap_start, inc(i *% 2)));
+        set_by_symbol(inout l.cap_effects, label, eff +% 1);
         l.cap_labels.push(label);
     }
     let entry_block = new_block(inout l);
@@ -8046,9 +8114,9 @@ fn dummy_low() -> L {
         seq_slice_get_sym: 0,
         fip_box_new_sym: 0,
         fip_box_new_in_caller_sym: 0,
-        ctx: ctx,
-        ast: ast,
-        program: program,
+        ctx,
+        ast,
+        program,
         path_map: ChunkSeq::new[u64](),
         owner: 0,
         next_id: 0,
@@ -8170,9 +8238,9 @@ fn rebuild_low(
     let new_ctx = Ctx {
         names: names.clone_in_heap(),
         types: types.clone_tail_in_heap(n_nodes, n_rows, n_effs),
-        world: world,
-        tmap: tmap,
-        nmap: nmap,
+        world,
+        tmap,
+        nmap,
     };
     let new_ast = ast.clone_tail_in_heap(n_ast_fns, n_ast_params);
     let new_program = program.clone_tail_in_heap(n_fns, n_blocks, n_insts, n_paths, n_pool);
@@ -8181,47 +8249,47 @@ fn rebuild_low(
         stage2_heap_reset(heap_mark);
     }
     let r#out = L {
-        verification_matches: verification_matches,
-        verification_regions: verification_regions,
-        native_scalar_handlers: native_scalar_handlers,
-        native_scalar_regions: native_scalar_regions,
-        native_effect_row_limit: native_effect_row_limit,
+        verification_matches,
+        verification_regions,
+        native_scalar_handlers,
+        native_scalar_regions,
+        native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
-        expand_effect_tries: expand_effect_tries,
-        hidden_for: hidden_for,
-        explicit_match_fallthrough: explicit_match_fallthrough,
+        expand_effect_tries,
+        hidden_for,
+        explicit_match_fallthrough,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),
         scalar_helpers: ChunkSeq::new[u32](),
-        and_sym: and_sym,
-        or_sym: or_sym,
-        div_sym: div_sym,
-        rem_sym: rem_sym,
-        shl_sym: shl_sym,
-        shr_sym: shr_sym,
-        eq_sym: eq_sym,
-        ne_sym: ne_sym,
-        lt_sym: lt_sym,
-        le_sym: le_sym,
-        gt_sym: gt_sym,
-        ge_sym: ge_sym,
-        plus_sym: plus_sym,
-        assign_sym: assign_sym,
-        dotdot_sym: dotdot_sym,
-        box_new_sym: box_new_sym,
-        box_new_in_caller_sym: box_new_in_caller_sym,
-        seq_subslice_sym: seq_subslice_sym,
-        seq_get_sym: seq_get_sym,
-        seq_slice_get_sym: seq_slice_get_sym,
-        fip_box_new_sym: fip_box_new_sym,
-        fip_box_new_in_caller_sym: fip_box_new_in_caller_sym,
+        and_sym,
+        or_sym,
+        div_sym,
+        rem_sym,
+        shl_sym,
+        shr_sym,
+        eq_sym,
+        ne_sym,
+        lt_sym,
+        le_sym,
+        gt_sym,
+        ge_sym,
+        plus_sym,
+        assign_sym,
+        dotdot_sym,
+        box_new_sym,
+        box_new_in_caller_sym,
+        seq_subslice_sym,
+        seq_get_sym,
+        seq_slice_get_sym,
+        fip_box_new_sym,
+        fip_box_new_in_caller_sym,
         ctx: new_ctx,
         ast: new_ast,
         program: new_program,
         path_map: ChunkSeq::new[u64](),
-        owner: owner,
-        next_id: next_id,
-        cur_block: cur_block,
+        owner,
+        next_id,
+        cur_block,
         blocks: ChunkSeq::new[Bk](),
         insts: ChunkSeq::new[In](),
         operands: ChunkSeq::new[u64](),
@@ -8236,14 +8304,14 @@ fn rebuild_low(
         cap_labels: ChunkSeq::new[u32](),
         loops: ChunkSeq::new[Lp](),
         continue_blocks: ChunkSeq::new[u64](),
-        skip: skip,
+        skip,
         free_names: free_names_new(),
-        fn_param_start: fn_param_start,
-        fn_param_count: fn_param_count,
-        fn_generic_start: fn_generic_start,
-        fn_generic_count: fn_generic_count,
-        lowered: lowered,
-        skipped: skipped,
+        fn_param_start,
+        fn_param_count,
+        fn_generic_start,
+        fn_generic_count,
+        lowered,
+        skipped,
     };
     (r#out, next_perm)
 }
@@ -8290,21 +8358,21 @@ fn rebuild_fits(
     if low_perm >= low_perm_end {
         return false;
     }
-    let mut rows = wrapping_sub(l.program.fns.len(), n_fns);
-    rows = wrapping_add(rows, wrapping_sub(l.program.blocks.len(), n_blocks));
-    rows = wrapping_add(rows, wrapping_sub(l.program.insts.len(), n_insts));
-    rows = wrapping_add(rows, wrapping_sub(l.program.paths.len(), n_paths));
-    rows = wrapping_add(rows, wrapping_sub(l.program.pool.len(), n_pool));
-    rows = wrapping_add(rows, wrapping_sub(l.ast.fns.len(), n_ast_fns));
-    rows = wrapping_add(rows, wrapping_sub(l.ast.pms.len(), n_ast_params));
-    rows = wrapping_add(rows, wrapping_sub(l.ctx.types.nodes.len(), n_nodes));
-    rows = wrapping_add(rows, wrapping_sub(l.ctx.types.rows.len(), n_rows));
-    rows = wrapping_add(rows, wrapping_sub(l.ctx.types.effs.len(), n_effs));
-    let need = wrapping_add(wrapping_mul(rows, REBUILD_ROW_BYTES), REBUILD_SLACK_BYTES);
-    need < wrapping_sub(low_perm_end, low_perm)
+    let mut rows = l.program.fns.len() -% n_fns;
+    rows = rows +% (l.program.blocks.len() -% n_blocks);
+    rows = rows +% (l.program.insts.len() -% n_insts);
+    rows = rows +% (l.program.paths.len() -% n_paths);
+    rows = rows +% (l.program.pool.len() -% n_pool);
+    rows = rows +% (l.ast.fns.len() -% n_ast_fns);
+    rows = rows +% (l.ast.pms.len() -% n_ast_params);
+    rows = rows +% (l.ctx.types.nodes.len() -% n_nodes);
+    rows = rows +% (l.ctx.types.rows.len() -% n_rows);
+    rows = rows +% (l.ctx.types.effs.len() -% n_effs);
+    let need = (rows *% REBUILD_ROW_BYTES) +% REBUILD_SLACK_BYTES;
+    need < (low_perm_end -% low_perm)
 }
 
-fn initialize_expr_payloads(inout l: L) {
+fn initialize_expr_payloads(inout l.{program.pool, ast.pool_count}: L) {
     // Closure and handler operands keep the AST's pool indices.
     for i in 0..l.ast.pool_count {
         l.program.pool.push(PoolRow { kind: PoolKind::Expr, label: 0 });
@@ -8334,22 +8402,21 @@ pub fn lower_all(inout l: L) {
         }
         return;
     }
-    let mut low_perm_buf = ChunkSeq::new[u8]();
-    low_perm_buf.reserve(LOW_PERM_BYTES);
+    let low_perm_buf = ChunkSeq::with_capacity[u8](LOW_PERM_BYTES);
     let mut low_perm_end = stage2_heap_mark();
-    let mut low_perm = wrapping_sub(low_perm_end, LOW_PERM_BYTES);
-    let mut max_fns = wrapping_add(l.program.fns.len(), 32768);
-    let mut max_blocks = wrapping_add(l.program.blocks.len(), 131072);
-    let mut max_insts = wrapping_add(l.program.insts.len(), 524288);
-    let mut max_ops = wrapping_add(l.program.ops.len(), 2097152);
-    let mut max_tags = wrapping_add(l.program.tags.len(), 2097152);
-    let mut max_paths = wrapping_add(l.program.paths.len(), 65536);
-    let mut max_path_syms = wrapping_add(l.program.path_syms.len(), 131072);
-    let mut max_pool = wrapping_add(l.program.pool.len(), 32768);
-    let mut max_ast_fns = wrapping_add(l.ast.fns.len(), 16384);
-    let mut max_ast_params = wrapping_add(l.ast.pms.len(), 32768);
-    let mut max_ast_caps = wrapping_add(l.ast.caps.len(), 16384);
-    let mut max_ast_exts = wrapping_add(l.ast.exts.len(), 16384);
+    let mut low_perm = low_perm_end -% LOW_PERM_BYTES;
+    let mut max_fns = l.program.fns.len() +% 32768;
+    let mut max_blocks = l.program.blocks.len() +% 131072;
+    let mut max_insts = l.program.insts.len() +% 524288;
+    let mut max_ops = l.program.ops.len() +% 2097152;
+    let mut max_tags = l.program.tags.len() +% 2097152;
+    let mut max_paths = l.program.paths.len() +% 65536;
+    let mut max_path_syms = l.program.path_syms.len() +% 131072;
+    let mut max_pool = l.program.pool.len() +% 32768;
+    let mut max_ast_fns = l.ast.fns.len() +% 16384;
+    let mut max_ast_params = l.ast.pms.len() +% 32768;
+    let mut max_ast_caps = l.ast.caps.len() +% 16384;
+    let mut max_ast_exts = l.ast.exts.len() +% 16384;
     // Reserving a sequence can replace its entire backing store. Keep
     // these allocations below the first scratch mark on the ordinary
     // heap. Only bounded copies of newly appended rows use the slab.
@@ -8364,15 +8431,15 @@ pub fn lower_all(inout l: L) {
         max_pool
     );
     l.ast.reserve_lower(16384, 32768, 16384, 16384);
-    let names_cap = wrapping_add(l.ctx.names.len(), LOWER_NAMES_HEADROOM);
-    let nodes_cap = wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM);
-    let rows_cap = wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM);
-    l.ctx.names.reserve_names(names_cap, wrapping_add(l.ctx.names.text.len(), 524288));
+    let names_cap = l.ctx.names.len() +% LOWER_NAMES_HEADROOM;
+    let nodes_cap = l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM;
+    let rows_cap = l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM;
+    l.ctx.names.reserve_names(names_cap, l.ctx.names.text.len() +% 524288);
     l.ctx.types.reserve_types(
         nodes_cap,
-        wrapping_add(l.ctx.types.items_len(), 32768),
+        l.ctx.types.items_len() +% 32768,
         rows_cap,
-        wrapping_add(l.ctx.types.effs.len(), 8192)
+        l.ctx.types.effs.len() +% 8192
     );
     // Grown before the first mark so no batch's interning moves a hash
     // table into the batch's heap: a moved table keeps the batch from being
@@ -8464,29 +8531,28 @@ pub fn lower_all(inout l: L) {
                 // cursor past the end would overwrite live function rows.
                 if low_perm_end != 0
                     && (low_perm >= low_perm_end
-                        || wrapping_sub(low_perm_end, low_perm) <= LOWER_SLAB_LOW_WATER)
+                        || (low_perm_end -% low_perm) <= LOWER_SLAB_LOW_WATER)
                 {
                     let top = stage2_heap_mark();
                     let limit = stage2_heap_limit();
-                    if limit > top && wrapping_sub(limit, top) > LOW_PERM_BYTES {
-                        let mut slab = ChunkSeq::new[u8]();
-                        slab.reserve(LOW_PERM_BYTES);
+                    if limit > top && (limit -% top) > LOW_PERM_BYTES {
+                        let slab = ChunkSeq::with_capacity[u8](LOW_PERM_BYTES);
                         low_perm_end = stage2_heap_mark();
-                        low_perm = wrapping_sub(low_perm_end, LOW_PERM_BYTES);
+                        low_perm = low_perm_end -% LOW_PERM_BYTES;
                     }
                 }
-                max_fns = wrapping_add(l.program.fns.len(), 32768);
-                max_blocks = wrapping_add(l.program.blocks.len(), 131072);
-                max_insts = wrapping_add(l.program.insts.len(), 524288);
-                max_ops = wrapping_add(l.program.ops.len(), 2097152);
-                max_tags = wrapping_add(l.program.tags.len(), 2097152);
-                max_paths = wrapping_add(l.program.paths.len(), 65536);
-                max_path_syms = wrapping_add(l.program.path_syms.len(), 131072);
-                max_pool = wrapping_add(l.program.pool.len(), 32768);
-                max_ast_fns = wrapping_add(l.ast.fns.len(), 16384);
-                max_ast_params = wrapping_add(l.ast.pms.len(), 32768);
-                max_ast_caps = wrapping_add(l.ast.caps.len(), 16384);
-                max_ast_exts = wrapping_add(l.ast.exts.len(), 16384);
+                max_fns = l.program.fns.len() +% 32768;
+                max_blocks = l.program.blocks.len() +% 131072;
+                max_insts = l.program.insts.len() +% 524288;
+                max_ops = l.program.ops.len() +% 2097152;
+                max_tags = l.program.tags.len() +% 2097152;
+                max_paths = l.program.paths.len() +% 65536;
+                max_path_syms = l.program.path_syms.len() +% 131072;
+                max_pool = l.program.pool.len() +% 32768;
+                max_ast_fns = l.ast.fns.len() +% 16384;
+                max_ast_params = l.ast.pms.len() +% 32768;
+                max_ast_caps = l.ast.caps.len() +% 16384;
+                max_ast_exts = l.ast.exts.len() +% 16384;
                 l.program.reserve_lower(
                     max_fns,
                     max_blocks,
@@ -8498,10 +8564,10 @@ pub fn lower_all(inout l: L) {
                     max_pool
                 );
                 l.ast.reserve_lower(16384, 32768, 16384, 16384);
-                l.ctx.names.reserve_slots(wrapping_add(l.ctx.names.len(), LOWER_NAMES_HEADROOM));
+                l.ctx.names.reserve_slots(l.ctx.names.len() +% LOWER_NAMES_HEADROOM);
                 l.ctx.types.reserve_slots(
-                    wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM),
-                    wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM)
+                    l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM,
+                    l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM
                 );
                 prev_name_mask = l.ctx.names.mask;
                 prev_type_mask = l.ctx.types.mask;
@@ -8651,7 +8717,7 @@ fn sort_by_name(in names: Names, inout words: ChunkSeq[u64]) {
             lo = hi;
         }
         swap(inout src, inout dst);
-        width = wrapping_mul(width, 2);
+        width = width *% 2;
     }
     words = src;
 }
@@ -8670,7 +8736,7 @@ pub fn min_u64(a: u64, b: u64) -> u64 {
 
 // ----- thread_tokens and the program tables ----------------------------------------------
 
-fn put_p(inout l: L, word: u64, tag: u8) {
+fn put_p(inout l.{program.ops, program.tags}: L, word: u64, tag: u8) {
     l.program.put(word, tag);
 }
 
@@ -8700,7 +8766,7 @@ fn header(inout l: L, func: FnR) {
         }
     }
     sort_by_name(in l.ctx.names, inout generic_keys);
-    let mut bound_generics: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bound_generics: ChunkSeq[u64] = take_vector[u64](inout l.ctx.types.work.words);
     for i in 0..generic_keys.len() {
         let key = u64_at(in generic_keys, i);
         let is_last = inc(i) >= generic_keys.len()
@@ -8745,6 +8811,7 @@ fn header(inout l: L, func: FnR) {
         put_p(inout l, w(sym), Tag::Name);
         put_p(inout l, w(local_of(in l, sym)), Tag::Type);
     }
+    return_vector[u64](inout l.ctx.types.work.words, sink bound_generics);
 }
 
 fn inst_at(in l: L, i: u64) -> In {
@@ -8794,6 +8861,7 @@ fn flush(inout l: L, func: FnR) {
     // Tokens: each block's entry token is its id; actions take fresh ones.
     let mut next_token = block_count;
     let mut outgoing: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](block_count);
+    outgoing.resize(block_count, 0);
     let mut token_in: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](l.insts.len());
     token_in.resize(l.insts.len(), 0);
     let mut token_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](l.insts.len());
@@ -8813,7 +8881,7 @@ fn flush(inout l: L, func: FnR) {
                 let ok2 = token_out.try_set(i, token);
             }
         }
-        outgoing.push(token);
+        outgoing.try_set(block_id, token);
     }
     // Count incoming edges to reserve the right number of pairs per header.
     let mut incoming: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](block_count);
@@ -8830,7 +8898,7 @@ fn flush(inout l: L, func: FnR) {
     // The function row.
     let header_start = l.program.ops.len();
     header(inout l, func);
-    let header_len = wrapping_sub(l.program.ops.len(), header_start);
+    let header_len = l.program.ops.len() -% header_start;
     let first_block = l.program.blocks.len();
     for block_id in 0..block_count {
         let block_row = bk(in l, block_id);
@@ -8850,7 +8918,7 @@ fn flush(inout l: L, func: FnR) {
             put_p(inout l, 1, Tag::Raw);
             put_p(inout l, w(block_row.param), Tag::Value);
         }
-        let block_header_len = wrapping_sub(l.program.ops.len(), block_header_start);
+        let block_header_len = l.program.ops.len() -% block_header_start;
         let first_inst = l.program.insts.len();
         for k in u64_at(in block_starts, block_id)..u64_at(in block_starts, inc(block_id)) {
             let i = u64_at(in inst_order, k);
@@ -8865,7 +8933,7 @@ fn flush(inout l: L, func: FnR) {
                 ty: inst.ty,
                 s0: inst.s0,
                 s1: inst.s1,
-                has_token: has_token,
+                has_token,
                 tin: u64_at(in token_in, i),
                 tout: u64_at(in token_out, i),
                 fallible: if inst.fallible { 1 } else { 0 },
@@ -8874,7 +8942,7 @@ fn flush(inout l: L, func: FnR) {
                 n: inst.n
             });
         }
-        let inst_count = wrapping_sub(l.program.insts.len(), first_inst);
+        let inst_count = l.program.insts.len() -% first_inst;
         let term_start = l.program.ops.len();
         for j in block_row.term_start..add(block_row.term_start, block_row.term_count) {
             put_p(inout l, sop(in l, j), u8_at(in l.operand_tags, j));
@@ -8886,7 +8954,7 @@ fn flush(inout l: L, func: FnR) {
             ic: inst_count,
             term: block_row.term,
             ta: term_start,
-            tn: wrapping_sub(l.program.ops.len(), term_start)
+            tn: l.program.ops.len() -% term_start
         });
     }
     // Visit each terminator again to fill the reserved pairs in source order.
@@ -8918,6 +8986,6 @@ fn flush(inout l: L, func: FnR) {
         b0: first_block,
         bc: block_count,
         ta: trailer_start,
-        tn: wrapping_sub(l.program.ops.len(), trailer_start)
+        tn: l.program.ops.len() -% trailer_start
     });
 }

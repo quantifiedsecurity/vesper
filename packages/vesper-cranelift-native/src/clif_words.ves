@@ -99,7 +99,7 @@ fn fields(row: InstData) -> Fields {
 fn push_list(inout r#out: ChunkSeq[u8], in pool: ChunkSeq[u32], at: u32, n: u32) {
     put(inout r#out, w(n));
     for k in 0..w(n) {
-        put(inout r#out, w(u32_at(in pool, wrapping_add(w(at), k))));
+        put(inout r#out, w(u32_at(in pool, w(at) +% k)));
     }
 }
 
@@ -141,7 +141,7 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
             put(inout r#out, w(r));
             put(inout r#out, 0);
         } else if x.kind == ValKind::Result {
-            put(inout r#out, V_RESULT | ty);
+            put(inout r#out, ty);
             put(inout r#out, w(x.a));
             put(inout r#out, w(x.b));
         } else if x.kind == ValKind::Param {
@@ -160,7 +160,7 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
         if b == NONE {
             break;
         }
-        placed = wrapping_add(placed, 1);
+        placed = placed +% 1;
         b = f.next_block(b);
     }
     put(inout r#out, placed);
@@ -182,7 +182,7 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
             if i == NONE {
                 break;
             }
-            n = wrapping_add(n, 1);
+            n = n +% 1;
             i = f.next_inst(i);
         }
         put(inout r#out, n);
@@ -382,7 +382,7 @@ const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
 
 fn mix(h: u64, x: u64) -> u64 {
-    wrapping_mul(h ^ x, FNV_PRIME)
+    (h ^ x) *% FNV_PRIME
 }
 
 // The kinds of constant `display_inst` annotates an argument with
@@ -399,9 +399,9 @@ pub fn sign_extend_from(imm: u64, bits: u64) -> u64 {
     if bits == 0 || bits >= FULL_WORD_BITS {
         return imm;
     }
-    let low = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(bits)), 1);
+    let low = wrapping_shl_u64(1, wrapping_u32(bits)) -% 1;
     let x = imm & low;
-    if (wrapping_shr_u64(x, wrapping_u32(wrapping_sub(bits, 1))) & 1) != 0 {
+    if (wrapping_shr_u64(x, wrapping_u32(bits -% 1)) & 1) != 0 {
         x | (low ^ ALL_BITS)
     } else {
         x
@@ -457,13 +457,13 @@ fn shape_key(in f: Func, i: u32) -> ChunkSeq[u64] {
     for k in 0..w(nd) {
         let d = f.dest(f.dest_id(i, n32(k)));
         for j in 0..w(d.an) {
-            note_constant(in f, u32_at(in f.args, wrapping_add(w(d.a0), j)), inout key);
+            note_constant(in f, u32_at(in f.args, w(d.a0) +% j), inout key);
         }
     }
     key
 }
 
-fn key_hash(in key: ChunkSeq[u64]) -> u64 {
+fn key_hash(in key: Slice[u64]) -> u64 {
     let mut h = FNV_OFFSET;
     for k in 0..key.len() {
         h = mix(h, key.try_get(k).unwrap_or(0));
@@ -471,7 +471,7 @@ fn key_hash(in key: ChunkSeq[u64]) -> u64 {
     h
 }
 
-fn same_key(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+fn same_key(in a: Slice[u64], in b: Slice[u64]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -487,12 +487,18 @@ fn same_key(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
 fn table_size(n: u64) -> u64 {
     let mut size: u64 = 16;
     loop {
-        if size >= wrapping_mul(n, 2) {
+        if size >= (n *% 2) {
             break;
         }
         size = wrapping_shl_u64(size, 1);
     }
     size
+}
+
+copy struct ShapeSlot {
+    id: u64,
+    representative: u32,
+    hash: u64,
 }
 
 // `clif_words::shapes`: the instruction count, then each instruction's
@@ -502,52 +508,39 @@ fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
     let n = f.ninsts();
     put(inout r#out, n);
     let size = table_size(n);
-    let mask = wrapping_sub(size, 1);
-    // slot -> shape number + 1 (0: empty); shape number -> an instruction
-    // of that shape and its hash.
-    let mut slots = ChunkSeq::new[u64]();
-    for k in 0..size {
-        slots.push(0);
-    }
-    let mut reps = ChunkSeq::new[u32]();
-    let mut hashes = ChunkSeq::new[u64]();
+    let mask = size -% 1;
+    let empty = ShapeSlot { id: NO_SHAPE, representative: NONE, hash: 0 };
+    let mut slots = ChunkSeq::new[ShapeSlot]();
+    slots.resize(size, empty);
+    let mut distinct = 0;
     for i in 0..n {
         if f.inst_block(n32(i)) == NONE {
             put(inout r#out, NO_SHAPE);
             continue;
         }
         let key = shape_key(in f, n32(i));
-        let h = key_hash(in key);
+        let h = key_hash(in key.as_slice());
         let mut at = h & mask;
         let mut found = NO_SHAPE;
         loop {
-            let s = slots.try_get(at).unwrap_or(0);
-            if s == 0 {
+            let s = slots.try_get(at).unwrap_or(empty);
+            if s.id == NO_SHAPE {
                 break;
             }
-            let shape = wrapping_sub(s, 1);
-            if hashes.try_get(shape).unwrap_or(0) == h
-                && same_key(in shape_key(in f, reps.try_get(shape).unwrap_or(NONE)), in key)
+            if s.hash == h
+                && same_key(in shape_key(in f, s.representative).as_slice(), in key.as_slice())
             {
-                found = shape;
+                found = s.id;
                 break;
             }
-            at = wrapping_add(at, 1) & mask;
+            at = (at +% 1) & mask;
         }
         if found == NO_SHAPE {
-            found = reps.len();
-            reps.push(n32(i));
-            hashes.push(h);
-            let ok = slots.try_set(at, wrapping_add(found, 1));
+            found = distinct;
+            distinct = distinct +% 1;
+            slots[? at] = ShapeSlot { id: found, representative: n32(i), hash: h };
         }
         put(inout r#out, found);
-    }
-}
-
-fn push_u64_list(inout words: ChunkSeq[u64], in pool: ChunkSeq[u32], at: u32, n: u32) {
-    words.push(w(n));
-    for k in 0..w(n) {
-        words.push(w(u32_at(in pool, wrapping_add(w(at), k))));
     }
 }
 
@@ -568,28 +561,27 @@ fn is_memory_cat(cat: u32) -> bool {
 // Encodes `f` into the freshness word stream consumed by `@vesper/native-lib::freshness`
 // (`crates/vesper-cranelift-sys/src/seam.rs::encode_freshness_words`).
 pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    words.push(w(ctx));
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, 0);
+    put(inout r#out, w(ctx));
     let nv = f.nvalues();
-    words.push(nv);
+    put(inout r#out, nv);
     for i in 0..nv {
         let v = n32(i);
         let x = f.val(v);
-        words.push(w(f.resolve(v)));
+        put(inout r#out, w(f.resolve(v)));
         if x.kind == ValKind::Result {
-            words.push(wrapping_add(w(x.a), 1));
-            words.push(w(x.b));
+            put(inout r#out, w(x.a) +% 1);
+            put(inout r#out, w(x.b));
         } else {
-            words.push(0);
-            words.push(0);
+            put(inout r#out, 0);
+            put(inout r#out, 0);
         }
     }
-    words.push(f.ninsts());
+    put(inout r#out, f.ninsts());
     let nb = f.nblocks();
     let mut pos: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..nb {
-        pos.push(0);
-    }
+    pos.resize(nb, 0);
     let mut placed: u64 = 0;
     let mut b = f.first_block();
     loop {
@@ -597,19 +589,19 @@ pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
             break;
         }
         let _ = pos.try_set(w(b), placed);
-        placed = wrapping_add(placed, 1);
+        placed = placed +% 1;
         b = f.next_block(b);
     }
-    words.push(placed);
+    put(inout r#out, placed);
     b = f.first_block();
     loop {
         if b == NONE {
             break;
         }
         let row = f.blk(b);
-        words.push(w(row.pn));
+        put(inout r#out, w(row.pn));
         for k in 0..w(row.pn) {
-            words.push(w(f.param(b, n32(k))));
+            put(inout r#out, w(f.param(b, n32(k))));
         }
         let mut inst_count: u64 = 0;
         let mut inst = row.first;
@@ -617,10 +609,10 @@ pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
             if inst == NONE {
                 break;
             }
-            inst_count = wrapping_add(inst_count, 1);
+            inst_count = inst_count +% 1;
             inst = f.next_inst(inst);
         }
-        words.push(inst_count);
+        put(inout r#out, inst_count);
         inst = row.first;
         loop {
             if inst == NONE {
@@ -639,48 +631,48 @@ pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
             let flags = flag(memory)
                 | (if is_park { F_PARK } else { 0 })
                 | (if load { F_LOAD } else { 0 });
-            words.push(w(inst));
-            words.push(flags);
-            words.push(arg);
-            words.push(offset);
-            push_u64_list(inout words, in f.args, data.a0, data.an);
-            push_u64_list(inout words, in f.results, data.r0, data.rn);
+            put(inout r#out, w(inst));
+            put(inout r#out, flags);
+            put(inout r#out, arg);
+            put(inout r#out, offset);
+            push_list(inout r#out, in f.args, data.a0, data.an);
+            push_list(inout r#out, in f.results, data.r0, data.rn);
             let nd = f.ndests(inst);
             let mut total_vals: u64 = w(data.an);
             for k in 0..w(nd) {
                 let d = f.dest(f.dest_id(inst, n32(k)));
                 for j in 0..w(d.an) {
-                    if u32_at(in f.args, wrapping_add(w(d.a0), j)) != NONE {
-                        total_vals = wrapping_add(total_vals, 1);
+                    if u32_at(in f.args, w(d.a0) +% j) != NONE {
+                        total_vals = total_vals +% 1;
                     }
                 }
             }
-            words.push(total_vals);
+            put(inout r#out, total_vals);
             for k in 0..w(data.an) {
-                words.push(w(u32_at(in f.args, wrapping_add(w(data.a0), k))));
+                put(inout r#out, w(u32_at(in f.args, w(data.a0) +% k)));
             }
             for k in 0..w(nd) {
                 let d = f.dest(f.dest_id(inst, n32(k)));
                 for j in 0..w(d.an) {
-                    let v = u32_at(in f.args, wrapping_add(w(d.a0), j));
+                    let v = u32_at(in f.args, w(d.a0) +% j);
                     if v != NONE {
-                        words.push(w(v));
+                        put(inout r#out, w(v));
                     }
                 }
             }
-            words.push(w(nd));
+            put(inout r#out, w(nd));
             for k in 0..w(nd) {
                 let d = f.dest(f.dest_id(inst, n32(k)));
-                words.push(pos.try_get(w(d.block)).unwrap_or(0));
-                words.push(w(d.an));
+                put(inout r#out, pos.try_get(w(d.block)).unwrap_or(0));
+                put(inout r#out, w(d.an));
                 for j in 0..w(d.an) {
-                    let v = u32_at(in f.args, wrapping_add(w(d.a0), j));
+                    let v = u32_at(in f.args, w(d.a0) +% j);
                     if v == NONE {
-                        words.push(BLOCK_ARG_OTHER);
-                        words.push(0);
+                        put(inout r#out, BLOCK_ARG_OTHER);
+                        put(inout r#out, 0);
                     } else {
-                        words.push(BLOCK_ARG_VALUE);
-                        words.push(w(v));
+                        put(inout r#out, BLOCK_ARG_VALUE);
+                        put(inout r#out, w(v));
                     }
                 }
             }
@@ -688,10 +680,10 @@ pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
         }
         b = f.next_block(b);
     }
-    let mut r#out = ChunkSeq::new[u8]();
-    put(inout r#out, words.len());
-    for k in 0..words.len() {
-        put(inout r#out, words.try_get(k).unwrap_or(0));
+    let mut count = (r#out.len() / WORD_BYTES) -% 1;
+    for k in 0..WORD_BYTES {
+        r#out[? k] = wrapping_u8(count & BYTE_MASK);
+        count = wrapping_shr_u64(count, BYTE_BITS);
     }
     r#out
 }

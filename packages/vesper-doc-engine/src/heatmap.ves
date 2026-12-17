@@ -31,7 +31,7 @@ fn leaves(
     inout opaque: ChunkSeq[u8],
     in a: Ast,
     id: u32,
-    in prefix: Slice[u8],
+    inout path: ChunkSeq[u8],
     depth: u64
 ) -> bool {
     if depth > MAX_DEPTH {
@@ -42,9 +42,8 @@ fn leaves(
     for i in 0..list_len(in a, variant.fields) {
         let field = field_node(in a, list_at(in a, variant.fields, i));
         let name = name_text(in a, field.name);
-        let mut path = ChunkSeq::new[u8]();
-        if prefix.len() != 0 {
-            path.extend(in prefix);
+        let base = path.len();
+        if base != 0 {
             path.push(DOT);
         }
         path.extend(in name.as_bytes());
@@ -56,7 +55,7 @@ fn leaves(
                 || list_len(in a, adt_node(in a, inner).generics) != 0);
         if structural || opaque_product || inner == none() {
             if structural || opaque_product {
-                if opaque.len() != 0 {
+                if !opaque.is_empty() {
                     opaque.push(JSON_COMMA);
                 }
                 put(inout opaque, in "[");
@@ -72,22 +71,16 @@ fn leaves(
             }
             push(inout values, in path.as_slice());
         } else {
-            if !leaves(
-                inout values,
-                inout opaque,
-                in a,
-                inner,
-                in path.as_slice(),
-                wrapping_add(depth, 1)
-            ) {
+            if !leaves(inout values, inout opaque, in a, inner, inout path, depth +% 1) {
                 return false;
             }
         }
+        path.truncate(base);
     }
     true
 }
 
-fn has_borrow(in a: Ast, in order: ChunkSeq[u32], id: u32) -> bool {
+fn has_borrow(in a: Ast, in order: Slice[u32], id: u32) -> bool {
     for i in 0..order.len() {
         let f = fn_node(in a, order.try_get(i).unwrap_or(none()));
         for k in 0..list_len(in a, f.params) {
@@ -120,7 +113,7 @@ fn strings(inout o: ChunkSeq[u8], in values: Strs) {
     }
 }
 
-fn totals(inout o: ChunkSeq[u8], in cells: ChunkSeq[u8], width: u64, kind: u8) {
+fn totals(inout o: ChunkSeq[u8], in cells: Slice[u8], width: u64, kind: u8) {
     for i in 0..width {
         if i != 0 {
             o.push(JSON_COMMA);
@@ -129,9 +122,9 @@ fn totals(inout o: ChunkSeq[u8], in cells: ChunkSeq[u8], width: u64, kind: u8) {
         let mut n = 0u64;
         while at < cells.len() {
             if cells.try_get(at).unwrap_or(ACCESS_NONE) == kind {
-                n = wrapping_add(n, 1);
+                n = n +% 1;
             }
-            at = wrapping_add(at, width);
+            at = at +% width;
         }
         put_number(inout o, n);
     }
@@ -140,6 +133,7 @@ fn totals(inout o: ChunkSeq[u8], in cells: ChunkSeq[u8], width: u64, kind: u8) {
 fn row(
     inout o: ChunkSeq[u8],
     inout cells: ChunkSeq[u8],
+    inout inferred: ChunkSeq[u8],
     in a: Ast,
     in flow: Flow,
     in paths: Strs,
@@ -160,7 +154,7 @@ fn row(
     put(inout o, in "],\"cells\":[");
     let access = access_of(p.pass, CTX_RECEIVER);
     let mut free = strs_new();
-    let mut inferred = ChunkSeq::new[u8]();
+    inferred.clear();
     for i in 0..count(in paths) {
         let path = get(in paths, i);
         let mut cell = access;
@@ -199,17 +193,26 @@ fn ordered_params(in a: Ast, params: u32, id: u32) -> ChunkSeq[u32] {
         let mut pos = result.len();
         result.push(param);
         while pos != 0 {
-            let prev = result.try_get(wrapping_sub(pos, 1)).unwrap_or(none());
+            let prev = result.try_get(pos -% 1).unwrap_or(none());
             let other = name_text(in a, param_node(in a, prev).name);
             if !bytes_less(in name.as_bytes(), in other.as_bytes()) {
                 break;
             }
             let _ = result.try_set(pos, prev);
-            pos = wrapping_sub(pos, 1);
+            pos = pos -% 1;
         }
         let _ = result.try_set(pos, param);
     }
     result
+}
+
+struct HeatmapScratch {
+    opaque: ChunkSeq[u8],
+    rows: ChunkSeq[u8],
+    cells: ChunkSeq[u8],
+    inferred: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+    notes: ChunkSeq[u8]
 }
 
 pub fn put_type_heatmaps(
@@ -220,7 +223,14 @@ pub fn put_type_heatmaps(
     in flow: Flow
 ) -> bool {
     put(inout o, in "{\"heatmaps\":[");
-    let mut notes = ChunkSeq::new[u8]();
+    let mut work = HeatmapScratch {
+        opaque: ChunkSeq::new[u8](),
+        rows: ChunkSeq::new[u8](),
+        cells: ChunkSeq::new[u8](),
+        inferred: ChunkSeq::new[u8](),
+        path: ChunkSeq::new[u8](),
+        notes: ChunkSeq::new[u8]()
+    };
     let mut n = 0u64;
     let mut total = 0u64;
     let mut rows_seen = 0u64;
@@ -229,19 +239,19 @@ pub fn put_type_heatmaps(
         let name = adt_name(in a, id);
         let is_enum = adt_node(in a, id).is_enum;
         let mut paths = strs_new();
-        let used = has_borrow(in a, in order, id);
+        let used = has_borrow(in a, in order.as_slice(), id);
         let generic = list_len(in a, adt_node(in a, id).generics) != 0;
-        let mut opaque = ChunkSeq::new[u8]();
+        work.opaque.clear();
         if !is_enum
             && !generic
             && used
-            && !leaves(inout paths, inout opaque, in a, id, in "".as_bytes(), 0)
+            && !leaves(inout paths, inout work.opaque, in a, id, inout work.path, 0)
         {
             return false;
         }
         let width = count(in paths);
-        let mut rows = ChunkSeq::new[u8]();
-        let mut cells = ChunkSeq::new[u8]();
+        work.rows.clear();
+        work.cells.clear();
         if width != 0 {
             for j in 0..order.len() {
                 let fid = order.try_get(j).unwrap_or(none());
@@ -249,35 +259,44 @@ pub fn put_type_heatmaps(
                 let params = ordered_params(in a, f.params, id);
                 for k in 0..params.len() {
                     let param = params.try_get(k).unwrap_or(none());
-                    total = wrapping_add(total, width);
-                    rows_seen = wrapping_add(rows_seen, 1);
+                    total = total +% width;
+                    rows_seen = rows_seen +% 1;
                     if total > MAX_CELLS || rows_seen > MAX_ROWS {
                         return false;
                     }
-                    if rows.len() != 0 {
-                        rows.push(JSON_COMMA);
+                    if !work.rows.is_empty() {
+                        work.rows.push(JSON_COMMA);
                     }
-                    if !row(inout rows, inout cells, in a, in flow, in paths, fid, param) {
+                    if !row(
+                        inout work.rows,
+                        inout work.cells,
+                        inout work.inferred,
+                        in a,
+                        in flow,
+                        in paths,
+                        fid,
+                        param
+                    ) {
                         return false;
                     }
                 }
             }
         }
-        if rows.len() == 0 {
-            if notes.len() != 0 {
-                notes.push(JSON_COMMA);
+        if work.rows.is_empty() {
+            if !work.notes.is_empty() {
+                work.notes.push(JSON_COMMA);
             }
-            put(inout notes, in "[");
-            put_json_string(inout notes, in name.as_bytes());
+            put(inout work.notes, in "[");
+            put_json_string(inout work.notes, in name.as_bytes());
             if generic && !is_enum {
-                put(inout notes, in ",\"generic struct needs concrete arguments\"]");
+                put(inout work.notes, in ",\"generic struct needs concrete arguments\"]");
             } else if is_enum {
-                put(inout notes, in ",\"enum variants overlap: no FieldTree heatmap\"]");
+                put(inout work.notes, in ",\"enum variants overlap: no FieldTree heatmap\"]");
             } else {
                 if used && width == 0 {
-                    put(inout notes, in ",\"struct has no fields\"]");
+                    put(inout work.notes, in ",\"struct has no fields\"]");
                 } else {
-                    put(inout notes, in ",\"no documented function borrows or consumes it\"]");
+                    put(inout work.notes, in ",\"no documented function borrows or consumes it\"]");
                 }
             }
             continue;
@@ -285,25 +304,25 @@ pub fn put_type_heatmaps(
         if n != 0 {
             o.push(JSON_COMMA);
         }
-        n = wrapping_add(n, 1);
+        n = n +% 1;
         put(inout o, in "{\"ty\":");
         put_json_string(inout o, in name.as_bytes());
         put(inout o, in ",\"leaves\":[");
         strings(inout o, in paths);
         put(inout o, in "],\"rows\":[");
-        o.extend(in rows.as_slice());
+        o.extend(in work.rows.as_slice());
         put(inout o, in "],\"writers\":[");
-        totals(inout o, in cells, width, ACCESS_WRITE);
+        totals(inout o, in work.cells.as_slice(), width, ACCESS_WRITE);
         put(inout o, in "],\"readers\":[");
-        totals(inout o, in cells, width, ACCESS_READ);
+        totals(inout o, in work.cells.as_slice(), width, ACCESS_READ);
         put(inout o, in "],\"consumers\":[");
-        totals(inout o, in cells, width, ACCESS_CONSUME);
+        totals(inout o, in work.cells.as_slice(), width, ACCESS_CONSUME);
         put(inout o, in "],\"opaque\":[");
-        o.extend(in opaque.as_slice());
+        o.extend(in work.opaque.as_slice());
         put(inout o, in "]}");
     }
     put(inout o, in "],\"unsupported\":[");
-    o.extend(in notes.as_slice());
+    o.extend(in work.notes.as_slice());
     put(inout o, in "]}");
     true
 }

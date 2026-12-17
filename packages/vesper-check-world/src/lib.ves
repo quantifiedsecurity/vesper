@@ -18,6 +18,7 @@
 // of `World::collect`'s world, and the types core typing gives over it with
 // the Rust checker's.
 
+use @vesper/check-data::util::{take_vector, return_vector, WorkVectors, work_vectors};
 use @vesper/ast::{
     AdtNode, ArgNode, AssocBindNode, AssocDeclNode, Ast, BoundNode, ClauseNode, ConfNode,
     EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode,
@@ -229,6 +230,7 @@ copy struct TypeRow {
 }
 
 struct Enc {
+    vectors: WorkVectors,
     verification: bool,
     // Whether the deferred generator shells are being typed in place (the
     // generator probe): their suspension markers encode as `GENERATOR_SUSPEND_WORD`.
@@ -251,10 +253,11 @@ struct Enc {
 
 fn enc_new(verification: bool, probe: bool, generators: bool, glue_bodies: bool) -> Enc {
     Enc {
-        verification: verification,
-        probe: probe,
-        generators: generators,
-        glue_bodies: glue_bodies,
+        vectors: work_vectors(),
+        verification,
+        probe,
+        generators,
+        glue_bodies,
         names: interner_new(),
         type_heads: flat_table_new[u64, u64](),
         type_rows: ChunkSeq::new[TypeRow](),
@@ -262,20 +265,20 @@ fn enc_new(verification: bool, probe: bool, generators: bool, glue_bodies: bool)
     }
 }
 
-fn name_of(inout e: Enc, in s: Str) -> u64 {
+fn name_of(inout e.{names}: Enc, in s: Str) -> u64 {
     widen_u64(e.names.intern(in s).id())
 }
 
-fn ast_name(inout e: Enc, in a: Ast, sym: u32) -> u64 {
+fn ast_name(inout e.{names}: Enc, in a: Ast, sym: u32) -> u64 {
     let t = name_text(in a, sym);
     name_of(inout e, in t.as_str())
 }
 
-fn opt_ast_name(inout e: Enc, in a: Ast, sym: u32) -> u64 {
+fn opt_ast_name(inout e.{names}: Enc, in a: Ast, sym: u32) -> u64 {
     if sym == none() {
         0
     } else {
-        wrapping_add(ast_name(inout e, in a, sym), 1)
+        ast_name(inout e, in a, sym) +% 1
     }
 }
 
@@ -283,7 +286,7 @@ fn push_decimal(inout key: String, v: u64) {
     if v >= DECIMAL {
         push_decimal(inout key, v / DECIMAL);
     }
-    let ok = key.push_char(wrapping_u32(wrapping_add(DIGIT_ZERO, v % DECIMAL)));
+    let ok = key.push_char(wrapping_u32(DIGIT_ZERO +% (v % DECIMAL)));
 }
 
 // The index of the type whose words are `words` (its parts already
@@ -293,22 +296,22 @@ fn push_decimal(inout key: String, v: u64) {
 const TYPE_HASH_BASIS: u64 = 0xcbf29ce484222325;
 const TYPE_HASH_PRIME: u64 = 0x100000001b3;
 
-fn same_type(in pool: ChunkSeq[u64], row: TypeRow, in words: ChunkSeq[u64]) -> bool {
+fn same_type(in pool: Slice[u64], row: TypeRow, in words: Slice[u64]) -> bool {
     if row.len != words.len() {
         return false;
     }
     for i in 0..row.len {
-        if pool.try_get(wrapping_add(row.offset, i)).unwrap_or(0) != words.try_get(i).unwrap_or(0) {
+        if pool.try_get(row.offset +% i).unwrap_or(0) != words.try_get(i).unwrap_or(0) {
             return false;
         }
     }
     true
 }
 
-fn intern_type(inout e: Enc, in words: ChunkSeq[u64]) -> u64 {
+fn intern_type(inout e.{type_heads, type_rows, type_words}: Enc, in words: ChunkSeq[u64]) -> u64 {
     let mut hash = TYPE_HASH_BASIS;
     for i in 0..words.len() {
-        hash = wrapping_mul(hash ^ words.try_get(i).unwrap_or(0), TYPE_HASH_PRIME);
+        hash = (hash ^ words.try_get(i).unwrap_or(0)) *% TYPE_HASH_PRIME;
     }
     let head = e.type_heads.get(hash).unwrap_or(NONE64);
     let mut id = head;
@@ -317,7 +320,7 @@ fn intern_type(inout e: Enc, in words: ChunkSeq[u64]) -> u64 {
             Option::Some(row) => row,
             Option::None => break,
         };
-        if same_type(in e.type_words, row, in words) {
+        if same_type(in e.type_words.as_slice(), row, in words.as_slice()) {
             return id;
         }
         id = row.next;
@@ -329,10 +332,12 @@ fn intern_type(inout e: Enc, in words: ChunkSeq[u64]) -> u64 {
     id
 }
 
-fn infer_type(inout e: Enc) -> u64 {
-    let mut words = ChunkSeq::new[u64]();
+fn infer_type(inout e.{type_heads, type_rows, type_words, vectors.words}: Enc) -> u64 {
+    let mut words = take_vector[u64](inout e.vectors.words);
     words.push(TY_INFER);
-    intern_type(inout e, in words)
+    let words_result = intern_type(inout e, in words);
+    return_vector[u64](inout e.vectors.words, sink words);
+    words_result
 }
 
 // An effect row (`Enc::row`): each instance's arguments before its names.
@@ -348,7 +353,7 @@ fn row(inout e: Enc, in a: Ast, effects: u32, inout words: ChunkSeq[u64]) {
     for i in 0..k {
         let x = effect_node(in a, list_at(in a, n.instances, i));
         let m = list_len(in a, x.args);
-        let mut args = ChunkSeq::new[u64]();
+        let mut args = take_vector[u64](inout e.vectors.words);
         for j in 0..m {
             args.push(ty(inout e, in a, list_at(in a, x.args, j), in off()));
         }
@@ -356,26 +361,33 @@ fn row(inout e: Enc, in a: Ast, effects: u32, inout words: ChunkSeq[u64]) {
         words.push(ast_name(inout e, in a, x.name));
         words.push(m);
         words.extend(in args.as_slice());
+        return_vector[u64](inout e.vectors.words, sink args);
     }
     words.push(opt_ast_name(inout e, in a, n.tail));
 }
 
 // The capability row a normalized region label becomes
 // (`row{$fncap:<key>:<i>:Region|-}`).
-fn capability_row(inout e: Enc, in nm: Norm, index: u32) -> u64 {
+fn capability_row(
+    inout e.{names, type_heads, type_rows, type_words, vectors.words}: Enc,
+    in nm: Norm,
+    index: u32
+) -> u64 {
     let mut label = String::new();
     label.push_str(in "$fncap:");
     label.push_str(in nm.key.as_str());
     let ok = label.push_char(widen_u32(COLON));
     push_decimal(inout label, widen_u64(index));
-    let mut words = ChunkSeq::new[u64]();
+    let mut words = take_vector[u64](inout e.vectors.words);
     words.push(TY_ROW);
     words.push(1);
-    words.push(wrapping_add(name_of(inout e, in label.as_str()), 1));
+    words.push(name_of(inout e, in label.as_str()) +% 1);
     words.push(name_of(inout e, in "Region"));
     words.push(0);
     words.push(0);
-    intern_type(inout e, in words)
+    let words_result = intern_type(inout e, in words);
+    return_vector[u64](inout e.vectors.words, sink words);
+    words_result
 }
 
 fn off() -> Norm {
@@ -389,7 +401,7 @@ fn ty(inout e: Enc, in a: Ast, t: u32, in nm: Norm) -> u64 {
         return infer_type(inout e);
     }
     let n = type_at(in a, t);
-    let mut words = ChunkSeq::new[u64]();
+    let mut words = take_vector[u64](inout e.vectors.words);
     if n.kind == T_NAMED {
         let count = list_len(in a, n.b);
         let at = if !nm.active {
@@ -401,7 +413,7 @@ fn ty(inout e: Enc, in a: Ast, t: u32, in nm: Norm) -> u64 {
         } else {
             count
         };
-        let mut args = ChunkSeq::new[u64]();
+        let mut args = take_vector[u64](inout e.vectors.words);
         for i in 0..count {
             let arg = list_at(in a, n.b, i);
             let idx = if i == at {
@@ -419,31 +431,29 @@ fn ty(inout e: Enc, in a: Ast, t: u32, in nm: Norm) -> u64 {
         words.push(ast_name(inout e, in a, n.a));
         words.push(count);
         words.extend(in args.as_slice());
+        return_vector[u64](inout e.vectors.words, sink args);
     } else if n.kind == T_TUPLE {
         let count = list_len(in a, n.a);
-        let mut args = ChunkSeq::new[u64]();
+        let mut args = take_vector[u64](inout e.vectors.words);
         for i in 0..count {
             args.push(ty(inout e, in a, list_at(in a, n.a, i), in nm));
         }
         words.push(TY_TUPLE);
         words.push(count);
         words.extend(in args.as_slice());
+        return_vector[u64](inout e.vectors.words, sink args);
     } else if n.kind == T_FN {
         let pairs = list_len(in a, n.a) / 2;
-        let mut ps = ChunkSeq::new[u64]();
+        let mut ps = take_vector[u64](inout e.vectors.words);
         for i in 0..pairs {
-            ps.push(widen_u64(list_at(in a, n.a, wrapping_mul(i, 2))));
-            ps.push(ty(
-                inout e,
-                in a,
-                list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1)),
-                in nm
-            ));
+            ps.push(widen_u64(list_at(in a, n.a, i *% 2)));
+            ps.push(ty(inout e, in a, list_at(in a, n.a, (i *% 2) +% 1), in nm));
         }
         let r = ty(inout e, in a, n.b, in nm);
         words.push(TY_FN);
         words.push(pairs);
         words.extend(in ps.as_slice());
+        return_vector[u64](inout e.vectors.words, sink ps);
         words.push(r);
         row(inout e, in a, n.c, inout words);
         words.push(widen_u64(n.d));
@@ -453,7 +463,9 @@ fn ty(inout e: Enc, in a: Ast, t: u32, in nm: Norm) -> u64 {
     } else {
         words.push(TY_INFER);
     }
-    intern_type(inout e, in words)
+    let words_result = intern_type(inout e, in words);
+    return_vector[u64](inout e.vectors.words, sink words);
+    words_result
 }
 
 // ---------------------------------------------------------------- nodes
@@ -582,7 +594,7 @@ fn clause_node(in a: Ast, i: u32) -> ClauseNode {
 
 // ---------------------------------------------------------------- the world section
 
-fn generics(inout e: Enc, in a: Ast, list: u32, inout r#out: ChunkSeq[u64]) {
+fn generics(inout e.{names}: Enc, in a: Ast, list: u32, inout r#out: ChunkSeq[u64]) {
     for i in 0..list_len(in a, list) {
         let g = generic_node(in a, list_at(in a, list, i));
         r#out.push(ast_name(inout e, in a, g.name));
@@ -607,11 +619,11 @@ fn adt_words(inout e: Enc, in a: Ast, x: u32, shift: u32, inout r#out: ChunkSeq[
     generics(inout e, in a, n.generics, inout r#out);
     r#out.push(flag(n.is_enum));
     if n.tiled {
-        r#out.push(wrapping_add(widen_u64(n.tile_width), 1));
+        r#out.push(widen_u64(n.tile_width) +% 1);
     } else {
         r#out.push(0);
     }
-    r#out.push(flag(wrapping_add(n.start, shift) == 0 && wrapping_add(n.end, shift) == 0));
+    r#out.push(flag((n.start +% shift) == 0 && (n.end +% shift) == 0));
     let vn = list_len(in a, n.variants);
     r#out.push(vn);
     for i in 0..vn {
@@ -627,14 +639,17 @@ fn adt_words(inout e: Enc, in a: Ast, x: u32, shift: u32, inout r#out: ChunkSeq[
             if f.modality == NO_MODALITY {
                 r#out.push(0);
             } else {
-                r#out.push(wrapping_add(widen_u64(f.modality), 1));
+                r#out.push(widen_u64(f.modality) +% 1);
             }
         }
     }
 }
 
 // The hand-built `Box[T]` (`fip::box_adt`).
-fn box_words(inout e: Enc, inout r#out: ChunkSeq[u64]) {
+fn box_words(
+    inout e.{names, type_heads, type_rows, type_words, vectors.words}: Enc,
+    inout r#out: ChunkSeq[u64]
+) {
     r#out.push(MODE_AFFINE);
     r#out.push(1);
     r#out.push(name_of(inout e, in "T"));
@@ -648,11 +663,12 @@ fn box_words(inout e: Enc, inout r#out: ChunkSeq[u64]) {
     r#out.push(0);
     r#out.push(1);
     r#out.push(name_of(inout e, in "0"));
-    let mut words = ChunkSeq::new[u64]();
+    let mut words = take_vector[u64](inout e.vectors.words);
     words.push(TY_NAMED);
     words.push(name_of(inout e, in "T"));
     words.push(0);
     r#out.push(intern_type(inout e, in words));
+    return_vector[u64](inout e.vectors.words, sink words);
     r#out.push(0);
 }
 
@@ -756,8 +772,8 @@ fn param_words(
         r#out.push(ty(inout e, in a, p.ty, in nm));
     }
     r#out.push(list_len(in a, p.projections));
-    r#out.push(widen_u64(wrapping_add(p.start, shift)));
-    r#out.push(widen_u64(wrapping_add(p.end, shift)));
+    r#out.push(widen_u64(p.start +% shift));
+    r#out.push(widen_u64(p.end +% shift));
 }
 
 // One function of the table: name, generics (an `impl` block's first),
@@ -779,7 +795,7 @@ fn fn_words(
     let mut self_ty = none();
     if x.imp != none() {
         let b = impl_node(in a, x.imp);
-        count = wrapping_add(count, list_len(in a, b.generics));
+        count = count +% list_len(in a, b.generics);
         self_ty = b.ty;
     }
     r#out.push(count);
@@ -862,12 +878,12 @@ fn effect_words(
     inout e: Enc,
     in a: Ast,
     x: u32,
-    in key: String,
+    in key: Str,
     shift: u32,
     inout r#out: ChunkSeq[u64]
 ) {
     let n = effect_decl_node(in a, x);
-    r#out.push(name_of(inout e, in key.as_str()));
+    r#out.push(name_of(inout e, in key));
     r#out.push(list_len(in a, n.generics));
     generics(inout e, in a, n.generics, inout r#out);
     let k = list_len(in a, n.ops);
@@ -875,7 +891,7 @@ fn effect_words(
     for i in 0..k {
         let op = fn_node(in a, list_at(in a, n.ops, i));
         let mut full = String::new();
-        full.push_str(in key.as_str());
+        full.push_str(in key);
         full.push_str(in "::");
         full.push_str(in name_text(in a, op.name).as_str());
         r#out.push(name_of(inout e, in full.as_str()));
@@ -923,17 +939,14 @@ fn effect_entry(inout e: Enc, in s: Srcs, x: Entry, in key: String, inout r#out:
 
 // ---------------------------------------------------------------- bodies
 
-fn bytes_at(in t: String, i: u64) -> u8 {
-    match t.as_bytes().try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+fn bytes_at(in t: Str, i: u64) -> u8 {
+    t.as_bytes().try_get(i).unwrap_or(0)
 }
 
 // A name and its constructor reading (`name_words`): the full name, the
 // qualifier + 1 (0 unqualified, NONE for a path of three or more), the
 // last segment.
-fn name_words(inout e: Enc, in a: Ast, sym: u32, inout r#out: ChunkSeq[u64]) {
+fn name_words(inout e.{names}: Enc, in a: Ast, sym: u32, inout r#out: ChunkSeq[u64]) {
     let t = name_text(in a, sym);
     r#out.push(name_of(inout e, in t.as_str()));
     let n = t.len();
@@ -941,28 +954,28 @@ fn name_words(inout e: Enc, in a: Ast, sym: u32, inout r#out: ChunkSeq[u64]) {
     let mut last: u64 = NONE64;
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= n {
+        if (i +% 1) >= n {
             break;
         }
-        if bytes_at(in t, i) == COLON && bytes_at(in t, wrapping_add(i, 1)) == COLON {
-            seps = wrapping_add(seps, 1);
+        if bytes_at(in t, i) == COLON && bytes_at(in t, i +% 1) == COLON {
+            seps = seps +% 1;
             last = i;
-            i = wrapping_add(i, 2);
+            i = i +% 2;
         } else {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
     }
     if seps > 1 {
         r#out.push(NONE64);
     } else if seps == 1 {
-        r#out.push(wrapping_add(name_of(inout e, in t[0..last]), 1));
+        r#out.push(name_of(inout e, in t[0..last]) +% 1);
     } else {
         r#out.push(0);
     }
     if seps == 0 {
         r#out.push(name_of(inout e, in t.as_str()));
     } else {
-        r#out.push(name_of(inout e, in t[wrapping_add(last, 2)..n]));
+        r#out.push(name_of(inout e, in t[(last +% 2)..n]));
     }
 }
 
@@ -984,8 +997,8 @@ fn wide_words(l: Lit, inout r#out: ChunkSeq[u64]) {
 
 fn pattern(inout e: Enc, in a: Ast, p: u32, shift: u32, inout r#out: ChunkSeq[u64]) {
     let n = pat_at(in a, p);
-    let s = widen_u64(wrapping_add(n.start, shift));
-    let t = widen_u64(wrapping_add(n.end, shift));
+    let s = widen_u64(n.start +% shift);
+    let t = widen_u64(n.end +% shift);
     if n.kind == AP_WILD {
         r#out.push(P_WILD);
         r#out.push(s);
@@ -1055,14 +1068,8 @@ fn pattern(inout e: Enc, in a: Ast, p: u32, shift: u32, inout r#out: ChunkSeq[u6
         let k = list_len(in a, n.b) / 2;
         r#out.push(k);
         for i in 0..k {
-            r#out.push(ast_name(inout e, in a, list_at(in a, n.b, wrapping_mul(i, 2))));
-            pattern(
-                inout e,
-                in a,
-                list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1)),
-                shift,
-                inout r#out
-            );
+            r#out.push(ast_name(inout e, in a, list_at(in a, n.b, i *% 2)));
+            pattern(inout e, in a, list_at(in a, n.b, (i *% 2) +% 1), shift, inout r#out);
         }
     }
 }
@@ -1247,8 +1254,8 @@ fn head(r#out: u64, s: u64, t: u64, inout o: ChunkSeq[u64]) {
 // An expression in pre-order (`encode_expr`): kind, start, end, payload.
 fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: ChunkSeq[u64]) {
     let n = expr_at(in a, x);
-    let s = widen_u64(wrapping_add(n.start, shift));
-    let t = widen_u64(wrapping_add(n.end, shift));
+    let s = widen_u64(n.start +% shift);
+    let t = widen_u64(n.end +% shift);
     if n.kind == X_LITERAL {
         let l = lit_at(in a, n.a);
         if l.kind == L_INT && fits(l) {
@@ -1286,15 +1293,8 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: Chu
         let k = list_len(in a, n.b) / 2;
         r#out.push(k);
         for i in 0..k {
-            r#out.push(ast_name(inout e, in a, list_at(in a, n.b, wrapping_mul(i, 2))));
-            expr(
-                inout e,
-                in a,
-                list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1)),
-                shift,
-                fip,
-                inout r#out
-            );
+            r#out.push(ast_name(inout e, in a, list_at(in a, n.b, i *% 2)));
+            expr(inout e, in a, list_at(in a, n.b, (i *% 2) +% 1), shift, fip, inout r#out);
         }
     } else if n.kind == X_BLOCK {
         let k = list_len(in a, n.a);
@@ -1449,15 +1449,8 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: Chu
             }
         );
         for i in 0..k {
-            pattern(inout e, in a, list_at(in a, n.b, wrapping_mul(i, 2)), shift, inout r#out);
-            expr(
-                inout e,
-                in a,
-                list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1)),
-                shift,
-                fip,
-                inout r#out
-            );
+            pattern(inout e, in a, list_at(in a, n.b, i *% 2), shift, inout r#out);
+            expr(inout e, in a, list_at(in a, n.b, (i *% 2) +% 1), shift, fip, inout r#out);
         }
     } else if n.kind == X_CLOSURE {
         closure(inout e, in a, n, s, t, shift, fip, inout r#out);
@@ -1500,14 +1493,14 @@ fn closure(
         r#out.push(ast_name(inout e, in a, p.name));
         r#out.push(ty(inout e, in a, p.ty, in off()));
         r#out.push(list_len(in a, p.projections));
-        r#out.push(widen_u64(wrapping_add(p.start, shift)));
-        r#out.push(widen_u64(wrapping_add(p.end, shift)));
+        r#out.push(widen_u64(p.start +% shift));
+        r#out.push(widen_u64(p.end +% shift));
     }
     let mode = n.b & CLOSURE_MODE_MASK;
     if mode == NO_MODE {
         r#out.push(0);
     } else {
-        r#out.push(wrapping_add(widen_u64(mode), 1));
+        r#out.push(widen_u64(mode) +% 1);
     }
     r#out.push(ty(inout e, in a, n.c, in off()));
     if n.d == none() {
@@ -1530,7 +1523,7 @@ fn closure(
         r#out.push(opt_ast_name(inout e, in a, effs.tail));
     }
     r#out.push(widen_u64(n.b >> CLOSURE_INFER_SHIFT));
-    let free = closure_free(in a, n.a, n.e);
+    let free = closure_free(in a, n.a, n.e, inout e.vectors.ids);
     r#out.push(free.len());
     for i in 0..free.len() {
         r#out.push(ast_name(inout e, in a, word32(in free, i)));
@@ -1568,12 +1561,9 @@ fn fn_span(in s: Srcs, x: Entry) -> (u64, u64) {
         // `Rewriter::append_generated`) is named by the unique span of its
         // body, widened by one so that it is not empty.
         let body = expr_at(in s.module, n.body);
-        return (
-            widen_u64(wrapping_add(body.start, sh)),
-            widen_u64(wrapping_add(wrapping_add(body.end, sh), 1))
-        );
+        return (widen_u64(body.start +% sh), widen_u64((body.end +% sh) +% 1));
     }
-    (widen_u64(wrapping_add(n.start, sh)), widen_u64(wrapping_add(n.end, sh)))
+    (widen_u64(n.start +% sh), widen_u64(n.end +% sh))
 }
 
 fn body_words(
@@ -1613,7 +1603,7 @@ fn body_entry(inout e: Enc, in s: Srcs, x: Entry, fip: bool, inout r#out: ChunkS
 // Whether `key` names the `next` of a lowered generator's frame, which holds the
 // generator's body (the constructor and the stream conformances keep its span
 // too, but nothing of the program is in them).
-fn generator_step(in key: String) -> bool {
+fn generator_step(in key: Str) -> bool {
     let bytes = key.as_bytes();
     has_name_prefix(in bytes, in GENERATOR_FRAME_PREFIX)
         && has_name_suffix(in bytes, in GENERATOR_STEP_SUFFIX)
@@ -1624,9 +1614,9 @@ fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
     if name.len() < tail.len() {
         return false;
     }
-    let from = wrapping_sub(name.len(), tail.len());
+    let from = name.len() -% tail.len();
     for i in 0..tail.len() {
-        if name.try_get(wrapping_add(from, i)).unwrap_or(0) != tail.try_get(i).unwrap_or(0) {
+        if name.try_get(from +% i).unwrap_or(0) != tail.try_get(i).unwrap_or(0) {
             return false;
         }
     }
@@ -1643,14 +1633,16 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
     let w = checked_collected_of(in module);
     let functions = sorted_keys(in w.c.functions);
     let mut starts = ChunkSeq::new[u64]();
+    starts.resize(functions.len(), 0);
     let mut ends = ChunkSeq::new[u64]();
+    ends.resize(functions.len(), 0);
     let mut stepped = false;
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         let x = entry_at(in w.c.functions, id);
         let (s, t) = fn_span(in w.s, x);
-        starts.push(s);
-        ends.push(t);
+        let _ = starts.try_set(i, s);
+        let _ = ends.try_set(i, t);
         if generator_step(in key_text(in w.c.functions, id)) {
             stepped = true;
         }
@@ -1658,12 +1650,12 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
     if !stepped {
         return false;
     }
-    let mut glue = ChunkSeq::new[u32]();
+
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         let x = entry_at(in w.c.functions, id);
-        let s = u64_of(in starts, i);
-        let t = u64_of(in ends, i);
+        let s = u64_of(in starts.as_slice(), i);
+        let t = u64_of(in ends.as_slice(), i);
         if x.src != SRC_MODULE || s == NONE64 || s >= t {
             continue;
         }
@@ -1671,18 +1663,18 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
             continue;
         }
         for j in 0..functions.len() {
-            if j != i && u64_of(in starts, j) == s && u64_of(in ends, j) == t {
-                glue.push(x.node);
+            if j != i
+                && u64_of(in starts.as_slice(), j) == s
+                && u64_of(in ends.as_slice(), j) == t
+            {
+                let mut n = fn_node(in module, x.node);
+                n.body = none();
+                let _ = module.fns.set(idx_from_raw[FnNode](x.node), n);
                 break;
             }
         }
     }
-    for k in 0..glue.len() {
-        let node = word32(in glue, k);
-        let mut n = fn_node(in module, node);
-        n.body = none();
-        let ok = module.fns.set(idx_from_raw[FnNode](node), n);
-    }
+
     true
 }
 
@@ -1693,8 +1685,8 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     let functions = sorted_keys(in w.c.functions);
     let active = region_active(in w.c, in w.s);
     r#out.push(functions.len());
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
+    let mut starts = take_vector[u64](inout e.vectors.words);
+    let mut ends = take_vector[u64](inout e.vectors.words);
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         let x = entry_at(in w.c.functions, id);
@@ -1716,16 +1708,19 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     for i in 0..methods.len() {
         r#out.push(ast_name(inout e, in w.s.module, word32(in methods, i)));
     }
-    let mut checked = ChunkSeq::new[u64]();
+    let mut checked = take_vector[u64](inout e.vectors.words);
     for i in 0..functions.len() {
-        let s = u64_of(in starts, i);
-        let t = u64_of(in ends, i);
+        let s = u64_of(in starts.as_slice(), i);
+        let t = u64_of(in ends.as_slice(), i);
         if s == NONE64 || s >= t {
             continue;
         }
         let mut shared = false;
         for j in 0..functions.len() {
-            if j != i && u64_of(in starts, j) == s && u64_of(in ends, j) == t {
+            if j != i
+                && u64_of(in starts.as_slice(), j) == s
+                && u64_of(in ends.as_slice(), j) == t
+            {
                 shared = true;
                 break;
             }
@@ -1741,14 +1736,17 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     r#out.push(checked.len());
     let fip = fip_active(in w);
     for k in 0..checked.len() {
-        let i = u64_of(in checked, k);
+        let i = u64_of(in checked.as_slice(), k);
         let id = word32(in functions, i);
         let key = key_text(in w.c.functions, id);
         r#out.push(name_of(inout e, in key.as_str()));
-        r#out.push(u64_of(in starts, i));
-        r#out.push(u64_of(in ends, i));
+        r#out.push(u64_of(in starts.as_slice(), i));
+        r#out.push(u64_of(in ends.as_slice(), i));
         body_entry(inout e, in w.s, entry_at(in w.c.functions, id), fip, inout r#out);
     }
+    return_vector[u64](inout e.vectors.words, sink starts);
+    return_vector[u64](inout e.vectors.words, sink ends);
+    return_vector[u64](inout e.vectors.words, sink checked);
 }
 
 // Every method name a trait of the module declares, once each, in byte
@@ -1786,12 +1784,12 @@ fn trait_method_symbols(in a: Ast) -> ChunkSeq[u32] {
                 if at == 0 {
                     break;
                 }
-                let prev = word32(in names, wrapping_sub(at, 1));
+                let prev = word32(in names, at -% 1);
                 if !symbol_before(in a, sym, prev) {
                     break;
                 }
                 let ok = names.try_set(at, prev);
-                at = wrapping_sub(at, 1);
+                at = at -% 1;
             }
             let ok = names.try_set(at, sym);
         }
@@ -1820,26 +1818,38 @@ fn symbol_before(in a: Ast, x: u32, y: u32) -> bool {
     bx.len() < by.len()
 }
 
-fn u64_of(in s: ChunkSeq[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+fn u64_of(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
 }
 
-// `Enc::finish`: the names, the types, the world section, then the tail.
-fn finish(in e: Enc, in world: ChunkSeq[u64], in tail: ChunkSeq[u64], inout r#out: ChunkSeq[u64]) {
+// Names and type IDs are known only after writing all sections. Reuse an
+// encoder buffer for the header, then move the payload back once to insert it.
+fn finish(
+    inout e.{vectors.words, names, type_rows, type_words}: Enc,
+    start: u64,
+    inout r#out: ChunkSeq[u64]
+) {
+    let mut header = take_vector[u64](inout e.vectors.words);
     let count = e.names.len();
-    r#out.push(count);
+    header.push(count);
     for i in 0..count {
         let mut t = String::new();
         let ok = e.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout t);
-        put_text_words(inout r#out, in t.as_bytes());
+        put_text_words(inout header, in t.as_bytes());
     }
-    r#out.push(e.type_rows.len());
-    r#out.extend(in e.type_words.as_slice());
-    r#out.extend(in world.as_slice());
-    r#out.extend(in tail.as_slice());
+    header.push(e.type_rows.len());
+    header.extend(in e.type_words.as_slice());
+    let mut at = r#out.len();
+    r#out.resize(at +% header.len(), 0);
+    while at > start {
+        at = at -% 1;
+        let value = u64_of(in r#out.as_slice(), at);
+        let _ = r#out.try_set(at +% header.len(), value);
+    }
+    for j in 0..header.len() {
+        let _ = r#out.try_set(start +% j, u64_of(in header.as_slice(), j));
+    }
+    return_vector[u64](inout e.vectors.words, sink header);
 }
 
 // The core typing input of `source` as words, after a 1; or a 0 when the
@@ -1924,11 +1934,11 @@ fn typing_words_of(
     r#out.push(1);
     let w = checked_collected_of(in module);
     let mut e = enc_new(verification, probe, generators, glue_bodies);
-    let mut world = ChunkSeq::new[u64]();
-    world_section(inout e, in w, inout world);
-    let mut tail = ChunkSeq::new[u64]();
-    tail_section(inout e, in w, inout tail);
-    finish(in e, in world, in tail, inout r#out);
+    let start = r#out.len();
+    world_section(inout e, in w, inout r#out);
+    tail_section(inout e, in w, inout r#out);
+    finish(inout e, start, inout r#out);
+
     r#out
 }
 
@@ -1941,7 +1951,7 @@ fn declaration_span(inout words: ChunkSeq[u64], start: u32, end: u32) {
     words.push(widen_u64(end));
 }
 
-fn declaration_generics(inout e: Enc, in a: Ast, list: u32, inout words: ChunkSeq[u64]) {
+fn declaration_generics(inout e.{names}: Enc, in a: Ast, list: u32, inout words: ChunkSeq[u64]) {
     words.push(list_len(in a, list));
     generics(inout e, in a, list, inout words);
 }
@@ -1987,19 +1997,24 @@ fn declaration_signatures(inout e: Enc, in a: Ast, sigs: u32, inout words: Chunk
             declaration_span(inout words, p.start, p.end);
         }
         words.push(ty(inout e, in a, f.result, in off()));
-        let mut effects = ChunkSeq::new[u64]();
+        let mut effects = take_vector[u64](inout e.vectors.words);
         effects.push(TY_ROW);
         row(inout e, in a, f.effects, inout effects);
         words.push(intern_type(inout e, in effects));
+        return_vector[u64](inout e.vectors.words, sink effects);
     }
 }
 
 // Pact reads base-world generic scopes when resolving the owner of a bound.
 // Only the supplied module can declare a bound. Collect's lookup still decides
 // the surviving function and its qualified name, including inherent methods.
-fn declaration_functions(inout e: Enc, in w: Collected, inout words: ChunkSeq[u64]) {
+fn declaration_functions(
+    inout e.{names, vectors.ids}: Enc,
+    in w: Collected,
+    inout words: ChunkSeq[u64]
+) {
     let functions = sorted_keys(in w.c.functions);
-    let mut locals = ChunkSeq::new[u32]();
+    let mut locals = take_vector[u32](inout e.vectors.ids);
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         if entry_at(in w.c.functions, id).src == SRC_MODULE {
@@ -2017,18 +2032,16 @@ fn declaration_functions(inout e: Enc, in w: Collected, inout words: ChunkSeq[u6
         } else {
             impl_node(in w.s.module, x.imp).generics
         };
-        words.push(wrapping_add(
-            list_len(in w.s.module, receiver),
-            list_len(in w.s.module, f.generics)
-        ));
+        words.push(list_len(in w.s.module, receiver) +% list_len(in w.s.module, f.generics));
         generics(inout e, in w.s.module, receiver, inout words);
         generics(inout e, in w.s.module, f.generics, inout words);
     }
+    return_vector[u32](inout e.vectors.ids, sink locals);
 }
 
 fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Option[Unit] {
-    let mut traits = ChunkSeq::new[u32]();
-    let mut conformances = ChunkSeq::new[u32]();
+    let mut traits = take_vector[u32](inout e.vectors.ids);
+    let mut conformances = take_vector[u32](inout e.vectors.ids);
     let mut typed = ChunkSeq::new[ItemNode]();
     for id in a.m_items.as_slice() {
         let item = a.items.get(idx_from_raw[ItemNode](id))?;
@@ -2059,6 +2072,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
         }
         declaration_signatures(inout e, in a, t.methods, inout words);
     }
+    return_vector[u32](inout e.vectors.ids, sink traits);
     words.push(conformances.len());
     for id in conformances {
         let c = a.confs.get(idx_from_raw[ConfNode](id))?;
@@ -2089,6 +2103,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
         declaration_signatures(inout e, in a, c.methods, inout words);
         declaration_span(inout words, c.start, c.end);
     }
+    return_vector[u32](inout e.vectors.ids, sink conformances);
     words.push(a.m_model_uses.len());
     for id in a.m_model_uses.as_slice() {
         let u = a.model_uses.get(idx_from_raw[ModelUseNode](id))?;
@@ -2110,7 +2125,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
             let d = adt_node(in a, item.node);
             words.push(ast_name(inout e, in a, d.name));
             declaration_span(inout words, d.start, d.end);
-            let mut fields = ChunkSeq::new[u64]();
+            let mut fields = take_vector[u64](inout e.vectors.words);
             for i in 0..list_len(in a, d.variants) {
                 let v = variant_node(in a, list_at(in a, d.variants, i));
                 for j in 0..list_len(in a, v.fields) {
@@ -2120,6 +2135,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
             }
             words.push(fields.len());
             words.extend(in fields.as_slice());
+            return_vector[u64](inout e.vectors.words, sink fields);
         } else {
             let d = effect_decl_node(in a, item.node);
             words.push(ast_name(inout e, in a, d.name));
@@ -2137,14 +2153,13 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
 pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
     let mut e = enc_new(false, false, false, false);
-    let mut world = ChunkSeq::new[u64]();
-    world_section(inout e, in w, inout world);
-    let mut declarations = ChunkSeq::new[u64]();
-    declarations.push(name_of(inout e, in identity));
-    declaration_functions(inout e, in w, inout declarations);
-    declaration_tail(inout e, in module, inout declarations)?;
     let mut r#out = ChunkSeq::new[u64]();
-    finish(in e, in world, in declarations, inout r#out);
+    world_section(inout e, in w, inout r#out);
+    r#out.push(name_of(inout e, in identity));
+    declaration_functions(inout e, in w, inout r#out);
+    declaration_tail(inout e, in module, inout r#out)?;
+    finish(inout e, 0, inout r#out);
+
     Option::Some(r#out)
 }
 
@@ -2160,13 +2175,18 @@ const NO_FINGERPRINT: Str = "";
 
 // One effect's generics as the session metadata lists them: the count, then
 // each generic.
-fn effect_generics_words(inout e: Enc, in a: Ast, node: u32, inout r#out: ChunkSeq[u64]) {
+fn effect_generics_words(inout e.{names}: Enc, in a: Ast, node: u32, inout r#out: ChunkSeq[u64]) {
     let generics_list = effect_decl_node(in a, node).generics;
     r#out.push(list_len(in a, generics_list));
     generics(inout e, in a, generics_list, inout r#out);
 }
 
-fn entry_effect_generics_words(inout e: Enc, in s: Srcs, x: Entry, inout r#out: ChunkSeq[u64]) {
+fn entry_effect_generics_words(
+    inout e.{names}: Enc,
+    in s: Srcs,
+    x: Entry,
+    inout r#out: ChunkSeq[u64]
+) {
     if x.src == SRC_BASE {
         effect_generics_words(inout e, in s.base, x.node, inout r#out);
     } else if x.src == SRC_MODULE {
@@ -2191,7 +2211,7 @@ fn entry_effect_generics_words(inout e: Enc, in s: Srcs, x: Entry, inout r#out: 
 // `encode_session_meta`: the package, the limits, the prelude's ADTs and the
 // effects (the prelude's, then the module's own), after the declarations.
 fn session_meta_words(
-    inout e: Enc,
+    inout e.{names, vectors.ids}: Enc,
     in w: Collected,
     in prelude: Collected,
     inout r#out: ChunkSeq[u64]
@@ -2209,7 +2229,7 @@ fn session_meta_words(
         r#out.push(name_of(inout e, in key.as_str()));
     }
     let prelude_effects = sorted_keys(in prelude.c.effects);
-    let mut local_effects = ChunkSeq::new[u32]();
+    let mut local_effects = take_vector[u32](inout e.vectors.ids);
     let own = sorted_keys(in w.c.effects);
     for i in 0..own.len() {
         let id = word32(in own, i);
@@ -2217,7 +2237,7 @@ fn session_meta_words(
             local_effects.push(id);
         }
     }
-    r#out.push(wrapping_add(prelude_effects.len(), local_effects.len()));
+    r#out.push(prelude_effects.len() +% local_effects.len());
     for i in 0..prelude_effects.len() {
         let id = word32(in prelude_effects, i);
         r#out.push(0);
@@ -2237,6 +2257,7 @@ fn session_meta_words(
         r#out.push(name_of(inout e, in key.as_str()));
         entry_effect_generics_words(inout e, in w.s, entry_at(in w.c.effects, id), inout r#out);
     }
+    return_vector[u32](inout e.vectors.ids, sink local_effects);
 }
 
 // The input of a Pact session over `module` (`pact_words::session_input`):
@@ -2246,15 +2267,14 @@ pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
     let prelude = collected_of(in lower_source(in "").ast);
     let mut e = enc_new(false, false, false, false);
-    let mut world = ChunkSeq::new[u64]();
-    world_section(inout e, in w, inout world);
-    let mut declarations = ChunkSeq::new[u64]();
-    declarations.push(name_of(inout e, in STANDALONE_PACT_IDENTITY));
-    declaration_functions(inout e, in w, inout declarations);
-    declaration_tail(inout e, in module, inout declarations)?;
-    session_meta_words(inout e, in w, in prelude, inout declarations);
     let mut r#out = ChunkSeq::new[u64]();
-    finish(in e, in world, in declarations, inout r#out);
+    world_section(inout e, in w, inout r#out);
+    r#out.push(name_of(inout e, in STANDALONE_PACT_IDENTITY));
+    declaration_functions(inout e, in w, inout r#out);
+    declaration_tail(inout e, in module, inout r#out)?;
+    session_meta_words(inout e, in w, in prelude, inout r#out);
+    finish(inout e, 0, inout r#out);
+
     Option::Some(r#out)
 }
 

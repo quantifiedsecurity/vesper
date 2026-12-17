@@ -1,0 +1,85 @@
+"""Build and execute each documented region program with both self-hosted stages."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_INPUT = "docs/maintenance/region-sequence-wasm.md"
+_EXPECTED = {
+    "align": 16,
+    "big": 32,
+    "helper": 32,
+    "interleaved": 84,
+    "many": 4351,
+    "mixed": 135,
+    "pair": 52,
+    "physical": 27,
+    "probe": 32,
+    "records": 1048576,
+    "recursive": 48,
+    "rollback": 31,
+    "slice": 50,
+    "unit": 1,
+    "zoverflow": 1,
+}
+_WIDE = ["--env", "VESPER_STAGE2_HEAP_PAGES=262144"]
+_RESERVATION = ["-O", "memory-reservation=17179869184"]
+_LIMIT = ["-W", "max-memory-size=134217728"]
+_NARROW = ["-W", "memory64=n"]
+_WIDTH_ERROR = "memory64 must be enabled for 64-bit memories"
+_STAGES = ["a", "b"]
+
+def _invoke(ctx, runtime, work, name, path, wide):
+    flags = _LIMIT if name == "physical" else []
+    invoke = flags + ["--invoke", "main()", path]
+    result = capture(ctx, runtime, ["run"] + invoke, work).strip()
+    if result != str(_EXPECTED[name]):
+        fail("%s returned %s, expected %s" % (path, result, _EXPECTED[name]))
+    probe = command(ctx, runtime, ["run"] + _NARROW + invoke, work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if wide:
+        if probe.status.success or _WIDTH_ERROR not in probe.stderr:
+            fail("missing memory64 validation for %s: %s" % (path, probe.stderr))
+    elif not probe.status.success or probe.stdout.strip() != result:
+        fail("wasm32 control failed for %s: %s" % (path, probe.stderr))
+    ctx.std.io.stdout.write("%s returned %s\n" % (path, result))
+
+def _matrix(ctx):
+    args = ctx.args.tool_args
+    if len(args) != len(_STAGES):
+        fail("pass stage2_a.wasm and stage2_b.wasm")
+    root = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "region-matrix-")
+    runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    fs = ctx.std.fs
+    doc = fs.read_to_string(root + "/" + _INPUT)
+    manifest = doc.split("```toml\n")[1].split("```")[0]
+    fixtures = {}
+    for section in doc.split("\n### ")[1:]:
+        name = section.split("\n")[0]
+        if name in fixtures or name not in _EXPECTED:
+            fail("duplicate or unregistered example " + name)
+        fixtures[name] = section.split("```vesper\n")[1].split("```")[0]
+    for index, stage in enumerate(_STAGES):
+        check(ctx, runtime, ["compile"] + _RESERVATION + [root_path(root, args[index]), "-o", stage + ".cwasm"], work)
+    run = ["run"] + _RESERVATION + ["--allow-precompiled", "--dir", work + "::/out", "--dir", root + "::/repo"]
+    for name in _EXPECTED:
+        fs.create_dir_all(work + "/" + name + "/src")
+        fs.write(work + "/" + name + "/src/lib.ves", fixtures[name])
+        fs.write(work + "/" + name + "/Loom.toml", manifest.replace("<name>", "tip" if name == "probe" else name))
+        for wide in [False, True]:
+            outputs = []
+            for stage in _STAGES:
+                path = "%s-%s-%s.wasm" % (name, stage, "64" if wide else "32")
+                outputs.append(path)
+                check(ctx, runtime, run + (_WIDE if wide else []) + [stage + ".cwasm", "/out/" + name, "/out/" + path], work)
+                if fs.exists(work + "/" + path + ".err.txt"):
+                    fail(fs.read_to_string(work + "/" + path + ".err.txt"))
+                _invoke(ctx, runtime, work, name, path, wide)
+            check(ctx, "cmp", outputs, work)
+    return 0
+
+test_region_sequence = task(
+    kind = "test-region-sequence",
+    group = ["ci"],
+    summary = "Execute the documented region sequence programs under wasm32 and memory64",
+    implementation = _matrix,
+    args = {"tool_args": args.trailing_var_args(description = "Stage A and B compiler components")},
+)

@@ -13,7 +13,7 @@
 // `display` (vesper-core's `Display`).
 
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{inc, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{inc, return_vector, take_vector, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{Types, display, types_new, TyKind};
 use @vesper-std/bytes::ascii::{
@@ -23,7 +23,7 @@ use @vesper-std/bytes::ascii::{
 };
 use self::iface::{ABI_V3, ABI_V4, NONE32};
 use self::attributes::{export_attributes};
-use self::text::{CASE_BIT, WORD_BYTES, WORD_ROUND_UP, copy_of, nl, put, put_seq, put_u64, same_str};
+use self::text::{CASE_BIT, WORD_BYTES, WORD_ROUND_UP, nl, put, put_seq, put_u64, same_str};
 
 // `split_whitespace` words as (start, end) pairs.
 const PAIR_WORDS: u64 = 2;
@@ -65,7 +65,7 @@ fn is_space(c: u8) -> bool {
 
 fn lower(c: u8) -> u8 {
     if c >= UPPER_A && c <= UPPER_Z {
-        wrapping_add(c, CASE_BIT)
+        c +% CASE_BIT
     } else {
         c
     }
@@ -97,10 +97,10 @@ fn trim(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
         a = inc(a);
     }
     loop {
-        if e <= a || !is_space(u8_at(in s, wrapping_sub(e, 1))) {
+        if e <= a || !is_space(u8_at(in s, e -% 1)) {
             break;
         }
-        e = wrapping_sub(e, 1);
+        e = e -% 1;
     }
     sub(in s, a, e)
 }
@@ -165,8 +165,8 @@ fn words(in s: ChunkSeq[u8]) -> ChunkSeq[u64] {
 }
 
 fn word(in s: ChunkSeq[u8], in ws: ChunkSeq[u64], k: u64) -> ChunkSeq[u8] {
-    let a = u64_at(in ws, wrapping_mul(k, PAIR_WORDS));
-    let e = u64_at(in ws, inc(wrapping_mul(k, PAIR_WORDS)));
+    let a = u64_at(in ws, k *% PAIR_WORDS);
+    let e = u64_at(in ws, inc(k *% PAIR_WORDS));
     sub(in s, a, e)
 }
 
@@ -328,12 +328,14 @@ impl TyParser {
         let c = self.peek();
         if c == OPEN_PAREN {
             self.pos = inc(self.pos);
-            let mut items = ChunkSeq::new[u32]();
+            let mut items = take_vector[u32](inout t.work.ids);
             self.list(inout names, inout t, CLOSE_PAREN, false, inout items);
-            return t.tuple(in items);
+            let tuple = t.tuple(in items);
+            return_vector(inout t.work.ids, sink items);
+            return tuple;
         }
         let id = self.ident();
-        if id.len() == 0 {
+        if id.is_empty() {
             self.bad = true;
             return 0;
         }
@@ -346,9 +348,11 @@ impl TyParser {
         self.skip();
         if !self.at_end() && self.peek() == OPEN_BRACKET {
             self.pos = inc(self.pos);
-            let mut items = ChunkSeq::new[u32]();
+            let mut items = take_vector[u32](inout t.work.ids);
             self.list(inout names, inout t, CLOSE_BRACKET, true, inout items);
-            return t.named(name, in items);
+            let named = t.named(name, in items);
+            return_vector(inout t.work.ids, sink items);
+            return named;
         }
         t.named0(name)
     }
@@ -404,10 +408,8 @@ fn show(in t: Types, in names: Names, in rows: ChunkSeq[u32], ty: u32, inout o: 
 fn mangle(in t: Types, in names: Names, in rows: ChunkSeq[u32], ty: u32, inout o: ChunkSeq[u8]) {
     let n = t.node(ty);
     if n.kind == TyKind::Named && !is_row(in rows, in t, ty) {
-        let mut b = ChunkSeq::new[u8]();
-        names.write(n.name, inout b);
-        for i in 0..b.len() {
-            o.push(lower(u8_at(in b, i)));
+        for i in 0..names.size(n.name) {
+            o.push(lower(names.byte(n.name, i)));
         }
         if n.n > 0 {
             o.push(UNDERSCORE);
@@ -427,21 +429,17 @@ fn mangle(in t: Types, in names: Names, in rows: ChunkSeq[u32], ty: u32, inout o
             mangle(in t, in names, in rows, t.arg(ty, i), inout o);
         }
     } else {
-        let mut b = ChunkSeq::new[u8]();
-        show(in t, in names, in rows, ty, inout b);
-        for i in 0..b.len() {
-            let c = u8_at(in b, i);
-            if alnum(c) {
-                o.push(lower(c));
-            } else {
-                o.push(UNDERSCORE);
-            }
+        let begin = o.len();
+        show(in t, in names, in rows, ty, inout o);
+        for i in begin..o.len() {
+            let c = u8_at(in o, i);
+            let _ = o.try_set(i, if alnum(c) { lower(c) } else { UNDERSCORE });
         }
     }
 }
 
 fn is_ident(in n: ChunkSeq[u8]) -> bool {
-    if n.len() == 0 {
+    if n.is_empty() {
         return false;
     }
     let c = u8_at(in n, 0);
@@ -494,7 +492,7 @@ pub fn parse_instance(
         return;
     }
     let open = find(in rest, OPEN_BRACKET);
-    if open >= rest.len() || u8_at(in rest, wrapping_sub(rest.len(), 1)) != CLOSE_BRACKET {
+    if open >= rest.len() || u8_at(in rest, rest.len() -% 1) != CLOSE_BRACKET {
         put(inout err, "expected f[T, ..]");
         return;
     }
@@ -510,19 +508,20 @@ pub fn parse_instance(
         put(inout err, "expected a function name");
         return;
     }
-    let args = sub(in rest, inc(open), wrapping_sub(rest.len(), 1));
+    let args = sub(in rest, inc(open), rest.len() -% 1);
     let mut p = TyParser {
         s: args,
         pos: 0,
         bad: false,
         rows: ChunkSeq::new[u32](),
     };
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout t.work.ids);
     // The arguments parse as those of a probe type `Probe[args]`.
     p.s.push(CLOSE_BRACKET);
     p.list(inout names, inout t, CLOSE_BRACKET, true, inout items);
     p.skip();
-    if p.bad || !p.at_end() || items.len() == 0 {
+    if p.bad || !p.at_end() || items.is_empty() {
+        return_vector(inout t.work.ids, sink items);
         put(inout err, "the type arguments do not parse");
         return;
     }
@@ -554,6 +553,7 @@ pub fn parse_instance(
             mangle(in t, in names, in p.rows, u32_at(in items, i), inout o);
         }
     }
+    return_vector(inout t.work.ids, sink items);
     nl(inout o);
 }
 
@@ -564,16 +564,13 @@ pub fn parse_instance(
 // length word and the bytes padded to a word.
 fn read_bytes(in b: Slice[u8], inout pos: u64) -> ChunkSeq[u8] {
     let len = b.try_read_u64_le(pos).unwrap_or(0);
-    let start = wrapping_add(pos, WORD_BYTES);
+    let start = pos +% WORD_BYTES;
     let mut o = ChunkSeq::with_capacity[u8](len);
     for i in 0..len {
-        let c = b.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let c = b.try_get(start +% i).unwrap_or(0);
         o.push(c);
     }
-    pos = wrapping_add(
-        start,
-        wrapping_mul(wrapping_add(len, WORD_ROUND_UP) / WORD_BYTES, WORD_BYTES)
-    );
+    pos = start +% (((len +% WORD_ROUND_UP) / WORD_BYTES) *% WORD_BYTES);
     o
 }
 
@@ -587,11 +584,11 @@ fn replace(in s: ChunkSeq[u8], in from: Str, in to: ChunkSeq[u8]) -> ChunkSeq[u8
         if i >= s.len() {
             break;
         }
-        let mut hit = wrapping_add(i, n) <= s.len();
+        let mut hit = (i +% n) <= s.len();
         if hit {
             for k in 0..n {
                 let c = f.try_get(k).unwrap_or(0);
-                if u8_at(in s, wrapping_add(i, k)) != c {
+                if u8_at(in s, i +% k) != c {
                     hit = false;
                     break;
                 }
@@ -599,7 +596,7 @@ fn replace(in s: ChunkSeq[u8], in from: Str, in to: ChunkSeq[u8]) -> ChunkSeq[u8
         }
         if hit {
             o.extend(in to.as_slice());
-            i = wrapping_add(i, n);
+            i = i +% n;
         } else {
             o.push(u8_at(in s, i));
             i = inc(i);
@@ -621,11 +618,20 @@ pub fn parse_directives(in input: Str) -> ChunkSeq[u64] {
     pack_text(in directives_text(in source, in triple, in abi_value, in target_error))
 }
 
+enum DumpKind: _ {
+    Header = 0,
+    Instance = 1,
+    Link = 2,
+    Manifest = 3,
+}
+
 copy struct DirectiveRow {
     start: u64,
     end: u64,
     next_line: u64,
-    attribute: bool
+    attribute: bool,
+    kind: u8,
+    library: u32
 }
 
 fn normalize_vsys_attribute(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
@@ -639,7 +645,7 @@ fn normalize_vsys_attribute(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
             continue;
         }
         if after_space
-            && normalized.len() != 0
+            && !normalized.is_empty()
             && previous != EQUALS
             && previous != COLON
             && previous != OPEN_PAREN
@@ -659,18 +665,22 @@ fn normalize_vsys_attribute(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
 
 // Export attributes and comment rows, in source order. The optional inline
 // manifest body starts on the first line after the directive's closing token.
-fn source_directives(
-    in source: ChunkSeq[u8],
-    in starts: ChunkSeq[u64],
-    in ends: ChunkSeq[u64]
-) -> ChunkSeq[DirectiveRow] {
+fn line_end(in source: ChunkSeq[u8], start: u64) -> u64 {
+    let mut end = start;
+    while end < source.len() && u8_at(in source, end) != NEWLINE {
+        end = inc(end);
+    }
+    end
+}
+
+fn source_directives(in source: ChunkSeq[u8]) -> ChunkSeq[DirectiveRow] {
     let attrs = export_attributes(in source.as_slice());
     let mut rows = ChunkSeq::new[DirectiveRow]();
     let mut cursor: u64 = 0;
     let mut covered_until: u64 = 0;
-    for line in 0..starts.len() {
-        let start = u64_at(in starts, line);
-        let end = u64_at(in ends, line);
+    let mut start: u64 = 0;
+    while start < source.len() {
+        let end = line_end(in source, start);
         loop {
             let attr = match attrs.try_get(cursor) {
                 Option::Some(attr) => attr,
@@ -679,15 +689,18 @@ fn source_directives(
             if attr.start >= end {
                 break;
             }
-            let mut last = line;
-            while last < ends.len() && u64_at(in ends, last) < attr.end {
-                last = inc(last);
-            }
+            let last = if attr.end <= end {
+                end
+            } else {
+                line_end(in source, attr.end)
+            };
             rows.push(DirectiveRow {
                 start: attr.argument_start,
                 end: attr.argument_end,
                 next_line: inc(last),
-                attribute: true
+                attribute: true,
+                kind: DumpKind::Header,
+                library: NONE32
             });
             covered_until = attr.end;
             cursor = inc(cursor);
@@ -695,17 +708,33 @@ fn source_directives(
         if start >= covered_until {
             let line_text = trim_start(in sub(in source, start, end));
             if starts_with(in line_text, EXPORT_MARKER) {
-                let marker = wrapping_sub(end, line_text.len());
+                let marker = end -% line_text.len();
                 rows.push(DirectiveRow {
-                    start: wrapping_add(marker, EXPORT_MARKER.len()),
+                    start: marker +% EXPORT_MARKER.len(),
                     end,
-                    next_line: inc(line),
-                    attribute: false
+                    next_line: inc(end),
+                    attribute: false,
+                    kind: DumpKind::Header,
+                    library: NONE32
                 });
             }
         }
+        start = inc(end);
     }
     rows
+}
+
+fn emit_group(inout o: ChunkSeq[u8], in rows: Slice[DirectiveRow], in bytes: Slice[u8], kind: u8) {
+    for i in 0..rows.len() {
+        match rows.try_get(i) {
+            Option::Some(row) => {
+                if row.kind == kind {
+                    o.extend(in bytes[row.start..row.end]);
+                }
+            },
+            Option::None => break,
+        }
+    }
 }
 
 // The dump of `parse_directives` as text, from the source and the target
@@ -721,37 +750,21 @@ pub fn directives_text(
     let mut t = types_new(inout names);
     let mut abi: u64 = 0;
     let mut options = false;
-    let mut instances = ChunkSeq::new[u8]();
-    let mut links = ChunkSeq::new[u8]();
-    let mut link_names = ChunkSeq::new[u32]();
-    let mut vsys = ChunkSeq::new[u8]();
+    // Parse in source order for diagnostics. Reuse each consumed row to
+    // index the rendered text, emitted in groups only after parsing.
+    let mut dump = ChunkSeq::new[u8]();
     let mut err = ChunkSeq::new[u8]();
-    // The lines of `source` (`str::lines`: a trailing `\r` is dropped).
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
-    let mut a: u64 = 0;
-    for i in 0..source.len() {
-        if u8_at(in source, i) == NEWLINE {
-            starts.push(a);
-            ends.push(i);
-            a = inc(i);
-        }
-    }
-    if a < source.len() {
-        starts.push(a);
-        ends.push(source.len());
-    }
-    let count = starts.len();
-    let directives = source_directives(in source, in starts, in ends);
+    let mut directives = source_directives(in source);
     for i in 0..directives.len() {
         if err.len() > 0 {
             break;
         }
-        let row = match directives.try_get(i) {
+        let mut row = match directives.try_get(i) {
             Option::Some(row) => row,
             Option::None => break,
         };
         let mut rest = trim(in sub(in source, row.start, row.end));
+        row.start = dump.len();
         if row.attribute && starts_with(in rest, VSYS_DIRECTIVE) {
             rest = normalize_vsys_attribute(in rest);
         }
@@ -790,11 +803,12 @@ pub fn directives_text(
                 put(inout err, "' (v1 and v2 follow from the forms a library uses)");
             }
         } else if starts_with(in rest, INSTANCE_DIRECTIVE) {
+            row.kind = DumpKind::Instance;
             parse_instance(
                 in trim(in after(in rest, INSTANCE_DIRECTIVE)),
                 inout names,
                 inout t,
-                inout instances,
+                inout dump,
                 inout err
             );
         } else if starts_with(in rest, VSYS_DIRECTIVE)
@@ -832,8 +846,12 @@ pub fn directives_text(
                 break;
             }
             let lib = names.intern(in library.as_slice());
-            for k in 0..link_names.len() {
-                if u32_at(in link_names, k) == lib {
+            for k in 0..i {
+                let earlier = match directives.try_get(k) {
+                    Option::Some(prev) => prev,
+                    Option::None => break,
+                };
+                if earlier.kind == DumpKind::Link && earlier.library == lib {
                     put(inout err, "@export vsys ");
                     put_seq(inout err, in library);
                     put(inout err, ": named twice");
@@ -842,22 +860,23 @@ pub fn directives_text(
             if err.len() > 0 {
                 break;
             }
-            link_names.push(lib);
-            put(inout links, "link ");
-            put_seq(inout links, in library);
+            row.kind = DumpKind::Link;
+            row.library = lib;
+            put(inout dump, "link ");
+            put_seq(inout dump, in library);
             if handler == HANDLER_DIRECT {
-                put(inout links, " direct ");
+                put(inout dump, " direct ");
             } else if handler == HANDLER_ISOLATED {
-                put(inout links, " isolated(mpk) ");
+                put(inout dump, " isolated(mpk) ");
             } else {
-                put(inout links, " - ");
+                put(inout dump, " - ");
             }
             if has_rust {
-                put_seq(inout links, in rust);
+                put_seq(inout dump, in rust);
             } else {
-                put(inout links, "-");
+                put(inout dump, "-");
             }
-            nl(inout links);
+            nl(inout dump);
         } else if starts_with(in rest, VSYS_DIRECTIVE) {
             let spec = after(in rest, VSYS_DIRECTIVE);
             let ws = words(in spec);
@@ -867,10 +886,7 @@ pub fn directives_text(
             } else {
                 ChunkSeq::new[u8]()
             };
-            let mut handler = ChunkSeq::new[u8]();
-            if same_str(in first, DIRECT_HANDLER) || same_str(in first, ISOLATED_HANDLER) {
-                handler = copy_of(in first);
-            } else {
+            if !same_str(in first, DIRECT_HANDLER) && !same_str(in first, ISOLATED_HANDLER) {
                 put(inout err, "@export vsys: expected direct or isolated(mpk), found ");
                 if nw > 0 {
                     put_seq(inout err, in first);
@@ -896,16 +912,17 @@ pub fn directives_text(
             if err.len() > 0 {
                 break;
             }
-            let mut body = ChunkSeq::new[u8]();
+            let mut body = take_vector[u8](inout t.work.bytes);
             let mut li = row.next_line;
             loop {
-                if li >= count {
+                if li >= source.len() {
                     break;
                 }
-                let ba = u64_at(in starts, li);
-                let mut be = u64_at(in ends, li);
-                if be > ba && u8_at(in source, wrapping_sub(be, 1)) == CARRIAGE_RETURN {
-                    be = wrapping_sub(be, 1);
+                let ba = li;
+                let mut be = line_end(in source, li);
+                li = inc(be);
+                if be > ba && u8_at(in source, be -% 1) == CARRIAGE_RETURN {
+                    be = be -% 1;
                 }
                 let next = trim_start(in sub(in source, ba, be));
                 if !starts_with(in next, VSYS_LINE_MARKER) {
@@ -917,7 +934,6 @@ pub fn directives_text(
                 }
                 body.extend(in text.as_slice());
                 body.push(NEWLINE);
-                li = inc(li);
             }
             if target_error.len() > 0 {
                 put(inout err, "@export vsys: ");
@@ -929,23 +945,27 @@ pub fn directives_text(
                 ABI_PLACEHOLDER,
                 in abi_value
             );
-            put(inout vsys, "vsys ");
-            put_seq(inout vsys, in handler);
-            put(inout vsys, " ");
+            return_vector(inout t.work.bytes, sink body);
+            row.kind = DumpKind::Manifest;
+            put(inout dump, "vsys ");
+            put_seq(inout dump, in first);
+            put(inout dump, " ");
             if has_rust {
-                put_seq(inout vsys, in rust);
+                put_seq(inout dump, in rust);
             } else {
-                put(inout vsys, "-");
+                put(inout dump, "-");
             }
-            put(inout vsys, " ");
-            put_u64(inout vsys, filled.len());
-            nl(inout vsys);
-            put_seq(inout vsys, in filled);
+            put(inout dump, " ");
+            put_u64(inout dump, filled.len());
+            nl(inout dump);
+            put_seq(inout dump, in filled);
         } else {
             put(inout err, "unknown directive '// @export ");
             put_seq(inout err, in rest);
             put(inout err, "' (expected abi, instance or vsys)");
         }
+        row.end = dump.len();
+        let _ = directives.try_set(i, row);
     }
     let mut o = ChunkSeq::new[u8]();
     if err.len() > 0 {
@@ -966,9 +986,11 @@ pub fn directives_text(
             put(inout o, "0");
         }
         nl(inout o);
-        put_seq(inout o, in instances);
-        put_seq(inout o, in links);
-        put_seq(inout o, in vsys);
+        let rows = directives.as_slice();
+        let bytes = dump.as_slice();
+        emit_group(inout o, in rows, in bytes, DumpKind::Instance);
+        emit_group(inout o, in rows, in bytes, DumpKind::Link);
+        emit_group(inout o, in rows, in bytes, DumpKind::Manifest);
     }
     o
 }
@@ -977,7 +999,7 @@ pub fn directives_text(
 // starts with an upper-case letter.
 fn is_link(in spec: ChunkSeq[u8]) -> bool {
     let ws = words(in spec);
-    if ws.len() == 0 {
+    if ws.is_empty() {
         return false;
     }
     let c = u8_at(in spec, u64_at(in ws, 0));

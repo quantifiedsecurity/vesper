@@ -24,7 +24,7 @@
 // five words per property (code, value tag, payload, text start, text
 // length), two per subscription (event, handler) and the child keys.
 use self::image::{
-    IMAGE_BYTES_PER_PIXEL, Image, ImageFault, image_height, image_new, image_pixels, image_width
+    IMAGE_BYTES_PER_PIXEL, Image, ImageFault, image_height, image_from_pixels, image_width
 };
 pub use self::atspi::{
     ATSPI_STATE_EDITABLE, ATSPI_STATE_ENABLED, ATSPI_STATE_FOCUSABLE, ATSPI_STATE_FOCUSED,
@@ -34,21 +34,22 @@ pub use self::atspi::{
 };
 pub use self::dispatch::{
     DispatchFault, DispatchStats, Dispatcher, Inbox, dispatch_channel, dispatcher_clone,
-    dispatcher_drop, dispatcher_from_word, dispatcher_is_open, dispatcher_send, dispatcher_word,
+    dispatcher_drop, dispatcher_from_word, dispatcher_is_open, dispatcher_send,
+    dispatcher_send_word, dispatcher_word, SEND_OK, SEND_CLOSED, SEND_FULL, SEND_NO_CAPACITY,
     inbox_close, inbox_closed, inbox_dispatcher, inbox_drop, inbox_len, inbox_poll_batch,
     inbox_stats, inbox_try_recv
 };
 pub use self::image::{
     IMAGE_BYTES_PER_PIXEL, IMAGE_MAX_SIDE, Image, ImageCompare, ImageDiff, ImageFault, Tolerance,
     diff_allowed, diff_differing, diff_max_channel_delta, diff_pixels, div_u64, image_channel,
-    image_compare, image_height, image_new, image_pixels, image_width, tolerance_exact
+    image_compare, image_height, image_from_pixels, image_new, image_width, tolerance_exact
 };
 use @vesper/aura::{
-    BackendFault, CloseRequest, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid,
-    prepared_fault, prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check,
-    reconciler_new, reconciler_close_check, reconciler_close_state, reconciler_mark_closed,
-    reconciler_prepare, reconciler_reopen, reconciler_request_close, reconciler_reserve,
-    reconciler_widget, recorder_apply, recorder_dispatch, recorder_new
+    CloseRequest, Op, Prepared, Reconciler, Recorder, limits_valid, prepared_fault, prepared_header,
+    prepared_ops, reconciler_adopt, reconciler_commit_check, reconciler_new, reconciler_close_check,
+    reconciler_close_state, reconciler_mark_closed, reconciler_prepare, reconciler_reopen,
+    reconciler_request_close, reconciler_reserve, reconciler_widget, recorder_apply,
+    recorder_dispatch, recorder_new
 };
 
 // Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
@@ -205,28 +206,7 @@ const TYPE_ENTRY: Str = "GtkEntry";
 const HANDLE_SIGNAL: u64 = 0;
 const HANDLE_FOCUS: u64 = 1;
 
-pub copy enum UiFault {
-    BadLimits,
-    ViewRefused(ViewFault),
-    ForeignPlan,
-    StalePlan,
-    SessionClosed,
-    BackendRefused(BackendFault),
-    // A value GTK cannot take: width above i32::MAX, text with a NUL.
-    Unsupported,
-    // GTK could not be initialized (no display).
-    NoDisplay,
-    // Every close decision number was used.
-    CloseExhausted,
-    // A stylesheet had parse errors (see `css_errors`); nothing was loaded.
-    CssRejected,
-    // A decoration does not fit the node it names (a layout on a
-    // non-container) or is out of range.
-    StyleMismatch,
-    // GTK disagreed with the shadow at this patch; now poisoned.
-    Desynchronized(u64),
-    Poisoned
-}
+pub use @vesper/aura::backend_faults::{GtkFault as UiFault};
 
 // A pending close: the session that asked and its decision number. Pass it
 // to `resolve_close`; a decision from another session is refused.
@@ -273,6 +253,7 @@ pub linear struct Gtk {
     session: u64,
     core: Reconciler,
     shadow: Recorder,
+    patch: ChunkSeq[u64],
     poisoned: bool,
     // Per widget serial: the GtkWidget, its Aura kind, and the handler id
     // of its Changed registration (0 when none).
@@ -365,15 +346,12 @@ pub copy struct TeardownReport {
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
-    match w.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    w.try_get(i).unwrap_or(0)
 }
 
 fn put(inout t: ChunkSeq[u64], i: u64, v: u64) {
     if i >= t.len() {
-        t.resize(wrapping_add(i, 1), 0);
+        t.resize(i +% 1, 0);
     }
     let _ = t.try_set(i, v);
 }
@@ -408,7 +386,7 @@ fn close_request(window: u64, queue: u64) -> i32 eff [Ffi[AuraGlib]] {
 pub fn open(
     session: u64,
     in limits: Slice[u64]
-) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     if !limits_valid(in limits) {
         return Result::Err(UiFault::BadLimits);
     }
@@ -427,15 +405,16 @@ pub fn open(
         CONNECT_DEFAULT
     );
     Result::Ok(Gtk {
-        window: window,
-        queue: queue,
+        window,
+        queue,
         sig_clicked: intern(in SIGNAL_CLICKED.as_bytes()),
         sig_changed: intern(in SIGNAL_CHANGED.as_bytes()),
         sig_enter: intern(in SIGNAL_ENTER.as_bytes()),
         created: 0,
-        session: session,
+        session,
         core: reconciler_new(session, in limits),
         shadow: recorder_new(in limits),
+        patch: ChunkSeq::new[u64](),
         poisoned: false,
         widget: ChunkSeq::new[u64](),
         weak_cell: ChunkSeq::new[u64](),
@@ -508,6 +487,7 @@ pub fn close(
         session,
         core,
         shadow,
+        patch,
         poisoned,
         widget,
         weak_cell,
@@ -589,10 +569,7 @@ pub fn close(
     for d in 0..dead_queue.len() {
         free_list_queue(word(in dead_queue.as_slice(), d), word(in dead_block.as_slice(), d));
     }
-    let alive = wrapping_add(
-        count_alive(in weak_cell.as_slice()),
-        count_alive(in isl_weak.as_slice())
-    );
+    let alive = (count_alive(in weak_cell.as_slice())) +% (count_alive(in isl_weak.as_slice()));
     for i in 0..isl_weak.len() {
         let cell = word(in isl_weak.as_slice(), i);
         if cell != NULL {
@@ -614,7 +591,7 @@ pub fn close(
             AuraLibc::free(cell);
         }
     }
-    TeardownReport { created: created, still_alive: alive }
+    TeardownReport { created, still_alive: alive }
 }
 
 // How many cells still hold a widget.
@@ -623,7 +600,7 @@ fn count_alive(in cells: Slice[u64]) -> u64 eff [Ffi[AuraGlib]] {
     for i in 0..cells.len() {
         let cell = word(in cells, i);
         if cell != NULL && AuraGlib::g_atomic_pointer_get(cell) != NULL {
-            alive = wrapping_add(alive, 1);
+            alive = alive +% 1;
         }
     }
     alive
@@ -663,7 +640,7 @@ pub fn pump(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
 
 // How many GTK widgets this backend created are alive right now.
 pub fn live_widgets(in ui: Gtk) -> u64 eff [Ffi[AuraGlib]] {
-    wrapping_add(count_alive(in ui.weak_cell.as_slice()), count_alive(in ui.isl_weak.as_slice()))
+    (count_alive(in ui.weak_cell.as_slice())) +% (count_alive(in ui.isl_weak.as_slice()))
 }
 
 // ---- trees ------------------------------------------------------------------
@@ -675,24 +652,24 @@ fn node_offsets(in words: Slice[u64]) -> ChunkSeq[u64] {
     let mut at = TREE_HEADER;
     for _ in 0..count {
         offsets.push(at);
-        let kids = word(in words, wrapping_add(at, NODE_KIDS));
-        at = wrapping_add(children_at(in words, at), kids);
+        let kids = word(in words, at +% NODE_KIDS);
+        at = children_at(in words, at) +% kids;
     }
     offsets
 }
 
 // The word index of the first child key of the node whose header is at `at`.
 fn children_at(in words: Slice[u64], at: u64) -> u64 {
-    let props = wrapping_mul(word(in words, wrapping_add(at, NODE_PROPS)), PROP_WORDS);
-    let subs = wrapping_mul(word(in words, wrapping_add(at, NODE_SUBS)), SUB_WORDS);
-    wrapping_add(wrapping_add(at, NODE_HEADER), wrapping_add(props, subs))
+    let props = word(in words, at +% NODE_PROPS) *% PROP_WORDS;
+    let subs = word(in words, at +% NODE_SUBS) *% SUB_WORDS;
+    (at +% NODE_HEADER) +% (props +% subs)
 }
 
 // The value words (tag, payload, text start, text length) of `property` on
 // input node `node`.
 fn value_of(
     in words: Slice[u64],
-    in offsets: ChunkSeq[u64],
+    in offsets: Slice[u64],
     node: u64,
     property: u64
 ) -> (u64, u64, u64, u64) {
@@ -700,15 +677,15 @@ fn value_of(
         Option::Some(at) => at,
         Option::None => return (TAG_BOOL, 0, 0, 0),
     };
-    let first = wrapping_add(at, NODE_HEADER);
-    for k in 0..word(in words, wrapping_add(at, NODE_PROPS)) {
-        let p = wrapping_add(first, wrapping_mul(k, PROP_WORDS));
+    let first = at +% NODE_HEADER;
+    for k in 0..word(in words, at +% NODE_PROPS) {
+        let p = first +% (k *% PROP_WORDS);
         if word(in words, p) == property {
             return (
-                word(in words, wrapping_add(p, PROP_TAG)),
-                word(in words, wrapping_add(p, PROP_PAYLOAD)),
-                word(in words, wrapping_add(p, PROP_START)),
-                word(in words, wrapping_add(p, PROP_LEN))
+                word(in words, p +% PROP_TAG),
+                word(in words, p +% PROP_PAYLOAD),
+                word(in words, p +% PROP_START),
+                word(in words, p +% PROP_LEN)
             );
         }
     }
@@ -764,11 +741,11 @@ fn encode(
         return push10(inout w, o.tag, s, o.a, 0, 0, 0, 0, 0, 0, 0);
     }
     if o.tag == OP_BIND_SLOT {
-        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return push10(inout w, OP_BIND_SLOT, s, o.a, o.b, s, o.c, tag, payload, start, len);
     }
     if o.tag == OP_SET_SLOT {
-        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return push10(inout w, OP_SET_SLOT, s, o.a, tag, payload, start, len, 0, 0, 0);
     }
     if o.tag == OP_UNBIND_SLOT {
@@ -793,12 +770,12 @@ fn supported(
 ) -> bool {
     for o in ops {
         if o.tag == OP_BIND_SLOT || o.tag == OP_SET_SLOT {
-            let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+            let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
             if tag == TAG_INT && payload > WIDTH_REQUEST_MAX {
                 return false;
             }
             if tag == TAG_TEXT {
-                let end = wrapping_add(start, len);
+                let end = start +% len;
                 for i in start..end {
                     if text.try_get(i) == Option::Some(0) {
                         return false;
@@ -813,10 +790,7 @@ fn supported(
 // ---- GTK calls --------------------------------------------------------------
 
 fn new_label() -> u64 eff [Ffi[AuraGtk]] {
-    match AuraGtk::gtk_label_new(in "".as_bytes()) {
-        Result::Ok(w) => w,
-        Result::Err(_) => NULL,
-    }
+    AuraGtk::gtk_label_new(NULL)
 }
 
 fn new_widget(kind: u64) -> u64 eff [Ffi[AuraGtk]] {
@@ -888,7 +862,7 @@ fn set_property(
         return false;
     }
     let (tag, payload, start, len) = value;
-    let end = wrapping_add(start, len);
+    let end = start +% len;
     if property == PROP_ENABLED || property == PROP_VISIBLE {
         let on = if !has_value {
             true
@@ -935,7 +909,7 @@ fn set_property(
         if !set_placeholder(w, in s) {
             return false;
         }
-        if s.len() > 0 {
+        if !s.is_empty() {
             return set_accessible_label(w, in s);
         }
         AuraGtk::gtk_accessible_reset_property(w, ACCESSIBLE_PROPERTY_LABEL);
@@ -980,7 +954,7 @@ fn name_controller(controller: u64) eff [Ffi[AuraGtk]] {
 }
 
 fn record_subscription(
-    inout ui: Gtk,
+    inout ui.{changed_id, sub_event, sub_handle, sub_id, sub_object, sub_widget}: Gtk,
     subscription: u64,
     object: u64,
     id: u64,
@@ -1001,7 +975,20 @@ fn record_subscription(
 // Connect the subscription's signal (or focus controller) for widget serial
 // `serial`. False when the event is not valid for the widget's kind.
 fn connect(
-    inout ui: Gtk,
+    inout ui.{
+        changed_id,
+        queue,
+        sig_enter,
+        sub_event,
+        sub_handle,
+        sub_id,
+        sub_object,
+        sub_widget,
+        kind,
+        sig_changed,
+        sig_clicked,
+        widget
+    }: Gtk,
     serial: u64,
     event: u64,
     subscription: u64
@@ -1024,7 +1011,16 @@ fn connect(
 }
 
 fn connect_focus(
-    inout ui: Gtk,
+    inout ui.{
+        changed_id,
+        sub_event,
+        sub_handle,
+        sub_id,
+        sub_object,
+        sub_widget,
+        queue,
+        sig_enter
+    }: Gtk,
     w: u64,
     serial: u64,
     event: u64,
@@ -1042,13 +1038,13 @@ fn connect_focus(
 }
 
 fn connect_signal(
-    inout ui: Gtk,
+    inout ui.{changed_id, sub_event, sub_handle, sub_id, sub_object, sub_widget, queue}: Gtk,
     w: u64,
     serial: u64,
     event: u64,
     subscription: u64,
     signal: u64
-) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+) -> bool eff [Ffi[AuraGobject]] {
     let id = connect_data(w, signal, ui.queue);
     if id == 0 {
         return false;
@@ -1066,7 +1062,7 @@ fn nth_child(parent: u64, index: u64) -> u64 eff [Ffi[AuraGtk]] {
             return child;
         }
         child = AuraGtk::gtk_widget_get_next_sibling(child);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -1077,7 +1073,7 @@ fn replay(
     in words: Slice[u64],
     in offsets: ChunkSeq[u64],
     in text: Slice[u8]
-) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     if o.tag == OP_SET_ROOT {
         let child = if o.a == ROOT_PRESENT {
             word(in ui.widget.as_slice(), o.b)
@@ -1091,17 +1087,17 @@ fn replay(
         return true;
     }
     if o.tag == OP_CREATE {
-        let w = new_widget(o.b);
-        if w == NULL {
+        let floating = new_widget(o.b);
+        if floating == NULL {
             return false;
         }
         // GTK widgets start with a floating reference: take ownership.
-        let w = AuraGobject::g_object_ref_sink(w);
+        let w = AuraGobject::g_object_ref_sink(floating);
         let cell = AuraLibc::calloc(1, WEAK_CELL_BYTES);
         AuraGlib::g_atomic_pointer_set(cell, w);
         AuraGobject::g_object_add_weak_pointer(w, cell);
         put(inout ui.weak_cell, o.a, cell);
-        ui.created = wrapping_add(ui.created, 1);
+        ui.created = ui.created +% 1;
         put(inout ui.widget, o.a, w);
         put(inout ui.kind, o.a, o.b);
         return true;
@@ -1124,7 +1120,7 @@ fn replay(
     if o.tag == OP_BIND_SLOT {
         put(inout ui.slot_widget, o.c, o.a);
         put(inout ui.slot_property, o.c, o.b);
-        let value = value_of(in words, in offsets, o.d, o.b);
+        let value = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return set_property(in ui, o.a, o.b, true, value, in text);
     }
     if o.tag == OP_SET_SLOT {
@@ -1133,7 +1129,7 @@ fn replay(
         if serial == 0 {
             return false;
         }
-        let value = value_of(in words, in offsets, o.d, o.b);
+        let value = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return set_property(in ui, serial, property, true, value, in text);
     }
     if o.tag == OP_UNBIND_SLOT {
@@ -1185,7 +1181,7 @@ fn replay(
         let sibling = if o.c == 0 {
             NULL
         } else {
-            nth_child(parent, wrapping_sub(o.c, 1))
+            nth_child(parent, o.c -% 1)
         };
         if o.c != 0 && sibling == NULL {
             return false;
@@ -1209,7 +1205,7 @@ fn replay(
                 return false;
             }
             if at != child {
-                seen = wrapping_add(seen, 1);
+                seen = seen +% 1;
                 if seen == o.d {
                     sibling = at;
                     break;
@@ -1263,14 +1259,12 @@ pub fn render(
     {
         return Result::Err(UiFault::StyleMismatch);
     }
-    let mut patch: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
-        ops.len(),
-        PATCH_WORDS
-    ));
+    ui.patch.clear();
+    ui.patch.reserve(ops.len() *% PATCH_WORDS);
     for o in ops.as_slice() {
-        encode(inout patch, session, o, in words, in offsets);
+        encode(inout ui.patch, session, o, in words, in offsets);
     }
-    match recorder_apply(inout ui.shadow, session, base, next, in patch.as_slice(), in text) {
+    match recorder_apply(inout ui.shadow, session, base, next, in ui.patch.as_slice(), in text) {
         Option::Some(f) => return Result::Err(UiFault::BackendRefused(f)),
         Option::None => (),
     }
@@ -1280,7 +1274,7 @@ pub fn render(
             ui.poisoned = true;
             return Result::Err(UiFault::Desynchronized(i));
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     reconciler_adopt(inout ui.core, in p);
     redecorate(inout ui);
@@ -1324,7 +1318,7 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         }
         ui.pend_sub.push(subscription);
         ui.pend_start.push(start);
-        ui.pend_len.push(wrapping_sub(ui.pend_text.len(), start));
+        ui.pend_len.push(ui.pend_text.len() -% start);
     }
 }
 
@@ -1340,14 +1334,14 @@ pub fn take_close(
     ui.close_requested = false;
     match reconciler_request_close(inout ui.core) {
         CloseRequest::Granted(id) => {
-            Result::Ok(Option::Some(CloseDecision { session: ui.session, id: id }))
+            Result::Ok(Option::Some(CloseDecision { session: ui.session, id }))
         },
         CloseRequest::AlreadyPending => {
-            ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
+            ui.close_coalesced = ui.close_coalesced +% 1;
             Result::Ok(Option::None)
         },
         CloseRequest::Closed => {
-            ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
+            ui.close_coalesced = ui.close_coalesced +% 1;
             Result::Ok(Option::None)
         },
         CloseRequest::Exhausted => Result::Err(UiFault::CloseExhausted),
@@ -1408,15 +1402,12 @@ fn css_error(
     queue: u64
 ) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
     let start = AuraGtk::gtk_css_section_get_start_location(section);
-    let line = AuraGlib::g_atomic_pointer_get(wrapping_add(start, CSS_LOCATION_LINES));
-    let column = AuraGlib::g_atomic_pointer_get(wrapping_add(start, CSS_LOCATION_LINE_CHARS));
-    let message = AuraLibc::strdup(AuraGlib::g_atomic_pointer_get(wrapping_add(
-        error,
-        GERROR_MESSAGE
-    )));
+    let line = AuraGlib::g_atomic_pointer_get(start +% CSS_LOCATION_LINES);
+    let column = AuraGlib::g_atomic_pointer_get(start +% CSS_LOCATION_LINE_CHARS);
+    let message = AuraLibc::strdup(AuraGlib::g_atomic_pointer_get(error +% GERROR_MESSAGE));
     // One-based, as the Rust backend reports them (and never NULL).
-    AuraGlib::g_async_queue_push(queue, wrapping_add(line, 1));
-    AuraGlib::g_async_queue_push(queue, wrapping_add(column, 1));
+    AuraGlib::g_async_queue_push(queue, line +% 1);
+    AuraGlib::g_async_queue_push(queue, column +% 1);
     AuraGlib::g_async_queue_push(queue, message);
 }
 
@@ -1424,23 +1415,23 @@ fn css_error(
 fn push_decimal(inout buf: ChunkSeq[u8], n: u64) {
     let mut rest = n;
     let mut ten: u64 = 1;
-    while ten < MAX_POWER_OF_TEN && rest >= wrapping_mul(ten, DECIMAL_BASE) {
-        ten = wrapping_mul(ten, DECIMAL_BASE);
+    while ten < MAX_POWER_OF_TEN && rest >= (ten *% DECIMAL_BASE) {
+        ten = ten *% DECIMAL_BASE;
     }
     loop {
         let mut digit: u8 = 0;
         while rest >= ten {
-            rest = wrapping_sub(rest, ten);
-            digit = wrapping_add(digit, 1);
+            rest = rest -% ten;
+            digit = digit +% 1;
         }
-        buf.push(wrapping_add(DIGIT_ZERO, digit));
+        buf.push(DIGIT_ZERO +% digit);
         if ten == 1 {
             return;
         }
         // The next lower power of ten.
         let mut lower: u64 = 1;
-        while wrapping_mul(lower, DECIMAL_BASE) < ten {
-            lower = wrapping_mul(lower, DECIMAL_BASE);
+        while(lower *% DECIMAL_BASE) < ten {
+            lower = lower *% DECIMAL_BASE;
         }
         ten = lower;
     }
@@ -1449,7 +1440,7 @@ fn push_decimal(inout buf: ChunkSeq[u8], n: u64) {
 // Load `css` for the window's display at user priority. Any parse error
 // rejects the whole stylesheet: nothing stays loaded, and `css_errors` says why.
 pub fn load_css(
-    inout ui: Gtk,
+    inout ui.{css_error_count, css_errors, css_providers, window}: Gtk,
     in css: Slice[u8]
 ) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     ui.css_errors.clear();
@@ -1488,7 +1479,7 @@ pub fn load_css(
             ui.css_errors.extend(in text.as_slice());
         }
         ui.css_errors.push(0);
-        ui.css_error_count = wrapping_add(ui.css_error_count, 1);
+        ui.css_error_count = ui.css_error_count +% 1;
         AuraLibc::free(message);
     }
     AuraGlib::g_async_queue_unref(queue);
@@ -1517,13 +1508,13 @@ pub fn css_errors(in ui: Gtk, inout texts: ChunkSeq[u8]) -> u64 {
 }
 
 // Remove every stylesheet `load_css` added.
-pub fn clear_css(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+pub fn clear_css(inout ui.{css_providers, window}: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
     drop_providers(ui.window, in ui.css_providers.as_slice());
     ui.css_providers.clear();
 }
 
 fn drop_providers(window: u64, in providers: Slice[u64]) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
-    if providers.len() == 0 {
+    if providers.is_empty() {
         return;
     }
     let display = AuraGtk::gtk_widget_get_display(window);
@@ -1547,14 +1538,14 @@ fn drop_providers(window: u64, in providers: Slice[u64]) eff [Ffi[AuraGtk], Ffi[
 
 // A row widget was made: a start-aligned label.
 fn list_setup(factory: u64, item: u64, block: u64) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
-    let label = match AuraGtk::gtk_label_new(in "".as_bytes()) {
-        Result::Ok(w) => w,
-        Result::Err(_) => NULL,
-    };
+    let label = AuraGtk::gtk_label_new(NULL);
+    if label == NULL {
+        return;
+    }
     AuraGtk::gtk_label_set_xalign(label, START_XALIGN);
     AuraGtk::gtk_list_item_set_child(item, label);
-    let setups = wrapping_add(block, BLOCK_SETUPS);
-    AuraGlib::g_atomic_pointer_set(setups, wrapping_add(AuraGlib::g_atomic_pointer_get(setups), 1));
+    let setups = block +% BLOCK_SETUPS;
+    AuraGlib::g_atomic_pointer_set(setups, (AuraGlib::g_atomic_pointer_get(setups)) +% 1);
 }
 
 // A row was bound to a widget: queue the item (kept alive) and its row plus one.
@@ -1563,17 +1554,17 @@ fn list_bind(
     item: u64,
     block: u64
 ) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
-    let queue = AuraGlib::g_atomic_pointer_get(wrapping_add(block, BLOCK_QUEUE));
+    let queue = AuraGlib::g_atomic_pointer_get(block +% BLOCK_QUEUE);
     let _ = AuraGobject::g_object_ref(item);
     AuraGlib::g_async_queue_push(queue, item);
     let row = widen_u64(AuraGtk::gtk_list_item_get_position(item));
-    AuraGlib::g_async_queue_push(queue, wrapping_add(row, 1));
+    AuraGlib::g_async_queue_push(queue, row +% 1);
 }
 
 // A row widget was released: queue its item with the unbind tag.
 fn list_unbind(factory: u64, item: u64, block: u64) eff [Ffi[AuraGlib]] {
-    let queue = AuraGlib::g_atomic_pointer_get(wrapping_add(block, BLOCK_QUEUE));
-    AuraGlib::g_async_queue_push(queue, wrapping_add(item, UNBIND_TAG));
+    let queue = AuraGlib::g_atomic_pointer_get(block +% BLOCK_QUEUE);
+    AuraGlib::g_async_queue_push(queue, item +% UNBIND_TAG);
 }
 
 // The spec of `key`, or NOT_FOUND.
@@ -1622,43 +1613,59 @@ fn set_model_rows(
         AuraGtk::gtk_string_list_splice(
             model,
             wrapping_u32(want),
-            wrapping_u32(wrapping_sub(have, want)),
+            wrapping_u32(have -% want),
             NULL
         );
         return;
     }
     let blank = intern(in "".as_bytes());
     // A NULL-terminated array of pointers to the blank string.
-    let chunk = AuraLibc::calloc(wrapping_add(LIST_CHUNK, 1), WORD_BYTES);
+    let chunk = AuraLibc::calloc(LIST_CHUNK +% 1, WORD_BYTES);
     for i in 0..LIST_CHUNK {
-        AuraGlib::g_atomic_pointer_set(wrapping_add(chunk, wrapping_mul(i, WORD_BYTES)), blank);
+        AuraGlib::g_atomic_pointer_set(chunk +% (i *% WORD_BYTES), blank);
     }
     let mut n = have;
     while n < want {
-        let left = wrapping_sub(want, n);
+        let left = want -% n;
         let take = if left < LIST_CHUNK { left } else { LIST_CHUNK };
-        let end = wrapping_add(chunk, wrapping_mul(take, WORD_BYTES));
+        let end = chunk +% (take *% WORD_BYTES);
         AuraGlib::g_atomic_pointer_set(end, NULL);
         AuraGtk::gtk_string_list_splice(model, wrapping_u32(n), 0, chunk);
         AuraGlib::g_atomic_pointer_set(end, blank);
-        n = wrapping_add(n, take);
+        n = n +% take;
     }
     AuraLibc::free(chunk);
 }
 
 // Make a weak cell for a widget this backend does not own, so a count can tell
 // when it is gone.
-fn watch(inout ui: Gtk, w: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+fn watch(
+    inout ui.{created, isl_weak}: Gtk,
+    w: u64
+) eff [Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     let cell = AuraLibc::calloc(1, WEAK_CELL_BYTES);
     AuraGlib::g_atomic_pointer_set(cell, w);
     AuraGobject::g_object_add_weak_pointer(w, cell);
     ui.isl_weak.push(cell);
-    ui.created = wrapping_add(ui.created, 1);
+    ui.created = ui.created +% 1;
 }
 
 // Attach spec `s`'s list to the empty container `box_widget`.
 fn attach_list(
-    inout ui: Gtk,
+    inout ui.{
+        created,
+        isl_weak,
+        sp_binds,
+        sp_block,
+        sp_have,
+        sp_list,
+        sp_max,
+        sp_model,
+        sp_queue,
+        sp_scrolled,
+        sp_serial,
+        sp_rows
+    }: Gtk,
     s: u64,
     serial: u64,
     box_widget: u64
@@ -1668,7 +1675,7 @@ fn attach_list(
     }
     let queue = AuraGlib::g_async_queue_new();
     let block = AuraLibc::calloc(LIST_BLOCK_WORDS, WORD_BYTES);
-    AuraGlib::g_atomic_pointer_set(wrapping_add(block, BLOCK_QUEUE), queue);
+    AuraGlib::g_atomic_pointer_set(block +% BLOCK_QUEUE, queue);
     let factory = AuraGtk::gtk_signal_list_item_factory_new();
     let _ = AuraGobject::connect_list(
         factory,
@@ -1722,7 +1729,10 @@ fn attach_list(
 
 // Take what GTK queued for spec `s`: binds become bound entries and row
 // requests, unbinds release their entry.
-fn service_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+fn service_list(
+    inout ui.{bnd_item, bnd_row, bnd_spec, req_row, req_spec, sp_binds, sp_max, sp_queue}: Gtk,
+    s: u64
+) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     let queue = word(in ui.sp_queue.as_slice(), s);
     if queue == NULL {
         return;
@@ -1733,7 +1743,7 @@ fn service_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
             return;
         }
         if (v & UNBIND_TAG) != 0 {
-            let item = wrapping_sub(v, UNBIND_TAG);
+            let item = v -% UNBIND_TAG;
             for b in 0..ui.bnd_item.len() {
                 if word(in ui.bnd_item.as_slice(), b) == item
                     && word(in ui.bnd_spec.as_slice(), b) == s
@@ -1746,7 +1756,7 @@ fn service_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
             continue;
         }
         // A bind: the item, then its row plus one.
-        let row = wrapping_sub(AuraGlib::g_async_queue_try_pop(queue), 1);
+        let row = (AuraGlib::g_async_queue_try_pop(queue)) -% 1;
         let mut at = NOT_FOUND;
         for b in 0..ui.bnd_item.len() {
             if word(in ui.bnd_item.as_slice(), b) == NULL {
@@ -1764,23 +1774,35 @@ fn service_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
             put(inout ui.bnd_item, at, v);
             put(inout ui.bnd_row, at, row);
         }
-        put(inout ui.sp_binds, s, wrapping_add(word(in ui.sp_binds.as_slice(), s), 1));
-        if wrapping_add(row, 1) > word(in ui.sp_max.as_slice(), s) {
-            put(inout ui.sp_max, s, wrapping_add(row, 1));
+        put(inout ui.sp_binds, s, (word(in ui.sp_binds.as_slice(), s)) +% 1);
+        if (row +% 1) > word(in ui.sp_max.as_slice(), s) {
+            put(inout ui.sp_max, s, row +% 1);
         }
         ui.req_spec.push(s);
         ui.req_row.push(row);
     }
 }
 
-fn service_lists(inout ui: Gtk) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+fn service_lists(
+    inout ui.{
+        bnd_item,
+        bnd_row,
+        bnd_spec,
+        req_row,
+        req_spec,
+        sp_binds,
+        sp_max,
+        sp_queue,
+        sp_key
+    }: Gtk
+) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     for s in 0..ui.sp_key.len() {
         service_list(inout ui, s);
     }
 }
 
 // Ask the host again for every row GTK shows in spec `s`.
-fn refresh_list(inout ui: Gtk, s: u64) {
+fn refresh_list(inout ui.{req_row, req_spec, bnd_item, bnd_row, bnd_spec}: Gtk, s: u64) {
     for b in 0..ui.bnd_item.len() {
         if word(in ui.bnd_item.as_slice(), b) != NULL && word(in ui.bnd_spec.as_slice(), b) == s {
             ui.req_spec.push(s);
@@ -1791,7 +1813,27 @@ fn refresh_list(inout ui: Gtk, s: u64) {
 
 // The container of spec `s`'s list is going (or gone): release its entries and
 // keep its queue and block, which GTK's handlers may still reach, until close.
-fn detach_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+fn detach_list(
+    inout ui.{
+        bnd_item,
+        bnd_row,
+        bnd_spec,
+        dead_block,
+        dead_queue,
+        req_row,
+        req_spec,
+        sp_binds,
+        sp_block,
+        sp_have,
+        sp_list,
+        sp_max,
+        sp_model,
+        sp_queue,
+        sp_scrolled,
+        sp_serial
+    }: Gtk,
+    s: u64
+) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     service_list(inout ui, s);
     for b in 0..ui.bnd_item.len() {
         let item = word(in ui.bnd_item.as_slice(), b);
@@ -1832,7 +1874,33 @@ fn free_list_queue(queue: u64, block: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject],
 }
 
 // Attach, move or detach every list so it matches the mounted tree.
-fn sync_lists(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+fn sync_lists(
+    inout ui.{
+        bnd_item,
+        bnd_row,
+        bnd_spec,
+        created,
+        dead_block,
+        dead_queue,
+        isl_weak,
+        req_row,
+        req_spec,
+        sp_binds,
+        sp_block,
+        sp_have,
+        sp_list,
+        sp_max,
+        sp_model,
+        sp_queue,
+        sp_rows,
+        sp_scrolled,
+        sp_serial,
+        core,
+        kind,
+        sp_key,
+        widget
+    }: Gtk
+) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     for s in 0..ui.sp_key.len() {
         let serial = match reconciler_widget(in ui.core, word(in ui.sp_key.as_slice(), s)) {
             Option::Some(w) => w,
@@ -1865,9 +1933,9 @@ fn lists_fit(in ui: Gtk, in words: Slice[u64], in offsets: ChunkSeq[u64]) -> boo
         let key = word(in ui.sp_key.as_slice(), s);
         for node in 0..offsets.len() {
             let at = word(in offsets.as_slice(), node);
-            if word(in words, wrapping_add(at, NODE_KEY)) == key
-                && (word(in words, wrapping_add(at, NODE_KIND)) != KIND_CONTAINER
-                    || word(in words, wrapping_add(at, NODE_KIDS)) != 0)
+            if word(in words, at +% NODE_KEY) == key
+                && (word(in words, at +% NODE_KIND) != KIND_CONTAINER
+                    || word(in words, at +% NODE_KIDS) != 0)
             {
                 return false;
             }
@@ -1934,12 +2002,12 @@ pub fn next_row_request(inout ui: Gtk) -> Option[RowRequest] eff [Ffi[AuraGlib],
             return Option::None;
         }
         let at = ui.req_head;
-        ui.req_head = wrapping_add(at, 1);
+        ui.req_head = at +% 1;
         let s = word(in ui.req_spec.as_slice(), at);
         let row = word(in ui.req_row.as_slice(), at);
         // A row that scrolled away before the host was asked needs no text.
         if bound_at(in ui, s, row) != NOT_FOUND {
-            return Option::Some(RowRequest { key: word(in ui.sp_key.as_slice(), s), row: row });
+            return Option::Some(RowRequest { key: word(in ui.sp_key.as_slice(), s), row });
         }
     }
 }
@@ -1966,10 +2034,9 @@ pub fn supply_row(
         if item != NULL
             && word(in ui.bnd_spec.as_slice(), b) == s
             && word(in ui.bnd_row.as_slice(), b) == row
+            && set_label(AuraGtk::gtk_list_item_get_child(item), in text)
         {
-            if set_label(AuraGtk::gtk_list_item_get_child(item), in text) {
-                shown = true;
-            }
+            shown = true;
         }
     }
     shown
@@ -1988,14 +2055,14 @@ pub fn list_stats(
     let mut bound: u64 = 0;
     for b in 0..ui.bnd_item.len() {
         if word(in ui.bnd_item.as_slice(), b) != NULL && word(in ui.bnd_spec.as_slice(), b) == s {
-            bound = wrapping_add(bound, 1);
+            bound = bound +% 1;
         }
     }
     let block = word(in ui.sp_block.as_slice(), s);
     Option::Some(ListStats {
         rows: word(in ui.sp_have.as_slice(), s),
-        row_widgets: AuraGlib::g_atomic_pointer_get(wrapping_add(block, BLOCK_SETUPS)),
-        bound: bound,
+        row_widgets: AuraGlib::g_atomic_pointer_get(block +% BLOCK_SETUPS),
+        bound,
         binds: word(in ui.sp_binds.as_slice(), s),
         max_bound: word(in ui.sp_max.as_slice(), s)
     })
@@ -2039,13 +2106,11 @@ pub fn visible_rows(
     let mut at = top;
     loop {
         let label = type_is(at, TYPE_LABEL);
-        if label {
-            if AuraGtk::gtk_widget_get_mapped(at) != 0 {
-                if let Option::Some(t) = AuraGtk::gtk_label_get_text(at) {
-                    texts.extend(in t.as_slice());
-                    texts.push(0);
-                    count = wrapping_add(count, 1);
-                }
+        if label && AuraGtk::gtk_widget_get_mapped(at) != 0 {
+            if let Option::Some(t) = AuraGtk::gtk_label_get_text(at) {
+                texts.extend(in t.as_slice());
+                texts.push(0);
+                count = count +% 1;
             }
         }
         // The next widget in tree order: a child, else a sibling, else a
@@ -2084,7 +2149,7 @@ pub fn settle(inout ui: Gtk, frames: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGli
                 first = now;
             }
             if AuraGtk::gtk_widget_get_mapped(ui.window) != 0
-                && wrapping_sub(now, first) >= wrapping_i64(frames)
+                && (now -% first) >= wrapping_i64(frames)
             {
                 return true;
             }
@@ -2095,7 +2160,7 @@ pub fn settle(inout ui: Gtk, frames: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGli
 }
 
 // Drop the pending signals of a subscription that was disconnected.
-fn forget_pending(inout ui: Gtk, subscription: u64) {
+fn forget_pending(inout ui.{pend_sub, pend_head}: Gtk, subscription: u64) {
     for i in ui.pend_head..ui.pend_sub.len() {
         if word(in ui.pend_sub.as_slice(), i) == subscription {
             put(inout ui.pend_sub, i, 0);
@@ -2129,7 +2194,7 @@ pub fn next_event(inout ui: Gtk) -> Option[UiEvent] eff [Ffi[AuraGtk], Ffi[AuraG
             ui.pend_head = 0;
             return Option::None;
         }
-        ui.pend_head = wrapping_add(at, 1);
+        ui.pend_head = at +% 1;
         let subscription = word(in ui.pend_sub.as_slice(), at);
         // A subscription disconnected after its signal was collected is stale.
         if subscription == NULL || word(in ui.sub_object.as_slice(), subscription) == NULL {
@@ -2141,14 +2206,12 @@ pub fn next_event(inout ui: Gtk) -> Option[UiEvent] eff [Ffi[AuraGtk], Ffi[AuraG
                 let start = word(in ui.pend_start.as_slice(), at);
                 let len = word(in ui.pend_len.as_slice(), at);
                 for i in 0..len {
-                    ui.event_text_bytes.push(match ui.pend_text.try_get(wrapping_add(start, i)) {
-                        Option::Some(b) => b,
-                        Option::None => 0,
-                    });
+                    let byte = ui.pend_text.try_get(start +% i).unwrap_or(0);
+                    ui.event_text_bytes.push(byte);
                 }
                 return Option::Some(UiEvent {
-                    subscription: subscription,
-                    handler: handler,
+                    subscription,
+                    handler,
                     text_len: ui.event_text_bytes.len()
                 });
             },
@@ -2239,7 +2302,6 @@ pub const MAX_CLASS_LEN: u64 = 64;
 // Class names are passed as one run separated by this byte.
 pub const CLASS_SEPARATOR: u8 = 0;
 const ORIENTATION_HORIZONTAL: i32 = 0;
-const ORIENTATION_VERTICAL: i32 = 1;
 const TYPE_BOX_LAYOUT: Str = "GtkBoxLayout";
 const TYPE_GRID_LAYOUT: Str = "GtkGridLayout";
 const ASCII_LOWER_A: u8 = 97;
@@ -2292,7 +2354,7 @@ fn class_byte_rest(b: u8) -> bool {
 
 // A CSS class name: `[A-Za-z_][A-Za-z0-9_-]*`, at most MAX_CLASS_LEN bytes.
 fn class_valid(in name: Slice[u8]) -> bool {
-    if name.len() == 0 || name.len() > MAX_CLASS_LEN {
+    if name.is_empty() || name.len() > MAX_CLASS_LEN {
         return false;
     }
     for i in 0..name.len() {
@@ -2325,76 +2387,69 @@ fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 fn word_byte(in b: Slice[u8], i: u64) -> u8 {
-    match b.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    b.try_get(i).unwrap_or(0)
 }
 
 // Normalize `classes` (names separated by CLASS_SEPARATOR): every name valid,
 // sorted, duplicates dropped, at most MAX_CLASSES. None when invalid.
 fn normalize_classes(in classes: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut joined: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if classes.len() == 0 {
+    if classes.is_empty() {
         return Option::Some(joined);
     }
-    // Name ranges in sorted order, built by insertion.
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Keep joined sorted as we go. Count only distinct names against the
+    // limit, since later duplicates are legal even when the list is full.
+    let mut count: u64 = 0;
     let mut at: u64 = 0;
     loop {
         let mut end = at;
         while end < classes.len() && word_byte(in classes, end) != CLASS_SEPARATOR {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         let name = classes[at..end];
         if !class_valid(in name) {
             return Option::None;
         }
-        let mut place = starts.len();
+        let mut place: u64 = 0;
         let mut duplicate = false;
-        for i in 0..starts.len() {
-            let other = classes[word(in starts.as_slice(), i)..word(in ends.as_slice(), i)];
+        while place < joined.len() {
+            let mut next = place;
+            while next < joined.len() && word_byte(in joined.as_slice(), next) != CLASS_SEPARATOR {
+                next = next +% 1;
+            }
+            let other = joined[place..next];
             if bytes_eq(in other, in name) {
                 duplicate = true;
+                break;
             }
+            if bytes_less(in name, in other) {
+                break;
+            }
+            place = next +% 1;
         }
         if !duplicate {
-            for i in 0..starts.len() {
-                let other = classes[word(in starts.as_slice(), i)..word(in ends.as_slice(), i)];
-                if place == starts.len() && bytes_less(in name, in other) {
-                    place = i;
-                }
+            if count == MAX_CLASSES {
+                return Option::None;
             }
-            insert_word(inout starts, place, at);
-            insert_word(inout ends, place, end);
+            let mut i = joined.len();
+            joined.resize(i +% name.len() +% 1, CLASS_SEPARATOR);
+            while i > place {
+                i = i -% 1;
+                let byte = word_byte(in joined.as_slice(), i);
+                let _ = joined.try_set(i +% name.len() +% 1, byte);
+            }
+            let _ = joined.try_copy_from(place, in name);
+            let _ = joined.try_set(place +% name.len(), CLASS_SEPARATOR);
+            count = count +% 1;
         }
         if end >= classes.len() {
             break;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
-    if starts.len() > MAX_CLASSES {
-        return Option::None;
-    }
-    for i in 0..starts.len() {
-        if i != 0 {
-            joined.push(CLASS_SEPARATOR);
-        }
-        joined.extend(in classes[word(in starts.as_slice(), i)..word(in ends.as_slice(), i)]);
-    }
+    // The trailing separator simplified inserting at either end.
+    let _ = joined.pop();
     Option::Some(joined)
-}
-
-fn insert_word(inout t: ChunkSeq[u64], at: u64, v: u64) {
-    t.push(0);
-    let mut i = t.len();
-    while i > at {
-        let prev = word(in t.as_slice(), wrapping_sub(i, 1));
-        let _ = t.try_set(i, prev);
-        i = wrapping_sub(i, 1);
-    }
-    let _ = t.try_set(at, v);
 }
 
 // The index of the decoration for `key`, or `deco_key.len()`.
@@ -2439,7 +2494,7 @@ pub fn set_style(
     if at < ui.deco_key.len() {
         let old_at = word(in ui.deco_start.as_slice(), at);
         let old_len = word(in ui.deco_len.as_slice(), at);
-        let old = ui.deco_text.as_slice()[old_at..wrapping_add(old_at, old_len)];
+        let old = ui.deco_text[old_at..(old_at +% old_len)];
         if same_bytes(in old, in normalized.as_slice()) {
             start = old_at;
             reuse = true;
@@ -2448,7 +2503,7 @@ pub fn set_style(
     if !reuse {
         ui.deco_text.extend(in normalized.as_slice());
     }
-    if layout.kind == LAYOUT_NONE && normalized.len() == 0 {
+    if layout.kind == LAYOUT_NONE && normalized.is_empty() {
         // The default style is no decoration.
         if at < ui.deco_key.len() {
             put(inout ui.deco_layout, at, LAYOUT_NONE);
@@ -2483,8 +2538,8 @@ fn decorations_fit(in ui: Gtk, in words: Slice[u64], in offsets: ChunkSeq[u64]) 
         let key = word(in ui.deco_key.as_slice(), d);
         for node in 0..offsets.len() {
             let at = word(in offsets.as_slice(), node);
-            if word(in words, wrapping_add(at, NODE_KEY)) == key
-                && word(in words, wrapping_add(at, NODE_KIND)) != KIND_CONTAINER
+            if word(in words, at +% NODE_KEY) == key
+                && word(in words, at +% NODE_KIND) != KIND_CONTAINER
             {
                 return false;
             }
@@ -2516,23 +2571,35 @@ fn redecorate(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
 
 // Make `w` carry exactly the decoration's classes: remove the ones applied
 // before that are gone, add the current ones.
-fn apply_classes(inout ui: Gtk, serial: u64, w: u64, d: u64) eff [Ffi[AuraGtk]] {
+fn apply_classes(
+    inout ui.{applied_len, applied_start, applied_text, deco_len, deco_start, deco_text}: Gtk,
+    serial: u64,
+    w: u64,
+    d: u64
+) eff [Ffi[AuraGtk]] {
     let want_at = word(in ui.deco_start.as_slice(), d);
     let want_len = word(in ui.deco_len.as_slice(), d);
-    let want = ui.deco_text.as_slice()[want_at..wrapping_add(want_at, want_len)];
+    let want_end = want_at +% want_len;
     let had_at = word(in ui.applied_start.as_slice(), serial);
     let had_len = word(in ui.applied_len.as_slice(), serial);
-    let had = ui.applied_text.as_slice()[had_at..wrapping_add(had_at, had_len)];
-    if same_bytes(in had, in want) {
+    let had_end = had_at +% had_len;
+    if !update_classes(w, in ui.applied_text[had_at..had_end], in ui.deco_text[want_at..want_end]) {
         return;
+    }
+    let start = ui.applied_text.len();
+    ui.applied_text.extend(in ui.deco_text[want_at..want_end]);
+    put(inout ui.applied_start, serial, start);
+    put(inout ui.applied_len, serial, want_len);
+}
+
+fn update_classes(w: u64, in had: Slice[u8], in want: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    if same_bytes(in had, in want) {
+        return false;
     }
     let nothing: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for_each_class(in had, w, false, in want);
     for_each_class(in want, w, true, in nothing.as_slice());
-    let start = ui.applied_text.len();
-    ui.applied_text.extend(in want);
-    put(inout ui.applied_start, serial, start);
-    put(inout ui.applied_len, serial, want_len);
+    true
 }
 
 // The two byte ranges hold the same bytes.
@@ -2545,7 +2612,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
         if word_byte(in a, at) != word_byte(in b, at) {
             return false;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     true
 }
@@ -2553,14 +2620,14 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // Add (or, with `add` false, remove) each class of `names` on `w`, skipping
 // removals that `keep` still lists.
 fn for_each_class(in names: Slice[u8], w: u64, add: bool, in keep: Slice[u8]) eff [Ffi[AuraGtk]] {
-    if names.len() == 0 {
+    if names.is_empty() {
         return;
     }
     let mut at: u64 = 0;
     loop {
         let mut end = at;
         while end < names.len() && word_byte(in names, end) != CLASS_SEPARATOR {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         let name = names[at..end];
         if add {
@@ -2571,19 +2638,19 @@ fn for_each_class(in names: Slice[u8], w: u64, add: bool, in keep: Slice[u8]) ef
         if end >= names.len() {
             return;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
 }
 
 fn contains_class(in names: Slice[u8], in name: Slice[u8]) -> bool {
-    if names.len() == 0 {
+    if names.is_empty() {
         return false;
     }
     let mut at: u64 = 0;
     loop {
         let mut end = at;
         while end < names.len() && word_byte(in names, end) != CLASS_SEPARATOR {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         if bytes_eq(in names[at..end], in name) {
             return true;
@@ -2591,7 +2658,7 @@ fn contains_class(in names: Slice[u8], in name: Slice[u8]) -> bool {
         if end >= names.len() {
             return false;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
 }
 
@@ -2661,10 +2728,10 @@ fn relayout(w: u64, in ui: Gtk, d: u64) eff [Ffi[AuraGtk]] {
             AuraGtk::gtk_grid_layout_child_set_row(cell, wrapping_i32(row));
         }
         child = AuraGtk::gtk_widget_get_next_sibling(child);
-        column = wrapping_add(column, 1);
+        column = column +% 1;
         if column == columns {
             column = 0;
-            row = wrapping_add(row, 1);
+            row = row +% 1;
         }
     }
 }
@@ -2698,7 +2765,7 @@ fn type_matches(w: u64, kind: u64) -> bool eff [Ffi[AuraGobject]] {
 fn text_is(got: Option[ChunkSeq[u8]], in want: Slice[u8]) -> bool {
     match got {
         Option::Some(s) => bytes_eq(in s.as_slice(), in want),
-        Option::None => want.len() == 0,
+        Option::None => want.is_empty(),
     }
 }
 
@@ -2709,21 +2776,24 @@ fn expected_flag(
     node: u64,
     property: u64
 ) -> bool {
-    let (tag, payload, _, _) = value_of(in words, in offsets, node, property);
-    if tag == TAG_BOOL && payload == 0 && has_property(in words, in offsets, node, property) {
+    let (tag, payload, _, _) = value_of(in words, in offsets.as_slice(), node, property);
+    if tag == TAG_BOOL
+        && payload == 0
+        && has_property(in words, in offsets.as_slice(), node, property)
+    {
         return false;
     }
     true
 }
 
-fn has_property(in words: Slice[u64], in offsets: ChunkSeq[u64], node: u64, property: u64) -> bool {
+fn has_property(in words: Slice[u64], in offsets: Slice[u64], node: u64, property: u64) -> bool {
     let at = match offsets.try_get(node) {
         Option::Some(at) => at,
         Option::None => return false,
     };
-    let first = wrapping_add(at, NODE_HEADER);
-    for k in 0..word(in words, wrapping_add(at, NODE_PROPS)) {
-        if word(in words, wrapping_add(first, wrapping_mul(k, PROP_WORDS))) == property {
+    let first = at +% NODE_HEADER;
+    for k in 0..word(in words, at +% NODE_PROPS) {
+        if word(in words, first +% (k *% PROP_WORDS)) == property {
             return true;
         }
     }
@@ -2751,15 +2821,12 @@ pub fn audit(
     let offsets = node_offsets(in words);
     for node in 0..offsets.len() {
         let at = word(in offsets.as_slice(), node);
-        let serial = match reconciler_widget(
-            in ui.core,
-            word(in words, wrapping_add(at, NODE_KEY))
-        ) {
+        let serial = match reconciler_widget(in ui.core, word(in words, at +% NODE_KEY)) {
             Option::Some(s) => s,
             Option::None => return false,
         };
         let w = word(in ui.widget.as_slice(), serial);
-        let kind = word(in words, wrapping_add(at, NODE_KIND));
+        let kind = word(in words, at +% NODE_KIND);
         if w == NULL || !type_matches(w, kind) {
             return false;
         }
@@ -2776,8 +2843,8 @@ pub fn audit(
         let mut width: i32 = 0;
         let mut height: i32 = 0;
         AuraGtk::gtk_widget_get_size_request(w, inout width, inout height);
-        let (wtag, wpayload, _, _) = value_of(in words, in offsets, node, PROP_WIDTH);
-        let want_width = if has_property(in words, in offsets, node, PROP_WIDTH)
+        let (wtag, wpayload, _, _) = value_of(in words, in offsets.as_slice(), node, PROP_WIDTH);
+        let want_width = if has_property(in words, in offsets.as_slice(), node, PROP_WIDTH)
             && wtag == TAG_INT
         {
             wrapping_i32(wpayload)
@@ -2788,14 +2855,11 @@ pub fn audit(
             return false;
         }
         // Children, in order.
-        let kids = word(in words, wrapping_add(at, NODE_KIDS));
+        let kids = word(in words, at +% NODE_KIDS);
         let first = children_at(in words, at);
         let mut child = AuraGtk::gtk_widget_get_first_child(w);
         for k in 0..kids {
-            let expected = match reconciler_widget(
-                in ui.core,
-                word(in words, wrapping_add(first, k))
-            ) {
+            let expected = match reconciler_widget(in ui.core, word(in words, first +% k)) {
                 Option::Some(c) => word(in ui.widget.as_slice(), c),
                 Option::None => return false,
             };
@@ -2829,8 +2893,7 @@ fn decorations_audit(in ui: Gtk) -> bool eff [Ffi[AuraGtk]] {
         };
         let w = word(in ui.widget.as_slice(), serial);
         let at = word(in ui.deco_start.as_slice(), d);
-        let classes = ui.deco_text
-            .as_slice()[at..wrapping_add(at, word(in ui.deco_len.as_slice(), d))];
+        let classes = ui.deco_text[at..(at +% (word(in ui.deco_len.as_slice(), d)))];
         if !has_classes(w, in classes) {
             return false;
         }
@@ -2868,14 +2931,14 @@ fn decorations_audit(in ui: Gtk) -> bool eff [Ffi[AuraGtk]] {
 
 // Every name of `names` is a CSS class of `w`.
 fn has_classes(w: u64, in names: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
-    if names.len() == 0 {
+    if names.is_empty() {
         return true;
     }
     let mut at: u64 = 0;
     loop {
         let mut end = at;
         while end < names.len() && word_byte(in names, end) != CLASS_SEPARATOR {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         match AuraGtk::gtk_widget_has_css_class(w, in names[at..end]) {
             Result::Ok(has) => {
@@ -2888,7 +2951,7 @@ fn has_classes(w: u64, in names: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
         if end >= names.len() {
             return true;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
 }
 
@@ -2904,10 +2967,10 @@ fn grid_cells_right(w: u64, manager: u64, columns: u64) -> bool eff [Ffi[AuraGtk
             return false;
         }
         child = AuraGtk::gtk_widget_get_next_sibling(child);
-        column = wrapping_add(column, 1);
+        column = column +% 1;
         if column == columns {
             column = 0;
-            row = wrapping_add(row, 1);
+            row = row +% 1;
         }
     }
     true
@@ -2925,10 +2988,10 @@ fn audit_texts(
     if kind == KIND_CONTAINER {
         return true;
     }
-    let (_, _, start, len) = value_of(in words, in offsets, node, PROP_TEXT);
-    let bound = has_property(in words, in offsets, node, PROP_TEXT);
+    let (_, _, start, len) = value_of(in words, in offsets.as_slice(), node, PROP_TEXT);
+    let bound = has_property(in words, in offsets.as_slice(), node, PROP_TEXT);
     let want = if bound {
-        text[start..wrapping_add(start, len)]
+        text[start..start +% len]
     } else {
         "".as_bytes()
     };
@@ -2941,10 +3004,10 @@ fn audit_texts(
     if !text_is(AuraGtk::gtk_entry_get_placeholder_text(w), in want) {
         return false;
     }
-    let (_, _, vstart, vlen) = value_of(in words, in offsets, node, PROP_VALUE);
-    let vbound = has_property(in words, in offsets, node, PROP_VALUE);
+    let (_, _, vstart, vlen) = value_of(in words, in offsets.as_slice(), node, PROP_VALUE);
+    let vbound = has_property(in words, in offsets.as_slice(), node, PROP_VALUE);
     let vwant = if vbound {
-        text[vstart..wrapping_add(vstart, vlen)]
+        text[vstart..vstart +% vlen]
     } else {
         "".as_bytes()
     };
@@ -2956,7 +3019,7 @@ fn audit_texts(
 // Push bytes `from..to` of the little-endian word `w`.
 fn push_word_bytes(inout dst: ChunkSeq[u8], w: u64, from: u64, to: u64) {
     for i in from..to {
-        let shift = wrapping_u32(wrapping_mul(i, BITS_PER_BYTE));
+        let shift = wrapping_u32(i *% BITS_PER_BYTE);
         dst.push(wrapping_u8(wrapping_shr_u64(w, shift) & BYTE_MASK));
     }
 }
@@ -2965,23 +3028,23 @@ fn push_word_bytes(inout dst: ChunkSeq[u8], w: u64, from: u64, to: u64) {
 // go through a zero-padded block of whole words, so no read goes past the buffer.
 fn copy_c_bytes(src: u64, size: u64, inout dst: ChunkSeq[u8]) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let mut words: u64 = 0;
-    while wrapping_mul(words, WORD_BYTES) < size {
-        words = wrapping_add(words, 1);
+    while(words *% WORD_BYTES) < size {
+        words = words +% 1;
     }
-    let block = AuraLibc::calloc(wrapping_add(words, 1), WORD_BYTES);
+    let block = AuraLibc::calloc(words +% 1, WORD_BYTES);
     if block == NULL {
         return;
     }
     let _ = AuraLibc::memcpy(block, src, size);
     let mut at: u64 = 0;
-    while wrapping_add(at, WORD_BYTES) <= size {
-        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(block, at));
+    while(at +% WORD_BYTES) <= size {
+        let w = AuraGlib::g_atomic_pointer_get(block +% at);
         push_word_bytes(inout dst, w, 0, WORD_BYTES);
-        at = wrapping_add(at, WORD_BYTES);
+        at = at +% WORD_BYTES;
     }
-    let rest = wrapping_sub(size, at);
+    let rest = size -% at;
     if rest > 0 {
-        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(block, at));
+        let w = AuraGlib::g_atomic_pointer_get(block +% at);
         push_word_bytes(inout dst, w, 0, rest);
     }
     AuraLibc::free(block);
@@ -3012,27 +3075,27 @@ fn download(
     }
     let mut size: u64 = 0;
     let data = AuraGlib::g_bytes_get_data(bytes, inout size);
-    let row = wrapping_mul(w, IMAGE_BYTES_PER_PIXEL);
-    let needed = wrapping_add(wrapping_mul(stride, wrapping_sub(h, 1)), row);
+    let row = w *% IMAGE_BYTES_PER_PIXEL;
+    let needed = (stride *% (h -% 1)) +% row;
     if stride < row || size < needed {
         AuraGlib::g_bytes_unref(bytes);
         return Result::Err(ImageFault::Download);
     }
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    copy_c_bytes(data, size, inout raw);
+    let mut pixels = ChunkSeq::with_capacity[u8](needed);
+    copy_c_bytes(data, needed, inout pixels);
     AuraGlib::g_bytes_unref(bytes);
-    let mut pixels: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let whole = raw.as_slice();
-    for y in 0..h {
-        let start = wrapping_mul(y, stride);
-        for i in 0..row {
-            match whole.try_get(wrapping_add(start, i)) {
-                Option::Some(v) => pixels.push(v),
-                Option::None => pixels.push(0),
+    // Compact padded rows forward. Since stride >= row each destination
+    // precedes its source, including when the rows overlap.
+    if stride > row {
+        for y in 1..h {
+            for i in 0..row {
+                let byte = pixels.try_get((y *% stride) +% i).unwrap_or(0);
+                let _ = pixels.try_set((y *% row) +% i, byte);
             }
         }
     }
-    image_new(w, h, in pixels.as_slice())
+    pixels.resize(row *% h, 0);
+    image_from_pixels(w, h, sink pixels)
 }
 
 // Render the mounted root widget at its allocated size through the window's own
@@ -3073,9 +3136,9 @@ pub fn screenshot(
     // The viewport is the root's allocation, so transparent margins stay: a
     // `graphene_rect_t` is four floats, x and y (zero) then width and height.
     let viewport = AuraLibc::calloc(1, VIEWPORT_BYTES);
-    let extent = wrapping_shl_u64(widen_u64(to_bits_f32(widen_f32(height))), BITS_PER_WORD_HALF)
-        | widen_u64(to_bits_f32(widen_f32(width)));
-    AuraGlib::g_atomic_pointer_set(wrapping_add(viewport, WORD_BYTES), extent);
+    let extent = wrapping_shl_u64(widen_u64(to_bits_f32(nearest_f32(height))), BITS_PER_WORD_HALF)
+        | widen_u64(to_bits_f32(nearest_f32(width)));
+    AuraGlib::g_atomic_pointer_set(viewport +% WORD_BYTES, extent);
     let texture = AuraGtk::gsk_renderer_render_texture(renderer, node, viewport);
     AuraLibc::free(viewport);
     AuraGtk::gsk_render_node_unref(node);
@@ -3094,14 +3157,14 @@ pub fn save_png(
 ) -> Result[Unit, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     let w = image_width(in image);
     let h = image_height(in image);
-    let pixels = image_pixels(in image);
+    let pixels = image.pixels.as_slice();
     let bytes = AuraGlib::g_bytes_new(in pixels);
     let texture = AuraGtk::gdk_memory_texture_new(
         wrapping_i32(w),
         wrapping_i32(h),
         GDK_FORMAT_R8G8B8A8,
         bytes,
-        wrapping_mul(w, IMAGE_BYTES_PER_PIXEL)
+        w *% IMAGE_BYTES_PER_PIXEL
     );
     AuraGlib::g_bytes_unref(bytes);
     if texture == NULL {

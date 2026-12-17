@@ -28,28 +28,28 @@ copy struct Link {
     height: u64
 }
 
-fn link(in nodes: ChunkSeq[Link], id: u64) -> Link {
+fn link(in nodes: Slice[Link], id: u64) -> Link {
     nodes.try_get(id -% 1).unwrap_or(Link { left: 0, right: 0, height: 0 })
 }
 
 fn replace_link(inout nodes: ChunkSeq[Link], id: u64, left: u64, right: u64) {
-    let a = link(in nodes, left).height;
-    let b = link(in nodes, right).height;
+    let a = link(in nodes.as_slice(), left).height;
+    let b = link(in nodes.as_slice(), right).height;
     let height = if a > b { a +% 1 } else { b +% 1 };
     nodes.try_set(id -% 1, Link { left, right, height });
 }
 
 fn rotate_right(inout nodes: ChunkSeq[Link], id: u64) -> u64 {
-    let root = link(in nodes, id);
-    let pivot = link(in nodes, root.left);
+    let root = link(in nodes.as_slice(), id);
+    let pivot = link(in nodes.as_slice(), root.left);
     replace_link(inout nodes, id, pivot.right, root.right);
     replace_link(inout nodes, root.left, pivot.left, id);
     root.left
 }
 
 fn rotate_left(inout nodes: ChunkSeq[Link], id: u64) -> u64 {
-    let root = link(in nodes, id);
-    let pivot = link(in nodes, root.right);
+    let root = link(in nodes.as_slice(), id);
+    let pivot = link(in nodes.as_slice(), root.right);
     replace_link(inout nodes, id, root.left, pivot.left);
     replace_link(inout nodes, root.right, id, pivot.right);
     root.right
@@ -65,7 +65,7 @@ fn insert_link(
         nodes.push(Link { left: 0, right: 0, height: 1 });
         return nodes.len();
     }
-    let node = link(in nodes, root);
+    let node = link(in nodes.as_slice(), root);
     let mut left = node.left;
     let mut right = node.right;
     // New writes have a greater sequence than every existing write.
@@ -74,17 +74,17 @@ fn insert_link(
     } else {
         right = insert_link(inout nodes, in writes, right, place);
     }
-    let a = link(in nodes, left);
-    let b = link(in nodes, right);
+    let a = link(in nodes.as_slice(), left);
+    let b = link(in nodes.as_slice(), right);
     if a.height > b.height +% 1 {
-        if link(in nodes, a.right).height > link(in nodes, a.left).height {
+        if link(in nodes.as_slice(), a.right).height > link(in nodes.as_slice(), a.left).height {
             left = rotate_left(inout nodes, left);
         }
         replace_link(inout nodes, root, left, right);
         return rotate_right(inout nodes, root);
     }
     if b.height > a.height +% 1 {
-        if link(in nodes, b.left).height > link(in nodes, b.right).height {
+        if link(in nodes.as_slice(), b.left).height > link(in nodes.as_slice(), b.right).height {
             right = rotate_right(inout nodes, right);
         }
         replace_link(inout nodes, root, left, right);
@@ -148,7 +148,17 @@ fn write_at(in writes: Slice[InOutWriteEvent], i: u64) -> InOutWriteEvent {
 }
 
 // Record one write. Returns 0 = Ok, 1 = DuplicateSeq, 2 = OutOfOrder.
-pub fn record_inout_write(inout idx: ChronoTimelineIndex, ev: InOutWriteEvent) -> u32 {
+pub fn record_inout_write(
+    inout idx.{
+        has_last_write,
+        last_write_seq,
+        nodes,
+        root,
+        write_count,
+        writes
+    }: ChronoTimelineIndex,
+    ev: InOutWriteEvent
+) -> u32 {
     if idx.has_last_write {
         if ev.lamport_seq == idx.last_write_seq {
             return 1;
@@ -166,7 +176,7 @@ pub fn record_inout_write(inout idx: ChronoTimelineIndex, ev: InOutWriteEvent) -
 }
 
 // Record one snapshot epoch. Returns 0 = Ok, 3 = SnapshotOutOfOrder.
-pub fn record_snapshot(inout idx: ChronoTimelineIndex, epoch: SnapshotEpoch) -> u32 {
+pub fn record_snapshot(inout idx.{snapshots}: ChronoTimelineIndex, epoch: SnapshotEpoch) -> u32 {
     let n = idx.snapshots.len();
     if n > 0 {
         let prev = snap_at(in idx.snapshots.as_slice(), n -% 1);
@@ -221,7 +231,7 @@ pub fn find_last_writer_before_probed(
     let mut probes: u32 = 0;
     while node != 0 {
         let write = write_at(in all, node -% 1);
-        let children = link(in idx.nodes, node);
+        let children = link(in idx.nodes.as_slice(), node);
         if write.place_hash < place_hash {
             node = children.right;
         } else if write.place_hash > place_hash {
@@ -304,7 +314,7 @@ pub fn last_watched_before(
             has_snapshot: false,
             snapshot: empty_snapshot(),
             write: empty_write(),
-            probes: probes,
+            probes,
         }
     } else {
         let target = write_at(in writes, lo -% 1);
@@ -335,24 +345,65 @@ test {
 // Stable insertion sort by `lamport_seq`, returning how many input positions moved.
 pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
     let n = writes.len();
-    let mut orig_seqs: ChunkSeq[u64] = ChunkSeq::new();
-    let mut k: u64 = 0;
-    loop {
-        if k >= n {
-            break;
-        }
-        orig_seqs.push(write_at(in writes.as_slice(), k).lamport_seq);
-        k = k +% 1;
+    // The live trace is already ordered. Restrict the repair and rank
+    // checks to the smallest span containing all inversions.
+    if n < 2 {
+        return 0;
     }
-    let mut i: u64 = 1;
+    let mut hi: u64 = 0;
+    let mut maximum = write_at(in writes.as_slice(), 0).lamport_seq;
+    for i in 1..n {
+        let seq = write_at(in writes.as_slice(), i).lamport_seq;
+        if seq < maximum {
+            hi = i +% 1;
+        } else {
+            maximum = seq;
+        }
+    }
+    if hi == 0 {
+        return 0;
+    }
+    let mut lo = hi;
+    let mut minimum = maximum;
+    let mut k = hi;
+    while k > 0 {
+        k = k -% 1;
+        let seq = write_at(in writes.as_slice(), k).lamport_seq;
+        if seq > minimum {
+            lo = k;
+        } else {
+            minimum = seq;
+        }
+    }
+    // A position retains its sequence number iff it lies in that number's
+    // final rank interval, including ties regardless of the event payload.
+    let mut moved: u64 = 0;
+    for pos in lo..hi {
+        let seq = write_at(in writes.as_slice(), pos).lamport_seq;
+        let mut first = lo;
+        let mut last = lo;
+        for j in lo..hi {
+            let other = write_at(in writes.as_slice(), j).lamport_seq;
+            if other < seq {
+                first = first +% 1;
+            }
+            if other <= seq {
+                last = last +% 1;
+            }
+        }
+        if pos < first || pos >= last {
+            moved = moved +% 1;
+        }
+    }
+    let mut i = lo +% 1;
     loop {
-        if i >= n {
+        if i >= hi {
             break;
         }
         let key = write_at(in writes.as_slice(), i);
         let mut j = i;
         loop {
-            if j == 0 {
+            if j == lo {
                 break;
             }
             let prev = write_at(in writes.as_slice(), j -% 1);
@@ -364,21 +415,6 @@ pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
         }
         let _ = writes.try_set(j, key);
         i = i +% 1;
-    }
-    let mut moved: u64 = 0;
-    let mut m: u64 = 0;
-    loop {
-        if m >= n {
-            break;
-        }
-        let orig = match orig_seqs.try_get(m) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        if orig != write_at(in writes.as_slice(), m).lamport_seq {
-            moved = moved +% 1;
-        }
-        m = m +% 1;
     }
     moved
 }

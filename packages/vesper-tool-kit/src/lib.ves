@@ -34,9 +34,24 @@ const DIGIT_ZERO: u8 = 48;
 const LETTER_A_LESS_TEN: u8 = 87;
 const NIBBLE_BITS: u8 = 4;
 const NIBBLE_BITS_SHIFT: u64 = 4;
+const U64_HEX_DIGITS: u64 = 16;
 const NIBBLE_MASK: u8 = 15;
 const DECIMAL_BASE: u64 = 10;
 const JSON_INDENT: Str = "  ";
+
+// A pass borrows whole vectors so recursive operations get independent storage.
+pub fn take_vector[T](inout pool: ChunkSeq[ChunkSeq[T]]) -> ChunkSeq[T] {
+    match pool.pop() {
+        Option::Some(values) => values,
+        Option::None => ChunkSeq::new[T](),
+    }
+}
+
+pub fn return_vector[T](inout pool: ChunkSeq[ChunkSeq[T]], sink values: ChunkSeq[T]) {
+    let mut buf = values;
+    buf.clear();
+    pool.push(sink buf);
+}
 
 // The arguments after the program name, as `std::env::args().skip(1)`
 // gives them: the bytes of all of them, and where each one ends.
@@ -70,10 +85,7 @@ pub fn argument(in args: Arguments, i: u64) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut start: u64 = 0;
     if i > 0 {
-        start = match args.ends.try_get(wrapping_sub(i, 1)) {
-            Option::Some(e) => e,
-            Option::None => 0,
-        };
+        start = args.ends.try_get(i -% 1).unwrap_or(0);
     }
     let end = match args.ends.try_get(i) {
         Option::Some(e) => e,
@@ -97,15 +109,12 @@ pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
-    match bytes.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
+    bytes.try_get(i).unwrap_or(0)
 }
 
 // Whether `text` starts with the byte `first`.
 pub fn starts_with_byte(in text: Slice[u8], first: u8) -> bool {
-    text.len() != 0 && byte_at(in text, 0) == first
+    !text.is_empty() && byte_at(in text, 0) == first
 }
 
 // Write `text` to standard output; false when the write failed (Rust's
@@ -140,32 +149,31 @@ pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL_BASE {
         push_decimal(inout r#out, value / DECIMAL_BASE);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+    r#out.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
 }
 
 // One lowercase hex digit of the low nibble of `nibble`.
 pub fn hex_digit(nibble: u8) -> u8 {
     let n = nibble & NIBBLE_MASK;
     if n < 10 {
-        wrapping_add(n, DIGIT_ZERO)
+        n +% DIGIT_ZERO
     } else {
-        wrapping_add(n, LETTER_A_LESS_TEN)
+        n +% LETTER_A_LESS_TEN
     }
 }
 
 // The low `digits` hex digits of `value`, lowercase, zero padded
 // (`{value:0digits$x}`).
 pub fn push_hex(inout r#out: ChunkSeq[u8], value: u64, digits: u64) {
-    let mut low_first: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut rest = value;
-    for _i in 0..digits {
-        low_first.push(hex_digit(wrapping_u8(rest & widen_u64(NIBBLE_MASK))));
-        rest = rest >> NIBBLE_BITS_SHIFT;
-    }
     let mut at = digits;
     while at > 0 {
-        at = wrapping_sub(at, 1);
-        r#out.push(byte_at(in low_first.as_slice(), at));
+        at = at -% 1;
+        let nibble = if at < U64_HEX_DIGITS {
+            wrapping_u8(wrapping_shr_u64(value, wrapping_u32(at *% NIBBLE_BITS_SHIFT)))
+        } else {
+            0
+        };
+        r#out.push(hex_digit(nibble));
     }
 }
 
@@ -240,12 +248,12 @@ fn stage_prefix(in path: Slice[u8]) -> ChunkSeq[u8] {
             here.extend(in CURRENT_DIRECTORY.as_bytes());
             return here;
         }
-        if byte_at(in path, wrapping_sub(at, 1)) == SLASH {
+        if byte_at(in path, at -% 1) == SLASH {
             let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
             prefix.extend(in path[0..at]);
             return prefix;
         }
-        at = wrapping_sub(at, 1);
+        at = at -% 1;
     }
 }
 
@@ -273,7 +281,7 @@ pub fn atomic_write(
     in path: Slice[u8],
     in data: Slice[u8],
     inout message: ChunkSeq[u8]
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+) -> bool eff [Ffi[StdFs]] {
     let mut staging = stage_prefix(in path);
     staging.extend(in STAGE_PREFIX.as_bytes());
     push_decimal(inout staging, widen_u64(process_id()));
@@ -285,7 +293,7 @@ pub fn atomic_write(
     match replace_failure(in path, in data, in staging.as_slice(), inout staged) {
         Option::Some(e) => {
             message.clear();
-            if staged || staging.len() == 0 {
+            if staged || staging.is_empty() {
                 message.extend(in path);
             } else {
                 message.extend(in staging.as_slice());
@@ -331,7 +339,7 @@ const FOUR_SECOND_HIGH_LAST: u8 = 143;
 // `str::parse::<u64>`: an optional `+` and decimal digits.
 pub fn parse_decimal(in text: Slice[u8], inout value: u64) -> bool {
     let mut start: u64 = 0;
-    if text.len() != 0 && byte_at(in text, 0) == PLUS {
+    if !text.is_empty() && byte_at(in text, 0) == PLUS {
         start = 1;
     }
     if start >= text.len() {
@@ -346,8 +354,8 @@ pub fn parse_decimal(in text: Slice[u8], inout value: u64) -> bool {
         if acc > U64_LAST_DIGIT_LIMIT {
             return false;
         }
-        let scaled = wrapping_mul(acc, DECIMAL_RADIX);
-        let next = wrapping_add(scaled, widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        let scaled = acc *% DECIMAL_RADIX;
+        let next = scaled +% widen_u64(c -% DIGIT_ZERO);
         if next < scaled {
             return false;
         }
@@ -368,7 +376,7 @@ pub fn utf8_error(in text: Slice[u8], inout message: ChunkSeq[u8]) -> bool {
         }
         let first = byte_at(in text, i);
         if first < CONTINUATION_LOW {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         let mut need: u64 = 0;
@@ -398,8 +406,8 @@ pub fn utf8_error(in text: Slice[u8], inout message: ChunkSeq[u8]) -> bool {
             push_decimal(inout message, i);
             return true;
         }
-        for k in 1..wrapping_add(need, 1) {
-            let at_k = wrapping_add(i, k);
+        for k in 1..(need +% 1) {
+            let at_k = i +% k;
             if at_k >= n {
                 put(inout message, "incomplete utf-8 byte sequence from index ");
                 push_decimal(inout message, i);
@@ -416,7 +424,7 @@ pub fn utf8_error(in text: Slice[u8], inout message: ChunkSeq[u8]) -> bool {
                 return true;
             }
         }
-        i = wrapping_add(i, wrapping_add(need, 1));
+        i = i +% (need +% 1);
     }
 }
 

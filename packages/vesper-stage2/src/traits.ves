@@ -49,6 +49,8 @@ use @vesper/place-ir-lower::ops::{
 };
 use @vesper/wasm-backend::ir::{Pair};
 
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // The low word of a span: its position in the module.
@@ -139,9 +141,7 @@ fn same_effect_arguments(in types: Types, a: EffNode, b: EffNode) -> bool {
         return false;
     }
     for i in 0..w(a.n) {
-        if u32_at(in types.items, wrapping_add(w(a.a), i))
-            != u32_at(in types.items, wrapping_add(w(b.a), i))
-        {
+        if u32_at(in types.items, w(a.a) +% i) != u32_at(in types.items, w(b.a) +% i) {
             return false;
         }
     }
@@ -157,7 +157,7 @@ fn capture_slot(
     effect: EffNode
 ) -> Option[Pair] {
     for i in 0..handlers.len() {
-        let index = u64_at(in handlers, wrapping_sub(wrapping_sub(handlers.len(), 1), i));
+        let index = u64_at(in handlers, (handlers.len() -% 1) -% i);
         let site = a.ex(index);
         let h = a.handler(site.a);
         if h.eff_name != effect.name
@@ -168,25 +168,23 @@ fn capture_slot(
         }
         let mut matches = true;
         for j in 0..h.arg_ty_count {
-            if n32(a.x(wrapping_add(h.arg_ty_start, j)))
-                != u32_at(in types.items, wrapping_add(w(effect.a), j))
-            {
+            if n32(a.x(h.arg_ty_start +% j)) != u32_at(in types.items, w(effect.a) +% j) {
                 matches = false;
             }
         }
         if matches {
             return Option::Some(Pair {
-                name: wrapping_add(region_identity(inout names, site.s0), 1),
+                name: region_identity(inout names, site.s0) +% 1,
                 ty: h.label,
             });
         }
     }
     let formals = types.row(f.effects);
     for i in 0..w(formals.n) {
-        let formal = types.effect_at(wrapping_add(w(formals.a), i));
+        let formal = types.effect_at(w(formals.a) +% i);
         if same_effect_arguments(in types, effect, formal) {
             return Option::Some(Pair {
-                name: wrapping_add(function_region_name(inout names, f.name, i), 1),
+                name: function_region_name(inout names, f.name, i) +% 1,
                 ty: formal.label,
             });
         }
@@ -203,7 +201,7 @@ pub fn prepare_row_captures(
     inout names: Names,
     inout types: Types
 ) {
-    if tr.bounds.len() == 0 {
+    if tr.bounds.is_empty() {
         return;
     }
     let mut needed = false;
@@ -211,7 +209,7 @@ pub fn prepare_row_captures(
         let e = a.ex(i);
         if e.kind == X_CALL {
             for j in 0..e.m {
-                let ty = types.node(n32(a.x(wrapping_add(e.c, j))));
+                let ty = types.node(n32(a.x(e.c +% j)));
                 if ty.kind == TyKind::Row && types.row(ty.r2).n != 0 {
                     needed = true;
                     break;
@@ -274,7 +272,7 @@ fn capture_in_expression(
 }
 
 fn capture_arguments(
-    inout tr: TraitInfo,
+    inout tr.{capability_sources, scoped_arguments}: TraitInfo,
     in a: IrAst,
     inout names: Names,
     inout types: Types,
@@ -283,7 +281,7 @@ fn capture_arguments(
     in handlers: ChunkSeq[u64]
 ) {
     for j in 0..call.m {
-        let raw = n32(a.x(wrapping_add(call.c, j)));
+        let raw = n32(a.x(call.c +% j));
         let node = types.node(raw);
         if node.kind != TyKind::Row {
             continue;
@@ -293,7 +291,7 @@ fn capture_arguments(
         let mut args = ChunkSeq::new[u32]();
         let mut changed = false;
         for k in 0..w(row.n) {
-            let mut effect = types.effect_at(wrapping_add(w(row.a), k));
+            let mut effect = types.effect_at(w(row.a) +% k);
             if let Option::Some(slot) = capture_slot(
                 in a,
                 in types,
@@ -308,7 +306,7 @@ fn capture_arguments(
             }
             let first = n32(args.len());
             for m in 0..w(effect.n) {
-                args.push(u32_at(in types.items, wrapping_add(w(effect.a), m)));
+                args.push(u32_at(in types.items, w(effect.a) +% m));
             }
             effect.a = first;
             effects.push(effect);
@@ -368,13 +366,13 @@ fn evidence_matches(in tr: TraitInfo, in types: Types, formal: u32, actual: u32)
     let mut matched = ChunkSeq::new[bool]();
     matched.resize(w(supplied.n), false);
     for i in 0..w(expected.n) {
-        let ef = types.effect_at(wrapping_add(w(expected.a), i));
+        let ef = types.effect_at(w(expected.a) +% i);
         let mut found = false;
         for k in 0..w(supplied.n) {
             if matched.try_get(k).unwrap_or(false) {
                 continue;
             }
-            let mut given = types.effect_at(wrapping_add(w(supplied.a), k));
+            let mut given = types.effect_at(w(supplied.a) +% k);
             for j in 0..tr.capability_sources.len() {
                 if let Option::Some(slot) = tr.capability_sources.try_get(j) {
                     if slot.name == given.label {
@@ -429,7 +427,7 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         traits_by_name: trait_rows(0),
         confs_by_trait: trait_rows(0),
         bounds_by_owner: trait_rows(0),
-        active: active,
+        active,
         scoped_arguments: ChunkSeq::new[ScopedArgument](),
         capability_sources: ChunkSeq::new[Pair](),
         traits: ChunkSeq::new[TraitRow](),
@@ -505,7 +503,10 @@ fn trait_cursor(in rows: TraitRows, symbol: u32, count: u64) -> TraitCursor {
     TraitCursor { row, count, indexed }
 }
 
-fn next_trait_row(in rows: TraitRows, inout cursor: TraitCursor) -> Option[u64] {
+fn next_trait_row(
+    in rows: TraitRows,
+    inout cursor.{row, count, indexed}: TraitCursor
+) -> Option[u64] {
     let row = cursor.row;
     if row >= cursor.count {
         return Option::None;
@@ -518,7 +519,9 @@ fn next_trait_row(in rows: TraitRows, inout cursor: TraitCursor) -> Option[u64] 
     Option::Some(row)
 }
 
-pub fn index_trait_rows(inout tr: TraitInfo) {
+pub fn index_trait_rows(
+    inout tr.{bounds_by_owner, confs_by_trait, traits_by_name, bounds, confs, traits}: TraitInfo
+) {
     let mut traits = trait_rows(tr.traits.len());
     for k in 0..tr.traits.len() {
         let i = tr.traits.len() -% 1 -% k;
@@ -565,11 +568,11 @@ pub fn is_stub(in tr: TraitInfo, sym: u32) -> bool {
     u32_at(in tr.is_stub, w(sym)) != 0
 }
 
-pub fn mark_for_instantiation(inout tr: TraitInfo, sym: u32) {
+pub fn mark_for_instantiation(inout tr.{specialized}: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.specialized, sym, 1);
 }
 
-pub fn mark_stub(inout tr: TraitInfo, sym: u32) {
+pub fn mark_stub(inout tr.{is_stub}: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.is_stub, sym, 1);
 }
 
@@ -615,7 +618,7 @@ pub fn stub_of(in tr: TraitInfo, name: u32, method: u32) -> u32 {
     }
     let t = trait_at(in tr, ti);
     for k in 0..w(t.mn) {
-        let mi = wrapping_add(w(t.m0), k);
+        let mi = w(t.m0) +% k;
         if u32_at(in tr.methods, mi) == method {
             return u32_at(in tr.stubs, mi);
         }
@@ -628,7 +631,7 @@ pub fn stub_trait(in tr: TraitInfo, stub: u32) -> u32 {
     for ti in 0..tr.traits.len() {
         let t = trait_at(in tr, ti);
         for k in 0..w(t.mn) {
-            if u32_at(in tr.stubs, wrapping_add(w(t.m0), k)) == stub {
+            if u32_at(in tr.stubs, w(t.m0) +% k) == stub {
                 return t.name;
             }
         }
@@ -698,7 +701,7 @@ pub fn bound_stream_signature(
     };
     let mut vars = vars_new();
     for i in 0..w(decl.gn) {
-        let parameter = match tr.trait_generics.try_get(wrapping_add(w(decl.g0), i)) {
+        let parameter = match tr.trait_generics.try_get(w(decl.g0) +% i) {
             Option::Some(parameter) => parameter,
             Option::None => return stream_target(NONE32),
         };
@@ -710,7 +713,7 @@ pub fn bound_stream_signature(
         } else {
             if types.kind(argument) == TyKind::Row
                 || types.kind(argument) == TyKind::Infer
-                || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
+                || mode_of(in types, in names, in world, argument, in bounds) > parameter.bound
             {
                 return stream_target(NONE32);
             }
@@ -726,7 +729,7 @@ pub fn bound_stream_signature(
 pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     let c = conf_at(in tr, ci);
     for k in 0..w(c.fnn) {
-        let fi = wrapping_add(w(c.f0), k);
+        let fi = w(c.f0) +% k;
         if u32_at(in tr.cf_method, fi) == method {
             return u32_at(in tr.cf_fn, fi);
         }
@@ -882,13 +885,13 @@ pub copy struct ProjectionSite {
 }
 
 pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
-    if tr.associated.len() == 0 {
+    if tr.associated.is_empty() {
         return NONE64;
     }
     for ci in 0..tr.confs.len() {
         let conf = conf_at(in tr, ci);
         for i in 0..w(conf.fnn) {
-            if u32_at(in tr.cf_fn, wrapping_add(w(conf.f0), i)) == function {
+            if u32_at(in tr.cf_fn, w(conf.f0) +% i) == function {
                 return ci;
             }
         }
@@ -967,7 +970,7 @@ pub fn normalize_associated(
     ty: u32,
     site: ProjectionSite
 ) -> u32 {
-    if tr.associated.len() == 0 {
+    if tr.associated.is_empty() {
         return ty;
     }
     let mut budget = PROJECTION_WORK;
@@ -986,12 +989,12 @@ fn normalize_associated_type(
     if budget == 0 || depth == PROJECTION_DEPTH {
         return ty;
     }
-    budget = wrapping_sub(budget, 1);
+    budget = budget -% 1;
     let node = types.node(ty);
     if site.conf != NONE64 && is_projection_self(in names, in types, ty) {
         return conf_at(in tr, site.conf).self_ty;
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     if node.kind == TyKind::Named
         && node.n == PROJECTION_ARITY
         && names.spells(node.name, in PROJECTION_TYPE_NAME.as_bytes())
@@ -1111,19 +1114,19 @@ pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: Chunk
         let row = types.row(types.node(ty).r2);
         r#out.extend(in ROW_TYPE_KEY.as_bytes());
         if row.tail != 0 {
-            names.write(wrapping_sub(row.tail, 1), inout r#out);
+            names.write(row.tail -% 1, inout r#out);
         }
         for i in 0..w(row.n) {
-            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            let effect = types.effect_at(w(row.a) +% i);
             r#out.extend(in "-1-".as_bytes());
             if effect.label != 0 {
-                names.write(wrapping_sub(effect.label, 1), inout r#out);
+                names.write(effect.label -% 1, inout r#out);
             }
             r#out.extend(in "-0-".as_bytes());
             names.write(effect.name, inout r#out);
             for j in 0..w(effect.n) {
                 r#out.extend(in "-1-".as_bytes());
-                let arg = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                let arg = u32_at(in types.items, w(effect.a) +% j);
                 key_segment(in types, in names, arg, inout r#out);
             }
             r#out.extend(in "-2".as_bytes());
@@ -1219,7 +1222,7 @@ pub struct TraitCalls {
 
 impl TraitCalls {
     pub fn record_model_method(
-        inout self,
+        inout self.{calls},
         in tr: TraitInfo,
         caller: u32,
         model: u32,
@@ -1238,14 +1241,14 @@ impl TraitCalls {
                         s0: call.s0,
                         s1: call.s1,
                         site: TraitCallSite::Explicit,
-                        caller: caller,
-                        target: target,
+                        caller,
+                        target,
                         recv: conf.self_ty,
                         stub: false,
                         boxed: false,
                         trait_name: conf.trait_name,
                         stream_bound: NONE32,
-                        method: method
+                        method
                     });
                 }
                 return target;
@@ -1260,13 +1263,13 @@ pub fn split_last_colon(inout names: Names, sym: u32) -> (u32, u32) {
     let mut split: u64 = NONE64;
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= n {
+        if (i +% 1) >= n {
             break;
         }
-        if names.byte(sym, i) == COLON && names.byte(sym, wrapping_add(i, 1)) == COLON {
+        if names.byte(sym, i) == COLON && names.byte(sym, i +% 1) == COLON {
             split = i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if split == NONE64 {
         return (NONE32, sym);
@@ -1277,8 +1280,8 @@ pub fn split_last_colon(inout names: Names, sym: u32) -> (u32, u32) {
         qb.push(names.byte(sym, k));
     }
     let mut sb = ChunkSeq::new[u8]();
-    let s0 = wrapping_add(split, PATH_SEPARATOR_BYTES);
-    sb.reserve(wrapping_sub(n, s0));
+    let s0 = split +% PATH_SEPARATOR_BYTES;
+    sb.reserve(n -% s0);
     for k in s0..n {
         sb.push(names.byte(sym, k));
     }
@@ -1336,11 +1339,11 @@ pub fn is_object(inout names: Names, in types: Types, ty: u32) -> bool {
 // (src/dyn_trait.rs `stub_name`).
 pub fn vtable_stub_name(inout names: Names, trait_name: u32, method: u32) -> u32 {
     let mut buf = ChunkSeq::new[u8]();
-    vtable_stub_text(inout names, trait_name, method, inout buf);
+    vtable_stub_text(in names, trait_name, method, inout buf);
     names.intern(in buf.as_slice())
 }
 
-fn vtable_stub_text(inout names: Names, trait_name: u32, method: u32, inout buf: ChunkSeq[u8]) {
+fn vtable_stub_text(in names: Names, trait_name: u32, method: u32, inout buf: ChunkSeq[u8]) {
     buf.extend(in VTABLE_STUB.as_bytes());
     names.write(trait_name, inout buf);
     buf.push(DOLLAR);
@@ -1442,14 +1445,14 @@ pub fn mono_plan_new() -> MonoPlan {
 pub fn copy_plan(in plan: MonoPlan) -> MonoPlan {
     MonoPlan {
         active: plan.active,
-        insts: copy_insts(in plan.insts),
-        pairs: copy_pairs(in plan.pairs),
-        renames: copy_renames(in plan.renames),
+        insts: copy_insts(in plan.insts.as_slice()),
+        pairs: copy_pairs(in plan.pairs.as_slice()),
+        renames: copy_renames(in plan.renames.as_slice()),
         evs: copy_seq[Evidence](in plan.evs),
         dropped: copy_seq[u32](in plan.dropped),
         boxed: copy_seq[u32](in plan.boxed),
-        thunks: copy_thunks(in plan.thunks),
-        vtabs: copy_vtabs(in plan.vtabs)
+        thunks: copy_thunks(in plan.thunks.as_slice()),
+        vtabs: copy_vtabs(in plan.vtabs.as_slice())
     }
 }
 
@@ -1457,12 +1460,12 @@ pub fn copy_dyn_out(in d: DynOut) -> DynOut {
     DynOut {
         stubs: copy_seq[u32](in d.stubs),
         stub_slots: copy_seq[u32](in d.stub_slots),
-        vtabs: copy_vtabs(in d.vtabs),
+        vtabs: copy_vtabs(in d.vtabs.as_slice()),
         slots: copy_seq[u32](in d.slots)
     }
 }
 
-fn copy_insts(in seq: ChunkSeq[Inst]) -> ChunkSeq[Inst] {
+fn copy_insts(in seq: Slice[Inst]) -> ChunkSeq[Inst] {
     let mut r#out = ChunkSeq::with_capacity[Inst](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1480,7 +1483,7 @@ fn copy_insts(in seq: ChunkSeq[Inst]) -> ChunkSeq[Inst] {
     r#out
 }
 
-fn copy_pairs(in seq: ChunkSeq[Pair]) -> ChunkSeq[Pair] {
+fn copy_pairs(in seq: Slice[Pair]) -> ChunkSeq[Pair] {
     let mut r#out = ChunkSeq::with_capacity[Pair](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1491,7 +1494,7 @@ fn copy_pairs(in seq: ChunkSeq[Pair]) -> ChunkSeq[Pair] {
     r#out
 }
 
-fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
+fn copy_renames(in seq: Slice[Rename]) -> ChunkSeq[Rename] {
     let mut r#out = ChunkSeq::with_capacity[Rename](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1510,7 +1513,7 @@ fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
     r#out
 }
 
-fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
+fn copy_thunks(in seq: Slice[Thunk]) -> ChunkSeq[Thunk] {
     let mut r#out = ChunkSeq::with_capacity[Thunk](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1528,7 +1531,7 @@ fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
     r#out
 }
 
-fn copy_vtabs(in seq: ChunkSeq[VTab]) -> ChunkSeq[VTab] {
+fn copy_vtabs(in seq: Slice[VTab]) -> ChunkSeq[VTab] {
     let mut r#out = ChunkSeq::with_capacity[VTab](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1554,7 +1557,7 @@ pub fn thunk_at(in plan: MonoPlan, i: u64) -> Thunk {
     }
 }
 
-fn mark_boxed(inout plan: MonoPlan, trait_name: u32) {
+fn mark_boxed(inout plan.{boxed}: MonoPlan, trait_name: u32) {
     for i in 0..plan.boxed.len() {
         if u32_at(in plan.boxed, i) == trait_name {
             return;
@@ -1588,7 +1591,7 @@ pub fn dyn_out(in plan: MonoPlan, in tr: TraitInfo, inout names: Names) -> DynOu
     for bi in 0..plan.boxed.len() {
         let t = trait_at(in tr, trait_index(in tr, u32_at(in plan.boxed, bi)));
         for k in 0..w(t.mn) {
-            let m = u32_at(in tr.methods, wrapping_add(w(t.m0), k));
+            let m = u32_at(in tr.methods, w(t.m0) +% k);
             r#out.stubs.push(vtable_stub_name(inout names, t.name, m));
             r#out.stub_slots.push(n32(k));
         }
@@ -1622,9 +1625,9 @@ pub fn inst_vars(in plan: MonoPlan, ctx: u32) -> Vars {
     if ctx == 0 {
         return vars;
     }
-    let inst = inst_at(in plan, wrapping_sub(w(ctx), 1));
+    let inst = inst_at(in plan, w(ctx) -% 1);
     for i in 0..inst.vn {
-        match plan.pairs.try_get(wrapping_add(inst.v0, i)) {
+        match plan.pairs.try_get(inst.v0 +% i) {
             Option::Some(p) => vars.set(p.name, p.ty),
             Option::None => {},
         }
@@ -1657,13 +1660,13 @@ pub fn find_site_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64, site: u8)
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         let r = match plan.renames.try_get(mid) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
         if rename_lt(in r, ctx, s0, s1, site) {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -1705,7 +1708,7 @@ pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> boo
     if k == TyKind::Named && types.arity(ty) == 0 {
         let nm = types.name(ty);
         for gi in 0..f.generic_count {
-            match a.gens.try_get(wrapping_add(f.generic_start, gi)) {
+            match a.gens.try_get(f.generic_start +% gi) {
                 Option::Some(g) => {
                     if g.name == nm {
                         return true;
@@ -1734,9 +1737,9 @@ pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> boo
             return true;
         }
         for i in 0..w(row.n) {
-            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            let effect = types.effect_at(w(row.a) +% i);
             for j in 0..w(effect.n) {
-                let ty = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                let ty = u32_at(in types.items, w(effect.a) +% j);
                 if mentions_generic(in a, in types, in f, ty) {
                     return true;
                 }
@@ -1765,7 +1768,7 @@ struct Planner {
 }
 
 fn push_rename(
-    inout p: Planner,
+    inout p.{plan.renames}: Planner,
     ctx: u32,
     s0: u64,
     s1: u64,
@@ -1774,15 +1777,13 @@ fn push_rename(
     pass0: u8,
     inst: bool
 ) {
-    p.plan
-        .renames
-        .push(Rename { ctx: ctx, s0: s0, s1: s1, site, target: target, pass0: pass0, inst: inst });
+    p.plan.renames.push(Rename { ctx, s0, s1, site, target, pass0, inst });
 }
 
 // `Mono::instance`: the instance of `origin` at `vars` (in the order of
 // its generics), made on first use.
 fn instance(
-    inout p: Planner,
+    inout p.{depths, index, limit_hit, work, depth, plan}: Planner,
     in a: IrAst,
     in tr: TraitInfo,
     inout names: Names,
@@ -1797,7 +1798,7 @@ fn instance(
     };
     let mut args = ChunkSeq::new[Pair]();
     for gi in 0..f.generic_count {
-        match a.gens.try_get(wrapping_add(f.generic_start, gi)) {
+        match a.gens.try_get(f.generic_start +% gi) {
             Option::Some(g) => {
                 let t = vars.get(g.name);
                 if t != NONE32 {
@@ -1817,8 +1818,8 @@ fn instance(
         }
         let mut same = true;
         for k in 0..evs.len() {
-            let left = evidence_at(in evs, k);
-            let right = evidence_at(in p.plan.evs, wrapping_add(inst.e0, k));
+            let left = evidence_at(in evs.as_slice(), k);
+            let right = evidence_at(in p.plan.evs.as_slice(), inst.e0 +% k);
             if left.conf != right.conf || left.poll != right.poll || left.scope != right.scope {
                 same = false;
             }
@@ -1828,7 +1829,7 @@ fn instance(
                 Option::Some(v) => v.ty,
                 Option::None => NONE32,
             };
-            let y = match p.plan.pairs.try_get(wrapping_add(inst.v0, k)) {
+            let y = match p.plan.pairs.try_get(inst.v0 +% k) {
                 Option::Some(v) => v.ty,
                 Option::None => NONE32,
             };
@@ -1840,7 +1841,7 @@ fn instance(
             return inst.name;
         }
     }
-    let depth = wrapping_add(p.depth, 1);
+    let depth = p.depth +% 1;
     if depth > MAX_MONO_DEPTH || p.index.full(origin) {
         p.limit_hit = true;
         return origin;
@@ -1868,7 +1869,7 @@ fn instance(
     }
     // A named model in the evidence names the instance apart.
     for k in 0..evs.len() {
-        let model = conf_at(in tr, evidence_at(in evs, k).conf).model;
+        let model = conf_at(in tr, evidence_at(in evs.as_slice(), k).conf).model;
         if model != NONE32 {
             buf.push(DOLLAR);
             names.write(model, inout buf);
@@ -1890,40 +1891,26 @@ fn instance(
     }
     let e0 = p.plan.evs.len();
     for k in 0..evs.len() {
-        p.plan.evs.push(evidence_at(in evs, k));
+        p.plan.evs.push(evidence_at(in evs.as_slice(), k));
     }
-    p.plan
-        .insts
-        .push(Inst { origin: origin, name: name, v0: v0, vn: args.len(), e0: e0, en: evs.len() });
+    p.plan.insts.push(Inst { origin, name, v0, vn: args.len(), e0, en: evs.len() });
     p.work.push(n32(p.plan.insts.len()));
     p.depths.push(depth);
     name
 }
 
 fn push_dec(inout r#out: ChunkSeq[u8], v: u64) {
-    let mut digits = ChunkSeq::new[u8]();
-    let mut x = v;
-    loop {
-        digits.push(wrapping_add(48, wrapping_u8(x % 10)));
-        x = x / 10;
-        if x == 0 {
-            break;
-        }
+    if v >= DECIMAL_RADIX {
+        push_dec(inout r#out, v / DECIMAL_RADIX);
     }
-    let n = digits.len();
-    for i in 0..n {
-        match digits.try_get(wrapping_sub(wrapping_sub(n, 1), i)) {
-            Option::Some(d) => r#out.push(d),
-            Option::None => {},
-        }
-    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(v % DECIMAL_RADIX));
 }
 
 fn no_evidence() -> Evidence {
     Evidence { conf: NONE64, poll: NONE32, scope: NONE64 }
 }
 
-fn evidence_at(in values: ChunkSeq[Evidence], i: u64) -> Evidence {
+fn evidence_at(in values: Slice[Evidence], i: u64) -> Evidence {
     match values.try_get(i) {
         Option::Some(value) => value,
         Option::None => no_evidence(),
@@ -1936,7 +1923,7 @@ fn selected_evidence(in tr: TraitInfo, conf: u64, span: u64) -> Evidence {
     let conformance = conf_at(in tr, conf);
     if conformance.gn != 0 {
         for k in 0..w(conformance.fnn) {
-            let owner = u32_at(in tr.cf_fn, wrapping_add(w(conformance.f0), k));
+            let owner = u32_at(in tr.cf_fn, w(conformance.f0) +% k);
             let mut rows = trait_cursor(in tr.bounds_by_owner, owner, tr.bounds.len());
             while let Option::Some(i) = next_trait_row(in tr.bounds_by_owner, inout rows) {
                 if let Option::Some(bound) = tr.bounds.try_get(i) {
@@ -1971,7 +1958,7 @@ fn instance_evidence(
     ty: u32
 ) -> Evidence {
     if ctx != 0 {
-        let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
+        let inst = inst_at(in p.plan, w(ctx) -% 1);
         let vars = inst_vars(in p.plan, ctx);
         let mut bi: u64 = 0;
         let mut rows = trait_cursor(in tr.bounds_by_owner, inst.origin, tr.bounds.len());
@@ -1991,9 +1978,9 @@ fn instance_evidence(
                     || (b.trait_type != NONE32
                         && substitute(inout types, b.trait_type, in vars) == trait_type))
             {
-                return evidence_at(in p.plan.evs, wrapping_add(inst.e0, bi));
+                return evidence_at(in p.plan.evs.as_slice(), inst.e0 +% bi);
             }
-            bi = wrapping_add(bi, 1);
+            bi = bi +% 1;
         }
     }
     no_evidence()
@@ -2079,9 +2066,9 @@ fn callee_evidence(
         };
         if ev.conf == NONE64 {
             return Result::Err(MissingEvidence {
-                callee: callee,
+                callee,
                 trait_name: b.trait_name,
-                receiver: receiver,
+                receiver,
                 applied: b.trait_type != NONE32
             });
         }
@@ -2107,11 +2094,11 @@ fn bound_stream_evidence(
     let bounds = bounds_new();
     let mut mode_valid = false;
     for i in 0..caller.generic_count {
-        let generic = a.generic(wrapping_add(caller.generic_start, i));
+        let generic = a.generic(caller.generic_start +% i);
         if !generic.is_row {
             let actual = caller_vars.get(generic.name);
             if actual != NONE32 {
-                if mode_of(inout types, in names, in world, actual, in bounds) > generic.bound {
+                if mode_of(in types, in names, in world, actual, in bounds) > generic.bound {
                     return no_evidence();
                 }
                 if generic.name == param && actual == receiver {
@@ -2263,7 +2250,7 @@ fn stream_callee_evidence(
     while let Option::Some(i) = next_trait_row(in tr.bounds_by_owner, inout rows) {
         if let Option::Some(bound) = tr.bounds.try_get(i) {
             if bound.owner == callee {
-                let carried = evidence_at(in evidence, selected.len());
+                let carried = evidence_at(in evidence.as_slice(), selected.len());
                 let verified = stream_poll_evidence(
                     inout p,
                     in a,
@@ -2332,7 +2319,7 @@ fn stream_poll_evidence(
     );
     if expected.name == NONE32
         || receiver == NONE32
-        || mode_of(inout types, in names, in world, receiver, in bounds) == TyMode::Linear
+        || mode_of(in types, in names, in world, receiver, in bounds) == TyMode::Linear
     {
         return no_evidence();
     }
@@ -2352,9 +2339,7 @@ fn stream_poll_evidence(
         Option::None => return no_evidence(),
     };
     let item = stream_item(in names, in types, actual.result);
-    if item == NONE32
-        || mode_of(inout types, in names, in world, item, in bounds) == TyMode::Linear
-    {
+    if item == NONE32 || mode_of(in types, in names, in world, item, in bounds) == TyMode::Linear {
         return no_evidence();
     }
     if carried.poll != NONE32 {
@@ -2393,7 +2378,7 @@ fn stream_instance(
     if search.remaining == 0 {
         return NONE32;
     }
-    search.remaining = wrapping_sub(search.remaining, 1);
+    search.remaining = search.remaining -% 1;
     let method = match fn_of(in a, target) {
         Option::Some(method) => method,
         Option::None => return NONE32,
@@ -2401,7 +2386,7 @@ fn stream_instance(
     if method.generic_count == 0 {
         return target;
     }
-    if wrapping_add(p.depth, search.active.len()) >= MAX_MONO_DEPTH {
+    if (p.depth +% search.active.len()) >= MAX_MONO_DEPTH {
         return NONE32;
     }
     let key = wrapping_shl_u64(w(target), SYMBOL_WORD_BITS) | w(receiver);
@@ -2544,7 +2529,7 @@ fn visit(
         if cur == 0 {
             break;
         }
-        let ci = wrapping_sub(w(cur), 1);
+        let ci = w(cur) -% 1;
         cur = n32(u64_at(in p.tc_next, ci));
         let c = match r#out.calls.try_get(ci) {
             Option::Some(v) => v,
@@ -2668,7 +2653,7 @@ fn visit(
         if gcur == 0 {
             break;
         }
-        let gi = wrapping_sub(w(gcur), 1);
+        let gi = w(gcur) -% 1;
         gcur = n32(u64_at(in p.gc_next, gi));
         let g = match r#out.gcalls.try_get(gi) {
             Option::Some(v) => v,
@@ -2684,7 +2669,7 @@ fn visit(
         let mut args = vars_new();
         let mut closed = true;
         for k in 0..g.vn {
-            match r#out.pairs.try_get(wrapping_add(g.v0, k)) {
+            match r#out.pairs.try_get(g.v0 +% k) {
                 Option::Some(pr) => {
                     let t = substitute(inout types, pr.ty, in vars);
                     // A type argument the first check left open (the
@@ -2723,7 +2708,7 @@ fn visit(
         if next_coercion == 0 {
             break;
         }
-        let ci = wrapping_sub(w(next_coercion), 1);
+        let ci = w(next_coercion) -% 1;
         next_coercion = u32_at(in p.co_next, ci);
         let co = match r#out.cos.try_get(ci) {
             Option::Some(v) => v,
@@ -2777,7 +2762,7 @@ fn dyn_vtable(
     let t = trait_at(in tr, ti);
     let t0 = p.plan.thunks.len();
     for k in 0..w(t.mn) {
-        let m = u32_at(in tr.methods, wrapping_add(w(t.m0), k));
+        let m = u32_at(in tr.methods, w(t.m0) +% k);
         let (generated, conf) = if is_stream_trait(in names, trait_name) {
             let conf = select_conf_application(in tr, inout types, trait_name, inner, m, ty, site);
             (conf_fn(in tr, conf, m), conf)
@@ -2808,7 +2793,7 @@ fn dyn_vtable(
             generated
         };
         let mut buf = ChunkSeq::new[u8]();
-        vtable_stub_text(inout names, trait_name, m, inout buf);
+        vtable_stub_text(in names, trait_name, m, inout buf);
         buf.push(DOLLAR);
         key_segment(in types, in names, ty, inout buf);
         let mut name = names.intern(in buf.as_slice());
@@ -2820,17 +2805,12 @@ fn dyn_vtable(
                 break;
             }
         }
-        p.plan.thunks.push(Thunk {
-            name: name,
-            trait_name: trait_name,
-            method: m,
-            self_ty: ty,
-            application: inner,
-            target: target
-        });
+        p.plan
+            .thunks
+            .push(Thunk { name, trait_name, method: m, self_ty: ty, application: inner, target });
     }
-    let tn = wrapping_sub(p.plan.thunks.len(), t0);
-    p.plan.vtabs.push(VTab { object: object, self_ty: ty, t0: t0, tn: tn });
+    let tn = p.plan.thunks.len() -% t0;
+    p.plan.vtabs.push(VTab { object, self_ty: ty, t0, tn });
     Result::Ok(())
 }
 
@@ -2882,7 +2862,7 @@ pub fn mono_plan(
     let mut plan = mono_plan_new();
     plan.active = true;
     let mut p = Planner {
-        plan: plan,
+        plan,
         index: mono_index_new(),
         work: ChunkSeq::new[u32](),
         depths: ChunkSeq::new[u64](),
@@ -2899,7 +2879,7 @@ pub fn mono_plan(
         match r#out.calls.try_get(ci) {
             Option::Some(c) => {
                 p.tc_next.push(widen_u64(u32_at(in p.tc_head, w(c.caller))));
-                set_by_symbol(inout p.tc_head, c.caller, n32(wrapping_add(ci, 1)));
+                set_by_symbol(inout p.tc_head, c.caller, n32(ci +% 1));
             },
             Option::None => p.tc_next.push(0),
         }
@@ -2908,7 +2888,7 @@ pub fn mono_plan(
         match r#out.gcalls.try_get(gi) {
             Option::Some(g) => {
                 p.gc_next.push(widen_u64(u32_at(in p.gc_head, w(g.caller))));
-                set_by_symbol(inout p.gc_head, g.caller, n32(wrapping_add(gi, 1)));
+                set_by_symbol(inout p.gc_head, g.caller, n32(gi +% 1));
             },
             Option::None => p.gc_next.push(0),
         }
@@ -2922,7 +2902,7 @@ pub fn mono_plan(
             break;
         }
         let link = n32(ci);
-        ci = wrapping_sub(ci, 1);
+        ci = ci -% 1;
         if let Option::Some(co) = r#out.cos.try_get(ci) {
             let _ = p.co_next.try_set(ci, u32_at(in p.co_head, w(co.caller)));
             set_by_symbol(inout p.co_head, co.caller, link);
@@ -2967,8 +2947,8 @@ pub fn mono_plan(
         }
         let ctx = u32_at(in p.work, wi);
         p.depth = u64_at(in p.depths, wi);
-        wi = wrapping_add(wi, 1);
-        let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
+        wi = wi +% 1;
+        let inst = inst_at(in p.plan, w(ctx) -% 1);
         let vars = inst_vars(in p.plan, ctx);
         let visited = visit(
             inout p,

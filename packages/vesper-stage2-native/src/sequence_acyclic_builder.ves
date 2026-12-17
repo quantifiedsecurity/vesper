@@ -99,6 +99,74 @@ fn same_value(in low: L, start: u64, len: u64, value: u64) -> bool {
     false
 }
 
+// Reuse one descriptor per loop site only when the binding and every
+// non-consuming receiver read stay within the construction block. A
+// projection, move, view, call or block argument could outlive this visit.
+pub fn local_region_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) -> bool {
+    let block = low.program.block(add(row.b0, origin));
+    let bind_at = inc(at);
+    if bind_at >= add(block.i0, block.ic) {
+        return false;
+    }
+    let owner = binding(in low, low.program.inst(bind_at), call.dest);
+    if owner == n32(NO_VALUE) {
+        return false;
+    }
+    for b in 0..row.bc {
+        let body = low.program.block(add(row.b0, b));
+        let mut borrowed = NO_VALUE;
+        for i in body.i0..add(body.i0, body.ic) {
+            if i == bind_at {
+                continue;
+            }
+            let inst = low.program.inst(i);
+            if same_value(in low, inst.a, inst.n, w(call.dest)) {
+                return false;
+            }
+            if !mentions_root(in low, inst.a, inst.n, owner) {
+                if borrowed != NO_VALUE && same_value(in low, inst.a, inst.n, borrowed) {
+                    return false;
+                }
+                continue;
+            }
+            if b != origin || i <= bind_at {
+                return false;
+            }
+            if borrowed == NO_VALUE {
+                if !(reads(in low, inst, owner, TyPass::Inout)
+                    || reads(in low, inst, owner, TyPass::In))
+                {
+                    return false;
+                }
+                borrowed = w(inst.dest);
+                continue;
+            }
+            let op = sequence_op(in low, inst);
+            if op.is_none()
+                || op == Option::Some(SequenceOp::View)
+                || op == Option::Some(SequenceOp::SubSlice)
+            {
+                return false;
+            }
+            let receiver = match sequence_argument(in low, inst, 0) {
+                Option::Some(receiver) => receiver,
+                Option::None => return false,
+            };
+            if receiver.value != borrowed || receiver.root != inc(w(owner)) {
+                return false;
+            }
+            borrowed = NO_VALUE;
+        }
+        if borrowed != NO_VALUE
+            || mentions_root(in low, body.ta, body.tn, owner)
+            || same_value(in low, body.ta, body.tn, w(call.dest))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn mentions_root(in low: L, start: u64, len: u64, root: u32) -> bool {
     for at in start..add(start, len) {
         let tag = low.program.tag(at);
@@ -137,7 +205,7 @@ pub fn acyclic_builder(in low: L, f: FnR, row: FnRow) -> Option[AcyclicBuilder] 
     {
         return Option::None;
     }
-    let plan = Builder { constructor: create.dest, owner: owner, element: element };
+    let plan = Builder { constructor: create.dest, owner, element };
     let mut capacity: u64 = 0;
     let mut returns: u64 = 0;
     for b in 0..row.bc {
@@ -201,7 +269,7 @@ pub fn acyclic_builder(in low: L, f: FnR, row: FnRow) -> Option[AcyclicBuilder] 
     if returns == 0 {
         return Option::None;
     }
-    Option::Some(AcyclicBuilder { builder: plan, capacity: capacity })
+    Option::Some(AcyclicBuilder { builder: plan, capacity })
 }
 
 fn row_for(in low: L, name: u32) -> Option[FnRow] {
@@ -317,7 +385,7 @@ pub fn byte_forwarder(in low: L, f: FnR, row: FnRow) -> Option[AcyclicBuilder] {
         Option::None => return Option::None,
     };
     Option::Some(AcyclicBuilder {
-        builder: Builder { constructor: n32(NO_VALUE), owner: n32(NO_VALUE), element: element },
+        builder: Builder { constructor: n32(NO_VALUE), owner: n32(NO_VALUE), element },
         capacity: bound
     })
 }

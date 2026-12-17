@@ -80,7 +80,7 @@ fn valid_banner(in value: Str) -> bool {
 
 pub fn make_tcp_readiness(index: u64, sink banner: String) -> Option[Readiness] {
     if valid_banner(in banner.as_str()) {
-        Option::Some(Readiness { tcp_port: Option::Some(index), banner: banner })
+        Option::Some(Readiness { tcp_port: Option::Some(index), banner })
     } else {
         Option::None
     }
@@ -138,7 +138,7 @@ pub struct ContainerLogs {
 }
 
 pub fn container_logs(enabled: bool) -> ContainerLogs {
-    ContainerLogs { enabled: enabled, data: ChunkSeq::new[u8]() }
+    ContainerLogs { enabled, data: ChunkSeq::new[u8]() }
 }
 
 pub fn save_logs(in logs: ContainerLogs, in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
@@ -171,7 +171,7 @@ pub fn append_native_logs(inout logs: ContainerLogs, in workspace: Str) -> bool 
     }
     let path = native_log_path(in workspace);
     handle Fail[IoError] in {
-        let file = read_nofollow_limit(in path.as_bytes(), wrapping_add(PROJECT_LOG_LIMIT, 1));
+        let file = read_nofollow_limit(in path.as_bytes(), PROJECT_LOG_LIMIT +% 1);
         if file.id.regular
             && file.id.size <= PROJECT_LOG_LIMIT
             && file.id.size == file.bytes.len()
@@ -187,13 +187,13 @@ pub fn append_native_logs(inout logs: ContainerLogs, in workspace: Str) -> bool 
     }
 }
 
-fn log_bytes(inout logs: ContainerLogs, in bytes: Slice[u8]) {
+fn log_bytes(inout logs.{data}: ContainerLogs, in bytes: Slice[u8]) {
     let marker = LOG_TRUNCATED.as_bytes();
-    let limit = wrapping_sub(PROJECT_LOG_LIMIT, marker.len());
+    let limit = PROJECT_LOG_LIMIT -% marker.len();
     if logs.data.len() > limit {
         return;
     }
-    let remaining = wrapping_sub(limit, logs.data.len());
+    let remaining = limit -% logs.data.len();
     if bytes.len() > remaining {
         logs.data.extend(in bytes[0..remaining]);
         logs.data.extend(in marker);
@@ -202,7 +202,7 @@ fn log_bytes(inout logs: ContainerLogs, in bytes: Slice[u8]) {
     }
 }
 
-fn log_text(inout logs: ContainerLogs, in value: Str) {
+fn log_text(inout logs.{data}: ContainerLogs, in value: Str) {
     log_bytes(inout logs, in value.as_bytes());
 }
 
@@ -254,7 +254,7 @@ fn capture_logs(
     log_text(inout logs, in "=== service ");
     log_text(inout logs, in service);
     log_text(inout logs, in " ===\n");
-    match invoke(in runtime, in args, LOG_TIMEOUT_MS) {
+    match invoke(in runtime, in args.as_slice(), LOG_TIMEOUT_MS) {
         Option::Some(captured) => {
             log_bytes(inout logs, in captured.stdout_bytes.as_slice());
             log_text(inout logs, in "\n");
@@ -310,7 +310,7 @@ fn clean(in raw: Slice[u8]) -> Option[String] {
                 if first >= last || !whitespace(byte) {
                     break;
                 }
-                first = wrapping_add(first, 1);
+                first = first +% 1;
             },
             _ => {
                 break;
@@ -321,12 +321,12 @@ fn clean(in raw: Slice[u8]) -> Option[String] {
         if last <= first {
             break;
         }
-        match raw.try_get(wrapping_sub(last, 1)) {
+        match raw.try_get(last -% 1) {
             Option::Some(byte) => {
                 if !whitespace(byte) {
                     break;
                 }
-                last = wrapping_sub(last, 1);
+                last = last -% 1;
             },
             _ => {
                 break;
@@ -372,7 +372,7 @@ fn valid_uuid(in text: Str) -> bool {
         if (separated && byte != Ascii::Dash) || (!separated && !hex(byte)) {
             return false;
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     true
 }
@@ -399,10 +399,10 @@ fn push(inout args: ChunkSeq[String], in arg: Str) {
 
 fn invoke(
     in runtime: Podman,
-    in args: ChunkSeq[String],
+    in args: Slice[String],
     timeout_ms: u64
 ) -> Option[Captured] eff [Ffi[StdProcess]] {
-    let limits = Limits { timeout_ms: timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
+    let limits = Limits { timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut cmd = match prepare(
         in runtime.executable.as_str(),
         in runtime.work_dir.as_str(),
@@ -452,7 +452,7 @@ fn output(
     in args: ChunkSeq[String],
     timeout_ms: u64
 ) -> Option[String] eff [Ffi[StdProcess]] {
-    match invoke(in runtime, in args, timeout_ms) {
+    match invoke(in runtime, in args.as_slice(), timeout_ms) {
         Option::Some(captured) => {
             if code(in captured) == Option::Some(0) {
                 clean(in captured.stdout_bytes.as_slice())
@@ -514,7 +514,7 @@ pub fn prewarm_image(in runtime: Podman, in reference: Str) -> bool eff [Ffi[Std
     }
     let pin = reference.as_bytes();
     let digest_label = "sha256:".as_bytes();
-    let expected = pin[wrapping_sub(first_hex, digest_label.len())..pin.len()];
+    let expected = pin[(first_hex -% digest_label.len())..pin.len()];
     if cached_image_matches(in runtime, in reference, in expected) {
         return true;
     }
@@ -523,7 +523,7 @@ pub fn prewarm_image(in runtime: Podman, in reference: Str) -> bool eff [Ffi[Std
     push(inout args, in "--quiet");
     push(inout args, in "--");
     push(inout args, in reference);
-    match invoke(in runtime, in args, IMAGE_PULL_TIMEOUT_MS) {
+    match invoke(in runtime, in args.as_slice(), IMAGE_PULL_TIMEOUT_MS) {
         Option::Some(capture) =>
             code(in capture) == Option::Some(0)
                 && cached_image_matches(in runtime, in reference, in expected),
@@ -577,7 +577,7 @@ fn add_label(inout args: ChunkSeq[String], in key: Str, in value: Str) {
 
 fn create_args(
     in reference: Str,
-    in owner: String,
+    in owner: Str,
     in options: ServiceOptions,
     in scope: Scope
 ) -> ChunkSeq[String] {
@@ -588,8 +588,8 @@ fn create_args(
     push(inout args, in "--security-opt=no-new-privileges");
     push(inout args, in PID_LIMIT);
     push(inout args, in "--name");
-    push(inout args, in owner.as_str());
-    add_label(inout args, in OWNER_LABEL, in owner.as_str());
+    push(inout args, in owner);
+    add_label(inout args, in OWNER_LABEL, in owner);
     if !same(in scope.tag.as_str(), in "") {
         add_label(inout args, in PROJECT_LABEL, in scope.tag.as_str());
         add_label(inout args, in RUNNER_LABEL, in scope.runner.as_str());
@@ -599,7 +599,7 @@ fn create_args(
     if options.cpu_millicores > 0 {
         // A one-second period represents positive whole millicores exactly.
         push(inout args, in "--cpu-period=1000000");
-        let quota = wrapping_mul(widen_u64(options.cpu_millicores), 1000);
+        let quota = widen_u64(options.cpu_millicores) *% 1000;
         args.push(decimal(quota, in "--cpu-quota=", in ""));
     }
     if options.limits.container_port > 0 {
@@ -608,7 +608,7 @@ fn create_args(
     for port in options.ports {
         publish_arg(inout args, port.container_port);
     }
-    if options.limits.container_port == 0 && options.ports.len() == 0 {
+    if options.limits.container_port == 0 && options.ports.is_empty() {
         push(inout args, in "--network=none");
     }
     push(inout args, in "--");
@@ -631,7 +631,7 @@ fn remove(in runtime: Podman, in id: Str) -> bool eff [Ffi[StdProcess]] {
     push(inout args, in "--volumes");
     push(inout args, in "--ignore");
     push(inout args, in id);
-    match invoke(in runtime, in args, COMMAND_TIMEOUT_MS) {
+    match invoke(in runtime, in args.as_slice(), COMMAND_TIMEOUT_MS) {
         Option::Some(result) => code(in result) == Option::Some(0),
         Option::None => false,
     }
@@ -661,10 +661,10 @@ fn recovery_candidate(
             return Option::None;
         },
     };
-    let name_start = wrapping_add(a, 1);
-    let owner_start = wrapping_add(b, 1);
-    let runner_start = wrapping_add(c, 1);
-    let scope_start = wrapping_add(d, 1);
+    let name_start = a +% 1;
+    let owner_start = b +% 1;
+    let runner_start = c +% 1;
+    let scope_start = d +% 1;
     let scoped = equal_bytes(in row[scope_start..row.len()], in scope.tag.as_bytes());
     let identity = container_id(in id.as_str())
         && equal_bytes(in row[name_start..b], in row[owner_start..c])
@@ -691,7 +691,7 @@ fn equal_bytes(in first: Slice[u8], in second: Slice[u8]) -> bool {
 
 fn owner_valid(in name: Slice[u8]) -> bool {
     let prefix = OWNER_PREFIX.as_bytes();
-    if name.len() != wrapping_add(prefix.len(), UUID_BYTES)
+    if name.len() != (prefix.len() +% UUID_BYTES)
         || !equal_bytes(in name[0..prefix.len()], in prefix)
     {
         return false;
@@ -745,7 +745,7 @@ fn reap_text(
     let rows = text.as_bytes();
     let mut begin: u64 = 0;
     let mut complete = true;
-    for end in 0..wrapping_add(rows.len(), 1) {
+    for end in 0..(rows.len() +% 1) {
         if end != rows.len() && rows.try_get(end) != Option::Some(Ascii::LineFeed) {
             continue;
         }
@@ -755,7 +755,7 @@ fn reap_text(
             },
             Option::None => {},
         }
-        begin = wrapping_add(end, 1);
+        begin = end +% 1;
     }
     complete
 }
@@ -765,7 +765,7 @@ fn reject_created(in runtime: Podman, in name: Str) -> bool eff [Ffi[StdProcess]
     push(inout args, in "container");
     push(inout args, in "exists");
     push(inout args, in name);
-    match invoke(in runtime, in args, COMMAND_TIMEOUT_MS) {
+    match invoke(in runtime, in args.as_slice(), COMMAND_TIMEOUT_MS) {
         Option::Some(result) => if code(in result) == Option::Some(1) {
             return true;
         },
@@ -787,7 +787,7 @@ fn reject_created(in runtime: Podman, in name: Str) -> bool eff [Ffi[StdProcess]
 
 fn remove_owned(in runtime: Podman, in row: Str, in owner: Str) -> bool eff [Ffi[StdProcess]] {
     let bytes = row.as_bytes();
-    let label = wrapping_add(CONTAINER_ID_BYTES, 1);
+    let label = CONTAINER_ID_BYTES +% 1;
     if bytes.len() <= label || bytes.try_get(CONTAINER_ID_BYTES) != Option::Some(Ascii::Space) {
         return false;
     }
@@ -810,7 +810,7 @@ fn ready(in runtime: Podman, in id: Str, timeout_ms: u64) -> bool eff [Ffi[StdPr
     push(inout args, in "wait");
     push(inout args, in "--condition=healthy");
     push(inout args, in id);
-    match invoke(in runtime, in args, timeout_ms) {
+    match invoke(in runtime, in args.as_slice(), timeout_ms) {
         Option::Some(result) => if code(in result) != Option::Some(0) {
             return false;
         },
@@ -847,10 +847,7 @@ fn parse_port(in value: Str) -> Option[u16] {
         if byte < Ascii::Digit0 || byte > Ascii::Digit9 {
             return Option::None;
         }
-        port = wrapping_add(
-            wrapping_mul(port, PORT_RADIX),
-            widen_u32(wrapping_sub(byte, Ascii::Digit0))
-        );
+        port = (port *% PORT_RADIX) +% widen_u32(byte -% Ascii::Digit0);
         if port > MAX_PORT {
             return Option::None;
         }
@@ -884,7 +881,7 @@ fn wait_tcp(
     in banner: Str,
     timeout_ms: u64
 ) -> bool eff [Ffi[StdProcess]] {
-    let limits = Limits { timeout_ms: timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
+    let limits = Limits { timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut child = match prepare(in executable, in runtime.work_dir.as_str(), limits) {
         Result::Ok(command) => command,
         Result::Err(_) => {
@@ -915,7 +912,7 @@ fn start_ready(
     let mut args = ChunkSeq::new[String]();
     push(inout args, in "start");
     push(inout args, in id);
-    match invoke(in runtime, in args, COMMAND_TIMEOUT_MS) {
+    match invoke(in runtime, in args.as_slice(), COMMAND_TIMEOUT_MS) {
         Option::Some(status) => {
             if code(in status) != Option::Some(0) {
                 log_start_failure(inout logs, in service, in status);
@@ -995,7 +992,7 @@ pub fn acquire_logged(
 ) -> Result[ContainerLease, ContainerError] eff [Ffi[StdFs], Ffi[StdProcess]] {
     let options = ServiceOptions {
         readiness: image_readiness(),
-        limits: limits,
+        limits,
         cpu_millicores: 0,
         ports: ChunkSeq::new[NamedPort]()
     };
@@ -1045,7 +1042,7 @@ pub fn acquire_scoped(
     if options.limits.memory_mib == 0
         || options.limits.readiness_timeout_ms == 0
         || (needs_tcp_probe(in options.readiness) && same(in tcp_probe, in ""))
-        || (options.limits.container_port != 0 && options.ports.len() != 0)
+        || (options.limits.container_port != 0 && !options.ports.is_empty())
     {
         return Result::Err(ContainerError::InvalidContainerLimits);
     }
@@ -1093,9 +1090,9 @@ pub fn acquire_scoped(
     ) {
         Result::Ok(ports) => Result::Ok(ContainerLease {
             runtime: clone_runtime(in runtime),
-            id: id,
+            id,
             legacy_port: options.limits.container_port != 0,
-            ports: ports,
+            ports,
         }),
         Result::Err(error) => {
             capture_logs(in runtime, in id.as_str(), in service, inout logs);

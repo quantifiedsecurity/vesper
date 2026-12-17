@@ -21,6 +21,27 @@
 // The rewritten text is only for the lowering input: the front end has already
 // checked the module as written. A module whose shape is not one this handles
 // is answered as None and stays as written.
+pub fn printable_type(in ast: Ast, t: u32) -> bool {
+    let node = type_at(in ast, t);
+    if node.kind != TYPE_NAMED && node.kind != TYPE_TUPLE {
+        return false;
+    }
+    let args = if node.kind == TYPE_NAMED {
+        node.b
+    } else {
+        node.a
+    };
+    let count = list_len(in ast, args);
+    if node.kind == TYPE_TUPLE && count == 1 {
+        return false;
+    }
+    for i in 0..count {
+        if !printable_type(in ast, list_at(in ast, args, i)) {
+            return false;
+        }
+    }
+    true
+}
 
 use @vesper/ast::{
     Ast, ArgNode, EffectNode, EffectsNode, ExprNode, FnNode, GenericNode, ParamNode, StmtNode,
@@ -30,7 +51,9 @@ use @vesper/ast::{
 use @vesper/ast::generators::{INFERRED_TYPE, PAT_BIND};
 use @vesper/ast::lower::{lower_surface_source};
 use @vesper/check-collect::{name_text};
-use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::util::{
+    add, inc, n32, w, WorkVectors, work_vectors, take_vector, return_vector
+};
 use @vesper-std/arena::{idx_from_raw};
 
 // Prefixes of the generated names (the extraction's `CALLBACK_*_PREFIX`).
@@ -97,6 +120,7 @@ copy struct Carrier {
 }
 
 struct Plan {
+    work: WorkVectors,
     edits: ChunkSeq[Edit],
     blob: ChunkSeq[u8],
     variants: ChunkSeq[Variant],
@@ -108,6 +132,7 @@ struct Plan {
 
 fn plan_new() -> Plan {
     Plan {
+        work: work_vectors(),
         edits: ChunkSeq::new[Edit](),
         blob: ChunkSeq::new[u8](),
         variants: ChunkSeq::new[Variant](),
@@ -124,7 +149,7 @@ fn put_decimal(inout o: ChunkSeq[u8], v: u64) {
     if v >= DECIMAL_BASE {
         put_decimal(inout o, v / DECIMAL_BASE);
     }
-    o.push(wrapping_u8(wrapping_add(v % DECIMAL_BASE, widen_u64(ZERO_DIGIT))));
+    o.push(wrapping_u8((v % DECIMAL_BASE) +% widen_u64(ZERO_DIGIT)));
 }
 
 fn is_space(b: u8) -> bool {
@@ -141,8 +166,8 @@ fn trim_range(in s: Slice[u8], from: u64, to: u64) -> (u64, u64) {
     while a < z && is_space(s.try_get(a).unwrap_or(0)) {
         a = inc(a);
     }
-    while z > a && is_space(s.try_get(wrapping_sub(z, 1)).unwrap_or(0)) {
-        z = wrapping_sub(z, 1);
+    while z > a && is_space(s.try_get(z -% 1).unwrap_or(0)) {
+        z = z -% 1;
     }
     (a, z)
 }
@@ -159,7 +184,7 @@ fn matching(in s: Slice[u8], open: u64, end: u64) -> Option[u64] {
             if depth == 0 {
                 return Option::None;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 return Option::Some(i);
             }
@@ -358,15 +383,18 @@ fn local_type(in ast: Ast, f: FnNode, name: u32, before: u32) -> Option[u32] {
             continue;
         }
         let p = pat_at(in ast, s.pat);
-        if p.kind == PAT_BIND && p.a == name && f.start <= p.start && p.start < before {
-            if found.is_none() || found_at <= p.start {
-                let t = type_at(in ast, s.ty);
-                if s.ty == ast_none() || t.kind == INFERRED_TYPE {
-                    return Option::None;
-                }
-                found = Option::Some(s.ty);
-                found_at = p.start;
+        if p.kind == PAT_BIND
+            && p.a == name
+            && f.start <= p.start
+            && p.start < before
+            && (found.is_none() || found_at <= p.start)
+        {
+            let t = type_at(in ast, s.ty);
+            if s.ty == ast_none() || t.kind == INFERRED_TYPE {
+                return Option::None;
             }
+            found = Option::Some(s.ty);
+            found_at = p.start;
         }
     }
     found
@@ -374,11 +402,11 @@ fn local_type(in ast: Ast, f: FnNode, name: u32, before: u32) -> Option[u32] {
 
 // ---------------------------------------------------------------- the plan
 
-fn add_edit(inout plan: Plan, start: u64, end: u64, in text: Slice[u8]) {
+fn add_edit(inout plan.{blob, edits}: Plan, start: u64, end: u64, in text: Slice[u8]) {
     let from = plan.blob.len();
     plan.blob.extend(in text);
     let to = plan.blob.len();
-    plan.edits.push(Edit { start: start, end: end, from: from, to: to });
+    plan.edits.push(Edit { start, end, from, to });
 }
 
 // The index of the carrier of the row spelled `key`, added when new.
@@ -395,7 +423,7 @@ fn carrier_of(inout plan: Plan, in key: Slice[u8]) -> u64 {
     plan.blob.extend(in key);
     let to = plan.blob.len();
     plan.carriers.push(Carrier { key_from: from, key_to: to });
-    wrapping_sub(plan.carriers.len(), 1)
+    (plan.carriers.len() -% 1)
 }
 
 // A variant of `carrier` named `name` (a function) with the field types
@@ -423,13 +451,7 @@ fn add_variant(
     let fields_from = plan.blob.len();
     plan.blob.extend(in fields);
     let fields_to = plan.blob.len();
-    plan.variants.push(Variant {
-        carrier: carrier,
-        name_from: name_from,
-        name_to: name_to,
-        fields_from: fields_from,
-        fields_to: fields_to
-    });
+    plan.variants.push(Variant { carrier, name_from, name_to, fields_from, fields_to });
 }
 
 // What `probe` makes of a function.
@@ -495,12 +517,12 @@ fn probe(in ast: Ast, in src: Slice[u8], f: FnNode) -> Probe {
 // Rewrites the header of the generator `f` (from `start` to its body) and its
 // callback calls. None when its shape is not the one modelled.
 fn rewrite_generator(
-    inout plan: Plan,
+    inout plan.{blob, edits, tail, work.bytes}: Plan,
     in ast: Ast,
     in src: Slice[u8],
     f: FnNode,
     index: u64,
-    in gen_name: String,
+    in gen_name: Str,
     in result_type: Slice[u8]
 ) -> bool {
     let body = expr_at(in ast, f.body);
@@ -572,12 +594,12 @@ fn rewrite_generator(
             depth = inc(depth);
         } else if b == CLOSE_PAREN || b == CLOSE_BRACKET || b == CLOSE_BRACE {
             if depth != 0 {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
         } else if depth == 0
             && add(k, EFF_WORD_LEN) <= rest_to
             && same_bytes(in src[k..add(k, EFF_WORD_LEN)], in EFF_WORD.as_bytes())
-            && (k == rest_from || is_space(src.try_get(wrapping_sub(k, 1)).unwrap_or(0)))
+            && (k == rest_from || is_space(src.try_get(k -% 1).unwrap_or(0)))
         {
             let mut next = add(k, EFF_WORD_LEN);
             while next < rest_to && is_space(src.try_get(next).unwrap_or(0)) {
@@ -605,7 +627,7 @@ fn rewrite_generator(
     if inc(row_close) != rest_to {
         return false;
     }
-    let mut header = ChunkSeq::new[u8]();
+    let mut header = take_vector[u8](inout plan.work.bytes);
     header.extend(in src[hs..p]);
     header.push(OPEN_BRACKET);
     put(inout header, in CODE_TYPE);
@@ -649,7 +671,7 @@ fn rewrite_generator(
             level = inc(level);
         } else if (b == CLOSE_PAREN || b == CLOSE_BRACKET || b == CLOSE_BRACE) && at != row_close {
             if level != 0 {
-                level = wrapping_sub(level, 1);
+                level = level -% 1;
             }
         } else if level == 0 && (b == COMMA || b == PIPE) {
             let (a, z) = trim_range(in src, seg, at);
@@ -680,6 +702,7 @@ fn rewrite_generator(
     put(inout header, in CODE_TYPE);
     put(inout header, in "] ");
     add_edit(inout plan, hs, he, in header.as_slice());
+    return_vector[u8](inout plan.work.bytes, sink header);
     // Each call of the callback in the body goes through the invoke effect.
     let mut calls: u64 = 0;
     let mut names: u64 = 0;
@@ -700,7 +723,7 @@ fn rewrite_generator(
             && list_len(in ast, x.b) == 0
             && list_len(in ast, x.c) == 0
         {
-            let mut call = ChunkSeq::new[u8]();
+            let mut call = take_vector[u8](inout plan.work.bytes);
             put(inout call, in INVOKE_PREFIX);
             call.extend(in gen_name.as_bytes());
             put(inout call, in "::");
@@ -709,6 +732,7 @@ fn rewrite_generator(
             call.extend(in param_name.as_bytes());
             call.push(CLOSE_PAREN);
             add_edit(inout plan, w(x.start), w(x.end), in call.as_slice());
+            return_vector[u8](inout plan.work.bytes, sink call);
             calls = inc(calls);
         }
     }
@@ -763,11 +787,14 @@ fn rewrite_call(
         Option::Some(o) => o,
         Option::None => return Option::None,
     };
-    let mut key = ChunkSeq::new[u8]();
-    let mut variant = ChunkSeq::new[u8]();
-    let mut fields = ChunkSeq::new[u8]();
+    let mut key = take_vector[u8](inout plan.work.bytes);
+    let mut variant = take_vector[u8](inout plan.work.bytes);
+    let mut fields = take_vector[u8](inout plan.work.bytes);
     let mut made: u64 = 0;
-    let mut result = ChunkSeq::new[u8]();
+    let mut result = take_vector[u8](inout plan.work.bytes);
+    if value.kind != EX_NAME && value.kind != EX_CLOSURE {
+        return Option::None;
+    }
     if value.kind == EX_NAME {
         // A function with no parameters or type parameters, not a local.
         let target = name_text(in ast, value.a);
@@ -798,7 +825,7 @@ fn rewrite_call(
             return Option::None;
         }
         variant.extend(in target.as_bytes());
-    } else if value.kind == EX_CLOSURE {
+    } else {
         // `|| @copy -> T eff [row] body`, a snapshot of copy captures.
         if list_len(in ast, value.a) != 0 || value.b != COPY_CLOSURE_FLAGS {
             return Option::None;
@@ -810,7 +837,7 @@ fn rewrite_call(
         // The captures: the enclosing function's locals the body names, in
         // order of appearance. The body binds no names of its own, writes no
         // place and holds no closure or handler.
-        let mut captures = ChunkSeq::new[u32]();
+        let mut captures = take_vector[u32](inout plan.work.ids);
         for i in 0..ast.exprs.len() {
             let y = expr_at(in ast, n32(i));
             if y.start < body.start || body.end < y.end || n32(i) == value.e {
@@ -837,12 +864,12 @@ fn rewrite_call(
                 return Option::None;
             }
         }
-        let mut lifted_name = ChunkSeq::new[u8]();
+        let mut lifted_name = take_vector[u8](inout plan.work.bytes);
         put(inout lifted_name, in LIFTED_PREFIX);
         lifted_name.extend(in gen_name.as_bytes());
         lifted_name.push(UNDERSCORE);
         put_decimal(inout lifted_name, lifted);
-        let mut declaration = ChunkSeq::new[u8]();
+        let mut declaration = take_vector[u8](inout plan.work.bytes);
         put(inout declaration, in "fn ");
         declaration.extend(in lifted_name.as_slice());
         declaration.push(OPEN_PAREN);
@@ -874,7 +901,7 @@ fn rewrite_call(
         variant.extend(in lifted_name.as_slice());
         // The argument is the variant applied to the captures.
         made = captures.len();
-        let mut applied = ChunkSeq::new[u8]();
+        let mut applied = take_vector[u8](inout plan.work.bytes);
         for i in 0..captures.len() {
             if i != 0 {
                 put(inout applied, in ", ");
@@ -884,7 +911,7 @@ fn rewrite_call(
         }
         let carrier = carrier_of(inout plan, in key.as_slice());
         add_variant(inout plan, carrier, in variant.as_slice(), in fields.as_slice(), false);
-        let mut text = ChunkSeq::new[u8]();
+        let mut text = take_vector[u8](inout plan.work.bytes);
         put_variant_path(inout text, in gen_name, carrier, in variant.as_slice());
         if made != 0 {
             text.push(OPEN_PAREN);
@@ -897,24 +924,36 @@ fn rewrite_call(
         }
         add_edit(inout plan, w(value.start), w(value.end), in text.as_slice());
         drop_type_arguments(inout plan, in src, w(callee.end), w(x.end));
+        return_vector[u32](inout plan.work.ids, sink captures);
+        return_vector[u8](inout plan.work.bytes, sink lifted_name);
+        return_vector[u8](inout plan.work.bytes, sink declaration);
+        return_vector[u8](inout plan.work.bytes, sink applied);
+        return_vector[u8](inout plan.work.bytes, sink text);
+        return_vector[u8](inout plan.work.bytes, sink result);
+        return_vector[u8](inout plan.work.bytes, sink fields);
+        return_vector[u8](inout plan.work.bytes, sink variant);
+        return_vector[u8](inout plan.work.bytes, sink key);
         return Option::Some(carrier);
-    } else {
-        return Option::None;
     }
     if !same_bytes(in result.as_slice(), in result_type) {
         return Option::None;
     }
     let carrier = carrier_of(inout plan, in key.as_slice());
     add_variant(inout plan, carrier, in variant.as_slice(), in fields.as_slice(), true);
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout plan.work.bytes);
     put_variant_path(inout text, in gen_name, carrier, in variant.as_slice());
     add_edit(inout plan, w(value.start), w(value.end), in text.as_slice());
     drop_type_arguments(inout plan, in src, w(callee.end), w(x.end));
+    return_vector[u8](inout plan.work.bytes, sink text);
+    return_vector[u8](inout plan.work.bytes, sink result);
+    return_vector[u8](inout plan.work.bytes, sink fields);
+    return_vector[u8](inout plan.work.bytes, sink variant);
+    return_vector[u8](inout plan.work.bytes, sink key);
     Option::Some(carrier)
 }
 
 // `Generator_Code_<gen>_<carrier>::Generator_Named_<name>`.
-fn put_variant_path(inout o: ChunkSeq[u8], in gen_name: String, carrier: u64, in name: Slice[u8]) {
+fn put_variant_path(inout o: ChunkSeq[u8], in gen_name: Str, carrier: u64, in name: Slice[u8]) {
     put(inout o, in CODE_PREFIX);
     o.extend(in gen_name.as_bytes());
     o.push(UNDERSCORE);
@@ -926,7 +965,12 @@ fn put_variant_path(inout o: ChunkSeq[u8], in gen_name: String, carrier: u64, in
 
 // The call's written type arguments (`[eff [Offset]]` after the callee) go:
 // the argument fixes the code type.
-fn drop_type_arguments(inout plan: Plan, in src: Slice[u8], callee_end: u64, call_end: u64) {
+fn drop_type_arguments(
+    inout plan.{blob, edits}: Plan,
+    in src: Slice[u8],
+    callee_end: u64,
+    call_end: u64
+) {
     let mut at = callee_end;
     while at < call_end && is_space(src.try_get(at).unwrap_or(0)) {
         at = inc(at);
@@ -965,7 +1009,7 @@ pub fn callback_source(in source: Str) -> Option[String] {
             Option::Some(p) => p,
             Option::None => return Option::None,
         };
-        let mut result = ChunkSeq::new[u8]();
+        let mut result = take_vector[u8](inout plan.work.bytes);
         if !put_type(in ast, type_at(in ast, param.ty).b, inout result) {
             return Option::None;
         }
@@ -1013,6 +1057,7 @@ pub fn callback_source(in source: Str) -> Option[String] {
             }
             lifted = inc(lifted);
         }
+        return_vector[u8](inout plan.work.bytes, sink result);
         if uses != calls || calls == 0 {
             return Option::None;
         }
@@ -1051,41 +1096,36 @@ pub fn callback_source(in source: Str) -> Option[String] {
     if rewritten == 0 {
         return Option::None;
     }
-    apply(in src, in plan)
+    let output = take_vector[u8](inout plan.work.bytes);
+    apply(in src, inout plan, sink output)
 }
 
 // The source with the plan's edits (in source order, none overlapping) and the
 // appended declarations.
-fn apply(in src: Slice[u8], in plan: Plan) -> Option[String] {
-    let mut order = ChunkSeq::new[u64]();
-    for i in 0..plan.edits.len() {
-        order.push(i);
-    }
-    // Insertion sort by start.
-    for i in 1..order.len() {
+fn apply(
+    in src: Slice[u8],
+    inout plan.{edits, blob, tail}: Plan,
+    sink result: ChunkSeq[u8]
+) -> Option[String] {
+    // The edits are consumed in source order. Keep equal starts stable.
+    for i in 1..plan.edits.len() {
         let mut j = i;
         while j > 0 {
-            let a = match plan.edits.try_get(order.try_get(wrapping_sub(j, 1)).unwrap_or(0)) {
-                Option::Some(e) => e,
-                Option::None => return Option::None,
-            };
-            let b = match plan.edits.try_get(order.try_get(j).unwrap_or(0)) {
-                Option::Some(e) => e,
-                Option::None => return Option::None,
-            };
+            let a = plan.edits.try_get(j -% 1)?;
+            let b = plan.edits.try_get(j)?;
             if a.start <= b.start {
                 break;
             }
-            let held = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
-            let _ = order.try_set(wrapping_sub(j, 1), order.try_get(j).unwrap_or(0));
-            let _ = order.try_set(j, held);
-            j = wrapping_sub(j, 1);
+            let _ = plan.edits.try_set(j -% 1, b);
+            let _ = plan.edits.try_set(j, a);
+            j = j -% 1;
         }
     }
-    let mut o = ChunkSeq::new[u8]();
+    let mut o = result;
+    o.clear();
     let mut at: u64 = 0;
-    for i in 0..order.len() {
-        let e = match plan.edits.try_get(order.try_get(i).unwrap_or(0)) {
+    for i in 0..plan.edits.len() {
+        let e = match plan.edits.try_get(i) {
             Option::Some(e) => e,
             Option::None => return Option::None,
         };
@@ -1093,8 +1133,7 @@ fn apply(in src: Slice[u8], in plan: Plan) -> Option[String] {
             return Option::None;
         }
         o.extend(in src[at..e.start]);
-        let replacement = blob_text(in plan, e.from, e.to);
-        o.extend(in replacement.as_slice());
+        o.extend(in plan.blob[e.from..e.to]);
         at = e.end;
     }
     o.extend(in src[at..src.len()]);

@@ -165,7 +165,7 @@ impl Layouts {
     // mark the record itself may lie past it: a caller that frees that
     // work first writes a field (twice, leaving it as it was) with the
     // heap swapped into kept memory.
-    pub fn respine(inout self) {
+    pub fn respine(inout self.{seen}) {
         let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
         swap(inout seen, inout self.seen);
         swap(inout seen, inout self.seen);
@@ -197,17 +197,17 @@ impl Layouts {
         NONE32
     }
 
-    fn scalar(inout self, ty: u32) -> u32 {
+    fn scalar(inout self.{nodes}, ty: u32) -> u32 {
         self.scalar_sized(ty, 8)
     }
 
-    fn scalar_sized(inout self, ty: u32, size: u32) -> u32 {
+    fn scalar_sized(inout self.{nodes}, ty: u32, size: u32) -> u32 {
         let id = n32(self.nodes.len());
-        self.nodes.push(LNode { ty: ty, size: size, kind: L_SCALAR, a: 0, n: 0 });
+        self.nodes.push(LNode { ty, size, kind: L_SCALAR, a: 0, n: 0 });
         id
     }
 
-    fn product(inout self, ty: u32, size: u32, in fs: ChunkSeq[LField]) -> u32 {
+    fn product(inout self.{fields, nodes}, ty: u32, size: u32, in fs: ChunkSeq[LField]) -> u32 {
         let a = n32(self.fields.len());
         for i in 0..fs.len() {
             match fs.try_get(i) {
@@ -216,7 +216,7 @@ impl Layouts {
             }
         }
         let id = n32(self.nodes.len());
-        self.nodes.push(LNode { ty: ty, size: size, kind: L_PRODUCT, a: a, n: n32(fs.len()) });
+        self.nodes.push(LNode { ty, size, kind: L_PRODUCT, a, n: n32(fs.len()) });
         id
     }
 
@@ -231,7 +231,7 @@ impl Layouts {
         NONE32
     }
 
-    fn digit_name(inout self, inout names: Names, i: u64) -> u32 {
+    fn digit_name(inout self.{digits}, inout names: Names, i: u64) -> u32 {
         loop {
             if self.digits.len() > i {
                 break;
@@ -248,7 +248,7 @@ impl Layouts {
 // The word arithmetic of `RUST_WORD_LAYOUT` (`crates/vesper-hybrid` pilot).
 // `next_offset` returns false when the sum does not fit an i32.
 fn next_offset(offset: i32, size: u32) -> i64 {
-    wrapping_add(widen_i64(offset), widen_i64(wrapping_i32(size)))
+    widen_i64(offset) +% widen_i64(wrapping_i32(size))
 }
 
 fn fits_i32(x: i64) -> bool {
@@ -284,7 +284,7 @@ fn word_tuple(inout t: Types, k: Known, n: u64) -> u32 {
 
 fn retag(inout ls: Layouts, l: u32, ty: u32) -> u32 {
     let n = ls.node(l);
-    let ok = ls.nodes.try_set(w(l), LNode { ty: ty, size: n.size, kind: n.kind, a: n.a, n: n.n });
+    let ok = ls.nodes.try_set(w(l), LNode { ty, size: n.size, kind: n.kind, a: n.a, n: n.n });
     l
 }
 
@@ -375,7 +375,7 @@ fn build(
                 return NONE32;
             }
             let fname = ls.digit_name(inout names, i);
-            fs.push(LField { name: fname, ty: ft, offset: offset, layout: l });
+            fs.push(LField { name: fname, ty: ft, offset, layout: l });
             let next = next_offset(offset, ls.node(l).size);
             if !fits_i32(next) {
                 return ls.fail(in t, in names, "value layout is too large", NONE32, "");
@@ -395,14 +395,9 @@ fn build(
             text.push(36);
             push_decimal(inout text, i);
             let fname = names.intern(in text.as_slice());
-            fs.push(LField {
-                name: fname,
-                ty: word_ty,
-                offset: wrapping_i32(wrapping_mul(i, 8)),
-                layout: wl
-            });
+            fs.push(LField { name: fname, ty: word_ty, offset: wrapping_i32(i *% 8), layout: wl });
         }
-        return ls.product(ty, wrapping_mul(words, 8), in fs);
+        return ls.product(ty, words *% 8, in fs);
     }
     // A string or string view is `{len, cap, data}` (§13 strings).
     if n.kind == TyKind::Named && n.n == 0 && (name == k.string || name == k.str_) {
@@ -460,7 +455,7 @@ fn build(
             if l == NONE32 {
                 return NONE32;
             }
-            all.push(LField { name: f.name, ty: ft, offset: offset, layout: l });
+            all.push(LField { name: f.name, ty: ft, offset, layout: l });
             let next = next_offset(offset, ls.node(l).size);
             if !fits_i32(next) {
                 return ls.fail(in t, in names, "value layout is too large", NONE32, "");
@@ -468,9 +463,9 @@ fn build(
             offset = wrapping_i32(next);
         }
         size = max_u32(size, wrapping_u32(offset));
-        vs.push(LVariant { name: v.name, fa: fa, fc: v.fc });
+        vs.push(LVariant { name: v.name, fa, fc: v.fc });
     }
-    let last = wrapping_sub(ls.seen.len(), 1);
+    let last = ls.seen.len() -% 1;
     ls.note_peak();
     ls.seen.truncate(last);
     let base = n32(ls.fields.len());
@@ -485,14 +480,13 @@ fn build(
         for i in 0..vs.len() {
             match vs.try_get(i) {
                 Option::Some(v) =>
-                    ls.variants
-                        .push(LVariant { name: v.name, fa: wrapping_add(v.fa, base), fc: v.fc }),
+                    ls.variants.push(LVariant { name: v.name, fa: v.fa +% base, fc: v.fc }),
                 Option::None => {}
             }
         }
         let id = n32(ls.nodes.len());
         let kind = if niche { L_NICHE } else { L_ENUM };
-        ls.nodes.push(LNode { ty: ty, size: size, kind: kind, a: va, n: n32(vs.len()) });
+        ls.nodes.push(LNode { ty, size, kind, a: va, n: n32(vs.len()) });
         id
     } else {
         let first = match vs.try_get(0) {
@@ -500,13 +494,7 @@ fn build(
             Option::None => LVariant { name: 0, fa: 0, fc: 0 },
         };
         let id = n32(ls.nodes.len());
-        ls.nodes.push(LNode {
-            ty: ty,
-            size: size,
-            kind: L_PRODUCT,
-            a: wrapping_add(first.fa, base),
-            n: first.fc
-        });
+        ls.nodes.push(LNode { ty, size, kind: L_PRODUCT, a: first.fa +% base, n: first.fc });
         id
     }
 }
@@ -571,18 +559,18 @@ pub fn out_new() -> Out {
 
 pub fn put_bytes(inout o: ChunkSeq[u64], in b: Slice[u8]) {
     let n = b.len();
-    o.reserve(wrapping_add(o.len(), wrapping_add(1, wrapping_add(n, WORD_ALIGN_MASK) >> 3)));
+    o.reserve(o.len() +% (1 +% ((n +% WORD_ALIGN_MASK) >> 3)));
     o.push(n);
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, WORD_BYTES) > n {
+        if (i +% WORD_BYTES) > n {
             break;
         }
         match b.try_read_u64_le(i) {
             Option::Some(word) => o.push(word),
             Option::None => {},
         }
-        i = wrapping_add(i, WORD_BYTES);
+        i = i +% WORD_BYTES;
     }
     if i < n {
         let mut acc: u64 = 0;
@@ -596,8 +584,8 @@ pub fn put_bytes(inout o: ChunkSeq[u64], in b: Slice[u8]) {
                 Option::None => 0,
             };
             acc = acc | wrapping_shl_u64(c, shift);
-            shift = wrapping_add(shift, BYTE_BITS);
-            i = wrapping_add(i, 1);
+            shift = shift +% BYTE_BITS;
+            i = i +% 1;
         }
         o.push(acc);
     }
@@ -610,7 +598,7 @@ fn grow_to(inout s: ChunkSeq[u32], i: u64) {
 }
 
 fn small_map_get(in keys: ChunkSeq[u32], in ix: ChunkSeq[u32], key: u32) -> u64 {
-    if ix.len() == 0 {
+    if ix.is_empty() {
         for i in 0..keys.len() {
             if u32_at(in keys, i) == key {
                 return i;
@@ -622,18 +610,18 @@ fn small_map_get(in keys: ChunkSeq[u32], in ix: ChunkSeq[u32], key: u32) -> u64 
     if idx < ix.len() {
         let x = u32_at(in ix, idx);
         if x != 0 {
-            return wrapping_sub(w(x), 1);
+            return w(x) -% 1;
         }
     }
     NONE64
 }
 
 fn small_map_set(inout keys: ChunkSeq[u32], inout ix: ChunkSeq[u32], key: u32, val: u64) {
-    if ix.len() == 0 && val < OUT_SMALL_CAP && keys.len() == val {
+    if ix.is_empty() && val < OUT_SMALL_CAP && keys.len() == val {
         keys.push(key);
         return;
     }
-    if ix.len() == 0 {
+    if ix.is_empty() {
         for j in 0..keys.len() {
             let k = u32_at(in keys, j);
             grow_to(inout ix, w(k));
@@ -646,7 +634,11 @@ fn small_map_set(inout keys: ChunkSeq[u32], inout ix: ChunkSeq[u32], key: u32, v
 }
 
 impl Out {
-    pub fn name(inout self, in names: Names, s: u32) -> u64 {
+    pub fn name(
+        inout self.{name_count, name_ix, name_keys, names},
+        in names: Names,
+        s: u32
+    ) -> u64 {
         let found = small_map_get(in self.name_keys, in self.name_ix, s);
         if found != NONE64 {
             return found;
@@ -661,11 +653,15 @@ impl Out {
     }
 
     // 0 for none, else the out name index + 1 (`opt` is symbol + 1 or 0).
-    fn opt_name(inout self, in names: Names, opt: u32) -> u64 {
+    fn opt_name(
+        inout self.{name_count, name_ix, name_keys, names},
+        in names: Names,
+        opt: u32
+    ) -> u64 {
         if opt == 0 {
             0
         } else {
-            inc(self.name(in names, wrapping_sub(opt, 1)))
+            inc(self.name(in names, opt -% 1))
         }
     }
 
@@ -796,13 +792,10 @@ impl Out {
 
     // The finished stream: 1, the names, the types, then the body.
     pub fn finish(in self, inout o: ChunkSeq[u64]) {
-        o.reserve(wrapping_add(
-            o.len(),
-            wrapping_add(
-                OUT_HEADER_WORDS,
-                wrapping_add(self.names.len(), wrapping_add(self.types.len(), self.body.len()))
-            )
-        ));
+        o.reserve(
+            o.len()
+                +% (OUT_HEADER_WORDS +% (self.names.len() +% (self.types.len() +% self.body.len())))
+        );
         o.push(1);
         o.push(self.name_count);
         o.extend(in self.names.as_slice());
@@ -948,10 +941,7 @@ pub fn layout_words(in b: Slice[u8]) -> ChunkSeq[u64] {
             let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
             c.names.write(node.name, inout text);
-            o.reserve(wrapping_add(
-                SCALAR_FIXED_WORDS,
-                wrapping_add(text.len(), WORD_ALIGN_MASK) >> 3
-            ));
+            o.reserve(SCALAR_FIXED_WORDS +% ((text.len() +% WORD_ALIGN_MASK) >> 3));
             o.push(1);
             o.push(1);
             put_bytes(inout o, in text.as_slice());
@@ -1002,12 +992,12 @@ pub fn check_layout_parts(in input: Str) -> ChunkSeq[u64] {
     for i in 0..n {
         let len = r.word(in b);
         let start = r.pos;
-        let answer = layout_part(inout c, in b[start..wrapping_add(start, len)]);
+        let answer = layout_part(inout c, in b[start..(start +% len)]);
         o.push(answer.len());
         for j in 0..answer.len() {
             o.push(u64_at(in answer, j));
         }
-        r.pos = wrapping_add(start, wrapping_mul(wrapping_add(len, 7) / 8, 8));
+        r.pos = start +% (((len +% 7) / 8) *% 8);
     }
     o
 }

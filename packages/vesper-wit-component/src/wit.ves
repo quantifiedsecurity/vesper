@@ -137,6 +137,8 @@ pub struct Wit {
     text: ChunkSeq[u8],
     tys: ChunkSeq[Ty],
     tuple_elems: ChunkSeq[u32],
+    // Nested tuples commit their own elements before the enclosing tuple.
+    pending_elems: ChunkSeq[u32],
     defs: ChunkSeq[Def],
     fields: ChunkSeq[Field],
     funcs: ChunkSeq[Func],
@@ -160,6 +162,7 @@ pub fn wit_new() -> Wit {
         text: ChunkSeq::new[u8](),
         tys: ChunkSeq::new[Ty](),
         tuple_elems: ChunkSeq::new[u32](),
+        pending_elems: ChunkSeq::new[u32](),
         defs: ChunkSeq::new[Def](),
         fields: ChunkSeq::new[Field](),
         funcs: ChunkSeq::new[Func](),
@@ -360,7 +363,7 @@ fn peek(inout cursor: Cur, in src: Slice[u8]) -> u8 {
     byte(in src, cursor.pos)
 }
 
-fn punct(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, expected: u8) {
+fn punct(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, expected: u8) {
     if peek(inout cursor, in src) == expected {
         cursor.pos = inc(cursor.pos);
     } else {
@@ -369,7 +372,7 @@ fn punct(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, expected: u8) {
 }
 
 // A word (`%` stripped): its bytes `src[start..end]`.
-fn word(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) -> (u64, u64) {
+fn word(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit) -> (u64, u64) {
     skip(inout cursor, in src);
     if byte(in src, cursor.pos) == C_PERCENT {
         cursor.pos = inc(cursor.pos);
@@ -388,7 +391,7 @@ fn word(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) -> (u64, u64) {
 }
 
 fn same(in text: Slice[u8], start: u64, end: u64, in lit: Slice[u8]) -> bool {
-    if wrapping_sub(end, start) != lit.len() {
+    if (end -% start) != lit.len() {
         return false;
     }
     for i in 0..lit.len() {
@@ -399,7 +402,7 @@ fn same(in text: Slice[u8], start: u64, end: u64, in lit: Slice[u8]) -> bool {
     true
 }
 
-fn keyword(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, in lit: Slice[u8]) {
+fn keyword(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, in lit: Slice[u8]) {
     let (start, end) = word(inout cursor, in src, inout wit);
     if !same(in src, start, end, in lit) {
         wit.err = E_SYNTAX;
@@ -407,13 +410,13 @@ fn keyword(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, in lit: Slice[u
 }
 
 // Copy `src[start..end]` into the name text; its start.
-fn name(inout wit: Wit, in src: Slice[u8], start: u64, end: u64) -> u64 {
+fn name(inout wit.{text}: Wit, in src: Slice[u8], start: u64, end: u64) -> u64 {
     let name_at = wit.text.len();
     wit.text.extend(in src[start..end]);
     name_at
 }
 
-fn intern(inout wit: Wit, kind: u8, data: u64, elem_count: u64) -> u32 {
+fn intern(inout wit.{tys}: Wit, kind: u8, data: u64, elem_count: u64) -> u32 {
     for i in 0..wit.tys.len() {
         match wit.tys.try_get(i) {
             Option::Some(existing) => {
@@ -429,7 +432,7 @@ fn intern(inout wit: Wit, kind: u8, data: u64, elem_count: u64) -> u32 {
         }
     }
     let new_row = wrapping_u32(wit.tys.len());
-    wit.tys.push(Ty { kind: kind, data: data, elem_count: elem_count });
+    wit.tys.push(Ty { kind, data, elem_count });
     new_row
 }
 
@@ -456,7 +459,7 @@ fn intern_tuple(inout wit: Wit, elems_start: u64, elem_count: u64) -> u32 {
         }
     }
     let new_row = wrapping_u32(wit.tys.len());
-    wit.tys.push(Ty { kind: T_TUPLE, data: elems_start, elem_count: elem_count });
+    wit.tys.push(Ty { kind: T_TUPLE, data: elems_start, elem_count });
     new_row
 }
 
@@ -507,7 +510,7 @@ fn prim(in src: Slice[u8], start: u64, end: u64) -> u8 {
 fn find_def(in wit: Wit, in src: Slice[u8], start: u64, end: u64) -> u32 {
     for i in 0..wit.defs.len() {
         let candidate = def_at(in wit, i);
-        if candidate.name_len == wrapping_sub(end, start) {
+        if candidate.name_len == (end -% start) {
             let mut matches = true;
             for k in 0..candidate.name_len {
                 if text_at(in wit, add(candidate.name_start, k)) != byte(in src, add(start, k)) {
@@ -560,12 +563,13 @@ fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
     }
     if !named && same(in src, start, end, in "tuple".as_bytes()) {
         punct(inout cursor, in src, inout wit, C_LT);
-        let mut elems = ChunkSeq::new[u32]();
+        let start = wit.pending_elems.len();
         loop {
             if wit.err != 0 {
                 return 0;
             }
-            elems.push(ty(inout cursor, in src, inout wit, inc(depth)));
+            let elem = ty(inout cursor, in src, inout wit, inc(depth));
+            wit.pending_elems.push(elem);
             if peek(inout cursor, in src) == C_COMMA {
                 cursor.pos = inc(cursor.pos);
             } else {
@@ -574,8 +578,10 @@ fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
         }
         punct(inout cursor, in src, inout wit, C_GT);
         let elems_start = wit.tuple_elems.len();
-        wit.tuple_elems.extend(in elems.as_slice());
-        return intern_tuple(inout wit, elems_start, elems.len());
+        let end = wit.pending_elems.len();
+        wit.tuple_elems.extend(in wit.pending_elems[start..end]);
+        wit.pending_elems.truncate(start);
+        return intern_tuple(inout wit, elems_start, end -% start);
     }
     if !named {
         let prim_byte = prim(in src, start, end);
@@ -621,7 +627,7 @@ fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
         let field_name_at = name(inout wit, in src, field_name_start, field_name_end);
         items.push(Field {
             name_start: field_name_at,
-            name_len: wrapping_sub(field_name_end, field_name_start),
+            name_len: field_name_end -% field_name_start,
             ty: field_ty
         });
         if peek(inout cursor, in src) == C_COMMA {
@@ -638,9 +644,9 @@ fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
     let def_row = wit.defs.len();
     let def_ty = intern(inout wit, T_NAMED, def_row, 0);
     wit.defs.push(Def {
-        kind: kind,
+        kind,
         name_start: name_at,
-        name_len: wrapping_sub(end, start),
+        name_len: end -% start,
         field_start: first_field,
         field_count: items.len(),
         ty: def_ty
@@ -670,7 +676,7 @@ fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u
         let param_name_at = name(inout wit, in src, param_name_start, param_name_end);
         params.push(Field {
             name_start: param_name_at,
-            name_len: wrapping_sub(param_name_end, param_name_start),
+            name_len: param_name_end -% param_name_start,
             ty: param_ty
         });
         if peek(inout cursor, in src) == C_COMMA {
@@ -694,15 +700,15 @@ fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u
     wit.funcs.push(Func {
         is_async,
         name_start: name_at,
-        name_len: wrapping_sub(end, start),
+        name_len: end -% start,
         param_start: first_param,
         param_count: params.len(),
-        result: result
+        result
     });
 }
 
 // The text of a world item up to its `;`, blanks removed.
-fn item(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) -> ChunkSeq[u8] {
+fn item(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     loop {
         if cursor.pos >= src.len() {
@@ -721,7 +727,11 @@ fn item(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) -> ChunkSeq[u8] {
     r#out
 }
 
-fn world(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
+fn world(
+    inout cursor: Cur,
+    in src: Slice[u8],
+    inout wit.{async_run, err, exports, imports, sandbox}: Wit
+) {
     if wit.sandbox {
         keyword(inout cursor, in src, inout wit, in SANDBOX_WORLD.as_bytes());
     } else {
@@ -749,7 +759,7 @@ fn world(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
             return;
         }
         if wit.sandbox {
-            if wit.exports.len() != 0
+            if !wit.exports.is_empty()
                 || !same(in item_text, 0, item_text.len(), in SANDBOX_INTERFACE.as_bytes())
             {
                 wit.err = E_WORLD;

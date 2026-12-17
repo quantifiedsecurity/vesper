@@ -5,7 +5,7 @@
 // capsule (1) `[ax, ay, az, bx, by, bz, r]`, a polytope (2) its vertices,
 // three numbers each. The Rust wrapper lends them; internal functions
 // return a status (0 ok, else a `GjkError` code) and the export raises.
-use self::util::{dec, inc, shl_u64, shr_u64, u};
+use self::util::{is_zero64, same_value64, dec, inc, shl_u64, shr_u64, u};
 use self::articulation::{gd};
 
 pub copy struct V3 {
@@ -72,7 +72,7 @@ fn flat() -> u64 {
 }
 
 fn v3(x: f64, y: f64, z: f64) -> V3 {
-    V3 { x: x, y: y, z: z }
+    V3 { x, y, z }
 }
 
 fn zero3() -> V3 {
@@ -104,7 +104,7 @@ fn norm(a: V3) -> f64 {
 }
 
 fn eq3(a: V3, b: V3) -> bool {
-    a.x == b.x && a.y == b.y && a.z == b.z
+    same_value64(a.x, b.x) && same_value64(a.y, b.y) && same_value64(a.z, b.z)
 }
 
 fn fabs(x: f64) -> f64 {
@@ -131,31 +131,31 @@ fn fmax(a: f64, b: f64) -> f64 {
 }
 
 fn vat(in s: Slice[f64], i: u64) -> V3 {
-    v3(gd(in s, i), gd(in s, inc(i)), gd(in s, wrapping_add(i, 2)))
+    v3(gd(in s, i), gd(in s, inc(i)), gd(in s, i +% 2))
 }
 
-fn sp_at(in s: ChunkSeq[Sp], i: u64) -> Sp {
+fn sp_at(in s: Slice[Sp], i: u64) -> Sp {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => Sp { w: zero3(), a: zero3(), b: zero3() },
     }
 }
 
-fn face_at(in s: ChunkSeq[Face], i: u64) -> Face {
+fn face_at(in s: Slice[Face], i: u64) -> Face {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => Face { i: 0, j: 0, k: 0, n: zero3(), dist: 0.0 },
     }
 }
 
-fn edge_at(in s: ChunkSeq[Edge], i: u64) -> Edge {
+fn edge_at(in s: Slice[Edge], i: u64) -> Edge {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => Edge { p: 0, q: 0 },
     }
 }
 
-fn fd_at(in s: ChunkSeq[f64], i: u64) -> f64 {
+fn fd_at(in s: Slice[f64], i: u64) -> f64 {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => 0.0,
@@ -213,7 +213,7 @@ fn core_support(kind: u32, in d: Slice[f64], dir: V3) -> V3 {
     let mut best = vat(in d, 0);
     let mut best_dot = dot(best, dir);
     for i in 1..count {
-        let v = vat(in d, wrapping_mul(i, 3));
+        let v = vat(in d, i *% 3);
         let s = dot(v, dir);
         if s > best_dot {
             best = v;
@@ -230,18 +230,18 @@ fn some_point(kind: u32, in d: Slice[f64]) -> V3 {
 fn support_point(ka: u32, in da: Slice[f64], kb: u32, in db: Slice[f64], dir: V3) -> Sp {
     let a = core_support(ka, in da, dir);
     let b = core_support(kb, in db, scale(dir, -1.0));
-    Sp { w: sub(a, b), a: a, b: b }
+    Sp { w: sub(a, b), a, b }
 }
 
 // ----- the closest point of a simplex ----------------------------------------
 
 // Row `r`, column `c` of the 3 x 4 elimination matrix in `g`.
 fn gm(in g: ChunkSeq[f64], r: u64, c: u64) -> f64 {
-    fd_at(in g, wrapping_add(wrapping_mul(r, GRAM_COLS), c))
+    fd_at(in g.as_slice(), (r *% GRAM_COLS) +% c)
 }
 
 fn gset(inout g: ChunkSeq[f64], r: u64, c: u64, v: f64) {
-    g.try_set(wrapping_add(wrapping_mul(r, GRAM_COLS), c), v);
+    g.try_set((r *% GRAM_COLS) +% c, v);
 }
 
 // Index of the `k`-th set bit of `mask`.
@@ -275,16 +275,16 @@ fn affine_closest(
     for i in 0..u(4) {
         lam.try_set(i, 0.0);
     }
-    let y0 = sp_at(in pts, nth_bit(mask, 0)).w;
+    let y0 = sp_at(in pts.as_slice(), nth_bit(mask, 0)).w;
     if k == 1 {
         lam.try_set(0, 1.0);
         return true;
     }
     let m = dec(k);
     for i in 0..m {
-        let ei = sub(sp_at(in pts, nth_bit(mask, inc(i))).w, y0);
+        let ei = sub(sp_at(in pts.as_slice(), nth_bit(mask, inc(i))).w, y0);
         for j in 0..m {
-            let ej = sub(sp_at(in pts, nth_bit(mask, inc(j))).w, y0);
+            let ej = sub(sp_at(in pts.as_slice(), nth_bit(mask, inc(j))).w, y0);
             gset(inout g, i, j, dot(ei, ej));
         }
         gset(inout g, i, 3, -dot(ei, y0));
@@ -358,7 +358,13 @@ fn closest_on_simplex(
             let k = bit_count(mask);
             let mut v = zero3();
             for t in 0..k {
-                v = add(v, scale(sp_at(in simplex, nth_bit(mask, t)).w, fd_at(in lam, t)));
+                v = add(
+                    v,
+                    scale(
+                        sp_at(in simplex.as_slice(), nth_bit(mask, t)).w,
+                        fd_at(in lam.as_slice(), t)
+                    )
+                );
             }
             let d2 = dot(v, v);
             if !found || d2 < best_d2 {
@@ -366,7 +372,7 @@ fn closest_on_simplex(
                 best_d2 = d2;
                 best_mask = mask;
                 for t in 0..u(4) {
-                    best_l.try_set(t, fd_at(in lam, t));
+                    best_l.try_set(t, fd_at(in lam.as_slice(), t));
                 }
             }
         }
@@ -374,16 +380,16 @@ fn closest_on_simplex(
     let k = bit_count(best_mask);
     let mut kept: ChunkSeq[Sp] = ChunkSeq::with_capacity[Sp](k);
     for t in 0..k {
-        kept.push(sp_at(in simplex, nth_bit(best_mask, t)));
+        kept.push(sp_at(in simplex.as_slice(), nth_bit(best_mask, t)));
     }
     simplex = kept;
     lambdas.clear();
     for t in 0..k {
-        lambdas.push(fd_at(in best_l, t));
+        lambdas.push(fd_at(in best_l.as_slice(), t));
     }
     let mut v = zero3();
     for t in 0..k {
-        v = add(v, scale(sp_at(in simplex, t).w, fd_at(in lambdas, t)));
+        v = add(v, scale(sp_at(in simplex.as_slice(), t).w, fd_at(in lambdas.as_slice(), t)));
     }
     v
 }
@@ -432,7 +438,7 @@ fn gjk_cores(
         let p = support_point(ka, in da, kb, in db, scale(v, -1.0));
         let mut seen = false;
         for i in 0..simplex.len() {
-            if eq3(sp_at(in simplex, i).w, p.w) {
+            if eq3(sp_at(in simplex.as_slice(), i).w, p.w) {
                 seen = true;
             }
         }
@@ -449,8 +455,8 @@ fn gjk_cores(
     let mut pa = zero3();
     let mut pb = zero3();
     for i in 0..simplex.len() {
-        let s = sp_at(in simplex, i);
-        let l = fd_at(in lambdas, i);
+        let s = sp_at(in simplex.as_slice(), i);
+        let l = fd_at(in lambdas.as_slice(), i);
         pa = add(pa, scale(s.a, l));
         pb = add(pb, scale(s.b, l));
     }
@@ -478,7 +484,7 @@ fn put3(inout s: ChunkSeq[f64], v: V3) {
 }
 
 fn res3(in s: ChunkSeq[f64], at: u64) -> V3 {
-    v3(fd_at(in s, at), fd_at(in s, inc(at)), fd_at(in s, wrapping_add(at, 2)))
+    v3(fd_at(in s.as_slice(), at), fd_at(in s.as_slice(), inc(at)), fd_at(in s.as_slice(), at +% 2))
 }
 
 // ----- EPA -------------------------------------------------------------------
@@ -506,11 +512,11 @@ fn flat_normal(line: V3, plane: V3) -> V3 {
 }
 
 fn canonical_sign(v: V3) -> V3 {
-    let first = if v.x != 0.0 {
+    let first = if !is_zero64(v.x) {
         v.x
-    } else if v.y != 0.0 {
+    } else if !is_zero64(v.y) {
         v.y
-    } else if v.z != 0.0 {
+    } else if !is_zero64(v.z) {
         v.z
     } else {
         1.0
@@ -530,9 +536,9 @@ fn make_face(
     inside: V3,
     inout r#out: ChunkSeq[Face]
 ) -> bool {
-    let a = sp_at(in pts, i).w;
-    let b = sp_at(in pts, j).w;
-    let c = sp_at(in pts, k).w;
+    let a = sp_at(in pts.as_slice(), i).w;
+    let b = sp_at(in pts.as_slice(), j).w;
+    let c = sp_at(in pts.as_slice(), k).w;
     let n0 = cross(sub(b, a), sub(c, a));
     let len = norm(n0);
     if !(len > 0.0) {
@@ -546,7 +552,7 @@ fn make_face(
         jj = k;
         kk = j;
     }
-    r#out.push(Face { i: i, j: jj, k: kk, n: n, dist: dot(n, a) });
+    r#out.push(Face { i, j: jj, k: kk, n, dist: dot(n, a) });
     true
 }
 
@@ -556,7 +562,7 @@ fn far(in cand: ChunkSeq[Sp], mode: u64, a0: V3, a1: V3, plane: V3) -> u64 {
     let mut best: u64 = 0;
     let mut best_v = -inf();
     for i in 0..cand.len() {
-        let w = sp_at(in cand, i).w;
+        let w = sp_at(in cand.as_slice(), i).w;
         let v = if mode == 0 {
             norm(sub(w, a0))
         } else if mode == 1 {
@@ -576,9 +582,9 @@ fn far(in cand: ChunkSeq[Sp], mode: u64, a0: V3, a1: V3, plane: V3) -> u64 {
 // [distance, normal (3), point_a (3), point_b (3)].
 fn epa_result(in pts: ChunkSeq[Sp], face: Face, inout res: ChunkSeq[f64]) {
     let p = scale(face.n, face.dist);
-    let a = sp_at(in pts, face.i);
-    let b = sp_at(in pts, face.j);
-    let c = sp_at(in pts, face.k);
+    let a = sp_at(in pts.as_slice(), face.i);
+    let b = sp_at(in pts.as_slice(), face.j);
+    let c = sp_at(in pts.as_slice(), face.k);
     let v0 = sub(b.w, a.w);
     let v1 = sub(c.w, a.w);
     let v2 = sub(p, a.w);
@@ -591,7 +597,7 @@ fn epa_result(in pts: ChunkSeq[Sp], face: Face, inout res: ChunkSeq[f64]) {
     let mut wu = 1.0;
     let mut wv = 0.0;
     let mut ww = 0.0;
-    if den != 0.0 {
+    if !is_zero64(den) {
         wv = (d11 * d20 - d01 * d21) / den;
         ww = (d00 * d21 - d01 * d20) / den;
         wu = 1.0 - wv - ww;
@@ -633,9 +639,9 @@ fn epa(
     in seed: ChunkSeq[Sp],
     inout res: ChunkSeq[f64]
 ) -> u64 {
-    let mut cand: ChunkSeq[Sp] = ChunkSeq::with_capacity[Sp](wrapping_add(seed.len(), 20));
+    let mut cand: ChunkSeq[Sp] = ChunkSeq::with_capacity[Sp](seed.len() +% 20);
     for i in 0..seed.len() {
-        cand.push(sp_at(in seed, i));
+        cand.push(sp_at(in seed.as_slice(), i));
     }
     push_dir(ka, in da, kb, in db, inout cand, v3(1.0, 0.0, 0.0));
     push_dir(ka, in da, kb, in db, inout cand, v3(-1.0, 0.0, 0.0));
@@ -652,10 +658,10 @@ fn epa(
     push_dir(ka, in da, kb, in db, inout cand, v3(-1.0, 1.0, 1.0));
     push_dir(ka, in da, kb, in db, inout cand, v3(1.0, -1.0, -1.0));
     let p0: u64 = 0;
-    let a0 = sp_at(in cand, p0).w;
+    let a0 = sp_at(in cand.as_slice(), p0).w;
     let z = zero3();
     let p1 = far(in cand, 0, a0, z, z);
-    let a1 = sp_at(in cand, p1).w;
+    let a1 = sp_at(in cand.as_slice(), p1).w;
     let u0 = flat_normal(sub(a1, a0), z);
     let v0 = cross(sub(a1, a0), u0);
     push_dir(ka, in da, kb, in db, inout cand, u0);
@@ -663,12 +669,12 @@ fn epa(
     push_dir(ka, in da, kb, in db, inout cand, v0);
     push_dir(ka, in da, kb, in db, inout cand, scale(v0, -1.0));
     let p2 = far(in cand, 1, a0, a1, z);
-    let a2 = sp_at(in cand, p2).w;
+    let a2 = sp_at(in cand.as_slice(), p2).w;
     let plane = cross(sub(a1, a0), sub(a2, a0));
     push_dir(ka, in da, kb, in db, inout cand, plane);
     push_dir(ka, in da, kb, in db, inout cand, scale(plane, -1.0));
     let p3 = far(in cand, 2, a0, a1, plane);
-    let a3 = sp_at(in cand, p3).w;
+    let a3 = sp_at(in cand.as_slice(), p3).w;
     let extent = norm(sub(a1, a0));
     if !(extent > REL_TOL) {
         return flat_result(flat_normal(z, z), inout res);
@@ -681,10 +687,10 @@ fn epa(
         return flat_result(flat_normal(sub(a1, a0), plane), inout res);
     }
     let mut pts: ChunkSeq[Sp] = ChunkSeq::with_capacity[Sp](64);
-    pts.push(sp_at(in cand, p0));
-    pts.push(sp_at(in cand, p1));
-    pts.push(sp_at(in cand, p2));
-    pts.push(sp_at(in cand, p3));
+    pts.push(sp_at(in cand.as_slice(), p0));
+    pts.push(sp_at(in cand.as_slice(), p1));
+    pts.push(sp_at(in cand.as_slice(), p2));
+    pts.push(sp_at(in cand.as_slice(), p3));
     let inside = scale(add(add(a0, a1), add(a2, a3)), 0.25);
     let mut faces: ChunkSeq[Face] = ChunkSeq::with_capacity[Face](64);
     if !make_face(in pts, 0, 1, 2, inside, inout faces)
@@ -701,11 +707,11 @@ fn epa(
     for it in 0..u(EPA_MAX_ITER) {
         let mut best: u64 = 0;
         for i in 0..faces.len() {
-            if face_at(in faces, i).dist < face_at(in faces, best).dist {
+            if face_at(in faces.as_slice(), i).dist < face_at(in faces.as_slice(), best).dist {
                 best = i;
             }
         }
-        let face = face_at(in faces, best);
+        let face = face_at(in faces.as_slice(), best);
         let p = support_point(ka, in da, kb, in db, face.n);
         let gain = dot(p.w, face.n) - face.dist;
         if gain <= tol {
@@ -715,8 +721,8 @@ fn epa(
         horizon.clear();
         kept.clear();
         for fi in 0..faces.len() {
-            let f = face_at(in faces, fi);
-            if dot(f.n, sub(p.w, sp_at(in pts, f.i).w)) > tol {
+            let f = face_at(in faces.as_slice(), fi);
+            if dot(f.n, sub(p.w, sp_at(in pts.as_slice(), f.i).w)) > tol {
                 toggle_edge(inout horizon, f.i, f.j);
                 toggle_edge(inout horizon, f.j, f.k);
                 toggle_edge(inout horizon, f.k, f.i);
@@ -724,7 +730,7 @@ fn epa(
                 kept.push(f);
             }
         }
-        if horizon.len() == 0 {
+        if horizon.is_empty() {
             epa_result(in pts, face, inout res);
             return ok();
         }
@@ -732,10 +738,10 @@ fn epa(
         let new = dec(pts.len());
         faces.clear();
         for fi in 0..kept.len() {
-            faces.push(face_at(in kept, fi));
+            faces.push(face_at(in kept.as_slice(), fi));
         }
         for hi in 0..horizon.len() {
-            let e = edge_at(in horizon, hi);
+            let e = edge_at(in horizon.as_slice(), hi);
             if !make_face(in pts, e.p, e.q, new, inside, inout faces) {
                 epa_result(in pts, face, inout res);
                 return ok();
@@ -750,15 +756,15 @@ fn epa(
 fn toggle_edge(inout horizon: ChunkSeq[Edge], p: u64, q: u64) {
     let n = horizon.len();
     for i in 0..n {
-        let h = edge_at(in horizon, i);
+        let h = edge_at(in horizon.as_slice(), i);
         if h.p == q && h.q == p {
-            let last = edge_at(in horizon, dec(n));
+            let last = edge_at(in horizon.as_slice(), dec(n));
             horizon.try_set(i, last);
             horizon.truncate(dec(n));
             return ();
         }
     }
-    horizon.push(Edge { p: p, q: q });
+    horizon.push(Edge { p, q });
 }
 
 // ----- separation --------------------------------------------------------------
@@ -784,7 +790,7 @@ pub fn separation(
     let ra = radius(ka, in da);
     let rb = radius(kb, in db);
     let radii = ra + rb;
-    let gd0 = fd_at(in res, 0);
+    let gd0 = fd_at(in res.as_slice(), 0);
     let gv = res3(in res, 1);
     let gpa = res3(in res, 4);
     let gpb = res3(in res, 7);
@@ -805,7 +811,7 @@ pub fn separation(
         let n = res3(in er, 1);
         write_sep(
             inout r#out,
-            fd_at(in er, 0) - radii,
+            fd_at(in er.as_slice(), 0) - radii,
             n,
             add(res3(in er, 4), scale(n, ra)),
             sub(res3(in er, 7), scale(n, rb))
@@ -813,7 +819,7 @@ pub fn separation(
         return ok();
     }
     if e == flat() {
-        if radii == 0.0 {
+        if is_zero64(radii) {
             return degenerate();
         }
         let n = res3(in er, 1);

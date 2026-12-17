@@ -126,12 +126,12 @@ pub fn cfs_sep() -> u8 {
 // The error word of a Win32 error number.
 fn word_of_os(os: u32) -> u64 {
     let e = error_of(widen_u64(os));
-    wrapping_add(wrapping_shl_u64(widen_u64(e.os), wrapping_u32(KIND_WORD_BITS)), widen_u64(e.kind))
+    (wrapping_shl_u64(widen_u64(e.os), wrapping_u32(KIND_WORD_BITS)) +% widen_u64(e.kind))
 }
 
 // The error word of an `IoError`.
 fn word_of(e: IoError) -> u64 {
-    wrapping_add(wrapping_shl_u64(widen_u64(e.os), wrapping_u32(KIND_WORD_BITS)), widen_u64(e.kind))
+    wrapping_shl_u64(widen_u64(e.os), wrapping_u32(KIND_WORD_BITS)) +% widen_u64(e.kind)
 }
 
 // The words of `fsutil::unique_name`: the process id, a sequence number
@@ -142,16 +142,16 @@ pub fn cfs_unique_parts(inout parts: ChunkSeq[u64]) eff [Ffi[StdFs], Ffi[CasSys]
     parts.push(0);
     let mut ft = FileTime { low: 0, high: 0 };
     let _ = CasSys::GetSystemTimePreciseAsFileTime(inout ft);
-    let ticks = wrapping_add(wrapping_shl_u64(widen_u64(ft.high), 32), widen_u64(ft.low));
+    let ticks = wrapping_shl_u64(widen_u64(ft.high), 32) +% widen_u64(ft.low);
     let mut nanos: u64 = 0;
     if ticks >= FILETIME_UNIX_EPOCH_TICKS {
-        nanos = wrapping_mul(wrapping_sub(ticks, FILETIME_UNIX_EPOCH_TICKS), NANOS_PER_TICK);
+        nanos = (ticks -% FILETIME_UNIX_EPOCH_TICKS) *% NANOS_PER_TICK;
     }
     parts.push(nanos);
 }
 
 // The wide form of `path`, or the error word of a path `std` refuses.
-fn wide_of(in path: Slice[u8], inout w: ChunkSeq[u16], inout err: u64) -> bool eff [Ffi[StdFs]] {
+fn wide_of(in path: Slice[u8], inout w: ChunkSeq[u16], inout err: u64) -> bool {
     let mut failed = false;
     let r = handle Fail[IoError] in {
         let wide = wide_path(in path);
@@ -193,7 +193,7 @@ pub fn cfs_meta(in path: Slice[u8], inout m: StoreMeta, inout err: u64) -> u32 e
         } else {
             META_SPECIAL
         };
-        found = StoreMeta { size: md.size, mtime_s: s, mtime_ns: ns, kind: kind };
+        found = StoreMeta { size: md.size, mtime_s: s, mtime_ns: ns, kind };
         let none: Option[IoError] = Option::None;
         none
     } with {
@@ -375,13 +375,13 @@ pub fn cfs_file_len(in f: StoreFile, inout err: u64) -> u64 eff [Ffi[StdFs]] {
 // store gives a materialized file its mode from this. A handle has no name
 // to look at, so this answers 0, as `std`'s Windows `Permissions` have no
 // execute bit to copy either.
-pub fn cfs_file_exec(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn cfs_file_exec(in f: StoreFile, inout err: u64) -> u32 {
     err = 0;
     0
 }
 
 // One read into `buf`: the bytes read, 0 at the end of the file.
-pub fn cfs_read(inout f: StoreFile, inout buf: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
+pub fn cfs_read(in f: StoreFile, inout buf: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
     let mut got: u32 = 0;
     let (ok, e) = StdFs::ReadFile(f.raw, inout buf, inout got, 0);
     if ok == 0 {
@@ -397,7 +397,7 @@ pub fn cfs_read(inout f: StoreFile, inout buf: Slice[u8], inout err: u64) -> u64
 }
 
 // Write all of `buf`: 0, or 1 with `err` set.
-pub fn cfs_write(inout f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn cfs_write(in f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
     let total = buf.len();
     let mut off: u64 = 0;
     loop {
@@ -405,8 +405,8 @@ pub fn cfs_write(inout f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 e
             break;
         }
         let mut wrote: u32 = 0;
-        let end = if wrapping_sub(total, off) > IO_CHUNK_BYTES {
-            wrapping_add(off, IO_CHUNK_BYTES)
+        let end = if (total -% off) > IO_CHUNK_BYTES {
+            off +% IO_CHUNK_BYTES
         } else {
             total
         };
@@ -419,14 +419,14 @@ pub fn cfs_write(inout f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 e
             err = word_of_os(ERROR_BAD_ARGUMENTS);
             return 1;
         }
-        off = wrapping_add(off, widen_u64(wrote));
+        off = off +% widen_u64(wrote);
     }
     err = 0;
     0
 }
 
 // `File::sync_all`.
-pub fn cfs_sync(inout f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn cfs_sync(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     let (ok, e) = StdFs::FlushFileBuffers(f.raw);
     if ok == 0 {
         err = word_of_os(e);
@@ -438,7 +438,7 @@ pub fn cfs_sync(inout f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
 
 // `fsutil::make_readonly`: the read-only attribute, through
 // `FILE_BASIC_INFO` whose zero times leave the times alone.
-pub fn cfs_make_readonly(inout f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn cfs_make_readonly(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     let mut record: ChunkSeq[u8] = ChunkSeq::new[u8]();
     record.resize(FILE_BASIC_INFO_SIZE, 0);
     let _ = record.try_set(FILE_BASIC_INFO_ATTRIBUTES, wrapping_u8(StdFs::FILE_ATTRIBUTE_READONLY));
@@ -455,7 +455,7 @@ pub fn cfs_make_readonly(inout f: StoreFile, inout err: u64) -> u32 eff [Ffi[Std
     0
 }
 
-pub fn cfs_close(sink f: StoreFile) eff [Ffi[StdFs]] {
+pub fn cfs_close(f: StoreFile) eff [Ffi[StdFs]] {
     let _ = StdFs::CloseHandle(f.raw);
 }
 
@@ -567,7 +567,7 @@ pub fn cfs_rename(in from: Slice[u8], in to: Slice[u8], inout err: u64) -> u32 e
 }
 
 // `fsutil::sync_dir`: Windows cannot flush a directory.
-pub fn cfs_sync_dir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn cfs_sync_dir(in path: Slice[u8], inout err: u64) -> u32 {
     err = 0;
     0
 }
@@ -624,7 +624,7 @@ pub fn cfs_set_workspace_mode(
 }
 
 // `reflink_copy::reflink`: not available here, so the store copies.
-pub fn cfs_reflink(in src: Slice[u8], in dst: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn cfs_reflink(in src: Slice[u8], in dst: Slice[u8], inout err: u64) -> u32 {
     err = KIND_UNSUPPORTED;
     1
 }
@@ -702,7 +702,7 @@ pub fn cfs_read_dir(in path: Slice[u8], inout err: u64) -> Option[StoreDir] eff 
         let none: Option[StoreDir] = Option::None;
         return none;
     }
-    Option::Some(StoreDir { bytes: bytes, ends: ends, next: 0 })
+    Option::Some(StoreDir { bytes, ends, next: 0 })
 }
 
 // The next name of the listing into `name`: false at the end.
@@ -712,10 +712,7 @@ pub fn cfs_dir_next(inout d: StoreDir, inout name: ChunkSeq[u8]) -> bool {
     }
     let mut start: u64 = 0;
     if d.next != 0 {
-        start = match d.ends.try_get(wrapping_sub(d.next, 1)) {
-            Option::Some(e) => e,
-            Option::None => 0,
-        };
+        start = d.ends.try_get(d.next -% 1).unwrap_or(0);
     }
     let end = match d.ends.try_get(d.next) {
         Option::Some(e) => e,
@@ -723,8 +720,10 @@ pub fn cfs_dir_next(inout d: StoreDir, inout name: ChunkSeq[u8]) -> bool {
     };
     name.truncate(0);
     name.extend(in d.bytes[start..end]);
-    d.next = wrapping_add(d.next, 1);
+    d.next = d.next +% 1;
     true
 }
 
-pub fn cfs_dir_close(sink d: StoreDir) {}
+pub fn cfs_dir_close(sink d: StoreDir) {
+    let _ = d;
+}

@@ -6,13 +6,14 @@
 // core typing knew: each update's variant fields in declaration order, with
 // their types under the update's checked type arguments.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{Ast, TypeNode, ast_clone_in_heap, none};
 use @vesper/ast::try_option::{desugar_struct_updates};
 use @vesper/check-core-typing::exprs::{Ck, ctor_of};
 use @vesper/check-data::types::{TyKind, Types, substitute, vars_new};
 use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::names::{Names};
-use self::pact_mono::{intern_text, list_of, row_into};
+use self::pact_mono::{intern_text, row_into};
 
 // "No such expression/type", as core typing spells it.
 const NONE32: u32 = 4294967295;
@@ -71,15 +72,16 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
     }
-    let mut args = ChunkSeq::new[u32]();
+    let mark = b.list_mark();
     for i in 0..w(node.n) {
         let arg = type_into(inout b, in types, in names, types.arg(ty, i));
         if arg == none() {
+            b.list_spare.truncate(mark);
             return none();
         }
-        args.push(arg);
+        b.list_word(arg);
     }
-    let list = list_of(inout b, in args);
+    let list = b.finish_list(mark);
     if node.kind == TyKind::Tuple {
         return b.types.alloc(TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 }).raw();
     }
@@ -103,8 +105,8 @@ fn update_exprs(in ck: Ck) -> ChunkSeq[u32] {
             continue;
         }
         for u in 0..count {
-            let start = ck.struct_updates.try_get(wrapping_mul(u, SPAN_WIDTH)).unwrap_or(0);
-            let end = ck.struct_updates.try_get(add(wrapping_mul(u, SPAN_WIDTH), 1)).unwrap_or(0);
+            let start = ck.struct_updates.try_get(u *% SPAN_WIDTH).unwrap_or(0);
+            let end = ck.struct_updates.try_get(add(u *% SPAN_WIDTH, 1)).unwrap_or(0);
             if ex.start == start && ex.end == end && u32_at(in found, u) == NONE32 {
                 let _ = found.try_set(u, wrapping_u32(i));
             }
@@ -118,13 +120,12 @@ fn update_exprs(in ck: Ck) -> ChunkSeq[u32] {
 // has no checked type or a field whose type the rewrite cannot spell.
 // `after` is past every span the module's checked world uses.
 pub fn struct_update_module(in a: Ast, inout ck: Ck, after: u64, inout why: u8) -> Option[Ast] {
-    let mut scratch = String::new();
-    let mut ast = ast_clone_in_heap(in a, inout scratch);
-    let mut plan = ChunkSeq::new[u64]();
+    let mut ast = ast_clone_in_heap(in a);
+    let mut plan = take_vector[u64](inout ck.work.words);
     let exprs = update_exprs(in ck);
     for u in 0..ck.struct_updates.len() / SPAN_WIDTH {
-        let start = ck.struct_updates.try_get(wrapping_mul(u, SPAN_WIDTH)).unwrap_or(0);
-        let end = ck.struct_updates.try_get(add(wrapping_mul(u, SPAN_WIDTH), 1)).unwrap_or(0);
+        let start = ck.struct_updates.try_get(u *% SPAN_WIDTH).unwrap_or(0);
+        let end = ck.struct_updates.try_get(add(u *% SPAN_WIDTH, 1)).unwrap_or(0);
         let e = u32_at(in exprs, u);
         if e == NONE32 {
             why = WHY_NO_EXPRESSION;
@@ -172,5 +173,7 @@ pub fn struct_update_module(in a: Ast, inout ck: Ck, after: u64, inout why: u8) 
             plan.push(widen_u64(spelled));
         }
     }
-    Option::Some(desugar_struct_updates(sink ast, in plan, after))
+    let checked_result = Option::Some(desugar_struct_updates(sink ast, in plan, after));
+    return_vector[u64](inout ck.work.words, sink plan);
+    checked_result
 }

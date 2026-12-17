@@ -35,7 +35,10 @@ use self::certificate::{put_debug};
 use self::evidence::{Sites, less, sites_new};
 use self::cover::{Rf, rf_copy, rf_has, rf_len, rf_new, rf_push};
 use self::exprs::{Cl, Ex, Hx, P_BIND, P_OTHER, X_HANDLE, nested_instance, nested_name, read_exprs};
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    push_i128_decimal, add, inc, n32, push_decimal, return_vector, take_vector, u32_at, u64_at,
+    u8_at, w
+};
 use @vesper/check-data::names::{
     Names, REGION_DEFAULT_CAPACITY, function_region_name, region_identity
 };
@@ -177,60 +180,12 @@ pub fn apn(inout r#out: ChunkSeq[u8], v: u64) {
     push_decimal(inout r#out, v);
 }
 
-// An `i128` (two's complement words `lo`, `hi`) in decimal.
-fn ap_i128(inout r#out: ChunkSeq[u8], lo: u64, hi: u64) {
-    let neg = hi >> 63 == 1;
-    let mut l = lo;
-    let mut h = hi;
-    if neg {
-        // negate: !x + 1
-        l = wrapping_add(lo ^ NONE, 1);
-        h = hi ^ NONE;
-        if l == 0 {
-            h = wrapping_add(h, 1);
-        }
-        r#out.push(45);
-    }
-    if h == 0 {
-        apn(inout r#out, l);
-        return;
-    }
-    // Repeated division by 10 over four 32-bit limbs.
-    let mut limbs = ChunkSeq::new[u64]();
-    limbs.push(h >> 32);
-    limbs.push(h & 4294967295);
-    limbs.push(l >> 32);
-    limbs.push(l & 4294967295);
-    let mut digits = ChunkSeq::new[u8]();
-    loop {
-        let mut zero = true;
-        let mut rem: u64 = 0;
-        for i in 0..4 {
-            let cur = wrapping_add(rem << 32, u64_at(in limbs, i));
-            let q = cur / 10;
-            rem = wrapping_sub(cur, wrapping_mul(q, 10));
-            let ok = limbs.try_set(i, q);
-            if q != 0 {
-                zero = false;
-            }
-        }
-        digits.push(wrapping_u8(wrapping_add(rem, 48)));
-        if zero {
-            break;
-        }
-    }
-    let n = digits.len();
-    for i in 0..n {
-        r#out.push(u8_at(in digits, wrapping_sub(wrapping_sub(n, 1), i)));
-    }
-}
-
 pub fn err(kind: u8, sink d: ChunkSeq[u8]) -> VErr {
-    VErr { kind: kind, construct: 0, func: 0, detail: d }
+    VErr { kind, construct: 0, func: 0, detail: d }
 }
 
 pub fn unsup(construct: u8, func: u32, sink d: ChunkSeq[u8]) -> VErr {
-    VErr { kind: E_UNSUPPORTED, construct: construct, func: func, detail: d }
+    VErr { kind: E_UNSUPPORTED, construct, func, detail: d }
 }
 
 // ----- the context --------------------------------------------------------------
@@ -411,6 +366,7 @@ pub struct Lw {
     world_fn: ChunkSeq[u8],
     sw: ChunkSeq[SWord],
     paths: ChunkSeq[u32],
+    layout_work: ChunkSeq[ChunkSeq[LField]],
     // type id -> shape (a << 20 | n) + 1, or 0
     shapes: ChunkSeq[u64],
     // tuple element symbols "0", "1", ...
@@ -488,12 +444,12 @@ impl Lw {
         u32_at(in self.htys, add(f.v0, v))
     }
 
-    fn sym(inout self, in s: Str) -> u32 {
+    fn sym(inout self.{c.names}, in s: Str) -> u32 {
         self.c.names.intern(in s.as_bytes())
     }
 
     // The symbol of tuple element `i`.
-    fn digit(inout self, i: u64) -> u32 {
+    fn digit(inout self.{c.names, digits}, i: u64) -> u32 {
         loop {
             if self.digits.len() > i {
                 break;
@@ -514,7 +470,7 @@ impl Lw {
         display(in self.c.types, in self.c.names, ty, inout r#out);
     }
 
-    fn dflt(inout self, ty: u32) -> u32 {
+    fn dflt(inout self.{c.types}, ty: u32) -> u32 {
         default_type(inout self.c.types, ty)
     }
 }
@@ -569,8 +525,8 @@ fn pattern_end(in ops: ChunkSeq[u64], at: u64, depth: u64) -> u64 {
 fn read_string(inout r: Reader, in b: Slice[u8], inout names: Names) -> u32 {
     let len = r.word(in b);
     let start = r.pos;
-    let s = names.intern(in b[start..wrapping_add(start, len)]);
-    r.pos = wrapping_add(start, wrapping_mul(wrapping_add(len, 7) / 8, 8));
+    let s = names.intern(in b[start..(start +% len)]);
+    r.pos = start +% (((len +% 7) / 8) *% 8);
     s
 }
 
@@ -586,9 +542,9 @@ pub fn decode(
     let sy = sy_new(inout c2.names);
     let mut lw = Lw {
         c: c2,
-        p: p,
-        ex: ex,
-        sy: sy,
+        p,
+        ex,
+        sy,
         fns: ChunkSeq::new[Fn](),
         fparams: ChunkSeq::new[Prm](),
         flocals: ChunkSeq::new[Loc](),
@@ -598,11 +554,12 @@ pub fn decode(
         world_fn: ChunkSeq::new[u8](),
         sw: ChunkSeq::new[SWord](),
         paths: ChunkSeq::new[u32](),
+        layout_work: ChunkSeq::new[ChunkSeq[LField]](),
         shapes: ChunkSeq::new[u64](),
         digits: ChunkSeq::new[u32](),
         regions_active: false,
         ls: layouts_new(),
-        sites: sites,
+        sites,
         entry: 0,
         max_functions: 0,
         max_rows: 0,
@@ -635,13 +592,13 @@ pub fn decode(
             at = add(at, add(3, k));
             let ty = n32(lw.op(at));
             at = add(at, 3);
-            lw.fparams.push(Prm { name: name, pass: pass, ty: ty, pa: pa, pn: k });
+            lw.fparams.push(Prm { name, pass, ty, pa, pn: k });
         }
         let result = n32(lw.op(at));
         let effects = n32(lw.op(inc(at)));
         at = add(at, 2);
         let nb = lw.op(at);
-        at = add(at, add(1, wrapping_mul(nb, 2)));
+        at = add(at, add(1, nb *% 2));
         let nc = lw.op(at);
         at = add(at, add(1, nc));
         let nv = lw.op(at);
@@ -651,7 +608,7 @@ pub fn decode(
         // table's size
         let mut top: u64 = 0;
         for i in 0..nv {
-            let v = lw.op(add(va, wrapping_mul(i, 2)));
+            let v = lw.op(add(va, i *% 2));
             if inc(v) > top {
                 top = inc(v);
             }
@@ -671,8 +628,8 @@ pub fn decode(
             lw.htys.push(NONE32);
         }
         for i in 0..nv {
-            let v = lw.op(add(va, wrapping_mul(i, 2)));
-            let t = n32(lw.op(add(va, inc(wrapping_mul(i, 2)))));
+            let v = lw.op(add(va, i *% 2));
+            let t = n32(lw.op(add(va, inc(i *% 2))));
             let ok = lw.vtys.try_set(add(v0, v), t);
             let ok2 = lw.htys.try_set(add(v0, v), t);
         }
@@ -683,24 +640,24 @@ pub fn decode(
                 let ok = lw.vtys.try_set(add(v0, w(ins.dest)), ins.ty);
             }
         }
-        at = add(at, wrapping_mul(nv, 2));
+        at = add(at, nv *% 2);
         let nl = lw.op(at);
         at = inc(at);
         let l0 = lw.flocals.len();
         for i in 0..nl {
-            let name = n32(lw.op(add(at, wrapping_mul(i, 2))));
-            let ty = n32(lw.op(add(at, inc(wrapping_mul(i, 2)))));
-            lw.flocals.push(Loc { name: name, ty: ty });
+            let name = n32(lw.op(add(at, i *% 2)));
+            let ty = n32(lw.op(add(at, inc(i *% 2))));
+            lw.flocals.push(Loc { name, ty });
         }
         lw.fns.push(Fn {
             name: row.name,
-            p0: p0,
+            p0,
             pn: np,
-            result: result,
-            effects: effects,
-            l0: l0,
+            result,
+            effects,
+            l0,
             ln: nl,
-            v0: v0,
+            v0,
             vn: top,
             b0: row.b0,
             bc: row.bc
@@ -765,9 +722,8 @@ fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VEr
         return reads;
     }
     let vars = adt_vars(in lw, adt, ty);
-    let mut agreed = ChunkSeq::new[u8]();
     for k in 1..whole.n {
-        agreed.push(READ_UNSET);
+        let _ = reads.try_set(k, READ_UNSET);
     }
     for vi in 0..w(adt.vn) {
         let v = lw.c.world.variant(add(w(adt.va), vi));
@@ -777,24 +733,24 @@ fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VEr
             let t = substitute(inout lw.c.types, f.ty, in vars);
             let fs = shape(inout lw, t, func);
             for j in 0..fs.n {
-                if slot < agreed.len() {
+                if inc(slot) < whole.n {
                     let mode = word_read(in lw, fs, j);
-                    let old = u8_at(in agreed, slot);
+                    let old = u8_at(in reads, inc(slot));
                     let next = if old == READ_UNSET || old == mode {
                         mode
                     } else {
                         READ_MIXED
                     };
-                    let ok = agreed.try_set(slot, next);
+                    let ok = reads.try_set(inc(slot), next);
                 }
                 slot = inc(slot);
             }
         }
     }
-    for k in 0..agreed.len() {
-        let mode = u8_at(in agreed, k);
-        if mode != READ_UNSET && mode != READ_MIXED {
-            let ok = reads.try_set(inc(k), mode);
+    for k in 1..whole.n {
+        let mode = u8_at(in reads, k);
+        if mode == READ_UNSET || mode == READ_MIXED {
+            let ok = reads.try_set(k, word_read(in lw, whole, k));
         }
     }
     reads
@@ -827,7 +783,7 @@ fn range(in lw: Lw, s: Sh, in comps: ChunkSeq[u32]) -> (u64, u64) {
     if start == NONE {
         (s.n, 0)
     } else {
-        (start, wrapping_sub(end, start))
+        (start, end -% start)
     }
 }
 
@@ -869,6 +825,8 @@ fn type_detail(in lw: Lw, ty: u32) -> ChunkSeq[u8] {
     lw.put_ty(ty, inout d);
     d
 }
+
+const REGION_SEQUENCE_REFUSAL: Str = "RegionSeq storage and capacity faults require a storage proof";
 
 // `flatten`: appends the words of `ty` (with `emit`) and returns their
 // number. `path` is the current field path.
@@ -917,6 +875,9 @@ fn flatten(
             push_word(inout lw, in path, emit, K_U64);
             return 1;
         }
+        if lw.regions_active && n == lw.c.world.k.region_seq {
+            Fail::raise(unsup(U_TYPE, func, tx(REGION_SEQUENCE_REFUSAL)));
+        }
         if n == lw.sy.watermark {
             Fail::raise(unsup(
                 U_EFFECT,
@@ -953,16 +914,7 @@ fn flatten(
                 for fi in 0..w(v.fc) {
                     let f = lw.c.world.field(add(w(v.fa), fi));
                     let t = substitute(inout lw.c.types, f.ty, in vars);
-                    let mut scratch = ChunkSeq::new[u32]();
-                    let m = flatten(
-                        inout lw,
-                        t,
-                        inout scratch,
-                        false,
-                        func,
-                        inc(depth),
-                        inout active
-                    );
+                    let m = flatten(inout lw, t, inout path, false, func, inc(depth), inout active);
                     words = add(words, m);
                 }
                 if words > widest {
@@ -1002,26 +954,28 @@ fn flatten(
     0
 }
 
-fn push_word(inout lw: Lw, in path: ChunkSeq[u32], emit: bool, kind: u8) {
+fn push_word(inout lw.{paths, sw}: Lw, in path: ChunkSeq[u32], emit: bool, kind: u8) {
     if !emit {
         return;
     }
     let pa = lw.paths.len();
     lw.paths.extend(in path.as_slice());
-    lw.sw.push(SWord { pa: pa, pn: path.len(), kind: kind });
+    lw.sw.push(SWord { pa, pn: path.len(), kind });
 }
 
 // `shape`: the flattened words of `ty`.
 fn shape(inout lw: Lw, ty: u32, func: u32) -> Sh eff [Fail[VErr]] {
     let cached = u64_at(in lw.shapes, w(ty));
     if cached != 0 {
-        let x = wrapping_sub(cached, 1);
+        let x = cached -% 1;
         return Sh { a: x >> 20, n: x & 1048575 };
     }
     let a = lw.sw.len();
-    let mut path = ChunkSeq::new[u32]();
-    let mut active = ChunkSeq::new[u32]();
+    let mut path = take_vector[u32](inout lw.c.types.work.ids);
+    let mut active = take_vector[u32](inout lw.c.types.work.ids);
     let n = flatten(inout lw, ty, inout path, true, func, 0, inout active);
+    return_vector(inout lw.c.types.work.ids, sink active);
+    return_vector(inout lw.c.types.work.ids, sink path);
     loop {
         if lw.shapes.len() > w(ty) {
             break;
@@ -1031,7 +985,7 @@ fn shape(inout lw: Lw, ty: u32, func: u32) -> Sh eff [Fail[VErr]] {
     if n < 1048576 {
         let ok = lw.shapes.try_set(w(ty), inc((a << 20) | n));
     }
-    Sh { a: a, n: n }
+    Sh { a, n }
 }
 
 fn words_of(inout lw: Lw, ty: u32, func: u32) -> u64 eff [Fail[VErr]] {
@@ -1090,7 +1044,7 @@ fn variant_layout(
         let f = lw.c.world.field(add(w(v.fa), fi));
         let t = substitute(inout lw.c.types, f.ty, in vars);
         let n = words_of(inout lw, t, func);
-        r#out.push(LField { name: f.name, offset: offset, ty: t });
+        r#out.push(LField { name: f.name, offset, ty: t });
         offset = add(offset, n);
     }
     tag = found;
@@ -1098,7 +1052,7 @@ fn variant_layout(
 }
 
 // The text after the last `::` of symbol `s`, as a symbol.
-fn short_name(inout lw: Lw, s: u32) -> u32 {
+fn short_name(inout lw.{c.names}: Lw, s: u32) -> u32 {
     let n = lw.c.names.size(s);
     let mut cut: u64 = 0;
     let mut i: u64 = 0;
@@ -1123,7 +1077,7 @@ fn short_name(inout lw: Lw, s: u32) -> u32 {
 
 // `World::constructor(name)`: (adt, variant index) packed as
 // adt << 32 | variant, or NONE.
-fn find_constructor(inout lw: Lw, s: u32) -> u64 {
+fn find_constructor(inout lw.{c.names, c.world}: Lw, s: u32) -> u64 {
     let n = lw.c.names.size(s);
     let mut seps: u64 = 0;
     let mut cut: u64 = 0;
@@ -1234,7 +1188,7 @@ fn fail_key(inout lw: Lw, ty: u32) -> u32 {
     lw.c.names.intern(in d.as_slice())
 }
 
-fn code_of_key(in fails: ChunkSeq[FailRow], key: u32) -> u64 {
+fn code_of_key(in fails: Slice[FailRow], key: u32) -> u64 {
     for i in 0..fails.len() {
         match fails.try_get(i) {
             Option::Some(r) => {
@@ -1248,8 +1202,8 @@ fn code_of_key(in fails: ChunkSeq[FailRow], key: u32) -> u64 {
     0
 }
 
-fn fail_row(in fails: ChunkSeq[FailRow], code: u64) -> FailRow {
-    match fails.try_get(wrapping_sub(code, 1)) {
+fn fail_row(in fails: Slice[FailRow], code: u64) -> FailRow {
+    match fails.try_get(code -% 1) {
         Option::Some(r) => r,
         Option::None => FailRow { key: 0, ty: 0, sh: Sh { a: 0, n: 0 } },
     }
@@ -1259,9 +1213,9 @@ fn fail_row(in fails: ChunkSeq[FailRow], code: u64) -> FailRow {
 // RuntimeError, or 0.
 fn implicit(in lw: Lw, in fails: ChunkSeq[FailRow], overflow: bool) -> u64 {
     if overflow {
-        code_of_key(in fails, lw.sy.overflow)
+        code_of_key(in fails.as_slice(), lw.sy.overflow)
     } else {
-        code_of_key(in fails, lw.sy.runtime)
+        code_of_key(in fails.as_slice(), lw.sy.runtime)
     }
 }
 
@@ -1283,7 +1237,7 @@ fn payload_words(in fails: ChunkSeq[FailRow], mask: u64) -> u64 {
     let mut best: u64 = 0;
     for c in 1..64 {
         if has(mask, c) && c <= fails.len() {
-            let n = fail_row(in fails, c).sh.n;
+            let n = fail_row(in fails.as_slice(), c).sh.n;
             if n > best {
                 best = n;
             }
@@ -1295,7 +1249,7 @@ fn payload_words(in fails: ChunkSeq[FailRow], mask: u64) -> u64 {
 // `Fails::name`.
 fn put_fail_name(in lw: Lw, in fails: ChunkSeq[FailRow], code: u64, inout r#out: ChunkSeq[u8]) {
     if code >= 1 && code <= fails.len() {
-        lw.put_ty(fail_row(in fails, code).ty, inout r#out);
+        lw.put_ty(fail_row(in fails.as_slice(), code).ty, inout r#out);
     } else {
         ap(inout r#out, "code ");
         apn(inout r#out, code);
@@ -1389,15 +1343,15 @@ fn local_of(inout lw: Lw, f: Fn, inout pool: ChunkSeq[u64]) -> Local eff [Fail[V
             }
         }
     }
-    Local { a: a, n: wrapping_sub(pool.len(), a) / 2, overflow: overflow, runtime: runtime }
+    Local { a, n: (pool.len() -% a) / 2, overflow, runtime }
 }
 
 // `fail::local_codes`, as a mask.
 fn local_codes(in lw: Lw, in fails: ChunkSeq[FailRow], l: Local, in pool: ChunkSeq[u64]) -> u64 {
     let mut m: u64 = 0;
     for i in 0..l.n {
-        let key = n32(u64_at(in pool, add(l.a, wrapping_mul(i, 2))));
-        let c = code_of_key(in fails, key);
+        let key = n32(u64_at(in pool, add(l.a, i *% 2)));
+        let c = code_of_key(in fails.as_slice(), key);
         if c != 0 {
             m = m | bit(c);
         }
@@ -1503,11 +1457,11 @@ fn region_capacity(in lw: Lw, x: Hx) -> u64 {
         if c < 48 || c > 57 {
             return NONE;
         }
-        let d = widen_u64(wrapping_sub(c, 48));
-        if v > wrapping_sub(NONE, d) / 10 {
+        let d = widen_u64(c -% 48);
+        if v > (NONE -% d) / 10 {
             return NONE;
         }
-        v = wrapping_add(wrapping_mul(v, 10), d);
+        v = (v *% 10) +% d;
         i = inc(i);
     }
     v
@@ -1531,7 +1485,7 @@ fn bound_name(in lw: Lw, c: Cl, i: u64, site: u32) -> u32 eff [Fail[VErr]] {
 fn alias_of(in lw: Lw, at: u64, s: u32) -> u32 {
     let n = lw.op(at);
     for i in 0..n {
-        let k = add(inc(at), wrapping_mul(i, 2));
+        let k = add(inc(at), i *% 2);
         if n32(lw.op(k)) == s {
             return n32(lw.op(inc(k)));
         }
@@ -1614,10 +1568,10 @@ fn assigned_capture(inout lw: Lw, fi: u64) -> u32 {
             } else if ins.op == Op::Call {
                 let n = lw.op(inc(ins.a));
                 for j in 0..n {
-                    let at = add(add(ins.a, 2), wrapping_mul(j, 4));
+                    let at = add(add(ins.a, 2), j *% 4);
                     let root = lw.op(add(at, 2));
                     if lw.op(at) == 1 && root != 0 {
-                        let r = n32(wrapping_sub(root, 1));
+                        let r = n32(root -% 1);
                         if by_value_param(in lw, f, r) {
                             return n32(inc(w(r)));
                         }
@@ -1690,24 +1644,24 @@ fn fail_handler(inout lw: Lw, site: u32, ins: InstRow, x: Hx) -> Hd eff [Fail[VE
             Fail::raise(err(E_INVALID, sink d));
         }
     }
-    if resume != 0 && reads(in lw, wrapping_sub(lw.find(raisef), 1), wrapping_sub(resume, 1)) {
+    if resume != 0 && reads(in lw, lw.find(raisef) -% 1, resume -% 1) {
         let mut d = tx("raise clause uses its continuation '");
-        lw.put_sym(wrapping_sub(resume, 1), inout d);
+        lw.put_sym(resume -% 1, inout d);
         ap(inout d, "' (only non-resuming Fail handlers)");
         Fail::raise(unsup(U_EFFECT, site, sink d));
     }
     Hd {
-        site: site,
+        site,
         s0: x.s0,
         s1: x.s1,
-        error: error,
-        key: key,
-        body: body,
+        error,
+        key,
+        body,
         ret: retf,
         raise: raisef,
-        ret_bind: ret_bind,
-        raise_bind: raise_bind,
-        resume: resume
+        ret_bind,
+        raise_bind,
+        resume
     }
 }
 
@@ -1792,7 +1746,7 @@ pub fn not_ported(in s: Str) -> VErr {
 
 // The effect row of a function type id: whether it is supported
 // (`effects_supported`), raising the Rust error otherwise.
-fn effects_supported(inout lw: Lw, f: Fn) eff [Fail[VErr]] {
+fn effects_supported(in lw: Lw, f: Fn) eff [Fail[VErr]] {
     let node = lw.c.types.node(f.effects);
     let row = lw.c.types.row(node.r2);
     if row.tail != 0 {
@@ -1803,8 +1757,7 @@ fn effects_supported(inout lw: Lw, f: Fn) eff [Fail[VErr]] {
         if e.name == lw.sy.region && lw.regions_active {
             continue;
         }
-        let labeled = e.label != 0
-            && lw.c.names.byte(wrapping_sub(e.label, 1), 0) != INTERNAL_NAME_START;
+        let labeled = e.label != 0 && lw.c.names.byte(e.label -% 1, 0) != INTERNAL_NAME_START;
         if e.name != lw.sy.fail || labeled || e.n != 1 {
             let mut d = tx("effect ");
             lw.put_sym(e.name, inout d);
@@ -1838,9 +1791,9 @@ fn row_caps(in lw: Lw, f: Fn, inout r#out: ChunkSeq[u32]) {
         if e.name == lw.sy.region
             && e.label != 0
             && e.n == 0
-            && lw.c.names.byte(wrapping_sub(e.label, 1), 0) != INTERNAL_NAME_START
+            && lw.c.names.byte(e.label -% 1, 0) != INTERNAL_NAME_START
         {
-            r#out.push(wrapping_sub(e.label, 1));
+            r#out.push(e.label -% 1);
         }
     }
 }
@@ -1879,14 +1832,14 @@ fn row_cap_aliases(inout lw: Lw, f: Fn) -> ChunkSeq[RegionAlias] {
     for i in 0..w(row.n) {
         let e = lw.c.types.effect_at(add(w(row.a), i));
         if e.name == lw.sy.region && e.label != 0 && e.n == 0 {
-            let label = wrapping_sub(e.label, 1);
+            let label = e.label -% 1;
             if lw.c.names.byte(label, 0) != INTERNAL_NAME_START {
                 let identity = function_region_name(inout lw.c.names, source, i);
-                let alias = RegionAlias { label: label, identity: identity };
+                let alias = RegionAlias { label, identity };
                 let mut at = aliases.len();
                 aliases.push(alias);
                 while at > 0 {
-                    let before = wrapping_sub(at, 1);
+                    let before = at -% 1;
                     match aliases.try_get(before) {
                         Option::Some(prev) => {
                             if !less(in lw.c.names, label, prev.label) {
@@ -1992,7 +1945,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 };
                 Fail::raise(unsup(U_EXTERNAL_FUNCTION, name, tx(detail)));
             }
-            let fi = wrapping_sub(fx, 1);
+            let fi = fx -% 1;
             let f = lw.func(fi);
             let clause = starts_with(in lw.c.names, name, "$handler_clause");
             let nested = starts_with(in lw.c.names, name, "$");
@@ -2016,7 +1969,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             }
             if tolerant {
                 let se = handle Fail[VErr] in {
-                    effects_supported(inout lw, f);
+                    effects_supported(in lw, f);
                     err(E_NONE, ChunkSeq::new[u8]())
                 } with {
                     return v => v,
@@ -2026,14 +1979,14 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                     rf_push(inout soft, name, in se);
                 }
             } else {
-                effects_supported(inout lw, f);
+                effects_supported(in lw, f);
             }
             let mut cpa = qa;
             let mut cpn = qn;
             if qa == NONE {
                 cpa = caps.len();
                 row_caps(in lw, f, inout caps);
-                cpn = wrapping_sub(caps.len(), cpa);
+                cpn = caps.len() -% cpa;
             }
             // Nothing supplies the entry's capabilities: the process starts with
             // no open region.
@@ -2057,7 +2010,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 } else {
                     shape(inout lw, p.ty, name)
                 };
-                pps.push(PP { pass: p.pass, sh: sh, erased: erased, wa: 0, wn: 0 });
+                pps.push(PP { pass: p.pass, sh, erased, wa: 0, wn: 0 });
             }
             for i in 0..f.pn {
                 let p = lw.param(add(f.p0, i));
@@ -2082,10 +2035,10 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                         wb.push(l);
                     }
                 }
-                let wn = wrapping_sub(wb.len(), wa) / 2;
+                let wn = (wb.len() -% wa) / 2;
                 let ok = pps.try_set(
                     add(pa, i),
-                    PP { pass: q.pass, sh: q.sh, erased: q.erased, wa: wa, wn: wn }
+                    PP { pass: q.pass, sh: q.sh, erased: q.erased, wa, wn }
                 );
             }
             let result = shape(inout lw, f.result, name);
@@ -2097,13 +2050,21 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 let blk = lw.p.block(add(f.b0, bi));
                 for k in 0..blk.ic {
                     let ins = lw.p.inst(add(blk.i0, k));
+                    if lw.regions_active && lw.c.types.name(ins.ty) == lw.c.world.k.region_seq {
+                        let mut detail = tx(REGION_SEQUENCE_REFUSAL);
+                        ap(inout detail, " at bytes ");
+                        apn(inout detail, ins.s0);
+                        ap(inout detail, "..");
+                        apn(inout detail, ins.s1);
+                        Fail::raise(unsup(U_EFFECT, name, sink detail));
+                    }
                     if ins.op == Op::Handle {
                         let x = lw.ex.row(lw.op(add(ins.a, 2)));
                         if is_region_block(in lw, x) {
                             // The body sees the enclosing capabilities and its
                             // own (which shadows an outer one of the same
                             // label). Its failures pass through the block.
-                            let label = wrapping_sub(x.label, 1);
+                            let label = x.label -% 1;
                             let bn = nested_name(inout lw.c.names, "handler_body", x.b0, x.b1);
                             let body = nested_instance(inout lw.c.names, name, bn);
                             if u8_at(in seen, w(body)) == 0 {
@@ -2156,7 +2117,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                     if ins.op == Op::Call {
                         let callee = n32(lw.op(ins.a));
                         let n = lw.op(inc(ins.a));
-                        let tat = add(add(ins.a, 2), wrapping_mul(n, 4));
+                        let tat = add(add(ins.a, 2), n *% 4);
                         let nt = lw.op(tat);
                         let cap = lw.op(add(inc(tat), nt));
                         if cap == 0 && callee != sy.raise && !is_wrapping(sy, callee) {
@@ -2173,18 +2134,18 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             }
             let local = local_of(inout lw, f, inout lpool);
             found.push(Found {
-                name: name,
-                fi: fi,
-                pa: pa,
+                name,
+                fi,
+                pa,
                 pn: f.pn,
-                result: result,
-                local: local,
-                ca: ca,
-                cn: wrapping_sub(calls.len(), ca),
-                ha: ha,
-                hn: wrapping_sub(hds.len(), ha),
-                cpa: cpa,
-                cpn: cpn
+                result,
+                local,
+                ca,
+                cn: calls.len() -% ca,
+                ha,
+                hn: hds.len() -% ha,
+                cpa,
+                cpn
             });
             err(E_NONE, ChunkSeq::new[u8]())
         } with {
@@ -2201,7 +2162,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             rf_push(inout lw.rf, name, in pe);
         }
     }
-    if found.len() == 0 {
+    if found.is_empty() {
         Fail::raise(err(E_ENTRY, tx("no plannable function")));
     }
     // `fail::codes`: every error type raised anywhere, in key order.
@@ -2216,15 +2177,15 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
         pairs.push(w(h.error));
     }
     for i in 0..found.len() {
-        let fd = found_at(in found, i);
-        for j in 0..wrapping_mul(fd.local.n, 2) {
+        let fd = found_at(in found.as_slice(), i);
+        for j in 0..(fd.local.n *% 2) {
             pairs.push(u64_at(in lpool, add(fd.local.a, j)));
         }
     }
     for i in 0..1 {
         for j in 0..pairs.len() / 2 {
-            let key = n32(u64_at(in pairs, wrapping_mul(j, 2)));
-            let ty = n32(u64_at(in pairs, inc(wrapping_mul(j, 2))));
+            let key = n32(u64_at(in pairs, j *% 2));
+            let ty = n32(u64_at(in pairs, inc(j *% 2)));
             let mut at = NONE;
             for q in 0..keys.len() {
                 if u32_at(in keys, q) == key {
@@ -2242,14 +2203,14 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 }
                 keys.push(0);
                 tys.push(0);
-                let mut q = wrapping_sub(keys.len(), 1);
+                let mut q = keys.len() -% 1;
                 loop {
                     if q <= pos {
                         break;
                     }
-                    let ok = keys.try_set(q, u32_at(in keys, wrapping_sub(q, 1)));
-                    let ok2 = tys.try_set(q, u32_at(in tys, wrapping_sub(q, 1)));
-                    q = wrapping_sub(q, 1);
+                    let ok = keys.try_set(q, u32_at(in keys, q -% 1));
+                    let ok2 = tys.try_set(q, u32_at(in tys, q -% 1));
+                    q = q -% 1;
                 }
                 let ok = keys.try_set(pos, key);
                 let ok2 = tys.try_set(pos, ty);
@@ -2261,11 +2222,11 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
     // The handler site tags (`Sites::tags`), in text order: each adds an
     // escape code per code (`Fails::add_escapes`).
     let mut tags = ChunkSeq::new[u32]();
-    for j in 0..wrapping_add(lw.sites.et.len(), lw.sites.rt.len()) {
+    for j in 0..(lw.sites.et.len() +% lw.sites.rt.len()) {
         let t = if j < lw.sites.et.len() {
             u32_at(in lw.sites.et, j)
         } else {
-            u32_at(in lw.sites.rt, wrapping_sub(j, lw.sites.et.len()))
+            u32_at(in lw.sites.rt, j -% lw.sites.et.len())
         };
         let mut dup = false;
         let mut pos = tags.len();
@@ -2280,42 +2241,42 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
         }
         if !dup {
             tags.push(0);
-            let mut q = wrapping_sub(tags.len(), 1);
+            let mut q = tags.len() -% 1;
             loop {
                 if q <= pos {
                     break;
                 }
-                let ok = tags.try_set(q, u32_at(in tags, wrapping_sub(q, 1)));
-                q = wrapping_sub(q, 1);
+                let ok = tags.try_set(q, u32_at(in tags, q -% 1));
+                q = q -% 1;
             }
             let ok = tags.try_set(pos, t);
         }
     }
-    if wrapping_mul(keys.len(), inc(tags.len())) > 63 {
+    if (keys.len() *% inc(tags.len())) > 63 {
         Fail::raise(not_ported("more than 63 failure types"));
     }
     let mut fails = ChunkSeq::new[FailRow]();
     for i in 0..keys.len() {
         let ty = u32_at(in tys, i);
         let sh = shape(inout lw, ty, entry);
-        fails.push(FailRow { key: u32_at(in keys, i), ty: ty, sh: sh });
+        fails.push(FailRow { key: u32_at(in keys, i), ty, sh });
     }
     let nbase = keys.len();
     for t in 0..tags.len() {
         for i in 0..nbase {
-            let r = fail_row(in fails, inc(i));
+            let r = fail_row(in fails.as_slice(), inc(i));
             fails.push(FailRow { key: NONE32, ty: r.ty, sh: r.sh });
         }
     }
     // By callee: the site whose escape codes it uses, ((tag index + 1) << 1)
     // | restore.
     let mut site = ChunkSeq::new[u64]();
-    for j in 0..wrapping_add(lw.sites.ef.len(), lw.sites.rf.len()) {
+    for j in 0..(lw.sites.ef.len() +% lw.sites.rf.len()) {
         let escape = j < lw.sites.ef.len();
         let (f, t) = if escape {
             (u32_at(in lw.sites.ef, j), u32_at(in lw.sites.et, j))
         } else {
-            let q = wrapping_sub(j, lw.sites.ef.len());
+            let q = j -% lw.sites.ef.len();
             (u32_at(in lw.sites.rf, q), u32_at(in lw.sites.rt, q))
         };
         let mut ti: u64 = 0;
@@ -2335,32 +2296,31 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
     }
     let mut index = ChunkSeq::new[u32]();
     for i in 0..found.len() {
-        set_table32(inout index, w(found_at(in found, i).name), n32(inc(i)));
+        set_table32(inout index, w(found_at(in found.as_slice(), i).name), n32(inc(i)));
     }
     // Raise sets: a least fixpoint over the call graph.
     let mut raises = ChunkSeq::new[u64]();
     for i in 0..found.len() {
-        raises.push(local_codes(in lw, in fails, found_at(in found, i).local, in lpool));
+        raises.push(local_codes(in lw, in fails, found_at(in found.as_slice(), i).local, in lpool));
     }
     loop {
         let mut changed = false;
         for n in 0..found.len() {
-            let fd = found_at(in found, n);
+            let fd = found_at(in found.as_slice(), n);
             let mut next = u64_at(in raises, n);
             for j in 0..fd.cn {
                 let c = u32_at(in calls, add(fd.ca, j));
                 let k = w(u32_at(in index, w(c)));
                 if k != 0 {
-                    next = next
-                        | recode_mask(in site, nbase, c, u64_at(in raises, wrapping_sub(k, 1)));
+                    next = next | recode_mask(in site, nbase, c, u64_at(in raises, k -% 1));
                 }
             }
             for j in 0..fd.hn {
                 let h = hd_at(in hds, add(fd.ha, j));
-                let caught = code_of_key(in fails, h.key);
+                let caught = code_of_key(in fails.as_slice(), h.key);
                 let kb = w(u32_at(in index, w(h.body)));
                 if kb != 0 {
-                    let mut m = u64_at(in raises, wrapping_sub(kb, 1));
+                    let mut m = u64_at(in raises, kb -% 1);
                     if caught != 0 {
                         m = m & (bit(caught) ^ NONE);
                     }
@@ -2369,7 +2329,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 for g in [h.ret, h.raise] {
                     let kg = w(u32_at(in index, w(g)));
                     if kg != 0 {
-                        next = next | u64_at(in raises, wrapping_sub(kg, 1));
+                        next = next | u64_at(in raises, kg -% 1);
                     }
                 }
             }
@@ -2412,7 +2372,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
     let mut fs = ChunkSeq::new[Planned]();
     let mut label = FIRST_FREE_LABEL;
     for n in 0..found.len() {
-        let fd = found_at(in found, n);
+        let fd = found_at(in found.as_slice(), n);
         let r = u64_at(in raises, n);
         let status = (n > 0 || tolerant) && r != 0;
         let ret_words = if status {
@@ -2428,28 +2388,28 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
         fs.push(Planned {
             name: fd.name,
             fi: fd.fi,
-            label: label,
+            label,
             pa: fd.pa,
             pn: fd.pn,
             result: fd.result,
             raises: r,
-            status: status,
-            ret_words: ret_words,
+            status,
+            ret_words,
             cpa: fd.cpa,
             cpn: fd.cpn
         });
         label = add(label, 2);
     }
     Plan {
-        fs: fs,
-        pps: pps,
-        wb: wb,
-        index: index,
-        fails: fails,
-        site: site,
-        nbase: nbase,
+        fs,
+        pps,
+        wb,
+        index,
+        fails,
+        site,
+        nbase,
         hd: hds,
-        caps: caps,
+        caps,
     }
 }
 
@@ -2457,7 +2417,7 @@ fn pp0() -> PP {
     PP { pass: 0, sh: Sh { a: 0, n: 0 }, erased: false, wa: 0, wn: 0 }
 }
 
-fn found_at(in found: ChunkSeq[Found], i: u64) -> Found {
+fn found_at(in found: Slice[Found], i: u64) -> Found {
     match found.try_get(i) {
         Option::Some(x) => x,
         Option::None => Found {
@@ -2516,7 +2476,7 @@ pub struct Fl {
 }
 
 fn lir(tag: u8, op: u8, kind: u8, f1: u64, f2: u64, f3: u64) -> Lir {
-    Lir { tag: tag, op: op, kind: kind, f1: f1, f2: f2, f3: f3 }
+    Lir { tag, op, kind, f1, f2, f3 }
 }
 
 fn fname(in fl: Fl) -> u32 {
@@ -2527,7 +2487,7 @@ fn ufail(in fl: Fl, construct: u8, sink d: ChunkSeq[u8]) -> VErr {
     unsup(construct, fl.f.name, sink d)
 }
 
-fn push(inout fl: Fl, r: Lir) eff [Fail[VErr]] {
+fn push(inout fl.{rows, max_rows}: Fl, r: Lir) eff [Fail[VErr]] {
     if fl.rows.len() >= fl.max_rows {
         let mut d = tx("more than ");
         apn(inout d, fl.max_rows);
@@ -2537,7 +2497,7 @@ fn push(inout fl: Fl, r: Lir) eff [Fail[VErr]] {
     fl.rows.push(r);
 }
 
-fn alloc(in lw: Lw, inout fl: Fl, words: u64) -> u64 eff [Fail[VErr]] {
+fn alloc(in lw: Lw, inout fl.{next_slot, f.name}: Fl, words: u64) -> u64 eff [Fail[VErr]] {
     let s = fl.next_slot;
     let n = add(s, words);
     if n > MAX_FRAME_WORDS || n < s {
@@ -2551,7 +2511,10 @@ fn alloc(in lw: Lw, inout fl: Fl, words: u64) -> u64 eff [Fail[VErr]] {
 }
 
 // A comparison's constant and result are dead on both edges of its branch.
-fn compare_scratch(in lw: Lw, inout fl: Fl) -> u64 eff [Fail[VErr]] {
+fn compare_scratch(
+    in lw: Lw,
+    inout fl.{compare_scratch, f.name, next_slot}: Fl
+) -> u64 eff [Fail[VErr]] {
     if fl.compare_scratch == NONE {
         let slot = alloc(in lw, inout fl, COMPARE_SCRATCH_WORDS);
         fl.compare_scratch = slot;
@@ -2560,7 +2523,12 @@ fn compare_scratch(in lw: Lw, inout fl: Fl) -> u64 eff [Fail[VErr]] {
 }
 
 // `value_of`: the slot and shape of value `v`, given its words on first use.
-fn value_of(inout lw: Lw, inout fl: Fl, v: u64, ty: u32) -> (u64, Sh) eff [Fail[VErr]] {
+fn value_of(
+    inout lw: Lw,
+    inout fl.{f.name, next_slot, vsa, vslot, vsn, vty}: Fl,
+    v: u64,
+    ty: u32
+) -> (u64, Sh) eff [Fail[VErr]] {
     let s = u64_at(in fl.vslot, v);
     if v < fl.vslot.len() && s != NONE {
         return (s, Sh { a: u64_at(in fl.vsa, v), n: u64_at(in fl.vsn, v) });
@@ -2577,7 +2545,7 @@ fn value_of(inout lw: Lw, inout fl: Fl, v: u64, ty: u32) -> (u64, Sh) eff [Fail[
     (slot, sh)
 }
 
-fn unit_ty(inout lw: Lw) -> u32 {
+fn unit_ty(inout lw.{c.types}: Lw) -> u32 {
     let empty = ChunkSeq::new[u32]();
     lw.c.types.tuple(in empty)
 }
@@ -2613,7 +2581,11 @@ fn typed(in fl: Fl, v: u64) -> u32 eff [Fail[VErr]] {
 }
 
 // `local`: the slot and shape of local `name`.
-fn local(inout lw: Lw, inout fl: Fl, name: u32) -> (u64, Sh) eff [Fail[VErr]] {
+fn local(
+    inout lw: Lw,
+    inout fl.{f.name, lsa, lslot, lsn, next_slot, f.l0, lidx}: Fl,
+    name: u32
+) -> (u64, Sh) eff [Fail[VErr]] {
     let li = w(u32_at(in fl.lidx, w(name)));
     if li == 0 {
         let mut d = tx("unknown local '");
@@ -2623,7 +2595,7 @@ fn local(inout lw: Lw, inout fl: Fl, name: u32) -> (u64, Sh) eff [Fail[VErr]] {
         ap(inout d, "'");
         Fail::raise(err(E_INVALID, sink d));
     }
-    let i = wrapping_sub(li, 1);
+    let i = li -% 1;
     let s = u64_at(in fl.lslot, i);
     if s != NONE {
         return (s, Sh { a: u64_at(in fl.lsa, i), n: u64_at(in fl.lsn, i) });
@@ -2637,7 +2609,7 @@ fn local(inout lw: Lw, inout fl: Fl, name: u32) -> (u64, Sh) eff [Fail[VErr]] {
     (slot, sh)
 }
 
-fn copy_words(inout fl: Fl, dst: u64, src: u64, words: u64) eff [Fail[VErr]] {
+fn copy_words(inout fl.{max_rows, rows}: Fl, dst: u64, src: u64, words: u64) eff [Fail[VErr]] {
     for i in 0..words {
         if dst != src {
             push(inout fl, lir(LIR_MOVE, 0, 0, add(dst, i), add(src, i), 0));
@@ -2648,7 +2620,7 @@ fn copy_words(inout fl: Fl, dst: u64, src: u64, words: u64) eff [Fail[VErr]] {
 // `place`: the slot range of `root.path`.
 fn place(
     inout lw: Lw,
-    inout fl: Fl,
+    inout fl.{f.l0, f.name, lidx, lsa, lslot, lsn, next_slot}: Fl,
     root: u32,
     in comps: ChunkSeq[u32]
 ) -> (u64, Sh) eff [Fail[VErr]] {
@@ -2863,7 +2835,7 @@ fn parts(
         let mut p = add(at, 4);
         for i in 0..n {
             let t = lw.c.types.arg(ty, i);
-            r#out.push(Part { at: p, offset: offset, ty: t });
+            r#out.push(Part { at: p, offset, ty: t });
             offset = add(offset, words_of(inout lw, t, func));
             p = pattern_end(in lw.p.ops, p, 1);
         }
@@ -2926,7 +2898,7 @@ fn parts(
             let f = lw.c.world.field(add(w(v.fa), fi));
             let t = substitute(inout lw.c.types, f.ty, in vars);
             let wd = words_of(inout lw, t, func);
-            offs.push(LField { name: f.name, offset: offset, ty: t });
+            offs.push(LField { name: f.name, offset, ty: t });
             offset = add(offset, wd);
         }
         let mut p = add(at, 6);
@@ -3012,7 +2984,14 @@ fn bind(inout lw: Lw, inout fl: Fl, at: u64, src: u64, ty: u32, tested: bool) ef
     }
 }
 
-fn check_word(in lw: Lw, inout fl: Fl, kind: u8, word: u64, src: u64, fail: u64) eff [Fail[VErr]] {
+fn check_word(
+    in lw: Lw,
+    inout fl.{compare_scratch, f.name, max_rows, next_slot, rows}: Fl,
+    kind: u8,
+    word: u64,
+    src: u64,
+    fail: u64
+) eff [Fail[VErr]] {
     let tmp = compare_scratch(in lw, inout fl);
     push(inout fl, lir(LIR_CONST, 0, 0, tmp, word, 0));
     push(inout fl, lir(LIR_COMPARE, C_EQ, kind, inc(tmp), src, tmp));
@@ -3069,14 +3048,32 @@ fn test(inout lw: Lw, inout fl: Fl, at: u64, src: u64, ty: u32, fail: u64) eff [
     }
 }
 
-fn fresh(inout fl: Fl) -> u64 {
+fn fresh(inout fl.{next_label}: Fl) -> u64 {
     let l = fl.next_label;
     fl.next_label = inc(l);
     l
 }
 
 // `write_back_inout`: the `inout` parameters, into the incoming area.
-fn write_back_inout(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
+fn write_back_inout(
+    inout lw: Lw,
+    inout fl.{
+        f.l0,
+        f.name,
+        lidx,
+        lsa,
+        lslot,
+        lsn,
+        max_rows,
+        next_slot,
+        rows,
+        f.p0,
+        me.pa,
+        me.pn,
+        me.ret_words
+    }: Fl,
+    in plan: Plan
+) eff [Fail[VErr]] {
     let mut index = fl.me.ret_words;
     for i in 0..fl.me.pn {
         let q = pp(in plan, add(fl.me.pa, i));
@@ -3094,7 +3091,22 @@ fn write_back_inout(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] 
 // `raise`: fail with `code` and the payload words at `src`.
 fn raise(
     inout lw: Lw,
-    inout fl: Fl,
+    inout fl.{
+        f.l0,
+        f.name,
+        f.p0,
+        lidx,
+        lsa,
+        lslot,
+        lsn,
+        max_rows,
+        me.pa,
+        me.pn,
+        me.ret_words,
+        next_slot,
+        rows,
+        me.status
+    }: Fl,
     in plan: Plan,
     code: u64,
     src: u64,
@@ -3122,7 +3134,27 @@ fn raise(
 }
 
 // `raise_runtime_error`.
-fn raise_runtime_error(inout lw: Lw, inout fl: Fl, in plan: Plan, variant: u32) eff [Fail[VErr]] {
+fn raise_runtime_error(
+    inout lw: Lw,
+    inout fl.{
+        f.l0,
+        f.name,
+        f.p0,
+        lidx,
+        lsa,
+        lslot,
+        lsn,
+        max_rows,
+        me.pa,
+        me.pn,
+        me.ret_words,
+        me.status,
+        next_slot,
+        rows
+    }: Fl,
+    in plan: Plan,
+    variant: u32
+) eff [Fail[VErr]] {
     let code = implicit(in lw, in plan.fails, false);
     if code == 0 {
         push(inout fl, lir(LIR_TRAP, T_DIV0, 0, 0, 0, 0));
@@ -3130,10 +3162,11 @@ fn raise_runtime_error(inout lw: Lw, inout fl: Fl, in plan: Plan, variant: u32) 
     }
     let ty = lw.c.types.named0(lw.sy.runtime);
     let mut tag: u64 = 0;
-    let mut layout = ChunkSeq::new[LField]();
+    let mut layout = take_vector[LField](inout lw.layout_work);
     if !variant_layout(inout lw, ty, variant, fl.f.name, inout tag, inout layout) {
         Fail::raise(err(E_INVALID, tx("RuntimeError is not an enum")));
     }
+    return_vector(inout lw.layout_work, sink layout);
     let words = words_of(inout lw, ty, fl.f.name);
     let src = alloc(in lw, inout fl, words);
     push(inout fl, lir(LIR_CONST, 0, 0, src, tag, 0));
@@ -3144,14 +3177,43 @@ fn raise_runtime_error(inout lw: Lw, inout fl: Fl, in plan: Plan, variant: u32) 
 }
 
 // `status_is`: branch to `otherwise` unless the word at `status` is `code`.
-fn status_is(inout fl: Fl, status: u64, code: u64, tmp: u64, otherwise: u64) eff [Fail[VErr]] {
+fn status_is(
+    inout fl.{max_rows, rows}: Fl,
+    status: u64,
+    code: u64,
+    tmp: u64,
+    otherwise: u64
+) eff [Fail[VErr]] {
     push(inout fl, lir(LIR_CONST, 0, 0, tmp, code, 0));
     push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, inc(tmp), status, tmp));
     push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, inc(tmp), otherwise, 0));
 }
 
 // `propagate`: pass a callee's failure on, or abort (the entry).
-fn propagate(inout lw: Lw, inout fl: Fl, in plan: Plan, status: u64, codes: u64) eff [Fail[VErr]] {
+fn propagate(
+    inout lw: Lw,
+    inout fl.{
+        f.l0,
+        f.name,
+        f.p0,
+        lidx,
+        lsa,
+        lslot,
+        lsn,
+        max_rows,
+        me.pa,
+        me.pn,
+        me.ret_words,
+        next_label,
+        next_slot,
+        rows,
+        me.status,
+        open
+    }: Fl,
+    in plan: Plan,
+    status: u64,
+    codes: u64
+) eff [Fail[VErr]] {
     if fl.me.status {
         // A failure leaving open region blocks closes them, innermost first.
         let mut k = fl.open.len();
@@ -3159,8 +3221,8 @@ fn propagate(inout lw: Lw, inout fl: Fl, in plan: Plan, status: u64, codes: u64)
             if k == 0 {
                 break;
             }
-            k = wrapping_sub(k, 1);
-            region_close(inout lw, inout fl, u64_at(in fl.open, k));
+            k = k -% 1;
+            region_close(in lw, inout fl, u64_at(in fl.open, k));
         }
         let tmp = alloc(in lw, inout fl, 1);
         push(inout fl, lir(LIR_STORE_IN, 0, 0, 0, status, 0));
@@ -3223,7 +3285,19 @@ fn call_catch(
     code: u64,
     handler: u64
 ) eff [Fail[VErr]] {
-    call_opening(inout lw, inout fl, in plan, n, in args, dst, code, handler, NONE32, NONE32, 0);
+    call_opening(
+        inout lw,
+        inout fl,
+        in plan,
+        n,
+        in args.as_slice(),
+        dst,
+        code,
+        handler,
+        NONE32,
+        NONE32,
+        0
+    );
 }
 
 // The header slot of region capability `label` in scope (`own`, the block
@@ -3244,9 +3318,9 @@ fn cap_slot(
         if k == 0 {
             break;
         }
-        k = wrapping_sub(k, 1);
-        if u64_at(in fl.caps, wrapping_mul(k, 2)) == w(label) {
-            return u64_at(in fl.caps, inc(wrapping_mul(k, 2)));
+        k = k -% 1;
+        if u64_at(in fl.caps, k *% 2) == w(label) {
+            return u64_at(in fl.caps, inc(k *% 2));
         }
     }
     let mut d = tx("region capability '");
@@ -3263,7 +3337,7 @@ fn call_opening(
     inout fl: Fl,
     in plan: Plan,
     n: u64,
-    in args: ChunkSeq[Arg],
+    in args: Slice[Arg],
     dst: u64,
     code: u64,
     handler: u64,
@@ -3272,7 +3346,7 @@ fn call_opening(
     own_slot: u64
 ) eff [Fail[VErr]] {
     let target = planned(in plan, n);
-    let mut cap_slots = ChunkSeq::new[u64]();
+    let mut cap_slots = take_vector[u64](inout lw.c.types.work.words);
     for j in 0..target.cpn {
         let c = u32_at(in plan.caps, add(target.cpa, j));
         cap_slots.push(cap_slot(in lw, in fl, c, own, identity, own_slot));
@@ -3289,8 +3363,6 @@ fn call_opening(
         fl.out_words = area;
     }
     let mut index = ret;
-    // writebacks: (slot, index, param)
-    let mut wbs = ChunkSeq::new[u64]();
     for i in 0..args.len() {
         let a = match args.try_get(i) {
             Option::Some(x) => x,
@@ -3299,26 +3371,31 @@ fn call_opening(
         for k in 0..a.words {
             push(inout fl, lir(LIR_STORE_OUT, 0, 0, add(index, k), add(a.src, k), 0));
         }
-        if a.place != NONE {
-            wbs.push(a.place);
-            wbs.push(index);
-            wbs.push(add(target.pa, i));
-        }
         index = add(index, a.words);
     }
     for j in 0..cap_slots.len() {
         push(inout fl, lir(LIR_STORE_OUT, 0, 0, index, u64_at(in cap_slots, j), 0));
         index = inc(index);
     }
+    return_vector(inout lw.c.types.work.words, sink cap_slots);
     push(inout fl, lir(LIR_CALL, 0, 0, target.label, 0, 0));
-    let nw = wbs.len() / 3;
-    for j in 0..nw {
-        let slot = u64_at(in wbs, wrapping_mul(j, 3));
-        let idx = u64_at(in wbs, inc(wrapping_mul(j, 3)));
-        let q = pp(in plan, u64_at(in wbs, add(wrapping_mul(j, 3), 2)));
+    // Replay the argument layout to find each writeback's output offset.
+    index = ret;
+    for j in 0..args.len() {
+        let a = match args.try_get(j) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let slot = a.place;
+        let idx = index;
+        index = add(index, a.words);
+        if slot == NONE {
+            continue;
+        }
+        let q = pp(in plan, add(target.pa, j));
         for r in 0..q.wn {
-            let start = u64_at(in plan.wb, add(q.wa, wrapping_mul(r, 2)));
-            let len = u64_at(in plan.wb, inc(add(q.wa, wrapping_mul(r, 2))));
+            let start = u64_at(in plan.wb, add(q.wa, r *% 2));
+            let len = u64_at(in plan.wb, inc(add(q.wa, r *% 2)));
             for k in start..add(start, len) {
                 push(inout fl, lir(LIR_LOAD_OUT, 0, 0, add(slot, k), add(idx, k), 0));
             }
@@ -3398,7 +3475,7 @@ fn call_opening(
 // `slot`.
 fn nested_args(
     inout lw: Lw,
-    inout fl: Fl,
+    inout fl.{f.l0, f.name, lidx, lsa, lslot, lsn, next_slot}: Fl,
     in plan: Plan,
     n: u64,
     aliases: u64,
@@ -3415,7 +3492,7 @@ fn nested_args(
             r#out.push(Arg { src: 0, words: 0, place: NONE });
             continue;
         }
-        if bind != 0 && p.name == wrapping_sub(bind, 1) {
+        if bind != 0 && p.name == (bind -% 1) {
             r#out.push(Arg { src: slot, words: q.sh.n, place: NONE });
             continue;
         }
@@ -3430,7 +3507,7 @@ fn nested_args(
             Fail::raise(err(E_INVALID, sink d));
         }
         let place = if p.pass == 1 { ls } else { NONE };
-        r#out.push(Arg { src: ls, words: q.sh.n, place: place });
+        r#out.push(Arg { src: ls, words: q.sh.n, place });
     }
     r#out
 }
@@ -3443,7 +3520,7 @@ fn planned_index(in lw: Lw, in plan: Plan, name: u32) -> u64 eff [Fail[VErr]] {
         lw.put_sym(name, inout d);
         Fail::raise(err(E_INVALID, sink d));
     }
-    wrapping_sub(k, 1)
+    (k -% 1)
 }
 
 // `handle`: `handle Fail[E] in body with { return v => r, raise(e, _) => h }`.
@@ -3471,10 +3548,10 @@ fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     for g in [h.body, h.ret, h.raise] {
         let fx = lw.find(g);
         if fx != 0 {
-            let root = assigned_capture(inout lw, wrapping_sub(fx, 1));
+            let root = assigned_capture(inout lw, fx -% 1);
             if root != 0 {
                 let mut d = tx("handler assigns the captured place '");
-                lw.put_sym(wrapping_sub(root, 1), inout d);
+                lw.put_sym(root -% 1, inout d);
                 ap(inout d, "'");
                 Fail::raise(ufail(in fl, U_EFFECT, sink d));
             }
@@ -3483,7 +3560,7 @@ fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     let aliases = aliases_at(ins);
     let (dst, dsh) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
     let value = alloc(in lw, inout fl, planned(in plan, body).result.n);
-    let code = code_of_key(in plan.fails, h.key);
+    let code = code_of_key(in plan.fails.as_slice(), h.key);
     let handler = fresh(inout fl);
     let end = fresh(inout fl);
     let args = nested_args(inout lw, inout fl, in plan, body, aliases, 0, 0);
@@ -3513,30 +3590,49 @@ fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
 
 // ----- regions --------------------------------------------------------------------
 
-fn word(in lw: Lw, inout fl: Fl, v: u64) -> u64 eff [Fail[VErr]] {
+fn word(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_slot, rows}: Fl,
+    v: u64
+) -> u64 eff [Fail[VErr]] {
     let dst = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_CONST, 0, 0, dst, v, 0));
     dst
 }
 
-fn load_heap_word(in lw: Lw, inout fl: Fl, ptr: u64, offset: u64) -> u64 eff [Fail[VErr]] {
+fn load_heap_word(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_slot, rows}: Fl,
+    ptr: u64,
+    offset: u64
+) -> u64 eff [Fail[VErr]] {
     let dst = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_LOAD_PTR, WORD_UNSIGNED, 0, dst, ptr, offset));
     dst
 }
 
-fn store_ptr(inout fl: Fl, ptr: u64, offset: u64, src: u64) eff [Fail[VErr]] {
+fn store_ptr(inout fl.{max_rows, rows}: Fl, ptr: u64, offset: u64, src: u64) eff [Fail[VErr]] {
     push(inout fl, lir(LIR_STORE_PTR, 0, 0, ptr, offset, src));
 }
 
-fn add_u64(in lw: Lw, inout fl: Fl, a: u64, b: u64) -> u64 eff [Fail[VErr]] {
+fn add_u64(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_slot, rows}: Fl,
+    a: u64,
+    b: u64
+) -> u64 eff [Fail[VErr]] {
     let dst = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, dst, a, b));
     dst
 }
 
 // Abort with the region trap unless `a <= b` (unsigned).
-fn region_bound(in lw: Lw, inout fl: Fl, a: u64, b: u64) eff [Fail[VErr]] {
+fn region_bound(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_label, next_slot, rows}: Fl,
+    a: u64,
+    b: u64
+) eff [Fail[VErr]] {
     let exceeded = alloc(in lw, inout fl, 1);
     let within_bound = fresh(inout fl);
     push(inout fl, lir(LIR_COMPARE, C_GT, K_U64, exceeded, a, b));
@@ -3547,14 +3643,18 @@ fn region_bound(in lw: Lw, inout fl: Fl, a: u64, b: u64) eff [Fail[VErr]] {
 
 // `heap_alloc`: bump-allocate `words` heap words: (globals pointer, first
 // word, words in use before, words in use after).
-fn heap_alloc(in lw: Lw, inout fl: Fl, words: u64) -> (u64, u64, u64, u64) eff [Fail[VErr]] {
+fn heap_alloc(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_label, next_slot, rows}: Fl,
+    words: u64
+) -> (u64, u64, u64, u64) eff [Fail[VErr]] {
     let globals = word(in lw, inout fl, 0);
     let top = load_heap_word(in lw, inout fl, globals, G_TOP);
     let base = word(in lw, inout fl, GLOBALS);
     let first = add_u64(in lw, inout fl, top, base);
     let n = word(in lw, inout fl, words);
     let after = add_u64(in lw, inout fl, top, n);
-    let limit = word(in lw, inout fl, wrapping_sub(HEAP_WORDS, GLOBALS));
+    let limit = word(in lw, inout fl, HEAP_WORDS -% GLOBALS);
     region_bound(in lw, inout fl, after, limit);
     store_ptr(inout fl, globals, G_TOP, after);
     (globals, first, top, after)
@@ -3570,7 +3670,7 @@ fn region_block(
     x: Hx,
     capacity: u64
 ) eff [Fail[VErr]] {
-    let label = wrapping_sub(x.label, 1);
+    let label = x.label -% 1;
     let bn = nested_name(inout lw.c.names, "handler_body", x.b0, x.b1);
     let body = nested_instance(inout lw.c.names, fl.f.name, bn);
     let k = w(u32_at(in plan.index, w(body)));
@@ -3579,7 +3679,7 @@ fn region_block(
         lw.put_sym(body, inout d);
         Fail::raise(err(E_INVALID, sink d));
     }
-    let n = wrapping_sub(k, 1);
+    let n = k -% 1;
     let fx = lw.find(body);
     if fx == 0 {
         let mut d = tx("missing region body ");
@@ -3588,10 +3688,10 @@ fn region_block(
     }
     // Captured places are copied in (and `inout` ones back); a body that
     // assigns a place captured by value would lose the write.
-    let root = assigned_capture(inout lw, wrapping_sub(fx, 1));
+    let root = assigned_capture(inout lw, fx -% 1);
     if root != 0 {
         let mut d = tx("region block assigns the captured place '");
-        lw.put_sym(wrapping_sub(root, 1), inout d);
+        lw.put_sym(root -% 1, inout d);
         ap(inout d, "'");
         Fail::raise(ufail(in fl, U_EFFECT, sink d));
     }
@@ -3618,16 +3718,32 @@ fn region_block(
     }
     fl.open.push(header);
     let identity = region_identity(inout lw.c.names, ins.s0);
-    call_opening(inout lw, inout fl, in plan, n, in args, dst, 0, 0, label, identity, header);
-    fl.open.truncate(wrapping_sub(fl.open.len(), 1));
-    region_close(inout lw, inout fl, header);
+    call_opening(
+        inout lw,
+        inout fl,
+        in plan,
+        n,
+        in args.as_slice(),
+        dst,
+        0,
+        0,
+        label,
+        identity,
+        header
+    );
+    fl.open.truncate(fl.open.len() -% 1);
+    region_close(in lw, inout fl, header);
 }
 
 // `region_close`: close the region block whose header is in slot `header`:
 // the enclosing block is innermost again, and the heap words above the
 // block's start are free unless an outer region allocated while it was open
 // (the pin).
-fn region_close(inout lw: Lw, inout fl: Fl, header: u64) eff [Fail[VErr]] {
+fn region_close(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_label, next_slot, rows}: Fl,
+    header: u64
+) eff [Fail[VErr]] {
     let globals = word(in lw, inout fl, 0);
     let prev = load_heap_word(in lw, inout fl, header, H_PREV);
     store_ptr(inout fl, globals, G_INNER, prev);
@@ -3653,7 +3769,7 @@ fn region_arg(in lw: Lw, callee: u32, a: u64, n: u64, i: u64) -> u64 eff [Fail[V
         ap(inout d, " lacks an argument");
         Fail::raise(err(E_INVALID, sink d));
     }
-    lw.op(add(add(a, 3), wrapping_mul(i, 4)))
+    lw.op(add(add(a, 3), i *% 4))
 }
 
 // `region_operation`: `label.op(args)` on a region capability.
@@ -3691,11 +3807,11 @@ fn region_operation(
         }
         let size = w(lw.ls.node(l).size);
         // `store::slot_bytes`
-        let mut slots = wrapping_add(size, 7) / 8;
+        let mut slots = (size +% 7) / 8;
         if slots == 0 {
             slots = 1;
         }
-        let bytes = wrapping_mul(slots, 8);
+        let bytes = slots *% 8;
         if sh.n > MAX_PAYLOAD_WORDS {
             let mut d = tx("region payload of ");
             apn(inout d, sh.n);
@@ -3797,7 +3913,7 @@ fn try_(inout lw: Lw, inout fl: Fl, in plan: Plan, v: u64, ins: InstRow) eff [Fa
     }
     let (dst, dsh) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
     let key = fail_key(inout lw, error);
-    let code = code_of_key(in plan.fails, key);
+    let code = code_of_key(in plan.fails.as_slice(), key);
     if code == 0 {
         let mut d = tx("no failure code for ");
         lw.put_ty(error, inout d);
@@ -3863,7 +3979,7 @@ fn index_op(
         push(inout fl, lir(LIR_CONST, 0, 0, tmp, k, 0));
         push(inout fl, lir(LIR_COMPARE, C_EQ, kind, inc(tmp), at, tmp));
         push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, inc(tmp), next, 0));
-        copy_words(inout fl, dst, add(src, wrapping_mul(k, words)), words);
+        copy_words(inout fl, dst, add(src, k *% words), words);
         push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
         push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
     }
@@ -3891,7 +4007,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             }
             if k == K_BOOL || fit == 2 {
                 let mut d = tx("literal ");
-                ap_i128(inout d, lo, hi);
+                push_i128_decimal(inout d, hi, lo);
                 ap(inout d, " does not fit ");
                 lw.put_ty(ins.ty, inout d);
                 Fail::raise(err(E_INVALID, sink d));
@@ -3960,8 +4076,8 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
         let v = lw.op(add(a, 2));
         // split the place text at '.'
         let n = lw.c.names.size(placename);
-        let mut comps = ChunkSeq::new[u32]();
-        let mut piece = ChunkSeq::new[u8]();
+        let mut comps = take_vector[u32](inout lw.c.types.work.ids);
+        let mut piece = take_vector[u8](inout lw.c.types.work.bytes);
         let mut root: u32 = NONE32;
         let mut empty_root = false;
         for i in 0..inc(n) {
@@ -3975,7 +4091,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
                 let s = lw.c.names.intern(in piece.as_slice());
                 if root == NONE32 {
                     root = s;
-                    empty_root = piece.len() == 0;
+                    empty_root = piece.is_empty();
                 } else {
                     comps.push(s);
                 }
@@ -3984,10 +4100,12 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
                 piece.push(b);
             }
         }
+        return_vector(inout lw.c.types.work.bytes, sink piece);
         if empty_root {
             Fail::raise(err(E_INVALID, tx("write without a place")));
         }
         let (dst, s) = place(inout lw, inout fl, root, in comps);
+        return_vector(inout lw.c.types.work.ids, sink comps);
         let (src, vs) = value(in lw, in fl, v);
         let u = unit_ty(inout lw);
         let x = value_of(inout lw, inout fl, dest, u);
@@ -4132,7 +4250,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     if op == Op::Call {
         let callee = n32(lw.op(a));
         let n = lw.op(inc(a));
-        let tat = add(add(a, 2), wrapping_mul(n, 4));
+        let tat = add(add(a, 2), n *% 4);
         let nt = lw.op(tat);
         let cap = lw.op(add(inc(tat), nt));
         if callee == sy.raise {
@@ -4143,7 +4261,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             let (src, s) = value(in lw, in fl, v);
             let ty = typed(in fl, v);
             let key = fail_key(inout lw, ty);
-            let code = code_of_key(in plan.fails, key);
+            let code = code_of_key(in plan.fails.as_slice(), key);
             if code == 0 {
                 let mut d = tx("no failure code for ");
                 lw.put_ty(ty, inout d);
@@ -4154,7 +4272,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             return;
         }
         if cap != 0 {
-            region_operation(inout lw, inout fl, ins, n32(wrapping_sub(cap, 1)), callee, a, n);
+            region_operation(inout lw, inout fl, ins, n32(cap -% 1), callee, a, n);
             return;
         }
         if nt != 0 {
@@ -4169,7 +4287,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             lw.put_sym(callee, inout d);
             Fail::raise(ufail(in fl, U_EXTERNAL_FUNCTION, sink d));
         }
-        let target = planned(in plan, wrapping_sub(ix, 1));
+        let target = planned(in plan, ix -% 1);
         if target.pn != n {
             let mut d = tx("arity of ");
             lw.put_sym(callee, inout d);
@@ -4177,7 +4295,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
         }
         let mut args = ChunkSeq::new[Arg]();
         for i in 0..n {
-            let at = add(add(a, 2), wrapping_mul(i, 4));
+            let at = add(add(a, 2), i *% 4);
             let q = pp(in plan, add(target.pa, i));
             let (src, s) = value(in lw, in fl, lw.op(inc(at)));
             if s.n != q.sh.n {
@@ -4192,10 +4310,10 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
                     Fail::raise(err(E_INVALID, tx("inout argument without a place")));
                 }
                 let comps = path_comps(in lw, lw.op(add(at, 3)));
-                let (ps, psh) = place(inout lw, inout fl, n32(wrapping_sub(root, 1)), in comps);
+                let (ps, psh) = place(inout lw, inout fl, n32(root -% 1), in comps);
                 pl = ps;
             }
-            args.push(Arg { src: src, words: s.n, place: pl });
+            args.push(Arg { src, words: s.n, place: pl });
         }
         let (dst, ds) = value_of(inout lw, inout fl, dest, ins.ty);
         if ds.n != target.result.n {
@@ -4203,7 +4321,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             lw.put_sym(callee, inout d);
             Fail::raise(err(E_INVALID, sink d));
         }
-        call(inout lw, inout fl, in plan, wrapping_sub(ix, 1), in args, dst);
+        call(inout lw, inout fl, in plan, ix -% 1, in args, dst);
         return;
     }
     if op == Op::Index {
@@ -4306,7 +4424,7 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
 // The value of field `name` among a `Data` instruction's pairs, or NONE.
 fn data_field(in lw: Lw, a: u64, n: u64, name: u32) -> u64 {
     for i in 0..n {
-        let at = add(add(a, 2), wrapping_mul(i, 2));
+        let at = add(add(a, 2), i *% 2);
         if n32(lw.op(at)) == name {
             return lw.op(inc(at));
         }
@@ -4318,7 +4436,7 @@ fn data_field(in lw: Lw, a: u64, n: u64, name: u32) -> u64 {
 fn block_params(in lw: Lw, f: Fn, k: u64) -> (u64, u64) {
     let b = lw.p.block(add(f.b0, k));
     let ni = lw.op(inc(b.ha));
-    let np_at = add(add(add(b.ha, 2), wrapping_mul(ni, 2)), 1);
+    let np_at = add(add(add(b.ha, 2), ni *% 2), 1);
     (inc(np_at), lw.op(np_at))
 }
 
@@ -4328,7 +4446,7 @@ fn tail_self_call(in lw: Lw, in fl: Fl, in plan: Plan, k: u64) -> bool {
     if b.ic == 0 {
         return false;
     }
-    let last = lw.p.inst(add(b.i0, wrapping_sub(b.ic, 1)));
+    let last = lw.p.inst(add(b.i0, b.ic -% 1));
     if last.op != Op::Call || n32(lw.op(last.a)) != fl.f.name {
         return false;
     }
@@ -4373,14 +4491,19 @@ fn lower_function(
     max_rows: u64,
     inout lidx: ChunkSeq[u32]
 ) -> ChunkSeq[Lir] eff [Fail[VErr]] {
-    let mut fl = fl_for(inout lw, in plan, idx, next_label, max_rows, inout lidx);
+    let mut fl = fl_for(in lw, in plan, idx, next_label, max_rows, inout lidx);
     let r = lower_body(inout lw, inout fl, in plan);
-    fl_done(inout lw, inout fl, inout next_label, inout lidx);
+    fl_done(in lw, inout fl, inout next_label, inout lidx);
     fl.rows
 }
 
 // The symbol table back from `fl` (cleared), and the next free label.
-fn fl_done(inout lw: Lw, inout fl: Fl, inout next_label: u64, inout lidx: ChunkSeq[u32]) {
+fn fl_done(
+    in lw: Lw,
+    inout fl.{lidx, f, next_label}: Fl,
+    inout next_label: u64,
+    inout lidx: ChunkSeq[u32]
+) {
     let f = fl.f;
     for i in 0..f.ln {
         let l = lw.local_row(add(f.l0, i));
@@ -4393,7 +4516,7 @@ fn fl_done(inout lw: Lw, inout fl: Fl, inout next_label: u64, inout lidx: ChunkS
 // The lowering state of planned function `idx`, its labels taken from
 // `next_label`.
 fn fl_for(
-    inout lw: Lw,
+    in lw: Lw,
     in plan: Plan,
     idx: u64,
     next_label: u64,
@@ -4403,8 +4526,8 @@ fn fl_for(
     let me = planned(in plan, idx);
     let f = lw.func(me.fi);
     let mut fl = Fl {
-        me: me,
-        f: f,
+        me,
+        f,
         rows: ChunkSeq::new[Lir](),
         next_slot: 0,
         compare_scratch: NONE,
@@ -4420,8 +4543,8 @@ fn fl_for(
         block_labels: ChunkSeq::new[u64](),
         block: 0,
         out_words: 0,
-        next_label: next_label,
-        max_rows: max_rows,
+        next_label,
+        max_rows,
         stubs: ChunkSeq::new[u64](),
         caps: ChunkSeq::new[u64](),
         open: ChunkSeq::new[u64](),
@@ -4454,7 +4577,7 @@ fn fl_for(
 // Coverage mode (`FnLower::tolerate`): record `e` and keep lowering. An
 // `Invalid` error after a recorded refusal is its consequence (a value the
 // refused construct would have defined) and is dropped.
-fn tolerate(inout fl: Fl, in e: VErr) {
+fn tolerate(inout fl.{fr}: Fl, in e: VErr) {
     if e.kind == E_INVALID && rf_len(in fl.fr) != 0 {
         return;
     }
@@ -4641,7 +4764,7 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
                 let mut index = me.ret_words;
                 let mut staged = ChunkSeq::new[u64]();
                 for i in 0..n {
-                    let v = lw.op(add(add(add(ins.a, 2), wrapping_mul(i, 4)), 1));
+                    let v = lw.op(add(add(add(ins.a, 2), i *% 4), 1));
                     let (src, s) = value(in lw, in fl, v);
                     staged.push(src);
                     staged.push(s.n);
@@ -4649,9 +4772,9 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
                     index = add(index, s.n);
                 }
                 for i in 0..n {
-                    let src = u64_at(in staged, wrapping_mul(i, 3));
-                    let len = u64_at(in staged, inc(wrapping_mul(i, 3)));
-                    let at = u64_at(in staged, add(wrapping_mul(i, 3), 2));
+                    let src = u64_at(in staged, i *% 3);
+                    let len = u64_at(in staged, inc(i *% 3));
+                    let at = u64_at(in staged, add(i *% 3, 2));
                     for q in 0..len {
                         push(inout fl, lir(LIR_STORE_IN, 0, 0, add(at, q), add(src, q), 0));
                     }
@@ -4714,7 +4837,7 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         };
     }
     fl.rows = retained;
-    let slots = compact_frame(inout fl.rows, fl.next_slot);
+    let slots = compact_frame(inout fl.rows, fl.next_slot, inout lw.c.types.work.words);
     let words = add(slots, fl.out_words);
     if words > MAX_FRAME_WORDS {
         let mut d = tx("frame of '");
@@ -4845,7 +4968,7 @@ fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64) eff [Fail[VErr]
         if pn != n {
             Fail::raise(err(E_INVALID, tx("block arity")));
         }
-        let mut moves = ChunkSeq::new[u64]();
+        let mut moves = take_vector[u64](inout lw.c.types.work.words);
         for i in 0..n {
             let param = lw.op(add(pa, i));
             let arg = lw.op(add(add(b.ta, 2), i));
@@ -4865,11 +4988,12 @@ fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64) eff [Fail[VErr]
         for i in 0..n {
             copy_words(
                 inout fl,
-                u64_at(in moves, wrapping_mul(i, 3)),
-                u64_at(in moves, inc(wrapping_mul(i, 3))),
-                u64_at(in moves, add(wrapping_mul(i, 3), 2))
+                u64_at(in moves, i *% 3),
+                u64_at(in moves, inc(i *% 3)),
+                u64_at(in moves, add(i *% 3, 2))
             );
         }
+        return_vector(inout lw.c.types.work.words, sink moves);
         push(inout fl, lir(LIR_JUMP, 0, 0, u64_at(in fl.block_labels, target), 0, 0));
         return;
     }
@@ -4988,7 +5112,7 @@ fn empty_slot_lifetime() -> SlotLifetime {
     }
 }
 
-fn slot_lifetime(in lives: ChunkSeq[SlotLifetime], slot: u64) -> SlotLifetime {
+fn slot_lifetime(in lives: Slice[SlotLifetime], slot: u64) -> SlotLifetime {
     lives.try_get(slot).unwrap_or(empty_slot_lifetime())
 }
 
@@ -4999,7 +5123,7 @@ fn record_slot(
     region: u64,
     write: bool
 ) {
-    let mut life = slot_lifetime(in lives, slot);
+    let mut life = slot_lifetime(in lives.as_slice(), slot);
     if life.first == NONE {
         life.first = index;
         life.region = region;
@@ -5019,7 +5143,7 @@ fn release_slot(
     slot: u64,
     index: u64
 ) {
-    let mut life = slot_lifetime(in lives, slot);
+    let mut life = slot_lifetime(in lives.as_slice(), slot);
     if !life.pinned && life.last == index {
         if life.loop_live {
             pending.push(life.home);
@@ -5039,7 +5163,7 @@ fn record_backedge(
     row_count: u64
 ) {
     if let Option::Some(start) = labels.get(target) {
-        if ends.len() == 0 {
+        if ends.is_empty() {
             ends.resize(row_count, 0);
         }
         let _ = ends.try_set(start, inc(index));
@@ -5048,7 +5172,7 @@ fn record_backedge(
 
 // Each row records one past the latest source of an explicit or caught
 // backedge targeting that row or an earlier one.
-fn frame_backedges(in rows: ChunkSeq[Lir]) -> ChunkSeq[u64] {
+fn frame_backedges(in rows: Slice[Lir]) -> ChunkSeq[u64] {
     let mut labels = flat_table_new[u64, u64]();
     let mut ends = ChunkSeq::new[u64]();
     let mut ovf = widen_u64(T_OVERFLOW);
@@ -5087,7 +5211,11 @@ fn frame_backedges(in rows: ChunkSeq[Lir]) -> ChunkSeq[u64] {
     ends
 }
 
-fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
+fn compact_frame(
+    inout rows: ChunkSeq[Lir],
+    slots: u64,
+    inout work: ChunkSeq[ChunkSeq[u64]]
+) -> u64 {
     let mut lives = ChunkSeq::with_capacity[SlotLifetime](slots);
     for _ in 0..slots {
         lives.push(empty_slot_lifetime());
@@ -5124,20 +5252,20 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
     }
     let mut has_cross_region_value = false;
     for slot in 0..slots {
-        let life = slot_lifetime(in lives, slot);
+        let life = slot_lifetime(in lives.as_slice(), slot);
         if !life.pinned && life.crosses_region {
             has_cross_region_value = true;
             break;
         }
     }
     let backedges = if has_cross_region_value {
-        frame_backedges(in rows)
+        frame_backedges(in rows.as_slice())
     } else {
         ChunkSeq::new[u64]()
     };
     let mut next: u64 = 0;
     for slot in 0..slots {
-        let mut life = slot_lifetime(in lives, slot);
+        let mut life = slot_lifetime(in lives.as_slice(), slot);
         if !life.pinned && life.crosses_region && u64_at(in backedges, life.last) > life.first {
             life.loop_live = true;
             let _ = lives.try_set(slot, life);
@@ -5147,9 +5275,9 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             let _ = lives.try_set(slot, life);
         }
     }
-    let mut free = ChunkSeq::new[u64]();
-    let mut free_loop = ChunkSeq::new[u64]();
-    let mut pending = ChunkSeq::new[u64]();
+    let mut free = take_vector[u64](inout work);
+    let mut free_loop = take_vector[u64](inout work);
+    let mut pending = take_vector[u64](inout work);
     for i in 0..rows.len() {
         let r = match rows.try_get(i) {
             Option::Some(r) => r,
@@ -5157,7 +5285,7 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
         };
         let (reads, writes) = slot_fields(r);
         if writes != 0 {
-            let mut life = slot_lifetime(in lives, r.f1);
+            let mut life = slot_lifetime(in lives.as_slice(), r.f1);
             if !life.pinned && life.first == i {
                 let home = if life.loop_live {
                     free_loop.pop()
@@ -5191,6 +5319,9 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             pending.truncate(0);
         }
     }
+    return_vector(inout work, sink pending);
+    return_vector(inout work, sink free_loop);
+    return_vector(inout work, sink free);
     if next < slots {
         for i in 0..rows.len() {
             let mut r = match rows.try_get(i) {
@@ -5200,13 +5331,13 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             let (reads, writes) = slot_fields(r);
             let fields = reads | writes;
             if (fields & SLOT_F1) != 0 {
-                r.f1 = slot_lifetime(in lives, r.f1).home;
+                r.f1 = slot_lifetime(in lives.as_slice(), r.f1).home;
             }
             if (fields & SLOT_F2) != 0 {
-                r.f2 = slot_lifetime(in lives, r.f2).home;
+                r.f2 = slot_lifetime(in lives.as_slice(), r.f2).home;
             }
             if (fields & SLOT_F3) != 0 {
-                r.f3 = slot_lifetime(in lives, r.f3).home;
+                r.f3 = slot_lifetime(in lives.as_slice(), r.f3).home;
             }
             let _ = rows.try_set(i, r);
         }
@@ -5218,7 +5349,7 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
 
 fn lower_all(inout lw: Lw, inout lo: Lowered) eff [Fail[VErr]] {
     let pl = plan(inout lw);
-    let mut next_label = match pl.fs.try_get(wrapping_sub(pl.fs.len(), 1)) {
+    let mut next_label = match pl.fs.try_get(pl.fs.len() -% 1) {
         Option::Some(x) => add(x.label, 2),
         Option::None => FIRST_FREE_LABEL,
     };
@@ -5226,7 +5357,7 @@ fn lower_all(inout lw: Lw, inout lo: Lowered) eff [Fail[VErr]] {
     let mut total: u64 = 0;
     for i in 0..pl.fs.len() {
         let left = if lw.max_rows > total {
-            wrapping_sub(lw.max_rows, total)
+            lw.max_rows -% total
         } else {
             0
         };
@@ -5246,7 +5377,7 @@ fn lower_all(inout lw: Lw, inout lo: Lowered) eff [Fail[VErr]] {
 
 // `fn <name>` and the rows in the Rust `Debug` form, per function.
 pub fn put_lowered(in lo: Lowered, inout r#out: ChunkSeq[u8]) {
-    let nf = wrapping_sub(lo.starts.len(), 1);
+    let nf = lo.starts.len() -% 1;
     for f in 0..nf {
         ap(inout r#out, "fn ");
         for i in u64_at(in lo.name_at, f)..u64_at(in lo.name_at, add(f, 1)) {
@@ -5289,7 +5420,7 @@ pub fn lower_program(
 ) -> ChunkSeq[u8] {
     let mut lo = lowered_new();
     let e = lower_rows(sink c, sink p, sink ex, sink sites, inout r, in b, inout lo);
-    if e.len() != 0 {
+    if !e.is_empty() {
         return e;
     }
     let mut r#out = ChunkSeq::new[u8]();
@@ -5333,13 +5464,13 @@ fn recode_code(in site: ChunkSeq[u64], nbase: u64, callee: u32, c: u64) -> u64 {
     if s == 0 {
         return c;
     }
-    let off = wrapping_mul(nbase, s >> 1);
+    let off = nbase *% (s >> 1);
     if (s & 1) == 0 {
         if c >= 1 && c <= nbase {
             return add(c, off);
         }
     } else if c > off && c <= add(off, nbase) {
-        return wrapping_sub(c, off);
+        return c -% off;
     }
     c
 }
@@ -5392,7 +5523,7 @@ pub fn cover_function(
     inout lidx: ChunkSeq[u32],
     inout found: Rf
 ) -> u64 {
-    let mut fl = fl_for(inout lw, in plan, idx, next_label, NONE, inout lidx);
+    let mut fl = fl_for(in lw, in plan, idx, next_label, NONE, inout lidx);
     fl.tolerant = true;
     let e = handle Fail[VErr] in {
         lower_body(inout lw, inout fl, in plan);
@@ -5401,7 +5532,7 @@ pub fn cover_function(
         return v => v,
         raise(e, k) => e,
     };
-    fl_done(inout lw, inout fl, inout next_label, inout lidx);
+    fl_done(in lw, inout fl, inout next_label, inout lidx);
     found = replace(inout fl.fr, rf_new());
     if e.kind != E_NONE {
         if !(e.kind == E_INVALID && rf_len(in found) != 0) && !rf_has(in found, 0, in e) {

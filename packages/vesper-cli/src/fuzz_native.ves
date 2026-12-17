@@ -19,9 +19,8 @@ use @vesper/json-doc::json::{
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, create_dir_mode, process_id, remove_dir_all, write_path};
 use @vesper-std/process::{
-    ProcCommand, arg, arg_bytes, capture, command, command_path, kill_tree, release, spawn,
-    stderr_stream, stdin_stream, stdout, stdout_stream, stdio, success, truncated, wait_timeout,
-    null
+    ProcCommand, arg, arg_bytes, capture, command, command_path, release, spawn, stderr_stream,
+    stdin_stream, stdout, stdout_stream, stdio, success, truncated, null
 };
 use self::single::{package_new_lib, package_remove, scratch_directory};
 use self::fuzz_emit::{Object, emit};
@@ -80,11 +79,11 @@ pub fn new_native() -> Native {
 }
 
 pub fn image_count(in state: Native) -> u64 {
-    wrapping_add(state.directory.len(), wrapping_add(state.images.len(), state.coverage.len()))
+    (state.directory.len()) +% (wrapping_add(state.images.len(), state.coverage.len()))
 }
 
 pub fn finish_native(in state: Native) eff [Ffi[StdFs]] {
-    if state.directory.len() == 0 {
+    if state.directory.is_empty() {
         return;
     }
     match String::from_utf8(in state.directory.as_slice()) {
@@ -115,7 +114,7 @@ fn executable(in state: Native, index: u64) -> ChunkSeq[u8] {
 }
 
 fn prepare(inout state: Native) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
-    if state.directory.len() != 0 {
+    if !state.directory.is_empty() {
         return true;
     }
     let mut p = scratch_directory();
@@ -147,10 +146,10 @@ fn execute(sink cmd: ProcCommand, timeout: u64) -> Option[ChunkSeq[u8]] eff [Ffi
         Result::Ok(ch) => ch,
         Result::Err(_) => return Option::None,
     };
-    let ok = match wait_timeout(inout child, timeout) {
+    let ok = match child.wait_timeout(timeout) {
         Result::Ok(Option::Some(status)) => success(status) && !truncated(in child),
         _ => {
-            let _ = kill_tree(inout child);
+            let _ = child.kill_tree();
             false
         },
     };
@@ -163,7 +162,7 @@ fn execute(sink cmd: ProcCommand, timeout: u64) -> Option[ChunkSeq[u8]] eff [Ffi
     }
 }
 
-fn define(inout cmd: ProcCommand, in name: Str, value: u64) eff [Ffi[StdProcess]] {
+fn define(inout cmd.{args, nul}: ProcCommand, in name: Str, value: u64) {
     let mut flag = ChunkSeq::new[u8]();
     put(inout flag, in "-D");
     put(inout flag, in name);
@@ -172,10 +171,7 @@ fn define(inout cmd: ProcCommand, in name: Str, value: u64) eff [Ffi[StdProcess]
     arg_bytes(inout cmd, in flag.as_slice());
 }
 
-fn link(
-    in state: Native,
-    in bytes: Slice[u8]
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+fn link(in state: Native, in bytes: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let src = path(in state, in DRIVER);
     let obj = path(in state, in INPUT);
     let exe = executable(in state, state.images.len());
@@ -229,7 +225,7 @@ fn carrier(in name: Str) -> Option[u64] {
 
 fn word(inout buf: ChunkSeq[u8], v: u64) {
     let at = buf.len();
-    buf.resize(wrapping_add(at, WORD), 0);
+    buf.resize(at +% WORD, 0);
     let _ = buf.try_write_u64_le(at, v);
 }
 
@@ -237,14 +233,14 @@ fn word(inout buf: ChunkSeq[u8], v: u64) {
 // Argument words, status and the sparse buffer arrive with the draw.
 fn descriptor(in world: Collected, in w: Wrapper, in obj: Object) -> Option[ChunkSeq[u8]] {
     let mut data = ChunkSeq::new[u8]();
-    let count = wrapping_sub(w.fail_at.len(), 1);
+    let count = (w.fail_at.len()) -% 1;
     // Names reserves symbol zero for the empty spelling.
-    word(inout data, wrapping_add(count, 1));
+    word(inout data, count +% 1);
     word(inout data, 0);
     for i in 0..count {
         let start = w.fail_at.try_get(i)?;
-        let end = w.fail_at.try_get(wrapping_add(i, 1))?;
-        word(inout data, wrapping_sub(end, start));
+        let end = w.fail_at.try_get(i +% 1)?;
+        word(inout data, end -% start);
         data.extend(in w.failures[start..end]);
         loop {
             if data.len() % WORD == 0 {
@@ -265,15 +261,15 @@ fn descriptor(in world: Collected, in w: Wrapper, in obj: Object) -> Option[Chun
     let result = if w.result == none() {
         NO_RESULT
     } else if w.format != BatchFormat::Direct {
-        wrapping_add(PARAM_U64, 1)
+        PARAM_U64 +% 1
     } else {
         let name = name_text(in world.s.module, w.result);
-        wrapping_add(carrier(in name.as_str())?, 1)
+        ((carrier(in name.as_str())?) +% 1)
     };
     word(inout data, result);
     word(inout data, count);
     for i in 0..count {
-        word(inout data, wrapping_add(i, 1));
+        word(inout data, i +% 1);
     }
     word(inout data, 0); // no arguments yet
     word(inout data, 0); // no status yet
@@ -283,7 +279,7 @@ fn descriptor(in world: Collected, in w: Wrapper, in obj: Object) -> Option[Chun
         word(inout data, value);
     }
     word(inout data, 0); // no buffer yet
-    let n = wrapping_sub(data.len(), start) / WORD;
+    let n = ((data.len()) -% start) / WORD;
     let _ = data.try_write_u64_le(length, n);
     Option::Some(data)
 }
@@ -340,7 +336,7 @@ fn build_image(
     }
     if !coverage {
         let error = batch_error(in source, in name);
-        if error.len() != 0 {
+        if !error.is_empty() {
             return Result::Err(message(in error));
         }
     }
@@ -368,25 +364,29 @@ fn build_image(
     let begin = state.descriptors.len();
     state.descriptors.extend(in data.as_slice());
     state.images.push(Image {
-        key: key,
+        key,
         format: w.format,
-        coverage: coverage,
+        coverage,
         functions: obj.functions,
         edges: obj.edges,
         comparisons: obj.sites.len() / SITE_WORDS,
-        begin: begin,
+        begin,
         end: state.descriptors.len()
     });
     Result::Ok(index)
 }
 
-fn number_arg(inout cmd: ProcCommand, value: u64) eff [Ffi[StdProcess]] {
+fn number_arg(inout cmd.{args, nul}: ProcCommand, value: u64) {
     let mut text = ChunkSeq::new[u8]();
     put_u64(inout text, value);
     arg_bytes(inout cmd, in text.as_slice());
 }
 
-fn draw(inout run: CoverageRun, in exe: Slice[u8], fuel: u64) -> bool eff [Ffi[StdProcess]] {
+fn draw(
+    inout run.{buffer, status, args}: CoverageRun,
+    in exe: Slice[u8],
+    fuel: u64
+) -> bool eff [Ffi[StdProcess]] {
     let mut cmd = command_path(in exe);
     number_arg(inout cmd, fuel);
     for i in 0..run.args.len() {
@@ -396,7 +396,7 @@ fn draw(inout run: CoverageRun, in exe: Slice[u8], fuel: u64) -> bool eff [Ffi[S
         Option::Some(bytes) => bytes,
         Option::None => return false,
     };
-    if bytes.len() < WORD || wrapping_sub(bytes.len(), WORD) % (WORD + WORD) != 0 {
+    if bytes.len() < WORD || ((bytes.len()) -% WORD) % (WORD + WORD) != 0 {
         return false;
     }
     run.status = bytes.try_read_u64_le(0).unwrap_or(0);
@@ -408,14 +408,14 @@ fn draw(inout run: CoverageRun, in exe: Slice[u8], fuel: u64) -> bool eff [Ffi[S
             break;
         }
         let slot = bytes.try_read_u64_le(at).unwrap_or(BUFFER_WORDS);
-        at = wrapping_add(at, WORD);
+        at = at +% WORD;
         let value = bytes.try_read_u64_le(at).unwrap_or(0);
-        at = wrapping_add(at, WORD);
+        at = at +% WORD;
         if slot < next || slot >= BUFFER_WORDS || value == 0 {
             return false;
         }
         let _ = run.buffer.try_set(slot, value);
-        next = wrapping_add(slot, 1);
+        next = slot +% 1;
     }
     true
 }
@@ -428,7 +428,7 @@ fn batch_reply(in run: CoverageRun, format: u8) -> ChunkSeq[u8] {
         return message(in "{\"ok\":\"()\"}");
     }
     let value = last_result(in run);
-    let code = wrapping_sub(run.result, 1);
+    let code = run.result -% 1;
     let mut reply = message(in "{\"ok\":\"");
     let flag = if value == 0 { "false" } else { "true" };
     if format == BatchFormat::NarrowSigned
@@ -460,7 +460,7 @@ fn batch_reply(in run: CoverageRun, format: u8) -> ChunkSeq[u8] {
     reply
 }
 
-fn stats(inout state: Native, index: u64, image: Image) -> ChunkSeq[u8] {
+fn stats(inout state.{coverage}: Native, index: u64, image: Image) -> ChunkSeq[u8] {
     let mut reply = message(in "{\"comparisons\":");
     put_u64(inout reply, image.comparisons);
     put(inout reply, in ",\"edges\":");

@@ -28,7 +28,7 @@ use self::capsule::{
 };
 pub use self::message::{h3_is_hop_by_hop_header, h3_is_host_header, h3_prism_response_name};
 use self::message::{message_parse_request, message_parse_response, message_check_trailers};
-use self::varint::{vdec, vput, put_record};
+use self::varint::{vdec, vput, put_varint_record};
 use self::decoder::{
     dec_on_encoder_stream, dec_decode_section, dec_cancel_stream, dec_take_decoder_stream
 };
@@ -262,7 +262,7 @@ pub fn huff_encode_string(
 
 pub fn encoder_core_new(cfg: EncoderConfig) -> EncoderCore {
     EncoderCore {
-        cfg: cfg,
+        cfg,
         table: table_new(),
         peer_capacity: 0,
         peer_blocked: 0,
@@ -290,7 +290,14 @@ pub fn encoder_core_new(cfg: EncoderConfig) -> EncoderCore {
 }
 
 pub fn encoder_core_apply_peer_settings(
-    inout e: EncoderCore,
+    inout e.{
+        cfg.max_table_capacity,
+        max_entries,
+        r#out,
+        peer_blocked,
+        peer_capacity,
+        table
+    }: EncoderCore,
     max_table_capacity: u64,
     blocked_streams: u64
 ) {
@@ -340,7 +347,7 @@ pub fn encoder_core_take_encoder_stream(inout e.{r#out}: EncoderCore) -> ChunkSe
 
 pub fn decoder_core_new(cfg: DecoderConfig) -> DecoderCore {
     DecoderCore {
-        cfg: cfg,
+        cfg,
         max_entries: cfg.max_table_capacity / ENTRY_OVERHEAD,
         table: table_new(),
         pending: ChunkSeq::new[u8](),
@@ -407,7 +414,9 @@ pub fn decoder_core_cancel_stream(inout d: DecoderCore, stream_id: u64) {
     dec_cancel_stream(inout d, stream_id);
 }
 
-pub fn decoder_core_take_decoder_stream(inout d: DecoderCore) -> ChunkSeq[u8] {
+pub fn decoder_core_take_decoder_stream(
+    inout d.{acknowledged, r#out, table.inserted}: DecoderCore
+) -> ChunkSeq[u8] {
     dec_take_decoder_stream(inout d)
 }
 
@@ -540,10 +549,8 @@ pub fn h3_record_header(ty: u64, len: u64) -> ChunkSeq[u8] {
 
 // `write_varint_frame`.
 pub fn h3_varint_frame(ty: u64, value: u64) -> ChunkSeq[u8] {
-    let mut p = ChunkSeq::new[u8]();
     let mut r#out = ChunkSeq::new[u8]();
-    let ok = vput(inout p, value);
-    if !(put_record(inout r#out, ty, in p.as_slice()) && ok) {
+    if !put_varint_record(inout r#out, ty, value) {
         r#out.clear();
     }
     r#out
@@ -598,7 +605,7 @@ pub fn frame_reader_core_new(max_payload: u64, webtransport: bool) -> FrameReade
     reader_new(max_payload, webtransport)
 }
 
-pub fn frame_reader_core_push(inout r: FrameReaderCore, in bytes: Slice[u8]) {
+pub fn frame_reader_core_push(inout r.{buf, head}: FrameReaderCore, in bytes: Slice[u8]) {
     reader_push(inout r, in bytes);
 }
 
@@ -610,7 +617,7 @@ pub fn frame_reader_core_at_boundary(in r: FrameReaderCore) -> bool {
     reader_at_boundary(in r)
 }
 
-pub fn frame_reader_core_take_rest(inout r: FrameReaderCore) -> ChunkSeq[u8] {
+pub fn frame_reader_core_take_rest(inout r.{buf, head, r#out}: FrameReaderCore) -> ChunkSeq[u8] {
     reader_take_rest(inout r);
     replace(inout r.r#out, ChunkSeq::new[u8]())
 }
@@ -623,7 +630,7 @@ pub fn capsule_reader_core_new(max_value: u64) -> CapsuleReaderCore {
     capsule_reader_new(max_value)
 }
 
-pub fn capsule_reader_core_push(inout r: CapsuleReaderCore, in bytes: Slice[u8]) {
+pub fn capsule_reader_core_push(inout r.{buf, head}: CapsuleReaderCore, in bytes: Slice[u8]) {
     capsule_push(inout r, in bytes);
 }
 
@@ -1128,12 +1135,54 @@ pub fn server_core_new(cfg: H3ConfigAbi) -> ServerCore {
     srv_new(cfg)
 }
 
-pub fn server_core_open_local_push(inout s: ServerCore, id: u64, has_dgram: bool) -> bool {
+pub fn server_core_open_local_push(
+    inout s.{
+        conn.cfg.settings,
+        conn.has_local,
+        conn.local_control,
+        conn.local_decoder,
+        conn.local_encoder,
+        conn.opening,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sent_settings
+    }: ServerCore,
+    id: u64,
+    has_dgram: bool
+) -> bool {
     core_open_local_push(inout s.conn, id, has_dgram)
 }
 
 pub fn server_core_accept_uni(
-    inout s: ServerCore,
+    inout s.{
+        conn.cfg.max_concurrent_requests,
+        conn.cmd,
+        conn.goaway_received,
+        conn.next_peer_bidi,
+        conn.peer_settings,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.server,
+        conn.sess,
+        conn.sev.kinds,
+        conn.sev.words,
+        conn.stats.priority_updates,
+        conn.stats.unknown_frames,
+        conn.stats.unknown_streams,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.uni,
+        conn.unparsed
+    }: ServerCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -1142,12 +1191,42 @@ pub fn server_core_accept_uni(
     core_accept_uni(inout s.conn, inout enc, inout dec, in h, id);
 }
 
-pub fn server_core_uni_closed(inout s: ServerCore, id: u64) -> Result[Unit, ConnectionError] {
+pub fn server_core_uni_closed(
+    inout s.{conn.uni}: ServerCore,
+    id: u64
+) -> Result[Unit, ConnectionError] {
     core_uni_closed(inout s.conn, id)
 }
 
 pub fn server_core_uni_bytes(
-    inout s: ServerCore,
+    inout s.{
+        conn.cfg.max_concurrent_requests,
+        conn.cmd,
+        conn.goaway_received,
+        conn.next_peer_bidi,
+        conn.peer_settings,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.server,
+        conn.sess,
+        conn.sev.kinds,
+        conn.sev.words,
+        conn.stats.priority_updates,
+        conn.stats.unknown_frames,
+        conn.stats.unknown_streams,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.uni,
+        conn.unparsed
+    }: ServerCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -1158,16 +1237,125 @@ pub fn server_core_uni_bytes(
     core_uni_bytes(inout s.conn, inout enc, inout dec, in h, id, in bytes, fin)
 }
 
-pub fn server_core_accept(inout s: ServerCore, id: u64) -> Result[Unit, ConnectionError] {
+pub fn server_core_accept(
+    inout s.{
+        conn.cfg.max_concurrent_requests,
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.next_peer_bidi,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.stats.streams_rejected,
+        conn.stats.rejected,
+        conn.unparsed,
+        goaway_sent,
+        next_request_id,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
+    id: u64
+) -> Result[Unit, ConnectionError] {
     server_accept(inout s, id)
 }
 
-pub fn server_core_report_goaway(inout s: ServerCore) {
+pub fn server_core_report_goaway(
+    inout s.{
+        conn.goaway_received,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        goaway_reported
+    }: ServerCore
+) {
     server_report_goaway(inout s);
 }
 
 pub fn server_core_drain_unblocked(
-    inout s: ServerCore,
+    inout s.{
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.max_frame_payload,
+        conn.cfg.streaming_request_bodies,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.next_peer_bidi,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions,
+        conn.server,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.stats.unknown_frames,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff
 ) -> Result[Unit, ConnectionError] {
@@ -1179,7 +1367,59 @@ pub fn server_core_read_plan(in s: ServerCore, id: u64, scratch_len: u64) -> Ser
 }
 
 pub fn server_core_on_read_data(
-    inout s: ServerCore,
+    inout s.{
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.max_frame_payload,
+        conn.cfg.streaming_request_bodies,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.msg_meta,
+        conn.next_peer_bidi,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.scratch,
+        conn.sent_settings.enable_connect_protocol,
+        conn.sent_settings.webtransport_max_sessions,
+        conn.server,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.malformed,
+        conn.stats.requests,
+        conn.stats.resets_sent,
+        conn.stats.unknown_frames,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
     inout dec: DecoderCore,
     in h: Huff,
     id: u64,
@@ -1189,11 +1429,72 @@ pub fn server_core_on_read_data(
     server_on_read_data(inout s, inout dec, in h, id, in bytes, fin)
 }
 
-pub fn server_core_on_zero_allowance(inout s: ServerCore, id: u64) {
+pub fn server_core_on_zero_allowance(inout s.{budget_blocked, r_id, r_phase}: ServerCore, id: u64) {
     server_on_zero_allowance(inout s, id);
 }
 
-pub fn server_core_on_peer_reset(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
+pub fn server_core_on_peer_reset(
+    inout s.{
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.resets_received,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64,
+    code: u64
+) {
     server_on_peer_reset(inout s, inout dec, id, code);
 }
 
@@ -1208,7 +1509,17 @@ pub fn server_core_relieve_budget(inout s: ServerCore, inout dec: DecoderCore) {
 }
 
 pub fn server_core_on_quic_datagram(
-    inout s: ServerCore,
+    inout s.{
+        conn.pool,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.datagrams_dropped,
+        conn.sess.stats.datagrams_received,
+        conn.sev,
+        conn.sent_settings
+    }: ServerCore,
     in bytes: Slice[u8]
 ) -> Result[Unit, ConnectionError] {
     on_quic_datagram(
@@ -1220,24 +1531,64 @@ pub fn server_core_on_quic_datagram(
     )
 }
 
-pub fn server_core_on_leaked(inout s: ServerCore, inout dec: DecoderCore, id: u64) {
+pub fn server_core_on_leaked(
+    inout s.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.leaked_responders,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_flags,
+        r_id,
+        r_phase,
+        r_reply
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64
+) {
     server_on_leaked(inout s, inout dec, id);
 }
 
-pub fn server_core_fail(inout s: ServerCore, e: ConnectionError) {
+pub fn server_core_fail(inout s.{conn.cmd, conn.error}: ServerCore, e: ConnectionError) {
     core_fail(inout s.conn, e);
 }
 
 pub fn server_core_flush_begin(
-    inout s: ServerCore,
-    inout enc: EncoderCore,
-    inout dec: DecoderCore
+    inout s.{conn}: ServerCore,
+    inout enc.{r#out}: EncoderCore,
+    inout dec.{acknowledged, r#out, table.inserted}: DecoderCore
 ) -> FlushStep {
     core_flush_begin(inout s.conn, inout enc, inout dec)
 }
 
 pub fn server_core_flush_step(
-    inout s: ServerCore,
+    inout s.{conn}: ServerCore,
     status: u64,
     wrote: u64,
     err_code: u64
@@ -1245,24 +1596,108 @@ pub fn server_core_flush_step(
     core_flush_step(inout s.conn, status, wrote, err_code)
 }
 
-pub fn server_core_on_write_failures(inout s: ServerCore) {
+pub fn server_core_on_write_failures(
+    inout s.{
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.unparsed,
+        conn.write_fail_codes,
+        conn.write_fail_ids,
+        r_flags,
+        r_id,
+        r_phase,
+        r_reply
+    }: ServerCore
+) {
     server_on_write_failures(inout s);
 }
 
-pub fn server_core_retire(inout s: ServerCore) {
+pub fn server_core_retire(
+    inout s.{
+        conn.hint_id,
+        conn.hint_inc,
+        conn.hint_urg,
+        conn.r#out,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.sess.s_cap_len,
+        conn.sess.s_cap_mode,
+        conn.sess.s_cap_q,
+        conn.sess.s_cap_rem,
+        conn.sess.s_cap_ty,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.s_kind,
+        r_body_q,
+        r_body_total,
+        r_cl,
+        r_flags,
+        r_fr_len,
+        r_fr_mode,
+        r_fr_rem,
+        r_fr_ty,
+        r_head_q,
+        r_id,
+        r_phase,
+        r_reply,
+        r_reply_cl,
+        r_reply_sent,
+        r_rx_q,
+        r_trl_q
+    }: ServerCore
+) {
     server_retire(inout s);
 }
 
-pub fn server_core_clear_cmds(inout s: ServerCore) {
+pub fn server_core_clear_cmds(inout s.{conn.cmd}: ServerCore) {
     cmd_clear(inout s.conn.cmd);
 }
 
-pub fn server_core_clear_events(inout s: ServerCore) {
+pub fn server_core_clear_events(inout s.{conn.hev, conn.sev}: ServerCore) {
     sev_clear(inout s.conn.sev);
     hev_clear(inout s.conn.hev);
 }
 
-pub fn server_core_shutdown(inout s: ServerCore) {
+pub fn server_core_shutdown(
+    inout s.{
+        conn.has_local,
+        conn.local_control,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        goaway_sent,
+        next_request_id
+    }: ServerCore
+) {
     server_shutdown(inout s);
 }
 
@@ -1275,18 +1710,24 @@ pub fn server_core_buffered_request_bytes(in s: ServerCore) -> u64 {
 }
 
 pub fn server_core_read_body_pre(
-    inout s: ServerCore,
+    inout s.{conn.pool, conn.scratch, r_body_q, r_flags, r_id, r_phase, r_reply}: ServerCore,
     id: u64,
     max_n: u64
 ) -> Result[BodyReadStep, SendError] {
     server_read_body_pre(inout s, id, max_n)
 }
 
-pub fn server_core_read_body_post(inout s: ServerCore, id: u64) {
+pub fn server_core_read_body_post(
+    inout s.{conn.pool, r_body_q, r_flags, r_id}: ServerCore,
+    id: u64
+) {
     server_read_body_post(inout s, id);
 }
 
-pub fn server_core_take_trailers(inout s: ServerCore, id: u64) -> UnpackedFields {
+pub fn server_core_take_trailers(
+    inout s.{conn.hev.bytes, conn.hev.meta, conn.pool, conn.scratch, r_id, r_trl_q}: ServerCore,
+    id: u64
+) -> UnpackedFields {
     server_take_trailers(inout s, id)
 }
 
@@ -1357,7 +1798,27 @@ pub fn server_core_accept_session_send(
     server_accept_session_send(inout s, inout enc, in h, id, in bytes, in meta)
 }
 
-pub fn server_core_accept_session_establish(inout s: ServerCore, id: u64) {
+pub fn server_core_accept_session_establish(
+    inout s.{
+        conn.pool,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.datagrams_received,
+        conn.sess.stats.streams_accepted,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev
+    }: ServerCore,
+    id: u64
+) {
     server_accept_session_establish(inout s, id);
 }
 
@@ -1382,7 +1843,18 @@ pub fn server_core_finish_response(
 }
 
 pub fn server_core_close_session(
-    inout s: ServerCore,
+    inout s.{
+        conn.cmd,
+        conn.error,
+        conn.r#out,
+        conn.pool,
+        conn.sess,
+        conn.sev,
+        conn.stats.responses,
+        conn.unparsed,
+        r_id,
+        r_reply
+    }: ServerCore,
     id: u64,
     code: u32,
     in reason: Slice[u8]
@@ -1390,7 +1862,47 @@ pub fn server_core_close_session(
     server_close_session(inout s, id, code, in reason)
 }
 
-pub fn server_core_reset_request(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
+pub fn server_core_reset_request(
+    inout s.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.resets_sent,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed,
+        r_body_q,
+        r_flags,
+        r_id,
+        r_phase,
+        r_reply
+    }: ServerCore,
+    inout dec: DecoderCore,
+    id: u64,
+    code: u64
+) {
     server_reset_request(inout s, inout dec, id, code);
 }
 
@@ -1398,12 +1910,34 @@ pub fn server_core_wt_can_open(in s: ServerCore, session: u64) -> Result[Unit, S
     wt_can_open(in s.conn.sess, s.conn.error, session)
 }
 
-pub fn server_core_wt_register_opened(inout s: ServerCore, id: u64, session: u64, bidi: bool) {
+pub fn server_core_wt_register_opened(
+    inout s.{
+        conn.r#out,
+        conn.pool,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ServerCore,
+    id: u64,
+    session: u64,
+    bidi: bool
+) {
     wt_register_opened(inout s.conn, id, session, bidi);
 }
 
 pub fn server_core_send_datagram_prepare(
-    inout s: ServerCore,
+    inout s.{
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sess,
+        conn.cfg.max_frame_payload,
+        conn.cfg.max_stream_buffer,
+        conn.error,
+        conn.peer_settings,
+        conn.sent_settings
+    }: ServerCore,
     max_dgram: Option[u64],
     session: u64,
     in payload: Slice[u8]
@@ -1433,35 +1967,86 @@ pub fn server_core_wt_can_write(in s: ServerCore, id: u64) -> Result[bool, Sessi
 }
 
 pub fn server_core_wt_on_write_reset(
-    inout s: ServerCore,
+    inout s.{
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.pool
+    }: ServerCore,
     id: u64,
     code: u64
 ) -> Result[u64, SessionError] {
     wt_on_write_reset(inout s.conn.sess, in s.conn.pool, id, code)
 }
 
-pub fn server_core_wt_finish(inout s: ServerCore, id: u64) -> Result[bool, SessionError] {
+pub fn server_core_wt_finish(
+    inout s.{
+        conn.r#out,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.pool
+    }: ServerCore,
+    id: u64
+) -> Result[bool, SessionError] {
     wt_finish_prepare(inout s.conn.sess, in s.conn.pool, inout s.conn.r#out, id)
 }
 
 pub fn server_core_wt_read_pre(
-    inout s: ServerCore,
+    inout s.{
+        conn.pool,
+        conn.scratch,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ServerCore,
     id: u64,
     max_n: u64
 ) -> Result[WtReadPre, SessionError] {
     wt_read_pre(inout s.conn.sess, inout s.conn.pool, inout s.conn.scratch, id, max_n)
 }
 
-pub fn server_core_wt_on_read_fin(inout s: ServerCore, id: u64) -> bool {
+pub fn server_core_wt_on_read_fin(
+    inout s.{
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.pool
+    }: ServerCore,
+    id: u64
+) -> bool {
     wt_on_read_fin(inout s.conn.sess, in s.conn.pool, id)
 }
 
-pub fn server_core_wt_reset(inout s: ServerCore, id: u64, code: u32) -> Result[Unit, SessionError] {
+pub fn server_core_wt_reset(
+    inout s.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ServerCore,
+    id: u64,
+    code: u32
+) -> Result[Unit, SessionError] {
     wt_reset(inout s.conn.sess, inout s.conn.pool, inout s.conn.r#out, inout s.conn.cmd, id, code)
 }
 
 pub fn server_core_wt_stop_sending(
-    inout s: ServerCore,
+    inout s.{
+        conn.cmd,
+        conn.pool,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ServerCore,
     id: u64,
     code: u32
 ) -> Result[Unit, SessionError] {
@@ -1477,7 +2062,22 @@ pub fn client_core_new(cfg: H3ConfigAbi) -> ClientCore {
     cli_new(cfg)
 }
 
-pub fn client_core_open_local_push(inout c: ClientCore, id: u64, has_dgram: bool) -> bool {
+pub fn client_core_open_local_push(
+    inout c.{
+        conn.cfg.settings,
+        conn.has_local,
+        conn.local_control,
+        conn.local_decoder,
+        conn.local_encoder,
+        conn.opening,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sent_settings
+    }: ClientCore,
+    id: u64,
+    has_dgram: bool
+) -> bool {
     core_open_local_push(inout c.conn, id, has_dgram)
 }
 
@@ -1499,7 +2099,33 @@ pub fn client_core_check_open_session(
 }
 
 pub fn client_core_register_request(
-    inout c: ClientCore,
+    inout c.{
+        c_body_q,
+        c_cl,
+        c_flags,
+        c_fr_len,
+        c_fr_mode,
+        c_fr_rem,
+        c_fr_ty,
+        c_head_q,
+        c_id,
+        c_phase,
+        c_rx_q,
+        c_status,
+        c_trl_q,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sess.s_cap_len,
+        conn.sess.s_cap_mode,
+        conn.sess.s_cap_q,
+        conn.sess.s_cap_rem,
+        conn.sess.s_cap_ty,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.s_kind,
+        conn.sess.stats.sessions
+    }: ClientCore,
     inout enc: EncoderCore,
     in h: Huff,
     id: u64,
@@ -1529,19 +2155,38 @@ pub fn client_core_register_request(
 }
 
 pub fn client_core_send_body(
-    inout c: ClientCore,
+    inout c.{
+        c_flags,
+        c_id,
+        conn.cfg.max_stream_buffer,
+        conn.r#out,
+        conn.pool,
+        conn.scratch
+    }: ClientCore,
     id: u64,
     in data: Slice[u8]
 ) -> Result[Unit, ClientError] {
     client_send_body(inout c, id, in data)
 }
 
-pub fn client_core_finish_body(inout c: ClientCore, id: u64) -> Result[Unit, ClientError] {
+pub fn client_core_finish_body(
+    inout c.{c_flags, c_id, conn.r#out}: ClientCore,
+    id: u64
+) -> Result[Unit, ClientError] {
     client_finish_body(inout c, id)
 }
 
 pub fn client_core_close_session(
-    inout c: ClientCore,
+    inout c.{
+        c_flags,
+        c_id,
+        conn.cmd,
+        conn.r#out,
+        conn.pool,
+        conn.sess,
+        conn.sev,
+        conn.unparsed
+    }: ClientCore,
     session: u64,
     code: u32,
     in reason: Slice[u8]
@@ -1557,12 +2202,91 @@ pub fn client_core_update_priority(
     client_update_priority(inout c, stream_id, priority)
 }
 
-pub fn client_core_cancel(inout c: ClientCore, inout dec: DecoderCore, id: u64) {
+pub fn client_core_cancel(
+    inout c.{
+        c_body_q,
+        c_cl,
+        c_flags,
+        c_fr_len,
+        c_fr_mode,
+        c_fr_rem,
+        c_fr_ty,
+        c_head_q,
+        c_id,
+        c_phase,
+        c_rx_q,
+        c_status,
+        c_trl_q,
+        conn.cmd,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_cap_len,
+        conn.sess.s_cap_mode,
+        conn.sess.s_cap_q,
+        conn.sess.s_cap_rem,
+        conn.sess.s_cap_ty,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.s_kind,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed
+    }: ClientCore,
+    inout dec: DecoderCore,
+    id: u64
+) {
     client_cancel(inout c, inout dec, id);
 }
 
 pub fn client_core_accept_uni(
-    inout c: ClientCore,
+    inout c.{
+        conn.cfg.max_concurrent_requests,
+        conn.cmd,
+        conn.goaway_received,
+        conn.next_peer_bidi,
+        conn.peer_settings,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.server,
+        conn.sess,
+        conn.sev.kinds,
+        conn.sev.words,
+        conn.stats.priority_updates,
+        conn.stats.unknown_frames,
+        conn.stats.unknown_streams,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.uni,
+        conn.unparsed
+    }: ClientCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -1571,12 +2295,42 @@ pub fn client_core_accept_uni(
     core_accept_uni(inout c.conn, inout enc, inout dec, in h, id);
 }
 
-pub fn client_core_uni_closed(inout c: ClientCore, id: u64) -> Result[Unit, ConnectionError] {
+pub fn client_core_uni_closed(
+    inout c.{conn.uni}: ClientCore,
+    id: u64
+) -> Result[Unit, ConnectionError] {
     core_uni_closed(inout c.conn, id)
 }
 
 pub fn client_core_uni_bytes(
-    inout c: ClientCore,
+    inout c.{
+        conn.cfg.max_concurrent_requests,
+        conn.cmd,
+        conn.goaway_received,
+        conn.next_peer_bidi,
+        conn.peer_settings,
+        conn.pool,
+        conn.prio_id,
+        conn.prio_inc,
+        conn.prio_upd,
+        conn.prio_urg,
+        conn.server,
+        conn.sess,
+        conn.sev.kinds,
+        conn.sev.words,
+        conn.stats.priority_updates,
+        conn.stats.unknown_frames,
+        conn.stats.unknown_streams,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.uni,
+        conn.unparsed
+    }: ClientCore,
     inout enc: EncoderCore,
     inout dec: DecoderCore,
     in h: Huff,
@@ -1594,16 +2348,63 @@ pub fn client_core_accept_bidi_need_sniff(
     client_accept_bidi_need_sniff(in c, id)
 }
 
-pub fn client_core_accept_bidi_finish(inout c: ClientCore, id: u64) {
+pub fn client_core_accept_bidi_finish(
+    inout c.{
+        conn.cmd,
+        conn.sess.stats.streams_rejected,
+        sn_fr_len,
+        sn_fr_mode,
+        sn_fr_rem,
+        sn_fr_ty,
+        sn_id,
+        sn_rx_q
+    }: ClientCore,
+    id: u64
+) {
     client_accept_bidi_finish(inout c, id);
 }
 
-pub fn client_core_sniff_err(inout c: ClientCore, id: u64) {
+pub fn client_core_sniff_err(
+    inout c.{
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        sn_fr_len,
+        sn_fr_mode,
+        sn_fr_rem,
+        sn_fr_ty,
+        sn_id,
+        sn_rx_q
+    }: ClientCore,
+    id: u64
+) {
     client_sniff_err(inout c, id);
 }
 
 pub fn client_core_sniff_data(
-    inout c: ClientCore,
+    inout c.{
+        conn.cfg.max_frame_payload,
+        conn.cmd,
+        conn.next_peer_bidi,
+        conn.pool,
+        conn.scratch,
+        conn.sess,
+        conn.sev.kinds,
+        conn.sev.words,
+        conn.unparsed,
+        sn_fr_len,
+        sn_fr_mode,
+        sn_fr_rem,
+        sn_fr_ty,
+        sn_id,
+        sn_rx_q
+    }: ClientCore,
     id: u64,
     in bytes: Slice[u8],
     fin: bool
@@ -1611,12 +2412,101 @@ pub fn client_core_sniff_data(
     client_sniff_data(inout c, id, in bytes, fin)
 }
 
-pub fn client_core_handle_goaway(inout c: ClientCore) {
+pub fn client_core_handle_goaway(
+    inout c.{
+        c_body_q,
+        c_cl,
+        c_flags,
+        c_fr_len,
+        c_fr_mode,
+        c_fr_rem,
+        c_fr_ty,
+        c_head_q,
+        c_id,
+        c_phase,
+        c_rx_q,
+        c_status,
+        c_trl_q,
+        conn.cmd,
+        conn.goaway_received,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.unparsed,
+        goaway_seen
+    }: ClientCore
+) {
     client_handle_goaway(inout c);
 }
 
 pub fn client_core_drain_unblocked(
-    inout c: ClientCore,
+    inout c.{
+        c_body_q,
+        c_cl,
+        c_flags,
+        c_fr_len,
+        c_fr_mode,
+        c_fr_rem,
+        c_fr_ty,
+        c_head_q,
+        c_id,
+        c_phase,
+        c_rx_q,
+        c_status,
+        c_trl_q,
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.max_frame_payload,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.msg_meta,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.interim_responses,
+        conn.stats.malformed,
+        conn.stats.responses,
+        conn.stats.unknown_frames,
+        conn.unb_boff,
+        conn.unb_bytes,
+        conn.unb_count,
+        conn.unb_kind,
+        conn.unb_meta,
+        conn.unb_moff,
+        conn.unb_stream,
+        conn.unparsed
+    }: ClientCore,
     inout dec: DecoderCore,
     in h: Huff
 ) -> Result[Unit, ConnectionError] {
@@ -1627,12 +2517,106 @@ pub fn client_core_can_read_stream(in c: ClientCore, id: u64) -> bool {
     client_can_read_stream(in c, id)
 }
 
-pub fn client_core_stream_reset(inout c: ClientCore, inout dec: DecoderCore, id: u64, code: u64) {
+pub fn client_core_stream_reset(
+    inout c.{
+        c_body_q,
+        c_cl,
+        c_flags,
+        c_fr_len,
+        c_fr_mode,
+        c_fr_rem,
+        c_fr_ty,
+        c_head_q,
+        c_id,
+        c_phase,
+        c_rx_q,
+        c_status,
+        c_trl_q,
+        conn.cmd,
+        conn.hev.kinds,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.r#out,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail,
+        conn.sess.h_flags,
+        conn.sess.h_id,
+        conn.sess.h_rest_q,
+        conn.sess.h_session,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_cap_len,
+        conn.sess.s_cap_mode,
+        conn.sess.s_cap_q,
+        conn.sess.s_cap_rem,
+        conn.sess.s_cap_ty,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.s_kind,
+        conn.sess.stats.streams_rejected,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.sev,
+        conn.stats.resets_received,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed
+    }: ClientCore,
+    inout dec: DecoderCore,
+    id: u64,
+    code: u64
+) {
     client_stream_reset(inout c, inout dec, id, code);
 }
 
 pub fn client_core_stream_data(
-    inout c: ClientCore,
+    inout c.{
+        c_body_q,
+        c_cl,
+        c_flags,
+        c_fr_len,
+        c_fr_mode,
+        c_fr_rem,
+        c_fr_ty,
+        c_head_q,
+        c_id,
+        c_phase,
+        c_rx_q,
+        c_status,
+        c_trl_q,
+        conn.cap_out,
+        conn.cfg.max_body_bytes,
+        conn.cfg.max_frame_payload,
+        conn.cmd,
+        conn.hev.bytes,
+        conn.hev.kinds,
+        conn.hev.meta,
+        conn.hev.words,
+        conn.hev.wpos,
+        conn.msg_meta,
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sess,
+        conn.sev,
+        conn.stats.blocked_sections,
+        conn.stats.interim_responses,
+        conn.stats.malformed,
+        conn.stats.responses,
+        conn.stats.unknown_frames,
+        conn.unb_kind,
+        conn.unb_stream,
+        conn.unparsed
+    }: ClientCore,
     inout dec: DecoderCore,
     in h: Huff,
     id: u64,
@@ -1643,7 +2627,17 @@ pub fn client_core_stream_data(
 }
 
 pub fn client_core_on_quic_datagram(
-    inout c: ClientCore,
+    inout c.{
+        conn.pool,
+        conn.sess.pd_q,
+        conn.sess.pd_session,
+        conn.sess.s_flags,
+        conn.sess.s_id,
+        conn.sess.stats.datagrams_dropped,
+        conn.sess.stats.datagrams_received,
+        conn.sev,
+        conn.sent_settings
+    }: ClientCore,
     in bytes: Slice[u8]
 ) -> Result[Unit, ConnectionError] {
     on_quic_datagram(
@@ -1655,20 +2649,20 @@ pub fn client_core_on_quic_datagram(
     )
 }
 
-pub fn client_core_fail(inout c: ClientCore, e: ConnectionError) {
+pub fn client_core_fail(inout c.{conn.cmd, conn.error}: ClientCore, e: ConnectionError) {
     core_fail(inout c.conn, e);
 }
 
 pub fn client_core_flush_begin(
-    inout c: ClientCore,
-    inout enc: EncoderCore,
-    inout dec: DecoderCore
+    inout c.{conn}: ClientCore,
+    inout enc.{r#out}: EncoderCore,
+    inout dec.{acknowledged, r#out, table.inserted}: DecoderCore
 ) -> FlushStep {
     core_flush_begin(inout c.conn, inout enc, inout dec)
 }
 
 pub fn client_core_flush_step(
-    inout c: ClientCore,
+    inout c.{conn}: ClientCore,
     status: u64,
     wrote: u64,
     err_code: u64
@@ -1676,11 +2670,11 @@ pub fn client_core_flush_step(
     core_flush_step(inout c.conn, status, wrote, err_code)
 }
 
-pub fn client_core_clear_cmds(inout c: ClientCore) {
+pub fn client_core_clear_cmds(inout c.{conn.cmd}: ClientCore) {
     cmd_clear(inout c.conn.cmd);
 }
 
-pub fn client_core_clear_events(inout c: ClientCore) {
+pub fn client_core_clear_events(inout c.{conn.hev, conn.sev}: ClientCore) {
     sev_clear(inout c.conn.sev);
     hev_clear(inout c.conn.hev);
 }
@@ -1689,12 +2683,34 @@ pub fn client_core_wt_can_open(in c: ClientCore, session: u64) -> Result[Unit, S
     wt_can_open(in c.conn.sess, c.conn.error, session)
 }
 
-pub fn client_core_wt_register_opened(inout c: ClientCore, id: u64, session: u64, bidi: bool) {
+pub fn client_core_wt_register_opened(
+    inout c.{
+        conn.r#out,
+        conn.pool,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ClientCore,
+    id: u64,
+    session: u64,
+    bidi: bool
+) {
     wt_register_opened(inout c.conn, id, session, bidi);
 }
 
 pub fn client_core_send_datagram_prepare(
-    inout c: ClientCore,
+    inout c.{
+        conn.r#out,
+        conn.pool,
+        conn.scratch,
+        conn.sess,
+        conn.cfg.max_frame_payload,
+        conn.cfg.max_stream_buffer,
+        conn.error,
+        conn.peer_settings,
+        conn.sent_settings
+    }: ClientCore,
     max_dgram: Option[u64],
     session: u64,
     in payload: Slice[u8]
@@ -1724,35 +2740,86 @@ pub fn client_core_wt_can_write(in c: ClientCore, id: u64) -> Result[bool, Sessi
 }
 
 pub fn client_core_wt_on_write_reset(
-    inout c: ClientCore,
+    inout c.{
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.pool
+    }: ClientCore,
     id: u64,
     code: u64
 ) -> Result[u64, SessionError] {
     wt_on_write_reset(inout c.conn.sess, in c.conn.pool, id, code)
 }
 
-pub fn client_core_wt_finish(inout c: ClientCore, id: u64) -> Result[bool, SessionError] {
+pub fn client_core_wt_finish(
+    inout c.{
+        conn.r#out,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.pool
+    }: ClientCore,
+    id: u64
+) -> Result[bool, SessionError] {
     wt_finish_prepare(inout c.conn.sess, in c.conn.pool, inout c.conn.r#out, id)
 }
 
 pub fn client_core_wt_read_pre(
-    inout c: ClientCore,
+    inout c.{
+        conn.pool,
+        conn.scratch,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ClientCore,
     id: u64,
     max_n: u64
 ) -> Result[WtReadPre, SessionError] {
     wt_read_pre(inout c.conn.sess, inout c.conn.pool, inout c.conn.scratch, id, max_n)
 }
 
-pub fn client_core_wt_on_read_fin(inout c: ClientCore, id: u64) -> bool {
+pub fn client_core_wt_on_read_fin(
+    inout c.{
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session,
+        conn.pool
+    }: ClientCore,
+    id: u64
+) -> bool {
     wt_on_read_fin(inout c.conn.sess, in c.conn.pool, id)
 }
 
-pub fn client_core_wt_reset(inout c: ClientCore, id: u64, code: u32) -> Result[Unit, SessionError] {
+pub fn client_core_wt_reset(
+    inout c.{
+        conn.cmd,
+        conn.r#out,
+        conn.pool,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ClientCore,
+    id: u64,
+    code: u32
+) -> Result[Unit, SessionError] {
     wt_reset(inout c.conn.sess, inout c.conn.pool, inout c.conn.r#out, inout c.conn.cmd, id, code)
 }
 
 pub fn client_core_wt_stop_sending(
-    inout c: ClientCore,
+    inout c.{
+        conn.cmd,
+        conn.pool,
+        conn.sess.w_flags,
+        conn.sess.w_held_q,
+        conn.sess.w_id,
+        conn.sess.w_session
+    }: ClientCore,
     id: u64,
     code: u32
 ) -> Result[Unit, SessionError] {

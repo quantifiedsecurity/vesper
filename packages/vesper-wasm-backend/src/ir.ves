@@ -107,6 +107,8 @@ pub copy struct ExprFact {
 }
 
 pub struct Facts {
+    // Private executable-builder heap. Never supplied by serialized facts.
+    builder_heap: bool,
     plugin: bool,
     stack_switching: bool,
     wasip3: bool,
@@ -157,7 +159,7 @@ fn opt_sym(in ctx: Ctx, encoded: u64) -> u32 {
     if encoded == 0 {
         NONE32
     } else {
-        u32_at(in ctx.nmap, wrapping_sub(encoded, 1))
+        u32_at(in ctx.nmap, encoded -% 1)
     }
 }
 
@@ -165,7 +167,12 @@ fn tid(in ctx: Ctx, type_index: u64) -> u32 {
     u32_at(in ctx.tmap, type_index)
 }
 
-fn read_eff(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts: Facts) -> EffInst {
+fn read_eff(
+    inout reader: Reader,
+    in input: Slice[u8],
+    in ctx: Ctx,
+    inout facts.{arg_tys}: Facts
+) -> EffInst {
     let label = opt_sym(in ctx, reader.word(in input));
     let name = sym(in ctx, reader.word(in input));
     let arg_count = reader.word(in input);
@@ -173,16 +180,21 @@ fn read_eff(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts:
     for i in 0..arg_count {
         facts.arg_tys.push(tid(in ctx, reader.word(in input)));
     }
-    EffInst { label: label, name: name, arg_start: arg_start, arg_count: arg_count }
+    EffInst { label, name, arg_start, arg_count }
 }
 
-fn read_sig(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts: Facts) -> u64 {
+fn read_sig(
+    inout reader: Reader,
+    in input: Slice[u8],
+    in ctx: Ctx,
+    inout facts.{arg_tys, effs, gens, params, sigs}: Facts
+) -> u64 {
     let gen_count = reader.word(in input);
     let gen_start = facts.gens.len();
     for i in 0..gen_count {
         let name = sym(in ctx, reader.word(in input));
         let row = reader.word(in input) != 0;
-        facts.gens.push(GenRow { name: name, row: row });
+        facts.gens.push(GenRow { name, row });
     }
     let param_count = reader.word(in input);
     let param_start = facts.params.len();
@@ -190,33 +202,26 @@ fn read_sig(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts:
         let name = sym(in ctx, reader.word(in input));
         let pass = wrapping_u8(reader.word(in input));
         let ty = tid(in ctx, reader.word(in input));
-        facts.params.push(ParamRow { name: name, pass: pass, ty: ty });
+        facts.params.push(ParamRow { name, pass, ty });
     }
     let result = tid(in ctx, reader.word(in input));
     let eff_count = reader.word(in input);
-    // instances first, into a scratch list: their arguments go to `arg_tys`
-    let mut insts = ChunkSeq::new[EffInst]();
-    for i in 0..eff_count {
-        insts.push(read_eff(inout reader, in input, in ctx, inout facts));
-    }
     let eff_start = facts.effs.len();
     for i in 0..eff_count {
-        match insts.try_get(i) {
-            Option::Some(inst) => facts.effs.push(inst),
-            Option::None => {},
-        }
+        let inst = read_eff(inout reader, in input, in ctx, inout facts);
+        facts.effs.push(inst);
     }
     let tail = opt_sym(in ctx, reader.word(in input));
     let sig_index = facts.sigs.len();
     facts.sigs.push(Sig {
-        gen_start: gen_start,
-        gen_count: gen_count,
+        gen_start,
+        gen_count,
         p0: param_start,
         pn: param_count,
-        result: result,
-        eff_start: eff_start,
-        eff_count: eff_count,
-        tail: tail
+        result,
+        eff_start,
+        eff_count,
+        tail
     });
     sig_index
 }
@@ -268,7 +273,7 @@ fn copy_pattern(
     }
 }
 
-fn copy_names(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts: Facts) {
+fn copy_names(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts.{hops}: Facts) {
     let n = reader.word(in input);
     facts.hops.push(n);
     for i in 0..n {
@@ -286,7 +291,7 @@ fn read_handler(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout fa
         if label == 0 {
             0
         } else {
-            inc(w(sym(in ctx, wrapping_sub(label, 1))))
+            inc(w(sym(in ctx, label -% 1)))
         }
     );
     facts.hops.push(w(sym(in ctx, reader.word(in input))));
@@ -318,7 +323,12 @@ fn read_handler(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout fa
     }
 }
 
-fn read_free(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts: Facts) -> u64 {
+fn read_free(
+    inout reader: Reader,
+    in input: Slice[u8],
+    in ctx: Ctx,
+    inout facts.{free}: Facts
+) -> u64 {
     let n = reader.word(in input);
     for i in 0..n {
         facts.free.push(sym(in ctx, reader.word(in input)));
@@ -330,15 +340,16 @@ fn read_free(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, inout facts
 // row count.
 pub fn empty_facts(entry: u32, max_pages: u64, max_functions: u64, max_instructions: u64) -> Facts {
     Facts {
+        builder_heap: false,
         plugin: false,
         stack_switching: false,
         wasip3: false,
         operation_slots: true,
         threads: 0,
-        max_pages: max_pages,
-        max_functions: max_functions,
-        max_instructions: max_instructions,
-        entry: entry,
+        max_pages,
+        max_functions,
+        max_instructions,
+        entry,
         trace_active: Option::None,
         builtin_region: false,
         heap_profile: false,
@@ -362,7 +373,7 @@ pub fn empty_facts(entry: u32, max_pages: u64, max_functions: u64, max_instructi
 }
 
 pub fn add_fn_sig(
-    inout facts: Facts,
+    inout facts.{arg_tys, effs, fn_sig, gens, params, sigs}: Facts,
     in ctx: Ctx,
     name: u32,
     in gnames: ChunkSeq[u32],
@@ -392,50 +403,41 @@ pub fn add_fn_sig(
             Option::None => 0,
         };
         let ty = u32_at(in ptys, i);
-        facts.params.push(ParamRow { name: param_name, pass: pass, ty: ty });
+        facts.params.push(ParamRow { name: param_name, pass, ty });
     }
     let eff_start = facts.effs.len();
     let row = ctx.types.row(effects);
     let eff_count = w(row.n);
     for i in 0..eff_count {
-        let effect = ctx.types.effect_at(wrapping_add(w(row.a), i));
+        let effect = ctx.types.effect_at(w(row.a) +% i);
         let label = if effect.label == 0 {
             NONE32
         } else {
-            wrapping_sub(effect.label, 1)
+            effect.label -% 1
         };
         let arg_start = facts.arg_tys.len();
         for j in 0..w(effect.n) {
-            facts.arg_tys.push(u32_at(in ctx.types.items, wrapping_add(w(effect.a), j)));
+            facts.arg_tys.push(u32_at(in ctx.types.items, w(effect.a) +% j));
         }
-        facts.effs.push(EffInst {
-            label: label,
-            name: effect.name,
-            arg_start: arg_start,
-            arg_count: w(effect.n)
-        });
+        facts.effs.push(EffInst { label, name: effect.name, arg_start, arg_count: w(effect.n) });
     }
-    let tail = if row.tail == 0 {
-        NONE32
-    } else {
-        wrapping_sub(row.tail, 1)
-    };
+    let tail = if row.tail == 0 { NONE32 } else { row.tail -% 1 };
     let sig_index = facts.sigs.len();
     facts.sigs.push(Sig {
-        gen_start: gen_start,
-        gen_count: gen_count,
+        gen_start,
+        gen_count,
         p0: param_start,
         pn: param_count,
-        result: result,
-        eff_start: eff_start,
-        eff_count: eff_count,
-        tail: tail
+        result,
+        eff_start,
+        eff_count,
+        tail
     });
     set_by_symbol(inout facts.fn_sig, name, n32(inc(sig_index)));
 }
 
 pub fn add_eff_decl(
-    inout facts: Facts,
+    inout facts.{decls, eff_by_sym, gen_syms, ops, params, sigs}: Facts,
     name: u32,
     linear: bool,
     in gnames: ChunkSeq[u32],
@@ -465,14 +467,14 @@ pub fn add_eff_decl(
         };
         let first_param = facts.params.len();
         for param_offset in 0..param_count {
-            let param_index = wrapping_add(param_start, param_offset);
+            let param_index = param_start +% param_offset;
             let pass = match ppasses.try_get(param_index) {
                 Option::Some(mode) => mode,
                 Option::None => 0,
             };
             facts.params.push(ParamRow {
                 name: u32_at(in pnames, param_index),
-                pass: pass,
+                pass,
                 ty: u32_at(in ptys, param_index)
             });
         }
@@ -490,22 +492,20 @@ pub fn add_eff_decl(
         facts.ops.push(OpDecl { name: u32_at(in op_names, op_idx), sig: sig_index });
     }
     let decl_index = facts.decls.len();
-    facts.decls.push(EffDecl {
-        name: name,
-        linear: linear,
-        gen_start: gen_start,
-        gen_count: gen_count,
-        op_start: op_start,
-        op_count: op_count
-    });
+    facts.decls.push(EffDecl { name, linear, gen_start, gen_count, op_start, op_count });
     set_by_symbol(inout facts.eff_by_sym, name, n32(inc(decl_index)));
 }
 
-pub fn push_hop(inout facts: Facts, word_val: u64) {
+pub fn push_hop(inout facts.{hops}: Facts, word_val: u64) {
     facts.hops.push(word_val);
 }
 
-fn set_expr_fact(inout facts: Facts, pool: u64, fact: ExprFact, in free_names: ChunkSeq[u32]) {
+fn set_expr_fact(
+    inout facts.{exprs, free}: Facts,
+    pool: u64,
+    fact: ExprFact,
+    in free_names: ChunkSeq[u32]
+) {
     let mut entry = fact;
     entry.free_start = facts.free.len();
     entry.free_count = free_names.len();
@@ -522,7 +522,7 @@ fn set_expr_fact(inout facts: Facts, pool: u64, fact: ExprFact, in free_names: C
 }
 
 pub fn set_expr_handler(
-    inout facts: Facts,
+    inout facts.{exprs, free}: Facts,
     pool: u64,
     hop_start: u64,
     in free_names: ChunkSeq[u32]
@@ -530,18 +530,17 @@ pub fn set_expr_handler(
     set_expr_fact(
         inout facts,
         pool,
-        ExprFact {
-            kind: ExprFactKind::Handler,
-            fn_: 0,
-            free_start: 0,
-            free_count: 0,
-            hop_start: hop_start
-        },
+        ExprFact { kind: ExprFactKind::Handler, fn_: 0, free_start: 0, free_count: 0, hop_start },
         in free_names
     );
 }
 
-pub fn set_expr_closure(inout facts: Facts, pool: u64, fn_name: u32, in free_names: ChunkSeq[u32]) {
+pub fn set_expr_closure(
+    inout facts.{exprs, free}: Facts,
+    pool: u64,
+    fn_name: u32,
+    in free_names: ChunkSeq[u32]
+) {
     set_expr_fact(
         inout facts,
         pool,
@@ -558,6 +557,7 @@ pub fn set_expr_closure(inout facts: Facts, pool: u64, fn_name: u32, in free_nam
 
 pub fn read_facts(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, pool: u64) -> Facts {
     let mut f = Facts {
+        builder_heap: false,
         plugin: false,
         stack_switching: false,
         wasip3: false,
@@ -622,26 +622,15 @@ pub fn read_facts(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, pool: 
             f.gen_syms.push(sym(in ctx, reader.word(in input)));
         }
         let op_count = reader.word(in input);
-        // signatures first (they append to the shared tables)
-        let mut names = ChunkSeq::new[u32]();
-        let mut sigs = ChunkSeq::new[u64]();
-        for k in 0..op_count {
-            names.push(sym(in ctx, reader.word(in input)));
-            sigs.push(read_sig(inout reader, in input, in ctx, inout f));
-        }
+        // read_sig appends only to the signature tables, not to ops.
         let op_start = f.ops.len();
         for k in 0..op_count {
-            f.ops.push(OpDecl { name: u32_at(in names, k), sig: u64_at(in sigs, k) });
+            let op_name = sym(in ctx, reader.word(in input));
+            let sig = read_sig(inout reader, in input, in ctx, inout f);
+            f.ops.push(OpDecl { name: op_name, sig });
         }
         let decl_index = f.decls.len();
-        f.decls.push(EffDecl {
-            name: name,
-            linear: linear,
-            gen_start: gen_start,
-            gen_count: gen_count,
-            op_start: op_start,
-            op_count: op_count
-        });
+        f.decls.push(EffDecl { name, linear, gen_start, gen_count, op_start, op_count });
         set_by_symbol(inout f.eff_by_sym, name, n32(inc(decl_index)));
     }
     // The serialized effect table carries the same declaration identity
@@ -650,7 +639,7 @@ pub fn read_facts(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, pool: 
     let region = ctx.names.lookup(in "Region".as_bytes());
     let index = u32_at(in f.eff_by_sym, w(region));
     if index != 0 {
-        if let Option::Some(decl) = f.decls.try_get(w(wrapping_sub(index, 1))) {
+        if let Option::Some(decl) = f.decls.try_get(w(index -% 1)) {
             f.builtin_region = decl.linear && decl.gen_count == 0
                 && decl.op_count == REGION_OPERATIONS;
             if f.builtin_region {
@@ -680,14 +669,14 @@ pub fn read_facts(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, pool: 
         for j in 0..n_pairs {
             let name = sym(in ctx, reader.word(in input));
             let ty = tid(in ctx, reader.word(in input));
-            f.pairs.push(Pair { name: name, ty: ty });
+            f.pairs.push(Pair { name, ty });
         }
-        f.calls.push(CallRow { s0: s0, s1: s1, v0: pair_start, vn: n_pairs });
+        f.calls.push(CallRow { s0, s1, v0: pair_start, vn: n_pairs });
     }
     for i in 0..pool {
         let kind = reader.word(in input);
         let mut fact = ExprFact {
-            kind: kind,
+            kind,
             fn_: 0,
             free_start: f.free.len(),
             free_count: 0,
@@ -798,7 +787,7 @@ impl Facts {
             if lo >= hi {
                 break;
             }
-            let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+            let mid = lo +% ((hi -% lo) / 2);
             let row = self.call(mid);
             if row.s0 < s0 || (row.s0 == s0 && row.s1 < s1) {
                 lo = inc(mid);
@@ -893,7 +882,7 @@ fn op_at(in program: Program, i: u64) -> u64 {
 
 pub fn ir_new(sink program: Program) -> Ir {
     let mut ir = Ir {
-        program: program,
+        program,
         fns: ChunkSeq::new[FnInfo](),
         fn_params: ChunkSeq::new[IrParam](),
         fn_locals: ChunkSeq::new[IrLocal](),
@@ -914,13 +903,13 @@ pub fn ir_new(sink program: Program) -> Ir {
             pos = add(pos, add(3, n_paths));
             let ty = n32(op_at(in ir.program, pos));
             pos = add(pos, 3);
-            ir.fn_params.push(IrParam { name: name, pass: pass, ty: ty });
+            ir.fn_params.push(IrParam { name, pass, ty });
         }
         let result = n32(op_at(in ir.program, pos));
         let effects = n32(op_at(in ir.program, inc(pos)));
         pos = add(pos, 2);
         let n_bounds = op_at(in ir.program, pos);
-        pos = add(pos, add(1, wrapping_mul(n_bounds, 2)));
+        pos = add(pos, add(1, n_bounds *% 2));
         let n_names = op_at(in ir.program, pos);
         pos = add(pos, add(1, n_names));
         let n_values = op_at(in ir.program, pos);
@@ -928,7 +917,7 @@ pub fn ir_new(sink program: Program) -> Ir {
         // the largest value id fixes the table's size
         let mut top: u64 = 0;
         for i in 0..n_values {
-            let value = op_at(in ir.program, add(pos, wrapping_mul(i, 2)));
+            let value = op_at(in ir.program, add(pos, i *% 2));
             if inc(value) > top {
                 top = inc(value);
             }
@@ -948,29 +937,29 @@ pub fn ir_new(sink program: Program) -> Ir {
             }
         }
         for i in 0..n_values {
-            let value = op_at(in ir.program, add(pos, wrapping_mul(i, 2)));
-            let value_ty = n32(op_at(in ir.program, add(pos, inc(wrapping_mul(i, 2)))));
+            let value = op_at(in ir.program, add(pos, i *% 2));
+            let value_ty = n32(op_at(in ir.program, add(pos, inc(i *% 2))));
             let ok = ir.value_tys.try_set(add(value_start, value), value_ty);
         }
-        pos = add(pos, wrapping_mul(n_values, 2));
+        pos = add(pos, n_values *% 2);
         let n_locals = op_at(in ir.program, pos);
         pos = inc(pos);
         let local_start = ir.fn_locals.len();
         for i in 0..n_locals {
             ir.fn_locals.push(IrLocal {
-                name: n32(op_at(in ir.program, add(pos, wrapping_mul(i, 2)))),
-                ty: n32(op_at(in ir.program, add(pos, inc(wrapping_mul(i, 2)))))
+                name: n32(op_at(in ir.program, add(pos, i *% 2))),
+                ty: n32(op_at(in ir.program, add(pos, inc(i *% 2))))
             });
         }
         ir.fns.push(FnInfo {
             name: row.name,
             p0: param_start,
             pn: n_params,
-            result: result,
-            effects: effects,
-            local_start: local_start,
+            result,
+            effects,
+            local_start,
             local_count: n_locals,
-            value_start: value_start,
+            value_start,
             value_count: top
         });
         set_by_symbol(inout ir.by_name, row.name, n32(inc(fn_index)));
@@ -1061,7 +1050,7 @@ impl Ir {
         let block = self.program.block(add(row.b0, block_index));
         // entry token, ni, ni x (block, token), outgoing token, np, values
         let ni = self.word(inc(block.ha));
-        let outgoing_at = add(add(block.ha, 2), wrapping_mul(ni, 2));
+        let outgoing_at = add(add(block.ha, 2), ni *% 2);
         let np_at = inc(outgoing_at);
         (inc(np_at), self.word(np_at))
     }

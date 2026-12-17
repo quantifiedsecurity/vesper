@@ -1,3 +1,8 @@
+use @vesper/check-data::util::{WorkVectors, work_vectors};
+use @vesper/sundance::difference::Edge;
+use @vesper/cert::ring::Step;
+use self::word_effects::{ScalarOperation, ForwardTarget};
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::replay::Capture;
 use self::ghost_statements::{Steps, Local, lookup_local, read_steps, check_statements};
 use @vesper/coma::receipt_stream::{Receipts, disabled, bind_program};
@@ -69,6 +74,11 @@ pub copy struct TrustedLemma {
 }
 
 pub struct Parser {
+    work: WorkVectors,
+    edge_work: ChunkSeq[ChunkSeq[Edge]],
+    step_work: ChunkSeq[ChunkSeq[Step]],
+    operation_work: ChunkSeq[ChunkSeq[ScalarOperation]],
+    target_work: ChunkSeq[ChunkSeq[ForwardTarget]],
     induction_query: bool,
     tokens: Tokens,
     pos: u64,
@@ -127,13 +137,13 @@ pub fn kind(in p: Parser) -> u8 {
 
 fn skip(inout p: Parser) {
     while trivia_kind(kind(in p)) {
-        p.pos = wrapping_add(p.pos, 1);
+        p.pos = p.pos +% 1;
     }
 }
 
 pub fn advance(inout p: Parser) {
     p.last_end = token_end(in p.tokens, p.pos);
-    p.pos = wrapping_add(p.pos, 1);
+    p.pos = p.pos +% 1;
     skip(inout p);
 }
 
@@ -153,11 +163,11 @@ pub fn token_spells(in tokens: Tokens, pos: u64, in src: Slice[u8], in word: Str
     let start = w32(in tokens.start, pos);
     let end = token_end(in tokens, pos);
     let bytes = word.as_bytes();
-    if end < start || wrapping_sub(end, start) != bytes.len() {
+    if end < start || (end -% start) != bytes.len() {
         return false;
     }
     for i in 0..bytes.len() {
-        if byte(in src, wrapping_add(start, i)) != byte(in bytes, i) {
+        if byte(in src, start +% i) != byte(in bytes, i) {
             return false;
         }
     }
@@ -178,14 +188,14 @@ pub fn words(inout p: Parser, in src: Slice[u8], in pattern: Str) -> bool {
     while first < text.len() {
         let mut end = first;
         while end < text.len() && text.try_get(end) != Option::Some(SPACE) {
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         let token = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
         if !token.eq(in text[first..end]) {
             return false;
         }
         advance(inout p);
-        first = wrapping_add(end, 1);
+        first = end +% 1;
     }
     true
 }
@@ -213,13 +223,13 @@ pub fn expression(
     if depth >= MAX_DEPTH {
         return Option::None;
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     let mut value = if take(inout p, k_true()) {
         ALL
     } else if take(inout p, k_false()) {
         0
     } else if take(inout p, k_bang()) {
-        match expression(inout p, in src, post, wrapping_add(EQUALITY_PRECEDENCE, 1), next) {
+        match expression(inout p, in src, post, EQUALITY_PRECEDENCE +% 1, next) {
             Option::Some(v) => v ^ ALL,
             Option::None => return Option::None,
         }
@@ -331,7 +341,7 @@ pub fn expression(
     loop {
         let op = kind(in p);
         // The ordinary lexer emits adjacent == and > for spec implication.
-        let following = wrapping_add(p.pos, 1);
+        let following = p.pos +% 1;
         let implies = op == k_eq_eq() && p.tokens.kind.try_get(following) == Option::Some(k_gt());
         let rank = if implies {
             IMPLICATION_PRECEDENCE
@@ -345,7 +355,7 @@ pub fn expression(
         if implies {
             advance(inout p);
         }
-        let next_rank = if implies { rank } else { wrapping_add(rank, 1) };
+        let next_rank = if implies { rank } else { rank +% 1 };
         let right = match expression(inout p, in src, post, next_rank, next) {
             Option::Some(v) => v,
             Option::None => return Option::None,
@@ -371,7 +381,7 @@ pub fn bound_boolean(in p: Parser, symbol: u32) -> Option[bool] {
 pub fn bound_boolean_after(in p: Parser, symbol: u32, enclosing: u64) -> Option[bool] {
     let mut n = p.bound_names.len();
     while n > enclosing {
-        n = wrapping_sub(n, 1);
+        n = n -% 1;
         if p.bound_names.try_get(n) == Option::Some(symbol) {
             return p.bound_values.try_get(n);
         }
@@ -394,7 +404,7 @@ pub fn take_boolean_binders(inout p: Parser, in src: Slice[u8]) -> Option[Boolea
     loop {
         if kind(in p) != k_lower()
             || spells(in p, in src, in RESULT)
-            || wrapping_sub(p.bound_names.len(), base) >= MAX_BOOLEAN_PARAMETERS
+            || (p.bound_names.len() -% base) >= MAX_BOOLEAN_PARAMETERS
         {
             return Option::None;
         }
@@ -417,17 +427,21 @@ pub fn take_boolean_binders(inout p: Parser, in src: Slice[u8]) -> Option[Boolea
     if !take(inout p, k_pipe()) {
         return Option::None;
     }
-    let count = shl(1, wrapping_sub(p.bound_names.len(), base));
+    let count = shl(1, p.bound_names.len() -% base);
     if count > p.binder_budget {
         return Option::None;
     }
-    p.binder_budget = wrapping_sub(p.binder_budget, count);
-    Option::Some(BooleanBinders { base: base, body: p.pos, last_end: p.last_end, count: count })
+    p.binder_budget = p.binder_budget -% count;
+    Option::Some(BooleanBinders { base, body: p.pos, last_end: p.last_end, count })
 }
 
-pub fn select_boolean_binders(inout p: Parser, binders: BooleanBinders, row: u64) {
+pub fn select_boolean_binders(
+    inout p.{bound_values, last_end, pos}: Parser,
+    binders: BooleanBinders,
+    row: u64
+) {
     for i in binders.base..p.bound_values.len() {
-        let ok = p.bound_values.try_set(i, (row & shl(1, wrapping_sub(i, binders.base))) != 0);
+        let ok = p.bound_values.try_set(i, (row & shl(1, i -% binders.base)) != 0);
     }
     p.pos = binders.body;
     p.last_end = binders.last_end;
@@ -539,7 +553,7 @@ pub fn read_argument_tables(
 
 pub fn apply_arguments(in p: Parser, in args: ChunkSeq[u64], truth_table: u64) -> u64 {
     let mut table: u64 = 0;
-    for row in 0..wrapping_mul(p.rows, 2) {
+    for row in 0..(p.rows *% 2) {
         let bit = shl(1, row);
         let mut arg_index: u64 = 0;
         for i in 0..args.len() {
@@ -567,7 +581,7 @@ pub copy struct Postcondition {
 }
 
 pub fn unlocated(status: u64) -> Report {
-    Report { status: status, start: 0, end: 0 }
+    Report { status, start: 0, end: 0 }
 }
 
 struct Contract {
@@ -638,7 +652,7 @@ pub fn signature_head(inout p: Parser, in src: Slice[u8]) -> Option[String] {
     }
     p.declared.push(symbol);
     p.signature_name_start = w32(in p.tokens.start, p.pos);
-    let mut bytes = ChunkSeq::new[u8]();
+    let mut bytes = take_vector[u8](inout p.work.bytes);
     for i in w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos) {
         bytes.push(byte(in src, i));
     }
@@ -646,6 +660,7 @@ pub fn signature_head(inout p: Parser, in src: Slice[u8]) -> Option[String] {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    return_vector[u8](inout p.work.bytes, sink bytes);
     advance(inout p);
     Option::Some(name)
 }
@@ -666,7 +681,7 @@ pub fn typed_signature(
         return Option::None;
     }
     let max_params = if integer || width != 0 {
-        wrapping_sub(MAX_COLUMNS, 1)
+        MAX_COLUMNS -% 1
     } else {
         MAX_BOOLEAN_PARAMETERS
     };
@@ -705,8 +720,7 @@ pub fn typed_signature(
                         && self::word_contract::take_type(inout p, in src, width, signed)
                         && take(inout p, @vesper/front::kinds::k_r_bracket())
                 } else if chunk {
-                    p.chunk_sequence_params = p.chunk_sequence_params
-                        | shl(1, wrapping_sub(p.params.len(), 1));
+                    p.chunk_sequence_params = p.chunk_sequence_params | shl(1, p.params.len() -% 1);
                     self::slice_word::chunk_element(inout p)
                 } else {
                     self::word_contract::take_type(inout p, in src, width, signed)
@@ -774,7 +788,7 @@ pub fn typed_signature(
             return Option::None;
         }
         p.rows = shl(1, bits);
-        p.domain = wrapping_sub(shl(1, p.rows), 1);
+        p.domain = shl(1, p.rows) -% 1;
     }
     Option::Some(name)
 }
@@ -794,10 +808,10 @@ pub struct Export {
 }
 
 fn has_logic(in p: Parser) -> bool {
-    p.logic.len() != 0
-        || p.collection_logic.len() != 0
-        || p.order_laws.len() != 0
-        || p.int_predicates.len() != 0
+    !p.logic.is_empty()
+        || !p.collection_logic.is_empty()
+        || !p.order_laws.is_empty()
+        || !p.int_predicates.is_empty()
 }
 
 fn parse_logic(
@@ -830,7 +844,7 @@ fn parse_logic(
                 Option::None => return false,
             };
             exports.push(Export {
-                name: name,
+                name,
                 definition: LogicExport::CollectionTableLogic,
                 integer_rows: self::linear_integer::empty(),
                 collection: table
@@ -857,7 +871,7 @@ fn parse_logic(
                     Option::None => return false,
                 };
                 exports.push(Export {
-                    name: name,
+                    name,
                     definition: LogicExport::IntegerConjunctionLogic(p.params.len()),
                     integer_rows: rows,
                     collection: self::boolean_set::empty_interpretation()
@@ -871,7 +885,7 @@ fn parse_logic(
         };
         if collect && visible {
             exports.push(Export {
-                name: name,
+                name,
                 definition: LogicExport::OrderedSequenceLogic(word),
                 integer_rows: self::linear_integer::empty(),
                 collection: self::boolean_set::empty_interpretation()
@@ -893,12 +907,12 @@ fn parse_logic(
     if !take(inout p, k_r_brace()) {
         return false;
     }
-    let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+    let symbol = p.declared.try_get(p.declared.len() -% 1).unwrap_or(0);
     p.ghost_names.push(symbol);
-    p.logic.push(Logic { symbol: symbol, arity: p.params.len(), table: table & p.domain });
+    p.logic.push(Logic { symbol, arity: p.params.len(), table: table & p.domain });
     if collect && visible {
         exports.push(Export {
-            name: name,
+            name,
             definition: LogicExport::FiniteBooleanLogic(p.params.len(), table & p.domain),
             integer_rows: self::linear_integer::empty(),
             collection: self::boolean_set::empty_interpretation()
@@ -947,7 +961,7 @@ fn parse_contract(
             }
         }
     }
-    if posts.len() == 0 || kind(in p) != k_l_brace() {
+    if posts.is_empty() || kind(in p) != k_l_brace() {
         return Option::None;
     }
     let end = w32(in p.tokens.start, p.pos);
@@ -973,32 +987,32 @@ fn parse_contract(
             return Option::None;
         }
         if k == k_l_brace() {
-            braces = wrapping_add(braces, 1);
+            braces = braces +% 1;
         }
         if k == k_r_brace() {
-            braces = wrapping_sub(braces, 1);
+            braces = braces -% 1;
         }
         advance(inout p);
     }
-    if loops.len() != 0 && !self::loop_contract::unshadowed(in p, in src, body_start, p.pos) {
+    if !loops.is_empty() && !self::loop_contract::unshadowed(in p, in src, body_start, p.pos) {
         return Option::None;
     }
     Option::Some(Contract {
-        loops: loops,
+        loops,
         mutable_params: p.mutable_params,
         unit_result: p.unit_result,
-        name: name,
+        name,
         name_start: p.signature_name_start,
         arity: p.params.len(),
         rows: p.rows,
-        pre: pre,
-        posts: posts,
-        requirements: requirements,
-        ghost: ghost,
-        body_start: body_start,
+        pre,
+        posts,
+        requirements,
+        ghost,
+        body_start,
         body_end: p.pos,
-        start: start,
-        end: end
+        start,
+        end
     })
 }
 
@@ -1011,7 +1025,7 @@ fn verify(
     inout failure: Option[Failure],
     inout receipts: Receipts
 ) -> u64 {
-    if contract.mutable_params != 0 || contract.unit_result || contract.loops.len() != 0 {
+    if contract.mutable_params != 0 || contract.unit_result || !contract.loops.is_empty() {
         return self::state_contract::check(
             in lowered,
             in contract.name.as_str(),
@@ -1099,7 +1113,7 @@ fn explain_guards(
     in contract: Contract,
     post: u64,
     budget: u64,
-    inout evidence: self::premise_core::Premises
+    inout evidence.{guards, enabled}: self::premise_core::Premises
 ) {
     if !evidence.enabled || contract.mutable_params != 0 {
         return;
@@ -1122,16 +1136,16 @@ fn explain_guards(
             continue;
         }
         for branch in 0..f.bc {
-            let block = lowered.program.block(wrapping_add(f.b0, branch));
+            let block = lowered.program.block(f.b0 +% branch);
             if block.term != @vesper/place-ir::Term::Branch || block.ic == 0 {
                 continue;
             }
             if remaining == 0 {
                 return;
             }
-            remaining = wrapping_sub(remaining, 1);
+            remaining = remaining -% 1;
             let condition = lowered.program.op(block.ta);
-            for j in block.i0..wrapping_add(block.i0, block.ic) {
+            for j in block.i0..(block.i0 +% block.ic) {
                 let inst = lowered.program.inst(j);
                 if widen_u64(inst.dest) != condition || inst.s0 >= inst.s1 {
                     continue;
@@ -1177,10 +1191,10 @@ fn explain_executable(
     in contract: Contract,
     post: u64,
     budget: u64,
-    inout evidence: self::premise_core::Premises
+    inout evidence.{clauses, enabled, guards}: self::premise_core::Premises
 ) {
     explain_guards(in lowered, in contract, post, budget, inout evidence);
-    if !evidence.enabled || contract.requirements.len() == 0 {
+    if !evidence.enabled || contract.requirements.is_empty() {
         return;
     }
     let mut bad: u64 = 0;
@@ -1270,10 +1284,10 @@ fn plain_function(
     let mut depth: u64 = 1;
     while depth != 0 && kind(in p) != k_eof() {
         if kind(in p) == k_l_brace() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         }
         if kind(in p) == k_r_brace() {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
         advance(inout p);
     }
@@ -1354,9 +1368,22 @@ fn check_file_components(
     inout receipts: Receipts,
     inout capture: Capture,
     inout evidence: self::premise_core::Premises,
-    inout batch: self::component_cache::Batch
+    inout batch
+        .{
+            available_output,
+            exports,
+            groups,
+            induction_query,
+            items,
+            mapping,
+            pending,
+            projection,
+            replay,
+            trust_policy.admitted,
+            trust_policy.denied,
+            trust_policy.pins
+        }: self::component_cache::Batch
 ) -> Report {
-    let mut exports = ChunkSeq::new[Export]();
     check_file_collect(
         in source,
         in name,
@@ -1368,13 +1395,11 @@ fn check_file_components(
         inout capture,
         inout evidence,
         false,
-        inout exports,
         inout batch
     )
 }
 
 pub fn checked_exports(in source: Str, budget: u64) -> Option[ChunkSeq[Export]] {
-    let mut exports = ChunkSeq::new[Export]();
     let mut output = ChunkSeq::new[u8]();
     let mut receipts = disabled();
     let mut capture = Capture::Disabled;
@@ -1391,11 +1416,10 @@ pub fn checked_exports(in source: Str, budget: u64) -> Option[ChunkSeq[Export]] 
         inout capture,
         inout evidence,
         true,
-        inout exports,
         inout batch
     );
     if outcome.status == VERIFIED {
-        Option::Some(exports)
+        Option::Some(batch.exports)
     } else {
         Option::None
     }
@@ -1412,8 +1436,21 @@ fn check_file_collect(
     inout capture: Capture,
     inout evidence: self::premise_core::Premises,
     collect: bool,
-    inout exports: ChunkSeq[Export],
-    inout batch: self::component_cache::Batch
+    inout batch
+        .{
+            available_output,
+            exports,
+            groups,
+            induction_query,
+            items,
+            mapping,
+            pending,
+            projection,
+            replay,
+            trust_policy.admitted,
+            trust_policy.denied,
+            trust_policy.pins
+        }: self::component_cache::Batch
 ) -> Report {
     let bytes = source.as_bytes();
     if find(in bytes, in "ghost".as_bytes()) != Option::None
@@ -1439,7 +1476,6 @@ fn check_file_collect(
                         inout capture,
                         inout evidence,
                         collect,
-                        inout exports,
                         inout batch
                     );
                 }
@@ -1465,7 +1501,6 @@ fn check_file_collect(
         inout capture,
         inout evidence,
         collect,
-        inout exports,
         inout batch
     )
 }
@@ -1479,12 +1514,17 @@ pub fn spec_parser(in src: Slice[u8], induction_query: bool) -> Option[Parser] {
         max_tokens(),
         max_diagnostics()
     );
-    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+    if tokens.rejected || tokens.limited || !d.code.is_empty() {
         return Option::None;
     }
     Option::Some(Parser {
-        induction_query: induction_query,
-        tokens: tokens,
+        work: work_vectors(),
+        edge_work: ChunkSeq::new[ChunkSeq[Edge]](),
+        step_work: ChunkSeq::new[ChunkSeq[Step]](),
+        operation_work: ChunkSeq::new[ChunkSeq[ScalarOperation]](),
+        target_work: ChunkSeq::new[ChunkSeq[ForwardTarget]](),
+        induction_query,
+        tokens,
         pos: 0,
         last_end: 0,
         signature_name_start: 0,
@@ -1539,8 +1579,21 @@ fn check_executable_file(
     inout capture: Capture,
     inout evidence: self::premise_core::Premises,
     collect: bool,
-    inout exports: ChunkSeq[Export],
-    inout batch: self::component_cache::Batch
+    inout batch
+        .{
+            available_output,
+            exports,
+            groups,
+            items,
+            mapping,
+            pending,
+            projection,
+            replay,
+            trust_policy.admitted,
+            trust_policy.denied,
+            trust_policy.pins,
+            induction_query
+        }: self::component_cache::Batch
 ) -> Report {
     let src = source.as_bytes();
     let mut p = match spec_parser(in src, batch.induction_query) {
@@ -2475,10 +2528,10 @@ fn check_executable_file(
                 };
                 let end = p.last_end;
                 if lemma.ghost.start != w32(in p.tokens.start, lemma.body_start) {
-                    return Report { status: INVALID, start: start, end: end };
+                    return Report { status: INVALID, start, end };
                 }
                 if lemma.pre == 0 {
-                    return Report { status: VACUOUS, start: start, end: end };
+                    return Report { status: VACUOUS, start, end };
                 }
                 let mut claim = p.domain;
                 for goal in lemma.posts {
@@ -2494,13 +2547,13 @@ fn check_executable_file(
                     claim
                 ) {
                     Option::Some(v) => v,
-                    Option::None => return Report { status: INVALID, start: start, end: end },
+                    Option::None => return Report { status: INVALID, start, end },
                 };
                 @vesper/coma::receipt_stream::bind_trusted_declaration(inout receipts, digest);
-                let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+                let symbol = p.declared.try_get(p.declared.len() -% 1).unwrap_or(0);
                 p.trusted_lemmas.push(TrustedLemma {
-                    precondition: Logic { symbol: symbol, arity: lemma.arity, table: lemma.pre },
-                    claim: claim
+                    precondition: Logic { symbol, arity: lemma.arity, table: lemma.pre },
+                    claim
                 });
                 p.ghost_names.push(symbol);
                 if all || same_name(in lemma.name.as_str(), in name) {
@@ -2599,11 +2652,7 @@ fn check_executable_file(
                                             inout evidence
                                         );
                                     }
-                                    return Report {
-                                        status: status,
-                                        start: goal.start,
-                                        end: goal.end
-                                    };
+                                    return Report { status, start: goal.start, end: goal.end };
                                 }
                                 self::premise_core::explain_against(
                                     in lemma.requirements,
@@ -2616,17 +2665,16 @@ fn check_executable_file(
                             Option::None => return unlocated(INVALID),
                         }
                     }
-                    let sym = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+                    let sym = p.declared.try_get(p.declared.len() -% 1).unwrap_or(0);
                     p.lemmas.push(Logic { symbol: sym, arity: lemma.arity, table: lemma.pre });
                     lemma.name
                 };
-                p.ghost_names
-                    .push(p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0));
+                p.ghost_names.push(p.declared.try_get(p.declared.len() -% 1).unwrap_or(0));
                 @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
                 if all || same_name(in lemma_name.as_str(), in name) {
                     proved = true;
                 }
-            } else if !parse_logic(inout p, in src, collect, inout exports) {
+            } else if !parse_logic(inout p, in src, collect, inout batch.exports) {
                 return unlocated(INVALID);
             }
             erase_span(inout erased, start, p.last_end);
@@ -2652,13 +2700,11 @@ fn check_executable_file(
             if !self::record_layout::cancel_declaration(inout p, in src) {
                 return unlocated(INVALID);
             }
-            cancel_decl = Option::Some(
-                self::record_layout::CancelDecl { start: start, end: p.last_end }
-            );
+            cancel_decl = Option::Some(self::record_layout::CancelDecl { start, end: p.last_end });
             continue;
         }
         if self::record_layout::has_contract(inout p, in src, in shapes, errdefer) {
-            let mut fn_name = ChunkSeq::new[u8]();
+            let mut fn_name = take_vector[u8](inout p.work.bytes);
             let result = self::record_contract::verify_with_receipts(
                 inout p,
                 in src,
@@ -2677,6 +2723,7 @@ fn check_executable_file(
                 Option::Some(v) => v,
                 Option::None => return unlocated(INVALID),
             };
+            return_vector[u8](inout p.work.bytes, sink fn_name);
             if all || same_name(in spelling.as_str(), in name) {
                 proved = true;
             }
@@ -2805,7 +2852,7 @@ fn check_executable_file(
     if !self::word_effects::projection_consumed(in scalar_projection) {
         return unlocated(INVALID);
     }
-    if bodies.len() == 0 {
+    if bodies.is_empty() {
         if pact.owners.len() > 0 {
             match String::from_utf8(in erased.as_slice()) {
                 Option::Some(v) => if !ordinary_module(in v.as_str()) {
@@ -2846,9 +2893,9 @@ fn check_executable_file(
                 continue;
             }
             let sym = token_sym(in p.tokens, j);
-            let mut k = wrapping_add(j, 1);
+            let mut k = j +% 1;
             while trivia_kind(p.tokens.kind.try_get(k).unwrap_or(k_eof())) {
-                k = wrapping_add(k, 1);
+                k = k +% 1;
             }
             if p.tokens.kind.try_get(k) != Option::Some(k_l_paren()) {
                 continue;
@@ -2878,7 +2925,7 @@ fn check_executable_file(
     self::component_cache::bind(inout batch, in erased);
     let mut required = ChunkSeq::new[self::transparent_call::Requirement]();
     for c in contracts {
-        let domain = wrapping_sub(shl(1, c.rows), 1);
+        let domain = shl(1, c.rows) -% 1;
         if (c.pre & domain) != domain {
             required.push(
                 self::transparent_call::Requirement {
@@ -2898,14 +2945,14 @@ fn check_executable_file(
             }
         }
     }
-    let found = selected.len() != 0 || proved || (all && has_logic(in p));
+    let found = !selected.is_empty() || proved || (all && has_logic(in p));
     if !found {
         return unlocated(INVALID);
     }
     if capture == Capture::CountGoals {
         if !proved && contracts.len() == 1 && selected.len() == 1 {
             if let Option::Some(contract) = contracts.try_get(0) {
-                if contract.posts.len() != 0 {
+                if !contract.posts.is_empty() {
                     capture = Capture::CountedBooleanGoals(contract.posts.len());
                 }
             }
@@ -2917,23 +2964,23 @@ fn check_executable_file(
         && all
         && has_logic(in p)
         && !proved
-        && selected.len() == 0
+        && selected.is_empty()
     {
         return unlocated(@vesper/coma::contract::DEFINITIONS_ONLY);
     }
     let mut checks = PendingPosts {
-        lowered: lowered,
-        contracts: contracts,
-        selected: selected,
-        marked: marked,
-        required: required,
+        lowered,
+        contracts,
+        selected,
+        marked,
+        required,
         function: 0,
         clause: 0,
         entered: false
     };
     // The CLI drives the same checked module one obligation at a time, so a
     // missed prepass resumes at the solver without reparsing or relowering.
-    if batch.replay.prepass_ms != 0 && !emit && !collect && checks.selected.len() != 0 {
+    if batch.replay.prepass_ms != 0 && !emit && !collect && !checks.selected.is_empty() {
         batch.pending = Option::Some(sink checks);
         return unlocated(UNKNOWN);
     }
@@ -2979,10 +3026,11 @@ pub copy enum PostStep {
 }
 
 pub fn next_post(
-    inout checks: PendingPosts,
+    inout checks
+        .{clause, entered, function, contracts, lowered, marked, required, selected}: PendingPosts,
     budget: u64,
     inout receipts: Receipts,
-    inout batch: self::component_cache::Batch
+    inout batch.{available_output, groups, items, mapping}: self::component_cache::Batch
 ) -> PostStep {
     while checks.function < checks.selected.len() {
         let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
@@ -3029,7 +3077,7 @@ pub fn next_post(
             },
         }
         checks.entered = false;
-        checks.function = wrapping_add(checks.function, 1);
+        checks.function = checks.function +% 1;
         checks.clause = 0;
     }
     PostStep::ChecksFinished(unlocated(VERIFIED))
@@ -3074,15 +3122,15 @@ pub fn replay_post_plan(
             let mut clause = checks.clause;
             match checked {
                 Option::None => {
-                    if c.loops.len() != 0 {
+                    if !c.loops.is_empty() {
                         return Option::None;
                     }
                 },
                 Option::Some(r) => {
-                    if c.loops.len() == 0 || clause == 0 || r.status != REFUTED {
+                    if c.loops.is_empty() || clause == 0 || r.status != REFUTED {
                         return Option::None;
                     }
-                    clause = wrapping_sub(clause, 1);
+                    clause = clause -% 1;
                 },
             }
             let p = c.posts.try_get(clause)?;
@@ -3100,7 +3148,7 @@ pub fn replay_post_plan(
 pub fn concrete_failure(
     in checks: PendingPosts,
     inout receipts: Receipts,
-    inout batch: self::component_cache::Batch
+    inout batch.{available_output, groups, items, mapping}: self::component_cache::Batch
 ) -> Report {
     let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
     if let Option::Some(c) = checks.contracts.try_get(i) {
@@ -3113,12 +3161,12 @@ pub fn concrete_failure(
 }
 
 pub fn solve_post(
-    inout checks: PendingPosts,
+    inout checks.{clause, contracts, function, lowered, selected}: PendingPosts,
     budget: u64,
     inout receipts: Receipts,
     inout capture: Capture,
-    inout evidence: self::premise_core::Premises,
-    inout batch: self::component_cache::Batch
+    inout evidence.{clauses, enabled, guards, vacuous}: self::premise_core::Premises,
+    inout batch.{available_output, groups, items, mapping, replay}: self::component_cache::Batch
 ) -> Report {
     let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
     if let Option::Some(c) = checks.contracts.try_get(i) {
@@ -3136,7 +3184,7 @@ pub fn solve_post(
             if report.status != VERIFIED {
                 self::component_cache::exchange(inout batch, c.name_start, false, inout receipts);
             }
-            checks.clause = wrapping_add(checks.clause, 1);
+            checks.clause = checks.clause +% 1;
             return report;
         }
     }
@@ -3150,8 +3198,8 @@ fn check_post(
     budget: u64,
     inout receipts: Receipts,
     inout capture: Capture,
-    inout evidence: self::premise_core::Premises,
-    inout deferred: self::replay::DeferredReplay
+    inout evidence.{clauses, enabled, guards, vacuous}: self::premise_core::Premises,
+    inout deferred.{plan, enabled, prepass_ms}: self::replay::DeferredReplay
 ) -> Report {
     let mut failure: Option[Failure] = Option::None;
     let before = receipts.audit_proofs;
@@ -3196,7 +3244,7 @@ fn check_post(
                 inout evidence
             );
         }
-        return Report { status: status, start: post.start, end: post.end };
+        return Report { status, start: post.start, end: post.end };
     }
     @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
     explain_executable(in lowered, in contract, post.table, budget, inout evidence);
@@ -3271,7 +3319,19 @@ pub fn file_report_with_batch(
     budget: u64,
     inout receipts: Receipts,
     inout capture: Capture,
-    inout batch: self::component_cache::Batch
+    inout batch
+        .{
+            available_output,
+            exports,
+            groups,
+            induction_query,
+            items,
+            mapping,
+            pending,
+            projection,
+            replay,
+            trust_policy
+        }: self::component_cache::Batch
 ) -> Report {
     batch.trust_policy.admitted.clear();
     batch.trust_policy.denied = Option::None;
@@ -3420,14 +3480,14 @@ pub fn ordinary_module(in source: Str) -> bool {
         hard_depth(),
         true
     );
-    if parsed.t.limited || parsed.d.code.len() != 0 {
+    if parsed.t.limited || !parsed.d.code.is_empty() {
         return false;
     }
     // The ordinary parser accepts a postcondition on its own. Route that
     // declaration through contract checking before lowering its body, just
     // as for a requires/ensures pair. An identifier named `ensures` does
     // not create a clause node.
-    let postcondition: u32 = wrapping_add(Event::NodeStartBase, NodeKind::EnsuresClause);
+    let postcondition: u32 = Event::NodeStartBase +% NodeKind::EnsuresClause;
     for event in parsed.ev {
         if event == postcondition {
             return false;
@@ -3517,9 +3577,9 @@ fn contract_syntax(in bytes: Slice[u8], source_helpers: bool, full_verification:
                 || tokens.kind.try_get(earlier) == Option::Some(k_semi());
             let attribute = item_start && token_spells(in tokens, previous, in bytes, in "@");
             if attribute && token_spells(in tokens, i, in bytes, in PROOF_ATTRIBUTE) {
-                let mut item = wrapping_add(i, 1);
+                let mut item = i +% 1;
                 while trivia_kind(tokens.kind.try_get(item).unwrap_or(k_eof())) {
-                    item = wrapping_add(item, 1);
+                    item = item +% 1;
                 }
                 if !source_helpers || tokens.kind.try_get(item) != Option::Some(k_fn()) {
                     return true;

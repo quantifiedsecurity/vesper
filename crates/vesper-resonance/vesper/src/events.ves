@@ -30,25 +30,25 @@ fn byte(in b: Slice[u8], i: u64) -> u32 eff [Fail[RuntimeError]] {
 }
 
 fn le16(in b: Slice[u8], i: u64) -> u16 eff [Fail[RuntimeError]] {
-    wrapping_u16(byte(in b, i) | wrapping_shl_u32(byte(in b, wrapping_add(i, 1)), 8))
+    wrapping_u16(byte(in b, i) | wrapping_shl_u32(byte(in b, i +% 1), 8))
 }
 
 fn le32(in b: Slice[u8], i: u64) -> u32 eff [Fail[RuntimeError]] {
     byte(in b, i)
-        | wrapping_shl_u32(byte(in b, wrapping_add(i, 1)), 8)
-        | wrapping_shl_u32(byte(in b, wrapping_add(i, 2)), 16)
-        | wrapping_shl_u32(byte(in b, wrapping_add(i, 3)), 24)
+        | wrapping_shl_u32(byte(in b, i +% 1), 8)
+        | wrapping_shl_u32(byte(in b, i +% 2), 16)
+        | wrapping_shl_u32(byte(in b, i +% 3), 24)
 }
 
 fn put32(inout b: Slice[u8], i: u64, v: u32) eff [Fail[RuntimeError]] {
     b.set(i, wrapping_u8(v));
-    b.set(wrapping_add(i, 1), wrapping_u8(wrapping_shr_u32(v, 8)));
-    b.set(wrapping_add(i, 2), wrapping_u8(wrapping_shr_u32(v, 16)));
-    b.set(wrapping_add(i, 3), wrapping_u8(wrapping_shr_u32(v, 24)));
+    b.set(i +% 1, wrapping_u8(wrapping_shr_u32(v, 8)));
+    b.set(i +% 2, wrapping_u8(wrapping_shr_u32(v, 16)));
+    b.set(i +% 3, wrapping_u8(wrapping_shr_u32(v, 24)));
 }
 
 // `RtParamEvent::encode` into the first EVENT_BYTES bytes of `out`.
-pub fn e_encode(in w: Wire, inout r#out: Slice[u8]) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+pub fn e_encode(in w: Wire, inout r#out: Slice[u8]) eff [Fail[RuntimeError]] {
     let head = widen_u32(w.sample_offset) | wrapping_shl_u32(widen_u32(w.node_id), NODE_ID_SHIFT);
     put32(inout r#out, At::SampleOffset, head);
     put32(inout r#out, At::ParamId, w.param_id);
@@ -57,29 +57,23 @@ pub fn e_encode(in w: Wire, inout r#out: Slice[u8]) eff [Fail[RuntimeError], Fai
 }
 
 // `RtParamEvent::decode` of the EVENT_BYTES bytes at `at`.
-pub fn e_decode(
-    in b: Slice[u8],
-    at: u64
-) -> Wire eff [Fail[RuntimeError], Fail[ArithOverflow], Fail[EventFault]] {
-    let target = le32(in b, wrapping_add(at, At::Target));
+pub fn e_decode(in b: Slice[u8], at: u64) -> Wire eff [Fail[RuntimeError], Fail[EventFault]] {
+    let target = le32(in b, at +% At::Target);
     if !finite_bits(target) {
         Fail::raise(EventFault::NonFiniteTarget);
     }
     Wire {
-        sample_offset: le16(in b, wrapping_add(at, At::SampleOffset)),
-        node_id: le16(in b, wrapping_add(at, At::NodeId)),
-        param_id: le32(in b, wrapping_add(at, At::ParamId)),
-        target: target,
-        ramp_samples: le32(in b, wrapping_add(at, At::RampSamples))
+        sample_offset: le16(in b, at +% At::SampleOffset),
+        node_id: le16(in b, at +% At::NodeId),
+        param_id: le32(in b, at +% At::ParamId),
+        target,
+        ramp_samples: le32(in b, at +% At::RampSamples)
     }
 }
 
 // The length checks of `decode_events`: the number of frames in `len`
 // bytes, at most `budget`.
-pub fn e_frames(
-    len: u64,
-    budget: u64
-) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow], Fail[EventFault]] {
+pub fn e_frames(len: u64, budget: u64) -> u64 eff [Fail[EventFault]] {
     let rem = len & EVENT_BYTES_MASK;
     if rem != 0 {
         Fail::raise(EventFault::TrailingBytes(rem));
@@ -121,9 +115,9 @@ pub fn e_ramp_set(inout r: Ramp, target: u32, samples: u32) {
 }
 
 // `ParamRamp::next_value`.
-pub fn e_ramp_next(inout r: Ramp) -> u32 eff [Fail[ArithOverflow]] {
+pub fn e_ramp_next(inout r: Ramp) -> u32 {
     if r.remaining > 0 {
-        r.remaining = wrapping_sub(r.remaining, 1);
+        r.remaining = r.remaining -% 1;
         if r.remaining == 0 {
             r.current = r.target;
         } else {
@@ -142,7 +136,7 @@ pub fn e_tile_set(
     lane: u64,
     value: u32,
     samples: u32
-) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+) eff [Fail[RuntimeError]] {
     target.set(lane, value);
     if samples == 0 {
         current.set(lane, value);
@@ -162,10 +156,10 @@ pub fn e_tile_advance(
     in step: Slice[u32],
     inout remaining: Slice[u32],
     lane: u64
-) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+) -> u32 eff [Fail[RuntimeError]] {
     let rem = remaining[lane];
     if rem > 0 {
-        let next = wrapping_sub(rem, 1);
+        let next = rem -% 1;
         remaining.set(lane, next);
         if next == 0 {
             current.set(lane, target[lane]);
@@ -183,7 +177,7 @@ pub fn e_tile_next(
     in target: Slice[u32],
     in step: Slice[u32],
     inout remaining: Slice[u32]
-) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+) eff [Fail[RuntimeError]] {
     for lane in 0..current.len() {
         e_tile_advance(inout current, in target, in step, inout remaining, lane);
     }

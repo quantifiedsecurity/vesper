@@ -1,13 +1,14 @@
 // Conservative §19.7 checks over the source AST and unoptimized Place IR.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, ParamNode, StmtNode, expr_at,
-    list_at, list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL,
-    EX_NAME, EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT, PAT_CONSTRUCTOR
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, FnNode, ParamNode, StmtNode,
+    expr_at, list_at, list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF,
+    EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT, PAT_CONSTRUCTOR
 };
-use @vesper/check-data::names::{STRUCT_BASE, sequence_empty_name};
+use @vesper/check-data::names::{CHECKED_INDEX_MUT, STRUCT_BASE, sequence_empty_name};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/check-lower-input::lint_input::{lint_offset};
 use @vesper/check-lower-input::lint_surface::{
     ITEM_FUNCTION, item_node, lint_effect_node, lint_effects_node
 };
@@ -172,16 +173,10 @@ fn add_finding(
     end: u64,
     variant: u8
 ) {
-    r#out.push(IdiomFinding {
-        code: code,
-        function_index: fi,
-        start: start,
-        end: end,
-        variant: variant
-    });
+    r#out.push(IdiomFinding { code, function_index: fi, start, end, variant });
 }
 
-fn instruction(in world: L, in definitions: ChunkSeq[u64], value: u64) -> Option[InstRow] {
+fn instruction(in world: L, in definitions: Slice[u64], value: u64) -> Option[InstRow] {
     let at = definitions.try_get(value).unwrap_or(NO_INDEX);
     if at == NO_INDEX {
         Option::None
@@ -191,7 +186,7 @@ fn instruction(in world: L, in definitions: ChunkSeq[u64], value: u64) -> Option
 }
 
 fn operand(in world: L, inst: InstRow, offset: u64) -> u64 {
-    world.program.op(wrapping_add(inst.a, offset))
+    world.program.op(inst.a +% offset)
 }
 
 fn symbol_is(in world: L, symbol: u64, in text: Str) -> bool {
@@ -262,8 +257,8 @@ fn integer_constant(in world: L, inst: InstRow) -> bool {
 
 fn constant_nan(in world: L, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
     if inst.op == Op::Const && operand(in world, inst, 0) == Lit::Float {
-        return from_bits_f64(operand(in world, inst, LITERAL_LOW))
-            != from_bits_f64(operand(in world, inst, LITERAL_LOW));
+        let f = from_bits_f64(operand(in world, inst, LITERAL_LOW));
+        return f != f;
     }
     if inst.op != Op::Unary {
         return false;
@@ -273,7 +268,7 @@ fn constant_nan(in world: L, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
     if !bits32 && !symbol_is(in world, op, in "from_bits_f64") {
         return false;
     }
-    let value = instruction(in world, in defs, operand(in world, inst, UNARY_VALUE));
+    let value = instruction(in world, in defs.as_slice(), operand(in world, inst, UNARY_VALUE));
     match value {
         Option::Some(bits) => {
             if !integer_constant(in world, bits) {
@@ -350,10 +345,10 @@ fn inverted_clamp(
         return false;
     }
     let outer = from_bits_f64(operand(in world, bound, LITERAL_LOW));
-    for side in BINARY_LEFT..wrapping_add(BINARY_RIGHT, 1) {
+    for side in BINARY_LEFT..(BINARY_RIGHT +% 1) {
         if let Option::Some(other) = instruction(
             in world,
-            in defs,
+            in defs.as_slice(),
             operand(in world, nested, side)
         ) {
             if other.op != Op::Const || operand(in world, other, 0) != Lit::Float {
@@ -433,11 +428,19 @@ fn scan_binary(
     in source: Slice[u8],
     inout r#out: ChunkSeq[IdiomFinding]
 ) {
-    let left = match instruction(in world, in defs, operand(in world, inst, BINARY_LEFT)) {
+    let left = match instruction(
+        in world,
+        in defs.as_slice(),
+        operand(in world, inst, BINARY_LEFT)
+    ) {
         Option::Some(v) => v,
         Option::None => return,
     };
-    let right = match instruction(in world, in defs, operand(in world, inst, BINARY_RIGHT)) {
+    let right = match instruction(
+        in world,
+        in defs.as_slice(),
+        operand(in world, inst, BINARY_RIGHT)
+    ) {
         Option::Some(v) => v,
         Option::None => return,
     };
@@ -469,7 +472,7 @@ fn scan_binary(
     }
     if same_scalar(in world, left, right)
         && (left.op != Op::Const
-            || source.len() == 0
+            || source.is_empty()
             || same_constant_tokens(in tokens, in source, left, right))
         && (comparison
             || symbol_is(in world, op, in "-")
@@ -508,9 +511,9 @@ fn token_at(in tokens: Tokens, start: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = tokens.start.len();
     while lo < hi {
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if tokens_start(in tokens, mid) < start {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -524,6 +527,23 @@ fn trivia(k: u8) -> bool {
 
 fn token_kind(in tokens: Tokens, at: u64) -> u8 {
     tokens.kind.try_get(at).unwrap_or(0)
+}
+
+// Read the next token in a fixed replacement pattern. A comment blocks
+// the edit, and the final token must still end at the checked span.
+pub fn pattern_token(in tokens: Tokens, inout at: u64, end: u64) -> Option[u64] {
+    while at < tokens.start.len() && tokens_start(in tokens, at) < end {
+        let index = at;
+        let kind = token_kind(in tokens, index);
+        at = at +% 1;
+        if kind == k_comment() || kind == k_block_comment() {
+            return Option::None;
+        }
+        if kind != k_whitespace() {
+            return Option::Some(index);
+        }
+    }
+    Option::None
 }
 
 // The caller has proved the integer operation is an identity. Require the
@@ -540,22 +560,9 @@ pub fn binary_local_replacement(
     }
     let first = token_at(in tokens, finding.start);
     let mut at = first;
-    let mut significant = ChunkSeq::new[u64]();
-    let binary_tokens: u64 = 3;
-    while at < tokens.start.len() && tokens_start(in tokens, at) < finding.end {
-        let k = token_kind(in tokens, at);
-        if k == k_comment() || k == k_block_comment() {
-            return Option::None;
-        }
-        if k != k_whitespace() {
-            significant.push(at);
-            if significant.len() > binary_tokens {
-                return Option::None;
-            }
-        }
-        at = wrapping_add(at, 1);
-    }
-    let last = significant.try_get(wrapping_sub(binary_tokens, 1))?;
+    let _ = pattern_token(in tokens, inout at, finding.end)?;
+    let _ = pattern_token(in tokens, inout at, finding.end)?;
+    let last = pattern_token(in tokens, inout at, finding.end)?;
     if tokens_start(in tokens, first) != finding.start
         || token_end(in tokens, last) != finding.end
     {
@@ -595,38 +602,20 @@ pub fn nested_mask_replacement(
     if tokens_start(in tokens, at) != finding.start {
         return Option::None;
     }
-    let mut significant = ChunkSeq::new[u64]();
-    let ungrouped_tokens: u64 = 5;
-    let grouped_tokens = wrapping_add(ungrouped_tokens, 1);
-    while at < tokens.start.len() && tokens_start(in tokens, at) < finding.end {
-        let k = token_kind(in tokens, at);
-        if k == k_comment() || k == k_block_comment() {
-            return Option::None;
-        }
-        if k != k_whitespace() {
-            significant.push(at);
-            if significant.len() > grouped_tokens {
-                return Option::None;
-            }
-        }
-        at = wrapping_add(at, 1);
-    }
-    let grouped = significant.len() == grouped_tokens;
-    if !grouped && significant.len() != ungrouped_tokens {
-        return Option::None;
-    }
-    let inner_mask_token: u64 = 2;
-    let inner_amp_token: u64 = 1;
-    let close_token: u64 = 3;
-    let outer_mask_token = wrapping_sub(significant.len(), 1);
-    let outer_amp_token = wrapping_sub(outer_mask_token, 1);
-    let first = significant.try_get(0)?;
-    let inner = significant.try_get(inner_mask_token)?;
-    let outer = significant.try_get(outer_mask_token)?;
+    let first = pattern_token(in tokens, inout at, finding.end)?;
+    let inner_amp = pattern_token(in tokens, inout at, finding.end)?;
+    let inner = pattern_token(in tokens, inout at, finding.end)?;
+    let next = pattern_token(in tokens, inout at, finding.end)?;
+    let grouped = token_kind(in tokens, next) == k_r_paren();
+    let outer_amp = if grouped {
+        pattern_token(in tokens, inout at, finding.end)?
+    } else {
+        next
+    };
+    let outer = pattern_token(in tokens, inout at, finding.end)?;
     if token_kind(in tokens, first) != k_lower()
-        || token_kind(in tokens, significant.try_get(inner_amp_token)?) != k_amp()
-        || token_kind(in tokens, significant.try_get(outer_amp_token)?) != k_amp()
-        || (grouped && token_kind(in tokens, significant.try_get(close_token)?) != k_r_paren())
+        || token_kind(in tokens, inner_amp) != k_amp()
+        || token_kind(in tokens, outer_amp) != k_amp()
         || token_end(in tokens, outer) != finding.end
     {
         return Option::None;
@@ -659,9 +648,9 @@ fn bare_boundary(in tokens: Tokens, left: ExprNode, right: ExprNode) -> bool {
             return false;
         }
         if !trivia(k) {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     count == 1
 }
@@ -707,21 +696,13 @@ fn has_duplicate_literal_arms(in ast: Ast, arm_list: u32) -> bool {
     let arms = list_len(in ast, arm_list) / PAIR_WORDS;
     let mut checks: u64 = 0;
     for i in 1..arms {
-        let current = list_at(
-            in ast,
-            arm_list,
-            wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)
-        );
+        let current = list_at(in ast, arm_list, (i *% PAIR_WORDS) +% PAIR_VALUE);
         for j in 0..i {
             if checks == MAX_DUPLICATE_ARM_CHECKS {
                 return false;
             }
-            checks = wrapping_add(checks, 1);
-            let prior = list_at(
-                in ast,
-                arm_list,
-                wrapping_add(wrapping_mul(j, PAIR_WORDS), PAIR_VALUE)
-            );
+            checks = checks +% 1;
+            let prior = list_at(in ast, arm_list, (j *% PAIR_WORDS) +% PAIR_VALUE);
             if same_pure_literal(in ast, current, prior) {
                 return true;
             }
@@ -792,12 +773,12 @@ fn is_zero_literal(in ast: Ast, id: u32) -> bool {
     (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT) && !lit.neg && lit.hi == 0 && lit.bits == 0
 }
 
-fn is_standard_len_span(in len_spans: ChunkSeq[u64], start: u64, end: u64) -> bool {
+fn is_standard_len_span(in len_spans: Slice[u64], start: u64, end: u64) -> bool {
     let n = len_spans.len() / SPAN_PAIR_WORDS;
     for i in 0..n {
-        let base = wrapping_mul(i, SPAN_PAIR_WORDS);
+        let base = i *% SPAN_PAIR_WORDS;
         if len_spans.try_get(base).unwrap_or(NO_INDEX) == start
-            && len_spans.try_get(wrapping_add(base, 1)).unwrap_or(NO_INDEX) == end
+            && len_spans.try_get(base +% 1).unwrap_or(NO_INDEX) == end
         {
             return true;
         }
@@ -805,18 +786,62 @@ fn is_standard_len_span(in len_spans: ChunkSeq[u64], start: u64, end: u64) -> bo
     false
 }
 
-fn body_indexes_len_var(in ast: Ast, body_id: u32, var_sym: u32, recv_id: u32) -> bool {
-    let var_name = lint_name_bytes(in ast, var_sym);
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    stack.push(body_id);
-    loop {
-        let id = match stack.pop() {
-            Option::Some(id) => id,
-            Option::None => break,
-        };
-        if id == none() {
-            continue;
+// Reuse a depth-first frontier between functions. Unique walks mark shared
+// AST nodes once for a pass. A subtree search instead revisits each root
+// and drops any pending siblings left by an earlier successful search.
+pub struct ExprWalk {
+    pending: ChunkSeq[u32],
+    visited: ChunkSeq[bool],
+    unique: bool,
+}
+
+pub fn expression_walk(in ast: Ast, unique: bool) -> ExprWalk {
+    let mut visited = ChunkSeq::new[bool]();
+    if unique {
+        visited.resize(ast.exprs.len(), false);
+    }
+    ExprWalk { pending: ChunkSeq::new[u32](), visited, unique }
+}
+
+impl ExprWalk {
+    pub fn start(inout self.{pending}, root: u32) {
+        self.pending.clear();
+        self.pending.push(root);
+    }
+
+    pub fn take_node(inout self) -> Option[u32] {
+        while let Option::Some(id) = self.pending.pop() {
+            if id == none() {
+                continue;
+            }
+            if self.unique {
+                if self.visited.try_get(widen_u64(id)).unwrap_or(true) {
+                    continue;
+                }
+                let _ = self.visited.try_set(widen_u64(id), true);
+            }
+            return Option::Some(id);
         }
+        Option::None
+    }
+
+    pub fn next(inout self, in ast: Ast) -> Option[u32] {
+        let id = self.take_node()?;
+        push_children(in ast, expr_at(in ast, id), inout self.pending);
+        Option::Some(id)
+    }
+}
+
+fn body_indexes_len_var(
+    in ast: Ast,
+    body_id: u32,
+    var_sym: u32,
+    recv_id: u32,
+    inout search: ExprWalk
+) -> bool {
+    let var_name = lint_name_bytes(in ast, var_sym);
+    search.start(body_id);
+    while let Option::Some(id) = search.next(in ast) {
         let e = expr_at(in ast, id);
         if e.kind == EX_INDEX {
             let idx = expr_at(in ast, e.b);
@@ -849,22 +874,13 @@ fn body_indexes_len_var(in ast: Ast, body_id: u32, var_sym: u32, recv_id: u32) -
                 }
             }
         }
-        push_children(in ast, e, inout stack);
     }
     false
 }
 
-fn has_isa_supported(in ast: Ast, root: u32) -> bool {
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    stack.push(root);
-    loop {
-        let id = match stack.pop() {
-            Option::Some(v) => v,
-            Option::None => break,
-        };
-        if id == none() {
-            continue;
-        }
+fn has_isa_supported(in ast: Ast, root: u32, inout search: ExprWalk) -> bool {
+    search.start(root);
+    while let Option::Some(id) = search.next(in ast) {
         let node = expr_at(in ast, id);
         if node.kind == EX_NAME {
             let name = lint_name_bytes(in ast, node.a);
@@ -872,7 +888,6 @@ fn has_isa_supported(in ast: Ast, root: u32) -> bool {
                 return true;
             }
         }
-        push_children(in ast, node, inout stack);
     }
     false
 }
@@ -912,20 +927,20 @@ pub fn natural_bound(in ast: Ast, id: u32, depth: u64) -> Option[u64] {
     if e.kind != EX_BINARY {
         return Option::None;
     }
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     let a = natural_bound(in ast, e.b, child)?;
     let b = natural_bound(in ast, e.c, child)?;
     if a > SMALLEST_SIGNED_MAX || b > SMALLEST_SIGNED_MAX {
         return Option::None;
     }
     let total = if ast_symbol_is(in ast, e.a, in "+") || ast_symbol_is(in ast, e.a, in "+%") {
-        wrapping_add(a, b)
+        a +% b
     } else if a >= b
         && (ast_symbol_is(in ast, e.a, in "-") || ast_symbol_is(in ast, e.a, in "-%"))
     {
-        wrapping_sub(a, b)
+        a -% b
     } else if ast_symbol_is(in ast, e.a, in "*") || ast_symbol_is(in ast, e.a, in "*%") {
-        wrapping_mul(a, b)
+        a *% b
     } else {
         return Option::None;
     };
@@ -941,14 +956,14 @@ fn diverges(in ast: Ast, id: u32, depth: u64) -> bool {
         return false;
     }
     let e = expr_at(in ast, id);
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     if e.kind == EX_BLOCK {
         if e.b != none() {
             return diverges(in ast, e.b, child);
         }
         let n = list_len(in ast, e.a);
         if n != 0 {
-            let last = list_at(in ast, e.a, wrapping_sub(n, 1));
+            let last = list_at(in ast, e.a, n -% 1);
             if let Option::Some(stmt) = ast.stmts.get(idx_from_raw[StmtNode](last)) {
                 return stmt.kind == EXPRESSION_STATEMENT && diverges(in ast, stmt.value, child);
             }
@@ -968,6 +983,7 @@ fn scan_surface(
     in len_spans: ChunkSeq[u64],
     e: ExprNode,
     fi: u64,
+    inout search: ExprWalk,
     inout r#out: ChunkSeq[IdiomFinding]
 ) {
     if e.kind == EX_IF && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if() {
@@ -1002,8 +1018,8 @@ fn scan_surface(
                             && inner.c == none()
                             && token_kind(in tokens, token_at(in tokens, widen_u64(inner.start)))
                                 == k_if()
-                            && !has_isa_supported(in ast, inner.a)
-                            && !has_isa_supported(in ast, e.a)
+                            && !has_isa_supported(in ast, inner.a, inout search)
+                            && !has_isa_supported(in ast, e.a, inout search)
                         {
                             add_finding(
                                 inout r#out,
@@ -1075,10 +1091,16 @@ fn scan_surface(
             let hi = expr_at(in ast, iter.b);
             if hi.kind == EX_CALL
                 && list_len(in ast, hi.c) == 0
-                && is_standard_len_span(in len_spans, widen_u64(hi.start), widen_u64(hi.end))
+                && is_standard_len_span(
+                    in len_spans.as_slice(),
+                    widen_u64(hi.start),
+                    widen_u64(hi.end)
+                )
             {
                 let callee = expr_at(in ast, hi.a);
-                if callee.kind == EX_FIELD && body_indexes_len_var(in ast, e.c, pat.a, callee.a) {
+                if callee.kind == EX_FIELD
+                    && body_indexes_len_var(in ast, e.c, pat.a, callee.a, inout search)
+                {
                     add_finding(
                         inout r#out,
                         EMPTY_BOUNDS,
@@ -1116,7 +1138,7 @@ fn scan_surface(
         while tokens_start(in tokens, at) < widen_u64(hi.start)
             && trivia(token_kind(in tokens, at))
         {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
         let k = token_kind(in tokens, at);
         if k != k_dot_dot() && k != k_dot_dot_eq() {
@@ -1139,14 +1161,14 @@ fn scan_surface(
         while tokens_start(in tokens, at) < widen_u64(rhs.start)
             && trivia(token_kind(in tokens, at))
         {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
-        let next = wrapping_add(at, 1);
-        let after = wrapping_add(at, ASSIGN_AFTER_TYPO);
+        let next = at +% 1;
+        let after = at +% ASSIGN_AFTER_TYPO;
         if at > 0
             && after < tokens.start.len()
             && token_kind(in tokens, at) == k_eq()
-            && trivia(token_kind(in tokens, wrapping_sub(at, 1)))
+            && trivia(token_kind(in tokens, at -% 1))
             && token_end(in tokens, at) == tokens_start(in tokens, next)
             && (token_kind(in tokens, next) == k_minus() || token_kind(in tokens, next) == k_bang())
             && trivia(token_kind(in tokens, after))
@@ -1230,7 +1252,7 @@ fn ast_symbol_is(in ast: Ast, sym: u32, in text: Str) -> bool {
 
 fn push_pairs(in ast: Ast, list: u32, inout stack: ChunkSeq[u32]) {
     for i in 0..list_len(in ast, list) / PAIR_WORDS {
-        stack.push(list_at(in ast, list, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)));
+        stack.push(list_at(in ast, list, (i *% PAIR_WORDS) +% PAIR_VALUE));
     }
 }
 
@@ -1320,7 +1342,7 @@ fn same_scalar_tree(in ast: Ast, in world: LintWorld, x: u32, y: u32, depth: u64
     }
     let ty = world.l.ctx.world.expr_type(widen_u64(a.start), widen_u64(a.end));
     let node = world.l.ctx.types.node(ty);
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     ty != none()
         && (exact_integer(in world.l, ty)
             || (node.kind == TyKind::Named && node.name == world.l.ctx.world.k.bool_))
@@ -1329,7 +1351,7 @@ fn same_scalar_tree(in ast: Ast, in world: LintWorld, x: u32, y: u32, depth: u64
 }
 
 fn unbound_arm(in ast: Ast, arms: u32, i: u64) -> u32 {
-    let at = wrapping_mul(i, PAIR_WORDS);
+    let at = i *% PAIR_WORDS;
     let p = @vesper/ast::pat_at(in ast, list_at(in ast, arms, at));
     if p.kind == PAT_BIND
         || p.kind == PAT_TUPLE
@@ -1337,7 +1359,7 @@ fn unbound_arm(in ast: Ast, arms: u32, i: u64) -> u32 {
     {
         return none();
     }
-    unwrap_trivial_block(in ast, list_at(in ast, arms, wrapping_add(at, PAIR_VALUE)))
+    unwrap_trivial_block(in ast, list_at(in ast, arms, at +% PAIR_VALUE))
 }
 
 const PAT_TUPLE: u8 = 4;
@@ -1465,7 +1487,7 @@ fn checked_same_place(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
                 if checks >= MAX_DUPLICATE_ARM_CHECKS {
                     return false;
                 }
-                checks = wrapping_add(checks, 1);
+                checks = checks +% 1;
                 if same_scalar_tree(in ast, in world, x, unbound_arm(in ast, e.b, j), 0) {
                     return true;
                 }
@@ -1486,28 +1508,26 @@ pub fn syntax_idiom_findings(
     source_len: u64
 ) -> ChunkSeq[IdiomFinding] {
     let mut found = ChunkSeq::new[IdiomFinding]();
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(ast.exprs.len(), false);
     let len_spans = ChunkSeq::new[u64]();
-    let mut stack = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in ast, true);
+    let mut search = expression_walk(in ast, false);
     for fi in 0..ast.fns.len() {
         let f = lint_fn_node(in ast, wrapping_u32(fi));
-        stack.push(f.body);
-        loop {
-            let id = match stack.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            let at = widen_u64(id);
-            if visited.try_get(at).unwrap_or(true) {
-                continue;
-            }
-            let _ = visited.try_set(at, true);
+        walk.start(f.body);
+        while let Option::Some(id) = walk.next(in ast) {
             let e = expr_at(in ast, id);
             if e.start < e.end && widen_u64(e.end) <= source_len {
-                scan_surface(in ast, false, in tokens, in len_spans, e, fi, inout found);
+                scan_surface(
+                    in ast,
+                    false,
+                    in tokens,
+                    in len_spans,
+                    e,
+                    fi,
+                    inout search,
+                    inout found
+                );
             }
-            push_children(in ast, e, inout stack);
         }
     }
     found
@@ -1522,8 +1542,8 @@ fn copied_base(in ast: Ast, e: ExprNode) -> u32 {
     }
     let mut base = none();
     for i in 0..n {
-        let at = wrapping_mul(i, PAIR_WORDS);
-        let field = expr_at(in ast, list_at(in ast, e.b, wrapping_add(at, PAIR_VALUE)));
+        let at = i *% PAIR_WORDS;
+        let field = expr_at(in ast, list_at(in ast, e.b, at +% PAIR_VALUE));
         if field.kind != EX_FIELD {
             return none();
         }
@@ -1564,24 +1584,30 @@ fn full_copy(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
 // A lifted closure or handler has a fresh symbol, but its body retains
 // its authored source span. Index once per source body rather than
 // rescanning every lifted instruction in each enclosing function.
-pub fn lifted_bodies(in world: LintWorld, body: ExprNode) -> ChunkSeq[bool] {
-    let mut lifted = ChunkSeq::new[bool]();
-    for i in 0..world.l.ast.fns.len() {
-        let f = world.l.ast.function(i);
-        if f.has_body && world.l.ctx.names.has_prefix(f.name, in "$".as_bytes()) {
-            let source = world.l.ast.ex(f.body);
-            if source.s0 >= widen_u64(body.start)
-                && source.s1 <= widen_u64(body.end)
-                && source.s0 < source.s1
-            {
-                if lifted.len() == 0 {
-                    lifted.resize(world.l.ctx.names.len(), false);
-                }
-                let _ = lifted.try_set(widen_u64(f.name), true);
-            }
+pub fn body_rows(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    let primary = world.rows.try_get(widen_u64(name)).unwrap_or(NO_INDEX);
+    if primary != NO_INDEX {
+        rows.push(primary);
+    }
+    for i in world.lifted.as_slice() {
+        if i == primary {
+            continue;
+        }
+        let f = world.l.ast.function(world.l.ast.fn_index(world.l.program.function(i).name));
+        let source = world.l.ast.ex(f.body);
+        let start = lint_offset(source.s0, world.modules);
+        let end = lint_offset(source.s1, world.modules);
+        if start >= widen_u64(body.start) && end <= widen_u64(body.end) && start < end {
+            rows.push(i);
         }
     }
-    lifted
+    rows
+}
+
+struct BodyIndex {
+    defs: ChunkSeq[u64],
+    len_spans: ChunkSeq[u64]
 }
 
 pub fn idiom_findings(
@@ -1593,13 +1619,16 @@ pub fn idiom_findings(
     in facts: LintFacts
 ) -> ChunkSeq[IdiomFinding] {
     let mut r#out: ChunkSeq[IdiomFinding] = ChunkSeq::new[IdiomFinding]();
+    let mut walk = expression_walk(in ast, false);
+    let mut search = expression_walk(in ast, false);
+    let mut index = BodyIndex { defs: ChunkSeq::new[u64](), len_spans: ChunkSeq::new[u64]() };
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() {
             continue;
         }
         let start = facts.name_starts.try_get(fi).unwrap_or(0);
-        let end = wrapping_add(start, facts.name_lens.try_get(fi).unwrap_or(0));
+        let end = start +% facts.name_lens.try_get(fi).unwrap_or(0);
         let sym = world.l.ctx.names.lookup(in facts.blob[start..end]);
         let body = expr_at(in ast, f.body);
         let det_float = has_effect(in ast, f.effects, in DET_FLOAT);
@@ -1613,38 +1642,35 @@ pub fn idiom_findings(
                 VARIANT_ALLOC
             );
         }
-        let mut len_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let lifted = lifted_bodies(in world, body);
-        for iri in 0..world.l.program.fn_count() {
+        index.len_spans.clear();
+        let rows = body_rows(in world, sym, body);
+        for iri in rows.as_slice() {
             let row = world.l.program.function(iri);
-            if row.name != sym && !lifted.try_get(widen_u64(row.name)).unwrap_or(false) {
-                continue;
-            }
-            let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            index.defs.clear();
             for b in 0..row.bc {
-                let block = world.l.program.block(wrapping_add(row.b0, b));
+                let block = world.l.program.block(row.b0 +% b);
                 for j in 0..block.ic {
-                    let idx = wrapping_add(block.i0, j);
+                    let idx = block.i0 +% j;
                     let inst = world.l.program.inst(idx);
                     let id = widen_u64(inst.dest);
-                    if id >= defs.len() {
-                        defs.resize(wrapping_add(id, 1), NO_INDEX);
+                    if id >= index.defs.len() {
+                        index.defs.resize(id +% 1, NO_INDEX);
                     }
-                    let _ = defs.try_set(id, idx);
+                    let _ = index.defs.try_set(id, idx);
                     if inst.s0 < inst.s1
                         && inst.s0 >= widen_u64(body.start)
                         && inst.s1 <= widen_u64(body.end)
                         && standard_length(in world.l, inst)
                     {
-                        len_spans.push(inst.s0);
-                        len_spans.push(inst.s1);
+                        index.len_spans.push(inst.s0);
+                        index.len_spans.push(inst.s1);
                     }
                 }
             }
             for b in 0..row.bc {
-                let block = world.l.program.block(wrapping_add(row.b0, b));
+                let block = world.l.program.block(row.b0 +% b);
                 for j in 0..block.ic {
-                    let inst = world.l.program.inst(wrapping_add(block.i0, j));
+                    let inst = world.l.program.inst(block.i0 +% j);
                     if inst.s0 < inst.s1
                         && inst.s0 >= widen_u64(body.start)
                         && inst.s1 <= widen_u64(body.end)
@@ -1652,7 +1678,7 @@ pub fn idiom_findings(
                         if inst.op == Op::Binary {
                             scan_binary(
                                 in world.l,
-                                in defs,
+                                in index.defs,
                                 inst,
                                 fi,
                                 det_float,
@@ -1666,20 +1692,9 @@ pub fn idiom_findings(
                     }
                 }
             }
-            if lifted.len() == 0 {
-                break;
-            }
         }
-        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        stack.push(f.body);
-        loop {
-            let id = match stack.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            if id == none() {
-                continue;
-            }
+        walk.start(f.body);
+        while let Option::Some(id) = walk.next(in ast) {
             let e = expr_at(in ast, id);
             if e.start < e.end && widen_u64(e.end) <= bytes.len() {
                 let same = checked_same_place(in ast, in world, e);
@@ -1704,9 +1719,17 @@ pub fn idiom_findings(
                         VARIANT_COPY_TAIL
                     );
                 }
-                scan_surface(in ast, same, in tokens, in len_spans, e, fi, inout r#out);
+                scan_surface(
+                    in ast,
+                    same,
+                    in tokens,
+                    in index.len_spans,
+                    e,
+                    fi,
+                    inout search,
+                    inout r#out
+                );
             }
-            push_children(in ast, e, inout stack);
         }
     }
     r#out
@@ -1715,12 +1738,6 @@ pub fn idiom_findings(
 // Only rewrite the exact single-token condition form, with no comments or
 // synthetic tokens. In this form no surrounding parse can change which
 // subexpressions the replacement evaluates or how often it evaluates them.
-const LENGTH_TEST_TOKENS: u64 = 7;
-const LENGTH_CALL_TOKENS: u64 = 5;
-const LENGTH_METHOD_OFFSET: u64 = 2;
-const LENGTH_OPEN_OFFSET: u64 = 3;
-const LENGTH_CLOSE_OFFSET: u64 = 4;
-const ZERO_FIRST_RECEIVER: u64 = 2;
 
 pub fn length_zero_replacement(
     in world: LintWorld,
@@ -1738,41 +1755,26 @@ pub fn length_zero_replacement(
             return Option::None;
         }
     }
-    let mut significant = ChunkSeq::new[u64]();
     let mut at = token_at(in tokens, finding.start);
-    while tokens_start(in tokens, at) < finding.end {
-        let kind = token_kind(in tokens, at);
-        if kind == k_comment()
-            || kind == k_block_comment()
-            || significant.len() > LENGTH_TEST_TOKENS
-        {
-            return Option::None;
-        }
-        if kind != k_whitespace() {
-            significant.push(at);
-        }
-        at = wrapping_add(at, 1);
-    }
-    if significant.len() != LENGTH_TEST_TOKENS {
-        return Option::None;
-    }
-    let first = significant.try_get(0)?;
-    let last = significant.try_get(wrapping_sub(LENGTH_TEST_TOKENS, 1))?;
+    let first = pattern_token(in tokens, inout at, finding.end)?;
+    let second = pattern_token(in tokens, inout at, finding.end)?;
+    let third = pattern_token(in tokens, inout at, finding.end)?;
+    let fourth = pattern_token(in tokens, inout at, finding.end)?;
+    let fifth = pattern_token(in tokens, inout at, finding.end)?;
+    let sixth = pattern_token(in tokens, inout at, finding.end)?;
+    let last = pattern_token(in tokens, inout at, finding.end)?;
     if tokens_start(in tokens, first) != finding.start
         || token_end(in tokens, last) != finding.end
     {
         return Option::None;
     }
-    let (base, compare, zero) = if token_kind(in tokens, first) == k_lower() {
-        (0, significant.try_get(LENGTH_CALL_TOKENS)?, last)
+    let (receiver, dot, method, open, close, compare, zero) = if token_kind(in tokens, first)
+        == k_lower()
+    {
+        (first, second, third, fourth, fifth, sixth, last)
     } else {
-        (ZERO_FIRST_RECEIVER, significant.try_get(1)?, first)
+        (third, fourth, fifth, sixth, last, second, first)
     };
-    let receiver = significant.try_get(base)?;
-    let dot = significant.try_get(wrapping_add(base, 1))?;
-    let method = significant.try_get(wrapping_add(base, LENGTH_METHOD_OFFSET))?;
-    let open = significant.try_get(wrapping_add(base, LENGTH_OPEN_OFFSET))?;
-    let close = significant.try_get(wrapping_add(base, LENGTH_CLOSE_OFFSET))?;
     let method_start = tokens_start(in tokens, method);
     let method_end = token_end(in tokens, method);
     let zero_kind = token_kind(in tokens, zero);
@@ -1822,7 +1824,7 @@ pub fn idiom_boolean_replacement(
         if k == k_comment() || k == k_block_comment() {
             return Option::None;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     for i in 0..ast.exprs.len() {
         let e = expr_at(in ast, wrapping_u32(i));
@@ -1891,7 +1893,8 @@ pub fn idiom_boolean_replacement(
         } else if finding.variant == 0 {
             let yes = bool_tail(in ast, e.b)?;
             let no = bool_tail(in ast, e.c)?;
-            if yes == no || has_isa_supported(in ast, e.a) {
+            let mut search = expression_walk(in ast, false);
+            if yes == no || has_isa_supported(in ast, e.a, inout search) {
                 return Option::None;
             }
             let condition = expr_at(in ast, e.a);
@@ -2025,7 +2028,7 @@ fn compiler_sequence_site(
     inst: InstRow
 ) -> Option[(u8, u64)] {
     if inst.op == Op::Bind && operand(in low, inst, BIND_KIND) == Pat::Bind {
-        let origin = instruction(in low, in definitions, operand(in low, inst, 0))?;
+        let origin = instruction(in low, in definitions.as_slice(), operand(in low, inst, 0))?;
         if origin.op != Op::Seq
             || origin.s0 != inst.s0
             || origin.s1 != inst.s1
@@ -2056,7 +2059,11 @@ fn compiler_sequence_site(
         {
             return Option::None;
         }
-        let read = instruction(in low, in definitions, operand(in low, inst, RECEIVER_VALUE))?;
+        let read = instruction(
+            in low,
+            in definitions.as_slice(),
+            operand(in low, inst, RECEIVER_VALUE)
+        )?;
         if read.op == Op::Read
             && operand(in low, read, READ_PROJECTIONS) == 0
             && operand(in low, read, READ_PASS) == widen_u64(TyPass::Inout)
@@ -2072,7 +2079,7 @@ fn compiler_sequence_site(
 }
 
 fn simple_scalar(in low: L, in defs: ChunkSeq[u64], value: u64) -> bool {
-    let inst = match instruction(in low, in defs, value) {
+    let inst = match instruction(in low, in defs.as_slice(), value) {
         Option::Some(inst) => inst,
         Option::None => return false,
     };
@@ -2121,7 +2128,12 @@ struct FieldFootprints {
 }
 
 // Zero means an empty chain. NO_INDEX excludes a slot from consideration.
-fn add_access(inout fields: FieldFootprints, slot: u64, field: u32, written: bool) {
+fn add_access(
+    inout fields.{accesses, heads}: FieldFootprints,
+    slot: u64,
+    field: u32,
+    written: bool
+) {
     let next = fields.heads.try_get(slot).unwrap_or(NO_INDEX);
     if next != NO_INDEX {
         fields.accesses.push(FieldAccess { field, written, next });
@@ -2131,7 +2143,12 @@ fn add_access(inout fields: FieldFootprints, slot: u64, field: u32, written: boo
 
 // Cover nested paths by their top-level field. This over-approximates the
 // footprint, so an untouched sibling still witnesses strict narrowing.
-fn proper_footprint(in low: L, ty: u32, head: u64, inout fields: FieldFootprints) -> bool {
+fn proper_footprint(
+    in low: L,
+    ty: u32,
+    head: u64,
+    inout fields.{touched, accesses}: FieldFootprints
+) -> bool {
     if head == NO_INDEX || head == 0 {
         return false;
     }
@@ -2360,21 +2377,21 @@ copy struct CallerEdge {
 fn compiler_effects(
     in low: L,
     in bases: Slice[u64],
-    in taken: ChunkSeq[bool],
+    in taken: Slice[bool],
     inout index: CompilerIdioms
 ) {
     let count = low.program.fn_count();
     let mut rows = ChunkSeq::new[u64]();
     rows.resize(low.ctx.names.len(), NO_INDEX);
-    let mut candidates = ChunkSeq::new[u64]();
+    let mut has_candidate = false;
     for fi in 0..count {
         let row = low.program.function(fi);
         let _ = rows.try_set(widen_u64(row.name), fi);
-        if row.bc != 0 && closed_failure_row(in low, low.ast.fn_index(row.name)) {
-            candidates.push(fi);
+        if !has_candidate && row.bc != 0 && closed_failure_row(in low, low.ast.fn_index(row.name)) {
+            has_candidate = true;
         }
     }
-    if candidates.len() == 0 {
+    if !has_candidate {
         return;
     }
     let mut heads = ChunkSeq::new[u64]();
@@ -2382,7 +2399,6 @@ fn compiler_effects(
     let mut edges = ChunkSeq::new[CallerEdge]();
     let mut blocked = ChunkSeq::new[bool]();
     blocked.resize(count, false);
-    let mut pending = ChunkSeq::new[u64]();
     for fi in 0..count {
         let row = low.program.function(fi);
         let owner = low.ast.fn_index(row.name);
@@ -2429,24 +2445,37 @@ fn compiler_effects(
                 }
             }
         }
-        if unknown && !blocked.try_get(fi).unwrap_or(true) {
+        if unknown {
             let _ = blocked.try_set(fi, true);
-            pending.push(fi);
         }
     }
-    while let Option::Some(fi) = pending.pop() {
+    // The graph now owns every edge. Reuse the name lookup table as a
+    // worklist. Each row is enqueued at most once, when first blocked.
+    rows.resize(count, NO_INDEX);
+    let mut tail: u64 = 0;
+    for fi in 0..count {
+        if blocked.try_get(fi).unwrap_or(false) {
+            let _ = rows.try_set(tail, fi);
+            tail = tail +% 1;
+        }
+    }
+    while tail > 0 {
+        tail = tail -% 1;
+        let fi = rows.try_get(tail).unwrap_or(NO_INDEX);
         let mut at = heads.try_get(fi).unwrap_or(NO_INDEX);
         while let Option::Some(edge) = edges.try_get(at) {
             at = edge.next;
             if !blocked.try_get(edge.caller).unwrap_or(true) {
                 let _ = blocked.try_set(edge.caller, true);
-                pending.push(edge.caller);
+                let _ = rows.try_set(tail, edge.caller);
+                tail = tail +% 1;
             }
         }
     }
-    for fi in candidates.as_slice() {
-        if !blocked.try_get(fi).unwrap_or(true) {
-            let f = low.ast.function(low.ast.fn_index(low.program.function(fi).name));
+    for fi in 0..count {
+        let owner = low.ast.fn_index(low.program.function(fi).name);
+        if !blocked.try_get(fi).unwrap_or(true) && closed_failure_row(in low, owner) {
+            let f = low.ast.function(owner);
             let body = low.ast.ex(f.body);
             index_span(inout index, in bases, body.s0, body.s1, AUXILIARY_SITE, FAIL_FREE_BODY, fi);
         }
@@ -2469,7 +2498,7 @@ pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
             let _ = taken.try_set(operand(in low, inst, 0), true);
         }
     }
-    compiler_effects(in low, in bases, in taken, inout index);
+    compiler_effects(in low, in bases, in taken.as_slice(), inout index);
     let mut fields = FieldFootprints {
         heads: ChunkSeq::new[u64](),
         accesses: ChunkSeq::new[FieldAccess](),
@@ -2774,6 +2803,106 @@ fn identical_constant_origin(in ast: Ast, e: ExprNode) -> bool {
     same_pure_literal(in ast, left, right) || same_place_ast(in ast, left, right)
 }
 
+fn rooted_at(in ast: Ast, value: ExprNode, name: u32) -> bool {
+    let mut place = value;
+    for _step in 0..ast.exprs.len() {
+        if place.kind != EX_INDEX && place.kind != EX_FIELD {
+            break;
+        }
+        place = expr_at(in ast, place.a);
+    }
+    place.kind == EX_NAME && place.a == name
+}
+
+const VECTOR_STORE: Str = "Vec::store";
+const VECTOR_STORE_MASKED: Str = "Vec::store_masked";
+const PROFILE_STORE_MASKED: Str = "VVec::store_masked";
+
+// Lowering reads the base of a sub-slice before passing the view by
+// exclusive loan. A shared base would make that call ill-typed.
+pub fn lends_exclusive_view(in ast: Ast, f: FnNode, start: u64) -> bool {
+    let mut name = none();
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(param) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            if widen_u64(param.start) == start {
+                name = param.name;
+                break;
+            }
+        }
+    }
+    if name == none() {
+        return false;
+    }
+    // A mutable element view can outlive the receiver read. Check the
+    // original place before recommending a shared parameter.
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.start < f.start || e.end > f.end {
+            continue;
+        }
+        if e.kind == EX_ASSIGN && rooted_at(in ast, expr_at(in ast, e.b), name) {
+            return true;
+        }
+        if e.kind == EX_CALL {
+            let callee = expr_at(in ast, e.a);
+            // A symbolic profile has no fixed-width store opcode. The
+            // fallback call still takes an exclusive destination even
+            // when the IR only records a read of its slice descriptor.
+            if callee.kind == EX_NAME
+                && list_len(in ast, e.c) != 0
+                && (ast_symbol_is(in ast, callee.a, in VECTOR_STORE)
+                    || ast_symbol_is(in ast, callee.a, in VECTOR_STORE_MASKED)
+                    || ast_symbol_is(in ast, callee.a, in PROFILE_STORE_MASKED))
+            {
+                if let Option::Some(dest) = ast.args
+                    .get(idx_from_raw[ArgNode](list_at(in ast, e.c, 0)))
+                {
+                    if dest.pass == TyPass::Inout
+                        && rooted_at(in ast, expr_at(in ast, dest.expr), name)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if callee.kind == EX_FIELD
+                && (ast_symbol_is(in ast, callee.b, in "try_get_mut")
+                    || ast_symbol_is(in ast, callee.b, in CHECKED_INDEX_MUT))
+                && rooted_at(in ast, expr_at(in ast, callee.a), name)
+            {
+                return true;
+            }
+        }
+    }
+    for i in 0..ast.args.len() {
+        let arg = match ast.args.get(idx_from_raw[ArgNode](wrapping_u32(i))) {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        if arg.pass != TyPass::Inout {
+            continue;
+        }
+        let mut place = expr_at(in ast, arg.expr);
+        if place.start < f.start || place.end > f.end {
+            continue;
+        }
+        if place.kind == EX_CALL {
+            let callee = expr_at(in ast, place.a);
+            if callee.kind != EX_FIELD || !ast_symbol_is(in ast, callee.b, in "as_slice_mut") {
+                continue;
+            }
+            place = expr_at(in ast, callee.a);
+        } else if place.kind != EX_INDEX {
+            continue;
+        }
+        if rooted_at(in ast, place, name) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn append_compiler_idioms(
     in ast: Ast,
     bytes: u64,
@@ -2836,9 +2965,8 @@ pub fn append_compiler_idioms(
             );
         }
     }
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(ast.exprs.len(), false);
-    let mut stack = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in ast, true);
+    let mut search = expression_walk(in ast, false);
     for fi in 0..ast.fns.len() {
         let f = lint_fn_node(in ast, wrapping_u32(fi));
         if f.body == none() || widen_u64(f.end) > bytes {
@@ -2854,7 +2982,10 @@ pub fn append_compiler_idioms(
                 continue;
             }
             if let Option::Some(mode) = auxiliary_span(in local, p.start, p.end, MODE_PARAMETER) {
-                if (mode == widen_u64(MODE_INOUT)) == (p.pass == TyPass::Inout) {
+                if (mode == widen_u64(MODE_INOUT)) == (p.pass == TyPass::Inout)
+                    && (p.pass != TyPass::Inout
+                        || !lends_exclusive_view(in ast, f, widen_u64(p.start)))
+                {
                     add_finding(
                         inout found,
                         MODE,
@@ -2876,18 +3007,9 @@ pub fn append_compiler_idioms(
                 VARIANT_ALLOC
             );
         }
-        stack.push(f.body);
-        loop {
-            let id = match stack.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            if visited.try_get(widen_u64(id)).unwrap_or(true) {
-                continue;
-            }
-            let _ = visited.try_set(widen_u64(id), true);
+        walk.start(f.body);
+        while let Option::Some(id) = walk.next(in ast) {
             let e = expr_at(in ast, id);
-            push_children(in ast, e, inout stack);
             if e.kind == EX_BLOCK {
                 compiler_block(in ast, in local, e, fi, inout found);
             } else if e.kind == EX_FOR {
@@ -2902,7 +3024,7 @@ pub fn append_compiler_idioms(
                     {
                         let callee = expr_at(in ast, hi.a);
                         if callee.kind == EX_FIELD
-                            && body_indexes_len_var(in ast, e.c, pat.a, callee.a)
+                            && body_indexes_len_var(in ast, e.c, pat.a, callee.a, inout search)
                         {
                             add_finding(
                                 inout found,
@@ -2958,7 +3080,7 @@ test {
             Option::Some(w) => w,
             Option::None => return ChunkSeq::new[IdiomFinding](),
         };
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         if facts.declined != 0 {
             return ChunkSeq::new[IdiomFinding]();
         }
@@ -3023,7 +3145,7 @@ test {
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         let mut diags = diags_new();
         let tokens = lex_raw(in source.as_bytes(), inout diags);
         let sorted = lint_sorted_functions(in lowered.ast);
@@ -3064,7 +3186,7 @@ test {
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         let mut diags = diags_new();
         let tokens = lex_raw(in source.as_bytes(), inout diags);
         let sorted = lint_sorted_functions(in lowered.ast);
@@ -3141,7 +3263,7 @@ test {
         let authored = lower_source(in raw);
         append_compiler_idioms(in authored.ast, raw.len(), in index, 0, inout mixed);
         let same = indexed_idioms(in "fn same() -> u64 { wrapping_sub(1, 1) }", 0);
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         let sorted = lint_sorted_functions(in lowered.ast);
         let direct = idiom_findings(
             in lowered.ast,

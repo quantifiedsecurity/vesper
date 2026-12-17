@@ -80,7 +80,7 @@ pub const ARRAY_EXPANSION_LIMIT: u64 = 1048576;
 const CONST_PREFIX: Str = "const$";
 const SCOPED_CONST_PREFIX: Str = "__const$";
 
-pub const REGION_OPERATIONS: u64 = 17;
+pub const REGION_OPERATIONS: u64 = 18;
 pub const REGION_BOX_NAME: Str = "RegionBox";
 // The std type whose one word is never 0 (#8153): `Option` of it packs into 8 bytes.
 pub const NONZERO_U64_NAME: Str = "NonZeroU64";
@@ -92,6 +92,10 @@ pub const NONZERO_U64_NAME: Str = "NonZeroU64";
 // has lost its predicate.
 pub const CONTRACTS_ERASED_NAME: Str = "$contracts_erased";
 pub const REGION_REF_NAME: Str = "RegionRef";
+pub const REGION_SEQ_NAME: Str = "RegionSeq";
+pub const REGION_SEQ_OP: Str = "seq";
+pub const RESERVE_EXACT: Str = "reserve_exact";
+pub const TRY_RESERVE_EXACT: Str = "try_reserve_exact";
 pub const REGION_SLICE_NAME: Str = "RegionSlice";
 pub const SLOT_ARENA_NAME: Str = "SlotArena";
 pub const NODE_ID_NAME: Str = "NodeId";
@@ -103,10 +107,44 @@ pub const HELP_REGION_STORAGE: Str = "supply the region label followed by the pa
 pub const HELP_NODE_ID: Str = "write NodeId[r] for a slot key in region r";
 pub const HELP_WATERMARK: Str = "write Watermark[r] for a checkpoint of region r";
 
+// Region sequences expose only operations with a bounded storage lowering.
+// Do not silently dispatch a heap-only operation when it gains a new method.
+pub fn region_sequence_arity(in names: Names, name: u32) -> Option[u64] {
+    if names.spells(name, in "len".as_bytes())
+        || names.spells(name, in SEQUENCE_IS_EMPTY.as_bytes())
+        || names.spells(name, in "clear".as_bytes())
+        || names.spells(name, in "pop".as_bytes())
+        || names.spells(name, in "as_slice".as_bytes())
+        || names.spells(name, in "as_slice_mut".as_bytes())
+    {
+        Option::Some(0)
+    } else if names.spells(name, in "push".as_bytes())
+        || names.spells(name, in "truncate".as_bytes())
+        || names.spells(name, in "get".as_bytes())
+        || names.spells(name, in "try_get".as_bytes())
+        || names.spells(name, in CHECKED_INDEX.as_bytes())
+        || names.spells(name, in CHECKED_INDEX_MUT.as_bytes())
+        || names.spells(name, in "reserve".as_bytes())
+        || names.spells(name, in RESERVE_EXACT.as_bytes())
+        || names.spells(name, in TRY_RESERVE_EXACT.as_bytes())
+        || names.spells(name, in "extend".as_bytes())
+        || names.spells(name, in "extend_from_slice".as_bytes())
+    {
+        Option::Some(1)
+    } else if names.spells(name, in "set".as_bytes())
+        || names.spells(name, in "try_set".as_bytes())
+    {
+        Option::Some(2)
+    } else {
+        Option::None
+    }
+}
+
 pub fn region_storage_name(in name: Str) -> bool {
     name == REGION_BOX_NAME
         || name == REGION_REF_NAME
         || name == REGION_SLICE_NAME
+        || name == REGION_SEQ_NAME
         || name == SLOT_ARENA_NAME
 }
 
@@ -123,6 +161,7 @@ const REGION_LEN_INDEX: u64 = 12;
 const REGION_KEY_INDEX: u64 = 13;
 const REGION_LOOKUP_INDEX: u64 = 14;
 const REGION_REMOVE_INDEX: u64 = 15;
+const REGION_INSERT_INDEX: u64 = 16;
 pub const REGION_DEFAULT_CAPACITY: u64 = 1048576;
 // Internal to generator probes. A suspension returns unit, whereas a
 // dereference returns the payload. They must have distinct unary tags.
@@ -168,8 +207,10 @@ pub fn region_operation(i: u64) -> Str {
         "lookup"
     } else if i == REGION_REMOVE_INDEX {
         "remove"
-    } else {
+    } else if i == REGION_INSERT_INDEX {
         "insert"
+    } else {
+        REGION_SEQ_OP
     }
 }
 
@@ -233,10 +274,10 @@ pub fn names_sized(slots: u64) -> Names {
     starts.push(0);
     let mut table = Names {
         text: ChunkSeq::new[u8](),
-        starts: starts,
+        starts,
         hashes: ChunkSeq::new[u64](),
         slots: slots_seq,
-        mask: wrapping_sub(slots, 1),
+        mask: slots -% 1,
     };
     let empty = table.intern(in "".as_bytes());
     table
@@ -255,22 +296,22 @@ const HASH_FOLD_BITS: u64 = 32;
 pub fn hash_bytes(in bytes: Slice[u8]) -> u64 {
     let mut hash: u64 = HASH_OFFSET;
     let len = bytes.len();
-    let whole = wrapping_sub(len, len % HASH_WORD_BYTES);
+    let whole = len -% (len % HASH_WORD_BYTES);
     let mut at: u64 = 0;
     loop {
         if at >= whole {
             break;
         }
-        hash = wrapping_mul(hash ^ le_word_at(in bytes, at), HASH_PRIME);
+        hash = (hash ^ le_word_at(in bytes, at)) *% HASH_PRIME;
         hash = hash ^ (hash >> HASH_FOLD_BITS);
-        at = wrapping_add(at, HASH_WORD_BYTES);
+        at = at +% HASH_WORD_BYTES;
     }
     for i in whole..len {
         let byte = match bytes.try_get(i) {
             Option::Some(byte) => byte,
             Option::None => 0,
         };
-        hash = wrapping_mul(hash ^ widen_u64(byte), HASH_PRIME);
+        hash = (hash ^ widen_u64(byte)) *% HASH_PRIME;
     }
     hash ^ (hash >> HASH_FOLD_BITS)
 }
@@ -280,7 +321,7 @@ impl Names {
     // record on every write to one of its fields, so a caller that frees
     // Stage 2's heap past a mark first writes a field (to the value it
     // already holds) with the heap swapped into kept memory.
-    pub fn respine(inout self) {
+    pub fn respine(inout self.{mask}) {
         self.mask = self.mask;
     }
 
@@ -288,7 +329,7 @@ impl Names {
         if self.hashes.len() > 0 {
             self.hashes.len()
         } else if self.starts.len() > 0 {
-            wrapping_sub(self.starts.len(), 1)
+            self.starts.len() -% 1
         } else {
             0
         }
@@ -302,7 +343,7 @@ impl Names {
         self.mask
     }
 
-    pub fn reserve_names(inout self, names_cap: u64, text_cap: u64) {
+    pub fn reserve_names(inout self.{hashes, starts, text}, names_cap: u64, text_cap: u64) {
         self.text.reserve(text_cap);
         self.starts.reserve(inc(names_cap));
         self.hashes.reserve(names_cap);
@@ -311,9 +352,9 @@ impl Names {
     // Grows the hash slots now so that `names_cap` names fit without a
     // later `grow`: a caller that keeps the table in a reserved region
     // (place-IR `lower_all`) can then free what a batch allocates.
-    pub fn reserve_slots(inout self, names_cap: u64) {
+    pub fn reserve_slots(inout self.{hashes, mask, slots}, names_cap: u64) {
         loop {
-            if wrapping_mul(names_cap, 2) <= self.mask {
+            if (names_cap *% 2) <= self.mask {
                 break;
             }
             self.grow();
@@ -329,16 +370,16 @@ impl Names {
             mask,
         } = self;
         Names {
-            text: text,
-            starts: starts,
-            hashes: hashes,
-            slots: slots,
-            mask: mask,
+            text,
+            starts,
+            hashes,
+            slots,
+            mask,
         }
     }
 
     pub fn deep_clone_in_heap(in self) -> Names {
-        let mut text = if self.text.len() == 0 {
+        let mut text = if self.text.is_empty() {
             ChunkSeq::new[u8]()
         } else {
             let mut copied = ChunkSeq::with_capacity[u8](self.text.len());
@@ -346,7 +387,7 @@ impl Names {
             copied
         };
         Names {
-            text: text,
+            text,
             starts: copy_seq[u64](in self.starts),
             hashes: copy_seq[u64](in self.hashes),
             slots: copy_seq[u32](in self.slots),
@@ -362,8 +403,8 @@ impl Names {
             starts.push(u64_at(in self.starts, i));
         }
         Names {
-            text: text,
-            starts: starts,
+            text,
+            starts,
             hashes: ChunkSeq::new[u64](),
             slots: ChunkSeq::new[u32](),
             mask: 0,
@@ -379,7 +420,7 @@ impl Names {
     }
 
     pub fn size(in self, sym: u32) -> u64 {
-        wrapping_sub(self.end(sym), self.start(sym))
+        self.end(sym) -% self.start(sym)
     }
 
     pub fn byte(in self, sym: u32, i: u64) -> u8 {
@@ -389,13 +430,13 @@ impl Names {
     // Whether symbol `sym` spells `bytes`.
     pub fn spells(in self, sym: u32, in bytes: Slice[u8]) -> bool {
         let start = self.start(sym);
-        let len = wrapping_sub(self.end(sym), start);
+        let len = self.end(sym) -% start;
         if len != bytes.len() {
             return false;
         }
         // A word at a time, as `hash_bytes` reads them; then the last bytes.
         let text = self.text.as_slice();
-        let whole = wrapping_sub(len, len % HASH_WORD_BYTES);
+        let whole = len -% (len % HASH_WORD_BYTES);
         let mut i: u64 = 0;
         loop {
             if i >= whole {
@@ -404,7 +445,7 @@ impl Names {
             if le_word_at(in text, add(start, i)) != le_word_at(in bytes, i) {
                 return false;
             }
-            i = wrapping_add(i, HASH_WORD_BYTES);
+            i = i +% HASH_WORD_BYTES;
         }
         loop {
             if i >= len {
@@ -425,7 +466,7 @@ impl Names {
 
     pub fn has_prefix(in self, sym: u32, in bytes: Slice[u8]) -> bool {
         let start = self.start(sym);
-        let len = wrapping_sub(self.end(sym), start);
+        let len = self.end(sym) -% start;
         if len < bytes.len() {
             return false;
         }
@@ -446,7 +487,7 @@ impl Names {
         if bytes.len() > len {
             return false;
         }
-        let limit = add(wrapping_sub(len, bytes.len()), 1);
+        let limit = add(len -% bytes.len(), 1);
         for start in 0..limit {
             let mut same = true;
             for i in 0..bytes.len() {
@@ -467,11 +508,11 @@ impl Names {
             || self.contains(sym, in SCOPED_CONST_PREFIX.as_bytes())
     }
 
-    fn grow(inout self) {
-        let cap = wrapping_mul(add(self.mask, 1), 2);
+    fn grow(inout self.{mask, slots, hashes}) {
+        let cap = add(self.mask, 1) *% 2;
         let mut slots: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](cap);
         slots.resize(cap, 0);
-        let mask = wrapping_sub(cap, 1);
+        let mask = cap -% 1;
         for id in 0..self.hashes.len() {
             let mut probe = u64_at(in self.hashes, id) & mask;
             loop {
@@ -494,7 +535,7 @@ impl Names {
             if slot == 0 {
                 return 4294967295;
             }
-            let id = wrapping_sub(slot, 1);
+            let id = slot -% 1;
             if u64_at(in self.hashes, w(id)) == hash && self.spells(id, in bytes) {
                 return id;
             }
@@ -510,7 +551,7 @@ impl Names {
             if slot == 0 {
                 break;
             }
-            let id = wrapping_sub(slot, 1);
+            let id = slot -% 1;
             if u64_at(in self.hashes, w(id)) == hash && self.spells(id, in bytes) {
                 return id;
             }
@@ -521,7 +562,7 @@ impl Names {
         self.starts.push(self.text.len());
         self.hashes.push(hash);
         let ok = self.slots.try_set(probe, inc32(id));
-        if wrapping_mul(self.hashes.len(), 2) > self.mask {
+        if (self.hashes.len() *% 2) > self.mask {
             self.grow();
         }
         id

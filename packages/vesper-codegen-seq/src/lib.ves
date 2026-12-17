@@ -134,7 +134,7 @@ fn syms_new(inout n: Names) -> Syms {
 
 // ----- small tables -------------------------------------------------------------
 
-fn bool_at(in s: ChunkSeq[bool], i: u64) -> bool {
+fn bool_at(in s: Slice[bool], i: u64) -> bool {
     s.try_get(i).unwrap_or(false)
 }
 
@@ -212,7 +212,7 @@ fn read_func(in p: Program, f: FnRow, inout r#out: Func) {
     // result, effects
     k = add(k, 2);
     let nb = p.op(k);
-    k = add(inc(k), wrapping_mul(nb, 2));
+    k = add(inc(k), nb *% 2);
     let nc = p.op(k);
     k = inc(k);
     for i in 0..nc {
@@ -225,7 +225,7 @@ fn read_func(in p: Program, f: FnRow, inout r#out: Func) {
         let v = p.op(k);
         let t = n32(p.op(inc(k)));
         cover_u32(inout r#out.value_types, v);
-        let ok = r#out.value_types.try_set(v, wrapping_add(t, 1));
+        let ok = r#out.value_types.try_set(v, t +% 1);
         k = add(k, 2);
     }
     let nl = p.op(k);
@@ -273,14 +273,14 @@ impl Func {
     // The type of value `v`, or NONE32.
     fn value_type(in self, v: u64) -> u32 {
         let t = u32_at(in self.value_types, v);
-        if t == 0 { NONE32 } else { wrapping_sub(t, 1) }
+        if t == 0 { NONE32 } else { t -% 1 }
     }
 
     // The defining instruction of value `v` (an index into `insts`), or
     // NONE32.
     fn def(in self, v: u64) -> u32 {
         let d = u32_at(in self.defs, v);
-        if d == 0 { NONE32 } else { wrapping_sub(d, 1) }
+        if d == 0 { NONE32 } else { d -% 1 }
     }
 }
 
@@ -306,7 +306,7 @@ fn walk_pattern(
     k = add(k, 3);
     let mut has_box = false;
     if depth > MAX_DEPTH {
-        return PatInfo { kind: kind, has_box: false };
+        return PatInfo { kind, has_box: false };
     }
     if kind == Pat::Bind {
         names.push(n32(p.op(k)));
@@ -334,7 +334,7 @@ fn walk_pattern(
             has_box = has_box || c.has_box;
         }
     }
-    PatInfo { kind: kind, has_box: has_box }
+    PatInfo { kind, has_box }
 }
 
 // ----- type predicates ----------------------------------------------------------
@@ -543,7 +543,21 @@ impl Dec {
     }
 
     // `seq::elem_bytes`, or NO_STRIDE when the type has no layout.
-    fn stride(inout self, ty0: u32) -> u64 {
+    fn stride(
+        inout self.{
+            c.names,
+            c.types,
+            ls,
+            c.world,
+            s.bool_,
+            s.i128_,
+            s.u128_,
+            s.u16_,
+            s.u32_,
+            s.u8_
+        },
+        ty0: u32
+    ) -> u64 {
         let ty = default_type(inout self.c.types, ty0);
         let n = self.c.types.node(ty);
         if n.kind == TyKind::Named && n.n == 0 {
@@ -580,7 +594,7 @@ impl Dec {
 // ----- per-function symbol and value sets ---------------------------------------
 
 impl Dec {
-    fn touch(inout self, name: u32) {
+    fn touch(inout self.{named, plan, refused, touched}, name: u32) {
         cover_u8(inout self.plan, w(name));
         cover_bool(inout self.refused, w(name));
         cover_bool(inout self.named, w(name));
@@ -591,32 +605,32 @@ impl Dec {
         u8_at(in self.plan, w(name))
     }
 
-    fn set_plan(inout self, name: u32, kind: u8) {
+    fn set_plan(inout self.{named, plan, refused, touched}, name: u32, kind: u8) {
         self.touch(name);
         let ok = self.plan.try_set(w(name), kind);
     }
 
-    fn refuse(inout self, name: u32) {
+    fn refuse(inout self.{named, plan, refused, touched}, name: u32) {
         self.touch(name);
         let ok = self.refused.try_set(w(name), true);
     }
 
     // Refuses every name in `self.scratch`.
-    fn refuse_scratch(inout self) {
+    fn refuse_scratch(inout self.{named, plan, refused, touched, scratch}) {
         for i in 0..self.scratch.len() {
             let n = u32_at(in self.scratch, i);
             self.refuse(n);
         }
     }
 
-    fn vtouch(inout self, v: u64) {
+    fn vtouch(inout self.{borrowed, matched, vtouched}, v: u64) {
         cover_bool(inout self.matched, v);
         cover_bool(inout self.borrowed, v);
         self.vtouched.push(n32(v));
     }
 
     // Clears every per-function set.
-    fn reset(inout self) {
+    fn reset(inout self.{borrowed, matched, named, plan, refused, touched, vtouched}) {
         for i in 0..self.touched.len() {
             let s = w(u32_at(in self.touched, i));
             let a = self.plan.try_set(s, 0);
@@ -642,7 +656,24 @@ fn seq_label(in p: Program, inst: InstRow) -> u32 {
 
 impl Dec {
     // `fip::borrowed_scrutinees` of `f` into `self.borrowed`.
-    fn borrowed_scrutinees(inout self, in p: Program, f: FnRow) {
+    fn borrowed_scrutinees(
+        inout self.{
+            borrowed,
+            matched,
+            named,
+            plan,
+            refused,
+            scratch,
+            touched,
+            vtouched,
+            c.world.box_active,
+            fn_.param_names,
+            fn_.param_passes,
+            s
+        },
+        in p: Program,
+        f: FnRow
+    ) {
         for bi in 0..f.bc {
             let b = p.block(add(f.b0, bi));
             if b.term == Term::Match {
@@ -668,10 +699,10 @@ impl Dec {
                     let d = w(inst.dest);
                     if inst.op == Op::Read {
                         let root = n32(p.op(inst.a));
-                        if bool_at(in self.matched, d)
+                        if bool_at(in self.matched.as_slice(), d)
                             && (p.op(add(inst.a, 2)) == TyPass::In
-                                || bool_at(in self.named, w(root)))
-                            && !bool_at(in self.borrowed, d)
+                                || bool_at(in self.named.as_slice(), w(root)))
+                            && !bool_at(in self.borrowed.as_slice(), d)
                         {
                             let ok = self.borrowed.try_set(d, true);
                             changed = true;
@@ -679,15 +710,15 @@ impl Dec {
                     } else if inst.op == Op::Seq {
                         let l = seq_label(in p, inst);
                         if (l == self.s.try_get || l == self.s.hoisted_try_get)
-                            && bool_at(in self.matched, d)
-                            && !bool_at(in self.borrowed, d)
+                            && bool_at(in self.matched.as_slice(), d)
+                            && !bool_at(in self.borrowed.as_slice(), d)
                         {
                             let ok = self.borrowed.try_set(d, true);
                             changed = true;
                         }
                     } else if inst.op == Op::Bind {
                         let v = p.op(inst.a);
-                        if bool_at(in self.borrowed, v) {
+                        if bool_at(in self.borrowed.as_slice(), v) {
                             self.scratch.clear();
                             let mut k = inc(inst.a);
                             let info = walk_pattern(
@@ -700,7 +731,7 @@ impl Dec {
                             );
                             for j in 0..self.scratch.len() {
                                 let n = u32_at(in self.scratch, j);
-                                if !bool_at(in self.named, w(n)) {
+                                if !bool_at(in self.named.as_slice(), w(n)) {
                                     self.touch(n);
                                     let ok = self.named.try_set(w(n), true);
                                     changed = true;
@@ -832,7 +863,7 @@ impl Dec {
                         di.op == Op::Read && p.op(add(di.a, 2)) != TyPass::Sink
                     };
                     if borrow_read
-                        || bool_at(in self.borrowed, v)
+                        || bool_at(in self.borrowed.as_slice(), v)
                         || (info.kind != Pat::Bind && info.has_box)
                     {
                         self.refuse_scratch();
@@ -946,7 +977,7 @@ fn label_bytes(in names: Names, label: u32, inout r#out: ChunkSeq[u8]) {
 
 fn bytes_eq(in a: ChunkSeq[u8], lo: u64, hi: u64, in b: Str) -> bool {
     let bb = b.as_bytes();
-    if wrapping_sub(hi, lo) != bb.len() {
+    if (hi -% lo) != bb.len() {
         return false;
     }
     for i in 0..bb.len() {
@@ -963,7 +994,7 @@ fn contains(in a: ChunkSeq[u8], in b: Str) -> bool {
     if bb.len() > a.len() {
         return false;
     }
-    let last = wrapping_sub(a.len(), bb.len());
+    let last = a.len() -% bb.len();
     for i in 0..inc(last) {
         if bytes_eq(in a, i, add(i, bb.len()), b) {
             return true;
@@ -1005,7 +1036,7 @@ fn op_info(in a: ChunkSeq[u8]) -> OpInfo {
         i0 = inc(h1);
         i1 = head_end(in a, i0);
     }
-    OpInfo { h0: 0, h1: h1, i0: i0, i1: i1 }
+    OpInfo { h0: 0, h1, i0, i1 }
 }
 
 fn head_is(in a: ChunkSeq[u8], o: OpInfo, in s: Str) -> bool {
@@ -1374,7 +1405,7 @@ impl Dec {
             for i in 0..self.fn_.local_names.len() {
                 let n = u32_at(in self.fn_.local_names, i);
                 let k = self.plan_of(n);
-                if k == D_NONE || bool_at(in self.refused, w(n)) {
+                if k == D_NONE || bool_at(in self.refused.as_slice(), w(n)) {
                     continue;
                 }
                 put(inout o, "drop ");
@@ -1391,7 +1422,7 @@ impl Dec {
             }
         }
         for v in 0..self.borrowed.len() {
-            if bool_at(in self.borrowed, v) {
+            if bool_at(in self.borrowed.as_slice(), v) {
                 put(inout o, "borrowed %");
                 push_decimal(inout o, v);
                 o.push(10);
@@ -1413,14 +1444,10 @@ pub fn codegen_seq_decisions(in input: Str) -> ChunkSeq[u64] {
     let mut c = read_ctx(inout r, in b);
     let p = read_program(inout r, in b, in c);
     let nf = r.word(in b);
-    let mut fips: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](nf);
-    for i in 0..nf {
-        fips.push(r.word(in b) != 0);
-    }
     let s = syms_new(inout c.names);
     let mut d = Dec {
-        c: c,
-        s: s,
+        c,
+        s,
         ls: layouts_new(),
         seen: ChunkSeq::new[u32](),
         seen_names: ChunkSeq::new[u32](),
@@ -1436,7 +1463,8 @@ pub fn codegen_seq_decisions(in input: Str) -> ChunkSeq[u64] {
     };
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for fi in 0..p.fn_count() {
-        d.function(in p, fi, bool_at(in fips, fi), inout o);
+        let fip = fi < nf && r.word(in b) != 0;
+        d.function(in p, fi, fip, inout o);
     }
     pack_text(in o)
 }

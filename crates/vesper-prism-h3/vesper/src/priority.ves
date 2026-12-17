@@ -5,7 +5,7 @@
 
 use self::{Priority, PriorityUpdate, FrameError};
 use self::int::{inc, byte, word};
-use self::varint::{vdec, vput, put_record};
+use self::varint::{vdec, vput, vlen, put_header};
 
 // RFC 9218 §4.1: urgency is 0..=7, default 3.
 const DEFAULT_URGENCY: u8 = 3;
@@ -196,7 +196,7 @@ copy struct Parsed {
 }
 
 fn parsed(item: Item, end: u64) -> Option[Parsed] {
-    Option::Some(Parsed { item: item, end: end })
+    Option::Some(Parsed { item, end })
 }
 
 fn number(in v: Slice[u8], at: u64) -> Option[Parsed] {
@@ -210,16 +210,13 @@ fn number(in v: Slice[u8], at: u64) -> Option[Parsed] {
                 if !is_digit(c) {
                     break;
                 }
-                mag = wrapping_add(
-                    wrapping_mul(mag, DECIMAL_BASE),
-                    widen_u64(wrapping_sub(c, ASCII_ZERO))
-                );
+                mag = (mag *% DECIMAL_BASE) +% widen_u64(c -% ASCII_ZERO);
                 i = inc(i);
             }
             Option::None => break,
         }
     }
-    let int_digits = wrapping_sub(i, digits);
+    let int_digits = i -% digits;
     if int_digits == 0 {
         return Option::None;
     }
@@ -236,7 +233,7 @@ fn number(in v: Slice[u8], at: u64) -> Option[Parsed] {
                 break;
             }
         }
-        if j == frac || wrapping_sub(j, frac) > MAX_DECIMAL_FRAC_DIGITS {
+        if j == frac || (j -% frac) > MAX_DECIMAL_FRAC_DIGITS {
             return Option::None;
         }
         return parsed(other(), j);
@@ -244,7 +241,7 @@ fn number(in v: Slice[u8], at: u64) -> Option[Parsed] {
     if int_digits > MAX_INTEGER_DIGITS {
         return Option::None;
     }
-    parsed(Item { kind: ITEM_INTEGER, neg: neg, mag: mag, flag: false }, i)
+    parsed(Item { kind: ITEM_INTEGER, neg, mag, flag: false }, i)
 }
 
 fn string(in v: Slice[u8], at: u64) -> Option[Parsed] {
@@ -401,7 +398,7 @@ fn member_value(in v: Slice[u8], at: u64) -> Option[Parsed] {
 
 // Applies one dictionary member to `p`.
 fn apply(in v: Slice[u8], lo: u64, hi: u64, item: Item, p: Priority) -> Priority {
-    if wrapping_sub(hi, lo) != 1 {
+    if (hi -% lo) != 1 {
         return p;
     }
     let k = byte(in v, lo);
@@ -478,7 +475,7 @@ pub fn priority_serialize_to(p: Priority, inout r#out: ChunkSeq[u8]) {
     if p.urgency != DEFAULT_URGENCY {
         r#out.push(ASCII_LOWER_U);
         r#out.push(ASCII_EQUALS);
-        r#out.push(wrapping_add(ASCII_ZERO, p.urgency));
+        r#out.push(ASCII_ZERO +% p.urgency);
     }
     if p.incremental {
         if r#out.len() != start {
@@ -509,15 +506,23 @@ pub fn priority_update_parse(ty: u64, in payload: Slice[u8]) -> Result[PriorityU
 }
 
 pub fn priority_update_write(u: PriorityUpdate, inout r#out: ChunkSeq[u8]) -> bool {
-    let mut payload = ChunkSeq::new[u8]();
-    let ok = vput(inout payload, u.element_id);
-    priority_serialize_to(u.priority, inout payload);
+    let mut len = vlen(u.element_id);
+    let urgency = u.priority.urgency != DEFAULT_URGENCY;
+    if urgency {
+        len = len +% "u=0".len();
+    }
+    if u.priority.incremental {
+        len = len +% (if urgency { ", i".len() } else { "i".len() });
+    }
     let ty = if u.push {
         priority_update_push()
     } else {
         priority_update_request()
     };
-    put_record(inout r#out, ty, in payload.as_slice()) && ok
+    let header = put_header(inout r#out, ty, len);
+    let ok = vput(inout r#out, u.element_id);
+    priority_serialize_to(u.priority, inout r#out);
+    header && ok
 }
 
 // `schedule`: `streams` holds (stream id, urgency, incremental) triples.
@@ -525,60 +530,91 @@ pub fn priority_update_write(u: PriorityUpdate, inout r#out: ChunkSeq[u8]) -> bo
 pub fn schedule_into(in streams: Slice[u64], rotate: u64, inout r#out: ChunkSeq[u64]) {
     r#out.clear();
     let n = streams.len() / STREAM_WORDS;
-    let mut fixed = ChunkSeq::new[u64]();
-    let mut incr = ChunkSeq::new[u64]();
     for u in 0..URGENCY_LEVELS {
-        fixed.clear();
-        incr.clear();
-        for s in 0..n {
-            let at = wrapping_mul(s, STREAM_WORDS);
-            let urgency = word(in streams, inc(at));
-            let clamped = if urgency > MAX_URGENCY {
-                MAX_URGENCY
-            } else {
-                urgency
-            };
-            if clamped == u {
-                let id = word(in streams, at);
-                if word(in streams, wrapping_add(at, 2)) != 0 {
-                    insert_sorted(inout incr, id);
-                } else {
-                    insert_sorted(inout fixed, id);
-                }
-            }
+        // Each non-incremental stream gets its own one-element group.
+        let fixed = r#out.len();
+        collect_ids(in streams, n, u, false, inout r#out);
+        let count = r#out.len() -% fixed;
+        let mut i = count;
+        r#out.resize(r#out.len() +% count, 0);
+        while i > 0 {
+            i = i -% 1;
+            let id = word(in r#out.as_slice(), fixed +% i);
+            let at = fixed +% (i +% i);
+            let _ = r#out.try_set(at, 1);
+            let _ = r#out.try_set(inc(at), id);
         }
-        for i in 0..fixed.len() {
-            r#out.push(1);
-            r#out.push(word(in fixed.as_slice(), i));
-        }
-        let m = incr.len();
-        if m > 0 {
-            r#out.push(m);
-            let r = rotate % m;
-            for i in 0..m {
-                let j = wrapping_add(i, r);
-                let k = if j >= m { wrapping_sub(j, m) } else { j };
-                r#out.push(word(in incr.as_slice(), k));
+        // One group of incremental streams, rotated left in place.
+        let header = r#out.len();
+        r#out.push(0);
+        let start = r#out.len();
+        collect_ids(in streams, n, u, true, inout r#out);
+        let end = r#out.len();
+        let m = end -% start;
+        if m == 0 {
+            let _ = r#out.pop();
+        } else {
+            let _ = r#out.try_set(header, m);
+            let mid = start +% (rotate % m);
+            if mid != start {
+                reverse(inout r#out, start, mid);
+                reverse(inout r#out, mid, end);
+                reverse(inout r#out, start, end);
             }
         }
     }
 }
 
-// Inserts `v` keeping `s` ascending (after equal values, as a stable sort).
-fn insert_sorted(inout s: ChunkSeq[u64], v: u64) {
+fn reverse(inout s: ChunkSeq[u64], lo: u64, hi: u64) {
+    let mut left = lo;
+    let mut right = hi;
+    while inc(left) < right {
+        right = right -% 1;
+        let a = word(in s.as_slice(), left);
+        let b = word(in s.as_slice(), right);
+        let _ = s.try_set(left, b);
+        let _ = s.try_set(right, a);
+        left = inc(left);
+    }
+}
+
+fn collect_ids(
+    in streams: Slice[u64],
+    n: u64,
+    u: u64,
+    incremental: bool,
+    inout dst: ChunkSeq[u64]
+) {
+    let start = dst.len();
+    for s in 0..n {
+        let at = s *% STREAM_WORDS;
+        let urgency = word(in streams, inc(at));
+        let clamped = if urgency > MAX_URGENCY {
+            MAX_URGENCY
+        } else {
+            urgency
+        };
+        if clamped == u && (word(in streams, at +% 2) != 0) == incremental {
+            insert_sorted(inout dst, start, word(in streams, at));
+        }
+    }
+}
+
+// Insert after equal values in the current group only.
+fn insert_sorted(inout s: ChunkSeq[u64], start: u64, v: u64) {
     let n = s.len();
     s.push(v);
     let mut i = n;
     loop {
-        if i == 0 {
+        if i == start {
             return;
         }
-        let prev = word(in s.as_slice(), wrapping_sub(i, 1));
+        let prev = word(in s.as_slice(), i -% 1);
         if prev <= v {
             return;
         }
         let _a = s.try_set(i, prev);
-        let _b = s.try_set(wrapping_sub(i, 1), v);
-        i = wrapping_sub(i, 1);
+        let _b = s.try_set(i -% 1, v);
+        i = i -% 1;
     }
 }

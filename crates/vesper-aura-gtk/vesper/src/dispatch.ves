@@ -57,15 +57,15 @@ pub struct Inbox {
 }
 
 fn cell(state: u64, index: u64) -> u64 eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_get(wrapping_add(state, wrapping_mul(index, WORD_BYTES)))
+    AuraGlib::g_atomic_pointer_get(state +% (index *% WORD_BYTES))
 }
 
 fn set_cell(state: u64, index: u64, value: u64) eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_set(wrapping_add(state, wrapping_mul(index, WORD_BYTES)), value);
+    AuraGlib::g_atomic_pointer_set(state +% (index *% WORD_BYTES), value);
 }
 
 fn bump(state: u64, index: u64) eff [Ffi[AuraGlib]] {
-    set_cell(state, index, wrapping_add(cell(state, index), 1));
+    set_cell(state, index, (cell(state, index)) +% 1);
 }
 
 // A bounded channel; `capacity` must be at least 1.
@@ -82,7 +82,7 @@ pub fn dispatch_channel(
     set_cell(state, STATE_QUEUE, AuraGlib::g_async_queue_new());
     set_cell(state, STATE_CAPACITY, capacity);
     set_cell(state, STATE_HOLDERS, 1);
-    Result::Ok(Inbox { state: state })
+    Result::Ok(Inbox { state })
 }
 
 // A new sending half for the channel.
@@ -99,7 +99,7 @@ fn dispatcher_clone_state(state: u64) -> Dispatcher eff [Ffi[AuraGlib]] {
     AuraGlib::g_async_queue_lock(queue);
     bump(state, STATE_HOLDERS);
     AuraGlib::g_async_queue_unlock(queue);
-    Dispatcher { state: state }
+    Dispatcher { state }
 }
 
 // The state address, for handing a sender to a thread as one word; the
@@ -113,16 +113,41 @@ pub fn dispatcher_from_word(word: u64) -> Dispatcher {
     Dispatcher { state: word }
 }
 
+// GLib subtracts waiting consumers from the queue length.
+fn queued_count(length: i32) -> u64 {
+    if length <= 0 { 0 } else { wrapping_u64(length) }
+}
+
 // Enqueue without blocking; wake the main context when the inbox was waiting.
 pub fn dispatcher_send(
     in dispatcher: Dispatcher,
     message: u64
 ) -> Result[(), DispatchFault] eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let state = dispatcher.state;
+    let status = dispatcher_send_word(dispatcher.state, message);
+    if status == SEND_OK {
+        return Result::Ok(());
+    }
+    if status == SEND_CLOSED {
+        return Result::Err(DispatchFault::ChannelClosed);
+    }
+    if status == SEND_FULL {
+        return Result::Err(DispatchFault::QueueFull);
+    }
+    Result::Err(DispatchFault::NoCapacity)
+}
+
+pub const SEND_OK: u64 = 0;
+pub const SEND_CLOSED: u64 = 1;
+pub const SEND_FULL: u64 = 2;
+pub const SEND_NO_CAPACITY: u64 = 3;
+
+// A retained worker can only pass scalar values. The owner must keep
+// the dispatcher that supplied this word alive until the worker joins.
+pub fn dispatcher_send_word(state: u64, message: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let queue = cell(state, STATE_QUEUE);
     let item = AuraLibc::calloc(MESSAGE_CELL_COUNT, WORD_BYTES);
     if item == NULL {
-        return Result::Err(DispatchFault::NoCapacity);
+        return SEND_NO_CAPACITY;
     }
     AuraGlib::g_atomic_pointer_set(item, message);
     AuraGlib::g_async_queue_lock(queue);
@@ -130,13 +155,13 @@ pub fn dispatcher_send(
         bump(state, STATE_REJECTED_CLOSED);
         AuraGlib::g_async_queue_unlock(queue);
         AuraLibc::free(item);
-        return Result::Err(DispatchFault::ChannelClosed);
+        return SEND_CLOSED;
     }
-    if widen_u64(AuraGlib::g_async_queue_length_unlocked(queue)) >= cell(state, STATE_CAPACITY) {
+    if queued_count(AuraGlib::g_async_queue_length_unlocked(queue)) >= cell(state, STATE_CAPACITY) {
         bump(state, STATE_REJECTED_FULL);
         AuraGlib::g_async_queue_unlock(queue);
         AuraLibc::free(item);
-        return Result::Err(DispatchFault::QueueFull);
+        return SEND_FULL;
     }
     AuraGlib::g_async_queue_push_unlocked(queue, item);
     bump(state, STATE_SENT);
@@ -149,7 +174,7 @@ pub fn dispatcher_send(
     if waiting != NO_WAKE {
         AuraGlib::g_main_context_wakeup(NULL);
     }
-    Result::Ok(())
+    SEND_OK
 }
 
 pub fn dispatcher_is_open(in dispatcher: Dispatcher) -> bool eff [Ffi[AuraGlib]] {
@@ -218,7 +243,7 @@ pub fn inbox_closed(in inbox: Inbox) -> bool eff [Ffi[AuraGlib]] {
 
 // Number of undelivered messages.
 pub fn inbox_len(in inbox: Inbox) -> u64 eff [Ffi[AuraGlib]] {
-    widen_u64(AuraGlib::g_async_queue_length(cell(inbox.state, STATE_QUEUE)))
+    queued_count(AuraGlib::g_async_queue_length(cell(inbox.state, STATE_QUEUE)))
 }
 
 pub fn inbox_stats(in inbox: Inbox) -> DispatchStats eff [Ffi[AuraGlib]] {
@@ -279,7 +304,7 @@ pub fn dispatcher_drop(sink dispatcher: Dispatcher) eff [Ffi[AuraGlib], Ffi[Aura
 // last holder frees the queued messages, the queue and the state.
 fn release(state: u64) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let queue = cell(state, STATE_QUEUE);
-    set_cell(state, STATE_HOLDERS, wrapping_sub(cell(state, STATE_HOLDERS), 1));
+    set_cell(state, STATE_HOLDERS, (cell(state, STATE_HOLDERS)) -% 1);
     let last = cell(state, STATE_HOLDERS) == 0;
     if last {
         loop {

@@ -79,10 +79,10 @@ fn fail(kind: ErrorKind) -> Unit eff [Fail[Error]] {
 
 // `add`: checked, Overflow on wrap.
 fn add(a: u64, b: u64) -> u64 eff [Fail[Error]] {
-    if b > wrapping_sub(U64_MAX, a) {
+    if b > (U64_MAX -% a) {
         fail(ErrorKind::Overflow);
     }
-    wrapping_add(a, b)
+    (a +% b)
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
@@ -99,20 +99,20 @@ fn byte(in pool: Slice[u8], i: u64) -> u64 {
     }
 }
 
-fn next(inout c: Check, in w: Slice[u64]) -> u64 {
+fn next(inout c.{at}: Check, in w: Slice[u64]) -> u64 {
     let v = word(in w, c.at);
-    c.at = wrapping_add(c.at, 1);
+    c.at = c.at +% 1;
     v
 }
 
-fn charge(inout c: Check, n: u64) -> Unit eff [Fail[Error]] {
+fn charge(inout c.{work, lim.max_work}: Check, n: u64) -> Unit eff [Fail[Error]] {
     c.work = add(c.work, n);
     if c.work > c.lim.max_work {
         fail(ErrorKind::WorkLimit);
     }
 }
 
-fn token(inout c: Check) -> Unit eff [Fail[Error]] {
+fn token(inout c.{lim.max_work, tokens, work, lim.max_tokens}: Check) -> Unit eff [Fail[Error]] {
     charge(inout c, 1);
     c.tokens = add(c.tokens, 1);
     if c.tokens > c.lim.max_tokens {
@@ -120,7 +120,10 @@ fn token(inout c: Check) -> Unit eff [Fail[Error]] {
     }
 }
 
-fn string_bytes(inout c: Check, n: u64) -> Unit eff [Fail[Error]] {
+fn string_bytes(
+    inout c.{strings, lim.max_string_bytes, lim.max_total_string_bytes}: Check,
+    n: u64
+) -> Unit eff [Fail[Error]] {
     if n > c.lim.max_string_bytes {
         fail(ErrorKind::StringLimit);
     }
@@ -165,11 +168,11 @@ const WORD_BYTES: u64 = 8;
 // `x - n` only starts at a byte that is below `n`).
 fn word_escapes(x: u64) -> bool {
     let not_x = x ^ U64_MAX;
-    let control = wrapping_sub(x, SPACES) & not_x;
+    let control = (x -% SPACES) & not_x;
     let q = x ^ QUOTES;
-    let quote_bits = wrapping_sub(q, ONES) & (q ^ U64_MAX);
+    let quote_bits = (q -% ONES) & (q ^ U64_MAX);
     let k = x ^ BACKSLASHES;
-    let backslash = wrapping_sub(k, ONES) & (k ^ U64_MAX);
+    let backslash = (k -% ONES) & (k ^ U64_MAX);
     ((control | quote_bits | backslash) & HIGHS) != 0
 }
 
@@ -179,7 +182,7 @@ const PLAIN_FILL: u64 = 0x4141414141414141;
 fn tail_word(in pool: Slice[u8], p: u64, r: u64) -> Option[u64] {
     match pool.try_read_u64_le(p) {
         Option::Some(x) => {
-            let keep = wrapping_sub(bit_shl(1, wrapping_mul(r, WORD_BYTES)), 1);
+            let keep = bit_shl(1, r *% WORD_BYTES) -% 1;
             Option::Some((x & keep) | (PLAIN_FILL & (keep ^ U64_MAX)))
         }
         Option::None => Option::None,
@@ -198,20 +201,25 @@ fn escape_or_plain_width(b: u64) -> u64 {
     if b >= Ascii::Space && b != Ascii::Quote && b != Ascii::Backslash {
         0
     } else {
-        wrapping_sub(escaped_width(b), 1)
+        escaped_width(b) -% 1
     }
 }
 
-fn string(inout c: Check, in pool: Slice[u8], off: u64, len: u64) -> u64 eff [Fail[Error]] {
+fn string(
+    inout c.{lim.max_string_bytes, lim.max_total_string_bytes, lim.max_work, strings, work}: Check,
+    in pool: Slice[u8],
+    off: u64,
+    len: u64
+) -> u64 eff [Fail[Error]] {
     string_bytes(inout c, len);
     charge(inout c, len);
     // Plain bytes are one byte each; only escaped bytes are widened, and
     // a word of eight plain bytes is skipped at once.
     let mut size: u64 = add(DELIMITERS_LEN, len);
-    let end = wrapping_add(off, len);
+    let end = off +% len;
     let mut p = off;
     loop {
-        if wrapping_add(p, WORD_BYTES) > end || end > pool.len() {
+        if (p +% WORD_BYTES) > end || end > pool.len() {
             break;
         }
         let mut w = pool_word(in pool, p);
@@ -221,11 +229,11 @@ fn string(inout c: Check, in pool: Slice[u8], off: u64, len: u64) -> u64 eff [Fa
                 w = w >> BYTE_BITS;
             }
         }
-        p = wrapping_add(p, WORD_BYTES);
+        p = p +% WORD_BYTES;
     }
     if p < end {
         // A short tail with no escaped byte needs no byte loop.
-        match tail_word(in pool, p, wrapping_sub(end, p)) {
+        match tail_word(in pool, p, end -% p) {
             Option::Some(x) => {
                 if !word_escapes(x) {
                     return size;
@@ -238,8 +246,8 @@ fn string(inout c: Check, in pool: Slice[u8], off: u64, len: u64) -> u64 eff [Fa
         if p >= end {
             break;
         }
-        size = add(size, wrapping_sub(escaped_width(byte(in pool, p)), 1));
-        p = wrapping_add(p, 1);
+        size = add(size, escaped_width(byte(in pool, p)) -% 1);
+        p = p +% 1;
     }
     size
 }
@@ -267,18 +275,18 @@ fn digits(n: u64) -> u64 {
     let mut x = n / TEN_POW_4;
     loop {
         if x < DECIMAL_BASE {
-            return wrapping_add(d, 1);
+            return d +% 1;
         }
         if x < TEN_POW_2 {
-            return wrapping_add(d, 2);
+            return d +% 2;
         }
         if x < TEN_POW_3 {
-            return wrapping_add(d, 3);
+            return d +% 3;
         }
         if x < TEN_POW_4 {
-            return wrapping_add(d, DECIMAL_DIGITS_4);
+            return d +% DECIMAL_DIGITS_4;
         }
-        d = wrapping_add(d, DECIMAL_DIGITS_4);
+        d = d +% DECIMAL_DIGITS_4;
         x = x / TEN_POW_4;
     }
 }
@@ -292,8 +300,8 @@ fn slices_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 fn same_bytes(in pool: Slice[u8], a: u64, b: u64, n: u64) -> bool {
-    let a_end = wrapping_add(a, n);
-    let b_end = wrapping_add(b, n);
+    let a_end = a +% n;
+    let b_end = b +% n;
     if a_end < a || b_end < b || a_end > pool.len() || b_end > pool.len() {
         return n == 0;
     }
@@ -451,7 +459,7 @@ fn value(
     } else if tag == TAG_I64 {
         let v = wrapping_i64(next(inout c, in w));
         if v < 0 {
-            add(1, digits(wrapping_sub(0, wrapping_u64(v))))
+            add(1, digits(0 -% wrapping_u64(v)))
         } else {
             digits(wrapping_u64(v))
         }
@@ -460,7 +468,7 @@ fn value(
         if ((bits >> MANTISSA_BITS) & EXPONENT_MASK) == EXPONENT_MASK {
             fail(ErrorKind::Number);
         }
-        charge(inout c, wrapping_mul(FLOAT_FORMAT_PASS_WORK, FLOAT_PASSES));
+        charge(inout c, FLOAT_FORMAT_PASS_WORK *% FLOAT_PASSES);
         let s = shortest(bits);
         let len = shortest_len(s);
         if len > FLOAT_TEXT_BYTES {
@@ -480,7 +488,7 @@ fn value(
             if i != 0 {
                 size = add(size, 1);
             }
-            let s = value(inout c, in w, in pool, wrapping_add(depth, 1), inout floats);
+            let s = value(inout c, in w, in pool, depth +% 1, inout floats);
             size = add(size, s);
         }
         size
@@ -491,7 +499,7 @@ fn value(
         // Keys seen so far: first MAX_STACK_KEYS on the stack, overflow in `extra`.
         let mut small = empty_small_keys();
         let mut extra: ChunkSeq[u64] = if count > MAX_STACK_KEYS {
-            ChunkSeq::with_capacity(wrapping_mul(wrapping_sub(count, MAX_STACK_KEYS), KEY_WORDS))
+            ChunkSeq::with_capacity((count -% MAX_STACK_KEYS) *% KEY_WORDS)
         } else {
             ChunkSeq::new()
         };
@@ -515,14 +523,14 @@ fn value(
                 }
             }
             if i >= MAX_STACK_KEYS {
-                let extra_count = wrapping_sub(i, MAX_STACK_KEYS);
+                let extra_count = i -% MAX_STACK_KEYS;
                 for j in 0..extra_count {
-                    let base = wrapping_mul(j, KEY_WORDS);
+                    let base = j *% KEY_WORDS;
                     let p_off = match extra.try_get(base) {
                         Option::Some(v) => v,
                         Option::None => 0,
                     };
-                    let p_len = match extra.try_get(wrapping_add(base, 1)) {
+                    let p_len = match extra.try_get(base +% 1) {
                         Option::Some(v) => v,
                         Option::None => 0,
                     };
@@ -544,7 +552,7 @@ fn value(
             }
             let ks = string(inout c, in pool, off, len);
             size = add(size, add(ks, 1));
-            let s = value(inout c, in w, in pool, wrapping_add(depth, 1), inout floats);
+            let s = value(inout c, in w, in pool, depth +% 1, inout floats);
             size = add(size, s);
         }
         size
@@ -557,7 +565,7 @@ fn encode_size_with_floats(
     lim: EncodeLimits,
     inout floats: ChunkSeq[Shortest]
 ) -> u64 eff [Fail[Error]] {
-    let mut c = Check { lim: lim, work: 0, tokens: 0, strings: 0, at: 0 };
+    let mut c = Check { lim, work: 0, tokens: 0, strings: 0, at: 0 };
     let size = value(inout c, in w, in pool, 0, inout floats);
     // One additional unit per byte covers the write pass.
     charge(inout c, size);
@@ -587,9 +595,9 @@ copy struct W {
     float_at: u64
 }
 
-fn put(inout r#out: Slice[u8], inout wr: W, b: u64) {
+fn put(inout r#out: Slice[u8], inout wr.{pos}: W, b: u64) {
     r#out.try_set(wr.pos, wrapping_u8(b));
-    wr.pos = wrapping_add(wr.pos, 1);
+    wr.pos = wr.pos +% 1;
 }
 
 // `null`, `true` and the `alse` of `false` as little-endian u32 words.
@@ -598,27 +606,27 @@ const TRUE_WORD: u32 = 0x65757274;
 const ALSE_WORD: u32 = 0x65736c61;
 
 // Four literal bytes at once.
-fn put_word4(inout r#out: Slice[u8], inout wr: W, x: u32) {
+fn put_word4(inout r#out: Slice[u8], inout wr.{pos}: W, x: u32) {
     r#out.try_write_u32_le(wr.pos, x);
-    wr.pos = wrapping_add(wr.pos, 4);
+    wr.pos = wr.pos +% 4;
 }
 
-fn take(inout wr: W, in w: Slice[u64]) -> u64 {
+fn take(inout wr.{at}: W, in w: Slice[u64]) -> u64 {
     let v = word(in w, wr.at);
-    wr.at = wrapping_add(wr.at, 1);
+    wr.at = wr.at +% 1;
     v
 }
 
-fn put_integer(inout r#out: Slice[u8], inout wr: W, n: u64) {
+fn put_integer(inout r#out: Slice[u8], inout wr.{pos}: W, n: u64) {
     if n < DECIMAL_BASE {
-        put(inout r#out, inout wr, wrapping_add(Ascii::Zero, n));
+        put(inout r#out, inout wr, Ascii::Zero +% n);
         return;
     }
     if n < TEN_POW_2 {
         let q = n / DECIMAL_BASE;
-        let rem = wrapping_sub(n, wrapping_mul(q, DECIMAL_BASE));
-        put(inout r#out, inout wr, wrapping_add(Ascii::Zero, q));
-        put(inout r#out, inout wr, wrapping_add(Ascii::Zero, rem));
+        let rem = n -% (q *% DECIMAL_BASE);
+        put(inout r#out, inout wr, Ascii::Zero +% q);
+        put(inout r#out, inout wr, Ascii::Zero +% rem);
         return;
     }
     let d = if n < TEN_POW_3 {
@@ -634,24 +642,24 @@ fn put_integer(inout r#out: Slice[u8], inout wr: W, n: u64) {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let q = x / DECIMAL_BASE;
-        let rem = wrapping_sub(x, wrapping_mul(q, DECIMAL_BASE));
-        r#out.try_set(wrapping_add(wr.pos, i), wrapping_u8(wrapping_add(Ascii::Zero, rem)));
+        let rem = x -% (q *% DECIMAL_BASE);
+        r#out.try_set(wr.pos +% i, wrapping_u8(Ascii::Zero +% rem));
         x = q;
     }
-    wr.pos = wrapping_add(wr.pos, d);
+    wr.pos = wr.pos +% d;
 }
 
 fn hex(n: u64) -> u64 {
     if n < DECIMAL_BASE {
-        wrapping_add(Ascii::Zero, n)
+        Ascii::Zero +% n
     } else {
-        wrapping_add(HEX_LETTER_OFFSET, n)
+        HEX_LETTER_OFFSET +% n
     }
 }
 
-fn put_escaped_byte(inout r#out: Slice[u8], inout wr: W, b: u64) {
+fn put_escaped_byte(inout r#out: Slice[u8], inout wr.{pos}: W, b: u64) {
     if b >= Ascii::Space && b != Ascii::Quote && b != Ascii::Backslash {
         put(inout r#out, inout wr, b);
     } else if b == Ascii::Quote || b == Ascii::Backslash {
@@ -684,32 +692,32 @@ fn put_escaped_byte(inout r#out: Slice[u8], inout wr: W, b: u64) {
     }
 }
 
-fn put_string(inout r#out: Slice[u8], inout wr: W, in pool: Slice[u8], off: u64, len: u64) {
+fn put_string(inout r#out: Slice[u8], inout wr.{pos}: W, in pool: Slice[u8], off: u64, len: u64) {
     put(inout r#out, inout wr, Ascii::Quote);
-    let end = wrapping_add(off, len);
+    let end = off +% len;
     let mut p = off;
     loop {
         // Eight plain bytes are written as one word.
-        if wrapping_add(p, WORD_BYTES) <= end && end <= pool.len() {
+        if (p +% WORD_BYTES) <= end && end <= pool.len() {
             let mut x = pool_word(in pool, p);
             if !word_escapes(x) {
                 r#out.try_write_u64_le(wr.pos, x);
-                wr.pos = wrapping_add(wr.pos, WORD_BYTES);
+                wr.pos = wr.pos +% WORD_BYTES;
             } else {
                 for _k in 0..WORD_BYTES {
                     put_escaped_byte(inout r#out, inout wr, x & BYTE_MASK);
                     x = x >> BYTE_BITS;
                 }
             }
-            p = wrapping_add(p, WORD_BYTES);
+            p = p +% WORD_BYTES;
             continue;
         } else if p < end && end <= pool.len() {
             // A short plain tail is copied in one block.
-            match tail_word(in pool, p, wrapping_sub(end, p)) {
+            match tail_word(in pool, p, end -% p) {
                 Option::Some(x) => {
                     if !word_escapes(x) {
                         r#out.try_copy_from(wr.pos, in pool[p..end]);
-                        wr.pos = wrapping_add(wr.pos, wrapping_sub(end, p));
+                        wr.pos = wr.pos +% (end -% p);
                         break;
                     }
                 }
@@ -720,7 +728,7 @@ fn put_string(inout r#out: Slice[u8], inout wr: W, in pool: Slice[u8], off: u64,
             break;
         }
         let b = byte(in pool, p);
-        p = wrapping_add(p, 1);
+        p = p +% 1;
         put_escaped_byte(inout r#out, inout wr, b);
     }
     put(inout r#out, inout wr, Ascii::Quote);
@@ -750,7 +758,7 @@ fn write_value(
         let v = wrapping_i64(take(inout wr, in w));
         if v < 0 {
             put(inout r#out, inout wr, Ascii::Minus);
-            put_integer(inout r#out, inout wr, wrapping_sub(0, wrapping_u64(v)));
+            put_integer(inout r#out, inout wr, 0 -% wrapping_u64(v));
         } else {
             put_integer(inout r#out, inout wr, wrapping_u64(v));
         }
@@ -760,9 +768,9 @@ fn write_value(
             Option::Some(cached) => cached,
             Option::None => shortest(bits),
         };
-        wr.float_at = wrapping_add(wr.float_at, 1);
+        wr.float_at = wr.float_at +% 1;
         put_shortest(inout r#out, wr.pos, s);
-        wr.pos = wrapping_add(wr.pos, shortest_len(s));
+        wr.pos = wr.pos +% shortest_len(s);
     } else if tag == TAG_STRING {
         let off = take(inout wr, in w);
         let len = take(inout wr, in w);
@@ -771,12 +779,12 @@ fn write_value(
         let off = take(inout wr, in w);
         let len = take(inout wr, in w);
         let n = take(inout wr, in w);
-        wr.at = wrapping_add(wr.at, wrapping_mul(n, RAW_TOKEN_WORDS));
-        let end = wrapping_add(off, len);
+        wr.at = wr.at +% (n *% RAW_TOKEN_WORDS);
+        let end = off +% len;
         if len != 0 && end <= pool.len() {
             r#out.try_copy_from(wr.pos, in pool[off..end]);
         }
-        wr.pos = wrapping_add(wr.pos, len);
+        wr.pos = wr.pos +% len;
     } else if tag == TAG_ARRAY {
         let count = take(inout wr, in w);
         put(inout r#out, inout wr, Ascii::Lbracket);

@@ -2,9 +2,10 @@
 // `src/packages/script/cli.rs` does (#7643, part of #6624).
 use @vesper/ast::{
     Ast, adt_at, effect_node_at, effects_at, field_at, fn_node_at, item_at, item_count, list_at,
-    list_len, none, param_at, push_symbol, symbol_eq, type_at, variant_at
+    list_len, none, param_at, push_symbol, symbol_eq, symbol_eq_bytes, type_at, variant_at
 };
 use @vesper/ast::lower::{lower_surface_source_limits};
+use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_affine, k_at, k_colon, k_copy, k_dot_dot_eq, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren,
@@ -100,7 +101,6 @@ const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 
-const INITIAL_BUCKETS: u64 = 26;
 const MAX_TYPE_DEPTH: u64 = 32;
 
 copy struct BoundVal {
@@ -180,7 +180,7 @@ fn has_bytes(in hay: Slice[u8], in needle: Str) -> bool {
     if want.len() > hay.len() {
         return false;
     }
-    let last = wrapping_sub(hay.len(), want.len());
+    let last = hay.len() -% want.len();
     let mut i: u64 = 0;
     loop {
         if i > last {
@@ -188,7 +188,7 @@ fn has_bytes(in hay: Slice[u8], in needle: Str) -> bool {
         }
         let mut hit = true;
         for j in 0..want.len() {
-            if byte_at(in hay, wrapping_add(i, j)) != byte_at(in want, j) {
+            if byte_at(in hay, i +% j) != byte_at(in want, j) {
                 hit = false;
                 break;
             }
@@ -196,7 +196,7 @@ fn has_bytes(in hay: Slice[u8], in needle: Str) -> bool {
         if hit {
             return true;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     false
 }
@@ -347,7 +347,7 @@ fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL_BASE {
         push_decimal(inout r#out, value / DECIMAL_BASE);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+    r#out.push(wrapping_u8((value % DECIMAL_BASE) +% DIGIT_ZERO));
 }
 
 fn push_quoted(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
@@ -381,7 +381,7 @@ fn extract_preceding_docs(
     let mut line_end = offset;
     let mut found_nl = false;
     while line_end > 0 {
-        let prev = wrapping_sub(line_end, 1);
+        let prev = line_end -% 1;
         if byte_at(in source, prev) == NEWLINE {
             found_nl = true;
             line_end = prev;
@@ -399,40 +399,40 @@ fn extract_preceding_docs(
     let mut cur_end = line_end;
     loop {
         let mut line_start = cur_end;
-        while line_start > 0 && byte_at(in source, wrapping_sub(line_start, 1)) != NEWLINE {
-            line_start = wrapping_sub(line_start, 1);
+        while line_start > 0 && byte_at(in source, line_start -% 1) != NEWLINE {
+            line_start = line_start -% 1;
         }
         let mut s = line_start;
         let mut e = cur_end;
         while s < e && is_space_or_tab(byte_at(in source, s)) {
-            s = wrapping_add(s, 1);
+            s = s +% 1;
         }
-        while e > s && is_space_or_tab(byte_at(in source, wrapping_sub(e, 1))) {
-            e = wrapping_sub(e, 1);
+        while e > s && is_space_or_tab(byte_at(in source, e -% 1)) {
+            e = e -% 1;
         }
         let prefix = DOC_PREFIX.as_bytes();
-        if wrapping_sub(e, s) < prefix.len()
-            || !slice_eq_str(in source[s..wrapping_add(s, prefix.len())], in DOC_PREFIX)
+        if (e -% s) < prefix.len()
+            || !slice_eq_str(in source[s..(s +% prefix.len())], in DOC_PREFIX)
         {
             break;
         }
-        let mut ds = wrapping_add(s, prefix.len());
+        let mut ds = s +% prefix.len();
         while ds < e && is_space_or_tab(byte_at(in source, ds)) {
-            ds = wrapping_add(ds, 1);
+            ds = ds +% 1;
         }
-        while e > ds && is_space_or_tab(byte_at(in source, wrapping_sub(e, 1))) {
-            e = wrapping_sub(e, 1);
+        while e > ds && is_space_or_tab(byte_at(in source, e -% 1)) {
+            e = e -% 1;
         }
         lines.push(SpanRange { start: ds, end: e });
         if line_start == 0 {
             break;
         }
-        cur_end = wrapping_sub(line_start, 1);
+        cur_end = line_start -% 1;
     }
     let mut k = lines.len();
     let mut first = true;
     while k > 0 {
-        k = wrapping_sub(k, 1);
+        k = k -% 1;
         let r = lines.try_get(k).unwrap_or(SpanRange { start: 0, end: 0 });
         if !first {
             docs.push(SPACE);
@@ -443,96 +443,96 @@ fn extract_preceding_docs(
     (start_out, docs.len())
 }
 
-fn parse_bound_int(
-    in source: Slice[u8],
-    in sig_kinds: Slice[u8],
-    in sig_starts: Slice[u64],
-    in sig_ends: Slice[u64],
-    inout at: u64
-) -> BoundVal {
-    let n = sig_kinds.len();
+fn parse_bound_int(in source: Slice[u8], in tokens: Tokens, inout at: u64) -> BoundVal {
+    let n = tokens.slots.len();
     if at >= n {
         return BoundVal { neg: false, mag: 0, valid: false };
     }
     let mut neg = false;
-    if sig_kinds.try_get(at) == Option::Some(k_minus()) {
+    if tokens.kind.try_get(tokens.slots.try_get(at).unwrap_or(0)) == Option::Some(k_minus()) {
         neg = true;
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         if at >= n {
             return BoundVal { neg: false, mag: 0, valid: false };
         }
     }
-    if sig_kinds.try_get(at) != Option::Some(k_int()) {
+    if tokens.kind.try_get(tokens.slots.try_get(at).unwrap_or(0)) != Option::Some(k_int()) {
         return BoundVal { neg: false, mag: 0, valid: false };
     }
-    let s = sig_starts.try_get(at).unwrap_or(0);
-    let e = sig_ends.try_get(at).unwrap_or(0);
-    at = wrapping_add(at, 1);
-    let mut cleaned = ChunkSeq::new[u8]();
-    for i in s..e {
-        let b = byte_at(in source, i);
-        if b != UNDERSCORE {
-            cleaned.push(b);
-        }
-    }
-    let bytes = cleaned.as_slice();
+    let tok = tokens.slots.try_get(at).unwrap_or(0);
+    let s = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
+    let e = token_end(in tokens, tok);
+    at = at +% 1;
+    let bytes = source[s..e];
     let mut base = DECIMAL_BASE;
     let mut idx: u64 = 0;
-    if bytes.len() >= 2
-        && byte_at(in bytes, 0) == DIGIT_ZERO
-        && (byte_at(in bytes, 1) == LOWER_X || byte_at(in bytes, 1) == UPPER_X)
-    {
-        base = HEX_BASE;
-        idx = 2;
+    while idx < bytes.len() && byte_at(in bytes, idx) == UNDERSCORE {
+        idx = idx +% 1;
     }
-    if idx >= bytes.len() {
-        return BoundVal { neg: false, mag: 0, valid: false };
+    if idx < bytes.len() && byte_at(in bytes, idx) == DIGIT_ZERO {
+        let mut prefix = idx +% 1;
+        while prefix < bytes.len() && byte_at(in bytes, prefix) == UNDERSCORE {
+            prefix = prefix +% 1;
+        }
+        if prefix < bytes.len()
+            && (byte_at(in bytes, prefix) == LOWER_X || byte_at(in bytes, prefix) == UPPER_X)
+        {
+            base = HEX_BASE;
+            idx = prefix +% 1;
+        }
     }
+    let mut saw_digit = false;
     let mut mag: u64 = 0;
     while idx < bytes.len() {
         let b = byte_at(in bytes, idx);
+        if b == UNDERSCORE {
+            idx = idx +% 1;
+            continue;
+        }
+        saw_digit = true;
         let mut digit: u64 = 0;
         if b >= DIGIT_ZERO && b <= DIGIT_NINE {
-            digit = widen_u64(wrapping_sub(b, DIGIT_ZERO));
+            digit = widen_u64(b -% DIGIT_ZERO);
         } else if base == HEX_BASE && b >= LOWER_A && b <= LOWER_F {
-            digit = wrapping_add(widen_u64(wrapping_sub(b, LOWER_A)), HEX_DIGIT_OFFSET);
+            digit = widen_u64(b -% LOWER_A) +% HEX_DIGIT_OFFSET;
         } else if base == HEX_BASE && b >= UPPER_A && b <= UPPER_F {
-            digit = wrapping_add(widen_u64(wrapping_sub(b, UPPER_A)), HEX_DIGIT_OFFSET);
+            digit = widen_u64(b -% UPPER_A) +% HEX_DIGIT_OFFSET;
         } else {
             return BoundVal { neg: false, mag: 0, valid: false };
         }
         if digit >= base {
             return BoundVal { neg: false, mag: 0, valid: false };
         }
-        let limit = wrapping_sub(U64_MAX_MAG, digit) / base;
+        let limit = (U64_MAX_MAG -% digit) / base;
         if mag > limit {
             return BoundVal { neg: false, mag: 0, valid: false };
         }
-        mag = wrapping_add(wrapping_mul(mag, base), digit);
-        idx = wrapping_add(idx, 1);
+        mag = (mag *% base) +% digit;
+        idx = idx +% 1;
+    }
+    if !saw_digit {
+        return BoundVal { neg: false, mag: 0, valid: false };
     }
     if mag == 0 {
         neg = false;
     }
-    BoundVal { neg: neg, mag: mag, valid: true }
+    BoundVal { neg, mag, valid: true }
 }
 
 fn parse_bounds(
     in source: Slice[u8],
-    in sig_kinds: Slice[u8],
-    in sig_starts: Slice[u64],
-    in sig_ends: Slice[u64],
+    in tokens: Tokens,
     inout at: u64
 ) -> (bool, BoundVal, BoundVal) {
-    let lower = parse_bound_int(in source, in sig_kinds, in sig_starts, in sig_ends, inout at);
-    if !lower.valid || at >= sig_kinds.len() {
+    let lower = parse_bound_int(in source, in tokens, inout at);
+    if !lower.valid || at >= tokens.slots.len() {
         return (false, lower, lower);
     }
-    if sig_kinds.try_get(at) != Option::Some(k_dot_dot_eq()) {
+    if tokens.kind.try_get(tokens.slots.try_get(at).unwrap_or(0)) != Option::Some(k_dot_dot_eq()) {
         return (false, lower, lower);
     }
-    at = wrapping_add(at, 1);
-    let upper = parse_bound_int(in source, in sig_kinds, in sig_starts, in sig_ends, inout at);
+    at = at +% 1;
+    let upper = parse_bound_int(in source, in tokens, inout at);
     (upper.valid, lower, upper)
 }
 
@@ -542,9 +542,6 @@ fn find_field_source(
     in a: Ast,
     sym: u32
 ) -> Option[FieldSource] {
-    let mut name_bytes = ChunkSeq::new[u8]();
-    push_symbol(in a, sym, inout name_bytes);
-    let want = name_bytes.as_slice();
     for i in 0..sources.len() {
         let fs = sources
             .try_get(i)
@@ -562,17 +559,8 @@ fn find_field_source(
                 max_mag: 0
             });
         let got = source[fs.name_start..fs.name_end];
-        if got.len() == want.len() {
-            let mut same = true;
-            for j in 0..want.len() {
-                if byte_at(in got, j) != byte_at(in want, j) {
-                    same = false;
-                    break;
-                }
-            }
-            if same {
-                return Option::Some(fs);
-            }
+        if symbol_eq_bytes(in a, sym, in got) {
+            return Option::Some(fs);
         }
     }
     Option::None
@@ -611,7 +599,7 @@ fn field_kind_of(in a: Ast, ty: u32) -> (bool, u8, u8, bool) {
 }
 
 fn is_valid_snake_name(in name: Slice[u8]) -> bool {
-    if name.len() == 0 {
+    if name.is_empty() {
         return false;
     }
     if slice_eq_str(in name, in HELP_NAME) {
@@ -621,7 +609,7 @@ fn is_valid_snake_name(in name: Slice[u8]) -> bool {
     if first < LOWER_A || first > LOWER_Z {
         return false;
     }
-    if byte_at(in name, wrapping_sub(name.len(), 1)) == UNDERSCORE {
+    if byte_at(in name, name.len() -% 1) == UNDERSCORE {
         return false;
     }
     let mut prev_under = false;
@@ -647,7 +635,7 @@ fn push_type_text(in a: Ast, ty: u32, depth: u64, inout r#out: ChunkSeq[u8]) -> 
         return false;
     }
     let node = type_at(in a, ty);
-    let next_depth = wrapping_add(depth, 1);
+    let next_depth = depth +% 1;
     if node.kind == TY_NAMED {
         push_symbol(in a, node.a, inout r#out);
         let argc = list_len(in a, node.b);
@@ -691,16 +679,12 @@ fn type_is_unit(in a: Ast, ty: u32) -> bool {
 }
 
 fn push_long_flag(in a: Ast, sym: u32, inout r#out: ChunkSeq[u8]) {
-    let mut name = ChunkSeq::new[u8]();
-    push_symbol(in a, sym, inout name);
     push_str(inout r#out, in "--");
-    let bytes = name.as_slice();
-    for i in 0..bytes.len() {
-        let b = byte_at(in bytes, i);
-        if b == UNDERSCORE {
-            r#out.push(DASH);
-        } else {
-            r#out.push(b);
+    let start = r#out.len();
+    push_symbol(in a, sym, inout r#out);
+    for i in start..r#out.len() {
+        if r#out.try_get(i) == Option::Some(UNDERSCORE) {
+            let _ = r#out.try_set(i, DASH);
         }
     }
 }
@@ -777,6 +761,14 @@ fn build_help(
     help
 }
 
+// Field names have already passed is_valid_snake_name.
+fn push_flag_message(in a: Ast, sym: u32, in message: Str, inout r#out: ChunkSeq[u8]) {
+    r#out.push(QUOTE);
+    push_str(inout r#out, in message);
+    push_long_flag(in a, sym, inout r#out);
+    r#out.push(QUOTE);
+}
+
 fn write_field_code(
     in a: Ast,
     in prefix: Slice[u8],
@@ -797,30 +789,32 @@ fn write_field_code(
         push_str(inout r#out, in ");\n");
         return;
     }
-    let mut long_flag = ChunkSeq::new[u8]();
-    push_long_flag(in a, f.name_sym, inout long_flag);
-    let mut invalid_msg = ChunkSeq::new[u8]();
-    push_str(inout invalid_msg, in "invalid value for ");
-    invalid_msg.extend(in long_flag.as_slice());
-    let mut missing_msg = ChunkSeq::new[u8]();
-    push_str(inout missing_msg, in "missing ");
-    missing_msg.extend(in long_flag.as_slice());
-
-    let mut val_expr = ChunkSeq::new[u8]();
+    push_str(inout r#out, in "let ");
+    r#out.extend(in prefix);
+    push_str(inout r#out, in "field_");
+    push_decimal(inout r#out, index);
+    push_str(inout r#out, in " = match ");
+    r#out.extend(in prefix);
+    push_str(inout r#out, in "field_bytes(in values.as_slice(), ");
+    push_decimal(inout r#out, index);
+    push_str(inout r#out, in ") {\n        Option::Some(raw) => ");
+    if f.optional {
+        push_str(inout r#out, in "Option::Some(");
+    }
     if f.kind == VAL_TEXT {
         push_str(
-            inout val_expr,
+            inout r#out,
             in "match String::from_utf8(in raw.as_slice()) {\n            Option::Some(text) => text,\n            Option::None => return "
         );
-        val_expr.extend(in status);
-        push_str(inout val_expr, in "(");
-        val_expr.extend(in prefix);
-        push_str(inout val_expr, in "usage_error(in ");
-        push_quoted(inout val_expr, in invalid_msg.as_slice());
-        push_str(inout val_expr, in ")),\n        }");
+        r#out.extend(in status);
+        push_str(inout r#out, in "(");
+        r#out.extend(in prefix);
+        push_str(inout r#out, in "usage_error(in ");
+        push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
+        push_str(inout r#out, in ")),\n        }");
     } else if f.kind == VAL_OS_STRING {
-        val_expr.extend(in prefix);
-        push_str(inout val_expr, in "os_bytes(in raw.as_slice())");
+        r#out.extend(in prefix);
+        push_str(inout r#out, in "os_bytes(in raw.as_slice())");
     } else {
         let parse_fn = if integer_is_signed(f.int_kind) {
             "parse_i64"
@@ -842,62 +836,49 @@ fn write_field_code(
         let cmp_min = min_neg != base_signed || min_mag != base_min_mag;
         let cmp_max = max_neg || max_mag != base_max_mag;
 
-        push_str(inout val_expr, in "{\n                let number = match ");
-        val_expr.extend(in prefix);
-        push_str(inout val_expr, in parse_fn);
+        push_str(inout r#out, in "{\n                let number = match ");
+        r#out.extend(in prefix);
+        push_str(inout r#out, in parse_fn);
         push_str(
-            inout val_expr,
+            inout r#out,
             in "(in raw.as_slice()) {\n                    Result::Ok(number) => number,\n                    Result::Err(_) => return "
         );
-        val_expr.extend(in status);
-        push_str(inout val_expr, in "(");
-        val_expr.extend(in prefix);
-        push_str(inout val_expr, in "usage_error(in ");
-        push_quoted(inout val_expr, in invalid_msg.as_slice());
-        push_str(inout val_expr, in ")),\n                };\n                ");
+        r#out.extend(in status);
+        push_str(inout r#out, in "(");
+        r#out.extend(in prefix);
+        push_str(inout r#out, in "usage_error(in ");
+        push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
+        push_str(inout r#out, in ")),\n                };\n                ");
         if cmp_min || cmp_max {
-            push_str(inout val_expr, in "if ");
+            push_str(inout r#out, in "if ");
             if cmp_min {
-                push_str(inout val_expr, in "number < (");
-                push_bound(inout val_expr, min_neg, min_mag);
-                push_str(inout val_expr, in ")");
+                push_str(inout r#out, in "number < (");
+                push_bound(inout r#out, min_neg, min_mag);
+                push_str(inout r#out, in ")");
                 if cmp_max {
-                    push_str(inout val_expr, in " || ");
+                    push_str(inout r#out, in " || ");
                 }
             }
             if cmp_max {
-                push_str(inout val_expr, in "number > (");
-                push_bound(inout val_expr, max_neg, max_mag);
-                push_str(inout val_expr, in ")");
+                push_str(inout r#out, in "number > (");
+                push_bound(inout r#out, max_neg, max_mag);
+                push_str(inout r#out, in ")");
             }
-            push_str(inout val_expr, in " { return ");
-            val_expr.extend(in status);
-            push_str(inout val_expr, in "(");
-            val_expr.extend(in prefix);
-            push_str(inout val_expr, in "usage_error(in ");
-            push_quoted(inout val_expr, in invalid_msg.as_slice());
-            push_str(inout val_expr, in ")); }");
+            push_str(inout r#out, in " { return ");
+            r#out.extend(in status);
+            push_str(inout r#out, in "(");
+            r#out.extend(in prefix);
+            push_str(inout r#out, in "usage_error(in ");
+            push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
+            push_str(inout r#out, in ")); }");
         }
-        push_str(inout val_expr, in "\n                wrapping_");
-        push_str(inout val_expr, in integer_name(f.int_kind));
-        push_str(inout val_expr, in "(number)\n            }");
+        push_str(inout r#out, in "\n                wrapping_");
+        push_str(inout r#out, in integer_name(f.int_kind));
+        push_str(inout r#out, in "(number)\n            }");
     }
 
-    push_str(inout r#out, in "let ");
-    r#out.extend(in prefix);
-    push_str(inout r#out, in "field_");
-    push_decimal(inout r#out, index);
-    push_str(inout r#out, in " = match ");
-    r#out.extend(in prefix);
-    push_str(inout r#out, in "field_bytes(in values.as_slice(), ");
-    push_decimal(inout r#out, index);
-    push_str(inout r#out, in ") {\n        Option::Some(raw) => ");
     if f.optional {
-        push_str(inout r#out, in "Option::Some(");
-        r#out.extend(in val_expr.as_slice());
         push_str(inout r#out, in ")");
-    } else {
-        r#out.extend(in val_expr.as_slice());
     }
     push_str(inout r#out, in ",\n        Option::None => ");
     if f.optional {
@@ -908,7 +889,7 @@ fn write_field_code(
         push_str(inout r#out, in "(");
         r#out.extend(in prefix);
         push_str(inout r#out, in "usage_error(in ");
-        push_quoted(inout r#out, in missing_msg.as_slice());
+        push_flag_message(in a, f.name_sym, in "missing ", inout r#out);
         push_str(inout r#out, in "))");
     }
     push_str(inout r#out, in ",\n    };\n");
@@ -926,21 +907,24 @@ fn write_wrapper(
 ) -> bool {
     let entry = fn_node_at(in a, entry_node);
     let unit = type_is_unit(in a, entry.result);
-    let mut result_name = ChunkSeq::new[u8]();
-    if unit {
-        push_str(inout result_name, in "i64");
-    } else {
-        push_symbol(in a, type_at(in a, entry.result).a, inout result_name);
-    }
     let mut convert = ChunkSeq::new[u8]();
     push_str(inout convert, in "wrapping_");
-    convert.extend(in result_name.as_slice());
-
+    let name_start = convert.len();
+    if unit {
+        push_str(inout convert, in "i64");
+    } else {
+        push_symbol(in a, type_at(in a, entry.result).a, inout convert);
+    }
+    push_str(inout r#out, in "\nfn ");
+    push_str(inout r#out, in ENTRY);
+    push_str(inout r#out, in "() -> ");
+    r#out.extend(in convert.as_slice()[name_start..convert.len()]);
+    push_str(inout r#out, in " eff [");
     let effs = effects_at(in a, entry.effects);
     let eff_count = list_len(in a, effs.instances);
     let mut has_env = false;
     let mut has_fs = false;
-    let mut eff_text = ChunkSeq::new[u8]();
+    let effects_start = r#out.len();
     for i in 0..eff_count {
         let en = effect_node_at(in a, list_at(in a, effs.instances, i));
         if en.label == none()
@@ -957,46 +941,40 @@ fn write_wrapper(
             }
         }
         if i > 0 {
-            push_str(inout eff_text, in ", ");
+            push_str(inout r#out, in ", ");
         }
         if en.label != none() {
-            push_symbol(in a, en.label, inout eff_text);
-            push_str(inout eff_text, in ": ");
+            push_symbol(in a, en.label, inout r#out);
+            push_str(inout r#out, in ": ");
         }
-        push_symbol(in a, en.name, inout eff_text);
+        push_symbol(in a, en.name, inout r#out);
         let argc = list_len(in a, en.args);
         if argc > 0 {
-            push_str(inout eff_text, in "[");
+            push_str(inout r#out, in "[");
             for j in 0..argc {
                 if j > 0 {
-                    push_str(inout eff_text, in ", ");
+                    push_str(inout r#out, in ", ");
                 }
-                if !push_type_text(in a, list_at(in a, en.args, j), 0, inout eff_text) {
+                if !push_type_text(in a, list_at(in a, en.args, j), 0, inout r#out) {
                     return false;
                 }
             }
-            push_str(inout eff_text, in "]");
+            push_str(inout r#out, in "]");
         }
     }
     if !has_env {
-        if eff_text.len() > 0 {
-            push_str(inout eff_text, in ", ");
+        if r#out.len() > effects_start {
+            push_str(inout r#out, in ", ");
         }
-        push_str(inout eff_text, in "Ffi[StdEnv]");
+        push_str(inout r#out, in "Ffi[StdEnv]");
     }
     if !has_fs {
-        if eff_text.len() > 0 {
-            push_str(inout eff_text, in ", ");
+        if r#out.len() > effects_start {
+            push_str(inout r#out, in ", ");
         }
-        push_str(inout eff_text, in "Ffi[StdFs]");
+        push_str(inout r#out, in "Ffi[StdFs]");
     }
 
-    push_str(inout r#out, in "\nfn ");
-    push_str(inout r#out, in ENTRY);
-    push_str(inout r#out, in "() -> ");
-    r#out.extend(in result_name.as_slice());
-    push_str(inout r#out, in " eff [");
-    r#out.extend(in eff_text.as_slice());
     push_str(inout r#out, in "] {\n        let mut specs = ChunkSeq::new[");
     r#out.extend(in type_prefix);
     push_str(inout r#out, in "FieldSpec]();\n");
@@ -1017,16 +995,14 @@ fn write_wrapper(
                 doc_start: 0,
                 doc_end: 0
             });
-        let mut long_flag = ChunkSeq::new[u8]();
-        push_long_flag(in a, f.name_sym, inout long_flag);
-        let mut short_flag = ChunkSeq::new[u8]();
-        push_short_flag(f.short_byte, inout short_flag);
         push_str(inout r#out, in "specs.push(");
         r#out.extend(in prefix);
         push_str(inout r#out, in "field_spec(");
-        push_quoted(inout r#out, in long_flag.as_slice());
+        push_flag_message(in a, f.name_sym, in "", inout r#out);
         push_str(inout r#out, in ", ");
-        push_quoted(inout r#out, in short_flag.as_slice());
+        r#out.push(QUOTE);
+        push_short_flag(f.short_byte, inout r#out);
+        r#out.push(QUOTE);
         push_str(inout r#out, in ", ");
         if f.kind == VAL_SWITCH {
             push_str(inout r#out, in "true");
@@ -1143,7 +1119,7 @@ fn fresh_stem(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
         if !has_bytes(in source, in stem_str.as_str()) {
             return Option::Some(stem);
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     Option::None
 }
@@ -1157,39 +1133,32 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         Option::None => return CmdLowering::CmdDecline,
     };
     let mut diags = diags_new();
-    let tokens = lex(in source, inout diags);
+    let mut tokens = lex(in source, inout diags);
     if tokens.rejected || tokens.limited {
         return CmdLowering::CmdDecline;
     }
-    let mut sig = ChunkSeq::new[u64]();
-    let mut sig_kinds = ChunkSeq::new[u8]();
-    let mut sig_starts = ChunkSeq::new[u64]();
-    let mut sig_ends = ChunkSeq::new[u64]();
+    // Symbol lookup is finished. Reuse the interner's slot table as
+    // the index of significant tokens, keeping original end offsets.
+    tokens.slots.clear();
     for i in 0..tokens.kind.len() {
-        let k = tokens.kind.try_get(i).unwrap_or(0);
-        if !trivia_kind(k) {
-            sig.push(i);
-            sig_kinds.push(k);
-            sig_starts.push(widen_u64(tokens.start.try_get(i).unwrap_or(0)));
-            sig_ends.push(token_end(in tokens, i));
+        if !trivia_kind(tokens.kind.try_get(i).unwrap_or(0)) {
+            tokens.slots.push(i);
         }
     }
-    let sig_slice = sig.as_slice();
+    let sig_slice = tokens.slots.as_slice();
     let mut depth: u64 = 0;
-    let mut attrs = ChunkSeq::new[u64]();
+    let mut attribute: Option[u64] = Option::None;
     if sig_slice.len() >= 3 {
-        let limit = wrapping_sub(sig_slice.len(), 2);
+        let limit = sig_slice.len() -% 2;
         for i in 0..limit {
             let t_at = sig_slice.try_get(i).unwrap_or(0);
-            let t_name = sig_slice.try_get(wrapping_add(i, 1)).unwrap_or(0);
-            let t_next = sig_slice.try_get(wrapping_add(i, 2)).unwrap_or(0);
+            let t_name = sig_slice.try_get(i +% 1).unwrap_or(0);
+            let t_next = sig_slice.try_get(i +% 2).unwrap_or(0);
             let k0 = tokens.kind.try_get(t_at).unwrap_or(0);
             if k0 == k_l_brace() || k0 == k_l_paren() || k0 == k_l_bracket() {
-                depth = wrapping_add(depth, 1);
-            } else if k0 == k_r_brace() || k0 == k_r_paren() || k0 == k_r_bracket() {
-                if depth > 0 {
-                    depth = wrapping_sub(depth, 1);
-                }
+                depth = depth +% 1;
+            } else if depth > 0 && (k0 == k_r_brace() || k0 == k_r_paren() || k0 == k_r_bracket()) {
+                depth = depth -% 1;
             }
             if depth == 0
                 && k0 == k_at()
@@ -1199,27 +1168,27 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                 let s0 = widen_u64(tokens.start.try_get(t_at).unwrap_or(0));
                 let e1 = token_end(in tokens, t_name);
                 if slice_eq_str(in source[s0..e1], in ANNOTATION_CLI) {
-                    attrs.push(i);
+                    if attribute.is_some() {
+                        return invalid_cli(
+                            s0,
+                            token_end(in tokens, t_at),
+                            in "a script can declare only one @cli struct"
+                        );
+                    }
+                    attribute = Option::Some(i);
                 }
             }
         }
     }
-    if attrs.len() == 0 {
-        return CmdLowering::CmdNone;
-    }
-    let attr = attrs.try_get(0).unwrap_or(0);
+    let attr = match attribute {
+        Option::Some(index) => index,
+        Option::None => return CmdLowering::CmdNone,
+    };
     let t_attr0 = sig_slice.try_get(attr).unwrap_or(0);
-    let t_attr1 = sig_slice.try_get(wrapping_add(attr, 1)).unwrap_or(0);
+    let t_attr1 = sig_slice.try_get(attr +% 1).unwrap_or(0);
     let attr_start = widen_u64(tokens.start.try_get(t_attr0).unwrap_or(0));
     let attr_end = token_end(in tokens, t_attr1);
-    if attrs.len() > 1 {
-        let other = attrs.try_get(1).unwrap_or(0);
-        let t_other = sig_slice.try_get(other).unwrap_or(0);
-        let os = widen_u64(tokens.start.try_get(t_other).unwrap_or(0));
-        let oe = token_end(in tokens, t_other);
-        return invalid_cli(os, oe, in "a script can declare only one @cli struct");
-    }
-    let mut decl = wrapping_add(attr, 2);
+    let mut decl = attr +% 2;
     loop {
         if decl >= sig_slice.len() {
             break;
@@ -1235,14 +1204,14 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         {
             break;
         }
-        decl = wrapping_add(decl, 1);
+        decl = decl +% 1;
     }
-    if wrapping_add(decl, 3) > sig_slice.len() {
+    if (decl +% 3) > sig_slice.len() {
         return invalid_cli(attr_start, attr_end, in "@cli must precede a non-generic struct");
     }
     let t_kw = sig_slice.try_get(decl).unwrap_or(0);
-    let t_name = sig_slice.try_get(wrapping_add(decl, 1)).unwrap_or(0);
-    let t_open = sig_slice.try_get(wrapping_add(decl, 2)).unwrap_or(0);
+    let t_name = sig_slice.try_get(decl +% 1).unwrap_or(0);
+    let t_open = sig_slice.try_get(decl +% 2).unwrap_or(0);
     if tokens.kind.try_get(t_kw) != Option::Some(k_struct())
         || tokens.kind.try_get(t_name) != Option::Some(k_upper())
         || tokens.kind.try_get(t_open) != Option::Some(k_l_brace())
@@ -1259,7 +1228,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     let mut docs = ChunkSeq::new[u8]();
     let mut field_sources = ChunkSeq::new[FieldSource]();
     let mut cur_field: i64 = -1;
-    let mut at = wrapping_add(decl, 3);
+    let mut at = decl +% 3;
     let mut brackets: u64 = 0;
     loop {
         if at >= sig_slice.len() {
@@ -1271,16 +1240,16 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
             break;
         }
         if k == k_l_bracket() {
-            brackets = wrapping_add(brackets, 1);
+            brackets = brackets +% 1;
         } else if k == k_r_bracket() {
             if brackets > 0 {
-                brackets = wrapping_sub(brackets, 1);
+                brackets = brackets -% 1;
             }
         } else if k == k_lower() && brackets == 0 {
             let ws = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
             let we = token_end(in tokens, tok);
-            let next_is_colon = wrapping_add(at, 1) < sig_slice.len()
-                && tokens.kind.try_get(sig_slice.try_get(wrapping_add(at, 1)).unwrap_or(0))
+            let next_is_colon = (at +% 1) < sig_slice.len()
+                && tokens.kind.try_get(sig_slice.try_get(at +% 1).unwrap_or(0))
                     == Option::Some(k_colon());
             if next_is_colon {
                 let mut dup = false;
@@ -1321,7 +1290,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                 }
                 let mut doc_offset = ws;
                 if at > 0 {
-                    let prev_tok = sig_slice.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+                    let prev_tok = sig_slice.try_get(at -% 1).unwrap_or(0);
                     let ps = widen_u64(tokens.start.try_get(prev_tok).unwrap_or(0));
                     let pe = token_end(in tokens, prev_tok);
                     if slice_eq_str(in source[ps..pe], in PUB_KEYWORD) {
@@ -1344,14 +1313,8 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                     max_mag: 0
                 });
             } else if slice_eq_str(in source[ws..we], in RANGE_WORD) && cur_field >= 0 {
-                let mut end_at = wrapping_add(at, 1);
-                let (ok, lo, hi) = parse_bounds(
-                    in source,
-                    in sig_kinds.as_slice(),
-                    in sig_starts.as_slice(),
-                    in sig_ends.as_slice(),
-                    inout end_at
-                );
+                let mut end_at = at +% 1;
+                let (ok, lo, hi) = parse_bounds(in source, in tokens, inout end_at);
                 if !ok {
                     return invalid_cli(ws, we, in "expected numeric refinement `is MIN..=MAX`");
                 }
@@ -1380,14 +1343,14 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                 meta.max_neg = hi.neg;
                 meta.max_mag = hi.mag;
                 let _ = field_sources.try_set(cf, meta);
-                let last_tok = sig_slice.try_get(wrapping_sub(end_at, 1)).unwrap_or(0);
+                let last_tok = sig_slice.try_get(end_at -% 1).unwrap_or(0);
                 let range_end = token_end(in tokens, last_tok);
                 blank.push(SpanRange { start: ws, end: range_end });
                 at = end_at;
                 continue;
             }
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
 
     let mut stripped = ChunkSeq::new[u8]();
@@ -1410,7 +1373,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         max_tokens(),
         false
     );
-    if surface.p.d.code.len() != 0
+    if !surface.p.d.code.is_empty()
         || surface.p.halted
         || surface.p.t.rejected
         || surface.p.t.limited
@@ -1477,10 +1440,8 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         );
     }
 
-    let mut initials = ChunkSeq::new[u64]();
-    for _ in 0..INITIAL_BUCKETS {
-        initials.push(0);
-    }
+    let mut seen: u64 = 0;
+    let mut repeated: u64 = 0;
     for fi in 0..field_sources.len() {
         let fs = field_sources
             .try_get(fi)
@@ -1499,9 +1460,10 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
             });
         let first = byte_at(in source, fs.name_start);
         if first >= LOWER_A && first <= LOWER_Z {
-            let idx = widen_u64(wrapping_sub(first, LOWER_A));
-            let cur = initials.try_get(idx).unwrap_or(0);
-            let _ = initials.try_set(idx, wrapping_add(cur, 1));
+            let idx = widen_u64(first -% LOWER_A);
+            let bit = wrapping_shl_u64(1, idx);
+            repeated = repeated | (seen & bit);
+            seen = seen | bit;
         }
     }
 
@@ -1529,9 +1491,8 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                 in "@cli fields require bool, String, OsStr, a machine integer, or Option of a value type"
             );
         }
-        let mut fname = ChunkSeq::new[u8]();
-        push_symbol(in a, field.name, inout fname);
-        if !is_valid_snake_name(in fname.as_slice()) {
+        let fname = source[meta.name_start..meta.name_end];
+        if !is_valid_snake_name(in fname) {
             return invalid_cli(
                 meta.span_start,
                 meta.span_end,
@@ -1558,11 +1519,11 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                 );
             }
         }
-        let first = byte_at(in fname.as_slice(), 0);
+        let first = byte_at(in fname, 0);
         let mut short_byte: u8 = 0;
         if first != HELP_SHORT_BYTE && first >= LOWER_A && first <= LOWER_Z {
-            let idx = widen_u64(wrapping_sub(first, LOWER_A));
-            if initials.try_get(idx).unwrap_or(0) == 1 {
+            let idx = widen_u64(first -% LOWER_A);
+            if (repeated & wrapping_shl_u64(1, idx)) == 0 {
                 short_byte = first;
             }
         }
@@ -1571,7 +1532,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
             kind: vk,
             int_kind: ik,
             optional: opt,
-            short_byte: short_byte,
+            short_byte,
             has_range: meta.has_range,
             min_neg: meta.min_neg,
             min_mag: meta.min_mag,
@@ -1642,10 +1603,10 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     let mut main_name_end: u64 = 0;
     let mut found_main_tok = false;
     if sig_slice.len() >= 2 {
-        let limit = wrapping_sub(sig_slice.len(), 1);
+        let limit = sig_slice.len() -% 1;
         for i in 0..limit {
             let t0 = sig_slice.try_get(i).unwrap_or(0);
-            let t1 = sig_slice.try_get(wrapping_add(i, 1)).unwrap_or(0);
+            let t1 = sig_slice.try_get(i +% 1).unwrap_or(0);
             let s0 = widen_u64(tokens.start.try_get(t0).unwrap_or(0));
             let e1 = token_end(in tokens, t1);
             if tokens.kind.try_get(t0) == Option::Some(k_fn())
@@ -1705,13 +1666,13 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         let mut j = i;
         while j > 0 {
             let prev = edits
-                .try_get(wrapping_sub(j, 1))
+                .try_get(j -% 1)
                 .unwrap_or(EditSpan { start: 0, end: 0, rep_start: 0, rep_end: 0 });
             if prev.start < key.start || (prev.start == key.start && prev.end <= key.end) {
                 break;
             }
             let _ = edits.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let _ = edits.try_set(j, key);
     }

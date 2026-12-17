@@ -24,11 +24,11 @@ const COPY_INSTS: u64 = 4;
 const STORE_VALUE_ARG: u64 = 0;
 const STORE_ADDR_ARG: u64 = 1;
 
-fn g32(in s: ChunkSeq[u32], i: u64) -> u32 {
+fn g32(in s: Slice[u32], i: u64) -> u32 {
     s.try_get(i).unwrap_or(NONE)
 }
 
-fn g8(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn g8(in s: Slice[u8], i: u64) -> u8 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -51,18 +51,18 @@ struct Addrs {
 }
 
 fn addr_slot(in a: Addrs, v: u32) -> u32 {
-    g32(in a.slot, w(v))
+    g32(in a.slot.as_slice(), w(v))
 }
 
-fn addr_put(inout a: Addrs, v: u32, slot: u32, off: u64) {
-    if g32(in a.slot, w(v)) == NONE {
+fn addr_put(inout a.{n, off, slot}: Addrs, v: u32, slot: u32, off: u64) {
+    if g32(in a.slot.as_slice(), w(v)) == NONE {
         a.n = inc(a.n);
     }
     let ok = a.slot.try_set(w(v), slot);
     let ok2 = a.off.try_set(w(v), off);
 }
 
-fn escape(inout a: Addrs, slot: u32) {
+fn escape(inout a.{escaped}: Addrs, slot: u32) {
     let ok = a.escaped.try_set(w(slot), 1);
 }
 
@@ -89,7 +89,7 @@ fn slot_addresses(in f: Func) -> Addrs {
                 let arg = f.resolve(f.arg(inst, 0));
                 let slot = addr_slot(in a, arg);
                 if slot != NONE {
-                    let off = wrapping_add(a.off.try_get(w(arg)).unwrap_or(0), f.inst(w(inst)).imm);
+                    let off = a.off.try_get(w(arg)).unwrap_or(0) +% f.inst(w(inst)).imm;
                     addr_put(inout a, f.result(inst, 0), slot, off);
                 }
             }
@@ -162,14 +162,14 @@ fn access(in f: Func, inst: u32) -> Access {
             base: f.resolve(f.arg(inst, STORE_ADDR_ARG)),
             off: row.off,
             ty: f.value_type(value),
-            value: value
+            value
         };
     }
     Access { ok: false, base: NONE, off: 0, ty: 0, value: NONE }
 }
 
 fn aligned(in a: Addrs, base: u32, off: u64) -> bool {
-    let at = wrapping_add(a.off.try_get(w(base)).unwrap_or(0), off);
+    let at = a.off.try_get(w(base)).unwrap_or(0) +% off;
     (at & CHUNK_ALIGN_MASK) == 0
 }
 
@@ -185,7 +185,10 @@ fn vector_slots(in f: Func, in a: Addrs) -> ChunkSeq[u8] {
             continue;
         }
         let slot = addr_slot(in a, x.base);
-        if slot != NONE && aligned(in a, x.base, x.off) && g8(in a.escaped, w(slot)) == 0 {
+        if slot != NONE
+            && aligned(in a, x.base, x.off)
+            && g8(in a.escaped.as_slice(), w(slot)) == 0
+        {
             let ok = r#out.try_set(w(slot), 1);
         }
     }
@@ -194,7 +197,7 @@ fn vector_slots(in f: Func, in a: Addrs) -> ChunkSeq[u8] {
 
 fn any_set(in s: ChunkSeq[u8]) -> bool {
     for k in 0..s.len() {
-        if g8(in s, k) != 0 {
+        if g8(in s.as_slice(), k) != 0 {
             return true;
         }
     }
@@ -203,12 +206,12 @@ fn any_set(in s: ChunkSeq[u8]) -> bool {
 
 fn vector_at(in a: Addrs, in vectors: ChunkSeq[u8], base: u32, off: u64) -> bool {
     let slot = addr_slot(in a, base);
-    slot != NONE && g8(in vectors, w(slot)) != 0 && aligned(in a, base, off)
+    slot != NONE && g8(in vectors.as_slice(), w(slot)) != 0 && aligned(in a, base, off)
 }
 
 fn other_ok(in a: Addrs, base: u32) -> bool {
     let slot = addr_slot(in a, base);
-    slot == NONE || g8(in a.escaped, w(slot)) == 0
+    slot == NONE || g8(in a.escaped.as_slice(), w(slot)) == 0
 }
 
 fn zero_word(in f: Func, v: u32) -> bool {
@@ -256,7 +259,7 @@ fn fuse_words(inout f: Func) -> bool {
             if is_word_store(x0)
                 && is_word_store(x1)
                 && x0.base == x1.base
-                && x1.off == wrapping_add(x0.off, WORD_BYTES)
+                && x1.off == (x0.off +% WORD_BYTES)
                 && vector_at(in a, in vectors, x0.base, x0.off)
                 && zero_word(in f, x0.value)
                 && zero_word(in f, x1.value)
@@ -279,12 +282,12 @@ fn fuse_words(inout f: Func) -> bool {
                 f.remove_inst(i0);
                 f.remove_inst(i1);
                 changed = true;
-                i = wrapping_add(i, 2);
+                i = i +% 2;
                 continue;
             }
-            if wrapping_add(i, 3) < n {
-                let i2 = u32_at(in body, wrapping_add(i, 2));
-                let i3 = u32_at(in body, wrapping_add(i, 3));
+            if (i +% 3) < n {
+                let i2 = u32_at(in body, i +% 2);
+                let i3 = u32_at(in body, i +% 3);
                 let x2 = access(in f, i2);
                 let x3 = access(in f, i3);
                 if is_word_load(x0)
@@ -293,12 +296,12 @@ fn fuse_words(inout f: Func) -> bool {
                     && is_word_store(x3)
                     && x2.base == x0.base
                     && x3.base == x1.base
-                    && x2.off == wrapping_add(x0.off, WORD_BYTES)
-                    && x3.off == wrapping_add(x1.off, WORD_BYTES)
+                    && x2.off == (x0.off +% WORD_BYTES)
+                    && x3.off == (x1.off +% WORD_BYTES)
                     && x1.value == f.result(i0, 0)
                     && x3.value == f.result(i2, 0)
-                    && g32(in uses, w(x1.value)) == 1
-                    && g32(in uses, w(x3.value)) == 1
+                    && g32(in uses.as_slice(), w(x1.value)) == 1
+                    && g32(in uses.as_slice(), w(x3.value)) == 1
                     && ((vector_at(in a, in vectors, x0.base, x0.off) && other_ok(in a, x1.base))
                         || (vector_at(in a, in vectors, x1.base, x1.off)
                             && other_ok(in a, x0.base)))
@@ -335,7 +338,7 @@ fn fuse_words(inout f: Func) -> bool {
                     f.remove_inst(i2);
                     f.remove_inst(i3);
                     changed = true;
-                    i = wrapping_add(i, COPY_INSTS);
+                    i = i +% COPY_INSTS;
                     continue;
                 }
             }

@@ -231,7 +231,7 @@ fn rd(in w: Slice[u64], inout r: Rd) -> u64 {
     v
 }
 
-fn list_new(inout p: Prog, in items: ChunkSeq[u32]) -> u32 {
+fn list_new(inout p.{lists, pool}: Prog, in items: ChunkSeq[u32]) -> u32 {
     let id = wrapping_u32(p.lists.len());
     p.lists.push(ListRef { first: wrapping_u32(p.pool.len()), len: wrapping_u32(items.len()) });
     p.pool.extend(in items.as_slice());
@@ -247,7 +247,7 @@ fn list_len(in p: Prog, l: u32) -> u64 {
 
 fn list_at(in p: Prog, l: u32, i: u64) -> u32 {
     match p.lists.try_get(widen_u64(l)) {
-        Option::Some(r) => u32_at(in p.pool, wrapping_add(widen_u64(r.first), i)),
+        Option::Some(r) => u32_at(in p.pool, widen_u64(r.first) +% i),
         Option::None => NONE,
     }
 }
@@ -309,18 +309,23 @@ fn fn_at(in p: Prog, i: u64) -> FnFacts {
     }
 }
 
-fn add_type(inout p: Prog, n: TypeNode) -> u32 {
+fn add_type(inout p.{types}: Prog, n: TypeNode) -> u32 {
     let id = wrapping_u32(p.types.len());
     p.types.push(n);
     id
 }
 
 // A name: its (start, len) words in the text blob, interned.
-fn rd_name(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
+fn rd_name(
+    in w: Slice[u64],
+    inout r: Rd,
+    inout p.{names, sym_len, sym_start}: Prog,
+    in blob: Str
+) -> u32 {
     let start = rd(in w, inout r);
     let len = rd(in w, inout r);
     let before = p.names.len();
-    let sym = p.names.intern(in blob[start..wrapping_add(start, len)]);
+    let sym = p.names.intern(in blob[start..start +% len]);
     if p.names.len() != before {
         p.sym_start.push(start);
         p.sym_len.push(len);
@@ -328,7 +333,12 @@ fn rd_name(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
     sym.id()
 }
 
-fn rd_opt_name(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
+fn rd_opt_name(
+    in w: Slice[u64],
+    inout r: Rd,
+    inout p.{names, sym_len, sym_start}: Prog,
+    in blob: Str
+) -> u32 {
     if rd(in w, inout r) == 0 {
         NONE
     } else {
@@ -339,8 +349,9 @@ fn rd_opt_name(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u3
 fn rd_types(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
     let n = rd(in w, inout r);
     let mut items = ChunkSeq::with_capacity[u32](n);
+    items.resize(n, 0);
     for i in 0..n {
-        items.push(rd_type(in w, inout r, inout p, in blob));
+        let _ = items.try_set(i, rd_type(in w, inout r, inout p, in blob));
     }
     list_new(inout p, in items)
 }
@@ -350,20 +361,21 @@ fn rd_effect(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 
     let name = rd_name(in w, inout r, inout p, in blob);
     let args = rd_types(in w, inout r, inout p, in blob);
     let id = wrapping_u32(p.effs.len());
-    p.effs.push(EffectNode { label: label, name: name, args: args });
+    p.effs.push(EffectNode { label, name, args });
     id
 }
 
 fn rd_effects(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
     let n = rd(in w, inout r);
     let mut items = ChunkSeq::with_capacity[u32](n);
+    items.resize(n, 0);
     for i in 0..n {
-        items.push(rd_effect(in w, inout r, inout p, in blob));
+        let _ = items.try_set(i, rd_effect(in w, inout r, inout p, in blob));
     }
     let instances = list_new(inout p, in items);
     let tail = rd_opt_name(in w, inout r, inout p, in blob);
     let id = wrapping_u32(p.rows.len());
-    p.rows.push(EffectsNode { instances: instances, tail: tail });
+    p.rows.push(EffectsNode { instances, tail });
     id
 }
 
@@ -383,10 +395,11 @@ fn rd_type(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
         add_type(inout p, TypeNode { kind: TY_TUPLE, a: args, b: 0, c: 0, d: 0 })
     } else if tag == Wire::Function {
         let n = rd(in w, inout r);
-        let mut items = ChunkSeq::with_capacity[u32](wrapping_mul(n, PAIR));
+        let mut items = ChunkSeq::with_capacity[u32](n *% PAIR);
+        items.resize(n *% PAIR, 0);
         for i in 0..n {
-            items.push(wrapping_u32(rd(in w, inout r)));
-            items.push(rd_type(in w, inout r, inout p, in blob));
+            let _ = items.try_set(i *% PAIR, wrapping_u32(rd(in w, inout r)));
+            let _ = items.try_set(inc(i *% PAIR), rd_type(in w, inout r, inout p, in blob));
         }
         let params = list_new(inout p, in items);
         let result = rd_type(in w, inout r, inout p, in blob);
@@ -406,28 +419,22 @@ fn rd_param(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) -> u32 {
     let pass = wrapping_u8(rd(in w, inout r));
     let n = rd(in w, inout r);
     let mut projections = ChunkSeq::with_capacity[u32](n);
+    projections.resize(n, 0);
     for i in 0..n {
         let m = rd(in w, inout r);
         let mut names = ChunkSeq::with_capacity[u32](m);
+        names.resize(m, 0);
         for j in 0..m {
-            names.push(rd_name(in w, inout r, inout p, in blob));
+            let _ = names.try_set(j, rd_name(in w, inout r, inout p, in blob));
         }
-        projections.push(list_new(inout p, in names));
+        let _ = projections.try_set(i, list_new(inout p, in names));
     }
     let projections = list_new(inout p, in projections);
     let ty = rd_type(in w, inout r, inout p, in blob);
     let start = rd(in w, inout r);
     let end = rd(in w, inout r);
     let id = wrapping_u32(p.params.len());
-    p.params.push(ParamRow {
-        name: name,
-        pass: pass,
-        projections: projections,
-        ty: ty,
-        start: start,
-        end: end,
-        fields: 0
-    });
+    p.params.push(ParamRow { name, pass, projections, ty, start, end, fields: 0 });
     id
 }
 
@@ -439,18 +446,20 @@ fn rd_function(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) {
     let end = rd(in w, inout r);
     let ng = rd(in w, inout r);
     let mut gs = ChunkSeq::with_capacity[u32](ng);
+    gs.resize(ng, 0);
     for i in 0..ng {
         let gname = rd_name(in w, inout r, inout p, in blob);
         let bound = wrapping_u8(rd(in w, inout r));
         let row = rd(in w, inout r) != 0;
-        gs.push(wrapping_u32(p.generics.len()));
-        p.generics.push(GenericNode { name: gname, bound: bound, row: row });
+        let _ = gs.try_set(i, wrapping_u32(p.generics.len()));
+        p.generics.push(GenericNode { name: gname, bound, row });
     }
     let generics = list_new(inout p, in gs);
     let np = rd(in w, inout r);
     let mut ps = ChunkSeq::with_capacity[u32](np);
+    ps.resize(np, 0);
     for i in 0..np {
-        ps.push(rd_param(in w, inout r, inout p, in blob));
+        let _ = ps.try_set(i, rd_param(in w, inout r, inout p, in blob));
     }
     let params = list_new(inout p, in ps);
     let result = rd_type(in w, inout r, inout p, in blob);
@@ -461,63 +470,67 @@ fn rd_function(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) {
         let kind = wrapping_u8(rd(in w, inout r));
         if kind == A_PERFORM || kind == A_HANDLE_BEGIN {
             let e = rd_effect(in w, inout r, inout p, in blob);
-            p.acts.push(ActRow { kind: kind, a: e, b: 0, pass: 0, moves: false });
+            p.acts.push(ActRow { kind, a: e, b: 0, pass: 0, moves: false });
         } else if kind == A_CALL {
             let callee = rd_name(in w, inout r, inout p, in blob);
             let n = rd(in w, inout r);
-            let mut subs = ChunkSeq::with_capacity[u32](wrapping_mul(n, PAIR));
+            let mut subs = ChunkSeq::with_capacity[u32](n *% PAIR);
+            subs.resize(n *% PAIR, 0);
             for j in 0..n {
-                subs.push(rd_name(in w, inout r, inout p, in blob));
-                subs.push(rd_type(in w, inout r, inout p, in blob));
+                let _ = subs.try_set(j *% PAIR, rd_name(in w, inout r, inout p, in blob));
+                let _ = subs.try_set(inc(j *% PAIR), rd_type(in w, inout r, inout p, in blob));
             }
             let b = list_new(inout p, in subs);
-            p.acts.push(ActRow { kind: kind, a: callee, b: b, pass: 0, moves: false });
+            p.acts.push(ActRow { kind, a: callee, b, pass: 0, moves: false });
         } else if kind == A_ACCESS {
             let root = rd_name(in w, inout r, inout p, in blob);
             let n = rd(in w, inout r);
             let mut path = ChunkSeq::with_capacity[u32](n);
+            path.resize(n, 0);
             for j in 0..n {
-                path.push(rd_name(in w, inout r, inout p, in blob));
+                let _ = path.try_set(j, rd_name(in w, inout r, inout p, in blob));
             }
             let b = list_new(inout p, in path);
             let pass = wrapping_u8(rd(in w, inout r));
             let moves = rd(in w, inout r) != 0;
-            p.acts.push(ActRow { kind: kind, a: root, b: b, pass: pass, moves: moves });
+            p.acts.push(ActRow { kind, a: root, b, pass, moves });
         } else if kind == A_ACCESS_BARRIER || kind == A_HANDLE_END {
-            p.acts.push(ActRow { kind: kind, a: NONE, b: 0, pass: 0, moves: false });
+            p.acts.push(ActRow { kind, a: NONE, b: 0, pass: 0, moves: false });
         } else {
             p.acts.push(ActRow { kind: A_OPAQUE, a: NONE, b: 0, pass: 0, moves: false });
         }
     }
     let nf = rd(in w, inout r);
     let mut fs = ChunkSeq::with_capacity[u32](nf);
+    fs.resize(nf, 0);
     for i in 0..nf {
         let id = rd_param(in w, inout r, inout p, in blob);
         let m = rd(in w, inout r);
         let mut fields = ChunkSeq::with_capacity[u32](m);
+        fields.resize(m, 0);
         for j in 0..m {
-            fields.push(rd_name(in w, inout r, inout p, in blob));
+            let _ = fields.try_set(j, rd_name(in w, inout r, inout p, in blob));
         }
         let mut row = param_at(in p, id);
         row.fields = list_new(inout p, in fields);
         p.params.try_set(widen_u64(id), row);
-        fs.push(id);
+        let _ = fs.try_set(i, id);
     }
     let facts = list_new(inout p, in fs);
     p.fns.push(FnFacts {
-        name: name,
-        owned: owned,
+        name,
+        owned,
         body: body != 0,
         pinned: body == BODY_PINNED,
-        start: start,
-        end: end,
-        generics: generics,
-        params: params,
-        result: result,
-        effects: effects,
-        act_first: act_first,
+        start,
+        end,
+        generics,
+        params,
+        result,
+        effects,
+        act_first,
         act_len: wrapping_u32(na),
-        facts: facts
+        facts
     });
 }
 
@@ -554,9 +567,9 @@ fn decode(in w: Slice[u64], in blob: Str) -> Prog {
 // ---------------------------------------------------------------- limits
 
 // `validate_type`: the explicit stack walk, error for error.
-fn validate_type(in p: Prog, ty: u32) eff [Fail[LintFail]] {
+fn validate_type(in p: Prog, ty: u32, inout stack: ChunkSeq[u64]) eff [Fail[LintFail]] {
     // (type, depth) pairs.
-    let mut stack = ChunkSeq::new[u64]();
+    stack.clear();
     stack.push(widen_u64(ty));
     stack.push(0);
     let mut nodes: u64 = 0;
@@ -565,9 +578,9 @@ fn validate_type(in p: Prog, ty: u32) eff [Fail[LintFail]] {
         if n == 0 {
             break;
         }
-        let depth = word(in stack.as_slice(), wrapping_sub(n, 1));
-        let t = wrapping_u32(word(in stack.as_slice(), wrapping_sub(n, 2)));
-        stack.truncate(wrapping_sub(n, 2));
+        let depth = word(in stack.as_slice(), n -% 1);
+        let t = wrapping_u32(word(in stack.as_slice(), n -% 2));
+        stack.truncate(n -% 2);
         nodes = inc(nodes);
         if depth > MAX_TYPE_DEPTH || nodes > MAX_TYPE_NODES {
             fail(L_TYPE_COMPLEXITY);
@@ -591,7 +604,7 @@ fn validate_type(in p: Prog, ty: u32) eff [Fail[LintFail]] {
                 fail(L_ARROW_SHAPE);
             }
             for i in 0..np {
-                stack.push(widen_u64(list_at(in p, x.a, inc(wrapping_mul(i, PAIR)))));
+                stack.push(widen_u64(list_at(in p, x.a, inc(i *% PAIR))));
                 stack.push(d);
             }
             stack.push(widen_u64(x.b));
@@ -626,14 +639,14 @@ fn push_row_args(
     }
 }
 
-fn validate_effect(in p: Prog, e: u32) eff [Fail[LintFail]] {
+fn validate_effect(in p: Prog, e: u32, inout stack: ChunkSeq[u64]) eff [Fail[LintFail]] {
     let x = eff_at(in p, e);
     let n = list_len(in p, x.args);
     if n > MAX_EFFECT_ARGS {
         fail(L_EFFECT_ARITY);
     }
     for i in 0..n {
-        validate_type(in p, list_at(in p, x.args, i));
+        validate_type(in p, list_at(in p, x.args, i), inout stack);
     }
 }
 
@@ -644,7 +657,9 @@ fn check_limits(
     functions: u64,
     actions: u64,
     work: u64,
-    depth: u64
+    depth: u64,
+    per_body: bool,
+    inout stack: ChunkSeq[u64]
 ) eff [Fail[LintFail]] {
     if functions == 0
         || functions > MAX_FUNCTIONS
@@ -657,7 +672,10 @@ fn check_limits(
     {
         fail(L_INVALID_LIMITS);
     }
-    if p.fns.len() -% dependencies > functions {
+    // The wire API validates a single request. Checked modules instead
+    // solve the graph once and charge each selected body separately.
+    // A source file can contain more functions than one wire request.
+    if !per_body && p.fns.len() -% dependencies > functions {
         fail(L_FUNCTION_LIMIT);
     }
     // Dependency rows participate in the fixed point. Charge even empty
@@ -665,7 +683,10 @@ fn check_limits(
     let mut count = dependencies;
     for i in 0..p.fns.len() {
         let f = fn_at(in p, i);
-        count = wrapping_add(count, widen_u64(f.act_len));
+        if per_body {
+            count = 0;
+        }
+        count = count +% widen_u64(f.act_len);
         let row = row_at(in p, f.effects);
         if count > actions
             || list_len(in p, row.instances) > MAX_EFFECTS
@@ -676,31 +697,33 @@ fn check_limits(
         if list_len(in p, f.params) > MAX_PARAMS || list_len(in p, f.generics) > MAX_GENERICS {
             fail(L_SIGNATURE_LIMIT);
         }
-        validate_type(in p, f.result);
+        validate_type(in p, f.result, inout stack);
         for j in 0..list_len(in p, f.params) {
-            validate_type(in p, param_at(in p, list_at(in p, f.params, j)).ty);
+            validate_type(in p, param_at(in p, list_at(in p, f.params, j)).ty, inout stack);
         }
         for j in 0..list_len(in p, f.facts) {
             let q = param_at(in p, list_at(in p, f.facts, j));
-            validate_type(in p, q.ty);
-            if list_len(in p, q.fields) > MAX_STRUCT_FIELDS {
+            validate_type(in p, q.ty, inout stack);
+            // The wire contract caps descriptor width. A checked module
+            // instead charges field visits to the owning function.
+            if !per_body && list_len(in p, q.fields) > MAX_STRUCT_FIELDS {
                 fail(L_STRUCT_FIELD_LIMIT);
             }
         }
         for j in 0..list_len(in p, row.instances) {
-            validate_effect(in p, list_at(in p, row.instances, j));
+            validate_effect(in p, list_at(in p, row.instances, j), inout stack);
         }
         for j in 0..widen_u64(f.act_len) {
-            let a = act_at(in p, wrapping_add(widen_u64(f.act_first), j));
+            let a = act_at(in p, widen_u64(f.act_first) +% j);
             if a.kind == A_PERFORM || a.kind == A_HANDLE_BEGIN {
-                validate_effect(in p, a.a);
+                validate_effect(in p, a.a, inout stack);
             } else if a.kind == A_CALL {
                 let n = list_len(in p, a.b) / PAIR;
                 if n > MAX_SUBSTITUTIONS {
                     fail(L_SUBSTITUTION_LIMIT);
                 }
                 for k in 0..n {
-                    validate_type(in p, list_at(in p, a.b, inc(wrapping_mul(k, PAIR))));
+                    validate_type(in p, list_at(in p, a.b, inc(k *% PAIR)), inout stack);
                 }
             } else if a.kind == A_ACCESS && list_len(in p, a.b) > MAX_PROJECTION_DEPTH {
                 fail(L_PROJECTION_DEPTH);
@@ -817,25 +840,27 @@ fn substitute(inout p: Prog, t: u32, subs: u32) -> u32 {
         let n = list_len(in p, x.b);
         if n == 0 {
             for i in 0..list_len(in p, subs) / PAIR {
-                if list_at(in p, subs, wrapping_mul(i, PAIR)) == x.a {
-                    return list_at(in p, subs, inc(wrapping_mul(i, PAIR)));
+                if list_at(in p, subs, i *% PAIR) == x.a {
+                    return list_at(in p, subs, inc(i *% PAIR));
                 }
             }
             return t;
         }
         let mut items = ChunkSeq::with_capacity[u32](n);
+        items.resize(n, 0);
         for i in 0..n {
             let a = list_at(in p, x.b, i);
-            items.push(substitute(inout p, a, subs));
+            let _ = items.try_set(i, substitute(inout p, a, subs));
         }
         let args = list_new(inout p, in items);
         add_type(inout p, TypeNode { kind: TY_NAMED, a: x.a, b: args, c: 0, d: 0 })
     } else if x.kind == TY_TUPLE {
         let n = list_len(in p, x.a);
         let mut items = ChunkSeq::with_capacity[u32](n);
+        items.resize(n, 0);
         for i in 0..n {
             let a = list_at(in p, x.a, i);
-            items.push(substitute(inout p, a, subs));
+            let _ = items.try_set(i, substitute(inout p, a, subs));
         }
         let args = list_new(inout p, in items);
         add_type(inout p, TypeNode { kind: TY_TUPLE, a: args, b: 0, c: 0, d: 0 })
@@ -853,18 +878,25 @@ copy struct Residual {
     reason: u64
 }
 
+struct EffectFrame {
+    handled: ChunkSeq[u32],
+    requested: ChunkSeq[u32]
+}
+
 struct Work {
+    spare: ChunkSeq[EffectFrame],
+    checked: bool,
     remaining: u64,
     used: u64,
     depth: u64,
     residuals: ChunkSeq[Residual]
 }
 
-fn tick(inout w: Work) eff [Fail[LintFail]] {
+fn tick(inout w.{remaining, used}: Work) eff [Fail[LintFail]] {
     if w.remaining == 0 {
         fail(L_WORK_LIMIT);
     }
-    w.remaining = wrapping_sub(w.remaining, 1);
+    w.remaining = w.remaining -% 1;
     w.used = inc(w.used);
 }
 
@@ -877,7 +909,7 @@ struct Req {
 const OK: u64 = 18446744073709551615;
 
 fn req_err(reason: u64) -> Req {
-    Req { reason: reason, effects: ChunkSeq::new[u32]() }
+    Req { reason, effects: ChunkSeq::new[u32]() }
 }
 
 fn matches_request(in p: Prog, id: u32, request: u32) -> bool {
@@ -894,7 +926,7 @@ fn resolve(in p: Prog, row: u32, request: u32) -> u32 {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let id = list_at(in p, inst, i);
         if matches_request(in p, id, request) {
             return id;
@@ -925,7 +957,7 @@ fn read_residual(in p: Prog, fi: u64, in w: Work) -> Req {
             effects.push(list_at(in p, inst, i));
         }
     }
-    Req { reason: OK, effects: effects }
+    Req { reason: OK, effects }
 }
 
 fn required(
@@ -942,10 +974,17 @@ fn required(
     }
     let f = fn_at(in p, widen_u64(fi));
     let row = row_at(in p, f.effects);
+    // A closed, empty checked row is already the least possible
+    // residual. Calls within that body (e.g. under an Isa guard) cannot
+    // add a requirement to callers. Modes and projections still inspect
+    // all of its actions. The unchecked wire path must prove its own row.
+    if w.checked && row.tail == NONE && list_len(in p, row.instances) == 0 {
+        return Req { reason: OK, effects: ChunkSeq::new[u32]() };
+    }
     // The legacy port has no checked indirect-call or tail facts. The
     // typed engine records these at the call, including concrete instances
     // from a row substitution. A symbolic tail itself is never removed.
-    if w.residuals.len() == 0 {
+    if w.residuals.is_empty() {
         if row.tail != NONE {
             return req_err(R_OPEN_ROW);
         }
@@ -983,21 +1022,25 @@ fn required(
         }
         return Req { reason: OK, effects: r#out };
     }
-    if w.residuals.len() != 0 && depth != 0 {
+    if !w.residuals.is_empty() && depth != 0 {
         return read_residual(in p, widen_u64(fi), in w);
     }
-    let at_seen = match seen.try_get(widen_u64(fi)) {
-        Option::Some(b) => b,
-        Option::None => false,
-    };
+    let at_seen = seen.try_get(widen_u64(fi)).unwrap_or(false);
     if depth >= w.depth || at_seen {
         return req_err(R_RECURSIVE);
     }
     seen.try_set(widen_u64(fi), true);
     depth = inc(depth);
-    let result = required_body(inout p, f, inout seen, inout depth, inout w);
+    // Keep the handler stack of the caller intact during substitution.
+    let mut frame = match w.spare.pop() {
+        Option::Some(frame) => frame,
+        Option::None =>
+            EffectFrame { handled: ChunkSeq::new[u32](), requested: ChunkSeq::new[u32]() },
+    };
+    let result = required_body(inout p, f, inout seen, inout depth, inout frame, inout w);
+    w.spare.push(sink frame);
     seen.try_set(widen_u64(fi), false);
-    depth = wrapping_sub(depth, 1);
+    depth = depth -% 1;
     result
 }
 
@@ -1006,41 +1049,69 @@ fn required_body(
     f: FnFacts,
     inout seen: ChunkSeq[bool],
     inout depth: u64,
+    inout frame: EffectFrame,
     inout w: Work
 ) -> Req eff [Fail[LintFail]] {
     let mut r#out = ChunkSeq::new[u32]();
-    let mut requested = ChunkSeq::new[u32]();
-    let mut handled = ChunkSeq::new[u32]();
+
+    frame.handled.clear();
     for k in 0..widen_u64(f.act_len) {
         tick(inout w);
-        let a = act_at(in p, wrapping_add(widen_u64(f.act_first), k));
-        requested.clear();
+        let a = act_at(in p, widen_u64(f.act_first) +% k);
+        frame.requested.clear();
         if a.kind == A_HANDLE_BEGIN {
-            handled.push(a.a);
+            frame.handled.push(a.a);
             continue;
         } else if a.kind == A_HANDLE_END {
-            if handled.len() == 0 {
+            if frame.handled.is_empty() {
                 return req_err(R_UNMAPPED);
             }
-            handled.truncate(wrapping_sub(handled.len(), 1));
+            frame.handled.truncate(frame.handled.len() -% 1);
             continue;
         } else if a.kind == A_PERFORM {
-            requested.push(a.a);
+            frame.requested.push(a.a);
         } else if a.kind == A_CALL {
             let ti = u32_at(in p.fn_of, widen_u64(a.a));
             if ti == NONE {
                 return req_err(R_UNRESOLVED_CALL);
             }
             let target = fn_at(in p, widen_u64(ti));
-            let nsubs = list_len(in p, a.b) / PAIR;
-            for i in 0..list_len(in p, target.generics) {
+            // Only arguments of explicit effect instances need a type
+            // substitution. Region labels, for example, are independent
+            // of the element type. The checked call site separately
+            // records any polymorphic tail.
+            let mut substitute_args = !w.checked;
+            if w.checked {
+                let instances = row_at(in p, target.effects).instances;
+                if list_len(in p, instances) == 0 {
+                    continue;
+                }
+                for i in 0..list_len(in p, instances) {
+                    let effect = eff_at(in p, list_at(in p, instances, i));
+                    if list_len(in p, effect.args) > 0 {
+                        substitute_args = true;
+                        break;
+                    }
+                }
+            }
+            let nsubs = if substitute_args {
+                list_len(in p, a.b) / PAIR
+            } else {
+                0
+            };
+            let generics = if substitute_args {
+                list_len(in p, target.generics)
+            } else {
+                0
+            };
+            for i in 0..generics {
                 let gname = match p.generics.try_get(widen_u64(list_at(in p, target.generics, i))) {
                     Option::Some(g) => g.name,
                     Option::None => NONE,
                 };
                 let mut found = false;
                 for j in 0..nsubs {
-                    if list_at(in p, a.b, wrapping_mul(j, PAIR)) == gname {
+                    if list_at(in p, a.b, j *% PAIR) == gname {
                         found = true;
                     }
                 }
@@ -1049,10 +1120,10 @@ fn required_body(
                 }
             }
             for j in 0..nsubs {
-                let ty = list_at(in p, a.b, inc(wrapping_mul(j, PAIR)));
+                let ty = list_at(in p, a.b, inc(j *% PAIR));
                 let kind = type_at(in p, ty).kind;
                 if opaque_type(in p, ty)
-                    && (w.residuals.len() == 0 || (kind != TY_ROW && kind != TY_FUNCTION))
+                    && (w.residuals.is_empty() || (kind != TY_ROW && kind != TY_FUNCTION))
                 {
                     return req_err(R_UNRESOLVED_SUBSTITUTION);
                 }
@@ -1063,35 +1134,36 @@ fn required_body(
             }
             for i in 0..callee.effects.len() {
                 if nsubs == 0 {
-                    requested.push(u32_at(in callee.effects, i));
+                    frame.requested.push(u32_at(in callee.effects, i));
                     continue;
                 }
                 let e = eff_at(in p, u32_at(in callee.effects, i));
                 let n = list_len(in p, e.args);
                 let mut items = ChunkSeq::with_capacity[u32](n);
+                items.resize(n, 0);
                 for j in 0..n {
                     let t = list_at(in p, e.args, j);
-                    items.push(substitute(inout p, t, a.b));
+                    let _ = items.try_set(j, substitute(inout p, t, a.b));
                 }
                 let args = list_new(inout p, in items);
                 let id = wrapping_u32(p.effs.len());
-                p.effs.push(EffectNode { label: e.label, name: e.name, args: args });
-                requested.push(id);
+                p.effs.push(EffectNode { label: e.label, name: e.name, args });
+                frame.requested.push(id);
             }
         } else {
             if a.kind == A_OPAQUE {
-                return req_err(wrapping_add(R_OPAQUE, wrapping_add(widen_u64(f.act_first), k)));
+                return req_err(R_OPAQUE +% widen_u64(f.act_first) +% k);
             }
             continue;
         }
-        for i in 0..requested.len() {
+        for i in 0..frame.requested.len() {
             // Only the protected body is in scope. Filter after substitution
             // so Fail[T] at a call respects the particular handled instance.
-            let request = u32_at(in requested, i);
+            let request = u32_at(in frame.requested, i);
             let mut local = false;
-            for j in 0..handled.len() {
+            for j in 0..frame.handled.len() {
                 tick(inout w);
-                if matches_request(in p, u32_at(in handled, j), request) {
+                if matches_request(in p, u32_at(in frame.handled, j), request) {
                     local = true;
                     break;
                 }
@@ -1108,7 +1180,7 @@ fn required_body(
             }
         }
     }
-    if handled.len() != 0 {
+    if !frame.handled.is_empty() {
         return req_err(R_UNMAPPED);
     }
     Req { reason: OK, effects: r#out }
@@ -1123,10 +1195,16 @@ copy struct Caller {
 // least one declared instance on change, or reaches a permanent skip.
 // Only reverse dependencies need revisiting. Calls to pinned signatures
 // always see the declared row, even if their bodies qualify for a warning.
-fn solve_residuals(inout p: Prog, inout seen: ChunkSeq[bool], inout w: Work) eff [Fail[LintFail]] {
+fn solve_residuals(
+    inout p: Prog,
+    inout seen: ChunkSeq[bool],
+    inout w: Work,
+    inout pending: ChunkSeq[u64],
+    inout budgets: ChunkSeq[u64]
+) eff [Fail[LintFail]] {
     let mut heads = ChunkSeq::new[u64]();
     let mut edges = ChunkSeq::new[Caller]();
-    let mut pending = ChunkSeq::new[u64]();
+    pending.clear();
     let mut queued = ChunkSeq::new[bool]();
     heads.resize(p.fns.len(), U64_MAX);
     queued.resize(p.fns.len(), false);
@@ -1139,7 +1217,7 @@ fn solve_residuals(inout p: Prog, inout seen: ChunkSeq[bool], inout w: Work) eff
         pending.push(fi);
         queued.try_set(fi, true);
         for j in 0..widen_u64(f.act_len) {
-            let a = act_at(in p, wrapping_add(widen_u64(f.act_first), j));
+            let a = act_at(in p, widen_u64(f.act_first) +% j);
             if a.kind != A_CALL {
                 continue;
             }
@@ -1149,7 +1227,7 @@ fn solve_residuals(inout p: Prog, inout seen: ChunkSeq[bool], inout w: Work) eff
             }
             let next = heads.try_get(target).unwrap_or(U64_MAX);
             heads.try_set(target, edges.len());
-            edges.push(Caller { fi: fi, next: next });
+            edges.push(Caller { fi, next });
         }
     }
     while let Option::Some(fi) = pending.pop() {
@@ -1160,7 +1238,13 @@ fn solve_residuals(inout p: Prog, inout seen: ChunkSeq[bool], inout w: Work) eff
         }
         let f = fn_at(in p, fi);
         let mut depth: u64 = 0;
+        if !budgets.is_empty() {
+            w.remaining = budgets.try_get(fi).unwrap_or(0);
+        }
         let req = required(inout p, f.name, inout seen, inout depth, inout w);
+        if !budgets.is_empty() {
+            let _ = budgets.try_set(fi, w.remaining);
+        }
         let inst = row_at(in p, f.effects).instances;
         let mut mask = old.mask;
         for i in 0..list_len(in p, inst) {
@@ -1171,10 +1255,17 @@ fn solve_residuals(inout p: Prog, inout seen: ChunkSeq[bool], inout w: Work) eff
         if mask == old.mask && req.reason == OK {
             continue;
         }
-        w.residuals.try_set(fi, Residual { mask: mask, reason: req.reason });
+        w.residuals.try_set(fi, Residual { mask, reason: req.reason });
         let mut edge = heads.try_get(fi).unwrap_or(U64_MAX);
         while let Option::Some(caller) = edges.try_get(edge) {
+            // Charge reverse edges to the caller that owns the call site.
+            if !budgets.is_empty() {
+                w.remaining = budgets.try_get(caller.fi).unwrap_or(0);
+            }
             tick(inout w);
+            if !budgets.is_empty() {
+                let _ = budgets.try_set(caller.fi, w.remaining);
+            }
             if !queued.try_get(caller.fi).unwrap_or(false) {
                 pending.push(caller.fi);
                 queued.try_set(caller.fi, true);
@@ -1190,7 +1281,7 @@ fn put_sym(inout o: ChunkSeq[u8], in p: Prog, in blob: Str, sym: u32) {
     let s = word(in p.sym_start.as_slice(), widen_u64(sym));
     let n = word(in p.sym_len.as_slice(), widen_u64(sym));
     let x = blob.as_bytes();
-    o.extend(in x[s..wrapping_add(s, n)]);
+    o.extend(in x[s..s +% n]);
 }
 
 fn sym_is(in p: Prog, in blob: Str, sym: u32, in w: Str) -> bool {
@@ -1202,7 +1293,7 @@ fn sym_is(in p: Prog, in blob: Str, sym: u32, in w: Str) -> bool {
     }
     let x = blob.as_bytes();
     for i in 0..n {
-        if at(in x, wrapping_add(s, i)) != at(in b, i) {
+        if at(in x, s +% i) != at(in b, i) {
             return false;
         }
     }
@@ -1219,12 +1310,7 @@ fn put_types(inout o: ChunkSeq[u8], in p: Prog, in blob: Str, list: u32, stride:
         if i != 0 {
             put(inout o, in ", ");
         }
-        put_type(
-            inout o,
-            in p,
-            in blob,
-            list_at(in p, list, wrapping_add(wrapping_mul(i, stride), offset))
-        );
+        put_type(inout o, in p, in blob, list_at(in p, list, i *% stride +% offset));
     }
 }
 
@@ -1287,8 +1373,8 @@ fn sym_cmp(in p: Prog, in blob: Str, a: u32, b: u32) -> i64 {
     let lb = word(in p.sym_len.as_slice(), widen_u64(b));
     let n = if la < lb { la } else { lb };
     for i in 0..n {
-        let u = at(in x, wrapping_add(sa, i));
-        let v = at(in x, wrapping_add(sb, i));
+        let u = at(in x, sa +% i);
+        let v = at(in x, sb +% i);
         if u != v {
             return if u < v { -1 } else { 1 };
         }
@@ -1363,13 +1449,9 @@ fn sort_paths(in p: Prog, in blob: Str, f: FnFacts, inout paths: ChunkSeq[u32]) 
             if lo >= n {
                 break;
             }
-            let mid = if wrapping_add(lo, width) < n {
-                wrapping_add(lo, width)
-            } else {
-                n
-            };
-            let hi = if wrapping_add(mid, width) < n {
-                wrapping_add(mid, width)
+            let mid = if (lo +% width) < n { (lo +% width) } else { n };
+            let hi = if (mid +% width) < n {
+                (mid +% width)
             } else {
                 n
             };
@@ -1402,36 +1484,36 @@ fn sort_paths(in p: Prog, in blob: Str, f: FnFacts, inout paths: ChunkSeq[u32]) 
         }
         src.clear();
         src.extend(in dst.as_slice());
-        width = wrapping_mul(width, 2);
+        width = width *% 2;
     }
     paths.clear();
     paths.extend(in src.as_slice());
 }
 
 fn act_path(in p: Prog, f: FnFacts, k: u32) -> u32 {
-    act_at(in p, wrapping_add(widen_u64(f.act_first), widen_u64(k))).b
+    act_at(in p, widen_u64(f.act_first) +% widen_u64(k)).b
 }
 
 // `minimize`: sorted, without paths that extend a kept one.
 fn minimize(in p: Prog, in blob: Str, f: FnFacts, inout paths: ChunkSeq[u32]) {
     sort_paths(in p, in blob, f, inout paths);
-    let mut r#out = ChunkSeq::with_capacity[u32](paths.len());
+    let mut count: u64 = 0;
     for i in 0..paths.len() {
         let k = u32_at(in paths, i);
         let path = act_path(in p, f, k);
         let mut covered = false;
-        for j in 0..r#out.len() {
-            if starts_with(in p, path, act_path(in p, f, u32_at(in r#out, j))) {
+        for j in 0..count {
+            if starts_with(in p, path, act_path(in p, f, u32_at(in paths, j))) {
                 covered = true;
                 break;
             }
         }
         if !covered {
-            r#out.push(k);
+            let _ = paths.try_set(count, k);
+            count = inc(count);
         }
     }
-    paths.clear();
-    paths.extend(in r#out.as_slice());
+    paths.truncate(count);
 }
 
 fn put_paths(inout o: ChunkSeq[u8], in p: Prog, in blob: Str, f: FnFacts, in paths: ChunkSeq[u32]) {
@@ -1458,13 +1540,39 @@ fn contains_path(in p: Prog, f: FnFacts, in paths: ChunkSeq[u32], path: u32) -> 
     false
 }
 
-fn list_has(in p: Prog, list: u32, x: u32) -> bool {
+fn list_has(
+    in p: Prog,
+    list: u32,
+    x: u32,
+    inout w.{remaining, used, checked}: Work
+) -> bool eff [Fail[LintFail]] {
     for i in 0..list_len(in p, list) {
+        if w.checked {
+            tick(inout w);
+        }
         if list_at(in p, list, i) == x {
             return true;
         }
     }
     false
+}
+
+struct AnalysisScratch {
+    pending: ChunkSeq[u64],
+    writes: ChunkSeq[u32],
+    reads: ChunkSeq[u32],
+    declared_used: ChunkSeq[bool],
+    msg: ChunkSeq[u8]
+}
+
+fn analysis_scratch() -> AnalysisScratch {
+    AnalysisScratch {
+        pending: ChunkSeq::new[u64](),
+        writes: ChunkSeq::new[u32](),
+        reads: ChunkSeq::new[u32](),
+        declared_used: ChunkSeq::new[bool](),
+        msg: ChunkSeq::new[u8]()
+    }
 }
 
 // `projection_findings` for function `fi`; findings go to `out`, counted in
@@ -1474,20 +1582,19 @@ fn projection_findings(
     in blob: Str,
     fi: u64,
     nested_candidates: bool,
-    inout w: Work,
+    inout scratch.{writes, reads, declared_used, msg}: AnalysisScratch,
+    inout w.{checked, remaining, used}: Work,
     inout r#out: ChunkSeq[u64],
     inout count: u64
 ) eff [Fail[LintFail]] {
     let f = fn_at(in p, fi);
     for k in 0..widen_u64(f.act_len) {
-        let kind = act_at(in p, wrapping_add(widen_u64(f.act_first), k)).kind;
+        let kind = act_at(in p, widen_u64(f.act_first) +% k).kind;
         if kind == A_OPAQUE || kind == A_ACCESS_BARRIER {
             return;
         }
     }
-    let mut writes = ChunkSeq::new[u32]();
-    let mut reads = ChunkSeq::new[u32]();
-    let mut declared_used = ChunkSeq::new[bool]();
+
     for pi in 0..list_len(in p, f.facts) {
         let q = param_at(in p, list_at(in p, f.facts, pi));
         if q.pass != PASS_INOUT || list_len(in p, q.fields) == 0 {
@@ -1499,20 +1606,20 @@ fn projection_findings(
         if !nested_candidates && declared != 0 {
             continue;
         }
-        declared_used.clear();
-        declared_used.resize(declared, false);
-        writes.clear();
-        reads.clear();
+        scratch.declared_used.clear();
+        scratch.declared_used.resize(declared, false);
+        scratch.writes.clear();
+        scratch.reads.clear();
         let mut blocked = false;
         for k in 0..widen_u64(f.act_len) {
             tick(inout w);
-            let a = act_at(in p, wrapping_add(widen_u64(f.act_first), k));
+            let a = act_at(in p, widen_u64(f.act_first) +% k);
             if a.kind != A_ACCESS || a.a != q.name {
                 continue;
             }
             if list_len(in p, a.b) == 0
                 || a.moves
-                || !list_has(in p, q.fields, list_at(in p, a.b, 0))
+                || !list_has(in p, q.fields, list_at(in p, a.b, 0), inout w)
             {
                 blocked = true;
                 break;
@@ -1527,7 +1634,7 @@ fn projection_findings(
                         within = true;
                     }
                     if starts_with(in p, path, a.b) {
-                        let _ = declared_used.try_set(i, true);
+                        let _ = scratch.declared_used.try_set(i, true);
                     }
                 }
                 if !within {
@@ -1536,20 +1643,20 @@ fn projection_findings(
                 }
             }
             if a.pass == PASS_INOUT {
-                if !contains_path(in p, f, in writes, a.b) {
-                    writes.push(wrapping_u32(k));
+                if !contains_path(in p, f, in scratch.writes, a.b) {
+                    scratch.writes.push(wrapping_u32(k));
                 }
-            } else if !contains_path(in p, f, in reads, a.b) {
-                reads.push(wrapping_u32(k));
+            } else if !contains_path(in p, f, in scratch.reads, a.b) {
+                scratch.reads.push(wrapping_u32(k));
             }
         }
-        if blocked || writes.len() == 0 {
+        if blocked || scratch.writes.is_empty() {
             continue;
         }
         if declared != 0 {
             let mut narrowed = false;
             for i in 0..declared {
-                if !declared_used.try_get(i).unwrap_or(true) {
+                if !scratch.declared_used.try_get(i).unwrap_or(true) {
                     narrowed = true;
                     break;
                 }
@@ -1558,34 +1665,38 @@ fn projection_findings(
                 continue;
             }
         }
-        minimize(in p, in blob, f, inout writes);
-        minimize(in p, in blob, f, inout reads);
-        let mut kept = ChunkSeq::with_capacity[u32](reads.len());
-        for i in 0..reads.len() {
-            let r = u32_at(in reads, i);
+        minimize(in p, in blob, f, inout scratch.writes);
+        minimize(in p, in blob, f, inout scratch.reads);
+        let mut kept: u64 = 0;
+        for i in 0..scratch.reads.len() {
+            let r = u32_at(in scratch.reads, i);
             let mut under = false;
-            for j in 0..writes.len() {
+            for j in 0..scratch.writes.len() {
                 if starts_with(
                     in p,
                     act_path(in p, f, r),
-                    act_path(in p, f, u32_at(in writes, j))
+                    act_path(in p, f, u32_at(in scratch.writes, j))
                 ) {
                     under = true;
                     break;
                 }
             }
             if !under {
-                kept.push(r);
+                let _ = scratch.reads.try_set(kept, r);
+                kept = inc(kept);
             }
         }
-        reads.clear();
-        reads.extend(in kept.as_slice());
+        scratch.reads.truncate(kept);
+
         let mut all = true;
         for i in 0..list_len(in p, q.fields) {
+            if w.checked {
+                tick(inout w);
+            }
             let field = list_at(in p, q.fields, i);
             let mut whole = false;
-            for j in 0..writes.len() {
-                let path = act_path(in p, f, u32_at(in writes, j));
+            for j in 0..scratch.writes.len() {
+                let path = act_path(in p, f, u32_at(in scratch.writes, j));
                 if list_len(in p, path) == 1 && list_at(in p, path, 0) == field {
                     whole = true;
                     break;
@@ -1604,26 +1715,26 @@ fn projection_findings(
         r#out.push(q.start);
         r#out.push(q.end);
         r#out.push(pi);
-        r#out.push(writes.len());
-        for i in 0..writes.len() {
-            r#out.push(widen_u64(u32_at(in writes, i)));
+        r#out.push(scratch.writes.len());
+        for i in 0..scratch.writes.len() {
+            r#out.push(widen_u64(u32_at(in scratch.writes, i)));
         }
-        r#out.push(reads.len());
-        for i in 0..reads.len() {
-            r#out.push(widen_u64(u32_at(in reads, i)));
+        r#out.push(scratch.reads.len());
+        for i in 0..scratch.reads.len() {
+            r#out.push(widen_u64(u32_at(in scratch.reads, i)));
         }
-        let mut msg = ChunkSeq::new[u8]();
-        put(inout msg, in "inout ");
-        put_sym(inout msg, in p, in blob, q.name);
-        put(inout msg, in " mutates {");
-        put_paths(inout msg, in p, in blob, f, in writes);
-        put(inout msg, in "} and reads {");
-        put_paths(inout msg, in p, in blob, f, in reads);
-        put(inout msg, in "}");
+        scratch.msg.clear();
+        put(inout scratch.msg, in "inout ");
+        put_sym(inout scratch.msg, in p, in blob, q.name);
+        put(inout scratch.msg, in " mutates {");
+        put_paths(inout scratch.msg, in p, in blob, f, in scratch.writes);
+        put(inout scratch.msg, in "} and reads {");
+        put_paths(inout scratch.msg, in p, in blob, f, in scratch.reads);
+        put(inout scratch.msg, in "}");
         if !nested_candidates {
-            put(inout msg, in "; narrower signature needs caller review (diagnostic only)");
+            put(inout scratch.msg, in "; narrower signature needs caller review (diagnostic only)");
         }
-        push_text(inout r#out, in msg.as_slice());
+        push_text(inout r#out, in scratch.msg.as_slice());
         count = inc(count);
     }
 }
@@ -1641,7 +1752,19 @@ pub fn analyze(
     call_depth: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let all = ChunkSeq::new[bool]();
-    analyze_impl(in facts, in blob, functions, actions, work, call_depth, false, in all.as_slice())
+
+    let (report, _modes) = analyze_impl(
+        in facts,
+        in blob,
+        functions,
+        actions,
+        work,
+        call_depth,
+        false,
+        false,
+        in all.as_slice()
+    );
+    report
 }
 
 // The typed lint engine can prove whether a used parent projection still
@@ -1672,7 +1795,7 @@ impl AnalysisLimits {
         in blob: Str,
         in local: Slice[bool]
     ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
-        analyze_impl(
+        let (report, _modes) = analyze_impl(
             in facts,
             in blob,
             self.functions,
@@ -1680,8 +1803,34 @@ impl AnalysisLimits {
             self.work,
             self.call_depth,
             true,
+            false,
             in local
-        )
+        );
+        report
+    }
+
+    // The checked module shares its decoded graph between projection and
+    // mode analysis. Both report on the same selection of source functions.
+    pub fn analyze_module(
+        in self,
+        in facts: Slice[u64],
+        in blob: Str,
+        in local: Slice[bool],
+        inout modes: ChunkSeq[u64]
+    ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+        let (report, checked_modes) = analyze_impl(
+            in facts,
+            in blob,
+            self.functions,
+            self.actions,
+            self.work,
+            self.call_depth,
+            true,
+            true,
+            in local
+        );
+        modes = checked_modes;
+        report
     }
 }
 
@@ -1693,8 +1842,10 @@ fn analyze_impl(
     work: u64,
     call_depth: u64,
     nested_candidates: bool,
+    per_body: bool,
     in local: Slice[bool]
-) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+) -> (ChunkSeq[u64], ChunkSeq[u64]) eff [Fail[LintFail]] {
+    let mut modes = ChunkSeq::new[u64]();
     let mut p = decode(in facts, in blob);
     if local.try_get(0) != Option::None && local.len() != p.fns.len() {
         fail(L_INVALID_LIMITS);
@@ -1705,21 +1856,46 @@ fn analyze_impl(
             dependencies = inc(dependencies);
         }
     }
-    check_limits(in p, dependencies, functions, actions, work, call_depth);
+    let mut scratch = analysis_scratch();
+    check_limits(
+        in p,
+        dependencies,
+        functions,
+        actions,
+        work,
+        call_depth,
+        per_body,
+        inout scratch.pending
+    );
     let mut w = Work {
+        spare: ChunkSeq::new[EffectFrame](),
+        checked: per_body,
         remaining: work,
         used: 0,
         depth: call_depth,
         residuals: ChunkSeq::new[Residual]()
     };
     let mut findings = ChunkSeq::new[u64]();
+    findings.push(0);
+    findings.push(0);
     let mut nfindings: u64 = 0;
-    let mut skipped = ChunkSeq::new[u64]();
+
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(p.fns.len(), false);
-    if nested_candidates {
-        solve_residuals(inout p, inout seen, inout w);
+    let mut budgets = ChunkSeq::new[u64]();
+    let mut mode_count: u64 = 0;
+    if per_body {
+        budgets.resize(p.fns.len(), work);
+        modes.clear();
+        modes.push(0);
+        modes.push(0);
     }
+    if nested_candidates {
+        solve_residuals(inout p, inout seen, inout w, inout scratch.pending, inout budgets);
+    }
+    // Validation and the residual worklist are complete. Reuse that storage
+    // for the (function, reason) rows at the end of the encoded report.
+    scratch.pending.clear();
     for fi in 0..p.fns.len() {
         if !local.try_get(fi).unwrap_or(true) {
             continue;
@@ -1729,6 +1905,10 @@ fn analyze_impl(
             continue;
         }
         let mut depth: u64 = 0;
+        if per_body {
+            w.remaining = budgets.try_get(fi).unwrap_or(0);
+            mode_findings(in p, in blob, fi, inout w, inout modes, inout mode_count);
+        }
         let req = if nested_candidates {
             read_residual(in p, fi, in w)
         } else {
@@ -1744,37 +1924,38 @@ fn analyze_impl(
                     findings.push(f.start);
                     findings.push(f.end);
                     findings.push(i);
-                    let mut msg = ChunkSeq::new[u8]();
-                    put(inout msg, in "unused effect capability ");
-                    put_effect(inout msg, in p, in blob, e);
-                    push_text(inout findings, in msg.as_slice());
+                    scratch.msg.clear();
+                    put(inout scratch.msg, in "unused effect capability ");
+                    put_effect(inout scratch.msg, in p, in blob, e);
+                    push_text(inout findings, in scratch.msg.as_slice());
                     nfindings = inc(nfindings);
                 }
             }
         } else {
-            skipped.push(fi);
-            skipped.push(req.reason);
+            scratch.pending.push(fi);
+            scratch.pending.push(req.reason);
         }
         projection_findings(
             in p,
             in blob,
             fi,
             nested_candidates,
+            inout scratch,
             inout w,
             inout findings,
             inout nfindings
         );
     }
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(
-        wrapping_add(findings.len(), skipped.len()),
-        3
-    ));
-    r#out.push(w.used);
-    r#out.push(nfindings);
-    r#out.extend(in findings.as_slice());
-    r#out.push(skipped.len() / PAIR);
-    r#out.extend(in skipped.as_slice());
-    r#out
+
+    let _ = findings.try_set(0, w.used);
+    if per_body {
+        let _ = modes.try_set(1, mode_count);
+    }
+    let _ = findings.try_set(1, nfindings);
+
+    findings.push(scratch.pending.len() / PAIR);
+    findings.extend(in scratch.pending.as_slice());
+    (findings, modes)
 }
 
 // ================================================================ modes
@@ -1790,13 +1971,13 @@ fn mode_findings(
     in p: Prog,
     in blob: Str,
     fi: u64,
-    inout w: Work,
+    inout w.{remaining, used}: Work,
     inout r#out: ChunkSeq[u64],
     inout count: u64
 ) eff [Fail[LintFail]] {
     let f = fn_at(in p, fi);
     for k in 0..widen_u64(f.act_len) {
-        let kind = act_at(in p, wrapping_add(widen_u64(f.act_first), k)).kind;
+        let kind = act_at(in p, widen_u64(f.act_first) +% k).kind;
         if kind == A_OPAQUE || kind == A_ACCESS_BARRIER {
             return;
         }
@@ -1809,7 +1990,7 @@ fn mode_findings(
         let mut keep = false;
         for k in 0..widen_u64(f.act_len) {
             tick(inout w);
-            let a = act_at(in p, wrapping_add(widen_u64(f.act_first), k));
+            let a = act_at(in p, widen_u64(f.act_first) +% k);
             if a.kind == A_ACCESS && a.a == q.name && (a.moves || a.pass == PASS_INOUT) {
                 keep = true;
                 break;
@@ -1846,14 +2027,19 @@ pub fn analyze_modes(
     call_depth: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let p = decode(in facts, in blob);
-    check_limits(in p, 0, functions, actions, work, call_depth);
+    let mut scratch = analysis_scratch();
+    check_limits(in p, 0, functions, actions, work, call_depth, false, inout scratch.pending);
     let mut w = Work {
+        spare: ChunkSeq::new[EffectFrame](),
+        checked: false,
         remaining: work,
         used: 0,
         depth: call_depth,
         residuals: ChunkSeq::new[Residual]()
     };
     let mut findings = ChunkSeq::new[u64]();
+    findings.push(0);
+    findings.push(0);
     let mut n: u64 = 0;
     for fi in 0..p.fns.len() {
         let f = fn_at(in p, fi);
@@ -1862,11 +2048,10 @@ pub fn analyze_modes(
         }
         mode_findings(in p, in blob, fi, inout w, inout findings, inout n);
     }
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(findings.len(), 2));
-    r#out.push(w.used);
-    r#out.push(n);
-    r#out.extend(in findings.as_slice());
-    r#out
+    let _ = findings.try_set(0, w.used);
+    let _ = findings.try_set(1, n);
+
+    findings
 }
 
 // ================================================================ edits
@@ -1910,10 +2095,10 @@ pub fn apply_edits(
     }
     let mut keys = ChunkSeq::with_capacity[EditKey](n);
     for i in 0..n {
-        let b = inc(wrapping_mul(i, Edit::Words));
+        let b = inc(i *% Edit::Words);
         keys.push(EditKey {
             start: word(in edits, b),
-            end: word(in edits, wrapping_add(b, Edit::End)),
+            end: word(in edits, b +% Edit::End),
             index: i
         });
     }
@@ -1925,26 +2110,26 @@ pub fn apply_edits(
             Option::Some(e) => e,
             Option::None => EditKey { start: 0, end: 0, index: 0 },
         };
-        let b = inc(wrapping_mul(e.index, Edit::Words));
-        let es = word(in edits, wrapping_add(b, Edit::ExpStart));
-        let el = word(in edits, wrapping_add(b, Edit::ExpLen));
-        let rl = word(in edits, wrapping_add(b, Edit::RepLen));
+        let b = inc(e.index *% Edit::Words);
+        let es = word(in edits, b +% Edit::ExpStart);
+        let el = word(in edits, b +% Edit::ExpLen);
+        let rl = word(in edits, b +% Edit::RepLen);
         if e.start < end
             || e.start >= e.end
             || e.end > s.len()
             || !char_boundary(in s, e.start)
             || !char_boundary(in s, e.end)
-            || wrapping_sub(e.end, e.start) != el
+            || (e.end -% e.start) != el
         {
             fail(E_STALE);
         }
         for i in 0..el {
-            if at(in s, wrapping_add(e.start, i)) != at(in x, wrapping_add(es, i)) {
+            if at(in s, e.start +% i) != at(in x, es +% i) {
                 fail(E_STALE);
             }
         }
         end = e.end;
-        bytes = wrapping_add(wrapping_sub(bytes, el), rl);
+        bytes = bytes -% el +% rl;
         if bytes > max_bytes {
             fail(E_CANDIDATE);
         }
@@ -1956,11 +2141,11 @@ pub fn apply_edits(
             Option::Some(e) => e,
             Option::None => EditKey { start: 0, end: 0, index: 0 },
         };
-        let b = inc(wrapping_mul(e.index, Edit::Words));
-        let rs = word(in edits, wrapping_add(b, Edit::RepStart));
-        let rl = word(in edits, wrapping_add(b, Edit::RepLen));
+        let b = inc(e.index *% Edit::Words);
+        let rs = word(in edits, b +% Edit::RepStart);
+        let rl = word(in edits, b +% Edit::RepLen);
         r#out.extend(in s[cursor..e.start]);
-        r#out.extend(in x[rs..wrapping_add(rs, rl)]);
+        r#out.extend(in x[rs..rs +% rl]);
         cursor = e.end;
     }
     r#out.extend(in s[cursor..s.len()]);

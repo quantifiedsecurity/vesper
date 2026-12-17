@@ -18,10 +18,10 @@
 use @vesper/check-data::util::{add, inc, w};
 use self::host::{
     Core, Imp, H_STDIN, H_STDOUT, IF_STDIN, IF_STDOUT, IF_STREAMS, aliased_type, fixup_module,
-    host_name, if_count, iface_of, import_ifaces, imp_at, instance_type, lower_is_drop,
-    lower_is_indirect, lower_kind, lower_ok, lower_uses_realloc, lower_uses_utf8,
-    needs_descriptor_alias, put_decimal, read_core, shim_module, POST_ENTRY, P3_CLI, P3_FS,
-    P3_ERROR, P3_DIRECTORY, L_INTRINSIC, L_ASYNC, eq
+    host_name, if_count, plan_lowerings, import_ifaces, imp_at, instance_type, lower_is_drop,
+    lower_is_indirect, lower_uses_realloc, lower_uses_utf8, needs_descriptor_alias, put_decimal,
+    read_core, shim_module, POST_ENTRY, P3_CLI, P3_FS, P3_ERROR, P3_DIRECTORY, L_INTRINSIC, L_ASYNC,
+    eq
 };
 use self::wit::{
     Wit, Ty, Def, Field, Func, ty_at, def_at, field_at, func_at, arg_at, text_at, NONE32, T_PRIM,
@@ -140,11 +140,23 @@ pub fn byte(in bytes: Slice[u8], i: u64) -> u8 {
     }
 }
 
+const LEB_GROUP_BITS: u32 = 7;
+
+fn uleb_size(v: u64) -> u64 {
+    let mut size: u64 = 1;
+    let mut rest = v >> LEB_GROUP_BITS;
+    while rest != 0 {
+        size = inc(size);
+        rest = rest >> LEB_GROUP_BITS;
+    }
+    size
+}
+
 pub fn uleb(inout r#out: ChunkSeq[u8], v: u64) {
     let mut rest = v;
     loop {
         let group = wrapping_u8(rest & 127);
-        rest = rest >> 7;
+        rest = rest >> LEB_GROUP_BITS;
         if rest == 0 {
             r#out.push(group);
             break;
@@ -158,7 +170,7 @@ fn sleb_index(inout r#out: ChunkSeq[u8], v: u32) {
     let mut rest = widen_u64(v);
     loop {
         let group = wrapping_u8(rest & 127);
-        rest = rest >> 7;
+        rest = rest >> LEB_GROUP_BITS;
         if rest == 0 && (group & 64) == 0 {
             r#out.push(group);
             break;
@@ -190,6 +202,10 @@ pub struct B {
     section: ChunkSeq[u8],
     section_id: u8,
     item_count: u64,
+    // Pending exports live across alias and canonical sections. Reuse the
+    // same storage for module bodies and names between those phases.
+    pending: ChunkSeq[u8],
+    scratch: ChunkSeq[u8],
     space_counts: ChunkSeq[u32],
     names: ChunkSeq[NameRow],
     text: ChunkSeq[u8],
@@ -215,22 +231,49 @@ pub fn b_new() -> B {
         section: ChunkSeq::new[u8](),
         section_id: NONE8,
         item_count: 0,
+        pending: ChunkSeq::new[u8](),
+        scratch: ChunkSeq::new[u8](),
         space_counts: counts,
         names: ChunkSeq::new[NameRow](),
         text: ChunkSeq::new[u8](),
     }
 }
 
+fn name_map(in names: Slice[NameRow], in text: Slice[u8], ns: u8, inout r#out: ChunkSeq[u8]) {
+    let mut count: u64 = 0;
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(row) => {
+                if row.ns == ns {
+                    count = inc(count);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    uleb(inout r#out, count);
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(row) => {
+                if row.ns == ns {
+                    uleb(inout r#out, widen_u64(row.index));
+                    uleb(inout r#out, row.name_len);
+                    r#out.extend(in text[row.name_start..add(row.name_start, row.name_len)]);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
 impl B {
-    fn flush(inout self) {
+    fn flush(inout self.{item_count, r#out, section, section_id}) {
         if self.section_id == NONE8 {
             return;
         }
-        let mut count_bytes = ChunkSeq::new[u8]();
-        uleb(inout count_bytes, self.item_count);
         self.r#out.push(self.section_id);
-        uleb(inout self.r#out, add(count_bytes.len(), self.section.len()));
-        self.r#out.extend(in count_bytes.as_slice());
+        uleb(inout self.r#out, add(uleb_size(self.item_count), self.section.len()));
+        uleb(inout self.r#out, self.item_count);
         self.r#out.extend(in self.section.as_slice());
         self.section.clear();
         self.section_id = NONE8;
@@ -238,7 +281,7 @@ impl B {
     }
 
     // Start one more item of section `id` (in `self.section`).
-    fn item(inout self, id: u8) {
+    fn item(inout self.{item_count, r#out, section, section_id}, id: u8) {
         if self.section_id != id {
             self.flush();
             self.section_id = id;
@@ -247,14 +290,22 @@ impl B {
     }
 
     // A whole section of its own (`core_module_raw`, `component`, custom).
-    fn raw(inout self, id: u8, in body: Slice[u8]) {
+    fn raw(inout self.{item_count, r#out, section, section_id}, id: u8, in body: Slice[u8]) {
         self.flush();
         self.r#out.push(id);
         uleb(inout self.r#out, body.len());
         self.r#out.extend(in body);
     }
 
-    fn next(inout self, ns: u8) -> u32 {
+    // Commit a single raw section assembled after flushing the previous one.
+    fn raw_section(inout self.{r#out, section}, id: u8) {
+        self.r#out.push(id);
+        uleb(inout self.r#out, self.section.len());
+        self.r#out.extend(in self.section.as_slice());
+        self.section.clear();
+    }
+
+    fn next(inout self.{space_counts}, ns: u8) -> u32 {
         let slot = widen_u64(ns);
         let count = match self.space_counts.try_get(slot) {
             Option::Some(x) => x,
@@ -264,46 +315,17 @@ impl B {
         count
     }
 
-    fn add_anon(inout self, ns: u8) -> u32 {
+    fn add_anon(inout self.{space_counts}, ns: u8) -> u32 {
         self.next(ns)
     }
 
-    fn add(inout self, ns: u8, in name: Slice[u8]) -> u32 {
+    fn add(inout self.{names, space_counts, text}, ns: u8, in name: Slice[u8]) -> u32 {
         let new_index = self.next(ns);
         let name_at = self.text.len();
         self.text.extend(in name);
         self.names
-            .push(NameRow { ns: ns, index: new_index, name_start: name_at, name_len: name.len() });
+            .push(NameRow { ns, index: new_index, name_start: name_at, name_len: name.len() });
         new_index
-    }
-
-    fn name_map(in self, ns: u8, inout r#out: ChunkSeq[u8]) {
-        let mut count: u64 = 0;
-        for i in 0..self.names.len() {
-            match self.names.try_get(i) {
-                Option::Some(row) => {
-                    if row.ns == ns {
-                        count = inc(count);
-                    }
-                },
-                Option::None => {},
-            }
-        }
-        uleb(inout r#out, count);
-        for i in 0..self.names.len() {
-            match self.names.try_get(i) {
-                Option::Some(row) => {
-                    if row.ns == ns {
-                        uleb(inout r#out, widen_u64(row.index));
-                        uleb(inout r#out, row.name_len);
-                        r#out.extend(
-                            in self.text[row.name_start..add(row.name_start, row.name_len)]
-                        );
-                    }
-                },
-                Option::None => {},
-            }
-        }
     }
 
     fn has_names(in self, ns: u8) -> bool {
@@ -321,45 +343,43 @@ impl B {
     }
 
     // One `decls` subsection: its sort bytes, then the name map.
-    fn decls(in self, ns: u8, core: bool, kind: u8, inout r#out: ChunkSeq[u8]) {
+    fn decls(inout self, ns: u8, core: bool, kind: u8) {
         if !self.has_names(ns) {
             return;
         }
-        let mut body = ChunkSeq::new[u8]();
+        self.pending.clear();
         if core {
-            body.push(SORT_CORE);
+            self.pending.push(SORT_CORE);
         }
-        body.push(kind);
-        self.name_map(ns, inout body);
-        r#out.push(NAMES_DECLS);
-        uleb(inout r#out, body.len());
-        r#out.extend(in body.as_slice());
+        self.pending.push(kind);
+        name_map(in self.names.as_slice(), in self.text.as_slice(), ns, inout self.pending);
+        self.section.push(NAMES_DECLS);
+        uleb(inout self.section, self.pending.len());
+        self.section.extend(in self.pending.as_slice());
     }
 
     // `append_names`: the `component-name` custom section.
     fn append_names(inout self) {
-        let mut subsections = ChunkSeq::new[u8]();
-        self.decls(NS_CORE_FUNC, true, CORE_FUNC, inout subsections);
-        self.decls(NS_CORE_MEMORY, true, CORE_MEMORY, inout subsections);
-        self.decls(NS_CORE_MODULE, true, CORE_MODULE, inout subsections);
-        self.decls(NS_CORE_INSTANCE, true, CORE_INSTANCE, inout subsections);
-        self.decls(NS_INSTANCE, false, SORT_INSTANCE, inout subsections);
-        self.decls(NS_FUNC, false, SORT_FUNC, inout subsections);
-        self.decls(NS_TYPE, false, SORT_TYPE, inout subsections);
-        self.decls(NS_COMPONENT, false, SORT_COMPONENT, inout subsections);
-        self.decls(NS_INSTANCE, false, SORT_INSTANCE, inout subsections);
-        // The bootstrap seed cannot lower ChunkSeq.is_empty().
-        let size = subsections.len();
-        if size == 0 {
-            return;
+        self.flush();
+        put_str(inout self.section, in "component-name".as_bytes());
+        let start = self.section.len();
+        self.decls(NS_CORE_FUNC, true, CORE_FUNC);
+        self.decls(NS_CORE_MEMORY, true, CORE_MEMORY);
+        self.decls(NS_CORE_MODULE, true, CORE_MODULE);
+        self.decls(NS_CORE_INSTANCE, true, CORE_INSTANCE);
+        self.decls(NS_INSTANCE, false, SORT_INSTANCE);
+        self.decls(NS_FUNC, false, SORT_FUNC);
+        self.decls(NS_TYPE, false, SORT_TYPE);
+        self.decls(NS_COMPONENT, false, SORT_COMPONENT);
+        self.decls(NS_INSTANCE, false, SORT_INSTANCE);
+        if self.section.len() > start {
+            self.raw_section(S_CUSTOM);
+        } else {
+            self.section.clear();
         }
-        let mut body = ChunkSeq::new[u8]();
-        put_str(inout body, in "component-name".as_bytes());
-        body.extend(in subsections.as_slice());
-        self.raw(S_CUSTOM, in body.as_slice());
     }
 
-    fn finish(inout self) -> ChunkSeq[u8] {
+    fn finish(inout self.{item_count, r#out, section, section_id}) -> ChunkSeq[u8] {
         self.flush();
         let mut r#out = ChunkSeq::new[u8]();
         swap(inout r#out, inout self.r#out);
@@ -367,7 +387,10 @@ impl B {
     }
 
     // A type definition from its encoded bytes; its index.
-    fn type_def(inout self, in body: Slice[u8]) -> u32 {
+    fn type_def(
+        inout self.{item_count, r#out, section, section_id, space_counts},
+        in body: Slice[u8]
+    ) -> u32 {
         self.item(S_TYPE);
         self.section.extend(in body);
         self.add_anon(NS_TYPE)
@@ -376,23 +399,27 @@ impl B {
 
 // The `producers` section wit-component adds (`base_producers`):
 // processed-by wit-component 0.261.0.
-fn producers(inout r#out: ChunkSeq[u8]) {
-    let mut body = ChunkSeq::new[u8]();
+fn producers(inout body: ChunkSeq[u8]) -> ChunkSeq[u8] {
     put_str(inout body, in "producers".as_bytes());
     uleb(inout body, 1);
     put_str(inout body, in "processed-by".as_bytes());
     uleb(inout body, 1);
     put_str(inout body, in "wit-component".as_bytes());
     put_str(inout body, in "0.261.0".as_bytes());
-    r#out.push(S_CUSTOM);
-    uleb(inout r#out, body.len());
-    r#out.extend(in body.as_slice());
+    let mut section = ChunkSeq::new[u8]();
+    section.push(S_CUSTOM);
+    uleb(inout section, body.len());
+    section.extend(in body.as_slice());
+    section
 }
 
 // A type encoder's maps over one index space: the index each `tys` row was
 // given (NONE32 if none yet), and the function types defined so far.
 pub struct E {
     mode: u8,
+    // Type definitions nest. Each encoder appends a definition, commits
+    // just its suffix to the builder, then resumes the enclosing one.
+    body: ChunkSeq[u8],
     row_index: ChunkSeq[u32],
     sig_funcs: ChunkSeq[u64],
     sig_types: ChunkSeq[u32],
@@ -406,7 +433,8 @@ fn e_new(in wit: Wit, mode: u8) -> E {
         map.push(NONE32);
     }
     E {
-        mode: mode,
+        mode,
+        body: ChunkSeq::new[u8](),
         row_index: map,
         sig_funcs: ChunkSeq::new[u64](),
         sig_types: ChunkSeq::new[u32](),
@@ -422,34 +450,22 @@ fn mapped(in encoder: E, ty_row: u32) -> u32 {
 }
 
 // The value type of row `ty_row` (defining it first if needed).
-fn valtype(
-    inout encoder: E,
-    inout builder: B,
-    in wit: Wit,
-    ty_row: u32,
-    inout r#out: ChunkSeq[u8]
-) {
+fn valtype(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) {
     let ty = ty_at(in wit, ty_row);
     if ty.kind == T_PRIM {
-        r#out.push(wrapping_u8(ty.data));
+        encoder.body.push(wrapping_u8(ty.data));
         return;
     }
     let type_index = index(inout encoder, inout builder, in wit, ty_row);
-    sleb_index(inout r#out, type_index);
+    sleb_index(inout encoder.body, type_index);
 }
 
-fn put_optional_type(
-    inout encoder: E,
-    inout builder: B,
-    in wit: Wit,
-    ty: u32,
-    inout output: ChunkSeq[u8]
-) {
+fn put_optional_type(inout encoder: E, inout builder: B, in wit: Wit, ty: u32) {
     if ty == NONE32 {
-        output.push(0);
+        encoder.body.push(0);
     } else {
-        output.push(1);
-        valtype(inout encoder, inout builder, in wit, ty, inout output);
+        encoder.body.push(1);
+        valtype(inout encoder, inout builder, in wit, ty);
     }
 }
 
@@ -460,57 +476,52 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
         return known;
     }
     let ty = ty_at(in wit, ty_row);
-    let mut body = ChunkSeq::new[u8]();
+    let start = encoder.body.len();
     if ty.kind == T_TUPLE {
-        body.push(TY_TUPLE);
-        uleb(inout body, ty.elem_count);
+        encoder.body.push(TY_TUPLE);
+        uleb(inout encoder.body, ty.elem_count);
         for k in 0..ty.elem_count {
-            valtype(
-                inout encoder,
-                inout builder,
-                in wit,
-                arg_at(in wit, add(ty.data, k)),
-                inout body
-            );
+            valtype(inout encoder, inout builder, in wit, arg_at(in wit, add(ty.data, k)));
         }
     } else if ty.kind == T_LIST || ty.kind == T_OPTION {
-        body.push(
+        encoder.body.push(
             if ty.kind == T_LIST {
                 TY_LIST
             } else {
                 TY_OPTION
             }
         );
-        valtype(inout encoder, inout builder, in wit, wrapping_u32(ty.data), inout body);
+        valtype(inout encoder, inout builder, in wit, wrapping_u32(ty.data));
     } else if ty.kind == T_RESULT {
-        body.push(TY_RESULT);
+        encoder.body.push(TY_RESULT);
         let ok = wrapping_u32(ty.data);
         let err = wrapping_u32(ty.elem_count);
-        put_optional_type(inout encoder, inout builder, in wit, ok, inout body);
-        put_optional_type(inout encoder, inout builder, in wit, err, inout body);
+        put_optional_type(inout encoder, inout builder, in wit, ok);
+        put_optional_type(inout encoder, inout builder, in wit, err);
     } else {
         let def = def_at(in wit, ty.data);
         if def.kind == D_RECORD {
-            body.push(TY_RECORD);
+            encoder.body.push(TY_RECORD);
         } else if def.kind == D_ENUM {
-            body.push(TY_ENUM);
+            encoder.body.push(TY_ENUM);
         } else {
-            body.push(TY_VARIANT);
+            encoder.body.push(TY_VARIANT);
         }
-        uleb(inout body, def.field_count);
+        uleb(inout encoder.body, def.field_count);
         for k in 0..def.field_count {
             let field = field_at(in wit, add(def.field_start, k));
-            put_name(inout body, in wit, field.name_start, field.name_len);
+            put_name(inout encoder.body, in wit, field.name_start, field.name_len);
             if def.kind == D_RECORD {
-                valtype(inout encoder, inout builder, in wit, field.ty, inout body);
+                valtype(inout encoder, inout builder, in wit, field.ty);
             } else if def.kind == D_VARIANT {
-                put_optional_type(inout encoder, inout builder, in wit, field.ty, inout body);
+                put_optional_type(inout encoder, inout builder, in wit, field.ty);
                 // no `refines`
-                body.push(0);
+                encoder.body.push(0);
             }
         }
     }
-    let mut type_index = builder.type_def(in body.as_slice());
+    let mut type_index = builder.type_def(in encoder.body[start..encoder.body.len()]);
+    encoder.body.truncate(start);
     if ty.kind == T_NAMED {
         let def = def_at(in wit, ty.data);
         if encoder.mode == M_IMPORT {
@@ -601,29 +612,30 @@ fn func_type(inout encoder: E, inout builder: B, in wit: Wit, f: u64) -> u32 {
         }
     }
     let func = func_at(in wit, f);
-    let mut body = ChunkSeq::new[u8]();
+    let start = encoder.body.len();
     // An async interface may be lifted from a synchronous core function.
-    body.push(
+    encoder.body.push(
         if async_func(in wit, f) {
             TY_ASYNC_FUNC
         } else {
             TY_FUNC
         }
     );
-    uleb(inout body, func.param_count);
+    uleb(inout encoder.body, func.param_count);
     for k in 0..func.param_count {
         let param = field_at(in wit, add(func.param_start, k));
-        put_name(inout body, in wit, param.name_start, param.name_len);
-        valtype(inout encoder, inout builder, in wit, param.ty, inout body);
+        put_name(inout encoder.body, in wit, param.name_start, param.name_len);
+        valtype(inout encoder, inout builder, in wit, param.ty);
     }
     if func.result == NONE32 {
-        body.push(1);
-        body.push(0);
+        encoder.body.push(1);
+        encoder.body.push(0);
     } else {
-        body.push(0);
-        valtype(inout encoder, inout builder, in wit, func.result, inout body);
+        encoder.body.push(0);
+        valtype(inout encoder, inout builder, in wit, func.result);
     }
-    let type_index = builder.type_def(in body.as_slice());
+    let type_index = builder.type_def(in encoder.body[start..encoder.body.len()]);
+    encoder.body.truncate(start);
     encoder.sig_funcs.push(f);
     encoder.sig_types.push(type_index);
     type_index
@@ -731,7 +743,7 @@ copy struct Iface {
 
 fn iface(in wit: Wit, kind: u8) -> Iface {
     if kind == I_RUN {
-        Iface { kind: kind, func_start: wit.run_func, func_count: 1 }
+        Iface { kind, func_start: wit.run_func, func_count: 1 }
     } else {
         Iface {
             kind: kind,
@@ -794,15 +806,19 @@ pub fn at64(in s: Slice[u64], i: u64) -> u64 {
 }
 
 // The core module wit-component embeds: the input and the producers.
-fn main_module(inout builder: B, in core: Slice[u8]) {
-    let mut producer_section = ChunkSeq::new[u8]();
-    producers(inout producer_section);
+fn main_module(
+    inout builder.{item_count, names, r#out, section, section_id, space_counts, text}: B,
+    in core: Slice[u8]
+) -> ChunkSeq[u8] {
     builder.flush();
+    let producer_section = producers(inout builder.section);
+    builder.section.clear();
     builder.r#out.push(S_CORE_MODULE);
     uleb(inout builder.r#out, add(core.len(), producer_section.len()));
     builder.r#out.extend(in core);
     builder.r#out.extend(in producer_section.as_slice());
     builder.add(NS_CORE_MODULE, in "main".as_bytes());
+    producer_section
 }
 
 fn commit_component(inout r#out: ChunkSeq[u8], sink component: ChunkSeq[u8]) {
@@ -815,7 +831,12 @@ fn commit_component(inout r#out: ChunkSeq[u8], sink component: ChunkSeq[u8]) {
     }
 }
 
-fn alias_core_export(inout builder: B, sort: u8, inst: u32, in name: Slice[u8]) {
+fn alias_core_export(
+    inout builder.{item_count, r#out, section, section_id}: B,
+    sort: u8,
+    inst: u32,
+    in name: Slice[u8]
+) {
     builder.item(S_ALIAS);
     builder.section.push(SORT_CORE);
     builder.section.push(sort);
@@ -824,7 +845,12 @@ fn alias_core_export(inout builder: B, sort: u8, inst: u32, in name: Slice[u8]) 
     put_str(inout builder.section, in name);
 }
 
-fn alias_export(inout builder: B, sort: u8, inst: u32, in name: Slice[u8]) {
+fn alias_export(
+    inout builder.{item_count, r#out, section, section_id}: B,
+    sort: u8,
+    inst: u32,
+    in name: Slice[u8]
+) {
     builder.item(S_ALIAS);
     builder.section.push(sort);
     builder.section.push(ALIAS_EXPORT);
@@ -832,7 +858,10 @@ fn alias_export(inout builder: B, sort: u8, inst: u32, in name: Slice[u8]) {
     put_str(inout builder.section, in name);
 }
 
-fn memory_alias(inout builder: B, inst: u32) -> u32 {
+fn memory_alias(
+    inout builder.{item_count, names, r#out, section, section_id, space_counts, text}: B,
+    inst: u32
+) -> u32 {
     alias_core_export(inout builder, CORE_MEMORY, inst, in "memory".as_bytes());
     builder.add(NS_CORE_MEMORY, in "memory".as_bytes())
 }
@@ -890,7 +919,10 @@ copy struct Channels {
     fs_result: u32,
 }
 
-fn result_future(inout b: B, inst: u32) -> u32 {
+fn result_future(
+    inout b.{item_count, r#out, section, section_id, space_counts}: B,
+    inst: u32
+) -> u32 {
     alias_export(inout b, SORT_TYPE, inst, in P3_ERROR.as_bytes());
     let error = b.add_anon(NS_TYPE);
     b.item(S_TYPE);
@@ -906,7 +938,10 @@ fn result_future(inout b: B, inst: u32) -> u32 {
     b.add_anon(NS_TYPE)
 }
 
-fn channels(inout b: B, in hosts: Slice[u32]) -> Channels {
+fn channels(
+    inout b.{item_count, r#out, section, section_id, space_counts}: B,
+    in hosts: Slice[u32]
+) -> Channels {
     let mut c = Channels { bytes: NONE32, entries: NONE32, cli_result: NONE32, fs_result: NONE32 };
     let cli = at32(in hosts, widen_u64(P3_CLI));
     let fs = at32(in hosts, widen_u64(P3_FS));
@@ -955,7 +990,7 @@ const CANON_TASK_DROP: Str = "[canon]task.drop";
 // These core imports name canonical operations. They never become
 // component imports. Only operations carrying strings need realloc.
 fn intrinsic(
-    inout b: B,
+    inout b.{item_count, names, r#out, section, section_id, space_counts, text}: B,
     in name: Slice[u8],
     c: Channels,
     mem: u32,
@@ -1048,26 +1083,16 @@ fn intrinsic(
     true
 }
 
-fn encode_component(
-    in core: Slice[u8],
-    in wit: Wit,
-    inout r#out: ChunkSeq[u8],
-    keep_names: bool,
-    sandbox_encoding: SandboxEncoding
-) -> u64 {
-    if wit.plugin {
-        return encode_plugin(in core, in wit, inout r#out, keep_names);
-    }
-    let mut builder = b_new();
-    // The host interfaces: each instance type and import, and the types
-    // later interfaces alias (`encode_imports`).
-    let iface_total = if_count();
+// Import interface types in dependency order. Once imports are complete,
+// their temporary alias table becomes the core instance table.
+fn import_hosts(
+    inout builder.{item_count, names, r#out, scratch, section, section_id, space_counts, text}: B,
+    in wit: Wit
+) -> (ChunkSeq[u32], ChunkSeq[u32]) {
     let mut host_insts = ChunkSeq::new[u32]();
+    host_insts.resize(if_count(), NONE32);
     let mut alias_types = ChunkSeq::new[u32]();
-    for iface_id in 0..iface_total {
-        host_insts.push(NONE32);
-        alias_types.push(NONE32);
-    }
+    alias_types.resize(if_count(), NONE32);
     let mut need_descriptor = false;
     let mut stdin = false;
     let mut stdout = false;
@@ -1098,11 +1123,10 @@ fn encode_component(
             if at32(in host_insts.as_slice(), widen_u64(iface_id)) != NONE32 {
                 continue;
             }
-            let mut name = ChunkSeq::new[u8]();
-            host_name(iface_id, inout name);
-            let mut type_name = ChunkSeq::new[u8]();
-            type_name.extend(in "ty-".as_bytes());
-            type_name.extend(in name.as_slice());
+            let name = host_name(iface_id);
+            builder.scratch.clear();
+            builder.scratch.extend(in "ty-".as_bytes());
+            builder.scratch.extend(in name.as_bytes());
             builder.item(S_TYPE);
             instance_type(
                 iface_id,
@@ -1111,15 +1135,15 @@ fn encode_component(
                 stdout,
                 inout builder.section
             );
-            let inst_type = builder.add(NS_TYPE, in type_name.as_slice());
+            let inst_type = builder.add(NS_TYPE, in builder.scratch.as_slice());
             builder.item(S_IMPORT);
             builder.section.push(0);
-            put_str(inout builder.section, in name.as_slice());
+            put_str(inout builder.section, in name.as_bytes());
             builder.section.push(EXTERN_INSTANCE);
             uleb(inout builder.section, widen_u64(inst_type));
-            let host_inst = builder.add(NS_INSTANCE, in name.as_slice());
+            let host_inst = builder.add(NS_INSTANCE, in name.as_bytes());
             host_insts.try_set(widen_u64(iface_id), host_inst);
-            let mut alias = ChunkSeq::new[u8]();
+            builder.scratch.clear();
             if iface_id == IF_STREAMS && stdin {
                 let input = "input-stream";
                 alias_export(inout builder, SORT_TYPE, host_inst, in input.as_bytes());
@@ -1127,60 +1151,55 @@ fn encode_component(
                 alias_types.try_set(widen_u64(IF_STDIN), input_ty);
             }
             if iface_id != IF_STREAMS || stdout {
-                aliased_type(iface_id, need_descriptor, inout alias);
+                aliased_type(iface_id, need_descriptor, inout builder.scratch);
             }
-            if alias.len() > 0 {
-                alias_export(inout builder, SORT_TYPE, host_inst, in alias.as_slice());
-                let alias_ty = builder.add(NS_TYPE, in alias.as_slice());
+            if builder.scratch.len() > 0 {
+                alias_export(inout builder, SORT_TYPE, host_inst, in builder.scratch.as_slice());
+                let alias_ty = builder.add(NS_TYPE, in builder.scratch.as_slice());
                 alias_types.try_set(widen_u64(iface_id), alias_ty);
             }
         }
     }
+    alias_types.clear();
+    alias_types.resize(if_count(), NONE32);
+    (host_insts, alias_types)
+}
+
+fn encode_component(
+    in core: Slice[u8],
+    in wit: Wit,
+    inout r#out: ChunkSeq[u8],
+    keep_names: bool,
+    sandbox_encoding: SandboxEncoding
+) -> u64 {
+    if wit.plugin {
+        return encode_plugin(in core, in wit, inout r#out, keep_names);
+    }
+    let mut builder = b_new();
+    let (host_insts, instance_table) = import_hosts(inout builder, in wit);
+    let mut instances = instance_table;
     let channel_types = channels(inout builder, in host_insts.as_slice());
-    main_module(inout builder, in core);
+    let producer_section = main_module(inout builder, in core);
     let core_info = read_core(in core);
     if !core_info.ok {
         return X_CORE;
     }
-    // Each import's interface and lowering; the indirect ones (through the
-    // shim) in order.
-    let mut import_iface_ids = ChunkSeq::new[u8]();
-    let mut lowerings = ChunkSeq::new[u8]();
-    let mut indirect = ChunkSeq::new[u64]();
-    let mut sigs = ChunkSeq::new[u64]();
-    for k in 0..core_info.imports.len() {
-        let func_import = imp_at(in core_info, k);
-        let iface_id = iface_of(
-            in core_info
-                .text[
-                    func_import.module_start..add(func_import.module_start, func_import.module_len)
-                ]
-        );
-        if iface_id == NONE8 || at32(in host_insts.as_slice(), widen_u64(iface_id)) == NONE32 {
-            return X_IMPORT;
-        }
-        let lowering = lower_kind(
-            iface_id,
-            in core_info
-                .text[func_import.field_start..add(func_import.field_start, func_import.field_len)]
-        );
-        if !lower_ok(lowering) || func_import.ty >= core_info.sigs.len() {
-            return X_IMPORT;
-        }
-        if lower_is_indirect(lowering) {
-            indirect.push(k);
-            sigs.push(func_import.ty);
-        }
-        import_iface_ids.push(iface_id);
-        lowerings.push(lowering);
-    }
-    let mut producer_section = ChunkSeq::new[u8]();
-    producers(inout producer_section);
+    let plan = match plan_lowerings(in core_info, in host_insts.as_slice()) {
+        Option::Some(plan) => plan,
+        Option::None => return X_IMPORT,
+    };
     let mut shim_inst = NONE32;
-    if indirect.len() > 0 {
-        let mut module = ChunkSeq::new[u8]();
-        shim_module(in core_info, in sigs.as_slice(), in producer_section.as_slice(), inout module);
-        builder.raw(S_CORE_MODULE, in module.as_slice());
+    if !plan.type_of.is_empty() {
+        builder.flush();
+        shim_module(
+            in core_info,
+            in plan,
+            in producer_section.as_slice(),
+            inout builder.section,
+            inout builder.pending,
+            inout builder.scratch
+        );
+        builder.raw_section(S_CORE_MODULE);
         let shim_index = builder.add(NS_CORE_MODULE, in "wit-component-shim-module".as_bytes());
         builder.item(S_CORE_INSTANCE);
         builder.section.push(INSTANTIATE);
@@ -1201,47 +1220,37 @@ fn encode_component(
     }
     // One core instance per imported module (in order of first import),
     // then the main instance with them (`encode_core_instantiation`).
-    let mut instance_args = ChunkSeq::new[u8]();
     let mut arg_count: u64 = 0;
-    let mut done = ChunkSeq::new[bool]();
     for k in 0..core_info.imports.len() {
-        done.push(false);
-    }
-    for k in 0..core_info.imports.len() {
-        if match done.try_get(k) {
-            Option::Some(is_done) => is_done,
-            Option::None => true,
-        }
-        {
+        let iface_id = plan.at(k).iface;
+        if at32(in instances.as_slice(), widen_u64(iface_id)) != NONE32 {
             continue;
         }
         let first_import = imp_at(in core_info, k);
-        let iface_id = byte(in import_iface_ids.as_slice(), k);
-        let mut exports = ChunkSeq::new[u8]();
+        builder.pending.clear();
         let mut export_count: u64 = 0;
         for j in k..core_info.imports.len() {
             let func_import = imp_at(in core_info, j);
-            if byte(in import_iface_ids.as_slice(), j) != iface_id {
+            let entry = plan.at(j);
+            if entry.iface != iface_id {
                 continue;
             }
-            done.try_set(j, true);
             let field_end = add(func_import.field_start, func_import.field_len);
-            let lowering = byte(in lowerings.as_slice(), j);
+            let lowering = entry.kind;
             let host_inst = at32(in host_insts.as_slice(), widen_u64(iface_id));
             let mut core_func: u32 = 0;
             if lower_is_indirect(lowering) {
-                let mut slot: u64 = 0;
-                for q in 0..indirect.len() {
-                    if at64(in indirect.as_slice(), q) == j {
-                        slot = q;
-                    }
-                }
-                let mut slot_name = ChunkSeq::new[u8]();
-                put_decimal(inout slot_name, slot);
-                alias_core_export(inout builder, CORE_FUNC, shim_inst, in slot_name.as_slice());
-                let mut func_name = ChunkSeq::new[u8]();
-                indirect_name(in core_info, func_import, inout func_name);
-                core_func = builder.add(NS_CORE_FUNC, in func_name.as_slice());
+                builder.scratch.clear();
+                put_decimal(inout builder.scratch, entry.slot);
+                alias_core_export(
+                    inout builder,
+                    CORE_FUNC,
+                    shim_inst,
+                    in builder.scratch.as_slice()
+                );
+                builder.scratch.clear();
+                indirect_name(in core_info, func_import, inout builder.scratch);
+                core_func = builder.add(NS_CORE_FUNC, in builder.scratch.as_slice());
             } else if lower_is_drop(lowering) {
                 // `[resource-drop]` and the resource's name
                 alias_export(
@@ -1278,21 +1287,19 @@ fn encode_component(
                 core_func = builder
                     .add(NS_CORE_FUNC, in core_info.text[func_import.field_start..field_end]);
             }
-            put_str(inout exports, in core_info.text[func_import.field_start..field_end]);
-            exports.push(CORE_FUNC);
-            uleb(inout exports, widen_u64(core_func));
+            put_str(inout builder.pending, in core_info.text[func_import.field_start..field_end]);
+            builder.pending.push(CORE_FUNC);
+            uleb(inout builder.pending, widen_u64(core_func));
             export_count = inc(export_count);
         }
         builder.item(S_CORE_INSTANCE);
         builder.section.push(FROM_EXPORTS);
         uleb(inout builder.section, export_count);
-        builder.section.extend(in exports.as_slice());
+        builder.section.extend(in builder.pending.as_slice());
         let module_end = add(first_import.module_start, first_import.module_len);
         let core_inst = builder
             .add(NS_CORE_INSTANCE, in core_info.text[first_import.module_start..module_end]);
-        put_str(inout instance_args, in core_info.text[first_import.module_start..module_end]);
-        instance_args.push(CORE_INSTANCE);
-        uleb(inout instance_args, widen_u64(core_inst));
+        instances.try_set(widen_u64(iface_id), core_inst);
         arg_count = inc(arg_count);
     }
     // (core instance (instantiate 0 (with ...)))
@@ -1300,27 +1307,46 @@ fn encode_component(
     builder.section.push(INSTANTIATE);
     uleb(inout builder.section, 0);
     uleb(inout builder.section, arg_count);
-    builder.section.extend(in instance_args.as_slice());
+    // Emit one argument per interface in first-import order.
+    for k in 0..core_info.imports.len() {
+        let iface_id = widen_u64(plan.at(k).iface);
+        let inst = at32(in instances.as_slice(), iface_id);
+        if inst != NONE32 {
+            let imp = imp_at(in core_info, k);
+            put_str(
+                inout builder.section,
+                in core_info.text[imp.module_start..add(imp.module_start, imp.module_len)]
+            );
+            builder.section.push(CORE_INSTANCE);
+            uleb(inout builder.section, widen_u64(inst));
+            instances.try_set(iface_id, NONE32);
+        }
+    }
     let main_inst = builder.add(NS_CORE_INSTANCE, in "main".as_bytes());
     let mem = memory_alias(inout builder, main_inst);
     let mut realloc = NONE32;
     // The fixup module fills the shim's table with the real lowerings.
-    if indirect.len() > 0 {
-        let mut module = ChunkSeq::new[u8]();
+    if !plan.type_of.is_empty() {
+        builder.flush();
         fixup_module(
             in core_info,
-            in sigs.as_slice(),
+            in plan,
             in producer_section.as_slice(),
-            inout module
+            inout builder.section,
+            inout builder.pending,
+            inout builder.scratch
         );
-        builder.raw(S_CORE_MODULE, in module.as_slice());
+        builder.raw_section(S_CORE_MODULE);
         let fixup_index = builder.add(NS_CORE_MODULE, in "wit-component-fixup".as_bytes());
-        let mut actual = ChunkSeq::new[u8]();
-        for q in 0..indirect.len() {
-            let j = at64(in indirect.as_slice(), q);
+        builder.pending.clear();
+        for j in 0..core_info.imports.len() {
+            let entry = plan.at(j);
+            let import_lowering = entry.kind;
+            if !lower_is_indirect(import_lowering) {
+                continue;
+            }
             let func_import = imp_at(in core_info, j);
             let field_end = add(func_import.field_start, func_import.field_len);
-            let import_lowering = byte(in lowerings.as_slice(), j);
             if import_lowering == L_INTRINSIC {
                 if !intrinsic(
                     inout builder,
@@ -1333,10 +1359,7 @@ fn encode_component(
                     return X_IMPORT;
                 }
             } else {
-                let host_inst = at32(
-                    in host_insts.as_slice(),
-                    widen_u64(byte(in import_iface_ids.as_slice(), j))
-                );
+                let host_inst = at32(in host_insts.as_slice(), widen_u64(entry.iface));
                 alias_export(
                     inout builder,
                     SORT_FUNC,
@@ -1378,19 +1401,19 @@ fn encode_component(
                     builder.section.push(OPT_UTF8);
                 }
             }
-            let mut func_name = ChunkSeq::new[u8]();
-            indirect_name(in core_info, func_import, inout func_name);
-            let core_func = builder.add(NS_CORE_FUNC, in func_name.as_slice());
-            let mut slot_name = ChunkSeq::new[u8]();
-            put_decimal(inout slot_name, q);
-            put_str(inout actual, in slot_name.as_slice());
-            actual.push(CORE_FUNC);
-            uleb(inout actual, widen_u64(core_func));
+            builder.scratch.clear();
+            indirect_name(in core_info, func_import, inout builder.scratch);
+            let core_func = builder.add(NS_CORE_FUNC, in builder.scratch.as_slice());
+            builder.scratch.clear();
+            put_decimal(inout builder.scratch, entry.slot);
+            put_str(inout builder.pending, in builder.scratch.as_slice());
+            builder.pending.push(CORE_FUNC);
+            uleb(inout builder.pending, widen_u64(core_func));
         }
         builder.item(S_CORE_INSTANCE);
         builder.section.push(FROM_EXPORTS);
-        uleb(inout builder.section, indirect.len());
-        builder.section.extend(in actual.as_slice());
+        uleb(inout builder.section, plan.type_of.len());
+        builder.section.extend(in builder.pending.as_slice());
         let actual_inst = builder.add(NS_CORE_INSTANCE, in "actual".as_bytes());
         builder.item(S_CORE_INSTANCE);
         builder.section.push(INSTANTIATE);
@@ -1406,7 +1429,8 @@ fn encode_component(
     }
     let export_inst = if sandbox_encoding != SandboxEncoding::DirectComponent {
         let module = sandbox_adapter_module(
-            sandbox_encoding == SandboxEncoding::ModeSandboxCommand
+            sandbox_encoding == SandboxEncoding::ModeSandboxCommand,
+            inout builder.pending
         );
         builder.raw(S_CORE_MODULE, in module.as_slice());
         let index = builder.add(NS_CORE_MODULE, in SANDBOX_ADAPTER_NAME.as_bytes());
@@ -1469,7 +1493,7 @@ fn encode_plugin(
     keep_names: bool
 ) -> u64 {
     let mut builder = b_new();
-    main_module(inout builder, in core);
+    let producer_section = main_module(inout builder, in core);
     builder.item(S_CORE_INSTANCE);
     builder.section.push(INSTANTIATE);
     uleb(inout builder.section, 0);
@@ -1514,8 +1538,6 @@ fn encode_plugin(
     if keep_names {
         builder.append_names();
     }
-    let mut producer_section = ChunkSeq::new[u8]();
-    producers(inout producer_section);
     builder.flush();
     builder.r#out.extend(in producer_section.as_slice());
     let component = builder.finish();
@@ -1537,23 +1559,23 @@ fn export_iface(
     let mut full_name = ChunkSeq::new[u8]();
     iface_name(in wit, iface_info.kind, inout full_name);
     // Instantiation arguments: (name, sort, index).
-    let mut instance_args = ChunkSeq::new[u8]();
+    builder.pending.clear();
     let mut arg_count: u64 = 0;
     for k in 0..iface_info.func_count {
         let func_row = add(iface_info.func_start, k);
         let func = func_at(in wit, func_row);
         let func_ty = func_type(inout root, inout builder, in wit, func_row);
-        let mut core_name = ChunkSeq::new[u8]();
-        core_name.extend(in full_name.as_slice());
-        core_name.push(35);
-        core_name.extend(in wit.text[func.name_start..add(func.name_start, func.name_len)]);
+        builder.scratch.clear();
+        builder.scratch.extend(in full_name.as_slice());
+        builder.scratch.push(35);
+        builder.scratch.extend(in wit.text[func.name_start..add(func.name_start, func.name_len)]);
         builder.item(S_ALIAS);
         builder.section.push(SORT_CORE);
         builder.section.push(CORE_FUNC);
         builder.section.push(1);
         uleb(inout builder.section, widen_u64(main_inst));
-        put_str(inout builder.section, in core_name.as_slice());
-        let core_func = builder.add(NS_CORE_FUNC, in core_name.as_slice());
+        put_str(inout builder.section, in builder.scratch.as_slice());
+        let core_func = builder.add(NS_CORE_FUNC, in builder.scratch.as_slice());
         let data_params = takes_indirect_args(in wit, func) || takes_data(in wit, func, false);
         let uses_strings = takes_data(in wit, func, true) || has_data(in wit, func.result, 0, true);
         if data_params && realloc == NONE32 {
@@ -1605,9 +1627,9 @@ fn export_iface(
         uleb(inout builder.section, widen_u64(func_ty));
         let lifted = builder
             .add(NS_FUNC, in wit.text[func.name_start..add(func.name_start, func.name_len)]);
-        put_import_func_name(inout instance_args, in wit, func);
-        instance_args.push(SORT_FUNC);
-        uleb(inout instance_args, widen_u64(lifted));
+        put_import_func_name(inout builder.pending, in wit, func);
+        builder.pending.push(SORT_FUNC);
+        uleb(inout builder.pending, widen_u64(lifted));
         arg_count = inc(arg_count);
     }
     // The shim component.
@@ -1635,11 +1657,11 @@ fn export_iface(
                 Option::None => 0,
             }
         );
-        uleb(inout instance_args, add(def.name_len, 12));
-        instance_args.extend(in "import-type-".as_bytes());
-        instance_args.extend(in wit.text[def.name_start..add(def.name_start, def.name_len)]);
-        instance_args.push(SORT_TYPE);
-        uleb(inout instance_args, widen_u64(mapped(in root, def.ty)));
+        uleb(inout builder.pending, add(def.name_len, 12));
+        builder.pending.extend(in "import-type-".as_bytes());
+        builder.pending.extend(in wit.text[def.name_start..add(def.name_start, def.name_len)]);
+        builder.pending.push(SORT_TYPE);
+        uleb(inout builder.pending, widen_u64(mapped(in root, def.ty)));
         arg_count = inc(arg_count);
     }
     let mut export_encoder = e_new(in wit, M_EXPORT);
@@ -1671,7 +1693,7 @@ fn export_iface(
     builder.section.push(0);
     uleb(inout builder.section, widen_u64(shim_comp));
     uleb(inout builder.section, arg_count);
-    builder.section.extend(in instance_args.as_slice());
+    builder.section.extend(in builder.pending.as_slice());
     let mut inst_name = ChunkSeq::new[u8]();
     inst_name.extend(in full_name.as_slice());
     inst_name.extend(in "-shim-instance".as_bytes());
@@ -1697,6 +1719,29 @@ fn put_import_func_name(inout r#out: ChunkSeq[u8], in wit: Wit, func: Func) {
 
 test {
     use self::wit::{parse};
+
+    fn test_nested_type_definitions_precede_their_enclosing_function() -> bool {
+        let text = "package vesper:program@0.1.0; interface entry { main: func() -> list<option<u32>>; } world program { export entry; }";
+        let wit = parse(in text.as_bytes());
+        if wit.err != 0 {
+            return false;
+        }
+        let mut encoder = e_new(in wit, M_ROOT);
+        let mut builder = b_new();
+        let ty = func_type(inout encoder, inout builder, in wit, wit.entry_start);
+        // option<u32>, list<type 0>, then the function returning type 1.
+        ty == 2
+            && builder.item_count == 3
+            && builder.section.len() == 8
+            && builder.section.try_get(0) == Option::Some(TY_OPTION)
+            && builder.section.try_get(1) == Option::Some(121)
+            && builder.section.try_get(2) == Option::Some(TY_LIST)
+            && builder.section.try_get(3) == Option::Some(0)
+            && builder.section.try_get(4) == Option::Some(TY_FUNC)
+            && builder.section.try_get(5) == Option::Some(0)
+            && builder.section.try_get(6) == Option::Some(0)
+            && builder.section.try_get(7) == Option::Some(1)
+    }
 
     fn test_sandbox_world_exports_the_versioned_step_interface() -> bool {
         let text = "// Loom protocol\npackage vesper:sandbox@0.1.0; interface types { record request { values: list<u32> } } interface step { use types.{request}; protocol-version: func() -> u32; run: func(input: request) -> result; } world sandboxed-step { export step; }";

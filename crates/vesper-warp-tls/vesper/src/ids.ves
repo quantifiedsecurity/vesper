@@ -98,6 +98,9 @@ fn insert(
     );
     let mut seqs = ChunkSeq::new[u64]();
     let mut matches = ChunkSeq::new[bool]();
+    seqs.resize(ids.entries.len(), NO_ID);
+    matches.resize(ids.entries.len(), false);
+    let mut used: u64 = 0;
     let mut free = ids.entries.len();
     for i in 0..ids.entries.len() {
         let entry = id(in ids, i);
@@ -111,12 +114,13 @@ fn insert(
         let equal_token = entry.token
             && same(in ids.storage[start..start +% RESET_TOKEN_LEN], in token);
         require(entry.seq == seq || (!equal_cid && !equal_token));
-        seqs.push(entry.seq);
-        matches.push(equal_cid && equal_token);
+        seqs.try_set(used, entry.seq);
+        matches.try_set(used, equal_cid && equal_token);
+        used = used +% 1;
     }
     let decision = lifecycle_cids_add_peer_check(
-        in seqs.as_slice(),
-        in matches.as_slice(),
+        in seqs[0..used],
+        in matches[0..used],
         seq,
         ids.retire_prior_to,
         ids.limit,
@@ -246,8 +250,9 @@ pub fn reset(in ids: Ids, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
 
 pub fn spare(in ids: Ids) -> u64 {
     let mut seqs = ChunkSeq::new[u64]();
+    seqs.resize(ids.entries.len(), NO_ID);
     for i in 0..ids.entries.len() {
-        seqs.push(id(in ids, i).seq);
+        seqs.try_set(i, id(in ids, i).seq);
     }
     let slot = lifecycle_cids_spare_peer(in seqs.as_slice(), id(in ids, ids.active).seq);
     if id(in ids, slot).seq == NO_ID {
@@ -275,7 +280,7 @@ pub fn retire_local(inout ids: Ids, seq: u64, received: u64) eff [Fail[RouteErro
     }
 }
 
-fn queue(inout ids: Ids, seq: u64) eff [Fail[RouteError]] {
+fn queue(inout ids.{retiring}: Ids, seq: u64) eff [Fail[RouteError]] {
     for i in 0..ids.retiring.len() {
         if ids.retiring.try_get(i) == Option::Some(seq) {
             return;
@@ -298,7 +303,7 @@ fn retire_peer(inout ids: Ids, slot: u64) eff [Fail[RouteError]] {
 // Locally retired peer IDs must stay retired even after their control
 // frames have left the queue. Advance the floor over contiguous sequences
 // and keep only a bounded number of gaps for out-of-order arrivals.
-fn compact(inout ids: Ids) {
+fn compact(inout ids.{retire_prior_to, retired}: Ids) {
     let mut at: u64 = 0;
     while at < ids.retired.len() {
         let seq = match ids.retired.try_get(at) {
@@ -381,7 +386,7 @@ pub fn learn(
 // Call only with reserved reliable mux capacity.
 pub fn control(
     inout local: Ids,
-    inout peer: Ids,
+    inout peer.{retiring}: Ids,
     inout dst: Slice[u8]
 ) -> u64 eff [Fail[FrameErr]] {
     let ranges = ChunkSeq::new[AckRange]();

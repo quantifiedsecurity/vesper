@@ -24,8 +24,9 @@ use self::idioms::{
     BIND_KIND, BIND_SLOT, SEQ_ARG_COUNT, RECEIVER_PASS, RECEIVER_VALUE, RECEIVER_ROOT,
     RECEIVER_PATH, READ_PASS, STMT_LET, BUILTIN_NEW, BUILTIN_PUSH, KEPT_MODULES, KEPT_OPERATORS,
     CompilerIdioms, compiler_idiom_storage, compiler_idiom_index, retain_compiler_idioms,
-    append_compiler_idioms, IdiomFinding, push_children, LENGTH_ZERO, VECTOR_REDUCE, INVARIANT_SCAN,
-    FIND_ANY, ABS_DIFF, POWER_OF_TWO, DIV_CEIL, math_idiom, natural_bound
+    append_compiler_idioms, IdiomFinding, expression_walk, push_children, LENGTH_ZERO,
+    VECTOR_REDUCE, INVARIANT_SCAN, FIND_ANY, ABS_DIFF, POWER_OF_TWO, DIV_CEIL, math_idiom,
+    natural_bound
 };
 
 pub use self::idioms::{UNRESERVED_PUSH};
@@ -113,13 +114,13 @@ pub fn view_argument(in repairs: PerfRepairs, index: u64) -> Option[ViewArgument
     repairs.view_arguments.try_get(index)
 }
 
-fn push_repair(inout repairs: PerfRepairs, in repair: PerfRepair) {
+fn push_repair(inout repairs.{bytes, spans}: PerfRepairs, in repair: PerfRepair) {
     store_repair(inout repairs, in repair, false)
 }
 
 // A vector reduction and an operator spelling may own the same call.
 // Selecting one rule must never pick up the other rule's replacement.
-fn store_repair(inout repairs: PerfRepairs, in repair: PerfRepair, operator: bool) {
+fn store_repair(inout repairs.{bytes, spans}: PerfRepairs, in repair: PerfRepair, operator: bool) {
     repairs.spans.push(PerfRepairSpan {
         operator,
         start: repair.start,
@@ -180,11 +181,11 @@ pub fn perf_message(item: IdiomFinding) -> Str {
 }
 
 fn finding(code: u64, fi: u64, start: u64, end: u64, variant: u8) -> IdiomFinding {
-    IdiomFinding { code: code, function_index: fi, start: start, end: end, variant: variant }
+    IdiomFinding { code, function_index: fi, start, end, variant }
 }
 
 fn operand(in world: LintWorld, row: InstRow, offset: u64) -> u64 {
-    world.l.program.op(wrapping_add(row.a, offset))
+    world.l.program.op(row.a +% offset)
 }
 
 fn builtin(in world: LintWorld, row: InstRow, in label: Str) -> bool {
@@ -212,7 +213,7 @@ fn whole_receiver(in world: LintWorld, row: InstRow, root: u64, pass: u8) -> boo
     row.op == Op::Seq
         && operand(in world, row, SEQ_ARG_COUNT) != 0
         && operand(in world, row, RECEIVER_PASS) == widen_u64(pass)
-        && operand(in world, row, RECEIVER_ROOT) == wrapping_add(root, 1)
+        && operand(in world, row, RECEIVER_ROOT) == (root +% 1)
         && world.l.program.path(operand(in world, row, RECEIVER_PATH)).n == 0
 }
 
@@ -227,7 +228,7 @@ struct BodyFacts {
 fn count_use(inout uses: ChunkSeq[u64], value: u64) {
     if value < uses.len() {
         let n = uses.try_get(value).unwrap_or(0);
-        let _ = uses.try_set(value, wrapping_add(n, 1));
+        let _ = uses.try_set(value, n +% 1);
     }
 }
 
@@ -239,12 +240,12 @@ fn body_facts(in world: LintWorld, row: FnRow) -> BodyFacts {
         lifted: false
     };
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
+        let block = world.l.program.block(row.b0 +% b);
         for j in 0..block.ic {
-            let inst = world.l.program.inst(wrapping_add(block.i0, j));
+            let inst = world.l.program.inst(block.i0 +% j);
             let dest = widen_u64(inst.dest);
             if dest >= f.defs.len() {
-                f.defs.resize(wrapping_add(dest, 1), NO_INST);
+                f.defs.resize(dest +% 1, NO_INST);
             }
             let _ = f.defs.try_set(dest, f.insts.len());
             f.insts.push(inst);
@@ -253,8 +254,8 @@ fn body_facts(in world: LintWorld, row: FnRow) -> BodyFacts {
     }
     f.uses.resize(f.defs.len(), 0);
     for b in 0..row.bc {
-        let block = world.l.program.block(wrapping_add(row.b0, b));
-        for at in block.ta..wrapping_add(block.ta, block.tn) {
+        let block = world.l.program.block(row.b0 +% b);
+        for at in block.ta..(block.ta +% block.tn) {
             if world.l.program.tag(at) == Tag::Value {
                 count_use(inout f.uses, world.l.program.op(at));
             }
@@ -265,11 +266,11 @@ fn body_facts(in world: LintWorld, row: FnRow) -> BodyFacts {
             // A stateless Handle encodes a zero placeholder in the state
             // operand. Its tag is Value, but it does not use SSA value zero.
             let absent_state = if inst.op == Op::Handle && operand(in world, inst, 0) == 0 {
-                wrapping_add(inst.a, HANDLE_STATE_VALUE)
+                inst.a +% HANDLE_STATE_VALUE
             } else {
                 NO_INST
             };
-            for at in inst.a..wrapping_add(inst.a, inst.n) {
+            for at in inst.a..(inst.a +% inst.n) {
                 if at == absent_state {
                     continue;
                 }
@@ -346,7 +347,7 @@ fn range_is_bounded(in ast: Ast, iter: ExprNode) -> bool {
         && h.hi == 0
         && h.bits >= l.bits
         && (h.bits > l.bits || iter.c != 0)
-        && !(iter.c != 0 && wrapping_sub(h.bits, l.bits) == NO_INST)
+        && !(iter.c != 0 && (h.bits -% l.bits) == NO_INST)
 }
 
 fn is_chunk(in world: LintWorld, ty: u32) -> bool {
@@ -474,11 +475,11 @@ fn view_only(in world: LintWorld, in body: BodyFacts, root: u64, ty: u32, chunk:
                 if !whole_read(in world, inst, root, TyPass::In) {
                     return false;
                 }
-                reads = wrapping_add(reads, 1);
+                reads = reads +% 1;
             } else if view_operation(in world, inst, chunk)
                 && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
             {
-                approved = wrapping_add(approved, 1);
+                approved = approved +% 1;
             }
         }
     }
@@ -492,20 +493,9 @@ fn nested_body_mentions(
     in bytes: Slice[u8],
     in name: Slice[u8]
 ) -> bool {
-    let mut stack = ChunkSeq::new[u32]();
-    stack.push(root);
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(ast.exprs.len(), false);
-    loop {
-        let id = match stack.pop() {
-            Option::Some(id) => id,
-            Option::None => return false,
-        };
-        let at = widen_u64(id);
-        if visited.try_get(at).unwrap_or(true) {
-            continue;
-        }
-        let _ = visited.try_set(at, true);
+    let mut walk = expression_walk(in ast, true);
+    walk.start(root);
+    while let Option::Some(id) = walk.take_node() {
         let e = expr_at(in ast, id);
         if e.kind == EX_HANDLE || e.kind == EX_CLOSURE {
             if widen_u64(e.end) > bytes.len()
@@ -515,9 +505,10 @@ fn nested_body_mentions(
                 return true;
             }
         } else {
-            push_children(in ast, e, inout stack);
+            push_children(in ast, e, inout walk.pending);
         }
     }
+    false
 }
 
 fn private_free(in ast: Ast, f: FnNode, in world: LintWorld, sym: u32) -> bool {
@@ -627,7 +618,7 @@ fn direct_view_arguments(
         }
         let lo = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
         let hi = token_end(in tokens, i);
-        let raw = wrapping_add(lo, 2);
+        let raw = lo +% 2;
         if raw < hi
             && hi <= bytes.len()
             && bytes[lo..raw].eq(in "r#".as_bytes())
@@ -636,10 +627,10 @@ fn direct_view_arguments(
             return Option::None;
         }
         if lo < hi && hi <= bytes.len() && bytes[lo..hi].eq(in name.as_slice()) {
-            references = wrapping_add(references, 1);
+            references = references +% 1;
         }
     }
-    if calls.len() == 0 || references != wrapping_add(calls.len(), 1) {
+    if calls.is_empty() || references != (calls.len() +% 1) {
         return Option::None;
     }
     Option::Some(calls)
@@ -663,7 +654,7 @@ pub fn perf_replacement(
                     && repair.operator == (item.code == PREFER_OPERATORS)
                 {
                     let mut rep = ChunkSeq::new[u8]();
-                    let end = wrapping_add(repair.offset, repair.length);
+                    let end = repair.offset +% repair.length;
                     rep.extend(in repairs.bytes[repair.offset..end]);
                     return Option::Some(rep);
                 }
@@ -720,7 +711,7 @@ fn static_count(in ast: Ast, iter: ExprNode) -> Option[u64] {
     if high < low || (iter.c == 0 && high == low) {
         return Option::None;
     }
-    checked_add_u64(wrapping_sub(high, low), if iter.c == 0 { 0 } else { 1 })
+    checked_add_u64(high -% low, if iter.c == 0 { 0 } else { 1 })
 }
 
 // Require a block consisting entirely of unconditional pushes to the same
@@ -753,7 +744,7 @@ fn repeated_capacity(
         let mut checked = false;
         while cursor < body.insts.len() {
             let inst = body.insts.try_get(cursor)?;
-            cursor = wrapping_add(cursor, 1);
+            cursor = cursor +% 1;
             if same_span(inst, push) && builtin(in world, inst, in BUILTIN_PUSH) {
                 checked = checked_receiver(in world, in body, inst, root, TyPass::Inout, ty);
                 break;
@@ -790,8 +781,8 @@ fn capacity_repair(
             break;
         }
     }
-    let name_end = wrapping_add(new_at, constructor.len());
-    let argument_at = wrapping_sub(end, 1);
+    let name_end = new_at +% constructor.len();
+    let argument_at = end -% 1;
     if name_end >= argument_at || !bytes[argument_at..end].eq(in ")".as_bytes()) {
         return Option::None;
     }
@@ -801,13 +792,13 @@ fn capacity_repair(
     rep.extend(in bytes[name_end..argument_at]);
     push_decimal(inout rep, capacity);
     rep.extend(in ")".as_bytes());
-    Option::Some(PerfRepair { start: start, end: end, bytes: rep })
+    Option::Some(PerfRepair { start, end, bytes: rep })
 }
 
 fn range_count(in ast: Ast, iter: ExprNode) -> u64 {
     let low = lit_at(in ast, expr_at(in ast, iter.a).a);
     let high = lit_at(in ast, expr_at(in ast, iter.b).a);
-    wrapping_add(wrapping_sub(high.bits, low.bits), if iter.c == 0 { 0 } else { 1 })
+    ((high.bits -% low.bits) +% (if iter.c == 0 { 0 } else { 1 }))
 }
 
 fn call_arg(in ast: Ast, call: ExprNode, at: u64) -> Option[ExprNode] {
@@ -884,14 +875,14 @@ fn read_count(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8], lo: u6
         }
         // The lexer interns r#i and i as one symbol. A moved consumer
         // must not bind a raw reference to the producer's loop variable.
-        let suffix = wrapping_add(at, raw.len());
+        let suffix = at +% raw.len();
         if bytes[at..end].eq(in name)
             || (tokens.kind.try_get(i) == Option::Some(k_lower())
                 && suffix < end
                 && bytes[at..suffix].eq(in raw)
                 && bytes[suffix..end].eq(in name))
         {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     count
@@ -940,13 +931,13 @@ fn fuse_wrapping_fold(
     root: u64,
     ty: u32
 ) -> Option[PerfRepair] {
-    if wrapping_add(k, COLLECT_AND_FOLD_STATEMENTS) > list_len(in ast, block.a) {
+    if (k +% COLLECT_AND_FOLD_STATEMENTS) > list_len(in ast, block.a) {
         return Option::None;
     }
     let builder = pat_at(in ast, statement(in ast, block, k).pat);
-    let producer = expr_at(in ast, statement(in ast, block, wrapping_add(k, 1)).value);
-    let initial = statement(in ast, block, wrapping_add(k, 2));
-    let consumer_stmt = statement(in ast, block, wrapping_add(k, 3));
+    let producer = expr_at(in ast, statement(in ast, block, k +% 1).value);
+    let initial = statement(in ast, block, k +% 2);
+    let consumer_stmt = statement(in ast, block, k +% 3);
     let consumer = expr_at(in ast, consumer_stmt.value);
     let element = pat_at(in ast, producer.a);
     let saved = pat_at(in ast, consumer.a);
@@ -1021,14 +1012,14 @@ fn fuse_wrapping_fold(
     for i in 0..body.insts.len() {
         if let Option::Some(inst) = body.insts.try_get(i) {
             if inst.op == Op::Read && operand(in world, inst, 0) == root {
-                reads = wrapping_add(reads, 1);
+                reads = reads +% 1;
             } else if same_span(inst, push)
                 && builtin(in world, inst, in BUILTIN_PUSH)
                 && checked_receiver(in world, in body, inst, root, TyPass::Inout, ty)
                 || builtin(in world, inst, in "AsSlice")
                     && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
             {
-                accepted = wrapping_add(accepted, 1);
+                accepted = accepted +% 1;
             }
             if inst.op == Op::Binary
                 && same_span(inst, add)
@@ -1130,7 +1121,7 @@ fn fuse_wrapping_fold(
         replacement.extend(in acc_name);
         replacement.extend(in " };".as_bytes());
     }
-    Option::Some(PerfRepair { start: start, end: end, bytes: replacement })
+    Option::Some(PerfRepair { start, end, bytes: replacement })
 }
 
 // A scalar or copy-bounded type variable has no user drop to reschedule.
@@ -1144,7 +1135,7 @@ fn copy_element(in world: LintWorld, sig_index: u64, ty: u32) -> bool {
     }
     let sig = world.l.ast.function(sig_index);
     for i in 0..sig.generic_count {
-        let g = world.l.ast.generic(wrapping_add(sig.generic_start, i));
+        let g = world.l.ast.generic(sig.generic_start +% i);
         if !g.is_row && g.name == t.name && g.bound == TyMode::Copy {
             return true;
         }
@@ -1187,11 +1178,11 @@ fn fuse_single_use(
     push: ExprNode,
     sig_index: u64
 ) -> Option[PerfRepair] {
-    let next = wrapping_add(k, 1);
+    let next = k +% 1;
     if next > list_len(in ast, block.a) || body.lifted || widen_u64(block.end) > bytes.len() {
         return Option::None;
     }
-    let builder = pat_at(in ast, statement(in ast, block, wrapping_sub(k, 1)).pat);
+    let builder = pat_at(in ast, statement(in ast, block, k -% 1).pat);
     let producer = expr_at(in ast, statement(in ast, block, k).value);
     let source = expr_at(in ast, producer.b);
     let index = pat_at(in ast, producer.a);
@@ -1220,7 +1211,7 @@ fn fuse_single_use(
         {
             return Option::None;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
     if at > list_len(in ast, block.a) {
         return Option::None;
@@ -1346,7 +1337,7 @@ fn count_without_collecting(
     tail: ExprNode,
     empty: bool
 ) -> Option[PerfRepair] {
-    let builder = pat_at(in ast, statement(in ast, block, wrapping_sub(k, 1)).pat);
+    let builder = pat_at(in ast, statement(in ast, block, k -% 1).pat);
     let producer = expr_at(in ast, statement(in ast, block, k).value);
     let projection = call_arg(in ast, push, 0)?;
     let index = pat_at(in ast, producer.a);
@@ -1397,7 +1388,7 @@ fn scan_block(
     sig_index: u64,
     fi: u64,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs: PerfRepairs
+    inout repairs.{bytes, spans}: PerfRepairs
 ) {
     if block.kind != EX_BLOCK {
         return;
@@ -1407,10 +1398,10 @@ fn scan_block(
         return;
     }
     let mut k: u64 = 0;
-    while wrapping_add(k, 1) < count {
+    while(k +% 1) < count {
         let initial = statement(in ast, block, k);
-        let loop_stmt = statement(in ast, block, wrapping_add(k, 1));
-        k = wrapping_add(k, 1);
+        let loop_stmt = statement(in ast, block, k +% 1);
+        k = k +% 1;
         let init = expr_at(in ast, initial.value);
         let rep = expr_at(in ast, loop_stmt.value);
         if initial.kind != STMT_LET
@@ -1451,7 +1442,7 @@ fn scan_block(
             }
             continue;
         }
-        let tail = if wrapping_add(k, 1) == count && block.b != none() {
+        let tail = if (k +% 1) == count && block.b != none() {
             expr_at(in ast, block.b)
         } else {
             expr_at(in ast, none())
@@ -1464,13 +1455,13 @@ fn scan_block(
         for i in 0..body.insts.len() {
             if let Option::Some(inst) = body.insts.try_get(i) {
                 if inst.op == Op::Read && operand(in world, inst, 0) == root {
-                    reads = wrapping_add(reads, 1);
+                    reads = reads +% 1;
                 }
                 if same_span(inst, push)
                     && builtin(in world, inst, in BUILTIN_PUSH)
                     && checked_receiver(in world, in body, inst, root, TyPass::Inout, ty)
                 {
-                    pushes = wrapping_add(pushes, 1);
+                    pushes = pushes +% 1;
                 } else if tail.kind == EX_CALL
                     && (same_span(inst, tail)
                         || (emptiness && inst.s0 == widen_u64(tail.start) && inst.s1 == inst.s0))
@@ -1479,7 +1470,7 @@ fn scan_block(
                     && (emptiness || spelled(in ast, method.b, in "len"))
                     && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
                 {
-                    lengths = wrapping_add(lengths, 1);
+                    lengths = lengths +% 1;
                 }
             }
         }
@@ -1493,7 +1484,7 @@ fn scan_block(
             in tokens,
             in bytes,
             block,
-            wrapping_sub(k, 1),
+            k -% 1,
             root,
             ty
         ) {
@@ -1546,7 +1537,7 @@ fn scan_block(
             );
         if !body.lifted
             && lengths == 1
-            && reads == wrapping_add(pushes, lengths)
+            && reads == (pushes +% lengths)
             && (range_is_bounded(in ast, iter) || slice_source)
             && copy_payload
         {
@@ -1595,7 +1586,7 @@ fn scan_block(
                                     push_decimal(inout rep, n);
                                     rep.extend(in "u64".as_bytes());
                                 }
-                                let repair = PerfRepair { start: start, end: end, bytes: rep };
+                                let repair = PerfRepair { start, end, bytes: rep };
                                 push_repair(inout repairs, in repair);
                                 found.push(finding(
                                     INTERMEDIATE_COLLECT,
@@ -1666,7 +1657,7 @@ const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 
 fn decimal_lane(in text: Slice[u8]) -> Option[u64] {
-    if text.len() == 0 {
+    if text.is_empty() {
         return Option::None;
     }
     let mut value: u64 = 0;
@@ -1674,10 +1665,7 @@ fn decimal_lane(in text: Slice[u8]) -> Option[u64] {
         if digit < ASCII_ZERO || digit > ASCII_NINE {
             return Option::None;
         }
-        value = wrapping_add(
-            wrapping_mul(value, DECIMAL_BASE),
-            widen_u64(wrapping_sub(digit, ASCII_ZERO))
-        );
+        value = (value *% DECIMAL_BASE) +% widen_u64(digit -% ASCII_ZERO);
         if value > MAX_LANES {
             return Option::None;
         }
@@ -1699,18 +1687,16 @@ fn extracted_lane(in world: LintWorld, inst: InstRow) -> Option[u64] {
     let prefix = EXTRACT_PREFIX.as_bytes();
     let marker = INDEX_PREFIX.as_bytes();
     let suffix = INDEX_SUFFIX.as_bytes();
-    let shape = wrapping_add(start, prefix.len());
-    if wrapping_add(shape, wrapping_add(marker.len(), suffix.len())) >= end
-        || !label[start..shape].eq(in prefix)
-    {
+    let shape = start +% prefix.len();
+    if (shape +% (marker.len() +% suffix.len())) >= end || !label[start..shape].eq(in prefix) {
         return Option::None;
     }
-    let limit = wrapping_sub(end, suffix.len());
+    let limit = end -% suffix.len();
     if !label[limit..end].eq(in suffix) {
         return Option::None;
     }
-    for at in shape..wrapping_sub(limit, marker.len()) {
-        let index = wrapping_add(at, marker.len());
+    for at in shape..(limit -% marker.len()) {
+        let index = at +% marker.len();
         if label[at..index].eq(in marker) {
             return decimal_lane(in label[index..limit]);
         }
@@ -1736,14 +1722,15 @@ fn extremum_repair(
     in body: BodyFacts,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    root: ExprNode
+    root: ExprNode,
+    inout work: ChunkSeq[ExprNode]
 ) -> Option[PerfRepair] {
     let start = widen_u64(root.start);
     let end = widen_u64(root.end);
     if start >= end || end > bytes.len() || root.c == none() {
         return Option::None;
     }
-    let mut work = ChunkSeq::new[ExprNode]();
+    work.clear();
     work.push(root);
     let mut minimum = false;
     let mut receiver = NO_INST;
@@ -1791,7 +1778,7 @@ fn extremum_repair(
             if budget == 0 {
                 return Option::None;
             }
-            budget = wrapping_sub(budget, 1);
+            budget = budget -% 1;
             if inst.op != Op::Vector || !same_span(inst, e) {
                 continue;
             }
@@ -1841,7 +1828,7 @@ fn extremum_repair(
                 return Option::None;
             }
             seen = seen | bit;
-            count = wrapping_add(count, 1);
+            count = count +% 1;
             found = true;
             break;
         }
@@ -1849,7 +1836,7 @@ fn extremum_repair(
             return Option::None;
         }
     }
-    if work.len() != 0 || count != lanes || count < 2 || has_comments(in tokens, start, end) {
+    if !work.is_empty() || count != lanes || count < 2 || has_comments(in tokens, start, end) {
         return Option::None;
     }
     let read = body.insts.try_get(receiver)?;
@@ -1876,7 +1863,8 @@ fn lane_repair(
     in body: BodyFacts,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    root: InstRow
+    root: InstRow,
+    inout work: ChunkSeq[u64]
 ) -> Option[PerfRepair] {
     if root.op != Op::Binary
         || root.s0 >= root.s1
@@ -1897,7 +1885,7 @@ fn lane_repair(
     } else {
         return Option::None;
     };
-    let mut work = ChunkSeq::new[u64]();
+    work.clear();
     work.push(widen_u64(root.dest));
     let mut place = NO_INST;
     let mut receiver = root;
@@ -1959,9 +1947,13 @@ fn lane_repair(
             return Option::None;
         }
         seen = seen | bit;
-        count = wrapping_add(count, 1);
+        count = count +% 1;
     }
-    if work.len() != 0 || count != lanes || count < 2 || has_comments(in tokens, root.s0, root.s1) {
+    if !work.is_empty()
+        || count != lanes
+        || count < 2
+        || has_comments(in tokens, root.s0, root.s1)
+    {
         return Option::None;
     }
     let mut depth: u64 = 0;
@@ -1973,12 +1965,12 @@ fn lane_repair(
         if at >= root.s0 {
             let k = tokens.kind.try_get(i).unwrap_or(0);
             if k == k_l_paren() {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             } else if k == k_r_paren() {
                 if depth == 0 {
                     return Option::None;
                 }
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
         }
     }
@@ -2018,7 +2010,7 @@ fn scan_input(
     let name = lint_name_bytes(in ast, e.a);
     let sym = world.l.ctx.names.lookup(in name.as_slice());
     for i in 0..sig.param_count {
-        let p = world.l.ast.param(wrapping_add(sig.param_start, i));
+        let p = world.l.ast.param(sig.param_start +% i);
         if p.name != sym || p.proj_count != 0 || p.pass == TyPass::Inout {
             continue;
         }
@@ -2066,14 +2058,15 @@ fn invariant_scan(
     in tokens: Tokens,
     in bytes: Slice[u8],
     sig_index: u64,
-    loop_expr: ExprNode
+    loop_expr: ExprNode,
+    inout pending: ChunkSeq[u32]
 ) -> Option[PerfRepair] {
     let start = widen_u64(loop_expr.start);
     let end = widen_u64(loop_expr.end);
     if start >= end || end > bytes.len() || body.lifted || has_comments(in tokens, start, end) {
         return Option::None;
     }
-    let mut pending = ChunkSeq::new[u32]();
+    pending.clear();
     let mut scans = ChunkSeq::new[ScanSite]();
     pending.push(
         if loop_expr.kind == EX_FOR {
@@ -2173,16 +2166,16 @@ fn invariant_scan(
         let site = ScanSite { expr: id, ty: result_ty };
         scans.push(site);
         while slot > 0 {
-            let previous = scans.try_get(wrapping_sub(slot, 1))?;
+            let previous = scans.try_get(slot -% 1)?;
             if expr_at(in ast, previous.expr).start <= e.start {
                 break;
             }
             let _ = scans.try_set(slot, previous);
-            slot = wrapping_sub(slot, 1);
+            slot = slot -% 1;
         }
         let _ = scans.try_set(slot, site);
     }
-    if scans.len() == 0 || pending.len() != 0 {
+    if scans.is_empty() || !pending.is_empty() {
         return Option::None;
     }
     let mut rep = ChunkSeq::new[u8]();
@@ -2469,12 +2462,12 @@ fn arithmetic_helper(
         if at >= start {
             let k = tokens.kind.try_get(i).unwrap_or(0);
             if k == k_l_paren() {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             } else if k == k_r_paren() {
                 if depth == 0 {
                     rep.extend(in ")".as_bytes());
                 } else {
-                    depth = wrapping_sub(depth, 1);
+                    depth = depth -% 1;
                 }
             }
         }
@@ -2529,9 +2522,9 @@ fn search_body(in ast: Ast, wrapper: FnNode) -> Option[ExprNode] {
         return Option::None;
     }
     for i in 0..HELPER_ARGS {
-        let at = wrapping_mul(i, ARM_WORDS);
+        let at = i *% ARM_WORDS;
         let pat = pat_at(in ast, list_at(in ast, tail.b, at));
-        let result = expr_at(in ast, list_at(in ast, tail.b, wrapping_add(at, 1)));
+        let result = expr_at(in ast, list_at(in ast, tail.b, at +% 1));
         if pat.kind != PAT_CONSTRUCTOR || pat.c != 0 || result.kind != EX_LITERAL {
             return Option::None;
         }
@@ -2636,6 +2629,7 @@ fn same_pass_type(in ast: Ast, find: FnNode, any: FnNode, a: ParamNode, b: Param
 // having methods named find/any is not a contract on what either one does.
 fn boolean_search(
     in ast: Ast,
+    source_functions: u64,
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
@@ -2667,7 +2661,7 @@ fn boolean_search(
     {
         return Option::None;
     }
-    for i in 0..ast.fns.len() {
+    for i in 0..source_functions {
         if spelled(in ast, lint_fn_node(in ast, wrapping_u32(i)).name, in "is_some") {
             return Option::None;
         }
@@ -2779,6 +2773,15 @@ fn boolean_search(
     Option::Some(PerfRepair { start, end, bytes: rep })
 }
 
+// Each candidate can leave pending work on a failed match. Clear the
+// frontier at the next candidate while retaining its allocated storage.
+struct RepairWork {
+    source_functions: u64,
+    extrema: ChunkSeq[ExprNode],
+    loops: ChunkSeq[u32],
+    lanes: ChunkSeq[u64],
+}
+
 fn scan_blocks(
     in ast: Ast,
     in world: LintWorld,
@@ -2788,30 +2791,18 @@ fn scan_blocks(
     root_expr: u32,
     sig_index: u64,
     fi: u64,
+    inout work.{extrema, loops, source_functions}: RepairWork,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs: PerfRepairs
+    inout repairs.{bytes, spans}: PerfRepairs
 ) {
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(ast.exprs.len(), false);
-    let mut stack = ChunkSeq::new[u32]();
-    stack.push(root_expr);
-    loop {
-        let id = match stack.pop() {
-            Option::Some(id) => id,
-            Option::None => break,
-        };
-        if id == none() {
-            continue;
-        }
-        let at = widen_u64(id);
-        if visited.try_get(at).unwrap_or(true) {
-            continue;
-        }
-        let _ = visited.try_set(at, true);
+    let mut walk = expression_walk(in ast, true);
+    walk.start(root_expr);
+    while let Option::Some(id) = walk.next(in ast) {
         let e = expr_at(in ast, id);
         if e.kind == EX_CALL {
             if let Option::Some(repair) = boolean_search(
                 in ast,
+                work.source_functions,
                 in world,
                 in tokens,
                 in bytes,
@@ -2829,7 +2820,8 @@ fn scan_blocks(
                     in body,
                     in tokens,
                     in bytes,
-                    e
+                    e,
+                    inout work.extrema
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, VECTOR_REDUCE));
                     push_repair(inout repairs, in repair);
@@ -2851,7 +2843,7 @@ fn scan_blocks(
         }
         if e.kind == EX_BLOCK {
             let statements = list_len(in ast, e.a);
-            for index in 0..wrapping_add(statements, 1) {
+            for index in 0..(statements +% 1) {
                 let child = if index == statements {
                     e.b
                 } else {
@@ -2872,7 +2864,8 @@ fn scan_blocks(
                     in tokens,
                     in bytes,
                     sig_index,
-                    loop_expr
+                    loop_expr,
+                    inout work.loops
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, INVARIANT_SCAN));
                     push_repair(inout repairs, in repair);
@@ -2891,7 +2884,6 @@ fn scan_blocks(
                 inout repairs
             );
         }
-        push_children(in ast, e, inout stack);
     }
 }
 
@@ -3048,25 +3040,14 @@ pub fn compiler_operators(
 ) {
     append_compiler_idioms(in ast, bytes.len(), in index.idioms, module, inout found);
     let ends = operator_sites(in index, module, bytes.len());
-    if ends.len() == 0 {
+    if ends.is_empty() {
         return;
     }
-    let mut stack = ChunkSeq::new[u32]();
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(ast.exprs.len(), false);
+    let mut walk = expression_walk(in ast, true);
     for fi in 0..ast.fns.len() {
-        stack.push(lint_fn_node(in ast, wrapping_u32(fi)).body);
-        loop {
-            let id = match stack.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            if visited.try_get(widen_u64(id)).unwrap_or(true) {
-                continue;
-            }
-            let _ = visited.try_set(widen_u64(id), true);
+        walk.start(lint_fn_node(in ast, wrapping_u32(fi)).body);
+        while let Option::Some(id) = walk.next(in ast) {
             let call = expr_at(in ast, id);
-            push_children(in ast, call, inout stack);
             if call.kind != EX_CALL || list_len(in ast, call.c) != 2 {
                 continue;
             }
@@ -3176,7 +3157,7 @@ fn op_previous(in t: Tokens, token: u64) -> u64 {
     NO_INST
 }
 
-fn op_cut(inout cuts: OperatorCuts, token: u64, change: OperatorCut) {
+fn op_cut(inout cuts.{by_token, changes}: OperatorCuts, token: u64, change: OperatorCut) {
     let _ = cuts.by_token.try_set(token, wrapping_u32(cuts.changes.len()));
     cuts.changes.push(change);
 }
@@ -3368,14 +3349,14 @@ pub fn compiler_operator_repair(
 ) -> Option[ChunkSeq[u8]] {
     edits = 0;
     applied.clear();
-    if eligible.len() == 0 || bytes.len() > max_source_bytes() {
+    if eligible.is_empty() || bytes.len() > max_source_bytes() {
         return Option::None;
     }
     let sites = match operators.try_get(0) {
         Option::Some(index) => operator_sites(in index, module, bytes.len()),
         Option::None => return Option::None,
     };
-    if sites.len() == 0 {
+    if sites.is_empty() {
         return Option::None;
     }
     let mut allowed = ChunkSeq::new[u8]();
@@ -3393,7 +3374,7 @@ pub fn compiler_operator_repair(
         max_tokens(),
         false
     );
-    if parsed.p.d.code.len() != 0 || parsed.desync != 0 {
+    if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
         return Option::None;
     }
     let mut cuts = OperatorCuts {
@@ -3425,7 +3406,7 @@ pub fn compiler_operator_repair(
             repaired.push(GeneratedRange { start: at, end: widen_u64(call.end) });
         }
     }
-    if repaired.len() == 0 {
+    if repaired.is_empty() {
         return Option::None;
     }
     let mut length = bytes.len();
@@ -3504,7 +3485,7 @@ fn operator_preference(
     inst: InstRow,
     fi: u64,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs: PerfRepairs
+    inout repairs.{bytes, spans}: PerfRepairs
 ) {
     if inst.op != Op::Binary || inst.s0 >= inst.s1 || inst.s1 > bytes.len() {
         return;
@@ -3601,13 +3582,19 @@ pub fn perf_findings(
     }
     let has_wire = has_wire_declaration(in ast);
     let lookup = operator_lookup(in ast, in tokens, bytes.len());
+    let mut work = RepairWork {
+        source_functions: facts.source_functions,
+        extrema: ChunkSeq::new[ExprNode](),
+        loops: ChunkSeq::new[u32](),
+        lanes: ChunkSeq::new[u64]()
+    };
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() || f.start >= f.end || widen_u64(f.end) > bytes.len() {
             continue;
         }
         let start = facts.name_starts.try_get(fi).unwrap_or(0);
-        let end = wrapping_add(start, facts.name_lens.try_get(fi).unwrap_or(0));
+        let end = start +% facts.name_lens.try_get(fi).unwrap_or(0);
         if end <= start || end > facts.blob.len() {
             continue;
         }
@@ -3617,11 +3604,9 @@ pub fn perf_findings(
             continue;
         }
         let sig = world.l.ast.function(ai);
-        for i in 0..world.l.program.fn_count() {
+        let i = world.rows.try_get(widen_u64(sym)).unwrap_or(NO_INST);
+        if i != NO_INST {
             let row = world.l.program.function(i);
-            if row.name != sym {
-                continue;
-            }
             let body = body_facts(in world, row);
             for inst in body.insts.as_slice() {
                 operator_preference(
@@ -3648,10 +3633,11 @@ pub fn perf_findings(
                     f.body,
                     ai,
                     fi,
+                    inout work,
                     inout found,
                     inout repairs
                 );
-                break;
+                continue;
             }
             for inst in body.insts.as_slice() {
                 if let Option::Some(repair) = lane_repair(
@@ -3659,7 +3645,8 @@ pub fn perf_findings(
                     in body,
                     in tokens,
                     in bytes,
-                    inst
+                    inst,
+                    inout work.lanes
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, VECTOR_REDUCE));
                     push_repair(inout repairs, in repair);
@@ -3674,12 +3661,13 @@ pub fn perf_findings(
                 f.body,
                 ai,
                 fi,
+                inout work,
                 inout found,
                 inout repairs
             );
             let private = private_free(in ast, f, in world, sym);
             for j in 0..sig.param_count {
-                let p = world.l.ast.param(wrapping_add(sig.param_start, j));
+                let p = world.l.ast.param(sig.param_start +% j);
                 if p.s0 < widen_u64(f.start)
                     || p.s0 >= p.s1
                     || p.s1 > widen_u64(f.end)
@@ -3753,7 +3741,6 @@ pub fn perf_findings(
                     }
                 }
             }
-            break;
         }
     }
     found
@@ -3853,7 +3840,7 @@ test {
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         if facts.declined != 0 {
             return false;
         }
@@ -3900,7 +3887,7 @@ test {
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         if facts.declined != 0 {
             return false;
         }
@@ -4243,7 +4230,7 @@ test {
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let facts = lint_facts(in lowered.ast, inout world);
+        let facts = lint_facts(in lowered.ast, in world);
         let sorted = lint_sorted_functions(in lowered.ast);
         let mut diags = diags_new();
         let tokens = lex_raw(in source.as_bytes(), inout diags);

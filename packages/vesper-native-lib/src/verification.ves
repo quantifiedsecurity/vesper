@@ -46,11 +46,11 @@ struct Copies {
     lists: ChunkSeq[u64],
 }
 
-fn read_copies(inout ctx: Cx, in bytes: Slice[u8]) -> Option[Copies] {
+fn read_copies(inout ctx.{names}: Cx, in bytes: Slice[u8]) -> Option[Copies] {
     let mut by_name = ChunkSeq::new[u64]();
     let mut lists = ChunkSeq::new[u64]();
     if bytes.is_empty() {
-        return Option::Some(Copies { by_name: by_name, lists: lists });
+        return Option::Some(Copies { by_name, lists });
     }
     let mut r = RequestReader { pos: 0, bad: false };
     let count = r.word(in bytes);
@@ -83,7 +83,7 @@ fn read_copies(inout ctx: Cx, in bytes: Slice[u8]) -> Option[Copies] {
     if r.bad || r.pos != bytes.len() {
         return Option::None;
     }
-    Option::Some(Copies { by_name: by_name, lists: lists })
+    Option::Some(Copies { by_name, lists })
 }
 
 // As in native.rs with_provenance, an instance-specific graph takes
@@ -140,7 +140,7 @@ pub fn prepare_audit(
             break;
         }
     }
-    if roots.len() == 0 {
+    if roots.is_empty() {
         return Option::None;
     }
     let found = discover_roots(
@@ -153,7 +153,7 @@ pub fn prepare_audit(
         in roots,
         false
     );
-    if found.err.len() != 0 || found.insts.len() != d.ids.len() || d.ids.len() == 0 {
+    if !found.err.is_empty() || found.insts.len() != d.ids.len() || d.ids.is_empty() {
         return Option::None;
     }
     let mut rows = ChunkSeq::new[Emitted]();
@@ -166,7 +166,7 @@ pub fn prepare_audit(
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let inst = found.inst(i);
         let start = at64(in d.key_at, i);
         let end = d.key_at.try_get(add(i, 1)).unwrap_or(d.keys.len());
@@ -177,7 +177,7 @@ pub fn prepare_audit(
         let f = concrete(inout c.types, inout c.names, in calls, inst.name, in vars);
         let id = n32(at64(in d.ids, i));
         let symbol = m.raw.symbol_name(id, true);
-        if symbol.len() == 0 {
+        if symbol.is_empty() {
             return Option::None;
         }
         let mut bound = ChunkSeq::new[u64]();
@@ -225,14 +225,14 @@ pub fn prepare_audit(
         let key = w(ctx.names.intern_from(in c.names, inst.key));
         let source = w(ctx.names.intern_from(in c.names, inst.name));
         rows.push(Emitted {
-            key: key,
-            source: source,
+            key,
+            source,
             symbol: w(ctx.names.intern(in symbol.as_slice())),
-            id: id,
+            id,
             optimized: d.optimize,
             inlined: inlined_members(in copies, key, source),
             callees: ChunkSeq::new[u64](),
-            bound: bound,
+            bound,
             instance_error: Option::None,
             sret: if result.aggregate {
                 LAYOUT_AGGREGATE
@@ -240,17 +240,39 @@ pub fn prepare_audit(
                 0
             },
             sret_message: 0,
-            params: params
+            params
         });
     }
-    Option::Some(Audit { ctx: ctx, rows: rows })
+    Option::Some(Audit { ctx, rows })
 }
 
-fn record_body(inout ctx: Cx, inout row: Emitted, in m: Module, in f: Func) -> bool {
+fn record_body(
+    inout ctx.{
+        arch,
+        blocks,
+        canonical_nan,
+        code,
+        error_text,
+        emission_words,
+        failed,
+        fn_count,
+        fns,
+        insts,
+        mode,
+        names,
+        original_blocks,
+        pool,
+        requested,
+        vals
+    }: Cx,
+    inout row: Emitted,
+    in m: Module,
+    in f: Func
+) -> bool {
     for ext in f.ext_funcs.as_slice() {
         if ext.kind == NameKind::User && ext.ns == FUNCTION_NAMESPACE {
             let name = m.raw.symbol_name(ext.index, true);
-            if name.len() == 0 {
+            if name.is_empty() {
                 return false;
             }
             row.callees.push(w(ext.index));
@@ -260,7 +282,29 @@ fn record_body(inout ctx: Cx, inout row: Emitted, in m: Module, in f: Func) -> b
     emit(inout ctx, in row, in f, m.raw.target, in m.raw.decls)
 }
 
-fn record_helper(inout ctx: Cx, in parent: Emitted, in m: Module, in f: Func) -> bool {
+fn record_helper(
+    inout ctx.{
+        arch,
+        blocks,
+        canonical_nan,
+        code,
+        error_text,
+        emission_words,
+        failed,
+        fn_count,
+        fns,
+        insts,
+        mode,
+        names,
+        original_blocks,
+        pool,
+        requested,
+        vals
+    }: Cx,
+    in parent: Emitted,
+    in m: Module,
+    in f: Func
+) -> bool {
     let symbol = m.raw.symbol_name(f.name_index, true);
     if f.name_ns != FUNCTION_NAMESPACE || symbol.is_empty() {
         return false;
@@ -287,7 +331,31 @@ fn record_helper(inout ctx: Cx, in parent: Emitted, in m: Module, in f: Func) ->
     record_body(inout ctx, inout row, in m, in f)
 }
 
-fn record(inout audit: Audit, in m: Module, id: u32, inout b: Builder) -> bool {
+fn record(
+    inout audit
+        .{
+            ctx.arch,
+            ctx.blocks,
+            ctx.canonical_nan,
+            ctx.code,
+            ctx.error_text,
+            ctx.emission_words,
+            ctx.failed,
+            ctx.fn_count,
+            ctx.fns,
+            ctx.insts,
+            ctx.mode,
+            ctx.names,
+            ctx.original_blocks,
+            ctx.pool,
+            ctx.requested,
+            ctx.vals,
+            rows
+        }: Audit,
+    in m: Module,
+    id: u32,
+    inout b.{helpers, raw.f}: Builder
+) -> bool {
     let mut row = match audit.rows.pop() {
         Option::Some(row) => row,
         Option::None => return false,
@@ -353,9 +421,9 @@ pub fn finish_audit(
         Option::Some(row) => {
             let mut audit = row;
             if count == 0
-                || audit.rows.len() != 0
+                || !audit.rows.is_empty()
                 || audit.ctx.fn_count != count
-                || audits.len() != 0
+                || !audits.is_empty()
             {
                 problem.extend(in INCOMPLETE.as_bytes());
                 return problem;
@@ -363,14 +431,14 @@ pub fn finish_audit(
             run(inout audit.ctx);
             if audit.ctx.failed {
                 problem.extend(in audit.ctx.error_text.as_slice());
-                if problem.len() == 0 {
+                if problem.is_empty() {
                     problem.extend(in INCOMPLETE.as_bytes());
                 }
             } else if audit.ctx.report.verifiers == 0 || audit.ctx.report.functions != count {
                 problem.extend(in INCOMPLETE.as_bytes());
-            } else if audit.ctx.report.findings.len() != 0 {
+            } else if !audit.ctx.report.findings.is_empty() {
                 render_report(in audit.ctx, inout problem);
-                if problem.len() == 0 {
+                if problem.is_empty() {
                     problem.extend(in INCOMPLETE.as_bytes());
                 } else if audit.ctx.requested != 0 {
                     // Explicit --verify is a CLI report, including its

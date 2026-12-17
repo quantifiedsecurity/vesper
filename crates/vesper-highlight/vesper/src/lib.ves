@@ -181,13 +181,10 @@ pub copy struct Refused {
 }
 
 fn byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(c) => c,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
-fn w32(in s: ChunkSeq[u32], i: u64) -> u64 {
+fn w32(in s: Slice[u32], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
@@ -211,11 +208,11 @@ fn trivia(k: u8) -> bool {
 
 // Whether `src[s..e]` spells `word`.
 fn is(in src: Slice[u8], s: u64, e: u64, in word: Slice[u8]) -> bool {
-    if wrapping_sub(e, s) != word.len() {
+    if (e -% s) != word.len() {
         return false;
     }
     for i in 0..word.len() {
-        if byte(in src, wrapping_add(s, i)) != byte(in word, i) {
+        if byte(in src, s +% i) != byte(in word, i) {
             return false;
         }
     }
@@ -279,7 +276,7 @@ const WORD_LEN_11: u64 = 11;
 // The identifier words Tier 0 tests, by spelling (0 for none): one length
 // test and at most a few byte comparisons per identifier.
 fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
-    let n = wrapping_sub(e, s);
+    let n = e -% s;
     if n == 2 {
         if is(in src, s, e, in "as".as_bytes()) {
             return W_AS;
@@ -440,7 +437,7 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
 
 // `is_wire_scalar`: `u16be`, `i64le`, `f32be`, ...
 fn is_wire_scalar(in src: Slice[u8], s: u64, e: u64) -> bool {
-    let n = wrapping_sub(e, s);
+    let n = e -% s;
     if n < MIN_WIRE_LEN {
         return false;
     }
@@ -448,9 +445,9 @@ fn is_wire_scalar(in src: Slice[u8], s: u64, e: u64) -> bool {
     if lead != Ascii::LowerU && lead != Ascii::LowerI && lead != Ascii::LowerF {
         return false;
     }
-    let o = wrapping_sub(e, ORDER_LEN);
+    let o = e -% ORDER_LEN;
     let order = is(in src, o, e, in "be".as_bytes()) || is(in src, o, e, in "le".as_bytes());
-    let ws = wrapping_add(s, 1);
+    let ws = s +% 1;
     let width = if lead == Ascii::LowerF {
         is(in src, ws, o, in "32".as_bytes()) || is(in src, ws, o, in "64".as_bytes())
     } else {
@@ -531,10 +528,7 @@ struct Effects {
 // Whether effect `i` is the identifier `src[s..e]` with symbol `sym` (the
 // front end interns every identifier, so equal names have equal symbols).
 fn effect_is(in fx: Effects, i: u64, in src: Slice[u8], s: u64, e: u64, sym: u32) -> bool {
-    let a = match fx.start.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let a = fx.start.try_get(i).unwrap_or(0);
     if a == NAME_FAIL {
         is(in src, s, e, in "Fail".as_bytes())
     } else if a == NAME_CANCEL {
@@ -579,13 +573,13 @@ fn note(inout fx: Effects, in src: Slice[u8], s: u64, e: u64, sym: u32, linear: 
 fn classify(
     in src: Slice[u8],
     in t: Tokens,
-    in in_type: ChunkSeq[bool],
-    in generator_flag: ChunkSeq[bool],
+    in in_type: Slice[bool],
+    in generator_flag: Slice[bool],
     token_mode: bool
 ) -> ChunkSeq[u64] {
     // The last token is the Eof sentinel.
-    let n = wrapping_sub(t.kind.len(), 1);
-    let mut sig = ChunkSeq::with_capacity[u32](wrapping_add(wrapping_shr_u64(n, 1), 1));
+    let n = t.kind.len() -% 1;
+    let mut sig = ChunkSeq::with_capacity[u32](wrapping_shr_u64(n, 1) +% 1);
     let mut sig_pos = ChunkSeq::with_capacity[u32](n);
     for i in 0..n {
         if trivia(kind_at(in t, i)) {
@@ -599,7 +593,7 @@ fn classify(
     // The kind, start and end of significant token `p`.
     let mut sk = ChunkSeq::with_capacity[u8](ns);
     for p in 0..ns {
-        sk.push(kind_at(in t, w32(in sig, p)));
+        sk.push(kind_at(in t, w32(in sig.as_slice(), p)));
     }
 
     // Pre-pass: effect names (declared, in `eff [...]` rows, or handled).
@@ -627,20 +621,20 @@ fn classify(
         let before = if p == 0 {
             K_EOF
         } else {
-            match sk.try_get(wrapping_sub(p, 1)) {
+            match sk.try_get(p -% 1) {
                 Option::Some(k) => k,
                 Option::None => K_EOF,
             }
         };
-        let after = match sk.try_get(wrapping_add(p, 1)) {
+        let after = match sk.try_get(p +% 1) {
             Option::Some(k) => k,
             Option::None => K_EOF,
         };
         if k == K_EFFECT {
             let linear = p > 0 && before == K_LINEAR;
             if after == K_UPPER {
-                let j = w32(in sig, wrapping_add(p, 1));
-                let s = w32(in t.start, j);
+                let j = w32(in sig.as_slice(), p +% 1);
+                let s = w32(in t.start.as_slice(), j);
                 let e = token_end(in t, j);
                 if linear {
                     declared.push(wrapping_u32(j));
@@ -656,11 +650,11 @@ fn classify(
             }
         } else if k == K_HANDLE {
             if after == K_UPPER {
-                let j = w32(in sig, wrapping_add(p, 1));
+                let j = w32(in sig.as_slice(), p +% 1);
                 note(
                     inout fx,
                     in src,
-                    w32(in t.start, j),
+                    w32(in t.start.as_slice(), j),
                     token_end(in t, j),
                     sym_at(in t, j),
                     Linear::Keep
@@ -669,17 +663,17 @@ fn classify(
         } else if k == K_L_BRACKET {
             rows.push(p > 0 && before == K_EFF);
         } else if k == K_R_BRACKET {
-            if rows.len() != 0 {
-                rows.truncate(wrapping_sub(rows.len(), 1));
+            if !rows.is_empty() {
+                rows.truncate(rows.len() -% 1);
             }
         } else if k == K_UPPER {
-            let open = row_open(in rows);
+            let open = row_open(in rows.as_slice());
             if open && (before == K_L_BRACKET || before == K_COMMA || before == K_COLON) {
-                let i = w32(in sig, p);
+                let i = w32(in sig.as_slice(), p);
                 note(
                     inout fx,
                     in src,
-                    w32(in t.start, i),
+                    w32(in t.start.as_slice(), i),
                     token_end(in t, i),
                     sym_at(in t, i),
                     Linear::Keep
@@ -688,11 +682,11 @@ fn classify(
         }
     }
     for d in 0..declared.len() {
-        let j = w32(in declared, d);
+        let j = w32(in declared.as_slice(), d);
         note(
             inout fx,
             in src,
-            w32(in t.start, j),
+            w32(in t.start.as_slice(), j),
             token_end(in t, j),
             sym_at(in t, j),
             Linear::Yes
@@ -705,13 +699,13 @@ fn classify(
     let mut depth: u64 = 0;
     for i in 0..n {
         let k = kind_at(in t, i);
-        let s = w32(in t.start, i);
+        let s = w32(in t.start.as_slice(), i);
         let e = token_end(in t, i);
-        let p = w32(in sig_pos, i);
+        let p = w32(in sig_pos.as_slice(), i);
         let significant = p != SigPos::Trivia;
         // The significant tokens around this one (K_EOF for none).
         let before = if significant && p > 0 {
-            match sk.try_get(wrapping_sub(p, 1)) {
+            match sk.try_get(p -% 1) {
                 Option::Some(k) => k,
                 Option::None => K_EOF,
             }
@@ -719,7 +713,7 @@ fn classify(
             K_EOF
         };
         let after = if significant {
-            match sk.try_get(wrapping_add(p, 1)) {
+            match sk.try_get(p +% 1) {
                 Option::Some(k) => k,
                 Option::None => K_EOF,
             }
@@ -752,10 +746,7 @@ fn classify(
         } else if k == K_UPPER {
             let f = effect_find(in fx, in src, s, e, sym_at(in t, i));
             if f < fx.start.len() {
-                let linear = match fx.linear.try_get(f) {
-                    Option::Some(l) => l,
-                    Option::None => false,
-                };
+                let linear = fx.linear.try_get(f).unwrap_or(false);
                 if linear {
                     C_EFFECT_LINEAR
                 } else {
@@ -777,14 +768,8 @@ fn classify(
                 before,
                 after,
                 projection,
-                match in_type.try_get(i) {
-                    Option::Some(b) => b,
-                    Option::None => false,
-                },
-                match generator_flag.try_get(i) {
-                    Option::Some(b) => b,
-                    Option::None => false,
-                },
+                in_type.try_get(i).unwrap_or(false),
+                generator_flag.try_get(i).unwrap_or(false),
                 token_mode
             )
         } else if k == K_AT
@@ -822,10 +807,10 @@ fn classify(
         // Track the end of an `inout name.{...}` projection list.
         if projection {
             if k == K_L_BRACE {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             } else if k == K_R_BRACE {
                 if depth > 0 {
-                    depth = wrapping_sub(depth, 1);
+                    depth = depth -% 1;
                 }
                 if depth == 0 {
                     projection = false;
@@ -924,31 +909,28 @@ fn next_is(
     p: u64,
     in word: Slice[u8]
 ) -> bool {
-    let q = wrapping_add(p, 1);
+    let q = p +% 1;
     if q >= sig.len() {
         return false;
     }
-    let j = w32(in sig, q);
-    is(in src, w32(in t.start, j), token_end(in t, j), in word)
+    let j = w32(in sig.as_slice(), q);
+    is(in src, w32(in t.start.as_slice(), j), token_end(in t, j), in word)
 }
 
 // Whether the innermost open bracket is an effect row.
-fn row_open(in rows: ChunkSeq[bool]) -> bool {
-    if rows.len() == 0 {
+fn row_open(in rows: Slice[bool]) -> bool {
+    if rows.is_empty() {
         return false;
     }
-    match rows.try_get(wrapping_sub(rows.len(), 1)) {
-        Option::Some(r) => r,
-        Option::None => false,
-    }
+    rows.try_get(rows.len() -% 1).unwrap_or(false)
 }
 
 fn modal_start(k: u8) -> bool {
     k == K_STRUCT || k == K_COPY || k == K_AFFINE || k == K_LINEAR || k == K_MOD
 }
 
-fn sig_kind(in sk: ChunkSeq[u8], p: u64, offset: u64) -> u8 {
-    match sk.try_get(wrapping_add(p, offset)) {
+fn sig_kind(in sk: Slice[u8], p: u64, offset: u64) -> u8 {
+    match sk.try_get(p +% offset) {
         Option::Some(k) => k,
         Option::None => K_EOF,
     }
@@ -1010,17 +992,17 @@ fn generator_keyword(
             && suspension_start(before)
             && suspension_operand(after)
             && ((after != K_L_PAREN && after != K_L_BRACKET)
-                || e != w32(in t.start, w32(in sig, wrapping_add(p, 1))));
+                || e != w32(in t.start.as_slice(), w32(in sig.as_slice(), p +% 1)));
     }
     if w == W_FROM && token_mode && p > 0 && (after == K_INOUT || suspension_operand(after)) {
-        let i = w32(in sig, wrapping_sub(p, 1));
+        let i = w32(in sig.as_slice(), p -% 1);
         let before_yield = if p > 1 {
-            sig_kind(in sk, wrapping_sub(p, 2), 0)
+            sig_kind(in sk.as_slice(), p -% 2, 0)
         } else {
             K_EOF
         };
         return suspension_start(before_yield)
-            && is(in src, w32(in t.start, i), token_end(in t, i), in "yield".as_bytes());
+            && is(in src, w32(in t.start.as_slice(), i), token_end(in t, i), in "yield".as_bytes());
     }
     false
 }
@@ -1069,7 +1051,7 @@ fn is_mode_atom(
     in sig: ChunkSeq[u32],
     pos: u64
 ) -> bool {
-    let k = sig_kind(in sk, pos, 0);
+    let k = sig_kind(in sk.as_slice(), pos, 0);
     is_usage_mode_kind(k)
         || (k == K_LOWER && is_four_axis_mode(word_at_sig(in src, in t, in sig, pos)))
 }
@@ -1099,25 +1081,25 @@ fn has_generic_bound_colon(
     let mut scanned: u64 = 0;
     let mut bracket_depth: u64 = 0;
     while pos > 0 && scanned < MAX_BOUND_SCAN_TOKENS {
-        pos = wrapping_sub(pos, 1);
-        scanned = wrapping_add(scanned, 1);
-        let k = sig_kind(in sk, pos, 0);
+        pos = pos -% 1;
+        scanned = scanned +% 1;
+        let k = sig_kind(in sk.as_slice(), pos, 0);
         if k == K_R_BRACKET {
-            bracket_depth = wrapping_add(bracket_depth, 1);
+            bracket_depth = bracket_depth +% 1;
         } else if k == K_L_BRACKET {
             if bracket_depth == 0 {
                 return false;
             }
-            bracket_depth = wrapping_sub(bracket_depth, 1);
+            bracket_depth = bracket_depth -% 1;
         } else if is_bound_scan_abort(k) {
             return false;
         } else if bracket_depth == 0 {
             if k == K_COLON {
-                return pos >= 1 && sig_kind(in sk, wrapping_sub(pos, 1), 0) == K_UPPER;
+                return pos >= 1 && sig_kind(in sk.as_slice(), pos -% 1, 0) == K_UPPER;
             } else if k == K_LOWER {
-                let next_pos = wrapping_add(pos, 1);
+                let next_pos = pos +% 1;
                 let is_path_seg = next_pos < sig.len()
-                    && sig_kind(in sk, next_pos, 0) == K_COLON_COLON;
+                    && sig_kind(in sk.as_slice(), next_pos, 0) == K_COLON_COLON;
                 if !is_path_seg
                     && !is_four_axis_mode(word_at_sig(in src, in t, in sig, pos))
                     && !sig_is_word(in src, in t, in sig, pos, in LEGACY_USAGE_MARKER.as_bytes())
@@ -1142,7 +1124,7 @@ fn is_bound_plus_target(
     if pos >= sig.len() {
         return false;
     }
-    let k = sig_kind(in sk, pos, 0);
+    let k = sig_kind(in sk.as_slice(), pos, 0);
     if k == K_UPPER || k == K_MOD || is_mode_atom(in src, in t, in sk, in sig, pos) {
         return true;
     }
@@ -1150,8 +1132,8 @@ fn is_bound_plus_target(
         if sig_is_word(in src, in t, in sig, pos, in LEGACY_USAGE_MARKER.as_bytes()) {
             return true;
         }
-        let after_pos = wrapping_add(pos, 1);
-        return after_pos < sig.len() && sig_kind(in sk, after_pos, 0) == K_COLON_COLON;
+        let after_pos = pos +% 1;
+        return after_pos < sig.len() && sig_kind(in sk.as_slice(), after_pos, 0) == K_COLON_COLON;
     }
     false
 }
@@ -1170,36 +1152,36 @@ fn is_four_axis_mode_at(
     let mut steps: u64 = 0;
     while steps < MAX_MODE_CHAIN_STEPS
         && lo >= MODE_CHAIN_STRIDE
-        && sig_kind(in sk, wrapping_sub(lo, 1), 0) == K_PLUS
-        && is_mode_atom(in src, in t, in sk, in sig, wrapping_sub(lo, MODE_CHAIN_STRIDE))
+        && sig_kind(in sk.as_slice(), lo -% 1, 0) == K_PLUS
+        && is_mode_atom(in src, in t, in sk, in sig, lo -% MODE_CHAIN_STRIDE)
     {
-        lo = wrapping_sub(lo, MODE_CHAIN_STRIDE);
-        steps = wrapping_add(steps, 1);
+        lo = lo -% MODE_CHAIN_STRIDE;
+        steps = steps +% 1;
     }
     let mut hi = p;
     let mut right_steps: u64 = 0;
     while right_steps < MAX_MODE_CHAIN_STEPS
-        && wrapping_add(hi, MODE_CHAIN_STRIDE) < sig.len()
-        && sig_kind(in sk, hi, 1) == K_PLUS
-        && is_mode_atom(in src, in t, in sk, in sig, wrapping_add(hi, MODE_CHAIN_STRIDE))
+        && (hi +% MODE_CHAIN_STRIDE) < sig.len()
+        && sig_kind(in sk.as_slice(), hi, 1) == K_PLUS
+        && is_mode_atom(in src, in t, in sk, in sig, hi +% MODE_CHAIN_STRIDE)
     {
-        hi = wrapping_add(hi, MODE_CHAIN_STRIDE);
-        right_steps = wrapping_add(right_steps, 1);
+        hi = hi +% MODE_CHAIN_STRIDE;
+        right_steps = right_steps +% 1;
     }
-    let tail_pos = wrapping_add(hi, 1);
+    let tail_pos = hi +% 1;
     let tail_k = if tail_pos < sig.len() {
-        sig_kind(in sk, tail_pos, 0)
+        sig_kind(in sk.as_slice(), tail_pos, 0)
     } else {
         K_EOF
     };
-    let tail_next_pos = wrapping_add(hi, MODE_CHAIN_STRIDE);
+    let tail_next_pos = hi +% MODE_CHAIN_STRIDE;
     let tail_is_bound_end = tail_k == K_COMMA
         || tail_k == K_R_BRACKET
         || tail_k == K_L_BRACE
         || (tail_k == K_PLUS && is_bound_plus_target(in src, in t, in sk, in sig, tail_next_pos));
     if lo >= 1 {
-        let head_pos = wrapping_sub(lo, 1);
-        let head_k = sig_kind(in sk, head_pos, 0);
+        let head_pos = lo -% 1;
+        let head_k = sig_kind(in sk.as_slice(), head_pos, 0);
         if head_k == K_AT || head_k == K_AT_AT || head_k == K_MOD {
             return true;
         }
@@ -1207,21 +1189,21 @@ fn is_four_axis_mode_at(
             && sig_is_word(in src, in t, in sig, head_pos, in LEGACY_USAGE_MARKER.as_bytes())
             && lo >= MODE_CHAIN_STRIDE
         {
-            let before_mod = sig_kind(in sk, wrapping_sub(lo, MODE_CHAIN_STRIDE), 0);
+            let before_mod = sig_kind(in sk.as_slice(), lo -% MODE_CHAIN_STRIDE, 0);
             if before_mod == K_COLON || before_mod == K_PLUS {
                 return true;
             }
         }
         if head_k == K_COLON
-            && ((lo < p && is_usage_mode_kind(sig_kind(in sk, lo, 0)))
+            && ((lo < p && is_usage_mode_kind(sig_kind(in sk.as_slice(), lo, 0)))
                 || (lo >= MODE_CHAIN_STRIDE
-                    && sig_kind(in sk, wrapping_sub(lo, MODE_CHAIN_STRIDE), 0) == K_UPPER
+                    && sig_kind(in sk.as_slice(), lo -% MODE_CHAIN_STRIDE, 0) == K_UPPER
                     && tail_is_bound_end))
         {
             return true;
         }
         if head_k == K_PLUS {
-            if lo < p && is_usage_mode_kind(sig_kind(in sk, lo, 0)) {
+            if lo < p && is_usage_mode_kind(sig_kind(in sk.as_slice(), lo, 0)) {
                 return true;
             }
             if tail_is_bound_end && has_generic_bound_colon(in src, in t, in sk, in sig, lo) {
@@ -1318,13 +1300,13 @@ fn is_ghost_keyword_at(
     if (after == K_L_PAREN || after == K_L_BRACKET)
         && (before == K_ARROW
             || (before == K_COLON
-                && wrapping_add(p, 1) < sig.len()
-                && e != w32(in t.start, w32(in sig, wrapping_add(p, 1)))))
+                && (p +% 1) < sig.len()
+                && e != w32(in t.start, w32(in sig, p +% 1))))
     {
         return true;
     }
     if after == K_LOWER {
-        let next_w = word_at_sig(in src, in t, in sig, wrapping_add(p, 1));
+        let next_w = word_at_sig(in src, in t, in sig, p +% 1);
         if is_four_axis_mode(next_w)
             || next_w == W_WIRE
             || next_w == W_MEASURE
@@ -1335,7 +1317,7 @@ fn is_ghost_keyword_at(
         if before == K_ARROW || before == K_COLON {
             return true;
         }
-        let after2 = sig_kind(in sk, p, MODE_CHAIN_STRIDE);
+        let after2 = sig_kind(in sk.as_slice(), p, MODE_CHAIN_STRIDE);
         if after2 == K_COLON || after2 == K_EQ {
             return true;
         }
@@ -1375,8 +1357,7 @@ fn is_legacy_mod_at(
     (before == K_COLON || before == K_PLUS)
         && is(in src, s, e, in LEGACY_USAGE_MARKER.as_bytes())
         && (is_usage_mode_kind(after)
-            || (after == K_LOWER
-                && is_four_axis_mode(word_at_sig(in src, in t, in sig, wrapping_add(p, 1)))))
+            || (after == K_LOWER && is_four_axis_mode(word_at_sig(in src, in t, in sig, p +% 1))))
 }
 
 fn classify_lower(
@@ -1398,14 +1379,14 @@ fn classify_lower(
     let w = word_of(in src, s, e);
     let is_tiled_decl = w == W_TILED
         && before != K_FN
-        && sig_kind(in sk, p, 1) == K_L_PAREN
-        && sig_kind(in sk, p, 2) == K_INT
-        && sig_kind(in sk, p, 3) == K_R_PAREN
-        && modal_start(sig_kind(in sk, p, 4));
+        && sig_kind(in sk.as_slice(), p, 1) == K_L_PAREN
+        && sig_kind(in sk.as_slice(), p, 2) == K_INT
+        && sig_kind(in sk.as_slice(), p, 3) == K_R_PAREN
+        && modal_start(sig_kind(in sk.as_slice(), p, 4));
     let is_field_temp = (w == W_HOT || w == W_COLD)
         && (before == K_L_BRACE || before == K_COMMA)
         && after == K_LOWER
-        && sig_kind(in sk, p, 2) == K_COLON;
+        && sig_kind(in sk.as_slice(), p, 2) == K_COLON;
     if is_legacy_mod_at(in src, in t, in sig, p, s, e, before, after)
         || (is_four_axis_mode(w) && is_four_axis_mode_at(in src, in t, in sk, in sig, p))
         || (w == W_GHOST && is_ghost_keyword_at(in src, in t, in sk, in sig, p, e, before, after))
@@ -1467,7 +1448,7 @@ pub fn tier0_tokens(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     let mut d = diags_new();
     let t = lex_or_refuse(in src, inout d, hard_diagnostics());
     let none = ChunkSeq::new[bool]();
-    classify(in src, in t, in none, in none, true)
+    classify(in src, in t, in none.as_slice(), in none.as_slice(), true)
 }
 
 // `highlight_tier0`: the classes of the parser's CST leaves, whose order is
@@ -1487,25 +1468,19 @@ pub fn tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     let mut open_generator = ChunkSeq::with_capacity[bool](64);
     let mut types: u64 = 0;
     for i in 0..p.ev.len() {
-        let ev = match p.ev.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
+        let ev = p.ev.try_get(i).unwrap_or(0);
         if ev == EV_FINISH {
-            let last = wrapping_sub(open.len(), 1);
-            let was_type = match open.try_get(last) {
-                Option::Some(b) => b,
-                Option::None => false,
-            };
+            let last = open.len() -% 1;
+            let was_type = open.try_get(last).unwrap_or(false);
             if was_type {
-                types = wrapping_sub(types, 1);
+                types = types -% 1;
             }
             open.truncate(last);
             open_generator.truncate(last);
         } else if ev >= EV_START {
             let is_type = ev == EV_TYPE;
             if is_type {
-                types = wrapping_add(types, 1);
+                types = types +% 1;
             }
             open.push(is_type);
             open_generator.push(ev == EV_GENERATOR_KEYWORD);
@@ -1513,17 +1488,14 @@ pub fn tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
             if types > 0 {
                 in_type.try_set(widen_u64(ev), true);
             }
-            let parent = wrapping_sub(open_generator.len(), 1);
-            let in_generator = match open_generator.try_get(parent) {
-                Option::Some(b) => b,
-                Option::None => false,
-            };
+            let parent = open_generator.len() -% 1;
+            let in_generator = open_generator.try_get(parent).unwrap_or(false);
             if in_generator {
                 generator_flag.try_set(widen_u64(ev), true);
             }
         }
     }
-    classify(in src, in p.t, in in_type, in generator_flag, false)
+    classify(in src, in p.t, in in_type.as_slice(), in generator_flag.as_slice(), false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,10 +1511,7 @@ pub fn color_channels_hex(r: u8, g: u8, b: u8) -> u32 {
 const WIRE_RECORD_BYTES: u64 = 16;
 
 fn wire_g8(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn wire_write_le(inout dst: Slice[u8], off: u64, val: u32, count: u64) {
@@ -1551,10 +1520,10 @@ fn wire_write_le(inout dst: Slice[u8], off: u64, val: u32, count: u64) {
         if i >= count {
             break;
         }
-        let shift = wrapping_u32(wrapping_mul(i, 8));
+        let shift = wrapping_u32(i *% 8);
         let b = wrapping_u8(widen_u64(wrapping_shr_u32(val, shift)));
-        dst.try_set(wrapping_add(off, i), b);
-        i = wrapping_add(i, 1);
+        dst.try_set(off +% i, b);
+        i = i +% 1;
     }
 }
 
@@ -1565,10 +1534,10 @@ fn wire_read_le(in src: Slice[u8], off: u64, count: u64) -> u32 {
         if i >= count {
             break;
         }
-        let b = widen_u32(wire_g8(in src, wrapping_add(off, i)));
-        let shift = wrapping_u32(wrapping_mul(i, 8));
+        let b = widen_u32(wire_g8(in src, off +% i));
+        let shift = wrapping_u32(i *% 8);
         acc = acc | wrapping_shl_u32(b, shift);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     acc
 }
@@ -1618,10 +1587,10 @@ pub fn html_count_lines(in src: Slice[u8]) -> u64 {
         }
         let b = wire_g8(in src, i);
         if b == 13 || (b == 10 && !prev_cr) {
-            lines = wrapping_add(lines, 1);
+            lines = lines +% 1;
         }
         prev_cr = b == 13;
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     lines
 }
@@ -1632,9 +1601,9 @@ pub fn html_count_lines(in src: Slice[u8]) -> u64 {
 fn hex_nibble(n: u32) -> u8 {
     let d = n & 0xf;
     if d < 10 {
-        wrapping_u8(widen_u64(wrapping_add(widen_u64(d), 48)))
+        wrapping_u8(widen_u64(widen_u64(d) +% 48))
     } else {
-        wrapping_u8(widen_u64(wrapping_add(widen_u64(d), 87)))
+        wrapping_u8(widen_u64(widen_u64(d) +% 87))
     }
 }
 
@@ -1653,8 +1622,8 @@ fn css_write_bytes(in src: Slice[u8], inout dst: Slice[u8], start: u64) -> u64 {
             break;
         }
         dst.try_set(out_len, wire_g8(in src, i));
-        out_len = wrapping_add(out_len, 1);
-        i = wrapping_add(i, 1);
+        out_len = out_len +% 1;
+        i = i +% 1;
     }
     out_len
 }
@@ -1665,11 +1634,11 @@ fn css_write_hex6(hex: u32, inout dst: Slice[u8], start: u64) -> u64 {
         if i >= CSS_HEX_DIGITS {
             break;
         }
-        let shift = wrapping_u32(wrapping_mul(wrapping_sub(CSS_HEX_DIGITS - 1, i), 4));
-        dst.try_set(wrapping_add(start, i), hex_nibble(wrapping_shr_u32(hex, shift)));
-        i = wrapping_add(i, 1);
+        let shift = wrapping_u32(((CSS_HEX_DIGITS - 1) -% i) *% 4);
+        dst.try_set(start +% i, hex_nibble(wrapping_shr_u32(hex, shift)));
+        i = i +% 1;
     }
-    wrapping_add(start, CSS_HEX_DIGITS)
+    (start +% CSS_HEX_DIGITS)
 }
 
 fn css_role_var(idx: u64) -> Str {
@@ -1718,15 +1687,15 @@ fn css_vars_at(in hexes: Slice[u32], inout dst: Slice[u8], start: u64) -> u64 {
         }
         if i > 0 {
             dst.try_set(out_len, CSS_SEMICOLON);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
         }
         out_len = css_write_bytes(in css_role_var(i).as_bytes(), inout dst, out_len);
         dst.try_set(out_len, CSS_COLON);
-        dst.try_set(wrapping_add(out_len, 1), CSS_HASH);
-        out_len = wrapping_add(out_len, 2);
+        dst.try_set(out_len +% 1, CSS_HASH);
+        out_len = out_len +% 2;
         let hex = facts_g32(in hexes, i);
         out_len = css_write_hex6(hex, inout dst, out_len);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     out_len
 }
@@ -1760,7 +1729,7 @@ const U32_MAX_U64: u64 = 4294967295;
 const WIRE_OVERFLOW: u64 = 0xffffffffffffffff;
 
 pub fn wire_checked_add_u32(a: u32, b: u32) -> u64 {
-    let sum = wrapping_add(widen_u64(a), widen_u64(b));
+    let sum = widen_u64(a) +% widen_u64(b);
     if sum > U32_MAX_U64 {
         return WIRE_OVERFLOW;
     }
@@ -1772,9 +1741,9 @@ pub fn wire_checked_add_u32(a: u32, b: u32) -> u64 {
 
 fn abs_diff_u8(a: u32, b: u32) -> u8 {
     let diff = if a >= b {
-        wrapping_sub(widen_u64(a), widen_u64(b))
+        widen_u64(a) -% widen_u64(b)
     } else {
-        wrapping_sub(widen_u64(b), widen_u64(a))
+        widen_u64(b) -% widen_u64(a)
     };
     wrapping_u8(diff)
 }
@@ -1803,10 +1772,7 @@ pub fn facts_check_range(
 }
 
 fn facts_g32(in s: Slice[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn lower_bound_lt(in vals: Slice[u32], target: u32) -> u64 {
@@ -1816,9 +1782,9 @@ fn lower_bound_lt(in vals: Slice[u32], target: u32) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if facts_g32(in vals, mid) < target {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -1833,9 +1799,9 @@ fn lower_bound_le(in vals: Slice[u32], target: u32) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = lo +% ((hi -% lo) >> 1);
         if facts_g32(in vals, mid) <= target {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -1884,10 +1850,7 @@ pub fn facts_inside_range(
 // 2 = IncompleteSourceCoverage (out_err = [covered_end, src_len]).
 
 fn facts_g64(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 pub fn verify_lossless_spans(
@@ -1914,7 +1877,7 @@ pub fn verify_lossless_spans(
             return 1;
         }
         cursor = e;
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if cursor != src_len {
         out_err.try_set(0, cursor);
@@ -1936,21 +1899,21 @@ pub fn ansi_strip(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
             break;
         }
         let b = wire_g8(in src, i);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if b == 27 {
             loop {
                 if i >= n {
                     break;
                 }
                 let d = wire_g8(in src, i);
-                i = wrapping_add(i, 1);
+                i = i +% 1;
                 if d == 109 {
                     break;
                 }
             }
         } else {
             dst.try_set(out_len, b);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
         }
     }
     out_len
@@ -2019,48 +1982,48 @@ fn json_write_escaped_range(
     let limit = if r_end <= src.len() { r_end } else { src.len() };
     let mut out_len = out_start;
     dst.try_set(out_len, ESC_QUOTE);
-    out_len = wrapping_add(out_len, 1);
+    out_len = out_len +% 1;
     let mut i = r_start;
     loop {
         if i >= limit {
             break;
         }
         let b = wire_g8(in src, i);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if b == ESC_QUOTE || b == ESC_BACKSLASH {
             dst.try_set(out_len, ESC_BACKSLASH);
-            dst.try_set(wrapping_add(out_len, 1), b);
-            out_len = wrapping_add(out_len, 2);
+            dst.try_set(out_len +% 1, b);
+            out_len = out_len +% 2;
         } else if b == ESC_LF {
             dst.try_set(out_len, ESC_BACKSLASH);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_N);
-            out_len = wrapping_add(out_len, 2);
+            dst.try_set(out_len +% 1, ESC_CHAR_N);
+            out_len = out_len +% 2;
         } else if b == ESC_CR {
             dst.try_set(out_len, ESC_BACKSLASH);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_R);
-            out_len = wrapping_add(out_len, 2);
+            dst.try_set(out_len +% 1, ESC_CHAR_R);
+            out_len = out_len +% 2;
         } else if b == ESC_TAB {
             dst.try_set(out_len, ESC_BACKSLASH);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_T);
-            out_len = wrapping_add(out_len, 2);
+            dst.try_set(out_len +% 1, ESC_CHAR_T);
+            out_len = out_len +% 2;
         } else if b < ESC_CTRL_LIMIT {
             dst.try_set(out_len, ESC_BACKSLASH);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_U);
-            dst.try_set(wrapping_add(out_len, 2), ESC_CHAR_0);
-            dst.try_set(wrapping_add(out_len, 3), ESC_CHAR_0);
+            dst.try_set(out_len +% 1, ESC_CHAR_U);
+            dst.try_set(out_len +% 2, ESC_CHAR_0);
+            dst.try_set(out_len +% 3, ESC_CHAR_0);
             dst.try_set(
-                wrapping_add(out_len, 4),
+                out_len +% 4,
                 hex_nibble(widen_u32((b >> ESC_HIGH_SHIFT) & ESC_NIBBLE_MASK)),
             );
-            dst.try_set(wrapping_add(out_len, 5), hex_nibble(widen_u32(b & ESC_NIBBLE_MASK)));
-            out_len = wrapping_add(out_len, 6);
+            dst.try_set(out_len +% 5, hex_nibble(widen_u32(b & ESC_NIBBLE_MASK)));
+            out_len = out_len +% 6;
         } else {
             dst.try_set(out_len, b);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
         }
     }
     dst.try_set(out_len, ESC_QUOTE);
-    wrapping_add(out_len, 1)
+    (out_len +% 1)
 }
 
 pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
@@ -2076,44 +2039,44 @@ pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
             break;
         }
         let b = wire_g8(in src, i);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if b == ESC_AMP {
             dst.try_set(out_len, ESC_AMP);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_A);
-            dst.try_set(wrapping_add(out_len, 2), ESC_CHAR_M);
-            dst.try_set(wrapping_add(out_len, 3), ESC_CHAR_P);
-            dst.try_set(wrapping_add(out_len, 4), ESC_SEMICOLON);
-            out_len = wrapping_add(out_len, 5);
+            dst.try_set(out_len +% 1, ESC_CHAR_A);
+            dst.try_set(out_len +% 2, ESC_CHAR_M);
+            dst.try_set(out_len +% 3, ESC_CHAR_P);
+            dst.try_set(out_len +% 4, ESC_SEMICOLON);
+            out_len = out_len +% 5;
         } else if b == ESC_LT {
             dst.try_set(out_len, ESC_AMP);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_L);
-            dst.try_set(wrapping_add(out_len, 2), ESC_CHAR_T);
-            dst.try_set(wrapping_add(out_len, 3), ESC_SEMICOLON);
-            out_len = wrapping_add(out_len, 4);
+            dst.try_set(out_len +% 1, ESC_CHAR_L);
+            dst.try_set(out_len +% 2, ESC_CHAR_T);
+            dst.try_set(out_len +% 3, ESC_SEMICOLON);
+            out_len = out_len +% 4;
         } else if b == ESC_GT {
             dst.try_set(out_len, ESC_AMP);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_G);
-            dst.try_set(wrapping_add(out_len, 2), ESC_CHAR_T);
-            dst.try_set(wrapping_add(out_len, 3), ESC_SEMICOLON);
-            out_len = wrapping_add(out_len, 4);
+            dst.try_set(out_len +% 1, ESC_CHAR_G);
+            dst.try_set(out_len +% 2, ESC_CHAR_T);
+            dst.try_set(out_len +% 3, ESC_SEMICOLON);
+            out_len = out_len +% 4;
         } else if b == ESC_QUOTE {
             dst.try_set(out_len, ESC_AMP);
-            dst.try_set(wrapping_add(out_len, 1), ESC_CHAR_Q);
-            dst.try_set(wrapping_add(out_len, 2), ESC_CHAR_U);
-            dst.try_set(wrapping_add(out_len, 3), ESC_CHAR_O);
-            dst.try_set(wrapping_add(out_len, 4), ESC_CHAR_T);
-            dst.try_set(wrapping_add(out_len, 5), ESC_SEMICOLON);
-            out_len = wrapping_add(out_len, 6);
+            dst.try_set(out_len +% 1, ESC_CHAR_Q);
+            dst.try_set(out_len +% 2, ESC_CHAR_U);
+            dst.try_set(out_len +% 3, ESC_CHAR_O);
+            dst.try_set(out_len +% 4, ESC_CHAR_T);
+            dst.try_set(out_len +% 5, ESC_SEMICOLON);
+            out_len = out_len +% 6;
         } else if b == ESC_CR {
             dst.try_set(out_len, ESC_AMP);
-            dst.try_set(wrapping_add(out_len, 1), ESC_HASH);
-            dst.try_set(wrapping_add(out_len, 2), ESC_CHAR_1);
-            dst.try_set(wrapping_add(out_len, 3), ESC_CHAR_3);
-            dst.try_set(wrapping_add(out_len, 4), ESC_SEMICOLON);
-            out_len = wrapping_add(out_len, 5);
+            dst.try_set(out_len +% 1, ESC_HASH);
+            dst.try_set(out_len +% 2, ESC_CHAR_1);
+            dst.try_set(out_len +% 3, ESC_CHAR_3);
+            dst.try_set(out_len +% 4, ESC_SEMICOLON);
+            out_len = out_len +% 5;
         } else {
             dst.try_set(out_len, b);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
         }
     }
     out_len
@@ -2166,7 +2129,7 @@ fn round_nonneg_f64_u32(x: f64, max_f64: f64, max_u32: u32) -> u32 {
         let n = saturating_u64(x);
         let frac = x - nearest_f64(wrapping_i64(n));
         if frac >= QUANTIZE_ROUND_HALF {
-            wrapping_add(wrapping_u32(n), 1)
+            wrapping_u32(n) +% 1
         } else {
             wrapping_u32(n)
         }
@@ -2215,8 +2178,7 @@ pub fn palette_contrast_gate(a: u32, b: u32, num: u64, den: u64) -> bool {
     let ub = widen_u64(b);
     let hi = if ua > ub { ua } else { ub };
     let lo = if ua < ub { ua } else { ub };
-    wrapping_mul(den, wrapping_add(hi, GATE_LUM_OFFSET))
-        >= wrapping_mul(num, wrapping_add(lo, GATE_LUM_OFFSET))
+    (den *% (hi +% GATE_LUM_OFFSET)) >= (num *% (lo +% GATE_LUM_OFFSET))
 }
 
 pub fn highlight_span_semantic_flags(
@@ -2255,9 +2217,9 @@ pub fn json_hex_bytes(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
         }
         let b = wire_g8(in src, i);
         dst.try_set(out_len, hex_nibble(widen_u32((b >> ESC_HIGH_SHIFT) & ESC_NIBBLE_MASK)));
-        dst.try_set(wrapping_add(out_len, 1), hex_nibble(widen_u32(b & ESC_NIBBLE_MASK)));
-        out_len = wrapping_add(out_len, 2);
-        i = wrapping_add(i, 1);
+        dst.try_set(out_len +% 1, hex_nibble(widen_u32(b & ESC_NIBBLE_MASK)));
+        out_len = out_len +% 2;
+        i = i +% 1;
     }
     out_len
 }
@@ -2270,7 +2232,7 @@ pub fn html_decimal_width(n: u64) -> u64 {
             break;
         }
         cur = cur / DECIMAL_BASE;
-        width = wrapping_add(width, 1);
+        width = width +% 1;
     }
     width
 }
@@ -2286,7 +2248,7 @@ pub fn html_find_line_break(in src: Slice[u8]) -> u64 {
         if b == ESC_CR || b == ESC_LF {
             return i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     FACTS_NONE
 }
@@ -2315,7 +2277,7 @@ pub fn palette_verify_contrast_gates(bg: u32, in fg_lums: Slice[u32]) -> u64 {
         if !palette_contrast_gate(lum, bg, PALETTE_PRIMARY_NUM, PALETTE_PRIMARY_DEN) {
             return i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     let comment_lum = facts_g32(in fg_lums, PALETTE_COMMENT_IDX);
     if !palette_contrast_gate(comment_lum, bg, PALETTE_COMMENT_NUM, PALETTE_COMMENT_DEN) {
@@ -2328,7 +2290,7 @@ pub fn wire_span_bounds_ok(start: u64, end: u64) -> bool {
     if end < start {
         return false;
     }
-    let len = wrapping_sub(end, start);
+    let len = end -% start;
     if start > U32_MAX_U64 || len > U32_MAX_U64 {
         return false;
     }
@@ -2481,7 +2443,7 @@ fn slice_eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
         if wire_g8(in a, i) != wire_g8(in b, i) {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     true
 }
@@ -2520,12 +2482,12 @@ fn ansi_write_u8_dec(v: u32, inout dst: Slice[u8], start: u64) -> u64 {
         let mut d2: u64 = 1;
         if rem >= ANSI_DEC_200 {
             d2 = 2;
-            rem = wrapping_sub(rem, ANSI_DEC_200);
+            rem = rem -% ANSI_DEC_200;
         } else {
-            rem = wrapping_sub(rem, ANSI_DEC_100);
+            rem = rem -% ANSI_DEC_100;
         }
-        dst.try_set(out_len, wrapping_u8(wrapping_add(d2, widen_u64(ESC_CHAR_0))));
-        out_len = wrapping_add(out_len, 1);
+        dst.try_set(out_len, wrapping_u8(d2 +% widen_u64(ESC_CHAR_0)));
+        out_len = out_len +% 1;
     }
     if rem >= ANSI_DEC_10 || out_len != start {
         let mut d1: u64 = 0;
@@ -2533,19 +2495,19 @@ fn ansi_write_u8_dec(v: u32, inout dst: Slice[u8], start: u64) -> u64 {
             if rem < ANSI_DEC_10 {
                 break;
             }
-            rem = wrapping_sub(rem, ANSI_DEC_10);
-            d1 = wrapping_add(d1, 1);
+            rem = rem -% ANSI_DEC_10;
+            d1 = d1 +% 1;
         }
-        dst.try_set(out_len, wrapping_u8(wrapping_add(d1, widen_u64(ESC_CHAR_0))));
-        out_len = wrapping_add(out_len, 1);
+        dst.try_set(out_len, wrapping_u8(d1 +% widen_u64(ESC_CHAR_0)));
+        out_len = out_len +% 1;
     }
-    dst.try_set(out_len, wrapping_u8(wrapping_add(rem, widen_u64(ESC_CHAR_0))));
-    wrapping_add(out_len, 1)
+    dst.try_set(out_len, wrapping_u8(rem +% widen_u64(ESC_CHAR_0)));
+    (out_len +% 1)
 }
 
 fn ansi_write_esc_str(in suffix: Str, inout dst: Slice[u8], start: u64) -> u64 {
     dst.try_set(start, ANSI_ESC);
-    css_write_bytes(in suffix.as_bytes(), inout dst, wrapping_add(start, 1))
+    css_write_bytes(in suffix.as_bytes(), inout dst, start +% 1)
 }
 
 fn ansi_copy_span(
@@ -2567,8 +2529,8 @@ fn ansi_copy_span(
             break;
         }
         dst.try_set(out_len, wire_g8(in src, i));
-        out_len = wrapping_add(out_len, 1);
-        i = wrapping_add(i, 1);
+        out_len = out_len +% 1;
+        i = i +% 1;
     }
     out_len
 }
@@ -2609,11 +2571,11 @@ pub fn ansi_render(
             out_len = ansi_write_esc_str(in ANSI_SGR_PREFIX, inout dst, out_len);
             out_len = ansi_write_u8_dec(r, inout dst, out_len);
             dst.try_set(out_len, CSS_SEMICOLON);
-            out_len = ansi_write_u8_dec(g, inout dst, wrapping_add(out_len, 1));
+            out_len = ansi_write_u8_dec(g, inout dst, out_len +% 1);
             dst.try_set(out_len, CSS_SEMICOLON);
-            out_len = ansi_write_u8_dec(b, inout dst, wrapping_add(out_len, 1));
+            out_len = ansi_write_u8_dec(b, inout dst, out_len +% 1);
             dst.try_set(out_len, ANSI_SGR_END);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
             if wire_g8(in live_linear, i) != 0 {
                 out_len = ansi_write_esc_str(in ANSI_SGR_UNDERLINE, inout dst, out_len);
             }
@@ -2623,7 +2585,7 @@ pub fn ansi_render(
             out_len = ansi_copy_span(in src, span_start, span_end, inout dst, out_len);
             out_len = ansi_write_esc_str(in ANSI_SGR_RESET, inout dst, out_len);
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     out_len
 }
@@ -2679,14 +2641,14 @@ fn json_write_str(in s: Str, inout dst: Slice[u8], start: u64) -> u64 {
 
 fn json_write_u64_dec(v: u64, inout dst: Slice[u8], start: u64) -> u64 {
     let width = html_decimal_width(v);
-    let end = wrapping_add(start, width);
+    let end = start +% width;
     let mut pos = end;
     let mut cur = v;
     loop {
-        pos = wrapping_sub(pos, 1);
+        pos = pos -% 1;
         let digit = cur % DECIMAL_BASE;
         cur = cur / DECIMAL_BASE;
-        dst.try_set(pos, wrapping_u8(wrapping_add(digit, widen_u64(ESC_CHAR_0))));
+        dst.try_set(pos, wrapping_u8(digit +% widen_u64(ESC_CHAR_0)));
         if pos <= start {
             break;
         }
@@ -2709,11 +2671,11 @@ fn json_write_hex_u32_le(v: u32, byte_count: u64, inout dst: Slice[u8], start: u
             hex_nibble(wrapping_u32((byte_val >> ESC_HIGH_SHIFT) & JSON_NIBBLE_MASK)),
         );
         dst.try_set(
-            wrapping_add(out_len, 1),
+            out_len +% 1,
             hex_nibble(wrapping_u32(byte_val & JSON_NIBBLE_MASK)),
         );
-        out_len = wrapping_add(out_len, 2);
-        b_idx = wrapping_add(b_idx, 1);
+        out_len = out_len +% 2;
+        b_idx = b_idx +% 1;
     }
     out_len
 }
@@ -2826,7 +2788,7 @@ pub fn json_render(
             }
         }
         dst.try_set(out_len, JSON_BRACE_CLOSE);
-        out_len = wrapping_add(out_len, 1);
+        out_len = out_len +% 1;
     }
     out_len = json_write_str(in JSON_SPANS_OPEN, inout dst, out_len);
     let span_count = span_starts.len();
@@ -2837,7 +2799,7 @@ pub fn json_render(
         }
         if i > 0 {
             dst.try_set(out_len, JSON_COMMA);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
         }
         let s_start = facts_g32(in span_starts, i);
         let s_len = facts_g32(in span_lens, i);
@@ -2862,8 +2824,8 @@ pub fn json_render(
             out_len = json_write_u64_dec(widen_u64(s_hover), inout dst, out_len);
         }
         dst.try_set(out_len, JSON_BRACE_CLOSE);
-        out_len = wrapping_add(out_len, 1);
-        i = wrapping_add(i, 1);
+        out_len = out_len +% 1;
+        i = i +% 1;
     }
     out_len = json_write_str(in JSON_HOVERS_OPEN, inout dst, out_len);
     let hover_count = hover_starts.len();
@@ -2874,7 +2836,7 @@ pub fn json_render(
         }
         if i > 0 {
             dst.try_set(out_len, JSON_COMMA);
-            out_len = wrapping_add(out_len, 1);
+            out_len = out_len +% 1;
         }
         let h_start = match hover_starts.try_get(i) {
             Some(v) => v,
@@ -2893,8 +2855,8 @@ pub fn json_render(
         out_len = json_write_str(in JSON_HOVER_TEXT_KEY, inout dst, out_len);
         out_len = json_write_escaped_range(in hover_texts, t_start, t_end, inout dst, out_len);
         dst.try_set(out_len, JSON_BRACE_CLOSE);
-        out_len = wrapping_add(out_len, 1);
-        i = wrapping_add(i, 1);
+        out_len = out_len +% 1;
+        i = i +% 1;
     }
     out_len = json_write_str(in JSON_WIRE_HEX_OPEN, inout dst, out_len);
     i = 0;
@@ -2913,7 +2875,7 @@ pub fn json_render(
         out_len = json_write_hex_u32_le(wrapping_u32(s_class), JSON_U16_BYTES, inout dst, out_len);
         out_len = json_write_hex_u32_le(wrapping_u32(s_flags), JSON_U16_BYTES, inout dst, out_len);
         out_len = json_write_hex_u32_le(s_hover, JSON_U32_BYTES, inout dst, out_len);
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     json_write_str(in JSON_TRAILER, inout dst, out_len)
 }

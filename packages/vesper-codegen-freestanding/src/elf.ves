@@ -5,7 +5,8 @@ use self::codes::{
     Absent, Ehdr, Et, Ident, Out, Page, Pf, Phdr, Pt, Shdr, Shf, Shn, Sht, Stb, Stt, SymEnt
 };
 use self::util::{
-    add, sub, max64, align_up, grow, push16, push32, push64, put64, put_str, rd8, rd16, rd32, rd64
+    add, sub, max64, align_up, begin_text, end_text, grow, push16, push32, push64, put64, put_str,
+    rd8, rd16, rd32, rd64
 };
 use self::obj::{section_header};
 use self::link::{Linked, Piece, append_symbol_name, symbol_section};
@@ -58,7 +59,7 @@ pub copy struct Placement {
     mem_bytes: u64,
 }
 
-fn s_at(in secs: ChunkSeq[OutSec], i: u64) -> OutSec {
+fn s_at(in secs: Slice[OutSec], i: u64) -> OutSec {
     match secs.try_get(i) {
         Option::Some(s) => s,
         Option::None => OutSec {
@@ -72,8 +73,8 @@ fn s_at(in secs: ChunkSeq[OutSec], i: u64) -> OutSec {
     }
 }
 
-fn append_name(inout table: ChunkSeq[u8], in name: Slice[u8]) -> u32 {
-    let at = wrapping_u32(table.len());
+fn append_name(inout table: ChunkSeq[u8], start: u64, in name: Slice[u8]) -> u32 {
+    let at = wrapping_u32(sub(table.len(), start));
     table.extend(in name);
     table.push(0);
     at
@@ -99,11 +100,11 @@ pub fn executable_layout(
     inout file_offsets: ChunkSeq[u64],
     inout placements: ChunkSeq[Placement]
 ) -> u64 {
-    let mut end = add(Ehdr::Bytes, wrapping_mul(LOAD_SEGMENT_COUNT, Phdr::Bytes));
+    let mut end = add(Ehdr::Bytes, LOAD_SEGMENT_COUNT *% Phdr::Bytes);
     file_offsets.resize(secs.len(), 0);
     for k in 0..LOAD_SEGMENT_COUNT {
         let seg = load_segment(k, secs.len());
-        let first = s_at(in secs, seg.first);
+        let first = s_at(in secs.as_slice(), seg.first);
         let mut off = end;
         let page_offset = first.address % Page::Bytes;
         if off % Page::Bytes != page_offset {
@@ -113,7 +114,7 @@ pub fn executable_layout(
         let mut file_end = off;
         let mut mem_end = seg_base;
         for i in seg.first..seg.end {
-            let out_sec = s_at(in secs, i);
+            let out_sec = s_at(in secs.as_slice(), i);
             let at = add(off, sub(out_sec.address, seg_base));
             let ok = file_offsets.try_set(i, at);
             if !out_sec.nobits {
@@ -158,7 +159,7 @@ pub fn write_executable(
         }
         let section = widen_u64(piece.out_index);
         let start = file_offsets.try_get(section).unwrap_or(0);
-        let address = s_at(in secs, section).address;
+        let address = s_at(in secs.as_slice(), section).address;
         let dest = add(base, add(start, sub(piece.address, address)));
         let end = add(piece.data_at, piece.data_len);
         if piece.relocated {
@@ -168,18 +169,8 @@ pub fn write_executable(
         }
     }
     // String tables and symbols.
-    let mut shstrtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    shstrtab.push(0);
-    let mut sh_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..secs.len() {
-        sh_names
-            .push(append_name(inout shstrtab, in section_name(s_at(in secs, i).name).as_bytes()));
-    }
-    let symtab_name = append_name(inout shstrtab, in ".symtab".as_bytes());
-    let strtab_name = append_name(inout shstrtab, in ".strtab".as_bytes());
-    let shstrtab_name = append_name(inout shstrtab, in ".shstrtab".as_bytes());
     let symtab_off = align_up(payload_end, ELF_TABLE_ALIGN);
-    let symtab_len = wrapping_mul(add(syms.len(), 1), SymEnt::Bytes);
+    let symtab_len = add(syms.len(), 1) *% SymEnt::Bytes;
     let strtab_off = add(symtab_off, symtab_len);
     r#out.resize(add(base, strtab_off), 0);
     r#out.push(0);
@@ -222,13 +213,24 @@ pub fn write_executable(
     }
     let first_global = add(1, locals);
     let shstrtab_off = sub(r#out.len(), base);
-    r#out.extend(in shstrtab.as_slice());
+    let names_at = r#out.len();
+    r#out.push(0);
+    for i in 0..secs.len() {
+        let name = section_name(s_at(in secs.as_slice(), i).name);
+        let _ = append_name(inout r#out, names_at, in name.as_bytes());
+    }
+    let symtab_name = append_name(inout r#out, names_at, in ".symtab".as_bytes());
+    let strtab_name = append_name(inout r#out, names_at, in ".strtab".as_bytes());
+    let shstrtab_name = append_name(inout r#out, names_at, in ".shstrtab".as_bytes());
+    let names_len = sub(r#out.len(), names_at);
     let shoff = align_up(sub(r#out.len(), base), ELF_TABLE_ALIGN);
     r#out.resize(add(base, shoff), 0);
     let shnum = add(secs.len(), 4);
     let null_header = grow(inout r#out, Shdr::Bytes);
+    // The initial null byte precedes the section names, in section order.
+    let mut next_name: u64 = 1;
     for i in 0..secs.len() {
-        let out_sec = s_at(in secs, i);
+        let out_sec = s_at(in secs.as_slice(), i);
         let mut flags = Shf::Alloc;
         if out_sec.writable {
             flags = flags | Shf::Write;
@@ -241,10 +243,9 @@ pub fn write_executable(
         } else {
             Sht::Progbits
         };
-        let name = match sh_names.try_get(i) {
-            Option::Some(v) => widen_u64(v),
-            Option::None => 0,
-        };
+        let name = next_name;
+        let label = section_name(out_sec.name).as_bytes();
+        next_name = add(next_name, add(label.len(), 1));
         let off = file_offsets.try_get(i).unwrap_or(0);
         header_at(
             inout r#out,
@@ -294,7 +295,7 @@ pub fn write_executable(
         0,
         0,
         shstrtab_off,
-        shstrtab.len(),
+        names_len,
         0,
         0,
         1,
@@ -340,7 +341,7 @@ pub fn write_executable(
         push64(inout phdr, placement.file_bytes);
         push64(inout phdr, placement.mem_bytes);
         push64(inout phdr, Page::Bytes);
-        let at = add(base, add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)));
+        let at = add(base, add(Ehdr::Bytes, k *% Phdr::Bytes));
         let ok2 = r#out.try_copy_from(at, in phdr.as_slice());
     }
 }
@@ -376,8 +377,11 @@ fn header_at(
 
 fn trunc(inout err: ChunkSeq[u8], at: u64) {
     err.clear();
+    push64(inout err, 1);
+    let pos = begin_text(inout err);
     err.extend(in "truncated ELF at ".as_bytes());
     push_dec_into(inout err, at);
+    end_text(inout err, pos);
 }
 
 fn push_dec_into(inout r#out: ChunkSeq[u8], value: u64) {
@@ -389,14 +393,15 @@ fn push_dec_into(inout r#out: ChunkSeq[u8], value: u64) {
 
 fn set_err(inout err: ChunkSeq[u8], in msg: Str) {
     err.clear();
-    err.extend(in msg.as_bytes());
+    push64(inout err, 1);
+    put_str(inout err, in msg.as_bytes());
 }
 
 fn r16(in elf: Slice[u8], at: u64, inout err: ChunkSeq[u8]) -> u64 {
     match rd16(in elf, at) {
         Option::Some(v) => widen_u64(v),
         Option::None => {
-            if err.len() == 0 {
+            if err.is_empty() {
                 trunc(inout err, at);
             }
             0
@@ -408,7 +413,7 @@ fn r32(in elf: Slice[u8], at: u64, inout err: ChunkSeq[u8]) -> u64 {
     match rd32(in elf, at) {
         Option::Some(v) => widen_u64(v),
         Option::None => {
-            if err.len() == 0 {
+            if err.is_empty() {
                 trunc(inout err, at);
             }
             0
@@ -420,7 +425,7 @@ fn r64(in elf: Slice[u8], at: u64, inout err: ChunkSeq[u8]) -> u64 {
     match rd64(in elf, at) {
         Option::Some(v) => v,
         Option::None => {
-            if err.len() == 0 {
+            if err.is_empty() {
                 trunc(inout err, at);
             }
             0
@@ -437,11 +442,8 @@ pub fn read_executable(in elf: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push64(inout r#out, 0);
     read_into(in elf, inout r#out, inout err);
-    if err.len() != 0 {
-        let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push64(inout failure, 1);
-        put_str(inout failure, in err.as_slice());
-        return failure;
+    if !err.is_empty() {
+        return err;
     }
     r#out
 }
@@ -469,7 +471,7 @@ fn read_into(in elf: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u
     let phnum = r16(in elf, Ehdr::Phnum, inout err);
     let shentsize = r16(in elf, Ehdr::Shentsize, inout err);
     let shnum = r16(in elf, Ehdr::Shnum, inout err);
-    if err.len() != 0 {
+    if !err.is_empty() {
         return;
     }
     if phnum > 0 && phentsize < Phdr::Bytes {
@@ -483,7 +485,7 @@ fn read_into(in elf: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u
     push64(inout r#out, 0);
     let mut seg_count: u64 = 0;
     for i in 0..phnum {
-        let phdr_at = add(phoff, wrapping_mul(i, phentsize));
+        let phdr_at = add(phoff, i *% phentsize);
         if phdr_at < phoff {
             set_err(inout err, in "overflow");
             return;
@@ -501,7 +503,7 @@ fn read_into(in elf: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u
             push64(inout r#out, flags);
             seg_count = add(seg_count, 1);
         }
-        if err.len() != 0 {
+        if !err.is_empty() {
             return;
         }
     }
@@ -514,13 +516,13 @@ fn read_into(in elf: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u
     push64(inout r#out, 0);
     let mut sym_count: u64 = 0;
     for i in 0..shnum {
-        let shdr_at = add(shoff, wrapping_mul(i, shentsize));
+        let shdr_at = add(shoff, i *% shentsize);
         let kind = r32(in elf, add(shdr_at, Shdr::Kind), inout err);
         let offset = r64(in elf, add(shdr_at, Shdr::Offset), inout err);
         let size = r64(in elf, add(shdr_at, Shdr::Size), inout err);
         let link = r32(in elf, add(shdr_at, Shdr::Link), inout err);
         let entsize = r64(in elf, add(shdr_at, Shdr::Entsize), inout err);
-        if err.len() != 0 {
+        if !err.is_empty() {
             return;
         }
         if kind == Sht::Symtab {
@@ -528,10 +530,10 @@ fn read_into(in elf: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u
                 set_err(inout err, in "bad symbol size");
                 return;
             }
-            let link_hdr = add(shoff, wrapping_mul(link, shentsize));
+            let link_hdr = add(shoff, link *% shentsize);
             let str_off = r64(in elf, add(link_hdr, Shdr::Offset), inout err);
             let str_size = r64(in elf, add(link_hdr, Shdr::Size), inout err);
-            if err.len() != 0 {
+            if !err.is_empty() {
                 return;
             }
             let str_end = add(str_off, str_size);
@@ -541,10 +543,10 @@ fn read_into(in elf: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u
             }
             let count = size / entsize;
             for k in 0..count {
-                let at = add(offset, wrapping_mul(k, entsize));
+                let at = add(offset, k *% entsize);
                 let name_off = r32(in elf, at, inout err);
                 let value = r64(in elf, add(at, SymEnt::Value), inout err);
-                if err.len() != 0 {
+                if !err.is_empty() {
                     return;
                 }
                 if name_off > sub(str_end, str_off) {

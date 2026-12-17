@@ -1,5 +1,6 @@
 // Validate loans of named sequences before generator suspension splits
 // the original loop into poll and body states.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::{
     AdtNode, ArgNode, FieldNode, FnNode, ParamNode, VariantNode, list_len, list_at, type_at, pat_at,
     none, TYPE_NAMED, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF
@@ -8,7 +9,7 @@ use self::lower::{L, ex, inc, w, n32, u32_at};
 use self::generators::{
     STMT_LET, PAT_BIND, EX_ASSIGN, EX_MATCH, EX_FOR, EX_LOOP, EX_BREAK, EX_RETURN, EX_INDEX,
     EX_RANGE, EX_TRY, EX_CLOSURE, GENERATOR_MATCH_ARM_WORDS, collect_pattern_bindings,
-    generator_statement, capture_constructor_type, INFERRED_TYPE
+    binding_matches, generator_statement, capture_constructor_type, INFERRED_TYPE
 };
 use self::generator_types::{generator_sequence_type};
 use @vesper/check-data::types::{TyPass};
@@ -49,7 +50,7 @@ pub fn check_generator_sequence_loans(
     }
     for i in 0..list_len(in l.ast, body.a) {
         let stmt = generator_statement(in l, list_at(in l.ast, body.a, i));
-        if !check_sequence_loop(inout l, stmt.value, in bindings, in controls) {
+        if !check_sequence_loop(inout l, stmt.value, in bindings.as_slice(), in controls) {
             return false;
         }
         if stmt.kind == STMT_LET {
@@ -67,22 +68,23 @@ pub fn check_generator_sequence_loans(
                 }
                 bindings.push(LoanBinding { name: pat.a, ty });
             } else {
-                let mut patterns = ChunkSeq::new[u32]();
+                let mut patterns = take_vector[u32](inout l.scratch.ids);
                 collect_pattern_bindings(in l.ast, stmt.pat, inout patterns);
                 for j in 0..patterns.len() {
                     let binding = pat_at(in l.ast, u32_at(in patterns, j));
                     bindings.push(LoanBinding { name: binding.a, ty: none() });
                 }
+                return_vector[u32](inout l.scratch.ids, sink patterns);
             }
         }
     }
-    check_sequence_loop(inout l, body.b, in bindings, in controls)
+    check_sequence_loop(inout l, body.b, in bindings.as_slice(), in controls)
 }
 
 fn check_sequence_loop(
     inout l: L,
     id: u32,
-    in bindings: ChunkSeq[LoanBinding],
+    in bindings: Slice[LoanBinding],
     in controls: ChunkSeq[u32]
 ) -> bool {
     let node = ex(in l, id);
@@ -141,7 +143,7 @@ fn check_sequence_loop(
     true
 }
 
-fn push_loan_error(inout l: L, start: u64, end: u64, in message: Str) {
+fn push_loan_error(inout l.{p.d, p.max_diag}: L, start: u64, end: u64, in message: Str) {
     diag_push_limit(
         inout l.p.d,
         SEQUENCE_LOAN_DIAG,
@@ -195,14 +197,7 @@ fn loan_field_type(in l: L, ty: u32, field: u32) -> u32 {
 }
 
 fn pattern_hides(in l: L, pat: u32, name: u32) -> bool {
-    let mut patterns = ChunkSeq::new[u32]();
-    collect_pattern_bindings(in l.ast, pat, inout patterns);
-    for i in 0..patterns.len() {
-        if pat_at(in l.ast, u32_at(in patterns, i)).a == name {
-            return true;
-        }
-    }
-    false
+    binding_matches(in l.ast, pat, name, true)
 }
 
 fn overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {

@@ -1,3 +1,5 @@
+use self::util::{is_zero32};
+
 // @vesper/kinetic::cells: the particle world's Morton-cell contact search
 // (the `BroadphaseMode::MortonCells` branch of `World::detect_contacts` in
 // src/world.rs): every body's sweep for the tick, the bodies sorted by the
@@ -99,12 +101,12 @@ fn axis_cell(p: f32, origin: f32, cell: f32) -> u64 {
 // `World::sweep_of`: `(|vx| + |vy| + |vz|)·dt + (|gx| + |gy| + |gz|)·dt²`,
 // 0 for a static body.
 fn sweep_of(in b: Slice[u64], i: u64, accel: f32, dt: f32) -> f32 {
-    let bi = wrapping_mul(i, BODY);
-    if hi(gw(in b, wrapping_add(bi, 1))) == 0.0 {
+    let bi = i *% BODY;
+    if is_zero32(hi(gw(in b, bi +% 1))) {
         return 0.0;
     }
-    let w3 = gw(in b, wrapping_add(bi, 3));
-    let w4 = gw(in b, wrapping_add(bi, 4));
+    let w3 = gw(in b, bi +% 3);
+    let w4 = gw(in b, bi +% 4);
     let speed = (abs32(lo(w3)) + abs32(hi(w3))) + abs32(lo(w4));
     speed * dt + (accel * dt) * dt
 }
@@ -122,12 +124,12 @@ copy struct Probe {
 }
 
 fn probe(in b: Slice[u64], in sweep: Slice[u32], i: u64) -> Probe {
-    let bi = wrapping_mul(i, BODY);
+    let bi = i *% BODY;
     let w0 = gw(in b, bi);
-    let w1 = gw(in b, wrapping_add(bi, 1));
-    let w2 = gw(in b, wrapping_add(bi, 2));
+    let w1 = gw(in b, bi +% 1);
+    let w2 = gw(in b, bi +% 2);
     Probe {
-        i: i,
+        i,
         x: lo(w0),
         y: hi(w0),
         z: lo(w1),
@@ -145,12 +147,12 @@ fn ground_in_reach(p: Probe, s: Search) -> bool {
 
 // `World::pair_in_reach` of `p` and body `j > p.i`.
 fn pair_in_reach(in b: Slice[u64], in sweep: Slice[u32], p: Probe, j: u64, margin: f32) -> bool {
-    let bj = wrapping_mul(j, BODY);
-    let j1 = gw(in b, wrapping_add(bj, 1));
-    if p.inv_mass == 0.0 && hi(j1) == 0.0 {
+    let bj = j *% BODY;
+    let j1 = gw(in b, bj +% 1);
+    if is_zero32(p.inv_mass) && is_zero32(hi(j1)) {
         return false;
     }
-    let j2 = gw(in b, wrapping_add(bj, 2));
+    let j2 = gw(in b, bj +% 2);
     if (p.mask & wrapping_u32(j2 >> 32)) == 0 {
         return false;
     }
@@ -174,7 +176,7 @@ fn push(
         raise_search(ContactSearchError::ContactOverflow { capacity: wrapping_usize(capacity) });
     }
     contacts.try_set(count, a | (widen_u64(b) << 32));
-    wrapping_add(count, 1)
+    (count +% 1)
 }
 
 // The first of the sorted `cells[0..n]` at or above `key`
@@ -186,9 +188,9 @@ fn first_at(in cells: Slice[u64], n: u64, key: u64) -> u64 {
         if lo_i >= hi_i {
             break;
         }
-        let mid = wrapping_add(lo_i, wrapping_sub(hi_i, lo_i) >> 1);
+        let mid = lo_i +% ((hi_i -% lo_i) >> 1);
         if gw(in cells, mid) < key {
-            lo_i = wrapping_add(mid, 1);
+            lo_i = mid +% 1;
         } else {
             hi_i = mid;
         }
@@ -201,7 +203,7 @@ fn small_ceil(x: f32) -> u64 {
     let t = saturating_i32(x);
     let whole = if t < 0 { 0 } else { wrapping_u64(t) };
     if nearest_f32(whole) < x {
-        wrapping_add(whole, 1)
+        whole +% 1
     } else {
         whole
     }
@@ -222,7 +224,7 @@ fn search_cell(
     count: u64
 ) -> u64 eff [Fail[ContactSearchError]] {
     let mut total = count;
-    let mut k = first_at(in cells, n, (widen_u64(code) << 32) | wrapping_add(p.i, 1));
+    let mut k = first_at(in cells, n, (widen_u64(code) << 32) | (p.i +% 1));
     loop {
         if k >= n {
             break;
@@ -232,7 +234,7 @@ fn search_cell(
             break;
         }
         let j = entry & LOW;
-        k = wrapping_add(k, 1);
+        k = k +% 1;
         if pair_in_reach(in b, in sweep, p, j, margin) {
             total = push(inout contacts, total, p.i, wrapping_u32(j));
         }
@@ -253,15 +255,11 @@ copy struct Bounds {
 // The first coordinate of `[c - r, c + r]` inside `[lo_c, hi_c]`, given
 // `lo_c <= c <= hi_c`; `last` the last.
 fn first(c: u64, r: u64, lo_c: u64) -> u64 {
-    if c >= wrapping_add(lo_c, r) {
-        wrapping_sub(c, r)
-    } else {
-        lo_c
-    }
+    if c >= (lo_c +% r) { c -% r } else { lo_c }
 }
 
 fn last(c: u64, r: u64, hi_c: u64) -> u64 {
-    let t = wrapping_add(c, r);
+    let t = c +% r;
     if t < hi_c { t } else { hi_c }
 }
 
@@ -288,19 +286,19 @@ fn search_body(
     }
     // ceil(x) >= MAX_SEARCH_RADIUS exactly when x > MAX_SEARCH_RADIUS - 1.
     let reach_cells = (p.sweep + max_sweep) / s.cell;
-    if reach_cells > nearest_f32(wrapping_sub(MAX_SEARCH_RADIUS, 1)) {
+    if reach_cells > nearest_f32(MAX_SEARCH_RADIUS -% 1) {
         raise_search(ContactSearchError::SweepTooLarge { body: wrapping_usize(i) });
     }
-    let r = wrapping_add(1, small_ceil(reach_cells));
+    let r = 1 +% small_ceil(reach_cells);
     let cx = axis_cell(p.x, s.ox, s.cell);
     let cy = axis_cell(p.y, s.oy, s.cell);
     let cz = axis_cell(p.z, s.oz, s.cell);
     let x_lo = first(cx, r, bx.x0);
-    let x_end = wrapping_add(last(cx, r, bx.x1), 1);
+    let x_end = last(cx, r, bx.x1) +% 1;
     let y_lo = first(cy, r, bx.y0);
-    let y_end = wrapping_add(last(cy, r, bx.y1), 1);
+    let y_end = last(cy, r, bx.y1) +% 1;
     let z_lo = first(cz, r, bx.z0);
-    let z_end = wrapping_add(last(cz, r, bx.z1), 1);
+    let z_end = last(cz, r, bx.z1) +% 1;
     for z in z_lo..z_end {
         for y in y_lo..y_end {
             for x in x_lo..x_end {
@@ -333,15 +331,15 @@ pub fn detect(
     let n = b.len() / BODY;
     let dt = gf(in params, PARAM_DT);
     let gx = gf(in params, PARAM_GRAVITY);
-    let gy = gf(in params, wrapping_add(PARAM_GRAVITY, 1));
-    let gz = gf(in params, wrapping_add(PARAM_GRAVITY, 2));
+    let gy = gf(in params, PARAM_GRAVITY +% 1);
+    let gz = gf(in params, PARAM_GRAVITY +% 2);
     let accel = (abs32(gx) + abs32(gy)) + abs32(gz);
     let s = Search {
         has_ground: gu(in params, PARAM_HAS_GROUND) != 0,
         ground_y: gf(in params, PARAM_GROUND_Y),
         ox: gf(in params, PARAM_GRID_ORIGIN),
-        oy: gf(in params, wrapping_add(PARAM_GRID_ORIGIN, 1)),
-        oz: gf(in params, wrapping_add(PARAM_GRID_ORIGIN, 2)),
+        oy: gf(in params, PARAM_GRID_ORIGIN +% 1),
+        oz: gf(in params, PARAM_GRID_ORIGIN +% 2),
         cell: gf(in params, PARAM_CELL_SIZE),
         margin: gf(in params, PARAM_MARGIN)
     };
@@ -358,9 +356,9 @@ pub fn detect(
     }
     let mut bx = Bounds { x0: AXIS_MAX, x1: 0, y0: AXIS_MAX, y1: 0, z0: AXIS_MAX, z1: 0 };
     for i in 0..n {
-        let bi = wrapping_mul(i, BODY);
+        let bi = i *% BODY;
         let w0 = gw(in b, bi);
-        let w1 = gw(in b, wrapping_add(bi, 1));
+        let w1 = gw(in b, bi +% 1);
         let x = axis_cell(lo(w0), s.ox, s.cell);
         let y = axis_cell(hi(w0), s.oy, s.cell);
         let z = axis_cell(lo(w1), s.oz, s.cell);

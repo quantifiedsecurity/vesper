@@ -19,10 +19,9 @@
 // five words per property (code, value tag, payload, text start, text
 // length), two per subscription (event, handler) and the child keys.
 use @vesper/aura::{
-    BackendFault, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid, prepared_fault,
-    prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check, reconciler_new,
-    reconciler_prepare, reconciler_reserve, reconciler_widget, recorder_apply, recorder_dispatch,
-    recorder_new
+    Op, Prepared, Reconciler, Recorder, limits_valid, prepared_fault, prepared_header, prepared_ops,
+    reconciler_adopt, reconciler_commit_check, reconciler_new, reconciler_prepare,
+    reconciler_reserve, reconciler_widget, recorder_apply, recorder_dispatch, recorder_new
 };
 
 // Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
@@ -60,7 +59,6 @@ const COMMIT_FOREIGN: u64 = 1;
 const COMMIT_STALE: u64 = 2;
 
 // The recorder's patch encoding: ten words per patch (apply.ves).
-const PATCH_WORDS: u64 = 10;
 // The tree encoding: a two-word header, then per node a five-word header,
 // five words per property and two per subscription.
 const TREE_HEADER: u64 = 2;
@@ -87,17 +85,7 @@ const NO_WIDGET: u64 = 18446744073709551615;
 const NO_EVENT: u64 = 0;
 const ROOT_BIAS: u64 = 1;
 
-pub copy enum UiFault {
-    BadLimits,
-    View(ViewFault),
-    ForeignPlan,
-    StalePlan,
-    SessionClosed,
-    Backend(BackendFault),
-    // The host disagreed with the shadow at this patch; now poisoned.
-    Desynchronized(u64),
-    Poisoned
-}
+pub use @vesper/aura::backend_faults::{SwiftUiFault as UiFault};
 
 // One routed user gesture: the live subscription, its handler, and the
 // length of the text it carries (an Input's text for Changed).
@@ -113,14 +101,12 @@ pub linear struct SwiftUi {
     session: u64,
     core: Reconciler,
     shadow: Recorder,
+    patch: ChunkSeq[u64],
     poisoned: bool
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
-    match w.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    w.try_get(i).unwrap_or(0)
 }
 
 // A backend for `session` bounded by the eight @vesper/aura limit words.
@@ -133,16 +119,17 @@ pub fn open(
     }
     Result::Ok(SwiftUi {
         host: AuraSwiftHost::aura_swift_host_new(),
-        session: session,
+        session,
         core: reconciler_new(session, in limits),
         shadow: recorder_new(in limits),
+        patch: ChunkSeq::new[u64](),
         poisoned: false
     })
 }
 
 // Release the host, its window and every native object it still holds.
 pub fn close(sink ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
-    let SwiftUi { host, session, core, shadow, poisoned } = ui;
+    let SwiftUi { host, session, core, shadow, patch, poisoned } = ui;
     AuraSwiftHost::aura_swift_host_free(host);
 }
 
@@ -164,24 +151,24 @@ fn node_offsets(in words: Slice[u64]) -> ChunkSeq[u64] {
     let mut at = TREE_HEADER;
     for _ in 0..count {
         offsets.push(at);
-        let kids = word(in words, wrapping_add(at, NODE_KIDS));
-        at = wrapping_add(children_at(in words, at), kids);
+        let kids = word(in words, at +% NODE_KIDS);
+        at = children_at(in words, at) +% kids;
     }
     offsets
 }
 
 // The word index of the first child key of the node whose header is at `at`.
 fn children_at(in words: Slice[u64], at: u64) -> u64 {
-    let props = wrapping_mul(word(in words, wrapping_add(at, NODE_PROPS)), PROP_WORDS);
-    let subs = wrapping_mul(word(in words, wrapping_add(at, NODE_SUBS)), SUB_WORDS);
-    wrapping_add(wrapping_add(at, NODE_HEADER), wrapping_add(props, subs))
+    let props = word(in words, at +% NODE_PROPS) *% PROP_WORDS;
+    let subs = word(in words, at +% NODE_SUBS) *% SUB_WORDS;
+    (at +% NODE_HEADER) +% (props +% subs)
 }
 
 // The value words (tag, payload, text start, text length) of `property` on
 // input node `node`.
 fn value_of(
     in words: Slice[u64],
-    in offsets: ChunkSeq[u64],
+    in offsets: Slice[u64],
     node: u64,
     property: u64
 ) -> (u64, u64, u64, u64) {
@@ -189,15 +176,15 @@ fn value_of(
         Option::Some(at) => at,
         Option::None => return (TAG_BOOL, 0, 0, 0),
     };
-    let first = wrapping_add(at, NODE_HEADER);
-    for k in 0..word(in words, wrapping_add(at, NODE_PROPS)) {
-        let p = wrapping_add(first, wrapping_mul(k, PROP_WORDS));
+    let first = at +% NODE_HEADER;
+    for k in 0..word(in words, at +% NODE_PROPS) {
+        let p = first +% (k *% PROP_WORDS);
         if word(in words, p) == property {
             return (
-                word(in words, wrapping_add(p, PROP_TAG)),
-                word(in words, wrapping_add(p, PROP_PAYLOAD)),
-                word(in words, wrapping_add(p, PROP_START)),
-                word(in words, wrapping_add(p, PROP_LEN))
+                word(in words, p +% PROP_TAG),
+                word(in words, p +% PROP_PAYLOAD),
+                word(in words, p +% PROP_START),
+                word(in words, p +% PROP_LEN)
             );
         }
     }
@@ -251,11 +238,11 @@ fn encode(
         return push10(inout w, o.tag, s, o.a, 0, 0, 0, 0, 0, 0, 0);
     }
     if o.tag == OP_BIND_SLOT {
-        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return push10(inout w, OP_BIND_SLOT, s, o.a, o.b, s, o.c, tag, payload, start, len);
     }
     if o.tag == OP_SET_SLOT {
-        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return push10(inout w, OP_SET_SLOT, s, o.a, tag, payload, start, len, 0, 0, 0);
     }
     if o.tag == OP_UNBIND_SLOT {
@@ -278,7 +265,7 @@ fn write_value(
 ) -> i32 eff [Ffi[AuraSwiftHost]] {
     let (tag, payload, start, len) = value;
     if tag == TAG_TEXT {
-        let end = wrapping_add(start, len);
+        let end = start +% len;
         return AuraSwiftHost::aura_swift_write_utf8_slot(host, slot, in text[start..end]);
     }
     if tag == TAG_BOOL {
@@ -309,10 +296,10 @@ fn replay(
         if bound != HOST_OK {
             return bound;
         }
-        return write_value(host, o.c, value_of(in words, in offsets, o.d, o.b), in text);
+        return write_value(host, o.c, value_of(in words, in offsets.as_slice(), o.d, o.b), in text);
     }
     if o.tag == OP_SET_SLOT {
-        return write_value(host, o.a, value_of(in words, in offsets, o.d, o.b), in text);
+        return write_value(host, o.a, value_of(in words, in offsets.as_slice(), o.d, o.b), in text);
     }
     if o.tag == OP_UNBIND_SLOT {
         return AuraSwiftHost::aura_swift_unbind_slot(host, o.c);
@@ -335,7 +322,7 @@ fn replay(
 // Mount `words`/`text` (or, without `has_tree`, unmount) and return the new
 // revision. On any error before replay nothing native changed.
 pub fn render(
-    inout ui: SwiftUi,
+    inout ui.{poisoned, shadow, core, host, patch}: SwiftUi,
     has_tree: bool,
     in words: Slice[u64],
     in text: Slice[u8]
@@ -362,14 +349,11 @@ pub fn render(
     let (session, base, next) = prepared_header(in p);
     let ops = prepared_ops(in p);
     let offsets = node_offsets(in words);
-    let mut patch: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
-        ops.len(),
-        PATCH_WORDS
-    ));
+    ui.patch.clear();
     for o in ops.as_slice() {
-        encode(inout patch, session, o, in words, in offsets);
+        encode(inout ui.patch, session, o, in words, in offsets);
     }
-    match recorder_apply(inout ui.shadow, session, base, next, in patch.as_slice(), in text) {
+    match recorder_apply(inout ui.shadow, session, base, next, in ui.patch.as_slice(), in text) {
         Option::Some(f) => return Result::Err(UiFault::Backend(f)),
         Option::None => (),
     }
@@ -379,7 +363,7 @@ pub fn render(
             ui.poisoned = true;
             return Result::Err(UiFault::Desynchronized(i));
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     reconciler_adopt(inout ui.core, in p);
     Result::Ok(next)
@@ -392,11 +376,11 @@ pub fn next_event(in ui: SwiftUi) -> Option[UiEvent] eff [Ffi[AuraSwiftHost]] {
     if polled == NO_EVENT {
         return Option::None;
     }
-    let subscription = wrapping_sub(polled, ROOT_BIAS);
+    let subscription = polled -% ROOT_BIAS;
     match recorder_dispatch(in ui.shadow, ui.session, subscription) {
         Result::Ok(handler) => Option::Some(UiEvent {
-            subscription: subscription,
-            handler: handler,
+            subscription,
+            handler,
             text_len: AuraSwiftHost::aura_swift_event_text_len(ui.host)
         }),
         Result::Err(_) => Option::None,
@@ -445,7 +429,7 @@ pub fn audit(in ui: SwiftUi, in words: Slice[u64]) -> bool eff [Ffi[AuraSwiftHos
         Option::Some(w) => w,
         Option::None => return false,
     };
-    if AuraSwiftHost::aura_swift_root(host) != wrapping_add(root, ROOT_BIAS)
+    if AuraSwiftHost::aura_swift_root(host) != (root +% ROOT_BIAS)
         || AuraSwiftHost::aura_swift_live_widgets(host) != count
     {
         return false;
@@ -456,15 +440,15 @@ pub fn audit(in ui: SwiftUi, in words: Slice[u64]) -> bool eff [Ffi[AuraSwiftHos
             Option::Some(w) => w,
             Option::None => return false,
         };
-        let kids = word(in words, wrapping_add(at, NODE_KIDS));
-        if AuraSwiftHost::aura_swift_kind(host, w) != word(in words, wrapping_add(at, NODE_KIND))
+        let kids = word(in words, at +% NODE_KIDS);
+        if AuraSwiftHost::aura_swift_kind(host, w) != word(in words, at +% NODE_KIND)
             || AuraSwiftHost::aura_swift_child_count(host, w) != kids
         {
             return false;
         }
         let first = children_at(in words, at);
         for k in 0..kids {
-            let child = word(in words, wrapping_add(first, k));
+            let child = word(in words, first +% k);
             let expected = match reconciler_widget(in ui.core, child) {
                 Option::Some(c) => c,
                 Option::None => NO_WIDGET,

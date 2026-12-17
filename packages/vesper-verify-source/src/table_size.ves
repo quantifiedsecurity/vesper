@@ -14,16 +14,17 @@ use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/front::kinds::{k_eof, k_lower, k_upper};
 use @vesper/front::util::w32;
 
-fn observe(inout p: Parser, in src: Slice[u8]) -> Option[(u32, bool)] {
+fn observe(inout p: Parser, in src: Slice[u8]) -> Option[(u32, bool, bool)] {
     if !words(inout p, in src, in "self .") {
         return Option::None;
     }
     let field = symbol(inout p, k_lower())?;
     let sequence = take_word(inout p, in src, in ".");
-    if sequence && !words(inout p, in src, in "len ( )") {
+    let empty = sequence && take_word(inout p, in src, in "is_empty");
+    if sequence && !words(inout p, in src, in if empty { "( )" } else { "len ( )" }) {
         return Option::None;
     }
-    Option::Some((field, sequence))
+    Option::Some((field, sequence, empty))
 }
 
 fn fields(inout p: Parser, in src: Slice[u8], owner: u32, field: u32, sequence: bool) -> bool {
@@ -121,8 +122,8 @@ pub fn check(
     {
         return Option::None;
     }
-    let (field, sequence) = observe(inout p, in src)?;
-    if empty && !words(inout p, in src, in "== 0 )") {
+    let (field, sequence, predicate) = observe(inout p, in src)?;
+    if predicate || (empty && !words(inout p, in src, in "== 0 )")) {
         return Option::None;
     }
     let end = p.last_end;
@@ -132,18 +133,22 @@ pub fn check(
     let agrees = if !empty && take_word(inout p, in src, in "0") {
         false
     } else {
-        let (actual, length) = observe(inout p, in src)?;
-        if actual != field || sequence != length {
+        let negated = empty && take_word(inout p, in src, in "!");
+        let (actual, length, test) = observe(inout p, in src)?;
+        if actual != field || sequence != length || (test && !empty) || (negated && !test) {
             return Option::None;
         }
-        let inverted = empty && take_word(inout p, in src, in "!=");
-        if empty
-            && ((!inverted && !take_word(inout p, in src, in "=="))
-                || !take_word(inout p, in src, in "0"))
-        {
-            return Option::None;
+        if empty && !test {
+            let inverted = take_word(inout p, in src, in "!=");
+            if (!inverted && !take_word(inout p, in src, in "=="))
+                || !take_word(inout p, in src, in "0")
+            {
+                return Option::None;
+            }
+            ! inverted
+        } else {
+            !negated
         }
-        ! inverted
     };
     if !words(inout p, in src, in "} }") || !fields(inout p, in src, owner, field, sequence) {
         return Option::None;
@@ -170,7 +175,7 @@ pub fn check(
     }
     let status = projection(agrees, budget, inout receipts).unwrap_or(INVALID);
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());

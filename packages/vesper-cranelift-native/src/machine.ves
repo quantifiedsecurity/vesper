@@ -6,7 +6,7 @@
 // This file holds the state, the record writer and the ABI helpers;
 // machine_ops.ves lowers instructions and machine_cfg.ves walks blocks.
 
-use @vesper/check-data::util::{copy_seq};
+use @vesper/check-data::util::{copy_seq, WorkVectors};
 use self::codes::{Ext};
 use self::func::{AbiParam, Cat, Func, NONE, ValKind, n32, w};
 use self::types::{TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, is_vector, lane_bits};
@@ -345,7 +345,7 @@ pub fn used_decls(in f: Func, in decls: Decls) -> UsedDecls {
         present: decls.present,
         functions: decls.functions,
         data_count: decls.data_local.len(),
-        local: local
+        local
     }
 }
 
@@ -367,6 +367,7 @@ pub struct Values {
 }
 
 pub struct Machine {
+    work: WorkVectors,
     t: Target,
     arity: u64,
     return_cells: u64,
@@ -405,7 +406,7 @@ pub fn new_values(n: u64) -> Values {
     let mut high = ChunkSeq::with_capacity[u64](n);
     low.resize(n, ABSENT);
     high.resize(n, ABSENT);
-    Values { low: low, high: high, touched: ChunkSeq::new[u32]() }
+    Values { low, high, touched: ChunkSeq::new[u32]() }
 }
 
 pub fn copy_u64s(in s: ChunkSeq[u64]) -> ChunkSeq[u64] {
@@ -419,7 +420,7 @@ pub fn copy_u8s(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
 pub fn copy_values(in v: Values) -> Values {
     let mut touched = ChunkSeq::with_capacity[u32](v.touched.len());
     touched.extend(in v.touched.as_slice());
-    Values { low: copy_u64s(in v.low), high: copy_u64s(in v.high), touched: touched }
+    Values { low: copy_u64s(in v.low), high: copy_u64s(in v.high), touched }
 }
 
 impl Values {
@@ -509,7 +510,7 @@ fn supported_extension(p: AbiParam) -> bool {
 // ----- bits -------------------------------------------------------------
 
 pub fn is_power_of_two(x: u64) -> bool {
-    x != 0 && (x & wrapping_sub(x, 1)) == 0
+    x != 0 && (x & (x -% 1)) == 0
 }
 
 pub fn trailing_zeros(x: u64) -> u64 {
@@ -523,7 +524,7 @@ pub fn trailing_zeros(x: u64) -> u64 {
             break;
         }
         v = wrapping_shr_u64(v, 1);
-        n = wrapping_add(n, 1);
+        n = n +% 1;
     }
     n
 }
@@ -534,7 +535,7 @@ pub fn integer_bits(x: u64, ty: u32) -> u64 {
     if width == 0 || width >= INTEGER_CELL_BITS {
         return x;
     }
-    x & wrapping_sub(wrapping_shl_u64(1, n32(width)), 1)
+    x & (wrapping_shl_u64(1, n32(width)) -% 1)
 }
 
 // Sign-extends the low `bits` bits of `x` to 64.
@@ -542,9 +543,9 @@ pub fn sign_extend(x: u64, bits: u64) -> u64 {
     if bits >= INTEGER_CELL_BITS || bits == 0 {
         return x;
     }
-    let mask = wrapping_sub(wrapping_shl_u64(1, n32(bits)), 1);
+    let mask = wrapping_shl_u64(1, n32(bits)) -% 1;
     let low = x & mask;
-    let sign = wrapping_shl_u64(1, n32(wrapping_sub(bits, 1)));
+    let sign = wrapping_shl_u64(1, n32(bits -% 1));
     if (low & sign) != 0 {
         low | (mask ^ U64_MAX)
     } else {
@@ -577,11 +578,8 @@ pub fn offset32(bits: u64) -> u64 {
 // ----- the record writer -----------------------------------------------
 
 impl Machine {
-    pub fn append(inout self, op: u64, a: u64, b: u64, c: u64) -> u64 {
-        let value = wrapping_add(
-            self.arity,
-            wrapping_sub(self.words.len(), HEADER_WORDS) / INSTRUCTION_WORDS
-        );
+    pub fn append(inout self.{words, arity}, op: u64, a: u64, b: u64, c: u64) -> u64 {
+        let value = self.arity +% ((self.words.len() -% HEADER_WORDS) / INSTRUCTION_WORDS);
         self.words.push(op);
         self.words.push(a);
         self.words.push(b);
@@ -606,7 +604,7 @@ impl Machine {
     }
 
     // `normalize_abi_integer`.
-    pub fn normalize(inout self, cell: u64, ty: u32) -> u64 {
+    pub fn normalize(inout self.{arity, words}, cell: u64, ty: u32) -> u64 {
         let width = integer_width(ty);
         if width != 0 && width < INTEGER_CELL_BITS {
             return self.append(OP_TRUNCATE, cell, INTEGER_CELL_BITS, width);
@@ -616,7 +614,7 @@ impl Machine {
 
     // Incoming values are normalized to their SSA type above. Materialize
     // the signature's extension only at an outgoing ABI boundary.
-    pub fn outgoing(inout self, cell: u64, param: AbiParam) -> u64 {
+    pub fn outgoing(inout self.{arity, words}, cell: u64, param: AbiParam) -> u64 {
         if cell == ABSENT || plain(param) {
             return cell;
         }
@@ -647,7 +645,7 @@ impl Machine {
         (self.t.hardware_faults || self.t.aarch64) && f.inst(inst).cat == Cat::Trap
     }
 
-    pub fn mark_emitted(inout self, b: u32) -> bool {
+    pub fn mark_emitted(inout self.{emitted}, b: u32) -> bool {
         let was = self.emitted.try_get(w(b)).unwrap_or(0) != 0;
         let ok = self.emitted.try_set(w(b), 1);
         was
@@ -691,11 +689,11 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
         let mut register = ABSENT;
         if wide {
             let first = if convention != CC_APPLE_AARCH64 {
-                wrapping_add(args.gp, args.gp % WIDE_INTEGER_CELLS)
+                args.gp +% (args.gp % WIDE_INTEGER_CELLS)
             } else {
                 args.gp
             };
-            let end = wrapping_add(first, WIDE_INTEGER_CELLS);
+            let end = first +% WIDE_INTEGER_CELLS;
             if end <= AARCH64_GP_ARGUMENTS {
                 args.gp = end;
                 register = loc(ARG_GP, first);
@@ -705,14 +703,14 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
         } else if float {
             if args.fp < AARCH64_FP_ARGUMENTS {
                 register = loc(ARG_FLOAT, args.fp);
-                args.fp = wrapping_add(args.fp, 1);
+                args.fp = args.fp +% 1;
             }
         } else if args.gp < AARCH64_GP_ARGUMENTS {
             if wide_on_stack {
                 return no_layout();
             }
             register = loc(ARG_GP, args.gp);
-            args.gp = wrapping_add(args.gp, 1);
+            args.gp = args.gp +% 1;
         }
         if register != ABSENT {
             args.locs.push(register);
@@ -725,13 +723,13 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
             } else {
                 WORD_BYTES
             };
-            let rem = stack & wrapping_sub(slot, 1);
+            let rem = stack & (slot -% 1);
             let offset = if rem == 0 {
                 stack
             } else {
-                wrapping_add(stack, wrapping_sub(slot, rem))
+                stack +% (slot -% rem)
             };
-            stack = wrapping_add(offset, slot);
+            stack = offset +% slot;
             if stack > STACK_PROBE_INTERVAL {
                 return no_layout();
             }
@@ -784,7 +782,7 @@ pub fn return_count(in f: Func, sig: u32) -> u64 {
 
 pub fn return_of(in f: Func, sig: u32, k: u32) -> AbiParam {
     if sig == NONE {
-        f.abi.try_get(wrapping_add(w(f.sig.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+        f.abi.try_get(w(f.sig.r0) +% w(k)).unwrap_or(AbiParam { ty: 0, ext: 0 })
     } else {
         f.sig_return_abi(sig, k)
     }
@@ -810,9 +808,9 @@ pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
         }
         if float_width(p.ty) != 0 {
             if floats < XMM_REGISTER_ARGUMENTS {
-                floats = wrapping_add(floats, 1);
+                floats = floats +% 1;
             } else {
-                stack = wrapping_add(stack, 1);
+                stack = stack +% 1;
             }
         } else if p.ty == TY_I128 || integer_width(p.ty) != 0 {
             let width = if p.ty == TY_I128 {
@@ -820,11 +818,11 @@ pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
             } else {
                 1
             };
-            if wrapping_add(gp, width) <= GP_REGISTER_ARGUMENTS {
-                gp = wrapping_add(gp, width);
+            if (gp +% width) <= GP_REGISTER_ARGUMENTS {
+                gp = gp +% width;
             } else {
                 gp = GP_REGISTER_ARGUMENTS;
-                stack = wrapping_add(wrapping_add(stack, stack & wrapping_sub(width, 1)), width);
+                stack = (stack +% (stack & (width -% 1))) +% width;
             }
         } else {
             return (ABSENT, 0);
@@ -833,7 +831,7 @@ pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
     let cells = if stack == 0 {
         gp
     } else {
-        wrapping_add(GP_REGISTER_ARGUMENTS, stack)
+        GP_REGISTER_ARGUMENTS +% stack
     };
     if cells <= MAX_GP_ARGUMENTS {
         (cells, floats)
@@ -896,7 +894,7 @@ pub fn windows_argument_cells(in f: Func, sig: u32) -> u64 {
         if !windows_scalar(p) && !(p.ty == TY_I128 && plain(p)) {
             return ABSENT;
         }
-        cells = wrapping_add(cells, windows_width(p.ty));
+        cells = cells +% windows_width(p.ty);
     }
     if cells > MAX_GP_ARGUMENTS {
         ABSENT
@@ -909,7 +907,12 @@ pub fn windows_argument_cells(in f: Func, sig: u32) -> u64 {
 
 // `entry_values`: binds the entry block's parameters; false when the
 // lowering declines.
-pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Values) -> bool {
+pub fn entry_values(
+    inout m.{arity, words, entry.locs, has_entry}: Machine,
+    in f: Func,
+    block: u32,
+    inout values: Values
+) -> bool {
     let n = w(f.nparams(block));
     if n != w(f.sig.pn) {
         return false;
@@ -951,7 +954,7 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
                 values.set_lo(value, m.append(OP_STACK_ARGUMENT, at, 0, INTEGER_CELL_BITS));
                 values.set_hi(
                     value,
-                    m.append(OP_STACK_ARGUMENT, wrapping_add(at, WORD_BYTES), 0, INTEGER_CELL_BITS)
+                    m.append(OP_STACK_ARGUMENT, at +% WORD_BYTES, 0, INTEGER_CELL_BITS)
                 );
             }
         } else {
@@ -960,10 +963,10 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
                 if width != 0 && xmm < WINDOWS_REGISTER_ARGUMENTS {
                     values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, xmm, 0, width));
                 }
-                xmm = wrapping_add(xmm, windows_width(ty));
+                xmm = xmm +% windows_width(ty);
             } else if width != 0 && xmm < XMM_REGISTER_ARGUMENTS {
                 values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, xmm, 0, width));
-                xmm = wrapping_add(xmm, 1);
+                xmm = xmm +% 1;
             }
         }
     }
@@ -983,34 +986,34 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
             if next >= WINDOWS_REGISTER_ARGUMENTS {
                 values.set_lo(value, m.append(OP_FLOAT_STACK_ARGUMENT, next, 0, width));
             }
-            next = wrapping_add(next, 1);
+            next = next +% 1;
             continue;
         } else if float_width(ty) != 0 {
             if values.lo(value) == ABSENT {
                 values.set_lo(value, m.append(OP_BITS_TO_FLOAT, stack, 0, float_width(ty)));
-                stack = wrapping_add(stack, 1);
+                stack = stack +% 1;
             }
             continue;
         } else if !windows
             && ty == TY_I128
-            && wrapping_add(next, WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS
+            && (next +% WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS
         {
             next = GP_REGISTER_ARGUMENTS;
-            stack = wrapping_add(stack, stack % WIDE_INTEGER_CELLS);
+            stack = stack +% (stack % WIDE_INTEGER_CELLS);
             values.set_lo(value, stack);
-            values.set_hi(value, wrapping_add(stack, 1));
-            stack = wrapping_add(stack, WIDE_INTEGER_CELLS);
+            values.set_hi(value, stack +% 1);
+            stack = stack +% WIDE_INTEGER_CELLS;
             continue;
         } else if !windows && next >= GP_REGISTER_ARGUMENTS {
             values.set_lo(value, m.normalize(stack, ty));
-            stack = wrapping_add(stack, 1);
+            stack = stack +% 1;
             continue;
         }
         values.set_lo(value, m.normalize(next, ty));
-        next = wrapping_add(next, 1);
+        next = next +% 1;
         if ty == TY_I128 {
             values.set_hi(value, next);
-            next = wrapping_add(next, 1);
+            next = next +% 1;
         }
     }
     true
@@ -1050,7 +1053,7 @@ pub fn stack_location(in f: Func, slot: u32, offset_bits: u64, access: u64) -> (
     let size = w(
         f.slots.try_get(w(slot)).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 }).size
     );
-    let end = wrapping_add(off, access);
+    let end = off +% access;
     if end > U32_MAX || end > size {
         return (ABSENT, 0);
     }
@@ -1069,7 +1072,7 @@ pub fn stack_operand(in f: Func, base: u32, offset_bits: u64, access: u64) -> (u
     }
     let a = sign_extend(offset32(row.offset), 32);
     let b = sign_extend(offset32(offset_bits), 32);
-    let sum = wrapping_add(a, b);
+    let sum = a +% b;
     // An i32 sum that overflows is no operand.
     if sign_extend(sum & LOW_32, 32) != sum {
         return (ABSENT, 0);

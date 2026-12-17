@@ -33,7 +33,7 @@ use self::cover::{Rf, cover_listing, rf_new, rf_push};
 use self::evidence::{evidence, evidence_from, exit_owned_by, sites_new};
 use self::exprs::{Ex, X_HANDLE, nested_name, read_exprs};
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
     EffNode, TyKind, Types, Vars, default_type, display, substitute, vars_new
@@ -137,19 +137,19 @@ fn decode(sink c: Ctx, sink p: Program, sink ex: Ex, inout r: Reader, in b: Slic
     let src_n = fns.len();
     let mut m = Mo {
         c: c2,
-        ex: ex,
+        ex,
         p: Program {
             fns: ChunkSeq::new[FnRow](),
-            blocks: blocks,
-            insts: insts,
-            ops: ops,
-            tags: tags,
-            paths: paths,
-            path_syms: path_syms,
-            pool: pool,
+            blocks,
+            insts,
+            ops,
+            tags,
+            paths,
+            path_syms,
+            pool,
         },
         src: fns,
-        sy: sy,
+        sy,
         by_fn: map_new(src_n),
         wf: map_new(16),
         ga: ChunkSeq::new[u64](),
@@ -173,7 +173,7 @@ fn decode(sink c: Ctx, sink p: Program, sink ex: Ex, inout r: Reader, in b: Slic
         qv: ChunkSeq::new[u32](),
     };
     for fi in 0..m.src.len() {
-        let name = fn_row(in m.src, fi).name;
+        let name = fn_row(in m.src.as_slice(), fi).name;
         m.by_fn.set(name, n32(inc(fi)));
     }
     m.entry = sym(inout r, in b, in m.c);
@@ -212,7 +212,7 @@ fn sym(inout r: Reader, in b: Slice[u8], in c: Ctx) -> u32 {
     u32_at(in c.nmap, r.word(in b))
 }
 
-fn fn_row(in s: ChunkSeq[FnRow], i: u64) -> FnRow {
+fn fn_row(in s: Slice[FnRow], i: u64) -> FnRow {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 0, ta: 0, tn: 0 },
@@ -251,10 +251,10 @@ pub struct SymMap {
 fn map_new(min: u64) -> SymMap {
     let mut cap: u64 = 16;
     loop {
-        if cap >= wrapping_mul(min, 2) {
+        if cap >= (min *% 2) {
             break;
         }
-        cap = wrapping_mul(cap, 2);
+        cap = cap *% 2;
     }
     let mut keys = ChunkSeq::with_capacity[u32](cap);
     let mut vals = ChunkSeq::with_capacity[u32](cap);
@@ -262,11 +262,11 @@ fn map_new(min: u64) -> SymMap {
         keys.push(0);
         vals.push(0);
     }
-    SymMap { keys: keys, vals: vals, mask: wrapping_sub(cap, 1), n: 0 }
+    SymMap { keys, vals, mask: cap -% 1, n: 0 }
 }
 
 fn slot_of(s: u32, mask: u64) -> u64 {
-    (wrapping_mul(w(s), 2654435761) >> 7) & mask
+    ((w(s) *% 2654435761) >> 7) & mask
 }
 
 impl SymMap {
@@ -282,13 +282,13 @@ impl SymMap {
             if x == k {
                 return u32_at(in self.vals, i);
             }
-            i = wrapping_add(i, 1) & self.mask;
+            i = (i +% 1) & self.mask;
         }
     }
 
     // Sets `s` to `v` (a later value replaces an earlier one).
     fn set(inout self, s: u32, v: u32) {
-        if wrapping_mul(inc(self.n), 2) > inc(self.mask) {
+        if (inc(self.n) *% 2) > inc(self.mask) {
             self.grow();
         }
         let k = n32(inc(w(s)));
@@ -305,7 +305,7 @@ impl SymMap {
                 let ok = self.vals.try_set(i, v);
                 return;
             }
-            i = wrapping_add(i, 1) & self.mask;
+            i = (i +% 1) & self.mask;
         }
     }
 
@@ -314,7 +314,7 @@ impl SymMap {
         for i in 0..self.keys.len() {
             let x = u32_at(in self.keys, i);
             if x != 0 {
-                bigger.set(wrapping_sub(x, 1), u32_at(in self.vals, i));
+                bigger.set(x -% 1, u32_at(in self.vals, i));
             }
         }
         let SymMap {
@@ -335,7 +335,7 @@ impl SymMap {
 // `mono::subst`: the type unchanged without arguments, else substituted
 // and defaulted.
 fn subst(inout t: Types, ty: u32, in vars: Vars) -> u32 {
-    if vars.keys.len() == 0 {
+    if vars.keys.is_empty() {
         return ty;
     }
     let s = substitute(inout t, ty, in vars);
@@ -351,7 +351,7 @@ fn subst_effects(inout t: Types, ty: u32, in vars: Vars) -> u32 {
     }
     let row = t.row(node.r2);
     let mut es: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout t.work.ids);
     for i in 0..w(row.n) {
         let e = t.effect_at(add(w(row.a), i));
         let a = n32(args.len());
@@ -360,9 +360,10 @@ fn subst_effects(inout t: Types, ty: u32, in vars: Vars) -> u32 {
             let s = subst(inout t, x, in vars);
             args.push(s);
         }
-        es.push(EffNode { label: e.label, name: e.name, a: a, n: e.n });
+        es.push(EffNode { label: e.label, name: e.name, a, n: e.n });
     }
     let r = t.mk_row(in es, in args, row.tail);
+    return_vector(inout t.work.ids, sink args);
     t.row_type(r)
 }
 
@@ -421,44 +422,52 @@ fn text_less(in names: Names, a: u32, b: u32) -> bool {
 
 // `vars` as pairs sorted by key text (the `BTreeMap` order).
 fn sorted(in names: Names, in vars: Vars, inout keys: ChunkSeq[u32], inout vals: ChunkSeq[u32]) {
+    let start = keys.len();
     for i in 0..vars.keys.len() {
         keys.push(u32_at(in vars.keys, i));
         vals.push(u32_at(in vars.vals, i));
     }
     let n = keys.len();
-    for i in 1..n {
+    for i in inc(start)..n {
         let mut j = i;
         loop {
-            if j == 0 {
+            if j == start {
                 break;
             }
-            let a = u32_at(in keys, wrapping_sub(j, 1));
+            let a = u32_at(in keys, j -% 1);
             let b = u32_at(in keys, j);
             if !text_less(in names, b, a) {
                 break;
             }
-            let va = u32_at(in vals, wrapping_sub(j, 1));
+            let va = u32_at(in vals, j -% 1);
             let vb = u32_at(in vals, j);
-            let ok1 = keys.try_set(wrapping_sub(j, 1), b);
+            let ok1 = keys.try_set(j -% 1, b);
             let ok2 = keys.try_set(j, a);
-            let ok3 = vals.try_set(wrapping_sub(j, 1), vb);
+            let ok3 = vals.try_set(j -% 1, vb);
             let ok4 = vals.try_set(j, va);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
     }
 }
 
 // `instance_name`: the symbol of `base<k=T,...>` for the sorted pairs
 // `keys`/`vals` (`base` itself without pairs).
-fn instance_name(inout c: Ctx, base: u32, in keys: ChunkSeq[u32], in vals: ChunkSeq[u32]) -> u32 {
-    if keys.len() == 0 {
+fn instance_name(
+    inout c.{names, types}: Ctx,
+    base: u32,
+    in keys: ChunkSeq[u32],
+    in vals: ChunkSeq[u32],
+    start: u64,
+    count: u64
+) -> u32 {
+    if count == 0 {
         return base;
     }
     let mut t = ChunkSeq::new[u8]();
     c.names.write(base, inout t);
     t.push(60);
-    for i in 0..keys.len() {
-        if i > 0 {
+    for i in start..add(start, count) {
+        if i > start {
             t.push(44);
         }
         c.names.write(u32_at(in keys, i), inout t);
@@ -487,7 +496,7 @@ fn call_entry(in m: Mo, s0: u64, s1: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, hi) / 2;
+        let mid = (lo +% hi) / 2;
         let a = u64_at(in m.cs, mid);
         let b = u64_at(in m.ce, mid);
         if a < s0 || (a == s0 && b < s1) {
@@ -518,7 +527,7 @@ fn call_vars(
     if fw == 0 {
         return vars_new();
     }
-    let fi = wrapping_sub(fw, 1);
+    let fi = fw -% 1;
     let ga = u64_at(in m.ga, fi);
     let gn = u64_at(in m.gn, fi);
     let mut vars = vars_new();
@@ -580,17 +589,11 @@ fn call_vars(
 
 // ----- the queue ----------------------------------------------------------------
 
-fn enqueue(inout m: Mo, base: u32, in vars: Vars) {
-    let mut keys = ChunkSeq::new[u32]();
-    let mut vals = ChunkSeq::new[u32]();
-    sorted(in m.c.names, in vars, inout keys, inout vals);
+fn enqueue(inout m.{qa, qb, qk, qn, qv, c.names}: Mo, base: u32, in vars: Vars) {
     m.qb.push(base);
     m.qa.push(m.qk.len());
-    m.qn.push(keys.len());
-    for i in 0..keys.len() {
-        m.qk.push(u32_at(in keys, i));
-        m.qv.push(u32_at(in vals, i));
-    }
+    m.qn.push(vars.keys.len());
+    sorted(in m.c.names, in vars, inout m.qk, inout m.qv);
 }
 
 // ----- instantiation ------------------------------------------------------------
@@ -632,15 +635,15 @@ fn header_info(in m: Mo, ha: u64, inout bound: ChunkSeq[u32]) -> u64 {
     let eff = inc(at);
     at = add(at, 2);
     let nb = m.op(at);
-    at = add(at, add(1, wrapping_mul(nb, 2)));
+    at = add(at, add(1, nb *% 2));
     let nc = m.op(at);
     at = add(at, add(1, nc));
     let nv = m.op(at);
-    at = add(at, add(1, wrapping_mul(nv, 2)));
+    at = add(at, add(1, nv *% 2));
     let nl = m.op(at);
     at = inc(at);
     for i in 0..nl {
-        bound.push(n32(m.op(add(at, wrapping_mul(i, 2)))));
+        bound.push(n32(m.op(add(at, i *% 2))));
     }
     eff
 }
@@ -662,7 +665,7 @@ fn instruction(
     in vars: Vars,
     in bound: ChunkSeq[u32]
 ) -> InstRow eff [Fail[VErr]] {
-    let generic = vars.keys.len() != 0;
+    let generic = !vars.keys.is_empty();
     let mut row = i;
     if generic {
         row.ty = subst(inout m.c.types, i.ty, in vars);
@@ -692,7 +695,7 @@ fn instruction(
         let fw = m.world_fn(root);
         if m.p.path(path).n == 0
             && fw != 0
-            && u64_at(in m.gn, wrapping_sub(fw, 1)) == 0
+            && u64_at(in m.gn, fw -% 1) == 0
             && m.program_fn(root) != 0
             && !is_bound(in bound, root)
         {
@@ -705,7 +708,7 @@ fn instruction(
     }
     let callee = n32(m.op(i.a));
     let n = m.op(inc(i.a));
-    let tn = add(add(i.a, 2), wrapping_mul(n, 4));
+    let tn = add(add(i.a, 2), n *% 4);
     let nt = m.op(tn);
     let cap = m.op(add(inc(tn), nt));
     let skip = cap != 0
@@ -719,18 +722,17 @@ fn instruction(
         }
         return row;
     }
-    let mut explicit = ChunkSeq::new[u32]();
+    let mut explicit = take_vector[u32](inout m.c.types.work.ids);
     for k in 0..nt {
         let t = n32(m.op(add(inc(tn), k)));
         let s = subst(inout m.c.types, t, in vars);
         explicit.push(s);
     }
     let cv = call_vars(inout m, name, callee, i.s0, i.s1, in explicit, in vars);
+    return_vector(inout m.c.types.work.ids, sink explicit);
+    let start = m.qk.len();
     enqueue(inout m, callee, in cv);
-    let mut keys = ChunkSeq::new[u32]();
-    let mut vals = ChunkSeq::new[u32]();
-    sorted(in m.c.names, in cv, inout keys, inout vals);
-    let renamed = instance_name(inout m.c, callee, in keys, in vals);
+    let renamed = instance_name(inout m.c, callee, in m.qk, in m.qv, start, cv.keys.len());
     let a = m.p.ops.len();
     m.p.put(w(renamed), Tag::Name);
     for k in inc(i.a)..tn {
@@ -739,15 +741,15 @@ fn instruction(
     m.p.put(0, Tag::Raw);
     m.p.put(cap, Tag::OptName);
     row.a = a;
-    row.n = wrapping_sub(m.p.ops.len(), a);
+    row.n = m.p.ops.len() -% a;
     row
 }
 
 // The instance `name` of the input function `f` at the sorted pairs
 // `qa..qa+qn` of the queue.
 fn instantiate(inout m: Mo, f: FnRow, name: u32, in vars: Vars) eff [Fail[VErr]] {
-    let generic = vars.keys.len() != 0;
-    let mut bound = ChunkSeq::new[u32]();
+    let generic = !vars.keys.is_empty();
+    let mut bound = take_vector[u32](inout m.c.types.work.ids);
     let eff = header_info(in m, f.ha, inout bound);
     let ha = if generic {
         copy_words(inout m, f.ha, f.hn, eff, in vars)
@@ -769,14 +771,15 @@ fn instantiate(inout m: Mo, f: FnRow, name: u32, in vars: Vars) eff [Fail[VErr]]
         m.p.blocks.push(BlockRow {
             ha: blk.ha,
             hn: blk.hn,
-            i0: i0,
+            i0,
             ic: blk.ic,
             term: blk.term,
             ta: blk.ta,
             tn: blk.tn
         });
     }
-    m.p.fns.push(FnRow { name: name, ha: ha, hn: f.hn, b0: b0, bc: f.bc, ta: f.ta, tn: f.tn });
+    return_vector(inout m.c.types.work.ids, sink bound);
+    m.p.fns.push(FnRow { name, ha, hn: f.hn, b0, bc: f.bc, ta: f.ta, tn: f.tn });
 }
 
 // `monomorphize`: every instance the entry reaches, breadth first.
@@ -805,13 +808,7 @@ fn mono_queue(inout m: Mo) eff [Fail[VErr]] {
         let qa = u64_at(in m.qa, head);
         let qn = u64_at(in m.qn, head);
         head = inc(head);
-        let mut keys = ChunkSeq::new[u32]();
-        let mut vals = ChunkSeq::new[u32]();
-        for i in 0..qn {
-            keys.push(u32_at(in m.qk, add(qa, i)));
-            vals.push(u32_at(in m.qv, add(qa, i)));
-        }
-        let name = instance_name(inout m.c, base, in keys, in vals);
+        let name = instance_name(inout m.c, base, in m.qk, in m.qv, qa, qn);
         if m.seen.get(name) != 0 {
             continue;
         }
@@ -827,8 +824,8 @@ fn mono_queue(inout m: Mo) eff [Fail[VErr]] {
         if fi == 0 {
             continue;
         }
-        let f = fn_row(in m.src, wrapping_sub(fi, 1));
-        let vars = vars_of(in keys, in vals, 0, qn);
+        let f = fn_row(in m.src.as_slice(), fi -% 1);
+        let vars = vars_of(in m.qk, in m.qv, qa, qn);
         instantiate(inout m, f, name, in vars);
     }
 }
@@ -869,11 +866,11 @@ fn sort_fns(in names: Names, inout fns: ChunkSeq[FnRow]) {
     let n = fns.len();
     let mut a = ChunkSeq::with_capacity[FnRow](n);
     for i in 0..n {
-        a.push(fn_row(in fns, i));
+        a.push(fn_row(in fns.as_slice(), i));
     }
     let mut tmp = ChunkSeq::with_capacity[FnRow](n);
     for i in 0..n {
-        tmp.push(fn_row(in fns, i));
+        tmp.push(fn_row(in fns.as_slice(), i));
     }
     let mut width: u64 = 1;
     loop {
@@ -885,8 +882,8 @@ fn sort_fns(in names: Names, inout fns: ChunkSeq[FnRow]) {
             if lo >= n {
                 break;
             }
-            let mid = min_u64(wrapping_add(lo, width), n);
-            let hi = min_u64(wrapping_add(lo, wrapping_mul(width, 2)), n);
+            let mid = min_u64(lo +% width, n);
+            let hi = min_u64(lo +% (width *% 2), n);
             let mut i = lo;
             let mut j = mid;
             let mut k = lo;
@@ -899,13 +896,17 @@ fn sort_fns(in names: Names, inout fns: ChunkSeq[FnRow]) {
                 } else if j >= hi {
                     true
                 } else {
-                    !text_less(in names, fn_row(in a, j).name, fn_row(in a, i).name)
+                    !text_less(
+                        in names,
+                        fn_row(in a.as_slice(), j).name,
+                        fn_row(in a.as_slice(), i).name
+                    )
                 };
                 if take_left {
-                    let ok = tmp.try_set(k, fn_row(in a, i));
+                    let ok = tmp.try_set(k, fn_row(in a.as_slice(), i));
                     i = inc(i);
                 } else {
-                    let ok = tmp.try_set(k, fn_row(in a, j));
+                    let ok = tmp.try_set(k, fn_row(in a.as_slice(), j));
                     j = inc(j);
                 }
                 k = inc(k);
@@ -913,12 +914,12 @@ fn sort_fns(in names: Names, inout fns: ChunkSeq[FnRow]) {
             lo = hi;
         }
         for x in 0..n {
-            let ok = a.try_set(x, fn_row(in tmp, x));
+            let ok = a.try_set(x, fn_row(in tmp.as_slice(), x));
         }
-        width = wrapping_mul(width, 2);
+        width = width *% 2;
     }
     for x in 0..n {
-        let ok = fns.try_set(x, fn_row(in a, x));
+        let ok = fns.try_set(x, fn_row(in a.as_slice(), x));
     }
 }
 
@@ -932,7 +933,7 @@ fn min_u64(a: u64, b: u64) -> u64 {
 pub fn front_input(in b: Slice[u8]) -> ChunkSeq[u8] {
     let mut lo = lowered_new();
     let e = front_rows(in b, inout lo);
-    if e.len() != 0 {
+    if !e.is_empty() {
         return e;
     }
     let mut r#out = ChunkSeq::new[u8]();
@@ -967,7 +968,7 @@ pub fn front_rows(in b: Slice[u8], inout lo: Lowered) -> ChunkSeq[u8] {
     // word, after the entry string and the two limits
     let pos = r.pos;
     let len = r.word(in b);
-    for i in 0..wrapping_add(len, 7) / 8 {
+    for i in 0..(len +% 7) / 8 {
         let x = r.word(in b);
     }
     let x1 = r.word(in b);
@@ -1087,7 +1088,7 @@ pub fn coverage_input(in b: Slice[u8]) -> ChunkSeq[u8] {
     // whether the region prelude is active: the lowering extras' fourth
     // word, after the entry string and the two limits
     let len = r.word(in b);
-    for i in 0..wrapping_add(len, 7) / 8 {
+    for i in 0..(len +% 7) / 8 {
         let x = r.word(in b);
     }
     let x1 = r.word(in b);

@@ -2,7 +2,9 @@
 // (`world.adts`, a BTreeMap by name in Rust, kept here in the same name
 // order), `World::constructor`, `World::field` and `World::mode`.
 
-use self::util::{add, copy_seq, inc, fold, inc32, n32, u32_at, u64_at, u8_at, w};
+use self::util::{
+    add, copy_seq, inc, fold, inc32, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w
+};
 use self::names::{Names};
 use self::types::{EffNode, Types, Vars, substitute, vars_new, TyKind, TyMode, MAX_MONO_INSTANCES};
 
@@ -50,8 +52,8 @@ pub copy struct Field {
 }
 
 use self::names::{
-    REGION_BOX_NAME, REGION_REF_NAME, REGION_SLICE_NAME, SLOT_ARENA_NAME, NODE_ID_NAME,
-    WATERMARK_NAME, NONZERO_U64_NAME
+    REGION_BOX_NAME, REGION_REF_NAME, REGION_SEQ_NAME, REGION_SLICE_NAME, SLOT_ARENA_NAME,
+    NODE_ID_NAME, WATERMARK_NAME, NONZERO_U64_NAME
 };
 
 // Symbols the rules compare against, interned once.
@@ -61,6 +63,7 @@ pub copy struct Known {
     dyn_: u32,
     region_box: u32,
     region_ref: u32,
+    region_seq: u32,
     region_slice: u32,
     slot_arena: u32,
     node_id: u32,
@@ -103,6 +106,7 @@ pub fn known_new(inout names: Names) -> Known {
         dyn_: names.intern(in "dyn".as_bytes()),
         region_box: names.intern(in REGION_BOX_NAME.as_bytes()),
         region_ref: names.intern(in REGION_REF_NAME.as_bytes()),
+        region_seq: names.intern(in REGION_SEQ_NAME.as_bytes()),
         region_slice: names.intern(in REGION_SLICE_NAME.as_bytes()),
         slot_arena: names.intern(in SLOT_ARENA_NAME.as_bytes()),
         node_id: names.intern(in NODE_ID_NAME.as_bytes()),
@@ -149,7 +153,7 @@ impl Known {
     }
 
     pub fn region_storage(self, sym: u32) -> bool {
-        self.region_pointer(sym) || self.region_collection(sym)
+        self.region_pointer(sym) || self.region_collection(sym) || sym == self.region_seq
     }
 
     pub fn region_handle(self, sym: u32) -> bool {
@@ -269,7 +273,7 @@ pub fn has_linear_region_payload(
         && region_label(in types, world.k, types.arg(ty, 0)) == cap
     {
         let payload = types.arg(ty, 1);
-        if mode_of(inout types, in names, in world, payload, in bounds) == TyMode::Linear {
+        if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
             return true;
         }
     }
@@ -311,37 +315,46 @@ pub fn normalize_regions(inout types: Types, known: Known, ty: u32, in labels: V
     if node.kind != TyKind::Fn && node.n == 0 {
         return ty;
     }
-    let mut args = ChunkSeq::with_capacity[u32](w(node.n));
+    let mut args = take_vector[u32](inout types.work.ids);
+    args.reserve(w(node.n));
     for i in 0..w(node.n) {
         let arg = types.arg(ty, i);
         args.push(normalize_regions(inout types, known, arg, in labels));
     }
     if node.kind == TyKind::Tuple {
-        return types.tuple(in args);
+        let id = types.tuple(in args);
+        return_vector[u32](inout types.work.ids, sink args);
+        return id;
     }
     if node.kind == TyKind::Fn {
-        let mut passes = ChunkSeq::with_capacity[u8](w(node.n));
+        let mut passes = take_vector[u8](inout types.work.bytes);
+        passes.reserve(w(node.n));
         for i in 0..w(node.n) {
             passes.push(types.param_pass(ty, i));
         }
         let result = normalize_regions(inout types, known, node.r, in labels);
         let row = normalize_region_effects(inout types, known, node.r2, in labels);
-        return types
+        let id = types
             .mk_with(TyKind::Fn, node.mode, node.name, in args, in passes, result, row, node.lit);
+        return_vector[u8](inout types.work.bytes, sink passes);
+        return_vector[u32](inout types.work.ids, sink args);
+        return id;
     }
     let tiled = node.name == known.tiled_seq && node.n == 2;
     if tiled || known.region_handle(node.name) {
         let slot: u64 = if tiled { 1 } else { 0 };
         let source = region_source_name(in types, u32_at(in args, slot));
         if source != 0 {
-            let cap = labels.get(wrapping_sub(source, 1));
+            let cap = labels.get(source -% 1);
             if cap != NONE32 {
                 let row = region_row(inout types, known, cap);
                 args.try_set(slot, row);
             }
         }
     }
-    types.named(node.name, in args)
+    let id = types.named(node.name, in args);
+    return_vector[u32](inout types.work.ids, sink args);
+    id
 }
 
 fn normalize_region_effects(inout types: Types, known: Known, id: u32, in labels: Vars) -> u32 {
@@ -350,7 +363,7 @@ fn normalize_region_effects(inout types: Types, known: Known, id: u32, in labels
         return id;
     }
     let mut effects = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout types.work.ids);
     for i in 0..w(row.n) {
         let eff = types.effect_at(add(w(row.a), i));
         let start = n32(args.len());
@@ -358,9 +371,20 @@ fn normalize_region_effects(inout types: Types, known: Known, id: u32, in labels
             let arg = u32_at(in types.items, add(w(eff.a), j));
             args.push(normalize_regions(inout types, known, arg, in labels));
         }
-        effects.push(EffNode { label: eff.label, name: eff.name, a: start, n: eff.n });
+        // A latent Region effect on a callback names the same capability
+        // as a region handle in one of its arguments or results.
+        let mut label = eff.label;
+        if eff.name == known.region && label != 0 {
+            let cap = labels.get(label -% 1);
+            if cap != NONE32 {
+                label = cap +% 1;
+            }
+        }
+        effects.push(EffNode { label, name: eff.name, a: start, n: eff.n });
     }
-    types.mk_row(in effects, in args, row.tail)
+    let normalized = types.mk_row(in effects, in args, row.tail);
+    return_vector[u32](inout types.work.ids, sink args);
+    normalized
 }
 
 // A row of a span-keyed table (`world.types`, `partial_ops`,
@@ -448,7 +472,7 @@ pub fn world_new(k: Known) -> World {
         fields: ChunkSeq::new[Field](),
         by_name: ChunkSeq::new[u32](),
         box_active: false,
-        k: k,
+        k,
         effects: ChunkSeq::new[EffectRow](),
         effect_by_name: ChunkSeq::new[u32](),
         expr_types: ChunkSeq::new[SpanRow](),
@@ -524,6 +548,70 @@ pub fn span_row(in rows: ChunkSeq[SpanRow], i: u64) -> SpanRow {
     }
 }
 
+fn span_lt(in a: SpanRow, in b: SpanRow) -> bool {
+    a.start < b.start || (a.start == b.start && a.end < b.end)
+}
+
+fn span_swap(inout s: Slice[SpanRow], i: u64, j: u64) eff [Fail[RuntimeError]] {
+    let a = s[i];
+    let b = s[j];
+    let _ok1 = s.try_set(i, b);
+    let _ok2 = s.try_set(j, a);
+}
+
+fn span_sift(inout s: Slice[SpanRow], start: u64, end: u64) eff [Fail[RuntimeError]] {
+    let mut root = start;
+    loop {
+        let left = (root *% 2) +% 1;
+        if left >= end {
+            break;
+        }
+        let mut child = left;
+        let right = left +% 1;
+        if right < end && span_lt(in s[left], in s[right]) {
+            child = right;
+        }
+        if !span_lt(in s[root], in s[child]) {
+            break;
+        }
+        span_swap(inout s, root, child);
+        root = child;
+    }
+}
+
+fn sort_spans_slice(inout s: Slice[SpanRow]) eff [Fail[RuntimeError]] {
+    let n = s.len();
+    if n <= 1 {
+        return;
+    }
+    let mut start = n / 2;
+    loop {
+        if start == 0 {
+            break;
+        }
+        start = start -% 1;
+        span_sift(inout s, start, n);
+    }
+    let mut end = n;
+    loop {
+        if end <= 1 {
+            break;
+        }
+        end = end -% 1;
+        span_swap(inout s, 0, end);
+        span_sift(inout s, 0, end);
+    }
+}
+
+pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
+    handle Fail[RuntimeError] in {
+        sort_spans_slice(inout spans.as_slice_mut());
+    } with {
+        return _v => {},
+        raise(_e, _k) => {},
+    };
+}
+
 // The index of the row of span (start, end) in sorted `rows`, or the row
 // count when there is none.
 pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
@@ -533,7 +621,7 @@ pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         let row = span_row(in rows, mid);
         if row.start < start || (row.start == start && row.end < end) {
             lo = inc(mid);
@@ -551,7 +639,7 @@ pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
 
 const NO_ADT: u32 = NONE32;
 
-fn copy_span_rows(in rows: ChunkSeq[SpanRow]) -> ChunkSeq[SpanRow] {
+fn copy_span_rows(in rows: Slice[SpanRow]) -> ChunkSeq[SpanRow] {
     let n = rows.len();
     if n == 0 {
         return ChunkSeq::new[SpanRow]();
@@ -674,6 +762,7 @@ impl World {
             dyn_: self.k.dyn_,
             region_box: self.k.region_box,
             region_ref: self.k.region_ref,
+            region_seq: self.k.region_seq,
             region_slice: self.k.region_slice,
             slot_arena: self.k.slot_arena,
             node_id: self.k.node_id,
@@ -709,16 +798,16 @@ impl World {
             nonzero_u64: self.k.nonzero_u64,
         };
         World {
-            adts: adts,
-            generics: generics,
-            variants: variants,
-            fields: fields,
+            adts,
+            generics,
+            variants,
+            fields,
             by_name: copy_seq[u32](in self.by_name),
             box_active: self.box_active,
             k: known,
-            effects: effects,
+            effects,
             effect_by_name: copy_seq[u32](in self.effect_by_name),
-            expr_types: copy_span_rows(in self.expr_types),
+            expr_types: copy_span_rows(in self.expr_types.as_slice()),
             source_bases: copy_seq[u64](in self.source_bases),
             worker_functions: copy_seq[u32](in self.worker_functions),
             native_utf8_constructor: self.native_utf8_constructor,
@@ -726,8 +815,8 @@ impl World {
             atomic_type: self.atomic_type,
             atomic_targets: copy_seq[AtomicTarget](in self.atomic_targets),
             borrowed_text_targets: copy_seq[BorrowedTextTarget](in self.borrowed_text_targets),
-            partial_ops: copy_span_rows(in self.partial_ops),
-            overflow_ops: copy_span_rows(in self.overflow_ops),
+            partial_ops: copy_span_rows(in self.partial_ops.as_slice()),
+            overflow_ops: copy_span_rows(in self.overflow_ops.as_slice()),
             ctor_keys: copy_seq[u32](in self.ctor_keys),
             ctor_firsts: copy_seq[u32](in self.ctor_firsts),
             ctor_adts: self.ctor_adts,
@@ -776,14 +865,10 @@ impl World {
     // `world.adts.get(name)`.
     pub fn lookup(in self, name: u32) -> u32 {
         let entry = u32_at(in self.by_name, w(name));
-        if entry == 0 {
-            NO_ADT
-        } else {
-            wrapping_sub(entry, 1)
-        }
+        if entry == 0 { NO_ADT } else { entry -% 1 }
     }
 
-    pub fn index(inout self, name: u32, adt: u32) {
+    pub fn index(inout self.{by_name}, name: u32, adt: u32) {
         set_by_symbol(inout self.by_name, name, inc32(adt));
     }
 
@@ -804,12 +889,12 @@ impl World {
         }
         let mut slots = CTOR_MIN_SLOTS;
         loop {
-            if slots >= wrapping_mul(variant_count, CTOR_SLOTS_PER_VARIANT) {
+            if slots >= (variant_count *% CTOR_SLOTS_PER_VARIANT) {
                 break;
             }
-            slots = wrapping_mul(slots, 2);
+            slots = slots *% 2;
         }
-        let mask = wrapping_sub(slots, 1);
+        let mask = slots -% 1;
         let mut keys: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](slots);
         keys.resize(slots, 0);
         let mut firsts: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](slots);
@@ -843,7 +928,7 @@ impl World {
     // for none), through the index.
     fn first_adt_with_variant(in self, short: u32) -> u32 {
         let key = inc32(short);
-        let mask = wrapping_sub(self.ctor_keys.len(), 1);
+        let mask = self.ctor_keys.len() -% 1;
         let mut probe = ctor_hash(key) & mask;
         loop {
             let held = u32_at(in self.ctor_keys, probe);
@@ -860,11 +945,7 @@ impl World {
     // `world.effects.get(name)`, as an effect index, or NONE32.
     pub fn effect_index(in self, name: u32) -> u32 {
         let entry = u32_at(in self.effect_by_name, w(name));
-        if entry == 0 {
-            NONE32
-        } else {
-            wrapping_sub(entry, 1)
-        }
+        if entry == 0 { NONE32 } else { entry -% 1 }
     }
 
     pub fn effect_row(in self, i: u32) -> EffectRow {
@@ -878,13 +959,13 @@ impl World {
     // a file boundary, so the flat projection remains reversible. Generated
     // instances already have a high-word namespace past all module slots.
     pub fn expr_key(in self, start: u64, end: u64) -> (u64, u64) {
-        if self.source_bases.len() == 0 || start > SOURCE_OFFSET_MASK || end > SOURCE_OFFSET_MASK {
+        if self.source_bases.is_empty() || start > SOURCE_OFFSET_MASK || end > SOURCE_OFFSET_MASK {
             return (start, end);
         }
         let mut lo: u64 = 0;
         let mut hi = self.source_bases.len();
-        while wrapping_add(lo, 1) < hi {
-            let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        while(lo +% 1) < hi {
+            let mid = lo +% ((hi -% lo) / 2);
             if u64_at(in self.source_bases, mid) <= start {
                 lo = mid;
             } else {
@@ -892,10 +973,7 @@ impl World {
             }
         }
         let base = u64_at(in self.source_bases, lo);
-        (
-            wrapping_shl_u64(lo, SOURCE_OFFSET_BITS) | wrapping_sub(start, base),
-            wrapping_sub(end, base)
-        )
+        (wrapping_shl_u64(lo, SOURCE_OFFSET_BITS) | (start -% base), end -% base)
     }
 
     pub fn expr_type_index(in self, start: u64, end: u64) -> u64 {
@@ -909,8 +987,8 @@ impl World {
         let slot = row.start >> SOURCE_OFFSET_BITS;
         match self.source_bases.try_get(slot) {
             Option::Some(base) => SpanRow {
-                start: wrapping_add(base, row.start & SOURCE_OFFSET_MASK),
-                end: wrapping_add(base, row.end),
+                start: base +% (row.start & SOURCE_OFFSET_MASK),
+                end: base +% row.end,
                 ty: row.ty
             },
             Option::None => row,
@@ -1014,6 +1092,42 @@ pub fn vector_lanes(bits: u64, width: u64) -> u64 {
 // names in compact IR so an emitter cannot confuse the slot with a Vec.
 pub const SCALABLE_SLOT_BITS: u32 = 2048;
 pub const BITS_PER_BYTE: u32 = 8;
+pub const MAX_REGION_ALIGNMENT: u64 = 64;
+const REGION_HALF_BYTES: u64 = 2;
+const REGION_SINGLE_BYTES: u64 = 4;
+const REGION_WIDE_BYTES: u64 = 16;
+
+// Guest byte accounting is independent of the interpreter's Val slots
+// and Wasm's physical cells. Inline products use the ordinary value layout.
+pub fn region_sequence_layout(
+    in types: Types,
+    in names: Names,
+    known: Known,
+    element: u32,
+    layout_bytes: u64
+) -> (u64, u64) {
+    let name = types.name(element);
+    let word = w(WORD_BITS / BITS_PER_BYTE);
+    let bytes = if element == types.unit || name == known.unit {
+        0
+    } else if name == known.u8_ || name == known.i8_ || name == known.bool_ {
+        1
+    } else if name == known.u16_ || name == known.i16_ {
+        REGION_HALF_BYTES
+    } else if name == known.u32_ || name == known.i32_ || name == known.f32_ {
+        REGION_SINGLE_BYTES
+    } else if known.is_wide(name) {
+        REGION_WIDE_BYTES
+    } else {
+        let words = vector_words(in types, in names, known, element);
+        if words == 0 {
+            return (layout_bytes, word);
+        }
+        w(words) *% word
+    };
+    (bytes, bytes)
+}
+
 const SCALABLE_MASK_BITS: u32 = SCALABLE_SLOT_BITS / BITS_PER_BYTE;
 const SCALABLE_VECTOR_WORDS: u32 = SCALABLE_SLOT_BITS / WORD_BITS;
 const SCALABLE_MASK_WORDS: u32 = SCALABLE_MASK_BITS / WORD_BITS;
@@ -1096,7 +1210,7 @@ pub fn vector_words(in types: Types, in names: Names, known: Known, ty: u32) -> 
         if digit < 48 || digit > 57 {
             return 0;
         }
-        lanes = wrapping_add(wrapping_mul(lanes, 10), widen_u64(wrapping_sub(digit, 48)));
+        lanes = (lanes *% 10) +% widen_u64(digit -% 48);
         if lanes > 65535 {
             return 0;
         }
@@ -1105,7 +1219,7 @@ pub fn vector_words(in types: Types, in names: Names, known: Known, ty: u32) -> 
     if elem_node.kind != TyKind::Named || elem_node.n != 0 {
         return 0;
     }
-    let bits = wrapping_mul(w(known.elem_bits(elem_node.name)), lanes);
+    let bits = w(known.elem_bits(elem_node.name)) *% lanes;
     if bits == 128 || bits == 256 || bits == 512 {
         n32(bits / 64)
     } else {
@@ -1127,7 +1241,7 @@ pub fn constructor(in world: World, qual: u32, short: u32) -> u64 {
             for j in 0..w(adt.vn) {
                 let variant = world.variant(add(w(adt.va), j));
                 if variant.name == short {
-                    return wrapping_add(wrapping_mul(i, 4294967296), add(w(adt.va), j));
+                    return (i *% 4294967296) +% add(w(adt.va), j);
                 }
             }
         }
@@ -1136,7 +1250,7 @@ pub fn constructor(in world: World, qual: u32, short: u32) -> u64 {
 }
 
 fn ctor_hash(key: u32) -> u64 {
-    wrapping_mul(w(key), CTOR_HASH_MULTIPLIER) >> CTOR_HASH_SHIFT
+    (w(key) *% CTOR_HASH_MULTIPLIER) >> CTOR_HASH_SHIFT
 }
 
 // `constructor` through the index: the ADT is the one named `qual` (names
@@ -1158,7 +1272,7 @@ fn constructor_indexed(in world: World, qual: u32, short: u32) -> u64 {
     for j in 0..w(adt.vn) {
         let variant = world.variant(add(w(adt.va), j));
         if variant.name == short {
-            return wrapping_add(wrapping_mul(w(i), 4294967296), add(w(adt.va), j));
+            return (w(i) *% 4294967296) +% add(w(adt.va), j);
         }
     }
     18446744073709551615
@@ -1189,6 +1303,8 @@ pub fn bounds_clone(in b: Bounds) -> Bounds {
     Bounds { keys: copy_seq[u32](in b.keys), modes: copy_seq[u8](in b.modes) }
 }
 
+const UNBOUND_MODE: u8 = 255;
+
 impl Bounds {
     pub fn get(in self, key: u32) -> u8 {
         for i in 0..self.keys.len() {
@@ -1196,7 +1312,7 @@ impl Bounds {
                 return u8_at(in self.modes, i);
             }
         }
-        255
+        UNBOUND_MODE
     }
 
     pub fn set(inout self, key: u32, mode: u8) {
@@ -1217,13 +1333,55 @@ fn join(a: u8, b: u8) -> u8 {
 
 // `World::mode`.
 pub fn mode_of(
-    inout types: Types,
+    in types: Types,
     in names: Names,
     in world: World,
     ty: u32,
     in bounds: Bounds
 ) -> u8 {
     read_mode(in types, in names, in world, ty, in bounds)
+}
+
+// A single traversal stack owns the bindings for all active ADTs. A frame
+// becomes visible only after every argument was resolved in its parent.
+copy struct ModeFrame {
+    name: u32,
+    key: u64,
+    first: u64,
+    end: u64
+}
+
+copy struct ModeBinding {
+    name: u32,
+    mode: u8
+}
+
+struct ModeWalk {
+    frames: ChunkSeq[ModeFrame],
+    bindings: ChunkSeq[ModeBinding]
+}
+
+const MODE_HASH_SEED: u64 = 14695981039346656037;
+
+impl ModeWalk {
+    fn bound(in self, in root: Bounds, name: u32) -> u8 {
+        if self.frames.is_empty() {
+            return root.get(name);
+        }
+        if let Option::Some(frame) = self.frames.try_get(self.frames.len() -% 1) {
+            // Bounds::set keeps the last value for a repeated name.
+            let mut i = frame.end;
+            while i > frame.first {
+                i = i -% 1;
+                if let Option::Some(binding) = self.bindings.try_get(i) {
+                    if binding.name == name {
+                        return binding.mode;
+                    }
+                }
+            }
+        }
+        UNBOUND_MODE
+    }
 }
 
 pub fn read_mode(
@@ -1233,9 +1391,11 @@ pub fn read_mode(
     ty: u32,
     in bounds: Bounds
 ) -> u8 {
-    let mut seen_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut seen_modes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    mode_visit(in types, in names, in world, ty, in bounds, inout seen_names, inout seen_modes)
+    let mut walk = ModeWalk {
+        frames: ChunkSeq::new[ModeFrame](),
+        bindings: ChunkSeq::new[ModeBinding]()
+    };
+    mode_visit(in types, in names, in world, ty, in bounds, inout walk)
 }
 
 fn mode_visit(
@@ -1244,13 +1404,15 @@ fn mode_visit(
     in world: World,
     ty: u32,
     in bounds: Bounds,
-    inout seen_names: ChunkSeq[u32],
-    inout seen_modes: ChunkSeq[u64]
+    inout walk: ModeWalk
 ) -> u8 {
     let node = types.node(ty);
     let known = world.k;
     if node.kind == TyKind::Infer || node.kind == TyKind::Lit || node.kind == TyKind::Row {
         return TyMode::Copy;
+    }
+    if node.name == known.region_seq {
+        return TyMode::Affine;
     }
     if node.kind == TyKind::Tuple {
         let mut mode = TyMode::Copy;
@@ -1261,8 +1423,7 @@ fn mode_visit(
                 in world,
                 u32_at(in types.items, add(w(node.a), i)),
                 in bounds,
-                inout seen_names,
-                inout seen_modes
+                inout walk
             );
             mode = join(mode, part_mode);
         }
@@ -1271,8 +1432,8 @@ fn mode_visit(
     if node.kind == TyKind::Fn {
         return node.mode;
     }
-    let bound_mode = bounds.get(node.name);
-    if bound_mode != 255 {
+    let bound_mode = walk.bound(in bounds, node.name);
+    if bound_mode != UNBOUND_MODE {
         return bound_mode;
     }
     if vector_words(in types, in names, known, ty) != 0 {
@@ -1288,15 +1449,7 @@ fn mode_visit(
         if node.n < REGION_STORAGE_ARITY {
             return TyMode::Linear;
         }
-        return mode_visit(
-            in types,
-            in names,
-            in world,
-            types.arg(ty, 1),
-            in bounds,
-            inout seen_names,
-            inout seen_modes
-        );
+        return mode_visit(in types, in names, in world, types.arg(ty, 1), in bounds, inout walk);
     }
     if node.name == known.chunk_seq || node.name == known.slice || node.name == known.tiled_seq {
         if node.n == 0 {
@@ -1308,8 +1461,7 @@ fn mode_visit(
             in world,
             types.arg(ty, 0),
             in bounds,
-            inout seen_names,
-            inout seen_modes
+            inout walk
         );
         return join(part_mode, TyMode::Affine);
     }
@@ -1318,9 +1470,9 @@ fn mode_visit(
         return TyMode::Linear;
     }
     let adt = world.adt(adt_index);
-    let mut arg_modes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let first = walk.bindings.len();
     // The `seen` key `"{n}:{argument_modes:?}"`: the name and the modes.
-    let mut key: u64 = fold(14695981039346656037, w(node.n));
+    let mut key = fold(MODE_HASH_SEED, w(node.n));
     for i in 0..w(node.n) {
         let part_mode = mode_visit(
             in types,
@@ -1328,26 +1480,24 @@ fn mode_visit(
             in world,
             u32_at(in types.items, add(w(node.a), i)),
             in bounds,
-            inout seen_names,
-            inout seen_modes
+            inout walk
         );
-        arg_modes.push(part_mode);
+        if i < w(adt.gn) {
+            let name = world.generic(add(w(adt.ga), i)).name;
+            walk.bindings.push(ModeBinding { name, mode: part_mode });
+        }
         key = fold(key, widen_u64(part_mode));
     }
-    for i in 0..seen_names.len() {
-        if u32_at(in seen_names, i) == node.name && u64_at(in seen_modes, i) == key {
-            return adt.mode;
+    for i in 0..walk.frames.len() {
+        if let Option::Some(frame) = walk.frames.try_get(i) {
+            if frame.name == node.name && frame.key == key {
+                walk.bindings.truncate(first);
+                return adt.mode;
+            }
         }
     }
-    seen_names.push(node.name);
-    seen_modes.push(key);
-    let mut component = bounds_new();
-    for i in 0..w(adt.gn) {
-        if i >= arg_modes.len() {
-            break;
-        }
-        component.set(world.generic(add(w(adt.ga), i)).name, u8_at(in arg_modes, i));
-    }
+    let end = walk.bindings.len();
+    walk.frames.push(ModeFrame { name: node.name, key, first, end });
     let mut mode = adt.mode;
     for vi in 0..w(adt.vn) {
         let variant = world.variant(add(w(adt.va), vi));
@@ -1358,20 +1508,18 @@ fn mode_visit(
                 in names,
                 in world,
                 field.ty,
-                in component,
-                inout seen_names,
-                inout seen_modes
+                in bounds,
+                inout walk
             );
             if field.modality == 0 {
                 mode = join(mode, intrinsic);
             } else {
-                mode = join(mode, wrapping_sub(field.modality, 1));
+                mode = join(mode, field.modality -% 1);
             }
         }
     }
-    let last = wrapping_sub(seen_names.len(), 1);
-    seen_names.truncate(last);
-    seen_modes.truncate(last);
+    walk.frames.truncate(walk.frames.len() -% 1);
+    walk.bindings.truncate(first);
     mode
 }
 
@@ -1379,7 +1527,7 @@ fn mode_visit(
 // index, or a `[..]` segment, which `is_segment` marks). Returns NONE32 for None.
 pub fn field_step(
     inout types: Types,
-    inout names: Names,
+    in names: Names,
     in world: World,
     ty: u32,
     name: u32,
@@ -1392,9 +1540,8 @@ pub fn field_step(
             if node.n == 0 {
                 return NONE32;
             }
-            let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            args.push(types.arg(ty, 0));
-            return types.named(known.slice, in args);
+            let element_ty = types.arg(ty, 0);
+            return types.named1(known.slice, element_ty);
         }
         if is_segment && node.n == 0 && (node.name == known.string || node.name == known.str_) {
             return types.named0(known.str_);
@@ -1450,7 +1597,7 @@ pub fn field_step(
             if digit < 48 || digit > 57 {
                 return NONE32;
             }
-            index = wrapping_add(wrapping_mul(index, 10), widen_u64(wrapping_sub(digit, 48)));
+            index = (index *% 10) +% widen_u64(digit -% 48);
         }
         if index >= w(node.n) {
             return NONE32;
@@ -1480,6 +1627,44 @@ pub fn effectful_row(in types: Types, in world: World, row_id: u32) -> bool {
 }
 
 test {
+    fn test_recursive_modes_use_the_current_generic_bindings() -> bool {
+        let mut names = self::names::names_new();
+        let mut types = self::types::types_sized(inout names, 8, 4);
+        let known = known_new(inout names);
+        let mut world = world_new(known);
+        let a = names.intern(in "A".as_bytes());
+        let wrap = names.intern(in "Loop".as_bytes());
+        let variable = types.named0(a);
+        let next = types.named1(wrap, variable);
+        world.generics.push(Generic { name: a, bound: TyMode::Copy, row: false });
+        world.fields.push(Field { name: a, ty: next, modality: 0 });
+        world.fields.push(Field { name: a, ty: variable, modality: 0 });
+        world.variants.push(Variant { name: wrap, fa: 0, fc: 2, named: false });
+        world.adts.push(Adt {
+            name: wrap,
+            mode: TyMode::Copy,
+            ga: 0,
+            gn: 1,
+            va: 0,
+            vn: 1,
+            is_enum: false,
+            tile: 0,
+            span_zero: false
+        });
+        world.index(wrap, 0);
+        let mut bounds = bounds_new();
+        bounds.set(a, TyMode::Linear);
+        let unit = types.unit;
+        let x = types.named1(wrap, unit);
+        let string = types.named0(known.string);
+        let y = types.named1(wrap, string);
+        let combined = types.tuple2(x, y);
+        read_mode(in types, in names, in world, next, in bounds) == TyMode::Linear
+            && read_mode(in types, in names, in world, x, in bounds) == TyMode::Copy
+            && read_mode(in types, in names, in world, y, in bounds) == TyMode::Affine
+            && read_mode(in types, in names, in world, combined, in bounds) == TyMode::Affine
+    }
+
     fn test_copied_rows_survive_source_replacement() -> bool {
         let mut source = ChunkSeq::new[Variant]();
         let empty = copy_seq[Variant](in source);

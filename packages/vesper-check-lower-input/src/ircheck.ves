@@ -16,6 +16,7 @@
 // which the Vesper world does not hold: such a call is counted, and the
 // caller declines the program.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{Ast};
 use @vesper/check-core-typing::exprs::{
     Ck, LENT_BODY_END, LENT_BODY_PARAMS, LENT_BODY_START, LENT_BODY_WORDS, actual_arg
@@ -231,7 +232,7 @@ fn multiple_projections(in ck: Ck) -> bool {
 // transfer a permission through an ambiguous span or a different path.
 fn projected_read(
     in p: Program,
-    in nmap: ChunkSeq[u32],
+    in nmap: Slice[u32],
     start: u64,
     end: u64,
     in proj: Projections,
@@ -253,7 +254,7 @@ fn projected_read(
         for j in 0..count {
             let path = p.op(add(add(inst.a, READ_PROJECTIONS), j));
             let names = declared_path(in proj, parameter, j);
-            if names.len() == 0 || p.path(path).n != names.len() {
+            if names.is_empty() || p.path(path).n != names.len() {
                 return NONE64;
             }
             for k in 0..names.len() {
@@ -312,7 +313,7 @@ pub fn read_modes(inout ck: Ck, in a: Ast, in l: L) -> Option[ReadModes] {
             let arg = ck.ex(actual_arg(in ck, call, i).expr);
             let at = projected_read(
                 in l.program,
-                in l.ctx.nmap,
+                in l.ctx.nmap.as_slice(),
                 arg.start,
                 arg.end,
                 in proj,
@@ -354,8 +355,8 @@ fn lookup(in names: Names, in s: Str) -> u32 {
 fn sym_less(in names: Names, a: u32, b: u32) -> bool {
     let a0 = names.start(a);
     let b0 = names.start(b);
-    let an = wrapping_sub(names.end(a), a0);
-    let bn = wrapping_sub(names.end(b), b0);
+    let an = names.end(a) -% a0;
+    let bn = names.end(b) -% b0;
     let n = if an < bn { an } else { bn };
     for i in 0..n {
         let x = u8_at(in names.text, add(a0, i));
@@ -372,13 +373,20 @@ pub fn sorted_syms(in names: Names, in keys: ChunkSeq[u32]) -> ChunkSeq[u32] {
     let n = keys.len();
     let mut order = ChunkSeq::with_capacity[u32](n);
     order.extend(in keys.as_slice());
+    sort_owned(in names, sink order)
+}
+
+fn sort_owned(in names: Names, sink ids: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut order = ids;
+    let n = order.len();
+    let mut next = ChunkSeq::with_capacity[u32](n);
     let mut width: u64 = 1;
     // Widths double: 64 passes cover any table.
     for pass in 0..MERGE_PASSES {
         if width >= n {
             break;
         }
-        let mut next = ChunkSeq::with_capacity[u32](n);
+        next.clear();
         let mut lo: u64 = 0;
         for chunk in 0..n {
             if lo >= n {
@@ -389,8 +397,8 @@ pub fn sorted_syms(in names: Names, in keys: ChunkSeq[u32]) -> ChunkSeq[u32] {
             } else {
                 n
             };
-            let hi = if add(lo, wrapping_mul(width, 2)) < n {
-                add(lo, wrapping_mul(width, 2))
+            let hi = if add(lo, width *% 2) < n {
+                add(lo, width *% 2)
             } else {
                 n
             };
@@ -409,8 +417,8 @@ pub fn sorted_syms(in names: Names, in keys: ChunkSeq[u32]) -> ChunkSeq[u32] {
             }
             lo = hi;
         }
-        order = next;
-        width = wrapping_mul(width, 2);
+        swap(inout order, inout next);
+        width = width *% 2;
     }
     order
 }
@@ -422,7 +430,7 @@ pub fn name_ranks(in names: Names) -> ChunkSeq[u64] {
     for s in 0..n {
         all.push(n32(s));
     }
-    let order = sorted_syms(in names, in all);
+    let order = sort_owned(in names, sink all);
     let mut rank = ChunkSeq::with_capacity[u64](n);
     rank.resize(n, 0);
     for r in 0..order.len() {
@@ -433,7 +441,7 @@ pub fn name_ranks(in names: Names) -> ChunkSeq[u64] {
 
 // The symbol of bytes `a..b` of symbol `s`'s text.
 fn sub_name(inout names: Names, s: u32, a: u64, b: u64) -> u32 {
-    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_sub(b, a));
+    let mut bytes = ChunkSeq::with_capacity[u8](b -% a);
     let start = names.start(s);
     for i in a..b {
         bytes.push(u8_at(in names.text, add(start, i)));
@@ -444,7 +452,7 @@ fn sub_name(inout names: Names, s: u32, a: u64, b: u64) -> u32 {
 // The positions of `::` in symbol `s`'s text: the first, and how many.
 fn colons(in names: Names, s: u32) -> (u64, u64) {
     let start = names.start(s);
-    let n = wrapping_sub(names.end(s), start);
+    let n = names.end(s) -% start;
     let mut first = NONE64;
     let mut count: u64 = 0;
     let mut i: u64 = 0;
@@ -471,21 +479,25 @@ fn colons(in names: Names, s: u32) -> (u64, u64) {
 // A written place `root.a.b` as its root and path words (`place.split('.')`).
 fn place_words(inout names: Names, s: u32, inout r#out: ChunkSeq[u64]) {
     let start = names.start(s);
-    let n = wrapping_sub(names.end(s), start);
-    let mut parts = ChunkSeq::new[u32]();
+    let n = names.end(s) -% start;
+    let base = r#out.len();
+    r#out.push(0);
+    r#out.push(0);
     let mut from: u64 = 0;
-    for i in 0..n {
-        if u8_at(in names.text, add(start, i)) == DOT {
-            parts.push(sub_name(inout names, s, from, i));
+    let mut count: u64 = 0;
+    for i in 0..inc(n) {
+        if i == n || u8_at(in names.text, add(start, i)) == DOT {
+            let part = w(sub_name(inout names, s, from, i));
+            if from == 0 {
+                let _ = r#out.try_set(base, part);
+            } else {
+                r#out.push(part);
+                count = inc(count);
+            }
             from = inc(i);
         }
     }
-    parts.push(sub_name(inout names, s, from, n));
-    r#out.push(w(u32_at(in parts, 0)));
-    r#out.push(wrapping_sub(parts.len(), 1));
-    for k in 1..parts.len() {
-        r#out.push(w(u32_at(in parts, k)));
-    }
+    let _ = r#out.try_set(inc(base), count);
 }
 
 // Path `p` of the program as `path_words`: its length and names.
@@ -523,9 +535,10 @@ fn pattern_at(inout names: Names, in p: Program, pos: u64, inout r#out: ChunkSeq
         r#out.push(IP_OTHER);
         r#out.push(s0);
         r#out.push(s1);
-        let mut endpoints = ChunkSeq::new[u64]();
-        at = pattern_at(inout names, in p, at, inout endpoints);
-        at = pattern_at(inout names, in p, at, inout endpoints);
+        let mark = r#out.len();
+        at = pattern_at(inout names, in p, at, inout r#out);
+        at = pattern_at(inout names, in p, at, inout r#out);
+        r#out.truncate(mark);
     } else if kind == widen_u64(Pat::Tuple) {
         let n = p.op(at);
         at = inc(at);
@@ -548,7 +561,7 @@ fn pattern_at(inout names: Names, in p: Program, pos: u64, inout r#out: ChunkSeq
             r#out.push(0);
             r#out.push(0);
         } else if count == 1 {
-            let size = wrapping_sub(names.end(name), names.start(name));
+            let size = names.end(name) -% names.start(name);
             let qual = sub_name(inout names, name, 0, first);
             let short = sub_name(inout names, name, add(first, PATH_SEPARATOR_LEN), size);
             r#out.push(IP_CTOR);
@@ -578,11 +591,11 @@ fn args_at(in p: Program, pos: u64, inout r#out: ChunkSeq[u64]) -> u64 {
     let n = p.op(pos);
     r#out.push(n);
     for i in 0..n {
-        let at = add(inc(pos), wrapping_mul(i, ARG_WORDS));
+        let at = add(inc(pos), i *% ARG_WORDS);
         r#out.push(p.op(at));
         r#out.push(p.op(add(at, PAIR_SECOND)));
     }
-    add(inc(pos), wrapping_mul(n, ARG_WORDS))
+    add(inc(pos), n *% ARG_WORDS)
 }
 
 // Values at `pos` (n, then n values) copied.
@@ -597,11 +610,11 @@ fn values_at(in p: Program, pos: u64, inout r#out: ChunkSeq[u64]) {
 // Moves (n, then root and path each) after aliases at `pos` (n pairs).
 fn moves_at(in p: Program, pos: u64, inout r#out: ChunkSeq[u64]) {
     let aliases = p.op(pos);
-    let at = add(inc(pos), wrapping_mul(aliases, PAIR_WORDS));
+    let at = add(inc(pos), aliases *% PAIR_WORDS);
     let n = p.op(at);
     r#out.push(n);
     for i in 0..n {
-        let m = add(inc(at), wrapping_mul(i, PAIR_WORDS));
+        let m = add(inc(at), i *% PAIR_WORDS);
         r#out.push(p.op(m));
         path_words(in p, p.op(add(m, PAIR_SECOND)), inout r#out);
     }
@@ -614,7 +627,7 @@ const CALL_HEADER_WORDS: u64 = 3;
 const CALL_VAR_COUNT: u64 = 2;
 const CALL_VAR_WORDS: u64 = 2;
 
-fn calls_word(in calls: ChunkSeq[u64], at: u64) -> u64 {
+fn calls_word(in calls: Slice[u64], at: u64) -> u64 {
     match calls.try_get(at) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -629,9 +642,11 @@ const NO_VIEW: u64 = 18446744073709551615;
 fn view_pass(in views: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
     let n = views.len() / VIEW_ROW_WORDS;
     for k in 0..n {
-        let at = wrapping_mul(k, VIEW_ROW_WORDS);
-        if calls_word(in views, at) == s0 && calls_word(in views, inc(at)) == s1 {
-            return calls_word(in views, add(at, 2));
+        let at = k *% VIEW_ROW_WORDS;
+        if calls_word(in views.as_slice(), at) == s0
+            && calls_word(in views.as_slice(), inc(at)) == s1
+        {
+            return calls_word(in views.as_slice(), add(at, 2));
         }
     }
     NO_VIEW
@@ -642,8 +657,8 @@ fn view_pass(in views: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
 const SEQ_RECEIVER_PASS: u64 = 2;
 const TRY_GET: Str = "TryGet";
 
-pub fn mark_element_views(inout l: L, in views: ChunkSeq[u64]) {
-    if views.len() == 0 {
+pub fn mark_element_views(inout l.{ctx.names, program}: L, in views: ChunkSeq[u64]) {
+    if views.is_empty() {
         return;
     }
     for pos in 0..l.program.insts.len() {
@@ -666,17 +681,22 @@ pub fn mark_element_views(inout l: L, in views: ChunkSeq[u64]) {
 // A linear scan, for callers that query a few spans of an unindexed table.
 pub fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
     let mut vars = vars_new();
-    let n = calls_word(in calls, 0);
+    let n = calls_word(in calls.as_slice(), 0);
     let mut at = CALLS_HEADER_WORDS;
     for _ in 0..n {
-        let count = calls_word(in calls, add(at, CALL_VAR_COUNT));
-        if calls_word(in calls, at) == s0 && calls_word(in calls, inc(at)) == s1 {
+        let count = calls_word(in calls.as_slice(), add(at, CALL_VAR_COUNT));
+        if calls_word(in calls.as_slice(), at) == s0
+            && calls_word(in calls.as_slice(), inc(at)) == s1
+        {
             for j in 0..count {
-                let pair = add(add(at, CALL_HEADER_WORDS), wrapping_mul(j, CALL_VAR_WORDS));
-                vars.set(n32(calls_word(in calls, pair)), n32(calls_word(in calls, inc(pair))));
+                let pair = add(add(at, CALL_HEADER_WORDS), j *% CALL_VAR_WORDS);
+                vars.set(
+                    n32(calls_word(in calls.as_slice(), pair)),
+                    n32(calls_word(in calls.as_slice(), inc(pair)))
+                );
             }
         }
-        at = add(add(at, CALL_HEADER_WORDS), wrapping_mul(count, CALL_VAR_WORDS));
+        at = add(add(at, CALL_HEADER_WORDS), count *% CALL_VAR_WORDS);
     }
     vars
 }
@@ -684,13 +704,13 @@ pub fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
 // calls_words sorts and deduplicates spans. Index the variable-width
 // rows once so IR instructions can find their substitutions by span.
 fn index_calls(in calls: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let n = calls_word(in calls, 0);
+    let n = calls_word(in calls.as_slice(), 0);
     let mut offsets = ChunkSeq::with_capacity[u64](n);
     let mut at = CALLS_HEADER_WORDS;
     for _ in 0..n {
         offsets.push(at);
-        let count = calls_word(in calls, add(at, CALL_VAR_COUNT));
-        at = add(add(at, CALL_HEADER_WORDS), wrapping_mul(count, CALL_VAR_WORDS));
+        let count = calls_word(in calls.as_slice(), add(at, CALL_VAR_COUNT));
+        at = add(add(at, CALL_HEADER_WORDS), count *% CALL_VAR_WORDS);
     }
     offsets
 }
@@ -700,19 +720,22 @@ fn indexed_call_vars(in calls: ChunkSeq[u64], in offsets: ChunkSeq[u64], s0: u64
     let mut lo: u64 = 0;
     let mut hi = offsets.len();
     while lo < hi {
-        let mid = add(lo, wrapping_sub(hi, lo) >> 1);
+        let mid = add(lo, (hi -% lo) >> 1);
         let at = u64_at(in offsets, mid);
-        let start = calls_word(in calls, at);
-        let end = calls_word(in calls, inc(at));
+        let start = calls_word(in calls.as_slice(), at);
+        let end = calls_word(in calls.as_slice(), inc(at));
         if start < s0 || (start == s0 && end < s1) {
             lo = inc(mid);
         } else if start > s0 || end > s1 {
             hi = mid;
         } else {
-            let count = calls_word(in calls, add(at, CALL_VAR_COUNT));
+            let count = calls_word(in calls.as_slice(), add(at, CALL_VAR_COUNT));
             for j in 0..count {
-                let pair = add(add(at, CALL_HEADER_WORDS), wrapping_mul(j, CALL_VAR_WORDS));
-                vars.set(n32(calls_word(in calls, pair)), n32(calls_word(in calls, inc(pair))));
+                let pair = add(add(at, CALL_HEADER_WORDS), j *% CALL_VAR_WORDS);
+                vars.set(
+                    n32(calls_word(in calls.as_slice(), pair)),
+                    n32(calls_word(in calls.as_slice(), inc(pair)))
+                );
             }
             break;
         }
@@ -724,7 +747,7 @@ fn indexed_call_vars(in calls: ChunkSeq[u64], in offsets: ChunkSeq[u64], s0: u64
 // row that is effectful, after the substitution of the call at `s0..s1`
 // (`substitute_effects`, then an open tail or a non-linear instance).
 fn callee_effectful(
-    inout l: L,
+    inout l.{ctx.types, ast, ctx.names, ctx.world}: L,
     callee: u32,
     world_fns: u64,
     in calls: ChunkSeq[u64],
@@ -775,7 +798,7 @@ fn handler_effectful(in l: L, pool: u64) -> bool {
 fn value_type(in l: L, values_at: u64, id: u64) -> u64 {
     let n = l.program.op(values_at);
     for i in 0..n {
-        let at = add(inc(values_at), wrapping_mul(i, PAIR_WORDS));
+        let at = add(inc(values_at), i *% PAIR_WORDS);
         if l.program.op(at) == id {
             return l.program.op(add(at, PAIR_SECOND));
         }
@@ -830,9 +853,9 @@ fn state_action(in l: L, in s: Syms, op: u8, a: u64, fallible: bool) -> bool {
 // One instruction's code and operands (`ir_body`'s `match &i.op`).
 const SPAN_WORDS: u64 = 2;
 
-fn initializer(in spans: ChunkSeq[u64], i: InstRow) -> bool {
+fn initializer(in spans: Slice[u64], i: InstRow) -> bool {
     for k in 0..(spans.len() / SPAN_WORDS) {
-        let pos = wrapping_mul(k, SPAN_WORDS);
+        let pos = k *% SPAN_WORDS;
         if spans.try_get(pos) == Option::Some(i.s0)
             && spans.try_get(inc(pos)) == Option::Some(i.s1)
         {
@@ -843,7 +866,7 @@ fn initializer(in spans: ChunkSeq[u64], i: InstRow) -> bool {
 }
 
 fn operands(
-    inout l: L,
+    inout l.{ctx.names, ast, program}: L,
     world_fns: u64,
     inst: InstRow,
     in spans: ChunkSeq[u64],
@@ -897,7 +920,7 @@ fn operands(
         let assign = lookup(in l.ctx.names, ASSIGN_OP);
         ops.push(
             if n32(l.program.op(add(a, WRITE_OP))) == assign {
-                if initializer(in spans, inst) {
+                if initializer(in spans.as_slice(), inst) {
                     w(OUT_INITIALIZE)
                 } else {
                     1
@@ -937,7 +960,7 @@ fn operands(
         let n = l.program.op(add(a, DATA_COUNT));
         ops.push(n);
         for i in 0..n {
-            let field = add(add(a, DATA_FIELDS), wrapping_mul(i, PAIR_WORDS));
+            let field = add(add(a, DATA_FIELDS), i *% PAIR_WORDS);
             ops.push(l.program.op(add(field, PAIR_SECOND)));
         }
         return IC_CONSUME_N;
@@ -988,7 +1011,7 @@ fn operands(
 }
 
 // The terminator of block `bk` at its operands.
-fn terminator(inout l: L, term: u8, ta: u64, inout r#out: ChunkSeq[u64]) {
+fn terminator(inout l.{ctx.names, program}: L, term: u8, ta: u64, inout r#out: ChunkSeq[u64]) {
     if term == Term::Return {
         r#out.push(IT_RETURN);
         r#out.push(l.program.op(ta));
@@ -1005,9 +1028,10 @@ fn terminator(inout l: L, term: u8, ta: u64, inout r#out: ChunkSeq[u64]) {
         let n = l.program.op(add(ta, MATCH_COUNT));
         r#out.push(n);
         let mut at = add(ta, MATCH_ARMS);
-        let mut skipped = ChunkSeq::new[u64]();
         for i in 0..n {
-            at = pattern_at(inout l.ctx.names, in l.program, at, inout skipped);
+            let mark = r#out.len();
+            at = pattern_at(inout l.ctx.names, in l.program, at, inout r#out);
+            r#out.truncate(mark);
             r#out.push(l.program.op(at));
             at = inc(at);
         }
@@ -1021,7 +1045,7 @@ pub fn local_return_instruction(in l: L, f: FnRow, block: BlockRow) -> Option[In
     if block.term != Term::Unreachable || block.ic == 0 {
         return Option::None;
     }
-    let inst = l.program.inst(wrapping_sub(add(block.i0, block.ic), 1));
+    let inst = l.program.inst(add(block.i0, block.ic) -% 1);
     if inst.op == Op::Exit && l.program.op(add(inst.a, EXIT_OWNER)) == w(f.name) {
         Option::Some(inst)
     } else {
@@ -1040,7 +1064,7 @@ fn lent_captures(
     params: u64,
     in lent_bodies: ChunkSeq[u64]
 ) -> u64 {
-    if lent_bodies.len() == 0 {
+    if lent_bodies.is_empty() {
         return 0;
     }
     // The lowering appends nested bodies after the world functions and
@@ -1059,11 +1083,7 @@ fn lent_captures(
             && u64_at(in lent_bodies, add(at, LENT_BODY_END)) == body.s1
         {
             let own = u64_at(in lent_bodies, add(at, LENT_BODY_PARAMS));
-            return if own > params {
-                0
-            } else {
-                wrapping_sub(params, own)
-            };
+            return if own > params { 0 } else { params -% own };
         }
         at = add(at, LENT_BODY_WORDS);
     }
@@ -1141,6 +1161,42 @@ fn function(
     in modes: ReadModes,
     inout body: IrBody
 ) {
+    let mut params = take_vector[u64](inout l.ctx.types.work.words);
+    let mut ops = take_vector[u64](inout l.ctx.types.work.words);
+    function_with_buffers(
+        inout l,
+        world_fns,
+        fi,
+        check_local_returns,
+        in calls,
+        in index,
+        in views,
+        in initializers,
+        in lent_bodies,
+        in modes,
+        inout body,
+        inout params,
+        inout ops
+    );
+    return_vector[u64](inout l.ctx.types.work.words, sink params);
+    return_vector[u64](inout l.ctx.types.work.words, sink ops);
+}
+
+fn function_with_buffers(
+    inout l: L,
+    world_fns: u64,
+    fi: u64,
+    check_local_returns: bool,
+    in calls: ChunkSeq[u64],
+    in index: ChunkSeq[u64],
+    in views: ChunkSeq[u64],
+    in initializers: ChunkSeq[u64],
+    in lent_bodies: ChunkSeq[u64],
+    in modes: ReadModes,
+    inout body: IrBody,
+    inout params: ChunkSeq[u64],
+    inout ops: ChunkSeq[u64]
+) {
     let f = l.program.function(fi);
     let pulse = pulse_children(in l, f);
     let mut pos = f.ha;
@@ -1168,10 +1224,10 @@ fn function(
     pos = add(pos, RESULT_AND_EFFECTS);
     let nb = l.program.op(pos);
     body.words.push(nb);
-    for i in 0..wrapping_mul(nb, PAIR_WORDS) {
+    for i in 0..(nb *% PAIR_WORDS) {
         body.words.push(l.program.op(add(inc(pos), i)));
     }
-    pos = add(inc(pos), wrapping_mul(nb, PAIR_WORDS));
+    pos = add(inc(pos), nb *% PAIR_WORDS);
     let nc = l.program.op(pos);
     body.words.push(nc);
     for i in 0..nc {
@@ -1179,11 +1235,10 @@ fn function(
     }
     let values = add(inc(pos), nc);
     // Every block's parameters with their types.
-    let mut params = ChunkSeq::new[u64]();
     for bi in 0..f.bc {
         let bk = l.program.block(add(f.b0, bi));
         let ni = l.program.op(add(bk.ha, BLOCK_INCOMING_COUNT));
-        let at = add(add(bk.ha, BLOCK_HEADER_WORDS), wrapping_mul(ni, PAIR_WORDS));
+        let at = add(add(bk.ha, BLOCK_HEADER_WORDS), ni *% PAIR_WORDS);
         let n = l.program.op(at);
         for i in 0..n {
             params.push(l.program.op(add(inc(at), i)));
@@ -1206,7 +1261,7 @@ fn function(
         };
         // entry, incoming pairs, outgoing, parameters: as the Place IR has them.
         let incoming = l.program.op(add(bk.ha, BLOCK_INCOMING_COUNT));
-        let outgoing = add(BLOCK_INCOMING_PAIRS, wrapping_mul(incoming, PAIR_WORDS));
+        let outgoing = add(BLOCK_INCOMING_PAIRS, incoming *% PAIR_WORDS);
         for i in 0..bk.hn {
             let word = match early_return {
                 Option::Some(exit) if i == outgoing => exit.tin,
@@ -1217,7 +1272,7 @@ fn function(
         // The lexical Exit consumes the returned value at function exit.
         // Encode it as Return so the checker also checks the remaining frame.
         let inst_count = match early_return {
-            Option::Some(_) => wrapping_sub(bk.ic, 1),
+            Option::Some(_) => bk.ic -% 1,
             Option::None => bk.ic,
         };
         body.words.push(inst_count);
@@ -1281,7 +1336,7 @@ fn function(
             body.words.push(flags);
             body.words.push(if i.has_token != 0 { i.tin } else { 0 });
             body.words.push(if i.has_token != 0 { i.tout } else { 0 });
-            let mut ops = ChunkSeq::new[u64]();
+            ops.clear();
             let code = operands(inout l, world_fns, i, in initializers, in modes, inout ops);
             body.words.push(code);
             body.words.extend(in ops.as_slice());
@@ -1309,8 +1364,42 @@ pub fn ir_body(
     in lent_bodies: ChunkSeq[u64],
     in modes: ReadModes
 ) -> IrBody {
+    let mut nonlinear = take_vector[u64](inout l.ctx.types.work.words);
+    let mut first = take_vector[u64](inout l.ctx.types.work.words);
+    let mut names = take_vector[u32](inout l.ctx.types.work.ids);
+    let checked = ir_body_with_buffers(
+        inout l,
+        world_fns,
+        check_local_returns,
+        in calls,
+        in views,
+        in initializers,
+        in lent_bodies,
+        in modes,
+        inout nonlinear,
+        inout first,
+        inout names
+    );
+    return_vector[u64](inout l.ctx.types.work.words, sink nonlinear);
+    return_vector[u64](inout l.ctx.types.work.words, sink first);
+    return_vector[u32](inout l.ctx.types.work.ids, sink names);
+    checked
+}
+
+fn ir_body_with_buffers(
+    inout l: L,
+    world_fns: u64,
+    check_local_returns: bool,
+    in calls: ChunkSeq[u64],
+    in views: ChunkSeq[u64],
+    in initializers: ChunkSeq[u64],
+    in lent_bodies: ChunkSeq[u64],
+    in modes: ReadModes,
+    inout nonlinear: ChunkSeq[u64],
+    inout first: ChunkSeq[u64],
+    inout names: ChunkSeq[u32]
+) -> IrBody {
     let mut body = IrBody { words: ChunkSeq::new[u64]() };
-    let mut nonlinear = ChunkSeq::new[u64]();
     for i in 0..l.ctx.world.effects.len() {
         let e = l.ctx.world.effect_row(n32(i));
         if !e.linear {
@@ -1321,9 +1410,7 @@ pub fn ir_body(
     body.words.extend(in nonlinear.as_slice());
     let n = l.program.fn_count();
     let index = index_calls(in calls);
-    let mut first = ChunkSeq::new[u64]();
     let mut unnamed = NONE64;
-    let mut names = ChunkSeq::with_capacity[u32](n);
     for fi in 0..n {
         let name = l.program.function(fi).name;
         names.push(name);

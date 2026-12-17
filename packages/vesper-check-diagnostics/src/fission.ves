@@ -1,6 +1,7 @@
 // Ticket-indexed custody before collection erases Part I grade terms.
 // Elaborate lexical suspension cuts into ordinary typed control flow. Both
 // exits then go through the same linear checker as handwritten code.
+use @vesper/check-data::util::{WorkVectors, work_vectors, take_vector, return_vector};
 use @vesper/ast::{
     Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, FnNode, ListRef, ParamNode,
     PatNode, StmtNode, TypeNode, PAT_CONSTRUCTOR, BOUNDED_EFFECT_GRADE_NAME, EX_NAME, EX_CALL,
@@ -85,6 +86,7 @@ copy struct Ticket {
 }
 
 struct Proof {
+    work: WorkVectors,
     ast: Ast,
     live: ChunkSeq[Ticket],
     invalid: Option[GateDiagnostic],
@@ -96,7 +98,7 @@ struct Proof {
     next: u32
 }
 
-fn finding(inout p: Proof, at: ExprNode, why: GateReason) {
+fn finding(inout p.{invalid, more}: Proof, at: ExprNode, why: GateReason) {
     if let Option::None = p.invalid {
         fail(inout p, at, why);
     } else {
@@ -108,7 +110,7 @@ fn finding(inout p: Proof, at: ExprNode, why: GateReason) {
     }
 }
 
-fn fail(inout p: Proof, at: ExprNode, why: GateReason) {
+fn fail(inout p.{invalid}: Proof, at: ExprNode, why: GateReason) {
     if let Option::None = p.invalid {
         reject_gate(inout p.invalid, why, widen_u64(at.start), widen_u64(at.end));
     }
@@ -295,7 +297,7 @@ fn linear_effect(in a: Ast, name: u32) -> bool {
     false
 }
 
-fn declaration(in a: Ast, f: FnNode, inout p: Proof) {
+fn declaration(in a: Ast, f: FnNode, inout p.{invalid}: Proof) {
     for i in 0..a.adts.len() {
         if let Option::Some(t) = a.adts.at(i) {
             if f.name != reaper(in a, t.name) {
@@ -410,12 +412,12 @@ fn loan_bytes(in a: Ast, x: ExprNode, ty: u32) -> u64 {
         if let Option::Some(r) = interval(in a, x) {
             let element = list_at(in a, type_at(in a, ty).b, 0);
             let width = extent(in a, element);
-            let count = wrapping_sub(r.hi, r.lo);
+            let count = r.hi -% r.lo;
             // Primitive elements have a bounded, small width. Check the
             // product without introducing a potentially failing division.
             let mut size: u64 = 0;
             for _ in 0..width {
-                let next = wrapping_add(size, count);
+                let next = size +% count;
                 if next < size {
                     return 0;
                 }
@@ -562,7 +564,7 @@ fn escrow_index(in a: Ast, call: u32, index: u64) -> u64 {
                 if n == index {
                     return i;
                 }
-                n = wrapping_add(n, 1);
+                n = n +% 1;
             }
         }
     }
@@ -622,8 +624,8 @@ fn loan_matches(in a: Ast, call: u32, index: u64, ty: u32) -> bool {
     false
 }
 
-fn add_grade(inout p: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
-    let sum = wrapping_add(left, right);
+fn add_grade(inout p.{invalid}: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
+    let sum = left +% right;
     if sum < left {
         fail(inout p, at, GateReason::GradeExceeded);
     }
@@ -761,7 +763,14 @@ fn escrow_pool(in a: Ast, inout p: Proof, f: FnNode, x: ExprNode) {
     fail(inout p, x, GateReason::PoolUnknown);
 }
 
-fn bind_ticket(in a: Ast, inout p: Proof, id: u32, binding: u32, owner: u32, bytes: u64) {
+fn bind_ticket(
+    in a: Ast,
+    inout p.{invalid, live}: Proof,
+    id: u32,
+    binding: u32,
+    owner: u32,
+    bytes: u64
+) {
     if binding == none() || !linear_struct(in a, owner) {
         if bytes != 0 {
             fail(inout p, expr_at(in a, id), GateReason::EscrowCustody);
@@ -862,7 +871,7 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 }
             }
             bytes = add_grade(inout p, x, bytes, loan_bytes(in a, value, ty));
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         } else {
             if b.pass == TyPass::Sink && value.kind == EX_NAME {
                 for j in 0..p.live.len() {
@@ -941,18 +950,11 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
     }
 }
 
-fn words(inout p: Proof, in values: ChunkSeq[u32]) -> u32 {
-    if values.len() == 0 {
-        return 0;
-    }
-    let first = n32(p.ast.pool.len());
-    for i in 0..values.len() {
-        p.ast.pool.push(u32_at(in values, i));
-    }
-    p.ast.lists.alloc(ListRef { first, len: n32(values.len()) }).raw()
+fn words(inout p.{ast.lists, ast.pool}: Proof, in values: ChunkSeq[u32]) -> u32 {
+    p.ast.append_list(in values.as_slice())
 }
 
-fn fresh(inout p: Proof, kind: u8, a: u32, b: u32, c: u32) -> u32 {
+fn fresh(inout p.{ast.exprs, next}: Proof, kind: u8, a: u32, b: u32, c: u32) -> u32 {
     let start = p.next;
     p.next = start +% FRESH_STRIDE;
     p.ast
@@ -961,7 +963,7 @@ fn fresh(inout p: Proof, kind: u8, a: u32, b: u32, c: u32) -> u32 {
         .raw()
 }
 
-fn argument(inout p: Proof, pass: u8, expr: u32) -> u32 {
+fn argument(inout p.{ast.args}: Proof, pass: u8, expr: u32) -> u32 {
     p.ast.args.alloc(ArgNode { pass, expr, explicit: true, projections: 0 }).raw()
 }
 
@@ -985,7 +987,7 @@ fn record_bytes(in a: Ast, owner: u32) -> u64 {
                         Option::None => return 0,
                     }
                 }
-                return wrapping_mul(count, DOUBLE_BYTES);
+                return count *% DOUBLE_BYTES;
             }
         }
     }
@@ -1006,7 +1008,7 @@ fn packet_fits(in a: Ast, owner: u32, r: FnNode) -> bool {
         if q.pass != TyPass::Escrow || width == 0 {
             return false;
         }
-        payload = wrapping_add(payload, width);
+        payload = payload +% width;
     }
     // bind_stage2 reserves a second payload-sized region for tickets.
     ticket != 0 && ticket <= payload
@@ -1074,20 +1076,20 @@ fn word_worker(in a: Ast, f: FnNode) -> bool {
     submitted
 }
 
-fn add_function(inout p: Proof, f: FnNode) {
+fn add_function(inout p.{ast.fns, ast.items, ast.m_items}: Proof, f: FnNode) {
     let node = p.ast.fns.alloc(f).raw();
     let item = p.ast.items.alloc(ItemNode { kind: FUNCTION_ITEM, node }).raw();
     p.ast.m_items.push(item);
 }
 
-fn fresh_name(inout p: Proof, in prefix: Str, index: u64) -> u32 {
+fn fresh_name(inout p.{ast.names}: Proof, in prefix: Str, index: u64) -> u32 {
     let mut s = String::new();
     s.push_str(in prefix);
     push_decimal(inout s, index);
     p.ast.names.intern(in s.as_str()).id()
 }
 
-fn cell_param(inout p: Proof, f: FnNode) -> u32 {
+fn cell_param(inout p.{ast.names, ast.params}: Proof, f: FnNode) -> u32 {
     let name = p.ast.names.intern(in CELL_NAME).id();
     p.ast
         .params
@@ -1103,30 +1105,78 @@ fn cell_param(inout p: Proof, f: FnNode) -> u32 {
         .raw()
 }
 
-fn helper_call(inout p: Proof, f: FnNode, in args: ChunkSeq[u32]) -> u32 {
+fn helper_call(
+    inout p.{ast.exprs, ast.fns, ast.items, ast.lists, ast.m_items, ast.pool, next}: Proof,
+    f: FnNode,
+    in args: ChunkSeq[u32]
+) -> u32 {
     add_function(inout p, f);
     let callee = fresh(inout p, EX_NAME, f.name, none(), none());
     let list = words(inout p, in args);
     fresh(inout p, EX_CALL, callee, 0, list)
 }
 
-fn wrap_worker(in a: Ast, inout p: Proof, index: u32, f: FnNode) {
+fn wrap_worker(
+    in a: Ast,
+    inout p.{
+        work.ids,
+        ast.args,
+        ast.exprs,
+        ast.fns,
+        ast.items,
+        ast.list_spare,
+        ast.lists,
+        ast.lits,
+        ast.m_items,
+        ast.names,
+        ast.params,
+        ast.pool,
+        next
+    }: Proof,
+    index: u32,
+    f: FnNode
+) {
+    let mut args = take_vector[u32](inout p.work.ids);
+    wrap_worker_with_buffers(in a, inout p, index, f, inout args);
+    return_vector[u32](inout p.work.ids, sink args);
+}
+
+fn wrap_worker_with_buffers(
+    in a: Ast,
+    inout p.{
+        ast.args,
+        ast.exprs,
+        ast.fns,
+        ast.items,
+        ast.list_spare,
+        ast.lists,
+        ast.lits,
+        ast.m_items,
+        ast.names,
+        ast.params,
+        ast.pool,
+        next
+    }: Proof,
+    index: u32,
+    f: FnNode,
+    inout args: ChunkSeq[u32]
+) {
     let mut name = String::new();
     name.push_str(in PULSE_WORKER);
     name.push_str(in name_text(in a, f.name).as_str());
     let mut worker = f;
     worker.name = p.ast.names.intern(in name.as_str()).id();
-    let mut ps = ChunkSeq::new[u32]();
-    let mut args = ChunkSeq::new[u32]();
+    let ps_mark = p.ast.list_mark();
     p.next = f.start +% 1;
     for i in 0..list_len(in a, f.params) {
-        ps.push(list_at(in a, f.params, i));
+        p.ast.list_word(list_at(in a, f.params, i));
         let q = param(in a, f.params, i);
         let value = fresh(inout p, EX_NAME, q.name, none(), none());
         args.push(argument(inout p, q.pass, value));
     }
-    ps.push(cell_param(inout p, f));
-    worker.params = words(inout p, in ps);
+    let p_word = cell_param(inout p, f);
+    p.ast.list_word(p_word);
+    worker.params = p.ast.finish_list(ps_mark);
     let zero = p.ast.lits.alloc(Lit { kind: LIT_INT, bits: 0, hi: 0, neg: false }).raw();
     let null = fresh(inout p, EX_LITERAL, zero, none(), none());
     args.push(argument(inout p, TyPass::In, null));
@@ -1136,17 +1186,58 @@ fn wrap_worker(in a: Ast, inout p: Proof, index: u32, f: FnNode) {
     p.ast.fns.set(idx_from_raw[FnNode](index), adapter);
 }
 
-fn resume_value(inout p: Proof, f: FnNode, value: u32) -> u32 {
+fn resume_value(
+    inout p.{
+        work.ids,
+        ast.args,
+        ast.exprs,
+        ast.fns,
+        ast.items,
+        ast.list_spare,
+        ast.lists,
+        ast.m_items,
+        ast.names,
+        ast.params,
+        ast.pool,
+        next
+    }: Proof,
+    f: FnNode,
+    value: u32
+) -> u32 {
+    let mut args = take_vector[u32](inout p.work.ids);
+    let checked = resume_value_with_buffers(inout p, f, value, inout args);
+    return_vector[u32](inout p.work.ids, sink args);
+    checked
+}
+
+fn resume_value_with_buffers(
+    inout p.{
+        ast.args,
+        ast.exprs,
+        ast.fns,
+        ast.items,
+        ast.list_spare,
+        ast.lists,
+        ast.m_items,
+        ast.names,
+        ast.params,
+        ast.pool,
+        next
+    }: Proof,
+    f: FnNode,
+    value: u32,
+    inout args: ChunkSeq[u32]
+) -> u32 {
     let mut resume = f;
     let serial = p.ast.fns.len();
     resume.name = fresh_name(inout p, in PULSE_RESUME, serial);
-    let mut ps = ChunkSeq::new[u32]();
-    ps.push(cell_param(inout p, f));
-    resume.params = words(inout p, in ps);
+    let ps_mark = p.ast.list_mark();
+    let p_word = cell_param(inout p, f);
+    p.ast.list_word(p_word);
+    resume.params = p.ast.finish_list(ps_mark);
     let name = p.ast.names.intern(in CELL_NAME).id();
     let result = fresh(inout p, EX_NAME, name, none(), none());
     resume.body = fresh(inout p, EX_BLOCK, 0, result, none());
-    let mut args = ChunkSeq::new[u32]();
     args.push(argument(inout p, TyPass::In, value));
     helper_call(inout p, resume, in args)
 }
@@ -1154,13 +1245,42 @@ fn resume_value(inout p: Proof, f: FnNode, value: u32) -> u32 {
 // Outline each LIFO batch once. In scalar evaluation this function
 // performs the cleanups normally. In a Pulse image the same body is
 // callable later by the generated step, with all arguments in the cell.
-fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u32 {
+fn post_batch(
+    in a: Ast,
+    inout p.{work.ids, next, ast}: Proof,
+    f: FnNode,
+    in jobs: ChunkSeq[u32]
+) -> u32 {
+    let mut ps = take_vector[u32](inout p.work.ids);
+    let mut args = take_vector[u32](inout p.work.ids);
+    let mut body = take_vector[u32](inout p.work.ids);
+    let checked = post_batch_with_buffers(
+        in a,
+        inout p,
+        f,
+        in jobs,
+        inout ps,
+        inout args,
+        inout body
+    );
+    return_vector[u32](inout p.work.ids, sink ps);
+    return_vector[u32](inout p.work.ids, sink args);
+    return_vector[u32](inout p.work.ids, sink body);
+    checked
+}
+
+fn post_batch_with_buffers(
+    in a: Ast,
+    inout p.{next, ast}: Proof,
+    f: FnNode,
+    in jobs: ChunkSeq[u32],
+    inout ps: ChunkSeq[u32],
+    inout args: ChunkSeq[u32],
+    inout body: ChunkSeq[u32]
+) -> u32 {
     let mut post = f;
     let serial = p.ast.fns.len();
     post.name = fresh_name(inout p, in PULSE_POST, serial);
-    let mut ps = ChunkSeq::new[u32]();
-    let mut args = ChunkSeq::new[u32]();
-    let mut body = ChunkSeq::new[u32]();
     ps.push(cell_param(inout p, f));
     let cell = p.ast.names.intern(in CELL_NAME).id();
     let ptr = fresh(inout p, EX_NAME, cell, none(), none());
@@ -1169,7 +1289,7 @@ fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u
         let call = expr_at(in p.ast, u32_at(in jobs, i));
         let name = expr_at(in p.ast, call.a);
         if let Option::Some(r) = function(in a, name.a) {
-            let mut inside = ChunkSeq::new[u32]();
+            let inside_mark = p.ast.list_mark();
             for j in 0..list_len(in a, r.params) {
                 let mut q = param(in a, r.params, j);
                 let src = arg(in p.ast, call.c, j);
@@ -1178,9 +1298,10 @@ fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u
                 q.pass = src.pass;
                 ps.push(p.ast.params.alloc(q).raw());
                 let v = fresh(inout p, EX_NAME, q.name, none(), none());
-                inside.push(argument(inout p, q.pass, v));
+                let inside_word = argument(inout p, q.pass, v);
+                p.ast.list_word(inside_word);
             }
-            let list = words(inout p, in inside);
+            let list = p.ast.finish_list(inside_mark);
             let value = fresh(inout p, EX_CALL, call.a, 0, list);
             body.push(
                 p.ast
@@ -1198,8 +1319,8 @@ fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u
     }
     let zero = p.ast.lits.alloc(Lit { kind: LIT_INT, bits: 0, hi: 0, neg: false }).raw();
     let result = fresh(inout p, EX_LITERAL, zero, none(), none());
-    post.params = words(inout p, in ps);
-    let stmts = words(inout p, in body);
+    post.params = p.ast.append_list(in ps.as_slice());
+    let stmts = p.ast.append_list(in body.as_slice());
     post.body = fresh(inout p, EX_BLOCK, stmts, result, none());
     let value = helper_call(inout p, post, in args);
     p.ast
@@ -1208,11 +1329,11 @@ fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u
         .raw()
 }
 
-fn let_stmt(inout p: Proof, pat: u32, ty: u32, value: u32) -> u32 {
+fn let_stmt(inout p.{ast.stmts}: Proof, pat: u32, ty: u32, value: u32) -> u32 {
     p.ast.stmts.alloc(StmtNode { kind: LET, pat, ty, value, mutable: false }).raw()
 }
 
-fn block(inout p: Proof, id: u32, in statements: ChunkSeq[u32], tail: u32) {
+fn block(inout p.{ast}: Proof, id: u32, in statements: ChunkSeq[u32], tail: u32) {
     let x = expr_at(in p.ast, id);
     let list = words(inout p, in statements);
     p.ast.exprs.set(
@@ -1230,14 +1351,29 @@ fn block(inout p: Proof, id: u32, in statements: ChunkSeq[u32], tail: u32) {
     );
 }
 
-fn rollback(in a: Ast, inout p: Proof, x: ExprNode, t: Ticket) -> u32 {
+fn rollback(
+    in a: Ast,
+    inout p.{
+        ast.args,
+        ast.exprs,
+        ast.list_spare,
+        ast.lists,
+        ast.pool,
+        ast.stmts,
+        invalid,
+        next
+    }: Proof,
+    x: ExprNode,
+    t: Ticket
+) -> u32 {
     // Keep synthetic ticket moves inside the function that owns them.
     // The linear checker indexes bindings by enclosing source range.
     p.next = expr_at(in a, t.call).start +% 1;
     let callee = reaper(in a, t.owner);
-    let mut args = ChunkSeq::new[u32]();
+    let args_mark = p.ast.list_mark();
     let self_id = fresh(inout p, EX_NAME, t.name, none(), none());
-    args.push(argument(inout p, TyPass::Sink, self_id));
+    let arg_word = argument(inout p, TyPass::Sink, self_id);
+    p.ast.list_word(arg_word);
     let mut loan: u64 = 0;
     if let Option::Some(r) = function(in a, callee) {
         for j in 1..list_len(in a, r.params) {
@@ -1247,13 +1383,13 @@ fn rollback(in a: Ast, inout p: Proof, x: ExprNode, t: Ticket) -> u32 {
                 if original == none() {
                     fail(inout p, x, GateReason::InvalidClaim);
                 }
-                loan = wrapping_add(loan, 1);
+                loan = loan +% 1;
                 let source = expr_at(in a, original);
                 fresh(inout p, source.kind, source.a, source.b, source.c)
             } else {
                 fresh(inout p, EX_NAME, q.name, none(), none())
             };
-            args.push(argument(
+            let arg_word = argument(
                 inout p,
                 if q.pass == TyPass::Escrow {
                     TyPass::In
@@ -1261,7 +1397,8 @@ fn rollback(in a: Ast, inout p: Proof, x: ExprNode, t: Ticket) -> u32 {
                     q.pass
                 },
                 place
-            ));
+            );
+            p.ast.list_word(arg_word);
         }
         if escrow_at(in a, t.call, loan) != none() {
             fail(inout p, x, GateReason::InvalidClaim);
@@ -1270,7 +1407,7 @@ fn rollback(in a: Ast, inout p: Proof, x: ExprNode, t: Ticket) -> u32 {
         fail(inout p, x, GateReason::InvalidReap);
     }
     let name = fresh(inout p, EX_NAME, callee, none(), none());
-    let list = words(inout p, in args);
+    let list = p.ast.finish_list(args_mark);
     let value = fresh(inout p, EX_CALL, name, 0, list);
     p.ast
         .stmts
@@ -1291,7 +1428,7 @@ copy struct Cut {
     k: u32
 }
 
-fn bind_result(in a: Ast, inout p: Proof, cut: Cut, value: u32) -> u32 {
+fn bind_result(in a: Ast, inout p.{ast.pats, ast.stmts}: Proof, cut: Cut, value: u32) -> u32 {
     let stmt = statement(in a, cut.body, cut.index);
     let mut pat = stmt.pat;
     if stmt.kind == STMT_EXPR {
@@ -1314,6 +1451,22 @@ fn bind_result(in a: Ast, inout p: Proof, cut: Cut, value: u32) -> u32 {
 // Count eliminations per execution path, not per syntax tree. A clause
 // cannot transfer the continuation to a regular function or closure.
 fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
+    let mut statements = take_vector[u32](inout p.work.ids);
+    let mut jobs = take_vector[u32](inout p.work.ids);
+    let checked = choices_with_buffers(in a, inout p, cut, id, inout statements, inout jobs);
+    return_vector[u32](inout p.work.ids, sink statements);
+    return_vector[u32](inout p.work.ids, sink jobs);
+    checked
+}
+
+fn choices_with_buffers(
+    in a: Ast,
+    inout p: Proof,
+    cut: Cut,
+    id: u32,
+    inout statements: ChunkSeq[u32],
+    inout jobs: ChunkSeq[u32]
+) -> u64 {
     if id == none() {
         return 0;
     }
@@ -1337,7 +1490,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
                     GateReason::PartialChoice(cut.k, cut.pattern, first, p.projection)
                 );
             }
-            i = wrapping_add(i, PAIR);
+            i = i +% PAIR;
         }
         p.projection = first;
         return count;
@@ -1384,7 +1537,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
                     escape = s.pat;
                     p.projection = s.value;
                     finding(inout p, rhs, GateReason::FissionChoice);
-                    n = wrapping_add(n, 1);
+                    n = n +% 1;
                     continue;
                 }
             }
@@ -1394,7 +1547,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
                     finding(inout p, rhs, GateReason::ReapDiscard);
                 }
             }
-            n = wrapping_add(n, choices(in a, inout p, cut, s.value));
+            n = n +% choices(in a, inout p, cut, s.value);
         }
         if shadow {
             shadowed_call(in a, inout p, cut, expr_at(in a, x.b));
@@ -1406,7 +1559,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
         if escape != none() {
             finding(inout p, x, GateReason::DroppedChoice(pat_at(in a, escape).a, escape));
         }
-        return wrapping_add(n, choices(in a, inout p, cut, x.b));
+        return n +% choices(in a, inout p, cut, x.b);
     }
     if x.kind == EX_NAME && x.a == cut.k {
         fail(inout p, x, GateReason::FissionChoice);
@@ -1428,10 +1581,9 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
     } else {
         p.projection = field.a;
     }
-    let mut statements = ChunkSeq::new[u32]();
     let arity = if cut.stateful { PAIR } else { 1 };
     if name_is(in a, field.b, in REAP) && list_len(in a, x.c) == 0 {
-        let mut jobs = ChunkSeq::new[u32]();
+        jobs.clear();
         let mut i = p.live.len();
         while i > cut.floor {
             i = i -% 1;
@@ -1451,7 +1603,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
             }
         }
         if let Option::Some(worker) = p.worker {
-            if jobs.len() != 0 {
+            if !jobs.is_empty() {
                 statements.push(post_batch(in a, inout p, worker, in jobs));
             }
         }
@@ -1495,7 +1647,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
             p.next = x.start +% 1;
             state = fresh(inout p, EX_NAME, name, none(), none());
         }
-        for j in wrapping_add(cut.index, 1)..list_len(in a, cut.body.a) {
+        for j in (cut.index +% 1)..list_len(in a, cut.body.a) {
             statements.push(list_at(in a, cut.body.a, j));
         }
         let result = if cut.body.b == none() {
@@ -1504,10 +1656,10 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
             cut.body.b
         };
         let returned = if cut.stateful {
-            let mut pair = ChunkSeq::new[u32]();
-            pair.push(result);
-            pair.push(state);
-            let fields = words(inout p, in pair);
+            let pair_mark = p.ast.list_mark();
+            p.ast.list_word(result);
+            p.ast.list_word(state);
+            let fields = p.ast.finish_list(pair_mark);
             fresh(inout p, EX_TUPLE, fields, none(), none())
         } else {
             result
@@ -1520,7 +1672,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
     1
 }
 
-fn shadowed_call(in a: Ast, inout p: Proof, cut: Cut, x: ExprNode) {
+fn shadowed_call(in a: Ast, inout p.{invalid, more}: Proof, cut: Cut, x: ExprNode) {
     if x.kind == EX_CALL {
         let field = expr_at(in a, x.a);
         let base = expr_at(in a, field.a);
@@ -1607,13 +1759,18 @@ fn operation(in a: Ast, effect: u32, op: u32, callee: u32) -> Option[FnNode] {
     Option::None
 }
 
-fn try_pattern(inout p: Proof, x: ExprNode, in constructor: Str, pat: u32) -> u32 {
+fn try_pattern(
+    inout p.{ast.list_spare, ast.lists, ast.names, ast.pats, ast.pool}: Proof,
+    x: ExprNode,
+    in constructor: Str,
+    pat: u32
+) -> u32 {
     let name = p.ast.names.intern(in constructor).id();
     let field = p.ast.names.intern(in PAYLOAD_FIELD).id();
-    let mut fields = ChunkSeq::new[u32]();
-    fields.push(field);
-    fields.push(pat);
-    let list = words(inout p, in fields);
+    let fields_mark = p.ast.list_mark();
+    p.ast.list_word(field);
+    p.ast.list_word(pat);
+    let list = p.ast.finish_list(fields_mark);
     p.ast
         .pats
         .alloc(PatNode {
@@ -1651,11 +1808,26 @@ fn catches_raise(in a: Ast, h: ExprNode, op: ClauseNode) -> bool {
 
 // A handled Result question mark has a normal arm and a non-resumable
 // Fail::raise arm. Bind the payload by pattern, evaluating the operand once.
-fn try_match(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, stmt: StmtNode) -> u32 {
+fn try_match(
+    in a: Ast,
+    inout p.{
+        ast.exprs,
+        ast.list_spare,
+        ast.lists,
+        ast.names,
+        ast.pats,
+        ast.pool,
+        ast.stmts,
+        next
+    }: Proof,
+    cut: Cut,
+    op: ClauseNode,
+    stmt: StmtNode
+) -> u32 {
     let x = expr_at(in a, stmt.value);
-    let mut success = ChunkSeq::new[u32]();
-    for j in wrapping_add(cut.index, 1)..list_len(in a, cut.body.a) {
-        success.push(list_at(in a, cut.body.a, j));
+    let success_mark = p.ast.list_mark();
+    for j in (cut.index +% 1)..list_len(in a, cut.body.a) {
+        p.ast.list_word(list_at(in a, cut.body.a, j));
     }
     p.next = x.start +% 1;
     let value = if cut.body.b == none() {
@@ -1663,15 +1835,26 @@ fn try_match(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, stmt: StmtNode
     } else {
         cut.body.b
     };
-    let tail = returned_tail(in a, inout p, cut.ret, inout success, value);
-    let stmts = words(inout p, in success);
+    let pattern = list_at(in a, cut.ret.pats, 0);
+    let binder = pat_at(in a, pattern);
+    let body = expr_at(in a, cut.ret.body);
+    let tail = if binder.kind == BIND && body.kind == EX_NAME && body.a == binder.a {
+        value
+    } else {
+        let success_word = let_stmt(inout p, pattern, none(), value);
+        p.ast.list_word(success_word);
+        cut.ret.body
+    };
+    let stmts = p.ast.finish_list(success_mark);
     let normal = fresh(inout p, EX_BLOCK, stmts, tail, none());
-    let mut arms = ChunkSeq::new[u32]();
-    arms.push(try_pattern(inout p, x, in RESULT_OK, stmt.pat));
-    arms.push(normal);
-    arms.push(try_pattern(inout p, x, in RESULT_ERR, list_at(in a, op.pats, 0)));
-    arms.push(op.body);
-    let cases = words(inout p, in arms);
+    let arms_mark = p.ast.list_mark();
+    let arm_word = try_pattern(inout p, x, in RESULT_OK, stmt.pat);
+    p.ast.list_word(arm_word);
+    p.ast.list_word(normal);
+    let arm_word = try_pattern(inout p, x, in RESULT_ERR, list_at(in a, op.pats, 0));
+    p.ast.list_word(arm_word);
+    p.ast.list_word(op.body);
+    let cases = p.ast.finish_list(arms_mark);
     fresh(inout p, EX_MATCH, x.a, cases, none())
 }
 
@@ -1690,10 +1873,41 @@ fn binder_before(in a: Ast, body: ExprNode, end: u64, name: u32) -> u32 {
 
 // Validate both exits, even if a particular handler always resumes. A
 // loan may not expose a still-quarantined outer binding on the abort exit.
-fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
-    let mut borrowed = ChunkSeq::new[u32]();
-    let mut mutable = ChunkSeq::new[bool]();
-    let mut escrowed = ChunkSeq::new[bool]();
+fn check_slice(
+    in a: Ast,
+    inout p.{work.ids, work.flags, invalid, more, live}: Proof,
+    h: ExprNode,
+    cut: Cut,
+    at: ExprNode
+) {
+    let mut borrowed = take_vector[u32](inout p.work.ids);
+    let mut mutable = take_vector[bool](inout p.work.flags);
+    let mut escrowed = take_vector[bool](inout p.work.flags);
+    check_slice_with_buffers(
+        in a,
+        inout p,
+        h,
+        cut,
+        at,
+        inout borrowed,
+        inout mutable,
+        inout escrowed
+    );
+    return_vector[u32](inout p.work.ids, sink borrowed);
+    return_vector[bool](inout p.work.flags, sink mutable);
+    return_vector[bool](inout p.work.flags, sink escrowed);
+}
+
+fn check_slice_with_buffers(
+    in a: Ast,
+    inout p.{invalid, more, live}: Proof,
+    h: ExprNode,
+    cut: Cut,
+    at: ExprNode,
+    inout borrowed: ChunkSeq[u32],
+    inout mutable: ChunkSeq[bool],
+    inout escrowed: ChunkSeq[bool]
+) {
     for i in cut.floor..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
             if !t.active {
@@ -1710,7 +1924,7 @@ fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
                         if !loan_matches(in a, t.call, loan, q.ty) {
                             valid = false;
                         }
-                        loan = wrapping_add(loan, 1);
+                        loan = loan +% 1;
                         if place == none() {
                             valid = false;
                             continue;
@@ -1813,6 +2027,19 @@ fn sole_callee(in a: Ast, tail: u32, effect: EffectNode) -> Option[u32] {
 }
 
 fn forwarding(in a: Ast, inout p: Proof, h: ExprNode, id: u32) -> bool {
+    let mut chain = take_vector[u32](inout p.work.ids);
+    let checked = forwarding_with_buffers(in a, inout p, h, id, inout chain);
+    return_vector[u32](inout p.work.ids, sink chain);
+    checked
+}
+
+fn forwarding_with_buffers(
+    in a: Ast,
+    inout p: Proof,
+    h: ExprNode,
+    id: u32,
+    inout chain: ChunkSeq[u32]
+) -> bool {
     let outer = expr_at(in a, h.d);
     if h.b != none()
         || outer.kind != EX_BLOCK
@@ -1845,7 +2072,7 @@ fn forwarding(in a: Ast, inout p: Proof, h: ExprNode, id: u32) -> bool {
         }
     }
     if let Option::Some(effect) = a.effect_nodes.at(widen_u64(h.a)) {
-        let mut chain = ChunkSeq::new[u32]();
+        chain.clear();
         let mut body = outer;
         while chain.len() < a.fns.len() {
             if let Option::Some(index) = sole_callee(in a, body.b, effect) {
@@ -1907,14 +2134,33 @@ fn handler(in a: Ast, inout p: Proof, f: FnNode, id: u32) {
 // In the diagnostic AST, bottom can inhabit the operation's result type
 // without manufacturing a value of an arbitrary linear type. No synthetic
 // loop or unreachable branch is included in the executable AST.
-fn check_normal_exit(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, h: ExprNode) -> u32 {
+fn check_normal_exit(
+    in a: Ast,
+    inout p.{work.ids, ast, next}: Proof,
+    cut: Cut,
+    op: ClauseNode,
+    h: ExprNode
+) -> u32 {
+    let mut statements = take_vector[u32](inout p.work.ids);
+    let checked = check_normal_exit_with_buffers(in a, inout p, cut, op, h, inout statements);
+    return_vector[u32](inout p.work.ids, sink statements);
+    checked
+}
+
+fn check_normal_exit_with_buffers(
+    in a: Ast,
+    inout p.{ast, next}: Proof,
+    cut: Cut,
+    op: ClauseNode,
+    h: ExprNode,
+    inout statements: ChunkSeq[u32]
+) -> u32 {
     let suspended = statement(in a, cut.body, cut.index);
     p.next = expr_at(in a, suspended.value).start;
     let empty = fresh(inout p, EX_BLOCK, 0, none(), none());
     let never = fresh(inout p, EX_LOOP, empty, none(), none());
-    let mut statements = ChunkSeq::new[u32]();
     statements.push(bind_result(in a, inout p, cut, never));
-    for i in wrapping_add(cut.index, 1)..list_len(in a, cut.body.a) {
+    for i in (cut.index +% 1)..list_len(in a, cut.body.a) {
         statements.push(list_at(in a, cut.body.a, i));
     }
     let mut result = cut.body.b;
@@ -1923,10 +2169,10 @@ fn check_normal_exit(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, h: Exp
     }
     if cut.stateful {
         let state = fresh(inout p, EX_NAME, pat_at(in a, h.b).a, none(), none());
-        let mut pair = ChunkSeq::new[u32]();
-        pair.push(result);
-        pair.push(state);
-        let fields = words(inout p, in pair);
+        let pair_mark = p.ast.list_mark();
+        p.ast.list_word(result);
+        p.ast.list_word(state);
+        let fields = p.ast.finish_list(pair_mark);
         result = fresh(inout p, EX_TUPLE, fields, none(), none());
     }
     let tail = returned_tail(in a, inout p, cut.ret, inout statements, result);
@@ -1951,7 +2197,7 @@ fn projects(in a: Ast, op: ClauseNode) -> bool {
     if n == 0 {
         return false;
     }
-    let k = pat_at(in a, list_at(in a, op.pats, wrapping_sub(n, 1)));
+    let k = pat_at(in a, list_at(in a, op.pats, n -% 1));
     let body = expr_at(in a, op.body);
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, n32(i));
@@ -1972,7 +2218,7 @@ fn projects(in a: Ast, op: ClauseNode) -> bool {
 // The normal suffix must discharge its original obligations even when
 // the only projection in the clause is reap. Attribute a missing use to
 // the original binding and block, before the synthetic branch join.
-fn check_exhaustion(in a: Ast, inout p: Proof, cut: Cut) {
+fn check_exhaustion(in a: Ast, inout p.{invalid, live}: Proof, cut: Cut) {
     let tail = expr_at(in a, cut.body.b);
     for i in cut.floor..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
@@ -2017,6 +2263,34 @@ fn lower_segment(
     start: u64,
     state_pattern: u32
 ) {
+    let mut before = take_vector[u32](inout p.work.ids);
+    lower_segment_with_buffers(
+        in a,
+        inout p,
+        f,
+        id,
+        h,
+        body,
+        floor,
+        start,
+        state_pattern,
+        inout before
+    );
+    return_vector[u32](inout p.work.ids, sink before);
+}
+
+fn lower_segment_with_buffers(
+    in a: Ast,
+    inout p: Proof,
+    f: FnNode,
+    id: u32,
+    h: ExprNode,
+    body: ExprNode,
+    floor: u64,
+    start: u64,
+    state_pattern: u32,
+    inout before: ChunkSeq[u32]
+) {
     if body.kind != EX_BLOCK || list_len(in a, h.e) != PAIR {
         walk(in a, inout p, f, h.d, none());
         return;
@@ -2024,7 +2298,6 @@ fn lower_segment(
     let ret = clause(in a, h.e, 0);
     let op = clause(in a, h.e, 1);
     let projected = projects(in a, op);
-    let mut before = ChunkSeq::new[u32]();
     let stateful = h.b != none();
     if stateful && start == 0 {
         walk(in a, inout p, f, h.c, none());
@@ -2068,7 +2341,7 @@ fn lower_segment(
             }
             let tail = try_match(in a, inout p, cut, op, stmt);
             block(inout p, id, in before, tail);
-            for j in wrapping_add(index, 1)..list_len(in a, body.a) {
+            for j in (index +% 1)..list_len(in a, body.a) {
                 visit_stmt(in a, inout p, f, statement(in a, body, j));
             }
             walk(in a, inout p, f, body.b, none());
@@ -2112,10 +2385,10 @@ fn lower_segment(
         {
             if let Option::Some(g) = operation(in a, h.a, op.name, callee.a) {
                 let n = list_len(in a, g.params);
-                let last = if stateful { wrapping_add(n, 1) } else { n };
+                let last = if stateful { n +% 1 } else { n };
                 let pattern = list_at(in a, op.pats, last);
                 let k = pat_at(in a, pattern);
-                if list_len(in a, op.pats) != wrapping_add(last, 1)
+                if list_len(in a, op.pats) != (last +% 1)
                     || k.kind != BIND
                     || list_len(in a, x.c) != n
                 {
@@ -2157,7 +2430,7 @@ fn lower_segment(
                 // tickets. The next segment is entered only via resume.
                 // Copy its rewritten clause before reusing the clause's
                 // original node IDs for the current suspension.
-                let next = wrapping_add(index, 1);
+                let next = index +% 1;
                 let mut exits = ChunkSeq::new[Ticket]();
                 if later_operation(in a, h, op, body, next) || later_try(in a, body, next) {
                     let saved = snapshot(in p);
@@ -2205,7 +2478,7 @@ fn lower_segment(
                     p.live = exits;
                     return;
                 }
-                for j in wrapping_add(index, 1)..list_len(in a, body.a) {
+                for j in (index +% 1)..list_len(in a, body.a) {
                     visit_stmt(in a, inout p, f, statement(in a, body, j));
                 }
                 walk(in a, inout p, f, body.b, none());
@@ -2249,7 +2522,7 @@ fn lower_segment(
 // gives it, or the clause body after a `let` that binds its pattern.
 fn returned_tail(
     in a: Ast,
-    inout p: Proof,
+    inout p.{ast.stmts}: Proof,
     ret: ClauseNode,
     inout statements: ChunkSeq[u32],
     value: u32
@@ -2284,7 +2557,7 @@ fn snapshot(in p: Proof) -> ChunkSeq[Ticket] {
     tickets
 }
 
-fn agree(inout p: Proof, in branch: ChunkSeq[Ticket], at: ExprNode) {
+fn agree(inout p.{invalid, live}: Proof, in branch: Slice[Ticket], at: ExprNode) {
     for i in 0..branch.len() {
         if let Option::Some(t) = branch.try_get(i) {
             if let Option::Some(u) = p.live.try_get(i) {
@@ -2600,7 +2873,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             let mut i: u64 = 1;
             while i < list_len(in a, x.b) {
                 walk(in a, inout p, f, list_at(in a, x.b, i), none());
-                i = wrapping_add(i, PAIR);
+                i = i +% PAIR;
             }
             bind_ticket(in a, inout p, id, binding, x.a, 0);
         },
@@ -2612,10 +2885,10 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 let incoming = snapshot(in p);
                 walk(in a, inout p, f, list_at(in a, x.b, i), none());
                 if i != 1 {
-                    agree(inout p, in exits, x);
+                    agree(inout p, in exits.as_slice(), x);
                 }
                 exits = replace(inout p.live, sink incoming);
-                i = wrapping_add(i, PAIR);
+                i = i +% PAIR;
             }
             if i != 1 {
                 p.live = exits;
@@ -2627,7 +2900,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             walk(in a, inout p, f, x.b, none());
             let first = replace(inout p.live, sink incoming);
             walk(in a, inout p, f, x.c, none());
-            agree(inout p, in first, x);
+            agree(inout p, in first.as_slice(), x);
         },
         EX_BINARY | EX_ASSIGN | EX_FOR => {
             walk(in a, inout p, f, x.b, none());
@@ -2646,10 +2919,23 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
 
 // Remove only the proven grade nodes. Other bounded effects still reach
 // the resource-grade gate, even in a module that also uses escrow.
-fn discharge(in a: Ast, inout p: Proof) {
+fn discharge(
+    in a: Ast,
+    inout p.{work.ids, ast.args, ast.effects, ast.lists, ast.params, ast.pool, ast.types}: Proof
+) {
+    let mut kept = take_vector[u32](inout p.work.ids);
+    discharge_with_buffers(in a, inout p, inout kept);
+    return_vector[u32](inout p.work.ids, sink kept);
+}
+
+fn discharge_with_buffers(
+    in a: Ast,
+    inout p.{ast.args, ast.effects, ast.lists, ast.params, ast.pool, ast.types}: Proof,
+    inout kept: ChunkSeq[u32]
+) {
     for i in 0..a.effects.len() {
         if let Option::Some(row) = a.effects.at(i) {
-            let mut kept = ChunkSeq::new[u32]();
+            kept.clear();
             for j in 0..list_len(in a, row.instances) {
                 let id = list_at(in a, row.instances, j);
                 if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
@@ -2667,7 +2953,7 @@ fn discharge(in a: Ast, inout p: Proof) {
                 kept.push(id);
             }
             if kept.len() != list_len(in a, row.instances) {
-                let instances = words(inout p, in kept);
+                let instances = p.ast.append_list(in kept.as_slice());
                 p.ast.effects.set(
                     idx_from_raw[EffectsNode](n32(i)),
                     EffectsNode { instances, tail: row.tail }
@@ -2757,8 +3043,7 @@ fn elaborate_mode(in a: Ast, after: u64, check_only: bool, native: bool) -> Fiss
         return Fission::FissionOrdinary;
     }
     if tail_suspension(in a) {
-        let mut source = String::new();
-        let anchored = anchor_tails(in a, inout source);
+        let anchored = anchor_tails(in a);
         return elaborate_ast(in anchored, after, check_only, native);
     }
     elaborate_ast(in a, after, check_only, native)
@@ -2797,8 +3082,8 @@ fn tail_suspension(in a: Ast) -> bool {
 
 // Name a tail suspension's result, `{ s; op() }` to `{ s; let r = op(); r }`,
 // so the segment lowering cuts at a statement like any other suspension.
-fn anchor_tails(in a: Ast, inout scratch: String) -> Ast {
-    let mut t = ast_clone_in_heap(in a, inout scratch);
+fn anchor_tails(in a: Ast) -> Ast {
+    let mut t = ast_clone_in_heap(in a);
     for i in 0..a.exprs.len() {
         let h = expr_at(in a, n32(i));
         if !tail_operation(in a, h) {
@@ -2860,9 +3145,9 @@ fn anchor_tails(in a: Ast, inout scratch: String) -> Ast {
 }
 
 fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fission {
-    let mut scratch = String::new();
     let mut p = Proof {
-        ast: ast_clone_in_heap(in a, inout scratch),
+        work: work_vectors(),
+        ast: ast_clone_in_heap(in a),
         live: ChunkSeq::new[Ticket](),
         invalid: Option::None,
         more: ChunkSeq::new[GateDiagnostic](),

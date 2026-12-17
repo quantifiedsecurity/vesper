@@ -15,14 +15,12 @@ const K_INFER: u8 = TyKind::Infer;
 const K_NAMED: u8 = TyKind::Named;
 const K_ROW: u8 = TyKind::Row;
 const K_TUPLE: u8 = TyKind::Tuple;
-use @vesper/check-data::util::{add, inc32, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{add, inc32, n32, u32_at, u8_at, w};
 use @vesper/pact::term::{kd_row, kd_type};
 use self::decl::{Bind, Conf, Decls, Gen, Par, Sig, TRef, TraitRow, Where};
 use self::frontend::{Fe, fe_new};
 use self::session::{PactSession, SolveOutcome, session_open_reader, solve_spec};
-use self::session_input::{
-    QArg, QGoal, QuerySpec, put_num, put_str, put_sym, read_q_names, read_q_types, sym
-};
+use self::session_input::{QArg, QGoal, QuerySpec, put_num, put_str, put_sym, query_maps, sym};
 use self::tyops::{
     Sy, contains_projection, is_projection, key_segment, mentions, proj_assoc, proj_self,
     proj_trait, proj_trait_ty, row_arg, same_type, trait_has_assoc
@@ -45,35 +43,51 @@ fn none_outcome() -> ResolveOutcome {
     ResolveOutcome { status: ST_NONE, text: ChunkSeq::new[u8]() }
 }
 
+const DIAG_SPACE: u8 = 32;
+const DIAG_NEWLINE: u8 = 10;
+const DIAG_ESCAPED_NEWLINE: u8 = 1;
+
+// Compose the entire diagnostic in its return buffer. Embedded newlines in
+// the message are escaped to keep one record per physical line.
+fn diag_prefix(in code: Str, span_start: u64, span_end: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str(inout r#out, in code);
+    r#out.push(DIAG_SPACE);
+    put_num(inout r#out, span_start);
+    r#out.push(DIAG_SPACE);
+    put_num(inout r#out, span_end);
+    r#out.push(DIAG_SPACE);
+    r#out
+}
+
+fn finish_diag(sink bytes: ChunkSeq[u8], body: u64) -> ResolveOutcome {
+    let mut text = bytes;
+    for i in body..text.len() {
+        if u8_at(in text, i) == DIAG_NEWLINE {
+            let _ = text.try_set(i, DIAG_ESCAPED_NEWLINE);
+        }
+    }
+    text.push(DIAG_NEWLINE);
+    ResolveOutcome { status: ST_ERR, text }
+}
+
 pub fn err_diag(
     in code: Str,
     span_start: u64,
     span_end: u64,
     in msg: ChunkSeq[u8]
 ) -> ResolveOutcome {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_str(inout r#out, in code);
-    r#out.push(32);
-    put_num(inout r#out, span_start);
-    r#out.push(32);
-    put_num(inout r#out, span_end);
-    r#out.push(32);
-    for i in 0..msg.len() {
-        let byte = u8_at(in msg, i);
-        if byte == 10 {
-            r#out.push(1);
-        } else {
-            r#out.push(byte);
-        }
-    }
-    r#out.push(10);
-    ResolveOutcome { status: ST_ERR, text: r#out }
+    let mut text = diag_prefix(in code, span_start, span_end);
+    let body = text.len();
+    text.extend(in msg.as_slice());
+    finish_diag(sink text, body)
 }
 
 fn err_str(in code: Str, span_start: u64, span_end: u64, in msg: Str) -> ResolveOutcome {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut message = diag_prefix(in code, span_start, span_end);
+    let body = message.len();
     put_str(inout message, in msg);
-    err_diag(in code, span_start, span_end, in message)
+    finish_diag(sink message, body)
 }
 
 fn push_packed_outcome(inout r#out: ChunkSeq[u64], in outcome: ResolveOutcome) {
@@ -207,7 +221,7 @@ fn split_path_sym(inout names: Names, callee: u32) -> (bool, u32, u32) {
         return (false, NONE32, NONE32);
     }
     let start = names.start(callee);
-    let mut i = wrapping_sub(len, 2);
+    let mut i = len -% 2;
     loop {
         let byte = u8_at(in names.text, add(start, i));
         let next_byte = u8_at(in names.text, add(start, add(i, 1)));
@@ -216,7 +230,7 @@ fn split_path_sym(inout names: Names, callee: u32) -> (bool, u32, u32) {
             for k in 0..i {
                 head_bytes.push(u8_at(in names.text, add(start, k)));
             }
-            let tail_len = wrapping_sub(len, add(i, 2));
+            let tail_len = len -% add(i, 2);
             let mut tail_bytes = ChunkSeq::with_capacity[u8](tail_len);
             for k in add(i, 2)..len {
                 tail_bytes.push(u8_at(in names.text, add(start, k)));
@@ -228,7 +242,7 @@ fn split_path_sym(inout names: Names, callee: u32) -> (bool, u32, u32) {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
     }
     (false, NONE32, NONE32)
 }
@@ -315,8 +329,12 @@ pub fn generated_name_for_conf(
     }
 }
 
-fn conf_has_generated_fn(in sess: PactSession, conf: Conf, fn_name: u32) -> bool {
-    let mut target = ChunkSeq::new[u8]();
+fn conf_has_generated_fn(
+    in sess: PactSession,
+    conf: Conf,
+    fn_name: u32,
+    inout target: ChunkSeq[u8]
+) -> bool {
     let fn_len = sess.ctx.names.size(fn_name);
     let fn_start = sess.ctx.names.start(fn_name);
     for i in 0..w(conf.method_count) {
@@ -422,9 +440,9 @@ fn trim_end_len(in bytes: Slice[u8]) -> u64 {
         if len == 0 {
             break;
         }
-        let byte = bytes.try_get(wrapping_sub(len, 1)).unwrap_or(0);
+        let byte = bytes.try_get(len -% 1).unwrap_or(0);
         if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
-            len = wrapping_sub(len, 1);
+            len = len -% 1;
         } else {
             break;
         }
@@ -433,18 +451,20 @@ fn trim_end_len(in bytes: Slice[u8]) -> u64 {
 }
 
 fn unique_assoc_trait(in decls: Decls, in names: Names, assoc: u32) -> (bool, u64, ChunkSeq[u8]) {
-    let mut matches: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut matches: u64 = 0;
+    let mut candidate = NONE64;
     for trait_idx in 0..decls.traits.len() {
         let trait_row = trait_at(in decls, trait_idx);
         if trait_has_assoc(in decls, trait_row, assoc) {
-            matches.push(n32(trait_idx));
+            candidate = trait_idx;
+            matches = matches +% 1;
         }
     }
-    if matches.len() == 1 {
-        return (true, w(u32_at(in matches, 0)), ChunkSeq::new[u8]());
+    if matches == 1 {
+        return (true, candidate, ChunkSeq::new[u8]());
     }
     let mut msg = ChunkSeq::new[u8]();
-    if matches.len() == 0 {
+    if matches == 0 {
         put_str(inout msg, "no trait declares an associated type '");
         put_sym(inout msg, in names, assoc);
         msg.push(39);
@@ -623,16 +643,18 @@ fn bound_stub(
         }
     }
     if !found_sig {
-        let mut msg = ChunkSeq::new[u8]();
+        let mut msg = diag_prefix("E0608", span_start, span_end);
+        let body = msg.len();
         put_str(inout msg, "trait '");
         put_sym(inout msg, in sess.ctx.names, trait_row.name);
         put_str(inout msg, "' has no method '");
         put_sym(inout msg, in sess.ctx.names, method);
         msg.push(39);
-        return err_diag("E0608", span_start, span_end, in msg);
+        return finish_diag(sink msg, body);
     }
     if sig_contains_projection(in sess.ctx.types, sess.syms, in sess.decls, sig) {
-        let mut msg = ChunkSeq::new[u8]();
+        let mut msg = diag_prefix("E0607", span_start, span_end);
+        let body = msg.len();
         msg.push(39);
         put_sym(inout msg, in sess.ctx.names, trait_row.name);
         put_str(inout msg, "::");
@@ -641,7 +663,7 @@ fn bound_stub(
             inout msg,
             "' mentions an associated type; calling it on a bounded type parameter is not supported yet"
         );
-        return err_diag("E0607", span_start, span_end, in msg);
+        return finish_diag(sink msg, body);
     }
     let mut r#out = ChunkSeq::new[u8]();
     if dyn_mode {
@@ -664,37 +686,40 @@ pub struct CxHeader {
     pub scope_models: ChunkSeq[u32],
 }
 
+// Bounds are read with the parameters but added after the caller's where
+// clauses. Keep the argument range and generic together until that point.
+copy struct GenericBound {
+    generic: u32,
+    trait_name: u32,
+    arg_start: u32,
+    arg_count: u32
+}
+
 fn add_gen_bounds(
-    inout sess: PactSession,
-    in gen_names: ChunkSeq[u32],
-    in gen_rows: ChunkSeq[bool],
-    in bound_gen_idx: ChunkSeq[u32],
-    in bound_traits: ChunkSeq[u32],
-    in bound_arg_start: ChunkSeq[u32],
-    in bound_arg_count: ChunkSeq[u32],
+    inout sess.{ctx.types, decls}: PactSession,
+    in env_params: ChunkSeq[Gen],
+    in bounds: ChunkSeq[GenericBound],
     in bound_arg_tys: ChunkSeq[u32],
     inout assumptions: ChunkSeq[QGoal],
     inout args: ChunkSeq[QArg]
 ) {
-    for bound_idx in 0..bound_traits.len() {
-        let gen_idx = w(u32_at(in bound_gen_idx, bound_idx));
-        let gen_name = u32_at(in gen_names, gen_idx);
-        let gen_is_row = gen_rows.try_get(gen_idx).unwrap_or(false);
-        if gen_is_row {
+    for bound in bounds.as_slice() {
+        let parameter = gen_at(in env_params, w(bound.generic));
+        if parameter.row {
             continue;
         }
-        let trait_name = u32_at(in bound_traits, bound_idx);
+        let trait_name = bound.trait_name;
         let tr_idx = find_trait_idx(in sess.decls, trait_name);
         if tr_idx == NONE64 {
             continue;
         }
         let trait_row = trait_at(in sess.decls, tr_idx);
-        let arg_tys_at = w(u32_at(in bound_arg_start, bound_idx));
-        let arg_count = w(u32_at(in bound_arg_count, bound_idx));
+        let arg_tys_at = w(bound.arg_start);
+        let arg_count = w(bound.arg_count);
         if w(trait_row.gen_count) != arg_count {
             continue;
         }
-        let self_ty = sess.ctx.types.named0(gen_name);
+        let self_ty = sess.ctx.types.named0(parameter.name);
         let arg_start = n32(args.len());
         for ai in 0..arg_count {
             let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), ai));
@@ -707,13 +732,19 @@ fn add_gen_bounds(
             args.push(QArg { is_row: trait_gen.row, ty: arg_ty });
         }
         assumptions.push(QGoal {
-            self_ty: self_ty,
-            trait_name: trait_name,
+            self_ty,
+            trait_name,
             brand_opt: 0,
-            arg_start: arg_start,
+            arg_start,
             arg_count: trait_row.gen_count
         });
     }
+}
+
+struct HeaderScratch {
+    bounds: ChunkSeq[GenericBound],
+    bound_arg_tys: ChunkSeq[u32],
+    target: ChunkSeq[u8]
 }
 
 pub fn read_cx_header(
@@ -726,31 +757,33 @@ pub fn read_cx_header(
 ) -> CxHeader {
     let gen_count = reader.word(in bytes);
     let mut env_params = ChunkSeq::with_capacity[Gen](gen_count);
-    let mut gen_names = ChunkSeq::with_capacity[u32](gen_count);
-    let mut gen_rows = ChunkSeq::with_capacity[bool](gen_count);
-    let mut bound_gen_idx = ChunkSeq::new[u32]();
-    let mut bound_traits = ChunkSeq::new[u32]();
-    let mut bound_arg_start = ChunkSeq::new[u32]();
-    let mut bound_arg_count = ChunkSeq::new[u32]();
-    let mut bound_arg_tys = ChunkSeq::new[u32]();
+    let mut scratch = HeaderScratch {
+        bounds: ChunkSeq::new[GenericBound](),
+        bound_arg_tys: ChunkSeq::new[u32](),
+        target: ChunkSeq::new[u8]()
+    };
 
     for gi in 0..gen_count {
         let gen_name = sym(in nmap, reader.word(in bytes));
         let gen_bound = wrapping_u8(reader.word(in bytes));
         let gen_is_row = reader.word(in bytes) != 0;
         env_params.push(Gen { name: gen_name, bound: gen_bound, row: gen_is_row });
-        gen_names.push(gen_name);
-        gen_rows.push(gen_is_row);
         let bound_count = reader.word(in bytes);
         for _ in 0..bound_count {
             let trait_sym = sym(in nmap, reader.word(in bytes));
             let arg_count = reader.word(in bytes);
-            bound_gen_idx.push(n32(gi));
-            bound_traits.push(trait_sym);
-            bound_arg_start.push(n32(bound_arg_tys.len()));
-            bound_arg_count.push(n32(arg_count));
-            for _ in 0..arg_count {
-                bound_arg_tys.push(u32_at(in tmap, reader.word(in bytes)));
+            scratch.bounds.push(GenericBound {
+                generic: n32(gi),
+                trait_name: trait_sym,
+                arg_start: n32(scratch.bound_arg_tys.len()),
+                arg_count: n32(arg_count)
+            });
+            let start = scratch.bound_arg_tys.len();
+            scratch.bound_arg_tys.resize(start +% arg_count, 0);
+            for ai in 0..arg_count {
+                let _ = scratch
+                    .bound_arg_tys
+                    .try_set(start +% ai, u32_at(in tmap, reader.word(in bytes)));
             }
         }
     }
@@ -759,9 +792,10 @@ pub fn read_cx_header(
     let mut args = ChunkSeq::new[QArg]();
 
     // If `fn_name` is a generated conformance function, prepend `conf`'s where clauses.
+
     for ci in 0..sess.decls.confs.len() {
         let conf = conf_at(in sess.decls, ci);
-        if conf_has_generated_fn(in sess, conf, fn_name) {
+        if conf_has_generated_fn(in sess, conf, fn_name, inout scratch.target) {
             for wi in 0..w(conf.where_count) {
                 let where_decl = where_at(in sess.decls, add(w(conf.where_start), wi));
                 let tref = tref_at(in sess.decls, w(where_decl.tref));
@@ -787,7 +821,7 @@ pub fn read_cx_header(
                             self_ty: where_decl.ty,
                             trait_name: tref.name,
                             brand_opt: 0,
-                            arg_start: arg_start,
+                            arg_start,
                             arg_count: trait_row.gen_count
                         });
                     }
@@ -827,7 +861,7 @@ pub fn read_cx_header(
                     self_ty: bound_ty,
                     trait_name: trait_sym,
                     brand_opt: 0,
-                    arg_start: arg_start,
+                    arg_start,
                     arg_count: trait_row.gen_count
                 });
             }
@@ -840,13 +874,9 @@ pub fn read_cx_header(
 
     add_gen_bounds(
         inout sess,
-        in gen_names,
-        in gen_rows,
-        in bound_gen_idx,
-        in bound_traits,
-        in bound_arg_start,
-        in bound_arg_count,
-        in bound_arg_tys,
+        in env_params,
+        in scratch.bounds,
+        in scratch.bound_arg_tys,
         inout assumptions,
         inout args
     );
@@ -864,14 +894,7 @@ pub fn read_cx_header(
         }
     }
 
-    CxHeader {
-        env_params: env_params,
-        assumptions: assumptions,
-        args: args,
-        scope_at: scope_at,
-        scope_len: scope_len,
-        scope_models: scope_models
-    }
+    CxHeader { env_params, assumptions, args, scope_at, scope_len, scope_models }
 }
 
 pub fn select_in_cx(
@@ -907,18 +930,16 @@ pub fn select_in_cx(
                 if param.row {
                     let effects = ChunkSeq::new[EffNode]();
                     let effect_args = ChunkSeq::new[u32]();
-                    let row = sess.ctx
-                        .types
-                        .mk_row(in effects, in effect_args, wrapping_add(name, 1));
+                    let row = sess.ctx.types.mk_row(in effects, in effect_args, name +% 1);
                     ty = sess.ctx.types.row_type(row);
                 } else {
                     ty = sess.ctx.types.named0(name);
                 }
             }
-            args.push(QArg { is_row: param.row, ty: ty });
+            args.push(QArg { is_row: param.row, ty });
         }
     }
-    let arg_count = wrapping_sub(n32(args.len()), arg_start);
+    let arg_count = n32(args.len()) -% arg_start;
     let mut env_params = ChunkSeq::with_capacity[Gen](context.env_params.len());
     env_params.extend(in context.env_params.as_slice());
     let mut assumptions = ChunkSeq::with_capacity[QGoal](context.assumptions.len());
@@ -930,21 +951,15 @@ pub fn select_in_cx(
     let mut scope_models = ChunkSeq::with_capacity[u32](context.scope_models.len());
     scope_models.extend(in context.scope_models.as_slice());
     let spec = QuerySpec {
-        env_params: env_params,
-        assumptions: assumptions,
-        args: args,
-        scope_at: scope_at,
-        scope_len: scope_len,
-        scope_models: scope_models,
-        infer_names: infer_names,
-        infer_kinds: infer_kinds,
-        goal: QGoal {
-            self_ty: self_ty,
-            trait_name: trait_name,
-            brand_opt: brand_opt,
-            arg_start: arg_start,
-            arg_count: arg_count
-        }
+        env_params,
+        assumptions,
+        args,
+        scope_at,
+        scope_len,
+        scope_models,
+        infer_names,
+        infer_kinds,
+        goal: QGoal { self_ty, trait_name, brand_opt, arg_start, arg_count }
     };
     solve_spec(inout sess, in spec)
 }
@@ -961,6 +976,8 @@ fn resolve_call_one(
 ) -> ResolveOutcome {
     let receiver = default_type(inout sess.ctx.types, raw_receiver);
     let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    keys.resize(sess.decls.traits.len(), 0);
+    let mut key_count: u64 = 0;
     let mut method: u32 = NONE32;
     let mut brand: u32 = NONE32;
 
@@ -972,7 +989,8 @@ fn resolve_call_one(
         method = tail;
         let tr_idx = find_trait_idx(in sess.decls, head);
         if tr_idx != NONE64 {
-            keys.push(n32(tr_idx));
+            let _ = keys.try_set(key_count, n32(tr_idx));
+            key_count = key_count +% 1;
         } else {
             let model_conf_idx = find_model_conf_idx(in sess.decls, head);
             if model_conf_idx == NONE64 {
@@ -984,21 +1002,24 @@ fn resolve_call_one(
             if model_trait_idx == NONE64 {
                 return none_outcome();
             }
-            keys.push(n32(model_trait_idx));
+            let _ = keys.try_set(key_count, n32(model_trait_idx));
+            key_count = key_count +% 1;
             brand = head;
         }
     } else {
         method = callee;
         for ti in 0..sess.decls.traits.len() {
             if trait_has_method(in sess.decls, ti, callee) {
-                keys.push(n32(ti));
+                let _ = keys.try_set(key_count, n32(ti));
+                key_count = key_count +% 1;
             }
         }
-        if keys.len() == 0 {
+        if key_count == 0 {
             return none_outcome();
         }
     }
 
+    keys.truncate(key_count);
     let mut any_has = false;
     for ki in 0..keys.len() {
         if trait_has_method(in sess.decls, w(u32_at(in keys, ki)), method) {
@@ -1008,13 +1029,14 @@ fn resolve_call_one(
     }
     if !any_has {
         let trait_row = trait_at(in sess.decls, w(u32_at(in keys, 0)));
-        let mut msg = ChunkSeq::new[u8]();
+        let mut msg = diag_prefix("E0608", span_start, span_end);
+        let body = msg.len();
         put_str(inout msg, "trait '");
         put_sym(inout msg, in sess.ctx.names, trait_row.name);
         put_str(inout msg, "' has no method '");
         put_sym(inout msg, in sess.ctx.names, method);
         msg.push(39);
-        return err_diag("E0608", span_start, span_end, in msg);
+        return finish_diag(sink msg, body);
     }
 
     let (is_box, obj_trait) = boxed_trait_name(in sess.ctx.types, in sess.ctx.names, receiver);
@@ -1025,24 +1047,29 @@ fn resolve_call_one(
                 return bound_stub(in sess, ti, method, span_start, span_end, true);
             }
         }
-        let mut msg = ChunkSeq::new[u8]();
+        let mut msg = diag_prefix("E0608", span_start, span_end);
+        let body = msg.len();
         display(in sess.ctx.types, in sess.ctx.names, receiver, inout msg);
         put_str(inout msg, " has no method '");
         put_sym(inout msg, in sess.ctx.names, method);
         put_str(inout msg, "': its trait is '");
         put_sym(inout msg, in sess.ctx.names, obj_trait);
         msg.push(39);
-        return err_diag("E0608", span_start, span_end, in msg);
+        return finish_diag(sink msg, body);
     }
 
     let mut found_traits: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut found_conf: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut found_conf: u64 = 0;
     let mut bounded_traits: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut fail_traits: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut fail_tag: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fail_msg_start: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut fail_msg_len: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut fail_msg_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    found_traits.resize(key_count, 0);
+    let mut found_count: u64 = 0;
+    bounded_traits.resize(key_count, 0);
+    let mut bounded_count: u64 = 0;
+    // Only the first highest-ranked failure can be reported. Keep its
+    // original message instead of copying every failed candidate.
+    let mut best_trait = NONE32;
+    let mut best_tag: u64 = 0;
+    let mut best_msg = ChunkSeq::new[u8]();
 
     let brand_opt: u32 = if brand == NONE32 {
         0
@@ -1062,20 +1089,23 @@ fn resolve_call_one(
             in no_targs.as_slice()
         );
         if outcome.status == 0 {
-            found_traits.push(ti);
-            found_conf.push(outcome.val);
+            let _ = found_traits.try_set(found_count, ti);
+            found_count = found_count +% 1;
+            found_conf = outcome.val;
         } else if outcome.val == 5 {
-            bounded_traits.push(ti);
-        } else {
-            fail_traits.push(ti);
-            fail_tag.push(outcome.val);
-            fail_msg_start.push(n32(fail_msg_bytes.len()));
-            fail_msg_len.push(n32(outcome.msg.len()));
-            fail_msg_bytes.extend(in outcome.msg.as_slice());
+            let _ = bounded_traits.try_set(bounded_count, ti);
+            bounded_count = bounded_count +% 1;
+        } else if best_trait == NONE32 || outcome.val > best_tag {
+            best_trait = ti;
+            best_tag = outcome.val;
+            let SolveOutcome { status: _, val: _, msg } = outcome;
+            best_msg = msg;
         }
     }
+    found_traits.truncate(found_count);
+    bounded_traits.truncate(bounded_count);
 
-    if bounded_traits.len() == 1 && found_traits.len() == 0 {
+    if bounded_traits.len() == 1 && found_traits.is_empty() {
         let ti = w(u32_at(in bounded_traits, 0));
         let receiver_node = node_at(in sess.ctx.types, receiver);
         let is_dyn = receiver_node.kind == K_NAMED
@@ -1085,7 +1115,8 @@ fn resolve_call_one(
     }
 
     if bounded_traits.len() > 0 {
-        let mut msg = ChunkSeq::new[u8]();
+        let mut msg = diag_prefix("E0609", span_start, span_end);
+        let body = msg.len();
         put_str(inout msg, "ambiguous method '");
         put_sym(inout msg, in sess.ctx.names, method);
         put_str(inout msg, "' on ");
@@ -1117,19 +1148,19 @@ fn resolve_call_one(
         put_str(inout msg, "; call it as Trait::");
         put_sym(inout msg, in sess.ctx.names, method);
         put_str(inout msg, "(...)");
-        return err_diag("E0609", span_start, span_end, in msg);
+        return finish_diag(sink msg, body);
     }
 
     if found_traits.len() == 1 {
-        let conf_idx = u64_at(in found_conf, 0);
-        let conf = conf_at(in sess.decls, conf_idx);
+        let conf = conf_at(in sess.decls, found_conf);
         if !conf_has_method(in sess.decls, conf, method) {
-            let mut msg = ChunkSeq::new[u8]();
+            let mut msg = diag_prefix("E0610", span_start, span_end);
+            let body = msg.len();
             put_conf_path(in sess, conf, inout msg);
             put_str(inout msg, " has no method '");
             put_sym(inout msg, in sess.ctx.names, method);
             msg.push(39);
-            return err_diag("E0610", span_start, span_end, in msg);
+            return finish_diag(sink msg, body);
         }
         let mut r#out = ChunkSeq::new[u8]();
         generated_name_for_conf(
@@ -1143,23 +1174,12 @@ fn resolve_call_one(
         return ResolveOutcome { status: ST_OK, text: r#out };
     }
 
-    if found_traits.len() == 0 {
-        let mut best_idx: u64 = 0;
-        let mut best_tag: u64 = u64_at(in fail_tag, 0);
-        for i in 1..fail_traits.len() {
-            let cand_tag = u64_at(in fail_tag, i);
-            if cand_tag > best_tag {
-                best_tag = cand_tag;
-                best_idx = i;
-            }
-        }
-        let ti = w(u32_at(in fail_traits, best_idx));
-        let tname = trait_at(in sess.decls, ti).name;
-        let fail_start = w(u32_at(in fail_msg_start, best_idx));
-        let fail_len = w(u32_at(in fail_msg_len, best_idx));
-        let fail_text = fail_msg_bytes[fail_start..add(fail_start, fail_len)];
+    if found_traits.is_empty() {
+        let tname = trait_at(in sess.decls, w(best_trait)).name;
+        let fail_text = best_msg.as_slice();
         if brand != NONE32 && best_tag == 1 {
-            let mut msg = ChunkSeq::new[u8]();
+            let mut msg = diag_prefix("E0613", span_start, span_end);
+            let body = msg.len();
             put_str(inout msg, "model '");
             put_sym(inout msg, in sess.ctx.names, brand);
             put_str(inout msg, "' is not a model of ");
@@ -1168,7 +1188,7 @@ fn resolve_call_one(
             display(in sess.ctx.types, in sess.ctx.names, receiver, inout msg);
             put_str(inout msg, " (wrong model brand): ");
             put_bytes(inout msg, in fail_text);
-            return err_diag("E0613", span_start, span_end, in msg);
+            return finish_diag(sink msg, body);
         }
         if best_tag == 1 {
             let mut any_generic = false;
@@ -1179,7 +1199,8 @@ fn resolve_call_one(
                 }
             }
             if any_generic {
-                let mut msg = ChunkSeq::new[u8]();
+                let mut msg = diag_prefix("E0607", span_start, span_end);
+                let body = msg.len();
                 put_str(inout msg, "no static implementation of ");
                 put_sym(inout msg, in sess.ctx.names, tname);
                 put_str(inout msg, " for generic ");
@@ -1194,7 +1215,7 @@ fn resolve_call_one(
                 put_str(inout msg, "` to '");
                 put_sym(inout msg, in sess.ctx.names, fn_name);
                 msg.push(39);
-                return err_diag("E0607", span_start, span_end, in msg);
+                return finish_diag(sink msg, body);
             }
         }
         let mut what_bytes = ChunkSeq::new[u8]();
@@ -1212,7 +1233,8 @@ fn resolve_call_one(
         );
     }
 
-    let mut msg = ChunkSeq::new[u8]();
+    let mut msg = diag_prefix("E0609", span_start, span_end);
+    let body = msg.len();
     put_str(inout msg, "ambiguous method '");
     put_sym(inout msg, in sess.ctx.names, method);
     put_str(inout msg, "' on ");
@@ -1231,7 +1253,7 @@ fn resolve_call_one(
     put_str(inout msg, "; call it as Trait::");
     put_sym(inout msg, in sess.ctx.names, method);
     put_str(inout msg, "(...)");
-    err_diag("E0609", span_start, span_end, in msg)
+    finish_diag(sink msg, body)
 }
 
 fn match_type(
@@ -1241,6 +1263,7 @@ fn match_type(
     in decls: Decls,
     gen_start: u32,
     gen_count: u32,
+    inout matched: u64,
     inout var_names: ChunkSeq[u32],
     inout var_tys: ChunkSeq[u32]
 ) -> bool {
@@ -1255,14 +1278,15 @@ fn match_type(
             }
         }
         if is_gen {
-            for vi in 0..var_names.len() {
+            for vi in 0..matched {
                 if u32_at(in var_names, vi) == pattern_node.name {
                     let bound = u32_at(in var_tys, vi);
                     return same_type(in types, sess_sy_dummy(), bound, actual);
                 }
             }
-            var_names.push(pattern_node.name);
-            var_tys.push(actual);
+            let _ = var_names.try_set(matched, pattern_node.name);
+            let _ = var_tys.try_set(matched, actual);
+            matched = matched +% 1;
             return true;
         }
     }
@@ -1278,6 +1302,7 @@ fn match_type(
                 in decls,
                 gen_start,
                 gen_count,
+                inout matched,
                 inout var_names,
                 inout var_tys
             ) {
@@ -1298,6 +1323,7 @@ fn match_type(
                 in decls,
                 gen_start,
                 gen_count,
+                inout matched,
                 inout var_names,
                 inout var_tys
             ) {
@@ -1400,7 +1426,7 @@ fn eq_bytes(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
     true
 }
 
-fn stack_contains(in stack: ChunkSeq[ChunkSeq[u8]], in what: Slice[u8]) -> bool {
+fn stack_contains(in stack: Slice[ChunkSeq[u8]], in what: Slice[u8]) -> bool {
     for i in 0..stack.len() {
         match stack.try_get(i) {
             Option::Some(entry) => {
@@ -1423,6 +1449,8 @@ fn binding_for(in decls: Decls, conf: Conf, assoc: u32) -> (bool, u32) {
     }
     (false, 0)
 }
+
+const PROJECTION_ASSOC: u64 = 2;
 
 fn conform_type_vars(
     inout types: Types,
@@ -1469,14 +1497,15 @@ fn conform_type_vars(
         } else {
             conform_type_vars(inout types, syms, in decls, trait_ty, conf, in var_names, in var_tys)
         };
-        let mut proj_args = ChunkSeq::with_capacity[u32](3);
-        proj_args.push(new_self);
+        let mut proj_args = ChunkSeq::new[u32]();
+        proj_args.resize(w(node_at(in types, ty).n), 0);
+        let _ = proj_args.try_set(0, new_self);
         if new_trait != 0 {
-            proj_args.push(new_trait);
+            let _ = proj_args.try_set(1, new_trait);
         } else {
-            proj_args.push(types.named0(syms.empty));
+            let _ = proj_args.try_set(1, types.named0(syms.empty));
         }
-        proj_args.push(types.named0(assoc));
+        let _ = proj_args.try_set(PROJECTION_ASSOC, types.named0(assoc));
         return types.named(syms.projection, in proj_args);
     }
     let node = node_at(in types, ty);
@@ -1493,46 +1522,58 @@ fn conform_type_vars(
     }
     if node.kind == K_NAMED {
         let mut new_args = ChunkSeq::with_capacity[u32](w(node.n));
+        new_args.resize(w(node.n), 0);
         for i in 0..w(node.n) {
-            new_args.push(conform_type_vars(
-                inout types,
-                syms,
-                in decls,
-                u32_at(in types.items, add(w(node.a), i)),
-                conf,
-                in var_names,
-                in var_tys
-            ));
+            let _ = new_args.try_set(
+                i,
+                conform_type_vars(
+                    inout types,
+                    syms,
+                    in decls,
+                    u32_at(in types.items, add(w(node.a), i)),
+                    conf,
+                    in var_names,
+                    in var_tys
+                )
+            );
         }
         return types.named(node.name, in new_args);
     }
     if node.kind == K_TUPLE {
         let mut new_args = ChunkSeq::with_capacity[u32](w(node.n));
+        new_args.resize(w(node.n), 0);
         for i in 0..w(node.n) {
-            new_args.push(conform_type_vars(
-                inout types,
-                syms,
-                in decls,
-                u32_at(in types.items, add(w(node.a), i)),
-                conf,
-                in var_names,
-                in var_tys
-            ));
+            let _ = new_args.try_set(
+                i,
+                conform_type_vars(
+                    inout types,
+                    syms,
+                    in decls,
+                    u32_at(in types.items, add(w(node.a), i)),
+                    conf,
+                    in var_names,
+                    in var_tys
+                )
+            );
         }
         return types.tuple(in new_args);
     }
     if node.kind == K_FN {
         let mut param_tys = ChunkSeq::with_capacity[u32](w(node.n));
+        param_tys.resize(w(node.n), 0);
         for i in 0..w(node.n) {
-            param_tys.push(conform_type_vars(
-                inout types,
-                syms,
-                in decls,
-                u32_at(in types.items, add(w(node.a), i)),
-                conf,
-                in var_names,
-                in var_tys
-            ));
+            let _ = param_tys.try_set(
+                i,
+                conform_type_vars(
+                    inout types,
+                    syms,
+                    in decls,
+                    u32_at(in types.items, add(w(node.a), i)),
+                    conf,
+                    in var_names,
+                    in var_tys
+                )
+            );
         }
         let new_result = conform_type_vars(
             inout types,
@@ -1588,16 +1629,20 @@ fn conform_row_vars(
     for i in 0..w(row.n) {
         let eff_node = types.effect_at(add(w(row.a), i));
         let arg_start = n32(eff_args.len());
+        eff_args.resize(eff_args.len() +% w(eff_node.n), 0);
         for j in 0..w(eff_node.n) {
-            eff_args.push(conform_type_vars(
-                inout types,
-                syms,
-                in decls,
-                u32_at(in types.items, add(w(eff_node.a), j)),
-                conf,
-                in var_names,
-                in var_tys
-            ));
+            let _ = eff_args.try_set(
+                w(arg_start) +% j,
+                conform_type_vars(
+                    inout types,
+                    syms,
+                    in decls,
+                    u32_at(in types.items, add(w(eff_node.a), j)),
+                    conf,
+                    in var_names,
+                    in var_tys
+                )
+            );
         }
         effs.push(EffNode {
             label: eff_node.label,
@@ -1640,11 +1685,12 @@ fn normalize_rec(
         if proj_trait_name != NONE32 {
             tr_idx = find_trait_idx(in sess.decls, proj_trait_name);
             if tr_idx == NONE64 {
-                let mut msg = ChunkSeq::new[u8]();
+                let mut msg = diag_prefix("E0612", span_start, span_end);
+                let body = msg.len();
                 put_str(inout msg, "unknown trait '");
                 put_sym(inout msg, in sess.ctx.names, proj_trait_name);
                 put_str(inout msg, "' in a projection");
-                return (false, 0, err_diag("E0612", span_start, span_end, in msg));
+                return (false, 0, finish_diag(sink msg, body));
             }
         } else {
             let (unique_ok, unique_idx, unique_msg) = unique_assoc_trait(
@@ -1660,25 +1706,25 @@ fn normalize_rec(
 
         let trait_row = trait_at(in sess.decls, tr_idx);
         if !trait_has_assoc(in sess.decls, trait_row, assoc) {
-            let mut msg = ChunkSeq::new[u8]();
+            let mut msg = diag_prefix("E0612", span_start, span_end);
+            let body = msg.len();
             put_str(inout msg, "trait '");
             put_sym(inout msg, in sess.ctx.names, trait_row.name);
             put_str(inout msg, "' has no associated type '");
             put_sym(inout msg, in sess.ctx.names, assoc);
             msg.push(39);
-            return (false, 0, err_diag("E0612", span_start, span_end, in msg));
+            return (false, 0, finish_diag(sink msg, body));
         }
 
-        let mut raw_trait_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        if trait_ty != 0 {
-            let trait_node = node_at(in sess.ctx.types, trait_ty);
-            if trait_node.kind == K_NAMED && trait_node.n > 0 {
-                for i in 0..w(trait_node.n) {
-                    raw_trait_args.push(u32_at(in sess.ctx.types.items, add(w(trait_node.a), i)));
-                }
-            }
-        }
-        if raw_trait_args.len() > 0 && raw_trait_args.len() != w(trait_row.gen_count) {
+        // Interning appends to the type table, so this range remains valid
+        // while recursively normalizing each argument.
+        let trait_node = node_at(in sess.ctx.types, trait_ty);
+        let arg_count = if trait_ty != 0 && trait_node.kind == K_NAMED {
+            w(trait_node.n)
+        } else {
+            0
+        };
+        if arg_count > 0 && arg_count != w(trait_row.gen_count) {
             return (
                 false,
                 0,
@@ -1690,13 +1736,15 @@ fn normalize_rec(
                 )
             );
         }
-        let mut trait_args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](raw_trait_args.len());
-        for i in 0..raw_trait_args.len() {
+        let mut trait_args = ChunkSeq::with_capacity[u32](arg_count);
+        trait_args.resize(arg_count, 0);
+        for i in 0..arg_count {
+            let raw_arg = u32_at(in sess.ctx.types.items, add(w(trait_node.a), i));
             let (arg_ok, norm_arg, arg_error) = normalize_rec(
                 inout sess,
                 in fe,
                 in context,
-                u32_at(in raw_trait_args, i),
+                raw_arg,
                 span_start,
                 span_end,
                 inout stack
@@ -1704,7 +1752,7 @@ fn normalize_rec(
             if !arg_ok {
                 return (false, 0, arg_error);
             }
-            trait_args.push(norm_arg);
+            let _ = trait_args.try_set(i, norm_arg);
         }
 
         let mut what = ChunkSeq::new[u8]();
@@ -1725,12 +1773,13 @@ fn normalize_rec(
         put_str(inout what, ">::");
         put_sym(inout what, in sess.ctx.names, assoc);
 
-        if stack_contains(in stack, in what.as_slice()) {
-            let mut msg = ChunkSeq::new[u8]();
+        if stack_contains(in stack.as_slice(), in what.as_slice()) {
+            let mut msg = diag_prefix("E0612", span_start, span_end);
+            let body = msg.len();
             put_str(inout msg, "projection ");
             put_bytes(inout msg, in what.as_slice());
             put_str(inout msg, " is defined in terms of itself");
-            return (false, 0, err_diag("E0612", span_start, span_end, in msg));
+            return (false, 0, finish_diag(sink msg, body));
         }
 
         let selection = select_in_cx(
@@ -1743,22 +1792,24 @@ fn normalize_rec(
         );
         if selection.status != 0 {
             if selection.val == 1 || selection.val == 4 {
-                let mut msg = ChunkSeq::new[u8]();
+                let mut msg = diag_prefix("E0612", span_start, span_end);
+                let body = msg.len();
                 put_str(inout msg, "unresolved projection ");
                 put_bytes(inout msg, in what.as_slice());
                 put_str(inout msg, " escapes static elaboration: ");
                 put_bytes(inout msg, in selection.msg.as_slice());
-                return (false, 0, err_diag("E0612", span_start, span_end, in msg));
+                return (false, 0, finish_diag(sink msg, body));
             }
             if selection.val == 5 {
-                let mut msg = ChunkSeq::new[u8]();
+                let mut msg = diag_prefix("E0607", span_start, span_end);
+                let body = msg.len();
                 put_str(inout msg, "unsupported projection ");
                 put_bytes(inout msg, in what.as_slice());
                 put_str(
                     inout msg,
                     ": associated types of a bounded type parameter are not supported yet"
                 );
-                return (false, 0, err_diag("E0607", span_start, span_end, in msg));
+                return (false, 0, finish_diag(sink msg, body));
             }
             return (
                 false,
@@ -1780,15 +1831,21 @@ fn normalize_rec(
         let conf = conf_at(in sess.decls, selection.val);
         let (has_binding, binding) = binding_for(in sess.decls, conf, assoc);
         if !has_binding {
-            let mut msg = ChunkSeq::new[u8]();
+            let mut msg = diag_prefix("E0612", span_start, span_end);
+            let body = msg.len();
             put_conf_path(in sess, conf, inout msg);
             put_str(inout msg, " binds no ");
             put_sym(inout msg, in sess.ctx.names, assoc);
-            return (false, 0, err_diag("E0612", span_start, span_end, in msg));
+            return (false, 0, finish_diag(sink msg, body));
         }
 
         let mut var_names = ChunkSeq::new[u32]();
         let mut var_tys = ChunkSeq::new[u32]();
+        // One slot per distinct generic plus the Self binding.
+        let capacity = w(conf.gen_count) +% 1;
+        var_names.resize(capacity, 0);
+        var_tys.resize(capacity, 0);
+        let mut matched: u64 = 0;
         if !match_type(
             in sess.ctx.types,
             conf.self_ty,
@@ -1796,18 +1853,22 @@ fn normalize_rec(
             in sess.decls,
             conf.gen_start,
             conf.gen_count,
+            inout matched,
             inout var_names,
             inout var_tys
         ) {
-            let mut msg = ChunkSeq::new[u8]();
+            let mut msg = diag_prefix("E0612", span_start, span_end);
+            let body = msg.len();
             put_str(inout msg, "cannot instantiate ");
             put_conf_path(in sess, conf, inout msg);
             put_str(inout msg, " for ");
             display(in sess.ctx.types, in sess.ctx.names, self_ty, inout msg);
-            return (false, 0, err_diag("E0612", span_start, span_end, in msg));
+            return (false, 0, finish_diag(sink msg, body));
         }
-        var_names.push(sess.syms.self_ty);
-        var_tys.push(self_ty);
+        let _ = var_names.try_set(matched, sess.syms.self_ty);
+        let _ = var_tys.try_set(matched, self_ty);
+        var_names.truncate(matched +% 1);
+        var_tys.truncate(matched +% 1);
         let conformed = conform_type_vars(
             inout sess.ctx.types,
             sess.syms,
@@ -1839,6 +1900,7 @@ fn normalize_rec(
     let node = node_at(in sess.ctx.types, ty);
     if node.kind == K_NAMED {
         let mut new_args = ChunkSeq::with_capacity[u32](w(node.n));
+        new_args.resize(w(node.n), 0);
         for i in 0..w(node.n) {
             let (arg_ok, norm_arg, arg_error) = normalize_rec(
                 inout sess,
@@ -1852,12 +1914,13 @@ fn normalize_rec(
             if !arg_ok {
                 return (false, 0, arg_error);
             }
-            new_args.push(norm_arg);
+            let _ = new_args.try_set(i, norm_arg);
         }
         return (true, sess.ctx.types.named(node.name, in new_args), none_outcome());
     }
     if node.kind == K_TUPLE {
         let mut new_args = ChunkSeq::with_capacity[u32](w(node.n));
+        new_args.resize(w(node.n), 0);
         for i in 0..w(node.n) {
             let (arg_ok, norm_arg, arg_error) = normalize_rec(
                 inout sess,
@@ -1871,12 +1934,13 @@ fn normalize_rec(
             if !arg_ok {
                 return (false, 0, arg_error);
             }
-            new_args.push(norm_arg);
+            let _ = new_args.try_set(i, norm_arg);
         }
         return (true, sess.ctx.types.tuple(in new_args), none_outcome());
     }
     if node.kind == K_FN {
         let mut param_tys = ChunkSeq::with_capacity[u32](w(node.n));
+        param_tys.resize(w(node.n), 0);
         for i in 0..w(node.n) {
             let (param_ok, norm_param, param_error) = normalize_rec(
                 inout sess,
@@ -1890,7 +1954,7 @@ fn normalize_rec(
             if !param_ok {
                 return (false, 0, param_error);
             }
-            param_tys.push(norm_param);
+            let _ = param_tys.try_set(i, norm_param);
         }
         let (ret_ok, new_result, ret_error) = normalize_rec(
             inout sess,
@@ -1955,6 +2019,7 @@ fn normalize_row_rec(
     for i in 0..w(row.n) {
         let eff_node = sess.ctx.types.effect_at(add(w(row.a), i));
         let arg_start = n32(eff_args.len());
+        eff_args.resize(eff_args.len() +% w(eff_node.n), 0);
         for j in 0..w(eff_node.n) {
             let (arg_ok, norm_arg, arg_error) = normalize_rec(
                 inout sess,
@@ -1968,7 +2033,7 @@ fn normalize_row_rec(
             if !arg_ok {
                 return (false, 0, arg_error);
             }
-            eff_args.push(norm_arg);
+            let _ = eff_args.try_set(w(arg_start) +% j, norm_arg);
         }
         effs.push(EffNode {
             label: eff_node.label,
@@ -2004,21 +2069,14 @@ pub struct EnvArg {
 }
 
 pub fn env_type_node(sink name: String, children: u64) -> EnvArg {
-    EnvArg {
-        tuple: false,
-        name: name,
-        children: children,
-        row: false,
-        is_effect: false,
-        label: String::new()
-    }
+    EnvArg { tuple: false, name, children, row: false, is_effect: false, label: String::new() }
 }
 
 pub fn env_tuple_node(children: u64) -> EnvArg {
     EnvArg {
         tuple: true,
         name: String::new(),
-        children: children,
+        children,
         row: false,
         is_effect: false,
         label: String::new()
@@ -2026,25 +2084,11 @@ pub fn env_tuple_node(children: u64) -> EnvArg {
 }
 
 pub fn env_effect_node(sink name: String, sink label: String, children: u64) -> EnvArg {
-    EnvArg {
-        tuple: false,
-        name: name,
-        children: children,
-        row: false,
-        is_effect: true,
-        label: label
-    }
+    EnvArg { tuple: false, name, children, row: false, is_effect: true, label }
 }
 
 pub fn env_row_node(sink tail: String, children: u64) -> EnvArg {
-    EnvArg {
-        tuple: false,
-        name: tail,
-        children: children,
-        row: true,
-        is_effect: false,
-        label: String::new()
-    }
+    EnvArg { tuple: false, name: tail, children, row: true, is_effect: false, label: String::new() }
 }
 
 // A trait bound `generic: Trait[args]` of that scope: `args` holds the
@@ -2057,31 +2101,28 @@ pub struct EnvBound {
 
 // The types the post-order `nodes` spell, in the session's tables: one per
 // tree.
-fn env_arg_types(inout sess: PactSession, in nodes: ChunkSeq[EnvArg]) -> ChunkSeq[u32] {
+fn env_arg_types(
+    inout sess.{ctx.names, ctx.types}: PactSession,
+    in nodes: ChunkSeq[EnvArg]
+) -> ChunkSeq[u32] {
     let mut stack = ChunkSeq::new[u32]();
     // The effects of the rows being built, innermost last, and their
     // argument types.
     let mut effs = ChunkSeq::new[EffNode]();
     let mut eff_args = ChunkSeq::new[u32]();
+    // Only the last children belong to the current node. The prefix is
+    // still part of the enclosing tree and stays in place on the stack.
+    let mut mine = ChunkSeq::new[EffNode]();
+    let mut children = ChunkSeq::new[u32]();
     for node in nodes.as_slice() {
         if node.row {
-            let keep = wrapping_sub(effs.len(), node.children);
-            let mut mine = ChunkSeq::new[EffNode]();
-            let mut rest = ChunkSeq::new[EffNode]();
-            for i in 0..effs.len() {
-                match effs.try_get(i) {
-                    Option::Some(eff) => {
-                        if i < keep {
-                            rest.push(eff);
-                        } else {
-                            mine.push(eff);
-                        }
-                    },
-                    Option::None => {},
-                }
+            let keep = effs.len() -% node.children;
+            mine.clear();
+            if keep < effs.len() {
+                mine.extend(in effs[keep..effs.len()]);
+                effs.truncate(keep);
             }
-            effs = rest;
-            let tail = if node.name.len() == 0 {
+            let tail = if node.name.is_empty() {
                 0
             } else {
                 inc32(sess.ctx.names.intern(in node.name.as_bytes()))
@@ -2090,21 +2131,16 @@ fn env_arg_types(inout sess: PactSession, in nodes: ChunkSeq[EnvArg]) -> ChunkSe
             stack.push(sess.ctx.types.row_type(row));
             continue;
         }
-        let keep = wrapping_sub(stack.len(), node.children);
-        let mut children = ChunkSeq::new[u32]();
-        let mut rest = ChunkSeq::new[u32]();
-        for i in 0..stack.len() {
-            if i < keep {
-                rest.push(u32_at(in stack, i));
-            } else {
-                children.push(u32_at(in stack, i));
-            }
+        let keep = stack.len() -% node.children;
+        children.clear();
+        if keep < stack.len() {
+            children.extend(in stack[keep..stack.len()]);
+            stack.truncate(keep);
         }
-        stack = rest;
         if node.is_effect {
             // The arguments are rebased to the row under construction by
             // `mk_row`: each effect's `a` indexes `eff_args`.
-            let label = if node.label.len() == 0 {
+            let label = if node.label.is_empty() {
                 0
             } else {
                 inc32(sess.ctx.names.intern(in node.label.as_bytes()))
@@ -2112,7 +2148,7 @@ fn env_arg_types(inout sess: PactSession, in nodes: ChunkSeq[EnvArg]) -> ChunkSe
             let name = sess.ctx.names.intern(in node.name.as_bytes());
             let start = n32(eff_args.len());
             eff_args.extend(in children.as_slice());
-            effs.push(EffNode { label: label, name: name, a: start, n: n32(children.len()) });
+            effs.push(EffNode { label, name, a: start, n: n32(children.len()) });
             continue;
         }
         let ty = if node.tuple {
@@ -2212,39 +2248,34 @@ pub fn signature_failure(
     errors
 }
 
-fn scope_context(inout sess: PactSession, in env: ResolveEnv) -> CxHeader {
+fn scope_context(
+    inout sess.{ctx.names, ctx.types, decls}: PactSession,
+    in env: ResolveEnv
+) -> CxHeader {
     let mut env_params = ChunkSeq::new[Gen]();
-    let mut gen_names = ChunkSeq::new[u32]();
-    let mut gen_rows = ChunkSeq::new[bool]();
     for g in env.generics.as_slice() {
         let name = sess.ctx.names.intern(in g.name.as_bytes());
-        env_params.push(Gen { name: name, bound: g.bound, row: g.row });
-        gen_names.push(name);
-        gen_rows.push(g.row);
+        env_params.push(Gen { name, bound: g.bound, row: g.row });
     }
-    let mut bound_gen_idx = ChunkSeq::new[u32]();
-    let mut bound_traits = ChunkSeq::new[u32]();
-    let mut bound_arg_start = ChunkSeq::new[u32]();
-    let mut bound_arg_count = ChunkSeq::new[u32]();
+    let mut bounds = ChunkSeq::new[GenericBound]();
     let mut bound_arg_tys = ChunkSeq::new[u32]();
     for b in env.bounds.as_slice() {
-        bound_gen_idx.push(n32(b.generic));
-        bound_traits.push(sess.ctx.names.intern(in b.trait_name.as_bytes()));
-        bound_arg_start.push(n32(bound_arg_tys.len()));
+        let trait_name = sess.ctx.names.intern(in b.trait_name.as_bytes());
         let types = env_arg_types(inout sess, in b.args);
-        bound_arg_count.push(n32(types.len()));
+        bounds.push(GenericBound {
+            generic: n32(b.generic),
+            trait_name,
+            arg_start: n32(bound_arg_tys.len()),
+            arg_count: n32(types.len())
+        });
         bound_arg_tys.extend(in types.as_slice());
     }
     let mut assumptions = ChunkSeq::new[QGoal]();
     let mut args = ChunkSeq::new[QArg]();
     add_gen_bounds(
         inout sess,
-        in gen_names,
-        in gen_rows,
-        in bound_gen_idx,
-        in bound_traits,
-        in bound_arg_start,
-        in bound_arg_count,
+        in env_params,
+        in bounds,
         in bound_arg_tys,
         inout assumptions,
         inout args
@@ -2258,14 +2289,7 @@ fn scope_context(inout sess: PactSession, in env: ResolveEnv) -> CxHeader {
         scope_len.push(SCOPE_MODELS);
         scope_models.push(sess.ctx.names.intern(in m.as_bytes()));
     }
-    CxHeader {
-        env_params: env_params,
-        assumptions: assumptions,
-        args: args,
-        scope_at: scope_at,
-        scope_len: scope_len,
-        scope_models: scope_models
-    }
+    CxHeader { env_params, assumptions, args, scope_at, scope_len, scope_models }
 }
 
 // Entrypoint for `check_pact_resolve` (`[session_input][n_queries, queries...]`).
@@ -2282,31 +2306,29 @@ pub fn resolve_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     r#out.push(1);
     let query_count = reader.word(in bytes);
     r#out.push(query_count);
+    let mut maps = query_maps();
     for _ in 0..query_count {
         let query_len = reader.word(in bytes);
         let query_start = reader.pos;
-        let padded = wrapping_mul(wrapping_add(query_len, 7) / 8, 8);
-        reader.pos = wrapping_add(query_start, padded);
+        let padded = ((query_len +% 7) / 8) *% 8;
+        reader.pos = query_start +% padded;
         let query_bytes = bytes[query_start..add(query_start, query_len)];
         let mut query_reader = Reader { pos: 0 };
-        let mut nmap = ChunkSeq::new[u32]();
-        read_q_names(inout query_reader, in query_bytes, inout sess.ctx.names, inout nmap);
-        let mut tmap = ChunkSeq::new[u32]();
-        read_q_types(inout query_reader, in query_bytes, inout sess.ctx, in nmap, inout tmap);
+        maps.read(inout query_reader, in query_bytes, inout sess.ctx);
         let span_start = query_reader.word(in query_bytes);
         let span_end = query_reader.word(in query_bytes);
-        let fn_name = sym(in nmap, query_reader.word(in query_bytes));
+        let fn_name = sym(in maps.names, query_reader.word(in query_bytes));
         let context = read_cx_header(
             inout query_reader,
             in query_bytes,
             inout sess,
-            in nmap,
-            in tmap,
+            in maps.names,
+            in maps.types,
             fn_name
         );
-        let callee = sym(in nmap, query_reader.word(in query_bytes));
+        let callee = sym(in maps.names, query_reader.word(in query_bytes));
         let is_path = query_reader.word(in query_bytes) != 0;
-        let receiver = u32_at(in tmap, query_reader.word(in query_bytes));
+        let receiver = u32_at(in maps.types, query_reader.word(in query_bytes));
         let outcome = resolve_call_one(
             inout sess,
             in context,
@@ -2337,29 +2359,27 @@ pub fn normalize_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let fe = fe_new(sess.syms);
     let query_count = reader.word(in bytes);
     r#out.push(query_count);
+    let mut maps = query_maps();
     for _ in 0..query_count {
         let query_len = reader.word(in bytes);
         let query_start = reader.pos;
-        let padded = wrapping_mul(wrapping_add(query_len, 7) / 8, 8);
-        reader.pos = wrapping_add(query_start, padded);
+        let padded = ((query_len +% 7) / 8) *% 8;
+        reader.pos = query_start +% padded;
         let query_bytes = bytes[query_start..add(query_start, query_len)];
         let mut query_reader = Reader { pos: 0 };
-        let mut nmap = ChunkSeq::new[u32]();
-        read_q_names(inout query_reader, in query_bytes, inout sess.ctx.names, inout nmap);
-        let mut tmap = ChunkSeq::new[u32]();
-        read_q_types(inout query_reader, in query_bytes, inout sess.ctx, in nmap, inout tmap);
+        maps.read(inout query_reader, in query_bytes, inout sess.ctx);
         let span_start = query_reader.word(in query_bytes);
         let span_end = query_reader.word(in query_bytes);
-        let fn_name = sym(in nmap, query_reader.word(in query_bytes));
+        let fn_name = sym(in maps.names, query_reader.word(in query_bytes));
         let context = read_cx_header(
             inout query_reader,
             in query_bytes,
             inout sess,
-            in nmap,
-            in tmap,
+            in maps.names,
+            in maps.types,
             fn_name
         );
-        let ty = u32_at(in tmap, query_reader.word(in query_bytes));
+        let ty = u32_at(in maps.types, query_reader.word(in query_bytes));
         let mut stack: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         let (ok, res_ty, err) = normalize_rec(
             inout sess,
@@ -2373,11 +2393,54 @@ pub fn normalize_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         if ok {
             let mut text = ChunkSeq::new[u8]();
             display(in sess.ctx.types, in sess.ctx.names, res_ty, inout text);
-            let outcome = ResolveOutcome { status: ST_OK, text: text };
+            let outcome = ResolveOutcome { status: ST_OK, text };
             push_packed_outcome(inout r#out, in outcome);
         } else {
             push_packed_outcome(inout r#out, in err);
         }
     }
     r#out
+}
+
+test {
+    fn test_diagnostic_escapes_only_the_message() -> bool {
+        let error = err_str("E0608", 17, 31, "x\ny");
+        let expected = "E0608 17 31 x".as_bytes();
+        let at = expected.len();
+        error.status == ST_ERR
+            && error.text.len() == at +% 3
+            && eq_bytes(in error.text[0..at], in expected)
+            && u8_at(in error.text, at) == DIAG_ESCAPED_NEWLINE
+            && u8_at(in error.text, at +% 1) == 121
+            && u8_at(in error.text, at +% 2) == DIAG_NEWLINE
+    }
+
+    fn test_env_rows_take_only_their_own_effects() -> bool {
+        let mut reader = Reader { pos: 0 };
+        let mut session = session_open_reader(inout reader, in "".as_bytes());
+        let mut nodes = ChunkSeq::new[EnvArg]();
+        // Keep a sibling tuple below a nested tuple used by the outer effect.
+        nodes.push(env_tuple_node(0));
+        nodes.push(env_tuple_node(0));
+        nodes.push(env_tuple_node(1));
+        nodes.push(env_effect_node(String::new(), String::new(), 1));
+        nodes.push(env_effect_node(String::new(), String::new(), 0));
+        nodes.push(env_row_node(String::new(), 1));
+        nodes.push(env_row_node(String::new(), 1));
+        let result = env_arg_types(inout session, in nodes);
+        let sibling = u32_at(in result, 0);
+        let inner = session.ctx.types.row(session.ctx.types.node(u32_at(in result, 1)).r2);
+        let outer = session.ctx.types.row(session.ctx.types.node(u32_at(in result, 2)).r2);
+        let effect = session.ctx.types.effect_at(w(outer.a));
+        let tuple = u32_at(in session.ctx.types.items, w(effect.a));
+        result.len() == 3
+            && session.ctx.types.kind(sibling) == K_TUPLE
+            && session.ctx.types.arity(sibling) == 0
+            && inner.n == 1
+            && session.ctx.types.effect_at(w(inner.a)).n == 0
+            && outer.n == 1
+            && effect.n == 1
+            && session.ctx.types.arity(tuple) == 1
+            && session.ctx.types.arg(tuple, 0) == sibling
+    }
 }

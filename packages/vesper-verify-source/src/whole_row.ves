@@ -27,7 +27,7 @@ fn expected_row(inout p: Parser, in src: Slice[u8], row: u32) -> Option[ChunkSeq
         if !field_name(inout p) {
             return Option::None;
         }
-        let field = FieldSpan { start: start, end: p.last_end };
+        let field = FieldSpan { start, end: p.last_end };
         for existing in fields {
             if src[existing.field.start..existing.field.end].eq(in src[start..field.end]) {
                 return Option::None;
@@ -44,11 +44,11 @@ fn expected_row(inout p: Parser, in src: Slice[u8], row: u32) -> Option[ChunkSeq
             (false, unsigned_literal(inout p, in src)?)
         };
         fields.push(ResultField {
-            field: field,
-            start: start,
+            field,
+            start,
             end: p.last_end,
-            value: value,
-            boolean: boolean,
+            value,
+            boolean,
             parameter: Option::None,
             member: FieldSpan { start: 0, end: 0 }
         });
@@ -111,7 +111,7 @@ fn scalar_table(inout p: Parser, in src: Slice[u8], in receiver: Slice[u8]) -> O
             return Option::None;
         }
     }
-    Option::Some(FieldSpan { start: start, end: p.last_end })
+    Option::Some(FieldSpan { start, end: p.last_end })
 }
 
 fn same_table(
@@ -196,6 +196,35 @@ fn scalar_lookup(
     Option::Some((start, end, actual == expected, INDEXED_GOALS, SCALAR_LOOKUP_FUNCTIONS))
 }
 
+fn initialized_tail(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    index: u32,
+    in table: Slice[u8],
+    local: u32
+) -> Option[u32] {
+    if !take_word(inout p, in src, in ";") {
+        return Option::None;
+    }
+    let selected = singleton_loop(
+        inout p,
+        in src,
+        in receiver,
+        index,
+        in table,
+        Option::Some(local)
+    )?;
+    if symbol(inout p, k_lower()) != Option::Some(local)
+        || !take_word(inout p, in src, in "=")
+        || symbol(inout p, k_lower()) != Option::Some(selected)
+        || !words(inout p, in src, in "; } }")
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())
+}
+
 pub fn whole_row_contract(
     inout p: Parser,
     in src: Slice[u8],
@@ -238,12 +267,27 @@ pub fn whole_row_contract(
         return Option::None;
     }
     let checked = take_word(inout p, in src, in "match");
+    let target = if !checked && take_word(inout p, in src, in "let") {
+        if !take_word(inout p, in src, in "mut") {
+            return Option::None;
+        }
+        let local = symbol(inout p, k_lower())?;
+        if !take_word(inout p, in src, in ":")
+            || symbol(inout p, k_upper()) != Option::Some(row)
+            || !take_word(inout p, in src, in "=")
+        {
+            return Option::None;
+        }
+        Option::Some(local)
+    } else {
+        Option::None
+    };
     if checked {
         if !checked_lookup(inout p, in src, in receiver, in table, index) {
             return Option::None;
         }
-    } else {
-        let selected = singleton_loop(inout p, in src, in receiver, index, in table)?;
+    } else if target == Option::None {
+        let selected = singleton_loop(inout p, in src, in receiver, index, in table, target)?;
         if !take_word(inout p, in src, in "return")
             || symbol(inout p, k_lower()) != Option::Some(selected)
             || !words(inout p, in src, in "; } }")
@@ -257,7 +301,15 @@ pub fn whole_row_contract(
         symbol(inout p, k_lower())
     };
     if let Option::Some(name) = helper {
-        if !words(inout p, in src, in "( ) } fn")
+        if !words(inout p, in src, in "( )") {
+            return Option::None;
+        }
+        if let Option::Some(local) = target {
+            if initialized_tail(inout p, in src, in receiver, index, in table, local) != target {
+                return Option::None;
+            }
+        }
+        if !words(inout p, in src, in "} fn")
             || symbol(inout p, k_lower()) != Option::Some(name)
             || !words(inout p, in src, in "( ) ->")
             || symbol(inout p, k_upper()) != Option::Some(row)
@@ -280,6 +332,13 @@ pub fn whole_row_contract(
         return Option::None;
     }
     let literal_end = p.last_end;
+    if helper == Option::None {
+        if let Option::Some(local) = target {
+            if initialized_tail(inout p, in src, in receiver, index, in table, local) != target {
+                return Option::None;
+            }
+        }
+    }
     if checked {
         let comma = take_word(inout p, in src, in ",");
         if !take_word(inout p, in src, in "}") {

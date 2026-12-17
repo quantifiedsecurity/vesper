@@ -9,6 +9,8 @@
 // that shape (@vesper/cranelift's codes.ves): `vcl_binary`'s op 1 is
 // `iadd` here too. `words` writes the tables out for the differential.
 
+use @vesper/check-data::util::{WorkVectors, work_vectors};
+
 pub const NONE: u32 = 4294967295;
 // Where a user name's namespace sits in its key.
 pub const NAME_NS_SHIFT: u32 = 32;
@@ -184,6 +186,7 @@ pub copy struct Bytes {
 }
 
 pub struct Func {
+    work: WorkVectors,
     // `UserFuncName::user(ns, index)`; ns NONE for the default name.
     name_ns: u32,
     name_index: u32,
@@ -270,12 +273,13 @@ fn no_value() -> ValueData {
 pub fn new_func(sig: SigData, in abi: Slice[AbiParam]) -> Func {
     let mut own = ChunkSeq::new[AbiParam]();
     for k in 0..w(sig.pn) {
-        own.push(abi.try_get(wrapping_add(w(sig.p0), k)).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+        own.push(abi.try_get(w(sig.p0) +% k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
     }
     for k in 0..w(sig.rn) {
-        own.push(abi.try_get(wrapping_add(w(sig.r0), k)).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+        own.push(abi.try_get(w(sig.r0) +% k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
     }
     Func {
+        work: work_vectors(),
         name_ns: NONE,
         name_index: 0,
         cold_index: 0,
@@ -306,15 +310,24 @@ impl Func {
     // ----- reading ----------------------------------------------------------
 
     pub fn val(in self, v: u32) -> ValueData {
-        self.vals.try_get(w(v)).unwrap_or(no_value())
+        match self.vals.try_get(w(v)) {
+            Option::Some(row) => row,
+            Option::None => no_value(),
+        }
     }
 
     pub fn blk(in self, b: u32) -> BlockData {
-        self.blocks.try_get(w(b)).unwrap_or(no_block())
+        match self.blocks.try_get(w(b)) {
+            Option::Some(row) => row,
+            Option::None => no_block(),
+        }
     }
 
     pub fn inst(in self, i: u32) -> InstData {
-        self.insts.try_get(w(i)).unwrap_or(no_inst())
+        match self.insts.try_get(w(i)) {
+            Option::Some(row) => row,
+            Option::None => no_inst(),
+        }
     }
 
     pub fn dest(in self, d: u32) -> Dest {
@@ -381,7 +394,7 @@ impl Func {
         if k >= row.pn {
             return NONE;
         }
-        u32_at(in self.params, wrapping_add(w(row.p0), w(k)))
+        u32_at(in self.params, w(row.p0) +% w(k))
     }
 
     pub fn nresults(in self, i: u32) -> u32 {
@@ -393,7 +406,7 @@ impl Func {
         if k >= row.rn {
             return NONE;
         }
-        u32_at(in self.results, wrapping_add(w(row.r0), w(k)))
+        u32_at(in self.results, w(row.r0) +% w(k))
     }
 
     pub fn arg(in self, i: u32, k: u32) -> u32 {
@@ -401,7 +414,7 @@ impl Func {
         if k >= row.an {
             return NONE;
         }
-        u32_at(in self.args, wrapping_add(w(row.a0), w(k)))
+        u32_at(in self.args, w(row.a0) +% w(k))
     }
 
     // The instruction that defines `v`, or NONE.
@@ -415,54 +428,57 @@ impl Func {
     }
 
     pub fn inst_block(in self, i: u32) -> u32 {
-        self.inst(i).block
+        match self.insts.try_get(w(i)) {
+            Option::Some(row) => row.block,
+            Option::None => NONE,
+        }
     }
 
     pub fn param_abi(in self, k: u32) -> AbiParam {
-        self.abi.try_get(wrapping_add(w(self.sig.p0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+        self.abi.try_get(w(self.sig.p0) +% w(k)).unwrap_or(AbiParam { ty: 0, ext: 0 })
     }
 
     // Return `k` of the function's own signature.
     pub fn return_abi(in self, k: u32) -> AbiParam {
-        self.abi.try_get(wrapping_add(w(self.sig.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+        self.abi.try_get(w(self.sig.r0) +% w(k)).unwrap_or(AbiParam { ty: 0, ext: 0 })
     }
 
     pub fn sig_return_abi(in self, s: u32, k: u32) -> AbiParam {
         let row = self.sig_data(s);
-        self.abi.try_get(wrapping_add(w(row.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+        self.abi.try_get(w(row.r0) +% w(k)).unwrap_or(AbiParam { ty: 0, ext: 0 })
     }
 
     pub fn sig_param_abi(in self, s: u32, k: u32) -> AbiParam {
         let row = self.sig_data(s);
-        self.abi.try_get(wrapping_add(w(row.p0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+        self.abi.try_get(w(row.p0) +% w(k)).unwrap_or(AbiParam { ty: 0, ext: 0 })
     }
 
     // ----- making entities --------------------------------------------------
 
-    fn put_blk(inout self, b: u32, row: BlockData) {
+    fn put_blk(inout self.{blocks}, b: u32, row: BlockData) {
         let ok = self.blocks.try_set(w(b), row);
     }
 
-    pub fn put_inst(inout self, i: u32, row: InstData) {
+    pub fn put_inst(inout self.{insts}, i: u32, row: InstData) {
         let ok = self.insts.try_set(w(i), row);
     }
 
-    fn put_val(inout self, v: u32, row: ValueData) {
+    fn put_val(inout self.{vals}, v: u32, row: ValueData) {
         let ok = self.vals.try_set(w(v), row);
     }
 
-    fn put_dest(inout self, d: u32, row: Dest) {
+    fn put_dest(inout self.{dests}, d: u32, row: Dest) {
         let ok = self.dests.try_set(w(d), row);
     }
 
-    fn new_value(inout self, kind: u32, a: u32, b: u32, ty: u32) -> u32 {
+    fn new_value(inout self.{vals}, kind: u32, a: u32, b: u32, ty: u32) -> u32 {
         let v = n32(self.vals.len());
-        self.vals.push(ValueData { kind: kind, a: a, b: b, ty: ty });
+        self.vals.push(ValueData { kind, a, b, ty });
         v
     }
 
     // `dfg.make_block`.
-    pub fn make_block(inout self) -> u32 {
+    pub fn make_block(inout self.{blocks}) -> u32 {
         let b = n32(self.blocks.len());
         self.blocks.push(no_block());
         b
@@ -471,21 +487,21 @@ impl Func {
     // `dfg.append_block_param`.
     pub fn append_param(inout self, b: u32, ty: u32) -> u32 {
         let mut row = self.blk(b);
-        let end = wrapping_add(w(row.p0), w(row.pn));
+        let end = w(row.p0) +% w(row.pn);
         if row.pn == 0 {
             row.p0 = n32(self.params.len());
         } else if end != self.params.len() {
             // Move the parameters to the end so they can grow.
             let p0 = self.params.len();
             for k in 0..w(row.pn) {
-                let p = u32_at(in self.params, wrapping_add(w(row.p0), k));
+                let p = u32_at(in self.params, w(row.p0) +% k);
                 self.params.push(p);
             }
             row.p0 = n32(p0);
         }
         let v = self.new_value(ValKind::Param, b, row.pn, ty);
         self.params.push(v);
-        row.pn = wrapping_add(row.pn, 1);
+        row.pn = row.pn +% 1;
         self.put_blk(b, row);
         v
     }
@@ -499,10 +515,10 @@ impl Func {
         let b = x.a;
         let mut row = self.blk(b);
         let num = x.b;
-        let last = wrapping_sub(row.pn, 1);
+        let last = row.pn -% 1;
         for k in w(num)..w(last) {
-            let next = u32_at(in self.params, wrapping_add(w(row.p0), wrapping_add(k, 1)));
-            let ok = self.params.try_set(wrapping_add(w(row.p0), k), next);
+            let next = u32_at(in self.params, w(row.p0) +% (k +% 1));
+            let ok = self.params.try_set(w(row.p0) +% k, next);
             let mut nv = self.val(next);
             nv.b = n32(k);
             self.put_val(next, nv);
@@ -525,7 +541,7 @@ impl Func {
     }
 
     // `dfg.make_inst`: an instruction outside the layout, with no results.
-    pub fn make_inst(inout self, row: InstData) -> u32 {
+    pub fn make_inst(inout self.{insts}, row: InstData) -> u32 {
         let i = n32(self.insts.len());
         self.insts.push(row);
         i
@@ -543,8 +559,17 @@ impl Func {
         self.put_inst(i, row);
     }
 
+    pub fn make_result(inout self, i: u32, ty: u32) {
+        let mut row = self.inst(i);
+        row.r0 = n32(self.results.len());
+        row.rn = 1;
+        let v = self.new_value(ValKind::Result, i, 0, ty);
+        self.results.push(v);
+        self.put_inst(i, row);
+    }
+
     // A pool range holding `vals`.
-    pub fn push_args(inout self, in vals: Slice[u32]) -> u32 {
+    pub fn push_args(inout self.{args}, in vals: Slice[u32]) -> u32 {
         let a0 = n32(self.args.len());
         for k in 0..vals.len() {
             self.args.push(vals.try_get(k).unwrap_or(NONE));
@@ -552,10 +577,10 @@ impl Func {
         a0
     }
 
-    pub fn push_dest(inout self, block: u32, in vals: Slice[u32]) -> u32 {
+    pub fn push_dest(inout self.{args, dests}, block: u32, in vals: Slice[u32]) -> u32 {
         let d = n32(self.dests.len());
         let a0 = self.push_args(in vals);
-        self.dests.push(Dest { block: block, a0: a0, an: n32(vals.len()) });
+        self.dests.push(Dest { block, a0, an: n32(vals.len()) });
         d
     }
 
@@ -573,58 +598,57 @@ impl Func {
         let row = self.inst(i);
         if row.cat == Cat::BrTable {
             let t = self.tables.try_get(w(row.ent)).unwrap_or(TableData { d0: 0, dn: 0 });
-            return wrapping_add(t.d0, k);
+            return t.d0 +% k;
         }
-        wrapping_add(row.d0, k)
+        (row.d0 +% k)
     }
 
     // `append_argument` on a destination.
     pub fn append_dest_arg(inout self, d: u32, v: u32) {
         let mut row = self.dest(d);
-        let end = wrapping_add(w(row.a0), w(row.an));
+        let end = w(row.a0) +% w(row.an);
         if row.an == 0 {
             row.a0 = n32(self.args.len());
         } else if end != self.args.len() {
             let a0 = self.args.len();
             for k in 0..w(row.an) {
-                let p = u32_at(in self.args, wrapping_add(w(row.a0), k));
+                let p = u32_at(in self.args, w(row.a0) +% k);
                 self.args.push(p);
             }
             row.a0 = n32(a0);
         }
         self.args.push(v);
-        row.an = wrapping_add(row.an, 1);
+        row.an = row.an +% 1;
         self.put_dest(d, row);
     }
 
-    pub fn new_table(inout self, in dests: Slice[u32]) -> u32 {
+    pub fn new_table(inout self.{args, dests, tables}, in dests: Slice[u32]) -> u32 {
         // dests: block, then n, then args..., per destination; the
         // default first.
         let t = n32(self.tables.len());
         let d0 = n32(self.dests.len());
         let mut n: u32 = 0;
         let mut pos: u64 = 0;
-        let mut args = ChunkSeq::new[u32]();
         loop {
             if pos >= dests.len() {
                 break;
             }
             let block = dests.try_get(pos).unwrap_or(NONE);
-            let count = w(dests.try_get(wrapping_add(pos, 1)).unwrap_or(0));
-            args.clear();
+            let count = w(dests.try_get(pos +% 1).unwrap_or(0));
+            let a0 = n32(self.args.len());
             for k in 0..count {
-                args.push(dests.try_get(wrapping_add(wrapping_add(pos, 2), k)).unwrap_or(NONE));
+                self.args.push(dests.try_get((pos +% 2) +% k).unwrap_or(NONE));
             }
-            let d = self.push_dest(block, in args.as_slice());
-            n = wrapping_add(n, 1);
-            pos = wrapping_add(wrapping_add(pos, 2), count);
+            self.dests.push(Dest { block, a0, an: n32(count) });
+            n = n +% 1;
+            pos = (pos +% 2) +% count;
         }
-        self.tables.push(TableData { d0: d0, dn: n });
+        self.tables.push(TableData { d0, dn: n });
         t
     }
 
     pub fn new_sig(
-        inout self,
+        inout self.{abi, sigs},
         cc: u32,
         in params: Slice[AbiParam],
         in returns: Slice[AbiParam]
@@ -638,18 +662,12 @@ impl Func {
         for k in 0..returns.len() {
             self.abi.push(returns.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
         }
-        self.sigs.push(SigData {
-            cc: cc,
-            p0: p0,
-            pn: n32(params.len()),
-            r0: r0,
-            rn: n32(returns.len())
-        });
+        self.sigs.push(SigData { cc, p0, pn: n32(params.len()), r0, rn: n32(returns.len()) });
         s
     }
 
     // Declares the user name `ns:index` once.
-    pub fn declare_name(inout self, ns: u32, index: u32) {
+    pub fn declare_name(inout self.{names}, ns: u32, index: u32) {
         let key = wrapping_shl_u64(w(ns), NAME_NS_SHIFT) | w(index);
         for k in 0..self.names.len() {
             if self.names.try_get(k).unwrap_or(0) == key {
@@ -667,7 +685,7 @@ impl Func {
         self.names.try_get(k).unwrap_or(0)
     }
 
-    pub fn new_ext_func(inout self, row: ExtFunc) -> u32 {
+    pub fn new_ext_func(inout self.{ext_funcs, names}, row: ExtFunc) -> u32 {
         if row.kind == NameKind::User {
             self.declare_name(row.ns, row.index);
         }
@@ -682,7 +700,7 @@ impl Func {
         let ok = self.ext_funcs.try_set(w(f), row);
     }
 
-    pub fn new_global(inout self, row: GlobalData) -> u32 {
+    pub fn new_global(inout self.{globals, names}, row: GlobalData) -> u32 {
         self.declare_name(row.ns, row.index);
         let g = n32(self.globals.len());
         self.globals.push(row);
@@ -695,9 +713,9 @@ impl Func {
         let ok = self.globals.try_set(w(g), row);
     }
 
-    pub fn new_slot(inout self, size: u32, align_shift: u32) -> u32 {
+    pub fn new_slot(inout self.{slots}, size: u32, align_shift: u32) -> u32 {
         let s = n32(self.slots.len());
-        self.slots.push(SlotData { size: size, align_shift: align_shift });
+        self.slots.push(SlotData { size, align_shift });
         s
     }
 
@@ -706,21 +724,19 @@ impl Func {
             return false;
         }
         for k in 0..data.len() {
-            if self.bytes.try_get(wrapping_add(w(at.b0), k)).unwrap_or(0)
-                != data.try_get(k).unwrap_or(0)
-            {
+            if self.bytes.try_get(w(at.b0) +% k).unwrap_or(0) != data.try_get(k).unwrap_or(0) {
                 return false;
             }
         }
         true
     }
 
-    fn push_bytes(inout self, in data: Slice[u8]) -> Bytes {
+    fn push_bytes(inout self.{bytes}, in data: Slice[u8]) -> Bytes {
         let b0 = n32(self.bytes.len());
         for k in 0..data.len() {
             self.bytes.push(data.try_get(k).unwrap_or(0));
         }
-        Bytes { b0: b0, bn: n32(data.len()) }
+        Bytes { b0, bn: n32(data.len()) }
     }
 
     // `dfg.constants.insert`: the same bytes get the same constant.
@@ -738,7 +754,7 @@ impl Func {
     }
 
     // `dfg.immediates.push`.
-    pub fn push_immediate(inout self, in data: Slice[u8]) -> u32 {
+    pub fn push_immediate(inout self.{bytes, immediates}, in data: Slice[u8]) -> u32 {
         let c = n32(self.immediates.len());
         let at = self.push_bytes(in data);
         self.immediates.push(at);
@@ -949,7 +965,7 @@ impl Func {
     }
 
     // `sized_stack_slots[slot].size = size`.
-    pub fn set_slot_size(inout self, slot: u32, size: u32) {
+    pub fn set_slot_size(inout self.{slots}, slot: u32, size: u32) {
         let mut x = self.slots.try_get(w(slot)).unwrap_or(SlotData { size: 0, align_shift: 0 });
         x.size = size;
         let ok = self.slots.try_set(w(slot), x);
@@ -957,12 +973,12 @@ impl Func {
 
     // `sized_stack_slots[slot]` shrinks to nothing (the cold outliner moves
     // a slot's contents to the helper).
-    pub fn zero_slot(inout self, slot: u32) {
+    pub fn zero_slot(inout self.{slots}, slot: u32) {
         let ok = self.slots.try_set(w(slot), SlotData { size: 0, align_shift: 0 });
     }
 
     // `UserFuncName::user(ns, index)`.
-    pub fn set_name(inout self, ns: u32, index: u32) {
+    pub fn set_name(inout self.{name_index, name_ns}, ns: u32, index: u32) {
         self.name_ns = ns;
         self.name_index = index;
     }
@@ -981,7 +997,7 @@ impl Func {
         if k >= row.an {
             return;
         }
-        let ok = self.args.try_set(wrapping_add(w(row.a0), w(k)), v);
+        let ok = self.args.try_set(w(row.a0) +% w(k), v);
     }
 
     // Argument `k` of destination `d` (`BlockCall::set_argument`).
@@ -990,7 +1006,7 @@ impl Func {
         if k >= row.an {
             return;
         }
-        let ok = self.args.try_set(wrapping_add(w(row.a0), w(k)), v);
+        let ok = self.args.try_set(w(row.a0) +% w(k), v);
     }
 
     // A destination keeps its argument words but goes to another block.
@@ -1007,18 +1023,18 @@ impl Func {
         if k >= row.an {
             return;
         }
-        for j in w(k)..wrapping_sub(w(row.an), 1) {
-            let next = u32_at(in self.args, wrapping_add(w(row.a0), wrapping_add(j, 1)));
-            let ok = self.args.try_set(wrapping_add(w(row.a0), j), next);
+        for j in w(k)..(w(row.an) -% 1) {
+            let next = u32_at(in self.args, w(row.a0) +% (j +% 1));
+            let ok = self.args.try_set(w(row.a0) +% j, next);
         }
-        row.an = wrapping_sub(row.an, 1);
+        row.an = row.an -% 1;
         self.put_dest(d, row);
     }
 
     // Destination `d` becomes a new call of `block` with `vals`.
-    pub fn replace_dest(inout self, d: u32, block: u32, in vals: Slice[u32]) {
+    pub fn replace_dest(inout self.{args, dests}, d: u32, block: u32, in vals: Slice[u32]) {
         let a0 = self.push_args(in vals);
-        self.put_dest(d, Dest { block: block, a0: a0, an: n32(vals.len()) });
+        self.put_dest(d, Dest { block, a0, an: n32(vals.len()) });
     }
 
     // `dfg.clone_inst`: the same instruction with fresh results and its
@@ -1032,26 +1048,29 @@ impl Func {
         row.srcloc = NONE;
         row.a0 = n32(self.args.len());
         for k in 0..w(src.an) {
-            let a = u32_at(in self.args, wrapping_add(w(src.a0), k));
+            let a = u32_at(in self.args, w(src.a0) +% k);
             self.args.push(a);
         }
         row.d0 = n32(self.dests.len());
         let nd = if src.cat == Cat::BrTable { 0 } else { src.dn };
         for k in 0..w(nd) {
-            let d = self.dest(wrapping_add(src.d0, n32(k)));
+            let d = self.dest(src.d0 +% n32(k));
             let a0 = n32(self.args.len());
             for j in 0..w(d.an) {
-                let a = u32_at(in self.args, wrapping_add(w(d.a0), j));
+                let a = u32_at(in self.args, w(d.a0) +% j);
                 self.args.push(a);
             }
-            self.dests.push(Dest { block: d.block, a0: a0, an: d.an });
+            self.dests.push(Dest { block: d.block, a0, an: d.an });
         }
         let n = self.make_inst(row);
-        let mut types = ChunkSeq::new[u32]();
+        row.r0 = n32(self.results.len());
+        row.rn = src.rn;
         for k in 0..w(src.rn) {
-            types.push(self.val(self.result(i, n32(k))).ty);
+            let ty = self.val(self.result(i, n32(k))).ty;
+            let result = self.new_value(ValKind::Result, n, n32(k), ty);
+            self.results.push(result);
         }
-        self.make_results(n, in types.as_slice());
+        self.put_inst(n, row);
         n
     }
 }

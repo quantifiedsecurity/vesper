@@ -10,7 +10,7 @@ use @vesper-std/env::{current_exe_bytes};
 use @vesper-std/fs::{IoError, is_file_path, process_id, remove_file};
 use @vesper-std/process::{
     ProcCommand, arg_bytes, command_path, env_bytes, null, release, spawn, stderr_stream, stdio,
-    stdout_stream, wait
+    stdout_stream
 };
 use super::frontmatter::{contains};
 use super::single::{scratch_directory};
@@ -46,10 +46,11 @@ fn push_decimal(inout target: ChunkSeq[u8], n: u64) {
     if n >= DECIMAL_BASE {
         push_decimal(inout target, n / DECIMAL_BASE);
     }
-    target.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, DIGIT_ZERO)));
+    target.push(wrapping_u8((n % DECIMAL_BASE) +% DIGIT_ZERO));
 }
 
-fn add_arguments(inout command: ProcCommand, in list: Slice[u8]) eff [Ffi[StdProcess]] {
+fn with_arguments(sink command: ProcCommand, in list: Slice[u8]) -> ProcCommand {
+    let mut command = command;
     let mut at: u64 = 0;
     loop {
         if at >= list.len() {
@@ -60,11 +61,12 @@ fn add_arguments(inout command: ProcCommand, in list: Slice[u8]) eff [Ffi[StdPro
             if end >= list.len() || list.try_get(end).unwrap_or(0) == 0 {
                 break;
             }
-            end = wrapping_add(end, 1);
+            end = end +% 1;
         }
         arg_bytes(inout command, in list[at..end]);
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
+    command
 }
 
 fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
@@ -85,7 +87,7 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
 fn build_component(
     in path: Slice[u8],
     in target: Slice[u8]
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
     let me = handle Fail[IoError] in {
         Option::Some(current_exe_bytes())
     } with {
@@ -109,7 +111,7 @@ fn build_component(
         Result::Ok(child) => child,
         Result::Err(_e) => return false,
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     release(sink child);
     match waited {
         Result::Ok(status) => status.exited && status.code == 0,
@@ -127,7 +129,7 @@ fn run_host(
     in trailing: Slice[u8]
 ) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let host = locate(in HOST_TOOL.as_bytes());
-    if host.len() == 0 {
+    if host.is_empty() {
         return Option::None;
     }
     let mut command = command_path(in host.as_slice());
@@ -135,10 +137,10 @@ fn run_host(
     let mut budget: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_decimal(inout budget, fuel);
     arg_bytes(inout command, in budget.as_slice());
-    add_arguments(inout command, in grants);
+    let mut command = with_arguments(sink command, in grants);
     arg_bytes(inout command, in ARGS_SEPARATOR.as_bytes());
     arg_bytes(inout command, in path);
-    add_arguments(inout command, in trailing);
+    let mut command = with_arguments(sink command, in trailing);
     // As `tool_commands::run` does: the host's compiler is this one.
     let me = handle Fail[IoError] in {
         Option::Some(current_exe_bytes())
@@ -154,14 +156,14 @@ fn run_host(
         Result::Ok(child) => child,
         Result::Err(_e) => return Option::None,
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     release(sink child);
     match waited {
         Result::Ok(status) => {
             if status.exited {
                 return Option::Some(wrapping_u64(status.code) & STATUS_MASK);
             }
-            Option::Some(wrapping_add(SIGNAL_STATUS_BASE, widen_u64(status.signal)))
+            Option::Some(SIGNAL_STATUS_BASE +% widen_u64(status.signal))
         },
         Result::Err(_e) => Option::None,
     }

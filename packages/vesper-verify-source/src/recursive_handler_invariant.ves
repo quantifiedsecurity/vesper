@@ -1,5 +1,6 @@
 // Prove a caller postcondition inductive across a cycle of scalar tail calls.
 // The seed and each phase's transition use the ordinary checked proof paths.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/front::kinds::{k_eof, k_lower, k_upper, k_int, k_suffixed_int};
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32, push_decimal};
@@ -88,7 +89,7 @@ fn take_name(inout p: Parser, expected: u32, tag: u8) -> bool {
     identifier(inout p, tag) == Option::Some(expected)
 }
 
-fn contains(in names: ChunkSeq[u32], id: u32) -> bool {
+fn contains(in names: Slice[u32], id: u32) -> bool {
     for known in names {
         if known == id {
             return true;
@@ -109,7 +110,7 @@ fn parameters(inout p: Parser, in src: Slice[u8]) -> Option[Parameters] {
         }
         let explicit_in = take_word(inout p, in src, in "in");
         let name = identifier(inout p, k_lower())?;
-        if contains(in names, name)
+        if contains(in names.as_slice(), name)
             || !take_word(inout p, in src, in ":")
             || !take_word(inout p, in src, in WORD)
         {
@@ -124,16 +125,16 @@ fn parameters(inout p: Parser, in src: Slice[u8]) -> Option[Parameters] {
             break;
         }
     }
-    Option::Some(Parameters { names: names, end: end })
+    Option::Some(Parameters { names, end })
 }
 
 fn close(inout p: Parser, in src: Slice[u8]) -> bool {
     let mut depth = 1u64;
     while kind(in p) != k_eof() {
         if take_word(inout p, in src, in "{") {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if take_word(inout p, in src, in "}") {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 return true;
             }
@@ -187,7 +188,7 @@ fn caller(inout p: Parser, in src: Slice[u8]) -> Option[Caller] {
         }
     }
     let clause_end = start(in p);
-    if assumed.len() == 0 || !take_word(inout p, in src, in "{") {
+    if assumed.is_empty() || !take_word(inout p, in src, in "{") {
         return Option::None;
     }
     let handle_start = start(in p);
@@ -231,13 +232,13 @@ fn caller(inout p: Parser, in src: Slice[u8]) -> Option[Caller] {
         let explicit_in = take_word(inout p, in src, in "in");
         let at = start(in p);
         let name = identifier(inout p, k_lower())?;
-        if !contains(in params.names, name) {
+        if !contains(in params.names.as_slice(), name) {
             return Option::None;
         }
         if arity == 0 {
             rank_argument = Span { start: at, end: p.last_end };
         }
-        arity = wrapping_add(arity, 1);
+        arity = arity +% 1;
         if !take_word(inout p, in src, in ",") {
             if !take_word(inout p, in src, in ")") {
                 return Option::None;
@@ -271,22 +272,22 @@ fn caller(inout p: Parser, in src: Slice[u8]) -> Option[Caller] {
         return Option::None;
     }
     Option::Some(Caller {
-        name: name,
+        name,
         start: first,
         end: p.last_end,
         after: p.pos,
-        signature_end: signature_end,
+        signature_end,
         parameters_end: params.end,
-        effect: effect,
-        helper: helper,
-        entry: entry,
-        call_end: call_end,
-        arity: arity,
-        rank_argument: rank_argument,
+        effect,
+        helper,
+        entry,
+        call_end,
+        arity,
+        rank_argument,
         seed: Span { start: seed_start, end: seed_end },
         clauses: Span { start: clause_start, end: clause_end },
-        assumed: assumed,
-        handle_start: handle_start
+        assumed,
+        handle_start
     })
 }
 
@@ -319,7 +320,7 @@ fn tail_prefix(inout p: Parser, in src: Slice[u8], in names: ChunkSeq[u32]) -> O
         }
         if take_word(inout p, in src, in "let") {
             let name = identifier(inout p, k_lower())?;
-            if contains(in names, name)
+            if contains(in names.as_slice(), name)
                 || spells(in p, in src, in "mut")
                 || (!spells(in p, in src, in "=") && !spells(in p, in src, in ":"))
             {
@@ -329,7 +330,7 @@ fn tail_prefix(inout p: Parser, in src: Slice[u8], in names: ChunkSeq[u32]) -> O
             continue;
         }
         if spells(in p, in src, in "{") {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         }
         if spells(in p, in src, in "}") {
             depth = checked_sub_u64(depth, 1)?;
@@ -371,7 +372,7 @@ fn helper(inout p: Parser, in src: Slice[u8], in outer: Caller) -> Option[Helper
         || (kind(in p) != k_int()
             && kind(in p) != k_suffixed_int()
             && !(kind(in p) == k_lower()
-                && contains(in params.names, token_sym(in p.tokens, p.pos))))
+                && contains(in params.names.as_slice(), token_sym(in p.tokens, p.pos))))
     {
         return Option::None;
     }
@@ -384,7 +385,7 @@ fn helper(inout p: Parser, in src: Slice[u8], in outer: Caller) -> Option[Helper
     }
     let prefix = tail_prefix(inout p, in src, in params.names)?;
     let next = identifier(inout p, k_lower())?;
-    if contains(in params.names, next) || !take_word(inout p, in src, in "(") {
+    if contains(in params.names.as_slice(), next) || !take_word(inout p, in src, in "(") {
         return Option::None;
     }
     for i in 0..params.names.len() {
@@ -407,23 +408,17 @@ fn helper(inout p: Parser, in src: Slice[u8], in outer: Caller) -> Option[Helper
     {
         return Option::None;
     }
-    Option::Some(Helper {
-        name: name,
-        spelling: spelling,
-        next: next,
-        header: header,
-        prefix: prefix
-    })
+    Option::Some(Helper { name, spelling, next, header, prefix })
 }
 
-fn closed_cycle(in outer: Caller, in phases: ChunkSeq[Helper]) -> bool {
-    let mut seen = ChunkSeq::new[u32]();
+fn closed_cycle(in outer: Caller, in phases: Slice[Helper]) -> bool {
+    // A deterministic chain ending at its start is simple if it never returns early.
     let mut target = outer.helper;
     for i in 0..phases.len() {
-        if contains(in seen, target) {
+        if i != 0 && target == outer.helper {
             return false;
         }
-        seen.push(target);
+
         let mut found = false;
         for phase in phases {
             if phase.name == target {
@@ -436,7 +431,7 @@ fn closed_cycle(in outer: Caller, in phases: ChunkSeq[Helper]) -> bool {
             return false;
         }
     }
-    phases.len() != 0 && target == outer.helper
+    ! phases.is_empty() && target == outer.helper
 }
 
 // A phase name used as a value, shadowed locally, or called away from the
@@ -449,7 +444,7 @@ fn mentions_function(in p: Parser, in names: ChunkSeq[u32], span: Span) -> bool 
         }
         if at >= span.start
             && p.tokens.kind.try_get(i).unwrap_or(k_eof()) == k_lower()
-            && contains(in names, token_sym(in p.tokens, i))
+            && contains(in names.as_slice(), token_sym(in p.tokens, i))
         {
             return true;
         }
@@ -463,7 +458,7 @@ fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Op
     for i in 0..p.tokens.kind.len() {
         let mut first = w32(in p.tokens.start, i);
         let end = token_end(in p.tokens, i);
-        let raw_end = wrapping_add(first, 2);
+        let raw_end = first +% 2;
         if end >= raw_end && src[first..raw_end].eq(in "r#".as_bytes()) {
             first = raw_end;
         }
@@ -481,7 +476,7 @@ fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Op
     }
     let mut effect: Option[Span] = Option::None;
     let mut phases = ChunkSeq::new[Helper]();
-    let mut functions = ChunkSeq::new[u32]();
+    let mut functions = take_vector[u32](inout p.work.ids);
     functions.push(outer.name);
     while kind(in p) != k_eof() {
         let first = start(in p);
@@ -500,7 +495,7 @@ fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Op
             effect = Option::Some(Span { start: first, end: p.last_end });
         } else {
             let phase = helper(inout p, in src, in outer)?;
-            if contains(in functions, phase.name) {
+            if contains(in functions.as_slice(), phase.name) {
                 return Option::None;
             }
             functions.push(phase.name);
@@ -510,7 +505,7 @@ fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Op
     let effect = effect?;
     let before = Span { start: outer.signature_end, end: outer.entry.start };
     let after = Span { start: outer.entry.end, end: outer.end };
-    if !closed_cycle(in outer, in phases)
+    if !closed_cycle(in outer, in phases.as_slice())
         || mentions_function(in p, in functions, before)
         || mentions_function(in p, in functions, after)
     {
@@ -521,6 +516,7 @@ fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Op
             return Option::None;
         }
     }
+    return_vector[u32](inout p.work.ids, sink functions);
     // Deleting the recursive edge must not mask an ill-typed base, call,
     // effect row, or ownership obligation in the original program.
     let mut original = ChunkSeq::new[u8]();
@@ -538,18 +534,19 @@ fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Op
     Option::Some(Induction {
         caller: outer,
         base: String::from_utf8(in base.as_slice())?,
-        effect: effect,
-        phases: phases
+        effect,
+        phases
     })
 }
 
 fn step_source(
+    inout p.{work.bytes}: Parser,
     in src: Slice[u8],
     in outer: Caller,
     effect: Span,
-    in phases: ChunkSeq[Helper]
+    in phases: Slice[Helper]
 ) -> Option[String] {
-    let mut step = ChunkSeq::new[u8]();
+    let mut step = take_vector[u8](inout p.work.bytes);
     step.extend(in src[effect.start.. effect.end]);
     step.extend(in "\n".as_bytes());
     for phase in phases {
@@ -583,7 +580,7 @@ fn step_source(
     // preservation query. No value of the selector omits a possible phase.
     let mut index = 0u64;
     for phase in phases {
-        let another = wrapping_add(index, 1) < phases.len();
+        let another = (index +% 1) < phases.len();
         if another {
             step.extend(in "if ".as_bytes());
             step.extend(in PHASE.as_bytes());
@@ -602,10 +599,12 @@ fn step_source(
         } else if index != 0 {
             step.extend(in " } ".as_bytes());
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     step.extend(in src[outer.call_end..outer.end]);
-    String::from_utf8(in step.as_slice())
+    let result = String::from_utf8(in step.as_slice());
+    return_vector[u8](inout p.work.bytes, sink step);
+    result
 }
 
 fn checked_original(in executable: Str) -> bool {
@@ -639,10 +638,11 @@ pub fn verify(
     let mut status = initial.status;
     if status == VERIFIED {
         if let Option::Some(step) = step_source(
+            inout p,
             in src,
             in proof.caller,
             proof.effect,
-            in proof.phases
+            in proof.phases.as_slice()
         ) {
             let mut capture = self::replay::Capture::Disabled;
             let mut batch = self::component_cache::empty();
@@ -676,7 +676,7 @@ pub fn verify(
         return Option::None;
     }
     Option::Some(Outcome {
-        status: status,
+        status,
         after: proof.caller.after,
         end: proof.caller.end,
         clause_start: proof.caller.signature_end,

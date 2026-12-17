@@ -9,7 +9,7 @@ fn emit_new(
 ) -> Result[Tx, TcpFail] {
     let start = t.snd_nxt;
     let fin_len: u64 = if fin { 1 } else { 0 };
-    let end = wrapping_add(wrapping_add(start, widen_u64(len)), fin_len);
+    let end = (start +% widen_u64(len)) +% fin_len;
     let mut entry = no_seg();
     entry.start = start;
     entry.end = end;
@@ -26,9 +26,9 @@ fn emit_new(
     }
     t.snd_nxt = end;
     if fin {
-        t.fin_abs = Option::Some(wrapping_sub(end, 1));
+        t.fin_abs = Option::Some(end -% 1);
     }
-    let i = wrapping_sub(t.sent_len, 1);
+    let i = t.sent_len -% 1;
     emit_entry(inout t, now, i, send_base, in send, inout r#out, false)
 }
 
@@ -36,14 +36,14 @@ fn check_view(s: SentSeg, send_base: u64, send_len: u64, out_len: u64) -> Option
     let ds = seg_data_start(s);
     let de = seg_data_end(s);
     if de > ds {
-        let start = wrapping_sub(ds, 1);
-        let end = wrapping_sub(de, 1);
+        let start = ds -% 1;
+        let end = de -% 1;
         let view_end = sat_add64(send_base, send_len);
         if start < send_base || end > view_end {
-            return Option::Some(TcpFail::SendViewMissing { start: start, end: end });
+            return Option::Some(TcpFail::SendViewMissing { start, end });
         }
     }
-    if out_len < wrapping_add(MAX_HEADER_LEN, wrapping_sub(de, ds)) {
+    if out_len < (MAX_HEADER_LEN +% (de -% ds)) {
         return Option::Some(TcpFail::BufferTooSmall);
     }
     Option::None
@@ -73,14 +73,14 @@ fn base_options(in t: Tcb, now: u64, syn: bool) -> Opts {
 }
 
 fn fill_sack(in t: Tcb, inout o: Opts, room: u64) {
-    if !t.sack_ok || t.ooo.len() == 0 {
+    if !t.sack_ok || t.ooo.is_empty() {
         return;
     }
     let space = min64(sat_sub64(MAX_OPTIONS_LEN, opts_encoded_len(o)), room);
     if space < SACK_ONE_BLOCK_LEN {
         return;
     }
-    let max_blocks = min64(wrapping_sub(space, 4) / 8, 4);
+    let max_blocks = min64((space -% 4) / 8, 4);
     // Most recently updated ranges first (RFC 2018 §4).
     let mut last_stamp = max_u64();
     let mut n: u64 = 0;
@@ -115,7 +115,7 @@ fn fill_sack(in t: Tcb, inout o: Opts, room: u64) {
                         right: seqmap_seq(t.rcv_isn, b.end)
                     }
                 );
-                n = wrapping_add(n, 1);
+                n = n +% 1;
             },
         }
     }
@@ -132,16 +132,16 @@ fn advertised_window(inout t: Tcb, syn: bool) -> u16 {
     let wnd = sat_sub64(adv_right, t.rcv_nxt);
     if syn {
         let w = min64(wnd, MAX_UNSCALED_WINDOW);
-        t.rcv_adv_right = max64(t.rcv_adv_right, wrapping_add(t.rcv_nxt, w));
+        t.rcv_adv_right = max64(t.rcv_adv_right, t.rcv_nxt +% w);
         return wrapping_u16(w);
     }
     let shift = widen_u64(t.rcv_wscale);
     let scaled = min64(shr64(wnd, shift), MAX_UNSCALED_WINDOW);
-    t.rcv_adv_right = max64(t.rcv_adv_right, wrapping_add(t.rcv_nxt, shl64(scaled, shift)));
+    t.rcv_adv_right = max64(t.rcv_adv_right, t.rcv_nxt +% shl64(scaled, shift));
     wrapping_u16(scaled)
 }
 
-fn after_ack_sent(inout t: Tcb) {
+fn after_ack_sent(inout t.{ack_now, ack_pending, delack_deadline, last_ack_sent, rcv_nxt}: Tcb) {
     t.ack_now = false;
     t.ack_pending = 0;
     t.delack_deadline = Option::None;
@@ -164,7 +164,7 @@ fn emit_ack(inout t: Tcb, now: u64, inout r#out: Slice[u8]) -> Result[Tx, TcpFai
         seq: seqmap_seq(t.snd_isn, t.snd_nxt),
         ack: seqmap_seq(t.rcv_isn, t.rcv_nxt),
         flags: ack_bit(),
-        window: window,
+        window,
         urgent: 0
     };
     let n = match write_header(inout r#out, h, o) {
@@ -180,8 +180,8 @@ fn emit_ack(inout t: Tcb, now: u64, inout r#out: Slice[u8]) -> Result[Tx, TcpFai
         },
     }
     after_ack_sent(inout t);
-    t.stats.segments_sent = wrapping_add(t.stats.segments_sent, 1);
-    Result::Ok(Tx { len: n, edt_ns: now, ips: ips, entry: false, pn: 0, bytes: 0 })
+    t.stats.segments_sent = t.stats.segments_sent +% 1;
+    Result::Ok(Tx { len: n, edt_ns: now, ips, entry: false, pn: 0, bytes: 0 })
 }
 
 fn emit_entry(
@@ -208,7 +208,7 @@ fn emit_entry(
     }
     let ds = seg_data_start(s);
     let de = seg_data_end(s);
-    let payload_len = wrapping_sub(de, ds);
+    let payload_len = de -% ds;
     let mut o = base_options(in t, now, s.syn);
     if !s.syn {
         let peer = if t.peer_mss < min_send_mss() {
@@ -217,7 +217,7 @@ fn emit_entry(
             t.peer_mss
         };
         let total = widen_u64(if peer > t.cfg.mss { t.cfg.mss } else { peer });
-        let used = wrapping_add(payload_len, opts_encoded_len(o));
+        let used = payload_len +% opts_encoded_len(o);
         fill_sack(in t, inout o, sat_sub64(total, used));
     }
     let with_ack = t.have_irs;
@@ -236,7 +236,7 @@ fn emit_entry(
     if s.fin {
         flags = flags | fin_bit();
     }
-    if payload_len > 0 && wrapping_sub(de, 1) == t.write_end {
+    if payload_len > 0 && (de -% 1) == t.write_end {
         flags = flags | psh_bit();
     }
     let h = Hdr {
@@ -248,8 +248,8 @@ fn emit_entry(
         } else {
             0
         },
-        flags: flags,
-        window: window,
+        flags,
+        window,
         urgent: 0
     };
     let hl = match write_header(inout r#out, h, o) {
@@ -259,10 +259,10 @@ fn emit_entry(
         },
     };
     if payload_len > 0 {
-        let off = wrapping_sub(wrapping_sub(ds, 1), send_base);
+        let off = (ds -% 1) -% send_base;
         copy_into(in send, off, inout r#out, hl, payload_len);
     }
-    let n = wrapping_add(hl, payload_len);
+    let n = hl +% payload_len;
     match fill_checksum_n(ips, inout r#out, n) {
         Result::Ok(u) => (),
         Result::Err(e) => {
@@ -271,7 +271,7 @@ fn emit_entry(
     }
 
     let pn = t.next_pn;
-    t.next_pn = wrapping_add(t.next_pn, 1);
+    t.next_pn = t.next_pn +% 1;
     let bytes = seg_bytes(s);
     // The wrapper asks its controller for the departure time and moves
     // `sent_ns` with `tcb_commit_edt` when it is later than `now`.
@@ -285,8 +285,8 @@ fn emit_entry(
         if is_some(t.recovery_point) {
             e.rexmit_in_recovery = true;
         }
-        t.stats.retransmits = wrapping_add(t.stats.retransmits, 1);
-        t.stats.retransmitted_bytes = wrapping_add(t.stats.retransmitted_bytes, payload_len);
+        t.stats.retransmits = t.stats.retransmits +% 1;
+        t.stats.retransmitted_bytes = t.stats.retransmitted_bytes +% payload_len;
     } else if !is_some(t.timed) && !s.syn {
         t.timed = Option::Some(pn);
     }
@@ -301,7 +301,7 @@ fn emit_entry(
     if with_ack {
         after_ack_sent(inout t);
     }
-    t.stats.segments_sent = wrapping_add(t.stats.segments_sent, 1);
+    t.stats.segments_sent = t.stats.segments_sent +% 1;
     t.edt_entry = Option::Some(i);
-    Result::Ok(Tx { len: n, edt_ns: edt_ns, ips: ips, entry: true, pn: pn, bytes: bytes })
+    Result::Ok(Tx { len: n, edt_ns, ips, entry: true, pn, bytes })
 }

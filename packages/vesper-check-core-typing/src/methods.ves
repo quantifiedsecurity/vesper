@@ -9,6 +9,7 @@
 // The checker reports no E1531 view diagnostics, which the clean corpus
 // never raises.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{default_type, substitute, vars_new, TyKind, TyMode};
@@ -22,9 +23,9 @@ use self::exprs::{
 use self::report::{error, fail, help, widening_error};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
-use self::floats::{float_to_integer};
+use self::floats::{float_to_integer, integer_after};
 use self::intrinsics::{paths_overlap};
-use self::opfacts::{mark_narrow, mark_partial};
+use self::opfacts::{mark_narrow, mark_partial, place_root};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -78,6 +79,9 @@ const SEQ_LAST: u8 = 26;
 const SEQ_TRY_SET: u8 = 27;
 const SEQ_CLEAR: u8 = 28;
 const SEQ_TRUNCATE: u8 = 29;
+use @vesper/check-data::names::{region_sequence_arity, RESERVE_EXACT, TRY_RESERVE_EXACT};
+use self::regions::{require_sequence_region};
+
 const SEQ_RESERVE: u8 = 30;
 const SEQ_EXTEND: u8 = 31;
 const SEQ_EXTEND_ASCII_LOWERCASE: u8 = 32;
@@ -137,7 +141,7 @@ fn unhandled() -> Typed {
 }
 
 fn typed_as(ty: u32) -> Typed {
-    Typed { handled: true, ty: ty }
+    Typed { handled: true, ty }
 }
 
 // `strings::is_string_type`.
@@ -174,7 +178,7 @@ pub fn peek_type(inout ck: Ck, e: u32) -> u32 {
         return byte_string_type(inout ck);
     }
     let hole = ck.ctx.types.infer;
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = place_of(in ck, e, inout path);
     if root != NONE32 {
         let bind_index = lookup(in ck, root);
@@ -195,12 +199,13 @@ pub fn peek_type(inout ck: Ck, e: u32) -> u32 {
     if recorded == NONE32 {
         return hole;
     }
-    recorded
+    let checked_result = recorded;
+    return_vector[u32](inout ck.work.ids, sink path);
+    checked_result
 }
 
 fn is_place(in ck: Ck, e: u32) -> bool {
-    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    place_of(in ck, e, inout path) != NONE32
+    place_root(in ck, e) != NONE32
 }
 
 // The name of the struct an unqualified struct literal builds, when the
@@ -280,7 +285,7 @@ pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
     if ck.skip || base_ty == hole {
         return hole;
     }
-    let index = inherent_index(inout ck, base_ty, callee.y);
+    let index = inherent_index(in ck, base_ty, callee.y);
     if index == NONE32 && !trait_method(in ck, callee.y) {
         // No trait declares the method: `traits.resolve` finds none.
         return hole;
@@ -316,7 +321,7 @@ pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
 }
 
 // The world function `Type::method` for a receiver of type `ty`, or NONE32.
-pub fn inherent_index(inout ck: Ck, ty: u32, method: u32) -> u32 {
+pub fn inherent_index(in ck: Ck, ty: u32, method: u32) -> u32 {
     if ck.ctx.types.kind(ty) != TyKind::Named {
         return NONE32;
     }
@@ -541,7 +546,7 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         return unhandled();
     }
     if is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
-        && inherent_index(inout ck, base_ty, callee.y) != NONE32
+        && inherent_index(in ck, base_ty, callee.y) != NONE32
     {
         return unhandled();
     }
@@ -637,9 +642,8 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         named(inout ck, known.u8_)
     } else if op == OP_TRY_BYTE_AT {
         let option_sym = ck.ctx.names.intern(in "Option".as_bytes());
-        let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        targs.push(named(inout ck, known.u8_));
-        ck.ctx.types.named(option_sym, in targs)
+        let byte_ty = named(inout ck, known.u8_);
+        ck.ctx.types.named1(option_sym, byte_ty)
     } else if op == OP_PUSH_CHAR {
         named(inout ck, known.bool_)
     } else {
@@ -653,7 +657,9 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
 // `seq::is_seq_type` and `seq::is_slice_type`.
 pub fn is_seq(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == ck.ctx.world.k.chunk_seq && node.n == 1
+    node.kind == TyKind::Named
+        && ((node.name == ck.ctx.world.k.chunk_seq && node.n == 1)
+            || (node.name == ck.ctx.world.k.region_seq && node.n == 2))
 }
 
 pub fn is_slice(in ck: Ck, ty: u32) -> bool {
@@ -667,21 +673,44 @@ pub fn is_seq_or_slice(in ck: Ck, ty: u32) -> bool {
 
 // The element type of a `ChunkSeq[T]` or `Slice[T]`.
 pub fn seq_elem(in ck: Ck, ty: u32) -> u32 {
-    ck.ctx.types.arg(ty, 0)
+    let index: u64 = if ck.ctx.types.name(ty) == ck.ctx.world.k.region_seq {
+        1
+    } else {
+        0
+    };
+    ck.ctx.types.arg(ty, index)
 }
 
-fn option_of(inout ck: Ck, ty: u32) -> u32 {
+fn option_of(
+    inout ck.{
+        ctx.names,
+        ctx.types.hashes,
+        ctx.types.items,
+        ctx.types.mask,
+        ctx.types.nodes,
+        ctx.types.passes,
+        ctx.types.slots
+    }: Ck,
+    ty: u32
+) -> u32 {
     let option_sym = ck.ctx.names.intern(in "Option".as_bytes());
-    let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    targs.push(ty);
-    ck.ctx.types.named(option_sym, in targs)
+    ck.ctx.types.named1(option_sym, ty)
 }
 
-pub fn slice_of(inout ck: Ck, elem_ty: u32) -> u32 {
-    let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    targs.push(elem_ty);
+pub fn slice_of(
+    inout ck.{
+        ctx.types.hashes,
+        ctx.types.items,
+        ctx.types.mask,
+        ctx.types.nodes,
+        ctx.types.passes,
+        ctx.types.slots,
+        ctx.world.k.slice
+    }: Ck,
+    elem_ty: u32
+) -> u32 {
     let slice_sym = ck.ctx.world.k.slice;
-    ck.ctx.types.named(slice_sym, in targs)
+    ck.ctx.types.named1(slice_sym, elem_ty)
 }
 
 // The receiver of a shared whole view (`s.as_slice()` or `s.as_bytes()`),
@@ -725,7 +754,7 @@ pub fn shared_sequence_view(inout ck: Ck, source: u32, actual: u32, expected: u3
     }
 }
 
-pub fn byte_string_type(inout ck: Ck) -> u32 {
+pub fn byte_string_type(inout ck.{ctx.types, ctx.world.k}: Ck) -> u32 {
     let known = ck.ctx.world.k;
     let byte = named(inout ck, known.u8_);
     slice_of(inout ck, byte)
@@ -741,7 +770,7 @@ copy struct SeqOp {
 }
 
 fn seq_op(code: u8, total: bool) -> SeqOp {
-    SeqOp { code: code, total: total, bytes: 0, write: false }
+    SeqOp { code, total, bytes: 0, write: false }
 }
 
 // `Wide::parse`: `[try_](read|write)_u(16|32|64)_(le|be)`, comparing the
@@ -776,7 +805,7 @@ fn wide_op(in ck: Ck, method: u32) -> SeqOp {
             name.extend(in "_le".as_bytes());
         }
         if ck.ctx.names.lookup(in name.as_slice()) == method {
-            return SeqOp { code: SEQ_WIDE, total: total, bytes: bytes, write: write };
+            return SeqOp { code: SEQ_WIDE, total, bytes, write };
         }
     }
     seq_op(OP_NONE, false)
@@ -905,6 +934,12 @@ pub const NO_RECEIVER_PASS: u8 = 255;
 // (`SeqOp::receiver_pass`, which `element_paths` asks), else NO_RECEIVER_PASS.
 pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> u8 {
     if is_seq_or_slice(in ck, ty) {
+        if ck.ctx.types.name(ty) == ck.ctx.world.k.region_seq
+            && (is_method(in ck, method, RESERVE_EXACT)
+                || is_method(in ck, method, TRY_RESERVE_EXACT))
+        {
+            return P_INOUT;
+        }
         let seq = is_seq(in ck, ty);
         let op = seq_resolve(in ck, method, seq, operands);
         if op.code == OP_NONE {
@@ -1069,7 +1104,7 @@ fn seq_source_arg(op: SeqOp, i: u64) -> bool {
 // reads (an implicit view of, or a view of) the sequence `receiver` the
 // operation writes. Comparisons only read both.
 fn source_overlaps_receiver(
-    in ck: Ck,
+    inout ck: Ck,
     op: SeqOp,
     receiver: u32,
     source: u32,
@@ -1079,11 +1114,6 @@ fn source_overlaps_receiver(
     if c == SEQ_BYTES_EQ || c == SEQ_BYTES_CMP || c == SEQ_EQ_IGNORE_ASCII_CASE {
         return false;
     }
-    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let written_root = place_of(in ck, receiver, inout written);
-    if written_root == NONE32 {
-        return false;
-    }
     let viewed = view_base(in ck, source);
     // Only a view expression or a `ChunkSeq` undergoing the implicit view
     // conversion reads the receiver: an existing `Slice` binding does not.
@@ -1091,8 +1121,15 @@ fn source_overlaps_receiver(
         return false;
     }
     let target = if viewed != NONE32 { viewed } else { source };
-    let mut read: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    place_of(in ck, target, inout read) == written_root && paths_overlap(in read, in written)
+    let mut written = take_vector[u32](inout ck.work.ids);
+    let mut read = take_vector[u32](inout ck.work.ids);
+    let written_root = place_of(in ck, receiver, inout written);
+    let overlaps = written_root != NONE32
+        && place_of(in ck, target, inout read) == written_root
+        && paths_overlap(in read, in written);
+    return_vector[u32](inout ck.work.ids, sink read);
+    return_vector[u32](inout ck.work.ids, sink written);
+    overlaps
 }
 
 // The base of a view `e` (`s.as_slice()`, `s.as_slice_mut()`,
@@ -1157,7 +1194,7 @@ pub fn element_view_scrutinee(inout ck: Ck, ex: Ex) -> u8 {
         return NO_ELEMENT_VIEW;
     }
     let elem_ty = seq_elem(in ck, base_ty);
-    if pass == P_IN && (elem_ty == ck.ctx.types.infer || mode(inout ck, elem_ty) == TyMode::Copy) {
+    if pass == P_IN && (elem_ty == ck.ctx.types.infer || mode(in ck, elem_ty) == TyMode::Copy) {
         return NO_ELEMENT_VIEW;
     }
     if !is_place(in ck, callee.x) {
@@ -1261,12 +1298,23 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         return typed_as(hole);
     }
     if is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
-        && inherent_index(inout ck, base_ty, callee.y) != NONE32
+        && inherent_index(in ck, base_ty, callee.y) != NONE32
     {
         return unhandled();
     }
     let seq = is_seq(in ck, base_ty);
-    let op = seq_resolve(in ck, callee.y, seq, ex.n);
+    require_sequence_region(inout ck, base_ty);
+    let regional = ck.ctx.types.name(base_ty) == known.region_seq;
+    if regional && region_sequence_arity(in ck.ctx.names, callee.y).is_none() {
+        error(inout ck, "E0798 unsupported RegionSeq method", ex.start, ex.end);
+        return typed_as(hole);
+    }
+    let fallible_reserve = regional && is_method(in ck, callee.y, TRY_RESERVE_EXACT);
+    let op = if fallible_reserve || (regional && is_method(in ck, callee.y, RESERVE_EXACT)) {
+        seq_op(SEQ_RESERVE, false)
+    } else {
+        seq_resolve(in ck, callee.y, seq, ex.n)
+    };
     // The scrutinee of an element view `match` borrows its element in
     // place; `try_get_mut` is only that (else E1522, not ported).
     let mut element_view = NO_ELEMENT_VIEW;
@@ -1294,7 +1342,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     }
     let elem_ty = seq_elem(in ck, base_ty);
     let elem_known = elem_ty != hole;
-    let elem_mode = mode(inout ck, elem_ty);
+    let elem_mode = mode(in ck, elem_ty);
     let c = op.code;
     let reads_element = c == SEQ_GET || c == SEQ_TRY_GET || c == SEQ_LAST;
     let copies = c == SEQ_EXTEND
@@ -1372,7 +1420,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let ty = expr(inout ck, arg.expr);
             if !ck.skip {
                 let want = slice_of(inout ck, elem_ty);
-                let overlaps = source_overlaps_receiver(in ck, op, base, arg.expr, ty);
+                let overlaps = source_overlaps_receiver(inout ck, op, base, arg.expr, ty);
                 // Rust reports the overlap where it checks the implicit view
                 // and rewrites no view in that call.
                 let ty = if overlaps && is_seq(in ck, ty) {
@@ -1474,7 +1522,9 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             || c == SEQ_MAKE_ASCII_LOWERCASE
             || c == SEQ_FILL_RANGE
             || c == SEQ_EXTEND_FROM_WITHIN);
-    let result = if c == SEQ_LEN && is_method(in ck, callee.y, SEQUENCE_IS_EMPTY) {
+    let result = if fallible_reserve
+        || (c == SEQ_LEN && is_method(in ck, callee.y, SEQUENCE_IS_EMPTY))
+    {
         named(inout ck, known.bool_)
     } else if c == SEQ_LEN || c == SEQ_SUM_BE16 {
         u64_ty
@@ -1502,7 +1552,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
 }
 
 // `Wide::int_type`.
-fn wide_type(inout ck: Ck, op: SeqOp) -> u32 {
+fn wide_type(inout ck.{ctx.types, ctx.world.k}: Ck, op: SeqOp) -> u32 {
     let known = ck.ctx.world.k;
     if op.bytes == WIDE_U16 {
         named(inout ck, known.u16_)
@@ -1589,7 +1639,7 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
         }
         ty = join(inout ck, ty, t, ex.start, ex.end);
     }
-    let mut homogeneous = mode(inout ck, ty) == TyMode::Copy;
+    let mut homogeneous = mode(in ck, ty) == TyMode::Copy;
     for i in 0..w(node.n) {
         let t = item(in ck.ctx.types, add(w(node.a), i));
         if !compatible(in ck.ctx.types, known, ty, t) {
@@ -1604,7 +1654,7 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
             ex.end
         );
     }
-    let mut elems: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut elems: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(node.n) {
         let t = item(in ck.ctx.types, add(w(node.a), i));
         expect_type(inout ck, ty, t, ex.start, ex.end);
@@ -1623,7 +1673,9 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
         ck.skip = true;
         return hole;
     }
-    ty
+    let checked_result = ty;
+    return_vector[u32](inout ck.work.ids, sink elems);
+    checked_result
 }
 
 fn noncopy_read(inout ck: Ck, elem_ty: u32, ex: Ex) {
@@ -1698,7 +1750,7 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     arg_of_type(inout ck, ex.z, u64_ty);
-    if elem_ty != hole && mode(inout ck, elem_ty) != TyMode::Copy && !lent {
+    if elem_ty != hole && mode(in ck, elem_ty) != TyMode::Copy && !lent {
         noncopy_read(inout ck, elem_ty, ex);
     }
     mark_partial(inout ck.facts, ex.start, ex.end);
@@ -1781,9 +1833,7 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
         return hole;
     }
     let defaulted = default_type(inout ck.ctx.types, elem_ty);
-    let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    targs.push(defaulted);
-    ck.ctx.types.named(known.chunk_seq, in targs)
+    ck.ctx.types.named1(known.chunk_seq, defaulted)
 }
 
 // Whether the name symbol `name` is `text`.
@@ -1825,46 +1875,23 @@ fn conv_prefix(family: u8) -> Str {
 }
 
 // `numeric::conversion`: `widen_k`, `narrow_k` or `wrapping_k` for an
-// integer kind `k`, found by building each name.
+// integer kind `k`.
 pub fn conversion_of(in ck: Ck, name: u32) -> Conv {
-    let known = ck.ctx.world.k;
-    let mut kinds: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    kinds.push(known.u8_);
-    kinds.push(known.u16_);
-    kinds.push(known.u32_);
-    kinds.push(known.u64_);
-    kinds.push(known.usize_);
-    kinds.push(known.i8_);
-    kinds.push(known.i16_);
-    kinds.push(known.i32_);
-    kinds.push(known.i64_);
-    kinds.push(known.isize_);
-    kinds.push(known.i128_);
-    kinds.push(known.u128_);
-    let widen = conv_in(in ck, name, CONV_WIDEN, in kinds);
-    if widen.family != CONV_NONE {
-        return widen;
+    let widen = integer_after(in ck, name, conv_prefix(CONV_WIDEN));
+    if widen != NONE32 {
+        return Conv { family: CONV_WIDEN, to: widen };
     }
-    let narrow = conv_in(in ck, name, CONV_NARROW, in kinds);
-    if narrow.family != CONV_NONE {
-        return narrow;
+    let narrow = integer_after(in ck, name, conv_prefix(CONV_NARROW));
+    if narrow != NONE32 {
+        return Conv { family: CONV_NARROW, to: narrow };
     }
-    let wrapping = conv_in(in ck, name, CONV_WRAPPING, in kinds);
-    if wrapping.family != CONV_NONE {
-        return wrapping;
+    let wrapping = integer_after(in ck, name, conv_prefix(CONV_WRAPPING));
+    if wrapping != NONE32 {
+        return Conv { family: CONV_WRAPPING, to: wrapping };
     }
-    conv_in(in ck, name, CONV_SATURATING, in kinds)
-}
-
-fn conv_in(in ck: Ck, name: u32, family: u8, in kinds: ChunkSeq[u32]) -> Conv {
-    for i in 0..kinds.len() {
-        let kind = u32_at(in kinds, i);
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in conv_prefix(family).as_bytes());
-        ck.ctx.names.write(kind, inout text);
-        if ck.ctx.names.lookup(in text.as_slice()) == name {
-            return Conv { family: family, to: kind };
-        }
+    let saturating = integer_after(in ck, name, conv_prefix(CONV_SATURATING));
+    if saturating != NONE32 {
+        return Conv { family: CONV_SATURATING, to: saturating };
     }
     Conv { family: CONV_NONE, to: NONE32 }
 }

@@ -73,7 +73,7 @@ fn errors_new() -> DeriveErrors {
     }
 }
 
-fn add_error(inout e: DeriveErrors, start: u32, end: u32, in message: String) {
+fn add_error(inout e: DeriveErrors, start: u32, end: u32, in message: Str) {
     e.starts.push(widen_u64(start));
     e.ends.push(widen_u64(end));
     let bytes = message.as_bytes();
@@ -516,8 +516,7 @@ struct Rules {
     // `ConfNode` ids of the canonical conformances with a body.
     user: ChunkSeq[u32],
     // The request per trait and struct that passed the shape check.
-    asked_trait: ChunkSeq[u64],
-    asked_adt: ChunkSeq[u32]
+    requests: ChunkSeq[Derived]
 }
 
 // The index in `rules.structs` of the struct named `name`, or the count.
@@ -531,10 +530,9 @@ fn struct_named(in a: Ast, in rules: Rules, name: u32) -> u64 {
 }
 
 fn asked(in rules: Rules, which: u64, adt: u32) -> bool {
-    for i in 0..rules.asked_trait.len() {
-        if rules.asked_trait.try_get(i) == Option::Some(which)
-            && word32(in rules.asked_adt, i) == adt
-        {
+    for i in 0..rules.requests.len() {
+        let request = rules.requests.try_get(i).unwrap_or(no_derived());
+        if request.which == which && request.adt == adt {
             return true;
         }
     }
@@ -787,15 +785,13 @@ fn derivable(in a: Ast) -> Derivation {
     let mut rules = Rules {
         structs: ChunkSeq::new[u32](),
         user: ChunkSeq::new[u32](),
-        asked_trait: ChunkSeq::new[u64](),
-        asked_adt: ChunkSeq::new[u32]()
+        requests: ChunkSeq::new[Derived]()
     };
     let mut result = Derivation {
         errors: errors_new(),
         derived: ChunkSeq::new[Derived](),
         unsupported: false
     };
-    let mut requests = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
         if it.kind == I_ADT {
@@ -825,18 +821,24 @@ fn derivable(in a: Ast) -> Derivation {
             if r.package != none() {
                 continue;
             }
-            if is_request(in a, c) {
-                requests.push(it.node);
-            } else {
+            if !is_request(in a, c) {
                 rules.user.push(it.node);
             }
         }
     }
     // The shape of every request first.
-    let mut accepted = ChunkSeq::new[u32]();
-    let mut targets = ChunkSeq::new[u64]();
-    for i in 0..requests.len() {
-        let c = conf_at(in a, word32(in requests, i));
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind != I_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, it.node);
+        if c.model != none()
+            || trait_ref_at(in a, c.trait_ref).package != none()
+            || !is_request(in a, c)
+        {
+            continue;
+        }
         let which = trait_index(in a, trait_ref_at(in a, c.trait_ref).name);
         let at = request_target(in a, in rules, c);
         if at == rules.structs.len() {
@@ -857,21 +859,23 @@ fn derivable(in a: Ast) -> Derivation {
             message.push_str(in " otherwise");
             add_error(inout result.errors, c.start, c.end, in message);
         } else {
-            accepted.push(word32(in requests, i));
-            targets.push(at);
-            rules.asked_trait.push(which);
-            rules.asked_adt.push(word32(in rules.structs, at));
+            rules.requests.push(Derived {
+                start: c.start,
+                end: c.end,
+                adt: word32(in rules.structs, at),
+                which
+            });
         }
     }
     // Then every field of every accepted request.
     let mut passed = ChunkSeq::new[Derived]();
-    for i in 0..accepted.len() {
-        let c = conf_at(in a, word32(in accepted, i));
-        let which = trait_index(in a, trait_ref_at(in a, c.trait_ref).name);
-        let adt_id = word32(in rules.structs, targets.try_get(i).unwrap_or(0));
-        let adt = adt_at(in a, adt_id);
+    let mut memo = ChunkSeq::new[u8]();
+    for i in 0..rules.requests.len() {
+        let c = rules.requests.try_get(i).unwrap_or(no_derived());
+        let which = c.which;
+        let adt = adt_at(in a, c.adt);
         let fields = struct_fields(in a, adt);
-        let mut memo = ChunkSeq::new[u8]();
+        memo.clear();
         memo.resize(rules.structs.len(), MEMO_NEW);
         let mut bad = list_len(in a, fields);
         for j in 0..list_len(in a, fields) {
@@ -909,11 +913,12 @@ fn derivable(in a: Ast) -> Derivation {
             message.push_str(in " for it first)");
             add_error(inout result.errors, c.start, c.end, in message);
         } else {
-            passed.push(Derived { start: c.start, end: c.end, adt: adt_id, which: which });
+            passed.push(c);
         }
     }
     // `BTreeMap<name, Vec<(trait, span)>>`: by struct name, requests in order.
-    let mut taken = ChunkSeq::new[u8]();
+    let mut taken = memo;
+    taken.clear();
     taken.resize(passed.len(), 0);
     for _ in 0..passed.len() {
         let mut best = passed.len();
@@ -1061,7 +1066,7 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
         }
         for i in 0..count {
             let f = field_at(in a, list_at(in a, fields, i)).name;
-            if wrapping_add(i, 1) != count {
+            if (i +% 1) != count {
                 text.push_str(in "match ");
             }
             text.push_str(in "Ord::cmp(");
@@ -1069,7 +1074,7 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
             text.push_str(in ", ");
             put_access(inout text, in a, "other", f);
             text.push_str(in ")");
-            if wrapping_add(i, 1) != count {
+            if (i +% 1) != count {
                 text.push_str(in " { Equal => ");
             }
         }
@@ -1110,10 +1115,10 @@ pub fn builtins_of(in source: Str) -> Builtins {
         return Builtins::NotInjected;
     }
     let derivation = derivable(in a);
-    if derivation.errors.starts.len() != 0 {
+    if !derivation.errors.starts.is_empty() {
         return Builtins::Rejected(derivation.errors);
     }
-    if derivation.unsupported || a.m_uses.len() != 0 || a.type_aliases.len() != 0 {
+    if derivation.unsupported || !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
         return Builtins::NotInjected;
     }
     let mut text = String::new();
@@ -1127,7 +1132,7 @@ pub fn builtins_of(in source: Str) -> Builtins {
         spans.push(d.start);
         spans.push(d.end);
     }
-    Builtins::Injected(Injection { text: text, spans: spans, user_len: source.len() })
+    Builtins::Injected(Injection { text, spans, user_len: source.len() })
 }
 
 // `builtins_of` for the merged module `a` of a package whose joined sources
@@ -1147,10 +1152,10 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
         return ModuleBuiltins::NotInjected;
     }
     let derivation = derivable(in a);
-    if derivation.errors.starts.len() != 0 {
+    if !derivation.errors.starts.is_empty() {
         return ModuleBuiltins::Rejected(derivation.errors);
     }
-    if derivation.unsupported || a.m_uses.len() != 0 || a.type_aliases.len() != 0 {
+    if derivation.unsupported || !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
         return ModuleBuiltins::NotInjected;
     }
     let mut tail = String::new();
@@ -1174,12 +1179,7 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     }
     text.push_str(in tail.as_str());
     padded.push_str(in tail.as_str());
-    ModuleBuiltins::Injected(ModuleInjection {
-        text: text,
-        padded: padded,
-        spans: spans,
-        user_len: source.len()
-    })
+    ModuleBuiltins::Injected(ModuleInjection { text, padded, spans, user_len: source.len() })
 }
 
 // The items of `a` but for its requests for a builtin conformance: the
@@ -1213,11 +1213,7 @@ fn telemetrable_of(in source: Str) -> Builtins {
     text.push_str(in source);
     text.push_str(in "\n");
     text.push_str(in telemetrable_prelude());
-    Builtins::Injected(Injection {
-        text: text,
-        spans: ChunkSeq::new[u32](),
-        user_len: source.len()
-    })
+    Builtins::Injected(Injection { text, spans: ChunkSeq::new[u32](), user_len: source.len() })
 }
 
 // `telemetrable_of` for the merged module `a` of a package whose joined
@@ -1242,8 +1238,8 @@ fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     text.push_str(in telemetrable_prelude());
     padded.push_str(in telemetrable_prelude());
     ModuleBuiltins::Injected(ModuleInjection {
-        text: text,
-        padded: padded,
+        text,
+        padded,
         spans: ChunkSeq::new[u32](),
         user_len: source.len()
     })
@@ -1283,17 +1279,17 @@ pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u6
     let mut derived_end = items.len();
     if derived != 0 && derived_end != 0 {
         let last = a.items.get_or(
-            idx_from_raw[ItemNode](word32(in items, wrapping_sub(derived_end, 1))),
+            idx_from_raw[ItemNode](word32(in items, derived_end -% 1)),
             ItemNode { kind: 0, node: none() }
         );
         if last.kind == I_TRAIT && declares_telemetrable_trait(in a) {
-            derived_end = wrapping_sub(derived_end, 1);
+            derived_end = derived_end -% 1;
         }
     }
-    let first = wrapping_sub(derived_end, derived);
+    let first = derived_end -% derived;
     for j in 0..derived {
         let it = a.items.get_or(
-            idx_from_raw[ItemNode](word32(in items, wrapping_add(first, j))),
+            idx_from_raw[ItemNode](word32(in items, first +% j)),
             ItemNode { kind: 0, node: none() }
         );
         if it.kind != I_CONFORMANCE {
@@ -1309,8 +1305,8 @@ pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u6
             wheres: c.wheres,
             assoc: c.assoc,
             methods: c.methods,
-            start: word32(in spans, wrapping_mul(j, 2)),
-            end: word32(in spans, wrapping_add(wrapping_mul(j, 2), 1))
+            start: word32(in spans, j *% 2),
+            end: word32(in spans, (j *% 2) +% 1)
         };
         let _ = a.confs.set(idx_from_raw[ConfNode](it.node), patched);
     }

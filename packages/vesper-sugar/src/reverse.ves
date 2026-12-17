@@ -194,7 +194,7 @@ fn fragment(in source: ChunkSeq[u8], in cst: Cst, node: u64) -> ChunkSeq[u8] {
     range_of(in source, inc(sig_start(in cst, node)), sub(n_end(in cst, node), 1))
 }
 
-fn hole_at(in holes: ChunkSeq[Hole], i: u64) -> Hole {
+fn hole_at(in holes: Slice[Hole], i: u64) -> Hole {
     match holes.try_get(i) {
         Option::Some(hole) => hole,
         Option::None => Hole { pattern: 0, template: 0, sort: 0 },
@@ -215,7 +215,7 @@ fn named_capture(sort: u8, token: u8) -> bool {
 
 fn find_hole(in rule: Rule, pos: u64, in_pattern: bool) -> u64 {
     for i in 0..rule.holes.len() {
-        let hole = hole_at(in rule.holes, i);
+        let hole = hole_at(in rule.holes.as_slice(), i);
         if pos
             == (
                 if in_pattern {
@@ -382,12 +382,12 @@ fn compile_rule(
             if first == FOREST_EXTENT {
                 let normalized = opaque_splices(in pattern, true)?;
                 let body = opaque_splices(in template, false)?;
-                if tree.len() == 0 {
+                if tree.is_empty() {
                     (normalized, body)
                 } else {
                     specialize(in normalized, in body, 0, 0, in tree)?
                 }
-            } else if tree.len() == 0 {
+            } else if tree.is_empty() {
                 specialize_arity(in pattern, in template, first, second)?
             } else {
                 specialize(in pattern, in template, first, second, in tree)?
@@ -535,7 +535,14 @@ fn compile_rule(
             return Option::None;
         };
         for i in 0..holes.len() {
-            if same_text(in pattern, in pt, name, in pattern, in pt, hole_at(in holes, i).pattern) {
+            if same_text(
+                in pattern,
+                in pt,
+                name,
+                in pattern,
+                in pt,
+                hole_at(in holes.as_slice(), i).pattern
+            ) {
                 return Option::None;
             }
         }
@@ -564,7 +571,7 @@ fn compile_rule(
         {
             return Option::None;
         }
-        holes.push(Hole { pattern: name, template: use_at, sort: sort });
+        holes.push(Hole { pattern: name, template: use_at, sort });
         at = inc(sort_at);
     }
     let last = sub(len(in tt), 1);
@@ -572,7 +579,7 @@ fn compile_rule(
     if expression && semi {
         return Option::None;
     }
-    let head = if alias.len() != 0 {
+    let head = if !alias.is_empty() {
         let alias_tokens = match reverse_tokens(in alias) {
             Option::Some(tokens) => tokens,
             Option::None => return Option::None,
@@ -588,28 +595,28 @@ fn compile_rule(
     };
     let rule = Rule {
         name: head,
-        pattern: pattern,
-        pt: pt,
-        template: template,
-        tt: tt,
-        holes: holes,
-        expression: expression,
-        item: item,
-        call: call,
-        tag: tag,
-        quoted_tag: quoted_tag,
-        literal_tag: literal_tag,
-        operator: operator,
+        pattern,
+        pt,
+        template,
+        tt,
+        holes,
+        expression,
+        item,
+        call,
+        tag,
+        quoted_tag,
+        literal_tag,
+        operator,
         rule_start: n_start(in cst, rule_node),
         rule_end: n_end(in cst, rule_node),
-        import_id: import_id,
-        tail: tail,
-        checked_candidate: checked_candidate,
-        variadic: variadic,
-        scope_slot: scope_slot,
-        scope_tail: scope_tail,
-        unwind_scope: unwind_scope,
-        semi: semi,
+        import_id,
+        tail,
+        checked_candidate,
+        variadic,
+        scope_slot,
+        scope_tail,
+        unwind_scope,
+        semi,
     };
     if tail != 0 {
         return Option::Some(rule);
@@ -700,7 +707,7 @@ fn place_mode_witness(in tokens: Toks, first: u64, end: u64) -> u8 {
     k_in()
 }
 
-fn helper_tokens(in aliases: ChunkSeq[HelperAlias], inout work: u64) -> ChunkSeq[HelperTokens] {
+fn helper_tokens(in aliases: Slice[HelperAlias], inout work: u64) -> ChunkSeq[HelperTokens] {
     let mut result = ChunkSeq::new[HelperTokens]();
     for i in 0..aliases.len() {
         if let Option::Some(alias) = aliases.try_get(i) {
@@ -767,8 +774,8 @@ fn helper_path(
     in tokens: Toks,
     token: u64,
     stop: u64,
-    in aliases: ChunkSeq[HelperAlias],
-    in shapes: ChunkSeq[HelperTokens],
+    in aliases: Slice[HelperAlias],
+    in shapes: Slice[HelperTokens],
     inout work: u64
 ) -> Option[(u64, u64)] {
     for i in 0..shapes.len() {
@@ -821,7 +828,7 @@ fn binder_reference(
     in source: ChunkSeq[u8],
     in tokens: Toks,
     token: u64,
-    in binders: ChunkSeq[BinderSpelling]
+    in binders: Slice[BinderSpelling]
 ) -> bool {
     if !starts_direct_path(in rule.tt, at)
         || kind(in rule.tt, inc(at)) == k_colon_colon()
@@ -863,7 +870,7 @@ struct BoundarySearch {
 }
 
 fn retry_boundary(inout search: BoundarySearch) -> bool {
-    while search.alternatives.len() != 0 {
+    while(!search.alternatives.is_empty()) {
         let next = search.alternatives.pop().unwrap_or(NO_NODE);
         if next != NO_NODE {
             search.chosen.truncate(search.alternatives.len());
@@ -939,6 +946,15 @@ fn unwind_scope_body(
     stop: u64
 ) -> Option[UnwindScope] {
     let mut heads = ChunkSeq::new[u64]();
+    heads.resize(
+        if stop < MAX_SCOPE_FAIL_WRAPPERS {
+            stop
+        } else {
+            MAX_SCOPE_FAIL_WRAPPERS
+        },
+        0
+    );
+    let mut wrappers = 0u64;
     let mut root = first;
     let mut relay_label = NO_NODE;
     let mut relay_type = NO_NODE;
@@ -956,11 +972,14 @@ fn unwind_scope_body(
         }
         relay_label = inc(root);
         relay_type = add(root, 3);
-        heads.push(tree_end(in tokens, inc(head)));
+        if !heads.try_set(wrappers, tree_end(in tokens, inc(head))) {
+            return Option::None;
+        }
+        wrappers = inc(wrappers);
         root = add(head, 2);
     }
     while kind(in tokens, root) == k_handle() {
-        if heads.len() == MAX_SCOPE_FAIL_WRAPPERS
+        if wrappers == MAX_SCOPE_FAIL_WRAPPERS
             || !text_is(in source, in tokens, inc(root), in "Fail".as_bytes())
         {
             return Option::None;
@@ -972,11 +991,14 @@ fn unwind_scope_body(
         if kind(in tokens, head) != k_in() || kind(in tokens, inc(head)) != k_l_brace() {
             return Option::None;
         }
-        heads.push(tree_end(in tokens, inc(head)));
+        if !heads.try_set(wrappers, tree_end(in tokens, inc(head))) {
+            return Option::None;
+        }
+        wrappers = inc(wrappers);
         root = add(head, 2);
     }
     let has_jumps = text_is(in source, in tokens, root, in "loop".as_bytes());
-    if heads.len() == 0 && !has_jumps {
+    if wrappers == 0 && !has_jumps {
         return Option::None;
     }
     let body = if has_jumps { add(root, 5) } else { root };
@@ -999,8 +1021,8 @@ fn unwind_scope_body(
             return Option::None;
         }
     }
-    for i in 0..heads.len() {
-        let outer_end = w64(in heads, sub(sub(heads.len(), 1), i));
+    for i in 0..wrappers {
+        let outer_end = w64(in heads, sub(sub(wrappers, 1), i));
         if inc(end) != outer_end
             || kind(in tokens, outer_end) != k_with()
             || kind(in tokens, inc(outer_end)) != k_l_brace()
@@ -1016,9 +1038,9 @@ fn unwind_scope_body(
         next: end,
         body_start: tok_s(in tokens, body),
         body_end: tok_e(in tokens, sub(body_end, 1)),
-        has_jumps: has_jumps,
-        relay_label: relay_label,
-        relay_type: relay_type
+        has_jumps,
+        relay_label,
+        relay_type
     })
 }
 
@@ -1085,8 +1107,18 @@ fn recover_scope_body(
     inout work: u64
 ) -> Option[ChunkSeq[u8]] {
     let mut kinds = ChunkSeq::new[u8]();
+    let stop = lower_bound(in tokens, resume_end);
+    kinds.resize(
+        if stop < MAX_SCOPE_JUMPS {
+            stop
+        } else {
+            MAX_SCOPE_JUMPS
+        },
+        0
+    );
+    let mut count = 0u64;
     let mut valued_break = false;
-    for i in lower_bound(in tokens, resume_start)..lower_bound(in tokens, resume_end) {
+    for i in lower_bound(in tokens, resume_start)..stop {
         if !spend(inout work, 1) {
             return Option::None;
         }
@@ -1105,16 +1137,17 @@ fn recover_scope_body(
         } else {
             continue;
         };
-        if kinds.len() == MAX_SCOPE_JUMPS {
+        if count == MAX_SCOPE_JUMPS {
             return Option::None;
         }
-        kinds.push(jump);
+        let _ = kinds.try_set(count, jump);
+        count = inc(count);
     }
-    if kinds.len() == 0 || !spend(inout work, sub(end, start)) {
+    if count == 0 || !spend(inout work, sub(end, start)) {
         return Option::None;
     }
     let body = range_of(in source, start, end);
-    recover_scope_jumps(in body, in kinds.as_slice(), valued_break)
+    recover_scope_jumps(in body, in kinds[0..count], valued_break)
 }
 
 // Match the literal skeleton. A block hole takes one braced tree; an expression
@@ -1167,11 +1200,12 @@ fn capture_split(
 ) -> Option[Matched] {
     let mut values = ChunkSeq::new[u64]();
     let mut exact_places = ChunkSeq::new[bool]();
-    for i in 0..wrapping_mul(rule.holes.len(), 2) {
+    exact_places.resize(rule.holes.len(), false);
+    for i in 0..(rule.holes.len() *% 2) {
         values.push(0);
     }
     for i in 0..rule.holes.len() {
-        exact_places.push(hole_at(in rule.holes, i).sort != PLACE_HOLE);
+        let _ = exact_places.try_set(i, hole_at(in rule.holes.as_slice(), i).sort != PLACE_HOLE);
     }
     let mut hole_stripped = ChunkSeq::new[bool]();
     let mut occurrences = ChunkSeq::new[u64]();
@@ -1218,7 +1252,7 @@ fn capture_split(
                 continue;
             }
             let slot = find_hole(in rule, inc(at), false);
-            let hole = hole_at(in rule.holes, slot);
+            let hole = hole_at(in rule.holes.as_slice(), slot);
             if named_hole(hole.sort) && hole.template != inc(at) {
                 let lo = w64(in values, slot << 1);
                 let hi = w64(in values, inc(slot << 1));
@@ -1288,7 +1322,7 @@ fn capture_split(
                     stop
                 } else if kind(in rule.tt, next_at) == k_dollar() {
                     let next_slot = find_hole(in rule, inc(next_at), false);
-                    if hole_at(in rule.holes, next_slot).sort != BLOCK_HOLE {
+                    if hole_at(in rule.holes.as_slice(), next_slot).sort != BLOCK_HOLE {
                         return Option::None;
                     }
                     let mut scan = token;
@@ -1388,7 +1422,14 @@ fn capture_split(
                         at = inc(at);
                         continue;
                     }
-                    if binder_reference(in rule, at, in source, in tokens, token, in binders) {
+                    if binder_reference(
+                        in rule,
+                        at,
+                        in source,
+                        in tokens,
+                        token,
+                        in binders.as_slice()
+                    ) {
                         token = inc(token);
                         at = inc(at);
                         continue;
@@ -1401,8 +1442,8 @@ fn capture_split(
                     in tokens,
                     token,
                     stop,
-                    in aliases,
-                    in shapes,
+                    in aliases.as_slice(),
+                    in shapes.as_slice(),
                     inout work
                 ) {
                     token = caller_end;
@@ -1465,10 +1506,10 @@ fn capture_split(
         ChunkSeq::new[u8]()
     };
     Option::Some(Matched {
-        values: values,
-        occurrences: occurrences,
-        scope_init_start: scope_init_start,
-        scope_init_end: scope_init_end,
+        values,
+        occurrences,
+        scope_init_start,
+        scope_init_end,
         scope_relay_type: if scope_relay_type == NO_NODE {
             NO_NODE
         } else {
@@ -1479,13 +1520,13 @@ fn capture_split(
         } else {
             tok_e(in tokens, scope_relay_type)
         },
-        scope_relay_payload_start: scope_relay_payload_start,
-        scope_relay_payload_end: scope_relay_payload_end,
-        scope_resume_start: scope_resume_start,
-        scope_resume_end: scope_resume_end,
-        scope_body: scope_body,
-        outer_stripped: outer_stripped,
-        hole_stripped: hole_stripped,
+        scope_relay_payload_start,
+        scope_relay_payload_end,
+        scope_resume_start,
+        scope_resume_end,
+        scope_body,
+        outer_stripped,
+        hole_stripped,
     })
 }
 
@@ -1525,9 +1566,12 @@ fn captures(
     let mut body = inc(first);
     let mut binders = ChunkSeq::new[u64]();
     let mut initializers = ChunkSeq::new[u64]();
+    binders.resize(rule.holes.len(), 0);
+    initializers.resize(rule.holes.len() << 1, 0);
+    let mut binding_count = 0u64;
     while body < close && kind(in tokens, body) == k_let() {
         let binder = inc(body);
-        if binders.len() == rule.holes.len()
+        if binding_count == rule.holes.len()
             || kind(in tokens, binder) != k_lower()
             || kind(in tokens, inc(binder)) != k_eq()
         {
@@ -1544,12 +1588,14 @@ fn captures(
         if semi == value_first || inc(semi) >= close {
             return Option::None;
         }
-        binders.push(binder);
-        initializers.push(tok_s(in tokens, value_first));
-        initializers.push(tok_e(in tokens, sub(semi, 1)));
+        let _ = binders.try_set(binding_count, binder);
+        let _ = initializers.try_set(binding_count << 1, tok_s(in tokens, value_first));
+        let _ = initializers.try_set(inc(binding_count << 1), tok_e(in tokens, sub(semi, 1)));
+        binding_count = inc(binding_count);
+
         body = inc(semi);
     }
-    if binders.len() == 0 {
+    if binding_count == 0 {
         return Option::None;
     }
     let mut tail = match captures_template(
@@ -1566,12 +1612,11 @@ fn captures(
         Option::None => return Option::None,
     };
     let mut bound = ChunkSeq::new[bool]();
-    for slot in 0..rule.holes.len() {
-        bound.push(false);
-    }
+    bound.resize(rule.holes.len(), false);
     let mut uses = ChunkSeq::new[u64]();
+    uses.resize(binding_count, 0);
     let mut occurrences = ChunkSeq::new[u64]();
-    for binding in 0..binders.len() {
+    for binding in 0..binding_count {
         let binder = w64(in binders, binding);
         let binder_text = source[tok_s(in tokens, binder)..tok_e(in tokens, binder)];
         let mut binding_slot = NO_NODE;
@@ -1583,7 +1628,7 @@ fn captures(
             let hi = w64(in tail.values, inc(slot << 1));
             if binder_text.eq(in source[lo..hi]) {
                 if binding_slot != NO_NODE
-                    || hole_at(in rule.holes, slot).sort != EXPR_HOLE
+                    || hole_at(in rule.holes.as_slice(), slot).sort != EXPR_HOLE
                     || bound.try_get(slot).unwrap_or(true)
                 {
                     return Option::None;
@@ -1601,13 +1646,12 @@ fn captures(
         tail.values.try_set(inc(binding_slot << 1), hi);
         occurrences.push(lo);
         occurrences.push(hi);
-        uses.push(0);
     }
     for index in 0..(tail.occurrences.len() >> 1) {
         let lo = w64(in tail.occurrences, index << 1);
         let hi = w64(in tail.occurrences, inc(index << 1));
         let mut keep = true;
-        for binding in 0..binders.len() {
+        for binding in 0..binding_count {
             let binder = w64(in binders, binding);
             let binder_text = source[tok_s(in tokens, binder)..tok_e(in tokens, binder)];
             if !spend(inout work, inc(binder_text.len())) {
@@ -1635,7 +1679,7 @@ fn captures(
 
 fn invocation(
     in rule: Rule,
-    in source: ChunkSeq[u8],
+    in source: Slice[u8],
     in matched: Matched,
     inout scope_call_len: u64
 ) -> ChunkSeq[u8] {
@@ -1663,7 +1707,7 @@ fn invocation(
         if rule.scope_tail && slot == rule.scope_slot {
             continuation = replacement.len();
             replacement.push(BYTE_NEWLINE);
-            if matched.scope_body.len() != 0 {
+            if !matched.scope_body.is_empty() {
                 let body = matched.scope_body.as_slice();
                 if body.len() < BRACKET_TOKENS {
                     return ChunkSeq::new[u8]();
@@ -1675,7 +1719,7 @@ fn invocation(
                 }
                 replacement.extend(in source[inc(lo)..sub(hi, 1)]);
             }
-        } else if slot == rule.scope_slot && matched.scope_body.len() != 0 {
+        } else if slot == rule.scope_slot && !matched.scope_body.is_empty() {
             replacement.extend(in matched.scope_body.as_slice());
         } else {
             replacement.extend(in source[lo..hi]);
@@ -1704,7 +1748,7 @@ fn invocation(
 }
 
 fn probe_budget(bytes: u64) -> u64 {
-    let need = wrapping_mul(bytes, PROBE_PASSES);
+    let need = bytes *% PROBE_PASSES;
     if need < MIN_PROBE_WORK {
         MIN_PROBE_WORK
     } else if need < MAX_PROBE_WORK {
@@ -1734,7 +1778,7 @@ fn tokens_match_exact(
 }
 
 fn substitute(
-    in source: ChunkSeq[u8],
+    in source: Slice[u8],
     start: u64,
     end: u64,
     in replacement: ChunkSeq[u8]
@@ -1800,7 +1844,7 @@ fn tail_roundtrip(
             return false;
         }
     }
-    let updated = substitute(in source, start, fold.end, in fold.replacement);
+    let updated = substitute(in source.as_slice(), start, fold.end, in fold.replacement);
     let after = replay_probe(in updated, in imports, budget, inout unused);
     if after.diag.failed || !after.changed || !spend(inout work, after.state.src.len()) {
         return false;
@@ -1834,7 +1878,7 @@ fn tail_roundtrip(
         unused = add(unused, budget);
         return false;
     }
-    let canonical = substitute(in source, start, fold.end, in fold.canonical);
+    let canonical = substitute(in source.as_slice(), start, fold.end, in fold.canonical);
     let reference = replay_probe(in canonical, in imports, budget, inout unused);
     !reference.diag.failed
         && spend(inout work, reference.state.src.len())
@@ -1844,7 +1888,7 @@ fn tail_roundtrip(
             in fold.binder.as_slice(),
             in reference.state.mark.as_slice(),
             in after.state.mark.as_slice(),
-            if fold.binder.len() == 0 { 0 } else { 2 }
+            if fold.binder.is_empty() { 0 } else { 2 }
         )
 }
 
@@ -1975,7 +2019,7 @@ fn normalized_ast_dump(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
         Option::None => return Option::None,
     };
     let lowered = lower_source(in text.as_str());
-    if lowered.p.d.code.len() != 0 {
+    if !lowered.p.d.code.is_empty() {
         return Option::None;
     }
     let mut raw = ChunkSeq::new[u8]();
@@ -2047,7 +2091,7 @@ fn same_trace_capture(in value: Slice[u8], in expanded: Slice[u8]) -> bool {
 // inversion records its elements individually, so compare its top-level
 // arguments with adjacent entries in the expected substitution trace.
 fn sequence_trace(
-    in source: ChunkSeq[u8],
+    in source: Slice[u8],
     in occurrences: ChunkSeq[u64],
     in expanded: ChunkSeq[u8],
     lo: u64,
@@ -2105,14 +2149,14 @@ fn normal_scope_forwarding(in src: ChunkSeq[u8], lo: u64, hi: u64) -> bool {
 }
 
 fn generated_scope_name(
-    in source: ChunkSeq[u8],
+    in source: Slice[u8],
     in tokens: Toks,
     at: u64,
     in mark: ChunkSeq[u8]
 ) -> bool {
     let start = tok_s(in tokens, at);
     let end = tok_e(in tokens, at);
-    mark.len() != 0
+    !mark.is_empty()
         && kind(in tokens, at) == k_lower()
         && sub(end, start) > mark.len()
         && source[start..add(start, mark.len())].eq(in mark.as_slice())
@@ -2149,6 +2193,10 @@ fn scope_scaffold_eq(
     }
     let mut names = ChunkSeq::new[u64]();
     let mut blocks = ChunkSeq::new[u64]();
+    names.resize(len(in rt) << 1, 0);
+    blocks.resize(len(in rt), NO_NODE);
+    let mut depth = 0u64;
+    let mut name_count = 0u64;
     for i in 0..len(in rt) {
         let token_kind = kind(in rt, i);
         if kind(in lt, i) != token_kind {
@@ -2157,11 +2205,12 @@ fn scope_scaffold_eq(
         // The loop result and enclosing handlers may bind the same generated
         // spelling independently. Scope the lexical name pairing to each block.
         if token_kind == k_l_brace() {
-            blocks.push(i);
-        } else if token_kind == k_r_brace() {
-            blocks.truncate(sub(blocks.len(), 1));
+            let _ = blocks.try_set(depth, i);
+            depth = inc(depth);
+        } else if token_kind == k_r_brace() && depth != 0 {
+            depth = sub(depth, 1);
         }
-        if relay_type.len() != 0
+        if !relay_type.is_empty()
             && token_kind == k_upper()
             && text_is(in left, in lt, i, in relay_type)
         {
@@ -2176,15 +2225,19 @@ fn scope_scaffold_eq(
             }
             continue;
         }
-        if !generated_scope_name(in right, in rt, i, in mark) {
+        if !generated_scope_name(in right.as_slice(), in rt, i, in mark) {
             if !same_text(in left, in lt, i, in right, in rt, i) {
                 return false;
             }
             continue;
         }
-        let block = blocks.try_get(sub(blocks.len(), 1)).unwrap_or(NO_NODE);
+        let block = if depth == 0 {
+            NO_NODE
+        } else {
+            w64(in blocks, sub(depth, 1))
+        };
         let mut known = false;
-        for index in 0..(names.len() >> 1) {
+        for index in 0..name_count {
             if !spend(inout work, 1) {
                 return false;
             }
@@ -2200,15 +2253,16 @@ fn scope_scaffold_eq(
             known = known || same_right;
         }
         if !known {
-            names.push(i);
-            names.push(block);
+            let _ = names.try_set(name_count << 1, i);
+            let _ = names.try_set(inc(name_count << 1), block);
+            name_count = inc(name_count);
         }
     }
     true
 }
 
 fn scope_tail_tokens_match(
-    in source: ChunkSeq[u8],
+    in source: Slice[u8],
     start: u64,
     end: u64,
     in before: St,
@@ -2461,7 +2515,7 @@ fn full_roundtrip(
                     Option::Some(scope) => {
                         if scope.next != len(in inner_tokens)
                             || (scope.has_jumps || scope.relay_type != NO_NODE)
-                                != (matched.scope_body.len() != 0)
+                                != (!matched.scope_body.is_empty())
                             || (scope.relay_type != NO_NODE)
                                 != (matched.scope_relay_type != NO_NODE)
                         {
@@ -2482,10 +2536,10 @@ fn full_roundtrip(
             if !spend(inout work, sub(hi, lo)) {
                 return false;
             }
-            if matched.scope_body.len() == 0 {
+            if matched.scope_body.is_empty() {
                 let body_matches = if rule.scope_tail {
                     scope_tail_tokens_match(
-                        in source,
+                        in source.as_slice(),
                         source_start,
                         source_end,
                         in before,
@@ -2508,7 +2562,7 @@ fn full_roundtrip(
         let mut past_scope = false;
         for index in 0..actual_count {
             let (lo, hi) = reverse_hole(in after.state, add(hole_first, index));
-            if (matched.scope_body.len() != 0 || rule.scope_tail)
+            if (!matched.scope_body.is_empty() || rule.scope_tail)
                 && scope_lo <= lo
                 && hi <= scope_hi
             {
@@ -2556,7 +2610,7 @@ fn full_roundtrip(
             }
             if !rule.variadic
                 || !sequence_trace(
-                    in source,
+                    in source.as_slice(),
                     in matched.occurrences,
                     in after.state.src,
                     lo,
@@ -2591,6 +2645,8 @@ fn full_roundtrip(
         return false;
     }
     let mut skip_bytes = ChunkSeq::new[u64]();
+    skip_bytes.resize(inc(matched.hole_stripped.len()) << 1, 0);
+    let mut skip_count = 0u64;
     if rule.expression && !matched.outer_stripped {
         if exp_e < add(exp_s, 2)
             || b8(in after.state.src, exp_s) != BYTE_OPEN_PAREN
@@ -2598,8 +2654,9 @@ fn full_roundtrip(
         {
             return false;
         }
-        skip_bytes.push(exp_s);
-        skip_bytes.push(sub(exp_e, 1));
+        let _ = skip_bytes.try_set(skip_count, exp_s);
+        let _ = skip_bytes.try_set(inc(skip_count), sub(exp_e, 1));
+        skip_count = add(skip_count, 2);
     }
     for h in 0..matched.hole_stripped.len() {
         if !matched.hole_stripped.try_get(h).unwrap_or(true) {
@@ -2610,10 +2667,12 @@ fn full_roundtrip(
             {
                 return false;
             }
-            skip_bytes.push(hs);
-            skip_bytes.push(sub(he, 1));
+            let _ = skip_bytes.try_set(skip_count, hs);
+            let _ = skip_bytes.try_set(inc(skip_count), sub(he, 1));
+            skip_count = add(skip_count, 2);
         }
     }
+    skip_bytes.truncate(skip_count);
     if !tokens_match_with_wrappers(
         in before.src,
         in before_tokens,
@@ -2645,7 +2704,7 @@ fn full_roundtrip(
 }
 
 fn tentative_surface_roundtrip(
-    in source: ChunkSeq[u8],
+    in source: Slice[u8],
     in replacement: ChunkSeq[u8],
     start: u64,
     end: u64,
@@ -2776,7 +2835,7 @@ fn compile_decl_rules(
                 let body = fragment(in source, in cst, w64(in template, 0));
                 let mut anchored = tree_source_extents(in shape_source, in body);
                 // Prefer exact template matches over heuristic probes.
-                while anchored.len() != 0 && trees.len() < remaining {
+                while(!anchored.is_empty() && trees.len() < remaining) {
                     if let Option::Some(tree) = anchored.pop() {
                         trees.push(sink tree);
                     }
@@ -2824,7 +2883,7 @@ fn compile_decl_rules(
         // Opaque captures also handle arbitrarily long nonempty lists next
         // to a comma. Keep the arity probes for omitted separator syntax.
         if extents == FOREST_EXTENT || extents == 1 || extents == MAX_SEQUENCE_EXTENTS {
-            if trees.len() == 0 && rules.len() < MAX_RULES {
+            if trees.is_empty() && rules.len() < MAX_RULES {
                 if let Option::Some(rule) = compile_rule(
                     in source,
                     in cst,
@@ -2906,6 +2965,8 @@ fn collect_local_rules(
 ) {
     let empty = ChunkSeq::new[u8]();
     let mut node_index: u64 = 0;
+    nodes.resize(cst.nodes.len(), 0);
+    let mut count = 0u64;
     while node_index < cst.nodes.len() && spend(inout work, 1) {
         let node = node_at(in cst, node_index);
         if node.kind == NodeKind::SugarDecl {
@@ -2928,15 +2989,19 @@ fn collect_local_rules(
             node_index = widen_u64(node.after);
         } else {
             if node.kind == NodeKind::Expr {
-                nodes.push(node_index);
+                let _ = nodes.try_set(count, node_index);
+                count = inc(count);
             }
             node_index = inc(node_index);
         }
     }
+    nodes.truncate(count);
 }
 
 fn collect_expr_nodes(in cst: Cst, inout nodes: ChunkSeq[u64], inout work: u64) {
     let mut node_index: u64 = 0;
+    nodes.resize(cst.nodes.len(), 0);
+    let mut count = 0u64;
     while node_index < cst.nodes.len() && spend(inout work, 1) {
         let node = node_at(in cst, node_index);
         if node.kind == NodeKind::SugarDecl
@@ -2947,11 +3012,13 @@ fn collect_expr_nodes(in cst: Cst, inout nodes: ChunkSeq[u64], inout work: u64) 
             node_index = widen_u64(node.after);
         } else {
             if node.kind == NodeKind::Expr {
-                nodes.push(node_index);
+                let _ = nodes.try_set(count, node_index);
+                count = inc(count);
             }
             node_index = inc(node_index);
         }
     }
+    nodes.truncate(count);
 }
 
 // Start and end at complete, ordinary private function declarations. All
@@ -2959,7 +3026,7 @@ fn collect_expr_nodes(in cst: Cst, inout nodes: ChunkSeq[u64], inout work: u64) 
 fn collect_item_sites(
     in cst: Cst,
     in tokens: Toks,
-    in rules: ChunkSeq[Rule],
+    in rules: Slice[Rule],
     source_len: u64,
     inout sites: ChunkSeq[ReverseSite],
     inout work: u64
@@ -3017,7 +3084,7 @@ fn collect_item_sites(
 
 fn collect_operator_operand_sites(
     in tokens: Toks,
-    in rules: ChunkSeq[Rule],
+    in rules: Slice[Rule],
     inout sites: ChunkSeq[ReverseSite],
     inout work: u64
 ) {
@@ -3104,7 +3171,7 @@ fn possible_head(in rule: Rule, head: u8) -> bool {
     if first == k_dollar() {
         let slot = find_hole(in rule, 1, false);
         if slot < rule.holes.len() {
-            let sort = hole_at(in rule.holes, slot).sort;
+            let sort = hole_at(in rule.holes.as_slice(), slot).sort;
             if named_hole(sort) {
                 return named_capture(sort, head);
             }
@@ -3153,7 +3220,7 @@ fn literal_head_possible(
                 return false;
             }
             let slot = find_hole(in rule, inc(at), false);
-            let sort = hole_at(in rule.holes, slot).sort;
+            let sort = hole_at(in rule.holes.as_slice(), slot).sort;
             if !named_hole(sort) {
                 return true;
             }
@@ -3201,7 +3268,7 @@ fn scan_with_imports(
     };
     let mut rules = ChunkSeq::new[Rule]();
     let mut nodes = ChunkSeq::new[u64]();
-    if selected.len() == 0 {
+    if selected.is_empty() {
         collect_local_rules(
             in source,
             in cst,
@@ -3220,7 +3287,7 @@ fn scan_with_imports(
                 return result;
             }
             let (alias, decl, id) = visible_import(in imports, i);
-            if selected.len() != 0 && !alias.as_slice().eq(in selected) {
+            if !selected.is_empty() && !alias.as_slice().eq(in selected) {
                 continue;
             }
             if rules.len() >= MAX_RULES {
@@ -3254,7 +3321,7 @@ fn scan_with_imports(
         }
     }
     let budget = probe_budget(source.len());
-    if rules.len() == 0 || !spend(inout left, add(budget, source.len())) {
+    if rules.is_empty() || !spend(inout left, add(budget, source.len())) {
         if left == 0 {
             exhausted = true;
         }
@@ -3277,7 +3344,7 @@ fn scan_with_imports(
     };
     let mut before_ast = ChunkSeq::new[u8]();
     let mut before_ast_ready = false;
-    let helpers = helper_tokens(in aliases, inout left);
+    let helpers = helper_tokens(in aliases.as_slice(), inout left);
     let mut sites = ChunkSeq::with_capacity[ReverseSite](nodes.len());
     for index in 0..nodes.len() {
         let node_index = w64(in nodes, index);
@@ -3291,8 +3358,15 @@ fn scan_with_imports(
             item: false
         });
     }
-    collect_operator_operand_sites(in tokens, in rules, inout sites, inout left);
-    collect_item_sites(in cst, in tokens, in rules, source.len(), inout sites, inout left);
+    collect_operator_operand_sites(in tokens, in rules.as_slice(), inout sites, inout left);
+    collect_item_sites(
+        in cst,
+        in tokens,
+        in rules.as_slice(),
+        source.len(),
+        inout sites,
+        inout left
+    );
     if reverse_region_count(in before.state) != 0 && spend(inout left, before.state.src.len()) {
         if let Option::Some(expanded_cst) = parse_bootstrap(in before.state.src, false) {
             nodes.clear();
@@ -3329,7 +3403,7 @@ fn scan_with_imports(
     }
     // Before scanning trivia or matching an entire subtree, use the fixed
     // first token of each tail form to discard impossible prospective sites.
-    let mut any_head = selected.len() == 0;
+    let mut any_head = selected.is_empty();
     let mut match_head = false;
     let mut if_head = false;
     for i in 0..rules.len() {
@@ -3353,13 +3427,13 @@ fn scan_with_imports(
             return ChunkSeq::new[ReverseSugarMatch]();
         }
         let mut last: u32 = 0;
-        comments.push(last);
+        comments.resize(inc(leaves), last);
         for leaf in 0..leaves {
             let k = leaf_k(in cst, leaf);
             if k == k_comment() || k == k_block_comment() {
                 last = wrapping_u32(inc(leaf));
             }
-            comments.push(last);
+            let _ = comments.try_set(inc(leaf), last);
         }
     }
     // Preorder reversed puts children before parents. Ranking among candidates
@@ -3427,10 +3501,10 @@ fn scan_with_imports(
                     if site.item != in_rule.item || (site.operator_only && in_rule.operator == 0) {
                         continue;
                     }
-                    if selected.len() != 0 && !possible_head(in in_rule, kind(in tokens, first)) {
+                    if !selected.is_empty() && !possible_head(in in_rule, kind(in tokens, first)) {
                         continue;
                     }
-                    if helpers.len() == 0
+                    if helpers.is_empty()
                         && !literal_head_possible(
                             in in_rule,
                             in tokens,
@@ -3572,7 +3646,7 @@ fn scan_with_imports(
                     let mut scope_call_len = NO_NODE;
                     let mut replacement = invocation(
                         in in_rule,
-                        in source,
+                        in source.as_slice(),
                         in matched,
                         inout scope_call_len
                     );
@@ -3646,12 +3720,12 @@ fn scan_with_imports(
                     record_match(
                         inout result,
                         sink ReverseSugarMatch {
-                            start: start,
-                            end: end,
-                            name: name,
-                            replacement: replacement,
-                            original_cost: original_cost,
-                            replacement_cost: replacement_cost,
+                            start,
+                            end,
+                            name,
+                            replacement,
+                            original_cost,
+                            replacement_cost,
                             comprehension_or_tag: in_rule.literal_tag,
                         }
                     );
@@ -3763,7 +3837,7 @@ pub fn reverse_matches_for_prospective_import(
     in name: Slice[u8],
     work: u64
 ) -> ChunkSeq[ReverseSugarMatch] {
-    if name.len() == 0 {
+    if name.is_empty() {
         return ChunkSeq::new[ReverseSugarMatch]();
     }
     let mut exhausted = false;
@@ -3805,18 +3879,14 @@ pub fn reverse_declaration_import_work(
     let (views, expansions) = match declaration_inverse(in declaration, true) {
         DeclarationInverse::InverseUnavailable => return 0,
         DeclarationInverse::InverseStructural(count) => (count, STRUCTURAL_EXPANSIONS),
-        DeclarationInverse::InverseTail(count) =>
-            (1, inc(wrapping_mul(TAIL_RULE_EXPANSIONS, count))),
+        DeclarationInverse::InverseTail(count) => (1, inc(TAIL_RULE_EXPANSIONS *% count)),
     };
     // Repetition specialization creates multiple independently scanned
     // templates. Reserve matching work per view, within the same hard cap.
     if structural_work >= DEFAULT_REVERSE_WORK || source_bytes >= DEFAULT_REVERSE_WORK {
         return DEFAULT_REVERSE_WORK;
     }
-    let cost = add(
-        wrapping_mul(views, structural_work),
-        wrapping_mul(expansions, probe_budget(source_bytes))
-    );
+    let cost = add(views *% structural_work, expansions *% probe_budget(source_bytes));
     if cost < DEFAULT_REVERSE_WORK {
         cost
     } else {
@@ -3836,7 +3906,7 @@ fn declaration_inverse(
         Option::None => return DeclarationInverse::InverseUnavailable,
     };
     let alias = ChunkSeq::new[u8]();
-    let mut work = wrapping_mul(MAX_RULE_BYTES, MAX_RULE_BYTES);
+    let mut work = MAX_RULE_BYTES *% MAX_RULE_BYTES;
     for i in 0..cst.nodes.len() {
         let node = node_at(in cst, i);
         if node.kind == NodeKind::SugarDecl {
@@ -3852,7 +3922,7 @@ fn declaration_inverse(
                 inout rules,
                 inout work
             );
-            if rules.len() == 0 && checked_candidate {
+            if rules.is_empty() && checked_candidate {
                 // A declaration-only probe has no authored call site from
                 // which to infer a forest. Let the source-aware pass decide.
                 let clauses = children_of(in cst, i, NodeKind::SugarRule);
@@ -3866,7 +3936,7 @@ fn declaration_inverse(
                     }
                 }
             }
-            if rules.len() == 0 {
+            if rules.is_empty() {
                 return DeclarationInverse::InverseUnavailable;
             }
             let mut tails: u64 = 0;
@@ -3949,7 +4019,7 @@ fn reverse_for_decl(
             break;
         }
     }
-    if rules.len() == 0 {
+    if rules.is_empty() {
         return result;
     }
     let cst = match parse_bootstrap(in source, false) {
@@ -3962,7 +4032,7 @@ fn reverse_for_decl(
         Option::Some(tokens) => tokens,
         Option::None => return result,
     };
-    let helpers = helper_tokens(in aliases, inout left);
+    let helpers = helper_tokens(in aliases.as_slice(), inout left);
     for n in 0..nodes.len() {
         let node_index = w64(in nodes, sub(sub(nodes.len(), 1), n));
         let node = node_at(in cst, node_index);
@@ -4016,7 +4086,7 @@ fn reverse_for_decl(
                 let mut scope_call_len = NO_NODE;
                 let replacement = invocation(
                     in in_rule,
-                    in source,
+                    in source.as_slice(),
                     in matched,
                     inout scope_call_len
                 );
@@ -4034,7 +4104,7 @@ fn reverse_for_decl(
                 }
                 let end = tok_e(in tokens, sub(end_token, 1));
                 if tentative_surface_roundtrip(
-                    in source,
+                    in source.as_slice(),
                     in replacement,
                     start,
                     end,
@@ -4044,12 +4114,12 @@ fn reverse_for_decl(
                     let mut name = ChunkSeq::new[u8]();
                     name.extend(in in_rule.name.as_slice());
                     result.push(ReverseSugarMatch {
-                        start: start,
-                        end: end,
-                        name: name,
-                        replacement: replacement,
-                        original_cost: original_cost,
-                        replacement_cost: replacement_cost,
+                        start,
+                        end,
+                        name,
+                        replacement,
+                        original_cost,
+                        replacement_cost,
                         comprehension_or_tag: in_rule.literal_tag,
                     });
                 }

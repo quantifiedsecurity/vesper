@@ -27,7 +27,7 @@ fn read_exact(
     let mut offset = 0;
     while offset < size {
         match read_wait(stream, inout bytes[offset..size], WAIT_INDEFINITELY) {
-            Result::Ok(count) if count > 0 => offset = wrapping_add(offset, wrapping_u64(count)),
+            Result::Ok(count) if count > 0 => offset = offset +% wrapping_u64(count),
             Result::Ok(0) if offset == 0 => return StreamRead::GpuStreamEnd,
             _ => return StreamRead::GpuStreamFailed,
         }
@@ -44,7 +44,7 @@ pub fn stream_gpu_trace(json: bool, maximum_bytes: u64) -> bool eff [Ffi[StdProc
     let mut records = ChunkSeq::new[u8]();
     let mut submission = 0;
     loop {
-        match read_exact(stream, inout header, wrapping_add(header_bytes, COUNT_BYTES)) {
+        match read_exact(stream, inout header, header_bytes +% COUNT_BYTES) {
             StreamRead::GpuStreamComplete => (),
             StreamRead::GpuStreamEnd => return true,
             StreamRead::GpuStreamFailed => return false,
@@ -56,7 +56,7 @@ pub fn stream_gpu_trace(json: bool, maximum_bytes: u64) -> bool eff [Ffi[StdProc
         if count == 0 || count > maximum_bytes / RECORD_BYTES {
             return false;
         }
-        match read_exact(stream, inout records, wrapping_mul(count, RECORD_BYTES)) {
+        match read_exact(stream, inout records, count *% RECORD_BYTES) {
             StreamRead::GpuStreamComplete => (),
             _ => return false,
         };
@@ -82,7 +82,7 @@ pub fn stream_gpu_trace(json: bool, maximum_bytes: u64) -> bool eff [Ffi[StdProc
         if !print(in rendered.as_slice()) {
             return false;
         }
-        submission = wrapping_add(submission, 1);
+        submission = submission +% 1;
     }
 }
 
@@ -101,16 +101,16 @@ fn render_gpu_records(
     let mut previous = 0;
     while offset < trace.len() {
         let index = trace.try_read_u64_le(offset).unwrap_or(0);
-        let begin = trace.try_read_u64_le(wrapping_add(offset, BEGIN_OFFSET)).unwrap_or(0);
-        let end = trace.try_read_u64_le(wrapping_add(offset, END_OFFSET)).unwrap_or(0);
-        let frequency = trace.try_read_u64_le(wrapping_add(offset, FREQUENCY_OFFSET)).unwrap_or(0);
+        let begin = trace.try_read_u64_le(offset +% BEGIN_OFFSET).unwrap_or(0);
+        let end = trace.try_read_u64_le(offset +% END_OFFSET).unwrap_or(0);
+        let frequency = trace.try_read_u64_le(offset +% FREQUENCY_OFFSET).unwrap_or(0);
         if frequency == 0 || end < begin {
             return false;
         }
         if offset != 0 && index <= previous {
             return false;
         }
-        let elapsed = wrapping_sub(end, begin);
+        let elapsed = end -% begin;
         if json {
             if needs_comma {
                 put(inout rendered, ",");
@@ -146,7 +146,7 @@ fn render_gpu_records(
             put(inout rendered, "\n");
         }
         previous = index;
-        offset = wrapping_add(offset, RECORD_BYTES);
+        offset = offset +% RECORD_BYTES;
     }
     true
 }
@@ -157,66 +157,72 @@ pub fn render_gpu_trace(in trace: Slice[u8], json: bool, inout output: ChunkSeq[
         return false;
     }
     let legacy = same(in trace[0..header_bytes], in LEGACY_HEADER.as_bytes());
-    let mut rendered = ChunkSeq::new[u8]();
+    let start = output.len();
     let mut needs_comma = false;
     if legacy {
-        if wrapping_sub(trace.len(), header_bytes) % RECORD_BYTES != 0 {
+        if (trace.len() -% header_bytes) % RECORD_BYTES != 0 {
+            output.truncate(start);
             return false;
         }
         if json {
-            put(inout rendered, "{\"schema_version\":1,\"gpu_passes\":[");
+            put(inout output, "{\"schema_version\":1,\"gpu_passes\":[");
         } else {
-            put(inout rendered, "GPU pass  Elapsed ticks  Ticks per second\n");
+            put(inout output, "GPU pass  Elapsed ticks  Ticks per second\n");
         }
         if !render_gpu_records(
             in trace[header_bytes..trace.len()],
             json,
             Option::None,
             inout needs_comma,
-            inout rendered
+            inout output
         ) {
+            output.truncate(start);
             return false;
         }
     } else {
         if json {
-            put(inout rendered, "{\"schema_version\":2,\"gpu_passes\":[");
+            put(inout output, "{\"schema_version\":2,\"gpu_passes\":[");
         } else {
-            put(inout rendered, "Submission  GPU pass  Elapsed ticks  Ticks per second\n");
+            put(inout output, "Submission  GPU pass  Elapsed ticks  Ticks per second\n");
         }
-        let frame_prefix = wrapping_add(header_bytes, COUNT_BYTES);
+        let frame_prefix = header_bytes +% COUNT_BYTES;
         let mut frame = 0;
         let mut submission = 0;
         while frame < trace.len() {
-            let remaining = wrapping_sub(trace.len(), frame);
+            let remaining = trace.len() -% frame;
             if remaining < frame_prefix {
+                output.truncate(start);
                 return false;
             }
-            let count_offset = wrapping_add(frame, header_bytes);
+            let count_offset = frame +% header_bytes;
             if !same(in trace[frame..count_offset], in FRAME_HEADER.as_bytes()) {
+                output.truncate(start);
                 return false;
             }
             let count = trace.try_read_u64_le(count_offset).unwrap_or(0);
-            if count == 0 || count > wrapping_sub(remaining, frame_prefix) / RECORD_BYTES {
+            if count == 0 || count > (remaining -% frame_prefix) / RECORD_BYTES {
+                output.truncate(start);
                 return false;
             }
-            let first_record = wrapping_add(frame, frame_prefix);
-            let end = wrapping_add(first_record, wrapping_mul(count, RECORD_BYTES));
+            let first_record = frame +% frame_prefix;
+            let end = first_record +% (count *% RECORD_BYTES);
             if !render_gpu_records(
                 in trace[first_record..end],
                 json,
                 Option::Some(submission),
                 inout needs_comma,
-                inout rendered
+                inout output
             ) {
+                output.truncate(start);
                 return false;
             }
             frame = end;
-            submission = wrapping_add(submission, 1);
+            submission = submission +% 1;
         }
     }
     if json {
-        put(inout rendered, "]}\n");
+        put(inout output, "]}\n");
     }
-    output.extend(in rendered.as_slice());
+
     true
 }

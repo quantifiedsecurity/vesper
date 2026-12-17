@@ -21,7 +21,7 @@
 // Rules (`Rule`): forbidden effect (code), unknown callee, unresolved
 // indirect call (site), unbounded loop, loop bound (bound, maximum),
 // recursion, stack budget (depth, budget), stack depth overflow.
-use self::seqs::{at, filled, get, set};
+use self::seqs::{at, filled, set};
 
 // No function or instruction.
 const NONE: u64 = 18446744073709551615;
@@ -115,7 +115,7 @@ enum Color: _ {
 }
 
 fn fw(in fns: Slice[u64], f: u64, w: u64) -> u64 {
-    at(in fns, wrapping_add(wrapping_mul(f, FN_WORDS), w))
+    at(in fns, (f *% FN_WORDS) +% w)
 }
 
 fn fail(code: u64, a: u64, b: u64) -> ChunkSeq[u64] {
@@ -142,8 +142,8 @@ struct Adj {
 fn entry(in entries: Slice[u64], caller: u64, site: u64) -> u64 {
     let n = entries.len() / ENTRY_WORDS;
     for e in 0..n {
-        let b = wrapping_mul(e, ENTRY_WORDS);
-        if at(in entries, b) == caller && at(in entries, wrapping_add(b, Entry::Site)) == site {
+        let b = e *% ENTRY_WORDS;
+        if at(in entries, b) == caller && at(in entries, b +% Entry::Site) == site {
             return e;
         }
     }
@@ -153,27 +153,27 @@ fn entry(in entries: Slice[u64], caller: u64, site: u64) -> u64 {
 // Rows of `edges` (caller first, then `width - 1` words) bucketed by
 // caller in push order.
 fn rows(in edges: ChunkSeq[u64], width: u64, count: u64, n: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
-    let mut start = filled(wrapping_add(n, 1), 0);
+    let mut start = filled(n +% 1, 0);
     for e in 0..count {
-        let c = wrapping_add(get(in edges, wrapping_mul(e, width)), 1);
-        let v = wrapping_add(get(in start, c), 1);
+        let c = at(in edges.as_slice(), e *% width) +% 1;
+        let v = at(in start.as_slice(), c) +% 1;
         set(inout start, c, v);
     }
     for f in 0..n {
-        let v = wrapping_add(get(in start, f), get(in start, wrapping_add(f, 1)));
-        set(inout start, wrapping_add(f, 1), v);
+        let v = at(in start.as_slice(), f) +% at(in start.as_slice(), f +% 1);
+        set(inout start, f +% 1, v);
     }
     let mut fill = filled(n, 0);
-    let mut r#out = filled(wrapping_mul(count, wrapping_sub(width, 1)), 0);
+    let mut r#out = filled(count *% (width -% 1), 0);
     for e in 0..count {
-        let b = wrapping_mul(e, width);
-        let c = get(in edges, b);
-        let slot = wrapping_add(get(in start, c), get(in fill, c));
+        let b = e *% width;
+        let c = at(in edges.as_slice(), b);
+        let slot = at(in start.as_slice(), c) +% at(in fill.as_slice(), c);
         for w in 1..width {
-            let at_w = wrapping_add(wrapping_mul(slot, wrapping_sub(width, 1)), wrapping_sub(w, 1));
-            set(inout r#out, at_w, get(in edges, wrapping_add(b, w)));
+            let at_w = (slot *% (width -% 1)) +% (w -% 1);
+            set(inout r#out, at_w, at(in edges.as_slice(), b +% w));
         }
-        let v = wrapping_add(get(in fill, c), 1);
+        let v = at(in fill.as_slice(), c) +% 1;
         set(inout fill, c, v);
     }
     (start, r#out)
@@ -197,8 +197,8 @@ pub fn c_verify(
     let mut unresolved: ChunkSeq[u64] = ChunkSeq::new();
     let ncalls = calls.len() / PAIR_WORDS;
     for e in 0..ncalls {
-        let caller = at(in calls, wrapping_mul(e, PAIR_WORDS));
-        let callee = at(in calls, wrapping_add(wrapping_mul(e, PAIR_WORDS), 1));
+        let caller = at(in calls, e *% PAIR_WORDS);
+        let callee = at(in calls, (e *% PAIR_WORDS) +% 1);
         if caller >= n {
             return fail(Status::UnknownFnId, caller, 0);
         }
@@ -209,9 +209,9 @@ pub fn c_verify(
         let mut inst = NONE;
         let first = fw(in fns, caller, FnWord::FirstCall);
         for k in 0..fw(in fns, caller, FnWord::CallCount) {
-            let b = wrapping_add(first, wrapping_mul(k, PAIR_WORDS));
+            let b = first +% (k *% PAIR_WORDS);
             if inst == NONE && at(in pool, b) == callee {
-                inst = at(in pool, wrapping_add(b, 1));
+                inst = at(in pool, b +% 1);
             }
         }
         edges.push(caller);
@@ -226,26 +226,23 @@ pub fn c_verify(
     }
     let nind = indirect.len() / PAIR_WORDS;
     for e in 0..nind {
-        let caller = at(in indirect, wrapping_mul(e, PAIR_WORDS));
-        let site = at(in indirect, wrapping_add(wrapping_mul(e, PAIR_WORDS), 1));
+        let caller = at(in indirect, e *% PAIR_WORDS);
+        let site = at(in indirect, (e *% PAIR_WORDS) +% 1);
         if caller >= n {
             return fail(Status::UnknownFnId, caller, 0);
         }
         let k = entry(in entries, caller, site);
         let mut count: u64 = 0;
         if k != NONE {
-            count = at(in entries, wrapping_add(wrapping_mul(k, ENTRY_WORDS), Entry::TargetCount));
+            count = at(in entries, (k *% ENTRY_WORDS) +% Entry::TargetCount);
         }
         if count == 0 {
             unresolved.push(caller);
             unresolved.push(site);
         } else {
-            let first = at(
-                in entries,
-                wrapping_add(wrapping_mul(k, ENTRY_WORDS), Entry::FirstTarget)
-            );
+            let first = at(in entries, (k *% ENTRY_WORDS) +% Entry::FirstTarget);
             for t in 0..count {
-                let target = at(in pool, wrapping_add(first, t));
+                let target = at(in pool, first +% t);
                 if target >= n {
                     return fail(Status::UnknownFnId, target, 0);
                 }
@@ -258,15 +255,15 @@ pub fn c_verify(
     }
     let nentries = entries.len() / ENTRY_WORDS;
     for k in 0..nentries {
-        let caller = at(in entries, wrapping_mul(k, ENTRY_WORDS));
-        let site = at(in entries, wrapping_add(wrapping_mul(k, ENTRY_WORDS), Entry::Site));
+        let caller = at(in entries, k *% ENTRY_WORDS);
+        let site = at(in entries, (k *% ENTRY_WORDS) +% Entry::Site);
         if caller >= n {
             return fail(Status::UnknownFnId, caller, 0);
         }
         let mut found = false;
         for e in 0..nind {
-            if at(in indirect, wrapping_mul(e, PAIR_WORDS)) == caller
-                && at(in indirect, wrapping_add(wrapping_mul(e, PAIR_WORDS), 1)) == site
+            if at(in indirect, e *% PAIR_WORDS) == caller
+                && at(in indirect, (e *% PAIR_WORDS) +% 1) == site
             {
                 found = true;
             }
@@ -277,21 +274,21 @@ pub fn c_verify(
     }
     let nroots = roots.len() / ROOT_WORDS;
     for r in 0..nroots {
-        let f = at(in roots, wrapping_mul(r, ROOT_WORDS));
+        let f = at(in roots, r *% ROOT_WORDS);
         if f >= n {
             return fail(Status::UnknownFnId, f, 0);
         }
     }
     let (start, succ) = rows(in edges, EDGE_WORDS, edges.len() / EDGE_WORDS, n);
     let (ustart, usites) = rows(in unresolved, PAIR_WORDS, unresolved.len() / PAIR_WORDS, n);
-    let adj = Adj { start: start, succ: succ, ustart: ustart, usites: usites };
+    let adj = Adj { start, succ, ustart, usites };
     let mut ok = filled(1, Status::Ok);
     ok.push(0);
     for r in 0..nroots {
-        let rb = wrapping_mul(r, ROOT_WORDS);
+        let rb = r *% ROOT_WORDS;
         let root = at(in roots, rb);
-        let has_budget = at(in roots, wrapping_add(rb, Root::HasBudget)) == 1;
-        let budget = at(in roots, wrapping_add(rb, Root::Budget));
+        let has_budget = at(in roots, rb +% Root::HasBudget) == 1;
+        let budget = at(in roots, rb +% Root::Budget);
         verify_root(
             in fns,
             in pool,
@@ -326,22 +323,22 @@ fn push(
     let mut cur = v;
     let mut inst = NONE;
     loop {
-        let p = get(in parent, wrapping_mul(cur, LINK_WORDS));
+        let p = at(in parent.as_slice(), cur *% LINK_WORDS);
         if p == NONE {
             break;
         }
         path.push(p);
         if p == root {
-            let link = wrapping_mul(cur, LINK_WORDS);
-            if get(in parent, wrapping_add(link, Link::HasInstruction)) == 1 {
-                inst = get(in parent, wrapping_add(link, Link::Instruction));
+            let link = cur *% LINK_WORDS;
+            if at(in parent.as_slice(), link +% Link::HasInstruction) == 1 {
+                inst = at(in parent.as_slice(), link +% Link::Instruction);
             } else {
                 inst = NONE;
             }
         }
         cur = p;
     }
-    let count = wrapping_add(get(in r#out, FINDING_COUNT_WORD), 1);
+    let count = at(in r#out.as_slice(), FINDING_COUNT_WORD) +% 1;
     set(inout r#out, FINDING_COUNT_WORD, count);
     r#out.push(root);
     if inst == NONE {
@@ -358,7 +355,7 @@ fn push(
     let len = path.len();
     r#out.push(len);
     for k in 0..len {
-        r#out.push(get(in path, wrapping_sub(wrapping_sub(len, 1), k)));
+        r#out.push(at(in path.as_slice(), (len -% 1) -% k));
     }
 }
 
@@ -387,7 +384,7 @@ fn verify_root(
     let n = fns.len() / FN_WORDS;
     // Breadth-first search for shortest call paths: per function, the
     // parent, whether the call has an instruction, and the instruction.
-    let mut parent = filled(wrapping_mul(n, LINK_WORDS), NONE);
+    let mut parent = filled(n *% LINK_WORDS, NONE);
     let mut seen = filled(n, 0);
     let mut order: ChunkSeq[u64] = ChunkSeq::new();
     set(inout seen, root, 1);
@@ -397,42 +394,39 @@ fn verify_root(
         if head >= order.len() {
             break;
         }
-        let u = get(in order, head);
-        head = wrapping_add(head, 1);
-        for k in get(in adj.start, u)..get(in adj.start, wrapping_add(u, 1)) {
-            let v = get(in adj.succ, wrapping_mul(k, LINK_WORDS));
-            if get(in seen, v) == 0 {
+        let u = at(in order.as_slice(), head);
+        head = head +% 1;
+        for k in at(in adj.start.as_slice(), u)..at(in adj.start.as_slice(), u +% 1) {
+            let v = at(in adj.succ.as_slice(), k *% LINK_WORDS);
+            if at(in seen.as_slice(), v) == 0 {
                 set(inout seen, v, 1);
-                set(inout parent, wrapping_mul(v, LINK_WORDS), u);
+                set(inout parent, v *% LINK_WORDS, u);
                 set(
                     inout parent,
-                    wrapping_add(wrapping_mul(v, LINK_WORDS), Link::HasInstruction),
-                    get(
-                        in adj.succ,
-                        wrapping_add(wrapping_mul(k, LINK_WORDS), Link::HasInstruction)
-                    )
+                    (v *% LINK_WORDS) +% Link::HasInstruction,
+                    at(in adj.succ.as_slice(), (k *% LINK_WORDS) +% Link::HasInstruction)
                 );
                 set(
                     inout parent,
-                    wrapping_add(wrapping_mul(v, LINK_WORDS), Link::Instruction),
-                    get(in adj.succ, wrapping_add(wrapping_mul(k, LINK_WORDS), Link::Instruction))
+                    (v *% LINK_WORDS) +% Link::Instruction,
+                    at(in adj.succ.as_slice(), (k *% LINK_WORDS) +% Link::Instruction)
                 );
                 order.push(v);
             }
         }
     }
     for i in 0..order.len() {
-        let v = get(in order, i);
+        let v = at(in order.as_slice(), i);
         if fw(in fns, v, FnWord::Known) == 0 {
             push(inout r#out, in parent, root, v, Rule::UnknownCallee, 0, 0);
         } else {
             let first = fw(in fns, v, FnWord::FirstEffect);
             let count = fw(in fns, v, FnWord::EffectCount);
             for j in 0..count {
-                let code = at(in pool, wrapping_add(first, j));
+                let code = at(in pool, first +% j);
                 let mut earlier = false;
                 for k in 0..j {
-                    if at(in pool, wrapping_add(first, k)) == code {
+                    if at(in pool, first +% k) == code {
                         earlier = true;
                     }
                 }
@@ -440,14 +434,14 @@ fn verify_root(
                     push(inout r#out, in parent, root, v, Rule::ForbiddenEffect, code, 0);
                 }
             }
-            for k in get(in adj.ustart, v)..get(in adj.ustart, wrapping_add(v, 1)) {
+            for k in at(in adj.ustart.as_slice(), v)..at(in adj.ustart.as_slice(), v +% 1) {
                 push(
                     inout r#out,
                     in parent,
                     root,
                     v,
                     Rule::UnresolvedIndirectCall,
-                    get(in adj.usites, k),
+                    at(in adj.usites.as_slice(), k),
                     0
                 );
             }
@@ -475,14 +469,14 @@ fn verify_root(
         if top == 0 {
             break;
         }
-        let u = get(in stack, wrapping_sub(top, DFS_FRAME_WORDS));
-        let next = get(in stack, wrapping_sub(top, 1));
-        let lo = get(in adj.start, u);
-        let hi = get(in adj.start, wrapping_add(u, 1));
-        if wrapping_add(lo, next) < hi {
-            let v = get(in adj.succ, wrapping_mul(wrapping_add(lo, next), LINK_WORDS));
-            set(inout stack, wrapping_sub(top, 1), wrapping_add(next, 1));
-            let c = get(in color, v);
+        let u = at(in stack.as_slice(), top -% DFS_FRAME_WORDS);
+        let next = at(in stack.as_slice(), top -% 1);
+        let lo = at(in adj.start.as_slice(), u);
+        let hi = at(in adj.start.as_slice(), u +% 1);
+        if (lo +% next) < hi {
+            let v = at(in adj.succ.as_slice(), (lo +% next) *% LINK_WORDS);
+            set(inout stack, top -% 1, next +% 1);
+            let c = at(in color.as_slice(), v);
             if c == Color::White {
                 set(inout color, v, Color::Grey);
                 stack.push(v);
@@ -494,22 +488,22 @@ fn verify_root(
         } else {
             let mut deepest: u64 = 0;
             for k in lo..hi {
-                let d = get(in depth, get(in adj.succ, wrapping_mul(k, LINK_WORDS)));
+                let d = at(in depth.as_slice(), at(in adj.succ.as_slice(), k *% LINK_WORDS));
                 if d > deepest {
                     deepest = d;
                 }
             }
             let frame = fw(in fns, u, FnWord::FrameBytes);
-            if deepest > wrapping_sub(NONE, frame) {
+            if deepest > (NONE -% frame) {
                 push(inout r#out, in parent, root, root, Rule::StackDepthOverflow, 0, 0);
                 return;
             }
-            set(inout depth, u, wrapping_add(frame, deepest));
+            set(inout depth, u, frame +% deepest);
             set(inout color, u, Color::Black);
-            stack.truncate(wrapping_sub(top, DFS_FRAME_WORDS));
+            stack.truncate(top -% DFS_FRAME_WORDS);
         }
     }
-    let d = get(in depth, root);
+    let d = at(in depth.as_slice(), root);
     if has_budget && d > budget {
         push(inout r#out, in parent, root, root, Rule::StackBudget, d, budget);
     }

@@ -160,12 +160,12 @@ fn exchange(in request: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
     let mut at: u64 = 0;
     while at < length {
         let word = RunHost::next();
-        let left = wrapping_sub(length, at);
+        let left = length -% at;
         if left >= U64_BYTES {
             let _ = reply.try_write_u64_le(at, word);
         } else {
             for k in 0..left {
-                let shift = wrapping_u32(wrapping_mul(k, BITS_PER_BYTE));
+                let shift = wrapping_u32(k *% BITS_PER_BYTE);
                 let _ = reply.try_set(add(at, k), wrapping_u8((word >> shift) & BYTE_MASK));
             }
         }
@@ -239,7 +239,7 @@ fn open_library(
     }
     let index = widen_u64(get32(in reply.as_slice(), REPLY_BODY));
     let size = widen_u64(get32(in reply.as_slice(), add(REPLY_BODY, U32_BYTES)));
-    let from = add(REPLY_BODY, wrapping_mul(2, U32_BYTES));
+    let from = add(REPLY_BODY, 2 *% U32_BYTES);
     host.names.push(in name);
     host.indices.push(index);
     host.paths.push(in reply[from..add(from, size)]);
@@ -373,7 +373,7 @@ fn call_frame(in machine: M, in call: ForeignCall, indirect: bool, target: u64) 
     );
     put64(inout frame, target);
     let first: u64 = if indirect { 1 } else { 0 };
-    put32(inout frame, wrapping_u32(wrapping_sub(call.words.len(), first)));
+    put32(inout frame, wrapping_u32(call.words.len() -% first));
     for i in first..call.words.len() {
         put64(inout frame, u64_at(in call.words, i));
         let buffer = u64_at(in call.word_bufs, i);
@@ -488,7 +488,7 @@ fn host_call(
     for _k in 0..widen_u64(written) {
         let index = widen_u64(get32(in reply.as_slice(), at));
         let size = widen_u64(get32(in reply.as_slice(), add(at, U32_BYTES)));
-        let from = add(at, wrapping_mul(2, U32_BYTES));
+        let from = add(at, 2 *% U32_BYTES);
         let start = u64_at(in call.buf_starts, index);
         for k in 0..size {
             let _ = call.buf_data.try_set(add(start, k), u8_at(in reply, add(from, k)));
@@ -510,63 +510,65 @@ fn host_call(
 // Runs the entry of `bytes` (`@vesper/run`'s input) over `libraries` (the
 // descriptors' words), answering every operation of a library through the
 // host: the status and the text of `evaluate`.
-pub fn evaluate_with_host(
-    in bytes: Slice[u8],
-    in libraries: Slice[u64],
-    inout host: HostState
-) -> RunOutput eff [Ffi[RunHost]] {
-    if !allowed() {
-        let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        refusal.extend(in REFUSED.as_bytes());
-        return RunOutput { status: RUN_DECLINED, message: refusal };
-    }
-    let mut machine = begin_foreign(in bytes, in libraries);
-    if host.checked_object_providers && !machine.declined && !machine.failed {
-        let why = bind_libraries(inout host, in machine);
-        if why.len() != 0 {
-            fail_foreign(inout machine, in why);
+impl HostState {
+    pub fn evaluate(
+        inout self,
+        in bytes: Slice[u8],
+        in libraries: Slice[u64]
+    ) -> RunOutput eff [Ffi[RunHost]] {
+        if !allowed() {
+            let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            refusal.extend(in REFUSED.as_bytes());
+            return RunOutput { status: RUN_DECLINED, message: refusal };
         }
-    }
-    loop {
-        if machine.failed || machine.declined {
-            break;
-        }
-        let stop = run_foreign(inout machine);
-        if stop != STOP_CALL {
-            break;
-        }
-        let mut call = take_foreign_call(inout machine);
-        if machine.failed || machine.declined {
-            break;
-        }
-        if !call.refused {
-            let why = host_call(inout host, in machine, inout call);
-            if why.len() != 0 {
+        let mut machine = begin_foreign(in bytes, in libraries);
+        if self.checked_object_providers && !machine.declined && !machine.failed {
+            let why = bind_libraries(inout self, in machine);
+            if !why.is_empty() {
                 fail_foreign(inout machine, in why);
+            }
+        }
+        loop {
+            if machine.failed || machine.declined {
+                break;
+            }
+            let stop = run_foreign(inout machine);
+            if stop != STOP_CALL {
+                break;
+            }
+            let mut call = take_foreign_call(inout machine);
+            if machine.failed || machine.declined {
+                break;
+            }
+            if !call.refused {
+                let why = host_call(inout self, in machine, inout call);
+                if !why.is_empty() {
+                    fail_foreign(inout machine, in why);
+                    break;
+                }
+            }
+            answer_foreign_call(inout machine, in call);
+            if machine.failed || machine.declined {
                 break;
             }
         }
-        answer_foreign_call(inout machine, in call);
-        if machine.failed || machine.declined {
-            break;
+        let status = if machine.declined {
+            RUN_DECLINED
+        } else if machine.failed {
+            RUN_ERROR
+        } else {
+            RUN_OK
+        };
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if status == RUN_ERROR {
+            // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
+            // `Codegen: <text>`.
+            message.extend(in ERROR_PREFIX.as_bytes());
         }
+        let text = foreign_message(in machine);
+        message.extend(in text.as_slice());
+        RunOutput { status, message }
     }
-    let status = if machine.declined {
-        RUN_DECLINED
-    } else if machine.failed {
-        RUN_ERROR
-    } else {
-        RUN_OK
-    };
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if status == RUN_ERROR {
-        // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
-        // `Codegen: <text>`.
-        message.extend(in ERROR_PREFIX.as_bytes());
-    }
-    let text = foreign_message(in machine);
-    message.extend(in text.as_slice());
-    RunOutput { status: status, message: message }
 }
 
 // Points the host process's standard output at its standard error, or back.
@@ -577,19 +579,21 @@ fn stdout_aside(on: bool) eff [Ffi[RunHost]] {
     let _ = exchange(in frame.as_slice());
 }
 
-// `evaluate_with_host` with the host's standard output pointing at its
-// standard error for the run, so what a test's libraries print cannot mix
-// with a report on stdout (#7964).
-pub fn evaluate_with_host_stdout_aside(
-    in bytes: Slice[u8],
-    in libraries: Slice[u64],
-    inout host: HostState
-) -> RunOutput eff [Ffi[RunHost]] {
-    if !allowed() {
-        return evaluate_with_host(in bytes, in libraries, inout host);
+impl HostState {
+    // `HostState::evaluate` with the host's standard output pointing at its
+    // standard error for the run, so what a test's libraries print cannot mix
+    // with a report on stdout (#7964).
+    pub fn evaluate_stdout_aside(
+        inout self,
+        in bytes: Slice[u8],
+        in libraries: Slice[u64]
+    ) -> RunOutput eff [Ffi[RunHost]] {
+        if !allowed() {
+            return self.evaluate(in bytes, in libraries);
+        }
+        stdout_aside(true);
+        let answer = self.evaluate(in bytes, in libraries);
+        stdout_aside(false);
+        answer
     }
-    stdout_aside(true);
-    let answer = evaluate_with_host(in bytes, in libraries, inout host);
-    stdout_aside(false);
-    answer
 }

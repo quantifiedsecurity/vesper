@@ -6,7 +6,7 @@
 fn pn_fault(s: CoreState) -> Option[CoreFault] {
     // rx_p1 = pn + 1, so pn >= 2^62 is rx_p1 > 2^62.
     if s.rx_p1 > PN_LIMIT {
-        return Option::Some(CoreFault::PacketNumberRange(wrapping_sub(s.rx_p1, 1)));
+        return Option::Some(CoreFault::PacketNumberRange(s.rx_p1 -% 1));
     }
     if s.next_tx_pn > PN_LIMIT {
         return Option::Some(CoreFault::PacketNumberRange(s.next_tx_pn));
@@ -31,27 +31,27 @@ pub fn table_core_tiles(in c: TableCore) -> u64 {
 
 // Bytes of the table's sequences at their element strides.
 pub fn table_core_memory_bytes(in c: TableCore) -> u64 {
-    let slots = wrapping_mul(c.tiles, LANES);
+    let slots = c.tiles *% LANES;
     // Per slot: eight u64 fields, four u32 fields, one u8 field and five
     // u32 key words.
-    let mut n = wrapping_mul(slots, PER_SLOT_BYTES);
+    let mut n = slots *% PER_SLOT_BYTES;
     // Per tile: the occupancy mask and the stage marker.
-    n = wrapping_add(n, wrapping_mul(c.tiles, 9));
-    n = wrapping_add(n, wrapping_mul(c.capacity, 4));
-    n = wrapping_add(n, wrapping_mul(wrapping_add(c.ix_mask, 1), 8));
+    n = n +% (c.tiles *% 9);
+    n = n +% (c.capacity *% 4);
+    n = n +% ((c.ix_mask +% 1) *% 8);
     // Per stage: three u64 words, and per stage lane one u8, four u64 and
     // one u32.
-    n = wrapping_add(n, wrapping_mul(MAX_BATCH, 24));
-    n = wrapping_add(n, wrapping_mul(wrapping_mul(MAX_BATCH, LANES), 37));
-    wrapping_add(n, wrapping_mul(LANES, 8))
+    n = n +% (MAX_BATCH *% 24);
+    n = n +% ((MAX_BATCH *% LANES) *% 37);
+    (n +% (LANES *% 8))
 }
 
 pub fn table_core_index_max_probe(in c: TableCore) -> u64 {
     let mut best: u64 = 0;
-    for i in 0..wrapping_add(c.ix_mask, 1) {
-        if get32(in c.ix_slot, i) != EMPTY_SLOT {
-            let home = get32(in c.ix_hash, i) & c.ix_mask;
-            best = max64(best, wrapping_add(wrapping_sub(i, home) & c.ix_mask, 1));
+    for i in 0..(c.ix_mask +% 1) {
+        if get32(in c.ix_slot.as_slice(), i) != EMPTY_SLOT {
+            let home = get32(in c.ix_hash.as_slice(), i) & c.ix_mask;
+            best = max64(best, ((i -% home) & c.ix_mask) +% 1);
         }
     }
     best
@@ -80,12 +80,12 @@ pub fn table_core_insert(
     if c.free_len == 0 {
         return Result::Err(CoreFault::Full);
     }
-    c.free_len = wrapping_sub(c.free_len, 1);
-    let index = get32(in c.free, c.free_len);
+    c.free_len = c.free_len -% 1;
+    let index = get32(in c.free.as_slice(), c.free_len);
     c.occupy(index, key);
     c.write_state(index, s);
     c.ix_insert(hash, index);
-    c.len = wrapping_add(c.len, 1);
+    c.len = c.len +% 1;
     Result::Ok((index, c.gen_of(index)))
 }
 
@@ -160,8 +160,8 @@ pub fn table_core_remove(
     c.ix_remove(hash, index);
     c.vacate(index);
     c.free.try_set(c.free_len, wrapping_u32(index));
-    c.free_len = wrapping_add(c.free_len, 1);
-    c.len = wrapping_sub(c.len, 1);
+    c.free_len = c.free_len +% 1;
+    c.len = c.len -% 1;
     Option::Some(state)
 }
 
@@ -195,7 +195,7 @@ pub fn table_core_lookup_scan(in c: TableCore, key: CidKey, vector: bool) -> Opt
     for t in 0..c.tiles {
         let mask = c.tile_match(t, key, vector);
         if mask != 0 {
-            let slot = wrapping_add(wrapping_mul(t, LANES), low_bit(mask));
+            let slot = (t *% LANES) +% low_bit(mask);
             return Option::Some((slot, c.gen_of(slot)));
         }
     }
@@ -221,11 +221,8 @@ fn lookup_scan_vec(
     let k3 = Vec::splat[u32, 4](wrapping_u32(key.w3));
     let k4 = Vec::splat[u32, 4](wrapping_u32(key.w4));
     for t in 0..tiles {
-        let mut m = match occupied.try_get(t) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let base = wrapping_mul(t, 80);
+        let mut m = occupied.try_get(t).unwrap_or(0);
+        let base = t *% 80;
         for w in 0..words {
             if m == 0 {
                 break;
@@ -241,20 +238,11 @@ fn lookup_scan_vec(
             } else {
                 k4
             };
-            let at = wrapping_add(base, wrapping_mul(w, 16));
+            let at = base +% (w *% 16);
             let m0 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at), k));
-            let m1 = Mask::bitmask(Vec::eq(
-                Vec::load_masked[u32, 4](in kw, wrapping_add(at, 4)),
-                k
-            ));
-            let m2 = Mask::bitmask(Vec::eq(
-                Vec::load_masked[u32, 4](in kw, wrapping_add(at, 8)),
-                k
-            ));
-            let m3 = Mask::bitmask(Vec::eq(
-                Vec::load_masked[u32, 4](in kw, wrapping_add(at, 12)),
-                k
-            ));
+            let m1 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at +% 4), k));
+            let m2 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at +% 8), k));
+            let m3 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at +% 12), k));
             m = m
                 & (m0
                     | wrapping_shl_u64(m1, 4)
@@ -262,7 +250,7 @@ fn lookup_scan_vec(
                     | wrapping_shl_u64(m3, 12));
         }
         if m != 0 {
-            return wrapping_add(wrapping_mul(t, 16), low_bit(m));
+            return (t *% 16) +% low_bit(m);
         }
     }
     18446744073709551615
@@ -286,11 +274,11 @@ pub fn table_core_scan_idle(
     inout r#out: Slice[u64],
     vector: bool
 ) -> (u64, u64) {
-    let mut cur = ScanCursor { written: 0, from: from };
+    let mut cur = ScanCursor { written: 0, from };
     let first = from / LANES;
     for t in first..c.tiles {
-        let at = wrapping_mul(t, LANES);
-        let late = gt_mask_u64_splat(in c.idle[at..wrapping_add(at, LANES)], now, vector);
+        let at = t *% LANES;
+        let late = gt_mask_u64_splat(in c.idle[at..(at +% LANES)], now, vector);
         let resume = c.emit_idle(t, ~late, inout cur, inout r#out);
         if resume != NO_INDEX {
             return (cur.written, resume);
@@ -316,22 +304,22 @@ impl TableCore {
         inout cur: ScanCursor,
         inout r#out: Slice[u64]
     ) -> u64 {
-        let at = wrapping_mul(tile, LANES);
-        let mut mask = due & 65535 & get64(in self.occupied, tile);
+        let at = tile *% LANES;
+        let mut mask = due & 65535 & get64(in self.occupied.as_slice(), tile);
         if tile == cur.from / LANES {
-            mask = mask & ~wrapping_sub(bit(cur.from % LANES), 1);
+            mask = mask & ~(bit(cur.from % LANES) -% 1);
         }
         loop {
             if mask == 0 {
                 break;
             }
-            let slot = wrapping_add(at, low_bit(mask));
+            let slot = at +% low_bit(mask);
             if cur.written == r#out.len() {
                 return slot;
             }
             r#out.try_set(cur.written, wrapping_shl_u64(slot, 32) | self.gen_of(slot));
-            cur.written = wrapping_add(cur.written, 1);
-            mask = mask & wrapping_sub(mask, 1);
+            cur.written = cur.written +% 1;
+            mask = mask & (mask -% 1);
         }
         NO_INDEX
     }
@@ -341,12 +329,12 @@ impl TableCore {
 pub fn table_core_next_live(in c: TableCore, from: u64) -> Option[(u64, u64)] {
     let first = from / LANES;
     for t in first..c.tiles {
-        let mut mask = get64(in c.occupied, t);
+        let mut mask = get64(in c.occupied.as_slice(), t);
         if t == first {
-            mask = mask & ~wrapping_sub(bit(from % LANES), 1);
+            mask = mask & ~(bit(from % LANES) -% 1);
         }
         if mask != 0 {
-            let slot = wrapping_add(wrapping_mul(t, LANES), low_bit(mask));
+            let slot = (t *% LANES) +% low_bit(mask);
             return Option::Some((slot, c.gen_of(slot)));
         }
     }
@@ -356,7 +344,7 @@ pub fn table_core_next_live(in c: TableCore, from: u64) -> Option[(u64, u64)] {
 // Compaction, one move at a time: `compact_begin`, then `compact_next`
 // until it returns None (each `(from, to)` is moved with `compact_move`),
 // then `compact_finish`.
-pub fn table_core_compact_begin(inout c: TableCore) {
+pub fn table_core_compact_begin(inout c.{cpt_hi, cpt_lo, capacity}: TableCore) {
     c.cpt_lo = 0;
     c.cpt_hi = c.capacity;
 }
@@ -366,18 +354,18 @@ pub fn table_core_compact_next(inout c: TableCore) -> Option[(u64, u64)] {
         if c.cpt_lo >= c.cpt_hi || !c.is_occupied(c.cpt_lo) {
             break;
         }
-        c.cpt_lo = wrapping_add(c.cpt_lo, 1);
+        c.cpt_lo = c.cpt_lo +% 1;
     }
     loop {
-        if c.cpt_hi <= c.cpt_lo || c.is_occupied(wrapping_sub(c.cpt_hi, 1)) {
+        if c.cpt_hi <= c.cpt_lo || c.is_occupied(c.cpt_hi -% 1) {
             break;
         }
-        c.cpt_hi = wrapping_sub(c.cpt_hi, 1);
+        c.cpt_hi = c.cpt_hi -% 1;
     }
-    if wrapping_add(c.cpt_lo, 1) >= c.cpt_hi {
+    if (c.cpt_lo +% 1) >= c.cpt_hi {
         return Option::None;
     }
-    Option::Some((wrapping_sub(c.cpt_hi, 1), c.cpt_lo))
+    Option::Some((c.cpt_hi -% 1, c.cpt_lo))
 }
 
 // Move live slot `from` to vacant slot `to`; its key hashes to `hash`.
@@ -394,10 +382,10 @@ pub fn table_core_compact_move(inout c: TableCore, from: u64, to: u64, hash: u64
 }
 
 // Live slots are exactly `0..len`: rebuild the free stack.
-pub fn table_core_compact_finish(inout c: TableCore) {
-    let free_count = wrapping_sub(c.capacity, c.len);
+pub fn table_core_compact_finish(inout c.{free, free_len, capacity, len}: TableCore) {
+    let free_count = c.capacity -% c.len;
     for k in 0..free_count {
-        c.free.try_set(k, wrapping_u32(wrapping_sub(wrapping_sub(c.capacity, 1), k)));
+        c.free.try_set(k, wrapping_u32((c.capacity -% 1) -% k));
     }
     c.free_len = free_count;
 }

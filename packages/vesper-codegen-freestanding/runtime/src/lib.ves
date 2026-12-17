@@ -92,7 +92,7 @@ impl Reader {
             return Span { start: 0, len: 0 };
         }
         self.pos = end;
-        Span { start: start, len: len }
+        Span { start, len }
     }
 }
 
@@ -116,12 +116,15 @@ fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
 
 // Silicon's name of a function: `u<namespace>:<index>`.
 fn put_name(inout r#out: ChunkSeq[u8], namespace: u64, index: u64) {
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    name.push(117);
-    push_dec(inout name, namespace);
-    name.push(58);
-    push_dec(inout name, index);
-    put_str(inout r#out, in name.as_slice());
+    let len_at = r#out.len();
+    push64(inout r#out, 0);
+    let start = r#out.len();
+    r#out.extend(in "u".as_bytes());
+    push_dec(inout r#out, namespace);
+    r#out.extend(in ":".as_bytes());
+    push_dec(inout r#out, index);
+    let len = r#out.len() -% start;
+    let _ = r#out.try_write_u64_le(len_at, len);
 }
 
 fn failure(in message: Slice[u8]) -> ChunkSeq[u8] {
@@ -177,29 +180,29 @@ fn read_spec(in req: Slice[u8], inout cursor: Reader) -> Spec {
         entries.push(cursor.word(in req));
     }
     Spec {
-        target: target,
-        uart: uart,
-        uart_base: uart_base,
-        entry: entry,
-        entry_func_id: entry_func_id,
-        kind: kind,
-        bits: bits,
-        fails: fails,
-        instances: instances,
-        record_bytes: record_bytes,
-        messages: messages,
-        entries: entries
+        target,
+        uart,
+        uart_base,
+        entry,
+        entry_func_id,
+        kind,
+        bits,
+        fails,
+        instances,
+        record_bytes,
+        messages,
+        entries
     }
 }
 
-fn span_of(in spans: ChunkSeq[Span], i: u64) -> Span {
+fn span_of(in spans: Slice[Span], i: u64) -> Span {
     match spans.try_get(i) {
         Option::Some(s) => s,
         Option::None => Span { start: 0, len: 0 },
     }
 }
 
-fn word_of(in words: ChunkSeq[u64], i: u64) -> u64 {
+fn word_of(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
@@ -239,15 +242,35 @@ impl Strings {
         Option::None
     }
 
-    fn string(inout self, inout module: Module, in text: Slice[u8]) -> DataId {
+    fn string(
+        inout self,
+        inout module
+            .{
+                raw.data_bytes,
+                raw.data_relocs,
+                raw.datas,
+                raw.decls.data_local,
+                raw.error,
+                raw.format,
+                raw.names,
+                raw.symbols
+            }: Module,
+        in text: Slice[u8]
+    ) -> DataId {
         match self.find(in text) {
             Option::Some(id) => return id,
             Option::None => {}
         }
-        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        name.extend(in "vesper_rt_str_".as_bytes());
-        push_dec(inout name, self.ids.len());
-        let id = declare_data(inout module, in name.as_slice(), linkage_local(), false);
+        let start = self.bytes.len();
+        self.bytes.extend(in "vesper_rt_str_".as_bytes());
+        push_dec(inout self.bytes, self.ids.len());
+        let id = declare_data(
+            inout module,
+            in self.bytes[start..self.bytes.len()],
+            linkage_local(),
+            false
+        );
+        self.bytes.truncate(start);
         match data_new() {
             Option::Some(data) => {
                 let mut data = data;
@@ -271,7 +294,11 @@ impl Strings {
 // ---------------------------------------------------------------------------
 // Emission helpers.
 
-fn sig(inout module: Module, params: u64, returns: u64) -> SigId {
+fn sig(
+    inout module.{config.cc, raw.error, raw.signatures, raw.sigs}: Module,
+    params: u64,
+    returns: u64
+) -> SigId {
     let signature = sig_new(inout module, call_conv_default());
     for _ in 0..params {
         sig_param(inout module, signature, ty_i64());
@@ -284,7 +311,7 @@ fn sig(inout module: Module, params: u64, returns: u64) -> SigId {
 
 // `Gen::define`'s start: the function named `u0:<id>`, its entry block with
 // the parameters, current.
-fn start(inout builder: Builder, id: FuncId) -> Block {
+fn start(inout builder.{raw}: Builder, id: FuncId) -> Block {
     set_func_name(inout builder, 0, id.id);
     let entry = create_block(inout builder);
     append_block_params_for_function_params(inout builder, entry);
@@ -293,26 +320,32 @@ fn start(inout builder: Builder, id: FuncId) -> Block {
 }
 
 // `call(builder, module, id, args)`: a fresh import of `id` and a call.
-fn call(inout builder: Builder, inout module: Module, id: FuncId, in args: Slice[u32]) {
-    let func_ref = import_function(inout builder, inout module, id);
+fn call(inout builder.{raw}: Builder, in module: Module, id: FuncId, in args: Slice[u32]) {
+    let func_ref = import_function(inout builder, in module, id);
     ins_call(inout builder, func_ref, in args);
 }
 
 // `data_address`: the data's address through a non-colocated import.
-fn data_address(inout builder: Builder, in module: Module, data: DataId) -> Value {
+fn data_address(inout builder.{raw}: Builder, in module: Module, data: DataId) -> Value {
     let global_value = import_data_colocated(inout builder, in module, data, false);
     ins_symbol_value(inout builder, ty_i64(), global_value)
 }
 
 // `Gen::emit_puts`: `puts(ptr, len)` of a string object.
-fn emit_puts(inout builder: Builder, inout module: Module, puts: FuncId, data: DataId, len: u64) {
+fn emit_puts(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    puts: FuncId,
+    data: DataId,
+    len: u64
+) {
     let ptr = data_address(inout builder, in module, data);
     let len_value = ins_iconst(inout builder, ty_i64(), wrapping_i64(len));
     let args = vals2(ptr, len_value);
-    call(inout builder, inout module, puts, in args.as_slice());
+    call(inout builder, in module, puts, in args.as_slice());
 }
 
-fn ret(inout builder: Builder) {
+fn ret(inout builder.{raw}: Builder) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     ins_return(inout builder, in none.as_slice());
 }
@@ -335,7 +368,7 @@ fn finish_runtime_function(
     put_str(inout traps, in symbol);
     push64(inout traps, records.len() / 2);
     for i in 0..records.len() {
-        push64(inout traps, word_of(in records, i));
+        push64(inout traps, word_of(in records.as_slice(), i));
     }
     true
 }
@@ -425,7 +458,7 @@ fn build_puts(inout module: Module, ids: Ids, inout traps: ChunkSeq[u8]) -> bool
     switch_to_block(inout builder, body);
     let byte = ins_uload8(inout builder, ty_i64(), 0, ptr, 0);
     let args = vals1(byte);
-    call(inout builder, inout module, ids.putc, in args.as_slice());
+    call(inout builder, in module, ids.putc, in args.as_slice());
     let next_ptr = ins_iadd_imm(inout builder, ptr, 1);
     let next_len = ins_iadd_imm(inout builder, len, -1);
     let next = vals2(next_ptr, next_len);
@@ -480,7 +513,7 @@ fn build_put_udec(inout module: Module, ids: Ids, inout traps: ChunkSeq[u8]) -> 
     let out_end = ins_stack_addr(inout builder, ty_i64(), slot, 24);
     let len = ins_isub(inout builder, out_end, start_at);
     let args = vals2(start_at, len);
-    call(inout builder, inout module, ids.puts, in args.as_slice());
+    call(inout builder, in module, ids.puts, in args.as_slice());
     ret(inout builder);
     finish_runtime_function(
         inout module,
@@ -513,7 +546,7 @@ fn build_put_hex(inout module: Module, ids: Ids, inout traps: ChunkSeq[u8]) -> b
     let as_letter = ins_iadd_imm(inout builder, nibble, 87);
     let digit_char = ins_select(inout builder, is_digit, as_digit, as_letter);
     let args = vals1(digit_char);
-    call(inout builder, inout module, ids.putc, in args.as_slice());
+    call(inout builder, in module, ids.putc, in args.as_slice());
     let next = ins_iadd_imm(inout builder, shift, -4);
     let more = ins_icmp_imm(inout builder, cc_sge(), next, 0);
     let again = vals1(next);
@@ -560,7 +593,7 @@ fn build_main(
         let zero = ins_iconst(inout builder, ty_i64(), 0);
         ins_store(inout builder, mem_trusted(), zero, record, 0);
         let args = vals1(record);
-        call(inout builder, inout module, ids.entry, in args.as_slice());
+        call(inout builder, in module, ids.entry, in args.as_slice());
         let result = inst_result(inout builder, 0);
         let tag = ins_load(inout builder, ty_i64(), mem_trusted(), record, 0);
         let ok = create_block(inout builder);
@@ -581,10 +614,10 @@ fn build_main(
         result
     } else {
         let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        call(inout builder, inout module, ids.entry, in none.as_slice());
+        call(inout builder, in module, ids.entry, in none.as_slice());
         inst_result(inout builder, 0)
     };
-    emit_puts(inout builder, inout module, ids.puts, strings.prefix, strings.prefix_len);
+    emit_puts(inout builder, in module, ids.puts, strings.prefix, strings.prefix_len);
     let done = create_block(inout builder);
     if spec.kind == KIND_SIGNED {
         let neg = create_block(inout builder);
@@ -597,13 +630,13 @@ fn build_main(
         switch_to_block(inout builder, neg);
         let minus = ins_iconst(inout builder, ty_i64(), 45);
         let minus_args = vals1(minus);
-        call(inout builder, inout module, ids.putc, in minus_args.as_slice());
+        call(inout builder, in module, ids.putc, in minus_args.as_slice());
         let abs = ins_ineg(inout builder, result);
         let abs_args = vals1(abs);
         ins_jump(inout builder, pos, in abs_args.as_slice());
         switch_to_block(inout builder, pos);
         let args = vals1(value);
-        call(inout builder, inout module, ids.put_udec, in args.as_slice());
+        call(inout builder, in module, ids.put_udec, in args.as_slice());
         ins_jump0(inout builder, done);
     } else if spec.kind == KIND_UNSIGNED {
         let value = if spec.bits < 64 {
@@ -613,27 +646,27 @@ fn build_main(
             result
         };
         let args = vals1(value);
-        call(inout builder, inout module, ids.put_udec, in args.as_slice());
+        call(inout builder, in module, ids.put_udec, in args.as_slice());
         ins_jump0(inout builder, done);
     } else if spec.kind == KIND_BOOL {
         let true_block = create_block(inout builder);
         let false_block = create_block(inout builder);
         ins_brif0(inout builder, result, true_block, false_block);
         switch_to_block(inout builder, true_block);
-        emit_puts(inout builder, inout module, ids.puts, strings.yes, 4);
+        emit_puts(inout builder, in module, ids.puts, strings.yes, 4);
         ins_jump0(inout builder, done);
         switch_to_block(inout builder, false_block);
-        emit_puts(inout builder, inout module, ids.puts, strings.no, 5);
+        emit_puts(inout builder, in module, ids.puts, strings.no, 5);
         ins_jump0(inout builder, done);
     } else {
-        emit_puts(inout builder, inout module, ids.puts, strings.unit, 2);
+        emit_puts(inout builder, in module, ids.puts, strings.unit, 2);
         ins_jump0(inout builder, done);
     }
     switch_to_block(inout builder, done);
-    emit_puts(inout builder, inout module, ids.puts, strings.newline, 1);
+    emit_puts(inout builder, in module, ids.puts, strings.newline, 1);
     let exit_code = ins_iconst(inout builder, ty_i64(), 0);
     let args = vals1(exit_code);
-    call(inout builder, inout module, ids.exit, in args.as_slice());
+    call(inout builder, in module, ids.exit, in args.as_slice());
     ret(inout builder);
     finish_runtime_function(
         inout module,
@@ -672,7 +705,7 @@ fn build_trap(
     let cause = block_param(inout builder, entry, 0);
     let epc = block_param(inout builder, entry, 1);
     let tval = block_param(inout builder, entry, 2);
-    emit_puts(inout builder, inout module, ids.puts, strings.abort, 15);
+    emit_puts(inout builder, in module, ids.puts, strings.abort, 15);
     let table = data_address(inout builder, in module, strings.table);
     let count = ins_load(inout builder, ty_i64(), mem_trusted(), table, 0);
     let head = create_block(inout builder);
@@ -721,28 +754,28 @@ fn build_trap(
         wrapping_i32((TRAP_HEADER_BYTES +% 16))
     );
     let puts_args = vals2(msg, len);
-    call(inout builder, inout module, ids.puts, in puts_args.as_slice());
+    call(inout builder, in module, ids.puts, in puts_args.as_slice());
     let abort_code = ins_iconst(inout builder, ty_i64(), EXIT_ABORT);
     let abort_args = vals1(abort_code);
     ins_jump(inout builder, tail, in abort_args.as_slice());
     switch_to_block(inout builder, missing);
-    emit_puts(inout builder, inout module, ids.puts, strings.unexpected, 20);
+    emit_puts(inout builder, in module, ids.puts, strings.unexpected, 20);
     let exception_code = ins_iconst(inout builder, ty_i64(), EXIT_EXCEPTION);
     let exception_args = vals1(exception_code);
     ins_jump(inout builder, tail, in exception_args.as_slice());
     switch_to_block(inout builder, tail);
-    emit_puts(inout builder, inout module, ids.puts, strings.pc, 6);
+    emit_puts(inout builder, in module, ids.puts, strings.pc, 6);
     let epc_args = vals1(epc);
-    call(inout builder, inout module, ids.put_hex, in epc_args.as_slice());
-    emit_puts(inout builder, inout module, ids.puts, strings.cause, 9);
+    call(inout builder, in module, ids.put_hex, in epc_args.as_slice());
+    emit_puts(inout builder, in module, ids.puts, strings.cause, 9);
     let cause_args = vals1(cause);
-    call(inout builder, inout module, ids.put_hex, in cause_args.as_slice());
-    emit_puts(inout builder, inout module, ids.puts, strings.tval, 8);
+    call(inout builder, in module, ids.put_hex, in cause_args.as_slice());
+    emit_puts(inout builder, in module, ids.puts, strings.tval, 8);
     let tval_args = vals1(tval);
-    call(inout builder, inout module, ids.put_hex, in tval_args.as_slice());
-    emit_puts(inout builder, inout module, ids.puts, strings.newline, 1);
+    call(inout builder, in module, ids.put_hex, in tval_args.as_slice());
+    emit_puts(inout builder, in module, ids.puts, strings.newline, 1);
     let status_args = vals1(status);
-    call(inout builder, inout module, ids.exit, in status_args.as_slice());
+    call(inout builder, in module, ids.exit, in status_args.as_slice());
     ret(inout builder);
     finish_runtime_function(
         inout module,
@@ -759,7 +792,7 @@ fn define_table(
     inout module: Module,
     in req: Slice[u8],
     in spec: Spec,
-    in message_ids: ChunkSeq[DataId],
+    in message_ids: Slice[DataId],
     table: DataId
 ) -> bool {
     let n = spec.entries.len();
@@ -855,18 +888,18 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
         sig_three_args
     );
     let ids = Ids {
-        putc: putc,
-        puts: puts,
-        put_udec: put_udec,
-        put_hex: put_hex,
-        exit: exit,
-        entry: entry,
-        main: main,
-        trap: trap,
-        sig_no_args: sig_no_args,
-        sig_one_arg: sig_one_arg,
-        sig_two_args: sig_two_args,
-        sig_three_args: sig_three_args
+        putc,
+        puts,
+        put_udec,
+        put_hex,
+        exit,
+        entry,
+        main,
+        trap,
+        sig_no_args,
+        sig_one_arg,
+        sig_two_args,
+        sig_three_args
     };
     if !build_putc(inout module, ids, spec.uart, spec.uart_base, inout traps) {
         return false;
@@ -899,17 +932,17 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
     let main_strings = MainStrings {
         prefix: prefix_id,
         prefix_len: prefix.len(),
-        yes: yes,
-        no: no,
-        unit: unit,
-        newline: newline
+        yes,
+        no,
+        unit,
+        newline
     };
     if !build_main(inout module, ids, in spec, main_strings, inout traps) {
         return false;
     }
     let mut message_ids: ChunkSeq[DataId] = ChunkSeq::new[DataId]();
     for i in 0..spec.messages.len() {
-        let text = bytes_of(in req, span_of(in spec.messages, i));
+        let text = bytes_of(in req, span_of(in spec.messages.as_slice(), i));
         message_ids.push(strings.string(inout module, in text.as_slice()));
     }
     let table = declare_data(
@@ -918,7 +951,7 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
         linkage_local(),
         false
     );
-    if !define_table(inout module, in req, in spec, in message_ids, table) {
+    if !define_table(inout module, in req, in spec, in message_ids.as_slice(), table) {
         return false;
     }
     let abort = strings.string(inout module, in "vesper: abort: ".as_bytes());
@@ -929,15 +962,7 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
     if strings.bad {
         return false;
     }
-    let trap_strings = TrapStrings {
-        table: table,
-        abort: abort,
-        unexpected: unexpected,
-        pc: pc,
-        cause: cause,
-        tval: tval,
-        newline: newline
-    };
+    let trap_strings = TrapStrings { table, abort, unexpected, pc, cause, tval, newline };
     build_trap(inout module, ids, trap_strings, inout traps)
 }
 

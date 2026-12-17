@@ -114,7 +114,7 @@ fn has(in list: ChunkSeq[u64], x: u64) -> bool {
 
 impl Gen {
     // Refuses the split locals for `detail` (a `SPLIT_*` reason): false.
-    fn split_refused(inout self, detail: u64) -> bool {
+    fn split_refused(inout self.{why}, detail: u64) -> bool {
         self.why = why_of(WHY_SPLIT_LOCAL, detail);
         false
     }
@@ -153,13 +153,21 @@ impl Gen {
                 let live = u64_at(in self.splits, at);
                 let pn = u64_at(in self.splits, inc(at));
                 at = add(at, SPLIT_LEAF_WORDS);
-                let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let mut ty = local_ty;
+                let mut off: u64 = 0;
+                self.sp.pa.push(self.sp.syms.len());
+                self.sp.pn.push(pn);
                 for j in 0..pn {
-                    path.push(u64_at(in self.splits, add(at, j)));
+                    let name = u64_at(in self.splits, add(at, j));
+                    let (next_ty, offset) = self.body_field_step(ty, n32(name));
+                    if next_ty == NONE32 {
+                        return self.split_refused(SPLIT_LEAF_PATH);
+                    }
+                    self.sp.syms.push(name);
+                    ty = next_ty;
+                    off = add(off, offset);
                 }
                 at = add(at, pn);
-                let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                let ty = self.body_field_offsets(local_ty, in path, inout offs);
                 if ty == NONE32 {
                     return self.split_refused(SPLIT_LEAF_PATH);
                 }
@@ -167,13 +175,6 @@ impl Gen {
                 if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 && lane != LANE_I128 {
                     return self.split_refused(SPLIT_LEAF_LANE);
                 }
-                let mut off: u64 = 0;
-                for j in 0..offs.len() {
-                    off = add(off, u64_at(in offs, j));
-                }
-                self.sp.pa.push(self.sp.syms.len());
-                self.sp.pn.push(pn);
-                self.sp.syms.extend(in path.as_slice());
                 self.sp.live.push(live);
                 self.sp.off.push(off);
                 self.sp.ty.push(widen_u64(ty));
@@ -186,12 +187,12 @@ impl Gen {
         }
         at = add(inc(at), ns);
         let nf = u64_at(in self.splits, at);
-        for j in 0..wrapping_mul(nf, FIELD_HOME_WORDS) {
+        for j in 0..(nf *% FIELD_HOME_WORDS) {
             self.sp.fh.push(u64_at(in self.splits, add(inc(at), j)));
         }
-        at = add(inc(at), wrapping_mul(nf, FIELD_HOME_WORDS));
+        at = add(inc(at), nf *% FIELD_HOME_WORDS);
         let np = u64_at(in self.splits, at);
-        for j in 0..wrapping_mul(np, PLACE_HOME_WORDS) {
+        for j in 0..(np *% PLACE_HOME_WORDS) {
             self.sp.placed.push(u64_at(in self.splits, add(inc(at), j)));
         }
         if n != 0 {
@@ -217,7 +218,7 @@ impl Gen {
         }
         o.push(n);
         for j in 0..n {
-            let at = wrapping_mul(j, FIELD_HOME_WORDS);
+            let at = j *% FIELD_HOME_WORDS;
             let v = u64_at(in self.sp.fh, at);
             let value = self.body_value(in h, v);
             let parent = self.body_value(in h, u64_at(in self.sp.fh, inc(at)));
@@ -242,11 +243,12 @@ impl Gen {
         let placed_at = o.len();
         o.push(0);
         let mut placed: u64 = 0;
+        let mut parts = self.take_words();
         for j in 0..self.sp.placed.len() / PLACE_HOME_WORDS {
-            let at = wrapping_mul(j, PLACE_HOME_WORDS);
+            let at = j *% PLACE_HOME_WORDS;
             let v = u64_at(in self.sp.placed, at);
             let value = self.body_value(in h, v);
-            let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            parts.clear();
             if value == NONE64
                 || !self.body_made(f, v)
                 || !self.body_place_parts(n32(u64_at(in self.sp.placed, inc(at))), inout parts)
@@ -254,25 +256,24 @@ impl Gen {
                 return false;
             }
             let k = self.body_local(in h, u64_at(in parts, 0));
-            if k == NONE64 || self.split_of(k) != NONE64 {
-                return false;
-            }
-            let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            for s in 1..parts.len() {
-                fields.push(u64_at(in parts, s));
-            }
-            let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            if self.body_field_offsets(self.body_local_type(in h, k), in fields, inout offs)
-                == NONE32
-            {
+            if k == NONE64 || self.split_of(k) != NONE64 || parts.is_empty() {
                 return false;
             }
             o.push(value);
             o.push(k);
-            o.push(offs.len());
-            o.extend(in offs.as_slice());
+            o.push(parts.len() -% 1);
+            if self.body_field_offsets(
+                self.body_local_type(in h, k),
+                in parts[1..parts.len()],
+                inout o
+            )
+                == NONE32
+            {
+                return false;
+            }
             placed = inc(placed);
         }
+        self.recycle_words(sink parts);
         let ok = o.try_set(placed_at, placed);
         true
     }
@@ -317,7 +318,7 @@ impl Gen {
     // `call_function_into` read an `in` place argument's value; any other
     // callee reads its place; a direct one also takes a `sink` argument). 0
     // when it does, else the `SPLIT_*` reason.
-    fn body_split_uses_ok(inout self, f: FnRow, in h: Header) -> u64 {
+    fn body_split_uses_ok(in self, f: FnRow, in h: Header) -> u64 {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
@@ -327,11 +328,9 @@ impl Gen {
                     let mut direct = false;
                     let mut foreign = false;
                     for m in 0..self.program.op(inc(i.a)) {
-                        let base = add(add(i.a, CALL_ARGS), wrapping_mul(m, CALL_ARG_WORDS));
+                        let base = add(add(i.a, CALL_ARGS), m *% CALL_ARG_WORDS);
                         let root = self.program.op(add(base, CALL_ARG_ROOT_OFFSET));
-                        if root != 0
-                            && self.split_of(self.body_local(in h, wrapping_sub(root, 1))) != NONE64
-                        {
+                        if root != 0 && self.split_of(self.body_local(in h, root -% 1)) != NONE64 {
                             if !checked_callee {
                                 direct = i.op == Op::Call
                                     && self.body_function(n32(self.program.op(i.a))) != NONE64;
@@ -363,7 +362,7 @@ impl Gen {
 
     // The leaves of split `s` under field path `fields` (contiguous, in
     // layout order) as `(first, n)`; n is 0 for none.
-    fn split_under(in self, s: u64, in fields: ChunkSeq[u64]) -> (u64, u64) {
+    fn split_under(in self, s: u64, in fields: Slice[u64]) -> (u64, u64) {
         let first = u64_at(in self.sp.first, s);
         let mut from = NONE64;
         let mut n: u64 = 0;
@@ -372,7 +371,7 @@ impl Gen {
             let pa = u64_at(in self.sp.pa, leaf);
             let mut under = u64_at(in self.sp.pn, leaf) >= fields.len();
             for q in 0..fields.len() {
-                if under && u64_at(in self.sp.syms, add(pa, q)) != u64_at(in fields, q) {
+                if under && u64_at(in self.sp.syms, add(pa, q)) != fields.try_get(q).unwrap_or(0) {
                     under = false;
                 }
             }
@@ -398,13 +397,17 @@ impl Gen {
 
     // The type of field path `fields` of local `k`, and its offset in the
     // local, or NONE32.
-    fn split_field(inout self, in h: Header, k: u64, in fields: ChunkSeq[u64]) -> (u32, u64) {
-        let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
-        let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let ty = self.body_field_offsets(local_ty, in fields, inout offs);
+    fn split_field(inout self, in h: Header, k: u64, in fields: Slice[u64]) -> (u32, u64) {
+        let mut ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
         let mut base: u64 = 0;
-        for j in 0..offs.len() {
-            base = add(base, u64_at(in offs, j));
+        for i in 0..fields.len() {
+            let field = fields.try_get(i).unwrap_or(0);
+            let (next_ty, offset) = self.body_field_step(ty, n32(field));
+            if next_ty == NONE32 {
+                return (NONE32, 0);
+            }
+            ty = next_ty;
+            base = add(base, offset);
         }
         if ty == NONE32 {
             return (NONE32, 0);
@@ -422,7 +425,7 @@ impl Gen {
             let leaf = add(first, j);
             if u64_at(in self.sp.live, leaf) != 0 {
                 extra.push(leaf);
-                extra.push(wrapping_sub(u64_at(in self.sp.off, leaf), base));
+                extra.push(u64_at(in self.sp.off, leaf) -% base);
                 extra.push(u64_at(in self.sp.lane, leaf));
                 live = inc(live);
             }
@@ -441,10 +444,12 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         let s = self.split_of(k);
-        let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut fields = self.take_words();
         self.split_path(self.program.op(inc(i.a)), inout fields);
-        let (ty, base) = self.split_field(in h, k, in fields);
-        let (first, n) = self.split_under(s, in fields);
+        let (ty, base) = self.split_field(in h, k, in fields.as_slice());
+        let (first, n) = self.split_under(s, in fields.as_slice());
+        let depth = fields.len();
+        self.recycle_words(sink fields);
         // An `inout` read lends a place, which a split local does not have.
         // Inlining a callee that took the local `inout` leaves the borrow
         // unused, and the walk still stores its words (codegen-export
@@ -458,7 +463,7 @@ impl Gen {
         }
         if self.body_lane(ty) != LANE_PRODUCT {
             // A scalar field is its word's variable.
-            if n != 1 || u64_at(in self.sp.pn, first) != fields.len() {
+            if n != 1 || u64_at(in self.sp.pn, first) != depth {
                 return false;
             }
             kind = INST_SPLIT_WORD;
@@ -490,7 +495,7 @@ impl Gen {
         // Words that cover the layout with full-width stores leave storage
         // uninitialized (`plain_data`); an `f32` store writes part of its
         // word, so such storage is zeroed first.
-        let mut full = wrapping_mul(n, WORD_BYTES) == size;
+        let mut full = (n *% WORD_BYTES) == size;
         for j in 0..n {
             if u64_at(in self.sp.lane, add(first, j)) == LANE_F32 {
                 full = false;
@@ -503,7 +508,7 @@ impl Gen {
         for j in 0..n {
             let leaf = add(first, j);
             extra.push(leaf);
-            extra.push(wrapping_sub(u64_at(in self.sp.off, leaf), base));
+            extra.push(u64_at(in self.sp.off, leaf) -% base);
             extra.push(self.body_kind(n32(u64_at(in self.sp.ty, leaf))));
         }
         true
@@ -540,7 +545,7 @@ impl Gen {
     // `Op::Bind` of split local `k` from the value at `ops[0]`: nothing
     // when its read already moved the words (`bound_early`), else the
     // words some use reads loaded from the value's storage.
-    fn body_bind_split(inout self, k: u64, v: u64, inout kind: u64, inout extra: ChunkSeq[u64]) {
+    fn body_bind_split(in self, k: u64, v: u64, inout kind: u64, inout extra: ChunkSeq[u64]) {
         if has(in self.sp.early, v) {
             kind = INST_ICONST;
             extra.push(0);
@@ -561,7 +566,7 @@ impl Gen {
         in h: Header,
         i: InstRow,
         k: u64,
-        in fields: ChunkSeq[u64],
+        in fields: Slice[u64],
         inout ops: ChunkSeq[u64],
         inout kind: u64,
         inout extra: ChunkSeq[u64]

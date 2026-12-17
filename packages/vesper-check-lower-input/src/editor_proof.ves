@@ -8,6 +8,7 @@
 // The function table is `World::functions` in name order: per function its
 // name (offset and length in the names blob), the span of its tree, the
 // text delta (0: the module's text is the only one) and whether it has a body.
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{Ast, list_at, list_len, none, type_at};
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck, FnSig};
@@ -68,15 +69,7 @@ pub struct EditorProof {
 
 fn put_word(inout o: ChunkSeq[u8], v: u64) {
     for b in 0..WORD_BYTES {
-        o.push(wrapping_u8(
-            wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
-        ));
-    }
-}
-
-fn put_words(inout o: ChunkSeq[u8], in words: ChunkSeq[u64]) {
-    for i in 0..words.len() {
-        put_word(inout o, words.try_get(i).unwrap_or(0));
+        o.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(b) *% BYTE_BITS) & BYTE_MASK));
     }
 }
 
@@ -97,8 +90,8 @@ fn add_fn(
     }
     let text = name_text(in a, name);
     own.names.extend(in text.as_bytes());
-    let len = wrapping_sub(own.names.len(), at);
-    own.fns.push(SourceFn { name_at: at, name_len: len, start: start, end: end, body: body });
+    let len = own.names.len() -% at;
+    own.fns.push(SourceFn { name_at: at, name_len: len, start, end, body });
 }
 
 // The functions of the module's own tree (top-level functions and inherent
@@ -130,7 +123,7 @@ fn same_bytes(in blob: Slice[u8], at: u64, len: u64, in name: Slice[u8]) -> bool
         return false;
     }
     for i in 0..len {
-        if blob.try_get(wrapping_add(at, i)) != name.try_get(i) {
+        if blob.try_get(at +% i) != name.try_get(i) {
             return false;
         }
     }
@@ -153,7 +146,7 @@ fn find_fn(in own: SourceFns, in name: Slice[u8]) -> u64 {
 
 // The proof lens's view of the checked module `ck` of `source` (its tree
 // `a`), or none for a module with a function outside its own text.
-pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[EditorProof] {
+pub fn editor_proof_words(in source: Str, in a: Ast, inout ck: Ck) -> Option[EditorProof] {
     let own = source_fns(in a)?;
     let sorted = sorted_functions(in ck);
     let mut view = EditorProof {
@@ -166,11 +159,15 @@ pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[Editor
         foreign: false,
         last_end: 0
     };
-    let mut words = ChunkSeq::new[u64]();
+    let mut words = take_vector[u64](inout ck.work.words);
     put_names(inout words, in ck.ctx.names);
     put_types(inout words, in ck.ctx.types);
     put_world(in ck.ctx.world, inout words);
-    words.push(sorted.len());
+    for word in words.as_slice() {
+        put_word(inout view.models, word);
+    }
+    return_vector[u64](inout ck.work.words, sink words);
+    put_word(inout view.models, sorted.len());
     let mut found_own: u64 = 0;
     for i in 0..sorted.len() {
         let sig = match ck.fns.try_get(widen_u64(u32_at(in sorted, i))) {
@@ -190,15 +187,15 @@ pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[Editor
             view.body.push(1);
             continue;
         }
-        found_own = wrapping_add(found_own, 1);
+        found_own = found_own +% 1;
         let f = own.fns.try_get(found)?;
         let flag = if f.body { 1 } else { 0 };
-        words.push(view.name_at.try_get(i).unwrap_or(0));
-        words.push(name.len());
-        words.push(widen_u64(f.start));
-        words.push(widen_u64(f.end));
-        words.push(NO_DELTA);
-        words.push(flag);
+        put_word(inout view.models, view.name_at.try_get(i).unwrap_or(0));
+        put_word(inout view.models, name.len());
+        put_word(inout view.models, widen_u64(f.start));
+        put_word(inout view.models, widen_u64(f.end));
+        put_word(inout view.models, NO_DELTA);
+        put_word(inout view.models, flag);
         view.start.push(widen_u64(f.start));
         view.body.push(wrapping_u8(flag));
         if widen_u64(f.end) > view.last_end {
@@ -211,11 +208,10 @@ pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[Editor
     if view.foreign {
         return Option::Some(view);
     }
-    words.push(source.len());
-    words.push(view.names.len());
-    words.push(MODEL_ROUNDS);
-    words.push(HASH_IN_PORT);
-    put_words(inout view.models, in words);
+    put_word(inout view.models, source.len());
+    put_word(inout view.models, view.names.len());
+    put_word(inout view.models, MODEL_ROUNDS);
+    put_word(inout view.models, HASH_IN_PORT);
     view.models.extend(in source.as_bytes());
     view.models.extend(in view.names.as_slice());
     Option::Some(view)

@@ -10,14 +10,14 @@ const UNASSIGNED: u64 = 2;
 const GUIDED_PASSES: u64 = 3;
 
 fn variable(literal: u64) -> u64 {
-    wrapping_sub(literal / LITERAL_RADIX, 1)
+    (literal / LITERAL_RADIX) -% 1
 }
 
 fn inverted(literal: u64) -> bool {
     literal % LITERAL_RADIX != 0
 }
 
-fn column(in columns: ChunkSeq[u64], literal: u64) -> Option[u64] {
+fn column(in columns: Slice[u64], literal: u64) -> Option[u64] {
     let raw = columns.try_get(variable(literal))?;
     Option::Some(
         if inverted(literal) {
@@ -32,7 +32,7 @@ fn extend(inout columns: ChunkSeq[u64], in cone: Cone) -> bool {
     for i in 0..cone.left.len() {
         let a = cone.left.try_get(i).unwrap_or(0);
         let b = cone.right.try_get(i).unwrap_or(0);
-        let value = match (column(in columns, a), column(in columns, b)) {
+        let value = match (column(in columns.as_slice(), a), column(in columns.as_slice(), b)) {
             (Option::Some(x), Option::Some(y)) => x & y,
             _ => return false,
         };
@@ -41,7 +41,7 @@ fn extend(inout columns: ChunkSeq[u64], in cone: Cone) -> bool {
     true
 }
 
-fn required(in goals: ChunkSeq[u64], literal: u64) -> u64 {
+fn required(in goals: Slice[u64], literal: u64) -> u64 {
     let raw = goals.try_get(variable(literal)).unwrap_or(UNASSIGNED);
     if raw != UNASSIGNED && inverted(literal) {
         raw ^ 1
@@ -51,7 +51,7 @@ fn required(in goals: ChunkSeq[u64], literal: u64) -> u64 {
 }
 
 fn require(inout goals: ChunkSeq[u64], literal: u64, value: u64) -> bool {
-    let present = required(in goals, literal);
+    let present = required(in goals.as_slice(), literal);
     if present == UNASSIGNED {
         goals.try_set(variable(literal), if inverted(literal) { value ^ 1 } else { value })
     } else {
@@ -69,8 +69,8 @@ fn guide(inout columns: ChunkSeq[u64], inputs: u64, in cone: Cone) -> bool {
     }
     let mut i = cone.left.len();
     while i != 0 {
-        i = wrapping_sub(i, 1);
-        let wanted = goals.try_get(wrapping_add(inputs, i)).unwrap_or(UNASSIGNED);
+        i = i -% 1;
+        let wanted = goals.try_get(inputs +% i).unwrap_or(UNASSIGNED);
         if wanted == UNASSIGNED {
             continue;
         }
@@ -82,13 +82,13 @@ fn guide(inout columns: ChunkSeq[u64], inputs: u64, in cone: Cone) -> bool {
             }
             continue;
         }
-        let x = required(in goals, a);
-        let y = required(in goals, b);
+        let x = required(in goals.as_slice(), a);
+        let y = required(in goals.as_slice(), b);
         if x == 0 || y == 0 {
             continue;
         }
         let choose_left = x == UNASSIGNED
-            && (y != UNASSIGNED || (column(in columns, a).unwrap_or(1) & 1) == 0);
+            && (y != UNASSIGNED || (column(in columns.as_slice(), a).unwrap_or(1) & 1) == 0);
         if !require(inout goals, if choose_left { a } else { b }, 0) {
             return false;
         }
@@ -121,7 +121,7 @@ pub fn candidate(
         || cnf.variables > budget
         || inputs > cnf.variables
         || cone.left.len() != cone.right.len()
-        || cone.left.len() != wrapping_sub(cnf.variables, inputs)
+        || cone.left.len() != (cnf.variables -% inputs)
     {
         return Option::None;
     }
@@ -133,17 +133,17 @@ pub fn candidate(
     if !extend(inout columns, in cone) {
         return Option::None;
     }
-    let mut passed = column(in columns, cone.root)?;
-    if passed == 0 && budget >= wrapping_mul(GUIDED_PASSES, cnf.variables) {
+    let mut passed = column(in columns.as_slice(), cone.root)?;
+    if passed == 0 && budget >= (GUIDED_PASSES *% cnf.variables) {
         if !guide(inout columns, inputs, in cone) {
             return Option::None;
         }
-        passed = column(in columns, cone.root)?;
+        passed = column(in columns.as_slice(), cone.root)?;
     }
     if passed == 0 {
         return Option::None;
     }
-    let lane = passed & wrapping_sub(0, passed);
+    let lane = passed & (0 -% passed);
     let mut model = ChunkSeq::with_capacity[u64](columns.len());
     for c in columns {
         model.push(if (c & lane) == 0 { 0 } else { 1 });

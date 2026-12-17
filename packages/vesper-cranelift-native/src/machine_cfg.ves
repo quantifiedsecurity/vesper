@@ -2,7 +2,8 @@
 // linear path walk, the labeled CFG with frame homes, and
 // `integer_program`'s choice between them.
 
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{take_vector, return_vector};
+use @vesper/check-data::util::{WorkVectors, work_vectors, stage2_heap_mark, stage2_heap_reset};
 use @vesper/native-backend::aarch64::{MAX_FRAME_BYTES as AARCH64_MAX_FRAME_BYTES};
 use @vesper/native-backend::scalar::{FLOAT_PAIR_LAYOUT, MAX_PROBED_FRAME};
 use self::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
@@ -99,7 +100,7 @@ fn one_program(in words: ChunkSeq[u64], relocations: bool) -> Program {
     Program {
         ok: true,
         words: copy_u64s(in words),
-        relocations: relocations,
+        relocations,
         has_fallback: false,
         fallback: ChunkSeq::new[u64](),
         fallback_relocations: false,
@@ -110,7 +111,7 @@ fn one_program(in words: ChunkSeq[u64], relocations: bool) -> Program {
 
 // ----- small tables ------------------------------------------------------
 
-fn u64_at(in s: ChunkSeq[u64], k: u64) -> u64 {
+fn u64_at(in s: Slice[u64], k: u64) -> u64 {
     s.try_get(k).unwrap_or(ABSENT)
 }
 
@@ -163,34 +164,38 @@ struct Csr {
 }
 
 fn csr(n: u64, in keys: ChunkSeq[u32], in vals: ChunkSeq[u32]) -> Csr {
-    let mut start = filled_u64(wrapping_add(n, 1), 0);
+    let mut start = filled_u64(n +% 1, 0);
     for k in 0..keys.len() {
         let key = w(u32_at(in keys, k));
-        let at = wrapping_add(key, 1);
-        set_u64(inout start, at, wrapping_add(u64_at(in start, at), 1));
+        let at = key +% 1;
+        set_u64(inout start, at, u64_at(in start.as_slice(), at) +% 1);
     }
     for k in 0..n {
-        let next = wrapping_add(k, 1);
-        set_u64(inout start, next, wrapping_add(u64_at(in start, next), u64_at(in start, k)));
+        let next = k +% 1;
+        set_u64(
+            inout start,
+            next,
+            u64_at(in start.as_slice(), next) +% u64_at(in start.as_slice(), k)
+        );
     }
     let mut fill = copy_u64s(in start);
     let mut items = filled_u32(keys.len(), 0);
     for k in 0..keys.len() {
         let key = w(u32_at(in keys, k));
-        let at = u64_at(in fill, key);
+        let at = u64_at(in fill.as_slice(), key);
         set_u32(inout items, at, u32_at(in vals, k));
-        set_u64(inout fill, key, wrapping_add(at, 1));
+        set_u64(inout fill, key, at +% 1);
     }
-    Csr { start: start, items: items }
+    Csr { start, items }
 }
 
 impl Csr {
     fn count(in self, key: u32) -> u64 {
-        wrapping_sub(u64_at(in self.start, wrapping_add(w(key), 1)), u64_at(in self.start, w(key)))
+        u64_at(in self.start.as_slice(), w(key) +% 1) -% u64_at(in self.start.as_slice(), w(key))
     }
 
     fn item(in self, key: u32, k: u64) -> u32 {
-        u32_at(in self.items, wrapping_add(u64_at(in self.start, w(key)), k))
+        u32_at(in self.items, u64_at(in self.start.as_slice(), w(key)) +% k)
     }
 }
 
@@ -203,19 +208,19 @@ struct KeySet {
 fn new_keyset(capacity: u64) -> KeySet {
     let mut size: u64 = 2;
     loop {
-        if size > wrapping_mul(capacity, 2) {
+        if size > (capacity *% 2) {
             break;
         }
-        size = wrapping_mul(size, 2);
+        size = size *% 2;
     }
-    KeySet { slots: filled_u64(size, 0), mask: wrapping_sub(size, 1) }
+    KeySet { slots: filled_u64(size, 0), mask: size -% 1 }
 }
 
 impl KeySet {
     // Adds `key`; true when it was new.
-    fn insert(inout self, key: u64) -> bool {
-        let stored = wrapping_add(key, 1);
-        let h = wrapping_mul(key, HASH_MULTIPLIER);
+    fn insert(inout self.{slots, mask}, key: u64) -> bool {
+        let stored = key +% 1;
+        let h = key *% HASH_MULTIPLIER;
         let mut at = (h ^ wrapping_shr_u64(h, HASH_FOLD_SHIFT)) & self.mask;
         loop {
             let x = self.slots.try_get(at).unwrap_or(0);
@@ -226,7 +231,7 @@ impl KeySet {
                 let ok = self.slots.try_set(at, stored);
                 return true;
             }
-            at = wrapping_add(at, 1) & self.mask;
+            at = (at +% 1) & self.mask;
         }
         false
     }
@@ -240,12 +245,12 @@ fn sort_u32(inout s: ChunkSeq[u32]) {
             if j == 0 {
                 break;
             }
-            let y = u32_at(in s, wrapping_sub(j, 1));
+            let y = u32_at(in s, j -% 1);
             if y <= x {
                 break;
             }
             set_u32(inout s, j, y);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         set_u32(inout s, j, x);
     }
@@ -255,18 +260,18 @@ fn sort_u32(inout s: ChunkSeq[u32]) {
 
 // `edge`: binds the destination's parameters to the edge's arguments and
 // gives its block, or NONE.
-fn edge(in f: Func, d: u32, inout values: Values) -> u32 {
+fn edge(in f: Func, d: u32, inout values: Values, inout work.{words}: WorkVectors) -> u32 {
     let dest = f.dest(d);
     let target = dest.block;
     let n = w(f.nparams(target));
     if n != w(dest.an) {
         return NONE;
     }
-    let mut lows = ChunkSeq::new[u64]();
-    let mut highs = ChunkSeq::new[u64]();
+    let mut lows = take_vector[u64](inout work.words);
+    let mut highs = take_vector[u64](inout work.words);
     for k in 0..n {
         let param = f.param(target, n32(k));
-        let raw = u32_at(in f.args, wrapping_add(w(dest.a0), k));
+        let raw = u32_at(in f.args, w(dest.a0) +% k);
         let ty = vty(in f, raw);
         if (ty != TY_I128 && !vector_type(ty) && integer_width(ty) == 0 && float_width(ty) == 0)
             || vty(in f, param) != ty
@@ -290,12 +295,14 @@ fn edge(in f: Func, d: u32, inout values: Values) -> u32 {
     }
     for k in 0..n {
         let param = f.param(target, n32(k));
-        values.set_lo(param, u64_at(in lows, k));
-        let high = u64_at(in highs, k);
+        values.set_lo(param, u64_at(in lows.as_slice(), k));
+        let high = u64_at(in highs.as_slice(), k);
         if high != ABSENT {
             values.set_hi(param, high);
         }
     }
+    return_vector(inout work.words, sink highs);
+    return_vector(inout work.words, sink lows);
     target
 }
 
@@ -324,15 +331,12 @@ fn follow_jumps(
             return NONE;
         }
         if m.mark_emitted(block) {
-            m.duplicated = wrapping_add(
-                m.duplicated,
-                wrapping_sub(m.words.len(), start) / INSTRUCTION_WORDS
-            );
+            m.duplicated = m.duplicated +% ((m.words.len() -% start) / INSTRUCTION_WORDS);
         }
         if f.inst(terminator).cat != Cat::Jump {
             return terminator;
         }
-        block = edge(in f, f.dest_id(terminator, 0), inout values);
+        block = edge(in f, f.dest_id(terminator, 0), inout values, inout m.work);
         if block == NONE {
             return NONE;
         }
@@ -341,7 +345,12 @@ fn follow_jumps(
 }
 
 // `returned`: (true, low, high or ABSENT) for a matching `return`.
-fn returned(inout m: Machine, in f: Func, terminator: u32, in values: Values) -> (bool, u64, u64) {
+fn returned(
+    inout m.{arity, words, return_cells}: Machine,
+    in f: Func,
+    terminator: u32,
+    in values: Values
+) -> (bool, u64, u64) {
     let row = f.inst(terminator);
     if row.cat != Cat::Return {
         return (false, 0, 0);
@@ -387,8 +396,7 @@ fn returned(inout m: Machine, in f: Func, terminator: u32, in values: Values) ->
 // On compiler-sized functions, saving full SSA tables on each fork before
 // discovering a loop or the branch limit can exhaust the Stage 2 heap.
 // A jump-only chain longer than the block table necessarily contains a loop.
-fn needs_labels(in f: Func, entry: u32) -> bool {
-    let mut pending = ChunkSeq::new[u32]();
+fn needs_labels(in f: Func, entry: u32, inout pending: ChunkSeq[u32]) -> bool {
     let mut block = entry;
     let mut branches: u64 = 0;
     let mut jumps: u64 = 0;
@@ -405,7 +413,7 @@ fn needs_labels(in f: Func, entry: u32) -> bool {
             return true;
         }
         if cat == Cat::Jump {
-            jumps = wrapping_add(jumps, 1);
+            jumps = jumps +% 1;
             if jumps >= f.nblocks() {
                 return true;
             }
@@ -417,7 +425,7 @@ fn needs_labels(in f: Func, entry: u32) -> bool {
             if branches == MAX_LINEARIZED_BRANCHES {
                 return true;
             }
-            branches = wrapping_add(branches, 1);
+            branches = branches +% 1;
             pending.push(f.dest(f.dest_id(end, 1)).block);
             block = f.dest(f.dest_id(end, 0)).block;
             continue;
@@ -465,7 +473,7 @@ fn path_exit(
         m.needs_cfg = true;
         return (EXIT_NONE, 0, 0);
     }
-    m.branches = wrapping_add(m.branches, 1);
+    m.branches = m.branches +% 1;
     let raw = f.arg(terminator, 0);
     if integer_width(vty(in f, raw)) == 0 {
         return (EXIT_NONE, 0, 0);
@@ -476,7 +484,7 @@ fn path_exit(
     }
     let branch = m.append(OP_BRANCH_ZERO, condition, 0, 0);
     let mut yes_values = copy_values(in values);
-    let yes_block = edge(in f, f.dest_id(terminator, 0), inout yes_values);
+    let yes_block = edge(in f, f.dest_id(terminator, 0), inout yes_values, inout m.work);
     if yes_block == NONE {
         return (EXIT_NONE, 0, 0);
     }
@@ -499,7 +507,7 @@ fn path_exit(
         return (EXIT_NONE, 0, 0);
     }
     let early = m.append(OP_EARLY_RETURN, yes_low, yes_high, branch);
-    let no_block = edge(in f, f.dest_id(terminator, 1), inout values);
+    let no_block = edge(in f, f.dest_id(terminator, 1), inout values, inout m.work);
     if no_block == NONE {
         return (EXIT_NONE, 0, 0);
     }
@@ -509,7 +517,7 @@ fn path_exit(
 // ----- the labeled CFG ---------------------------------------------------
 
 fn store_cfg_value(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     ty: u32,
     value: u32,
     in values: Values,
@@ -531,12 +539,7 @@ fn store_cfg_value(
         if high == ABSENT {
             return false;
         }
-        let second = m.append(
-            OP_STACK_STORE_QWORD,
-            high,
-            slot,
-            wrapping_add(offset, CFG_HOME_BYTES)
-        );
+        let second = m.append(OP_STACK_STORE_QWORD, high, slot, offset +% CFG_HOME_BYTES);
         return true;
     }
     let op = stack_store_op(ty);
@@ -550,7 +553,7 @@ fn store_cfg_value(
 // `cfg_edge`: stores the edge's arguments into the target's parameter
 // homes and jumps to its label.
 fn cfg_edge(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     in f: Func,
     d: u32,
     in labels: ChunkSeq[u64],
@@ -568,23 +571,23 @@ fn cfg_edge(
     // source even when the destinations swap two block parameters.
     for k in 0..n {
         let param = f.param(target, n32(k));
-        let arg = f.resolve(u32_at(in f.args, wrapping_add(w(dest.a0), k)));
+        let arg = f.resolve(u32_at(in f.args, w(dest.a0) +% k));
         let ty = f.value_type(param);
         if ty != f.value_type(arg) {
             return false;
         }
-        let destination = u64_at(in homes, w(param));
+        let destination = u64_at(in homes.as_slice(), w(param));
         if destination == ABSENT {
             return false;
         }
-        if u64_at(in homes, w(arg)) == destination {
+        if u64_at(in homes.as_slice(), w(arg)) == destination {
             continue;
         }
         if !store_cfg_value(inout m, ty, arg, in values, slot, destination) {
             return false;
         }
     }
-    let label = u64_at(in labels, w(target));
+    let label = u64_at(in labels.as_slice(), w(target));
     if label == ABSENT {
         return false;
     }
@@ -634,9 +637,14 @@ struct Cfg {
 
 // The breadth-first order, labels and predecessors; false when the
 // lowering declines.
-fn cfg_order(in f: Func, entry: u32, inout c: Cfg) -> bool {
-    let mut targets = ChunkSeq::new[u32]();
-    let mut sources = ChunkSeq::new[u32]();
+fn cfg_order(
+    in f: Func,
+    entry: u32,
+    inout c.{labels, order, preds}: Cfg,
+    inout work.{ids}: WorkVectors
+) -> bool {
+    let mut targets = take_vector[u32](inout work.ids);
+    let mut sources = take_vector[u32](inout work.ids);
     c.order.push(entry);
     set_u64(inout c.labels, w(entry), 0);
     let mut index: u64 = 0;
@@ -656,20 +664,22 @@ fn cfg_order(in f: Func, entry: u32, inout c: Cfg) -> bool {
             }
             targets.push(target);
             sources.push(block);
-            if u64_at(in c.labels, w(target)) == ABSENT {
+            if u64_at(in c.labels.as_slice(), w(target)) == ABSENT {
                 set_u64(inout c.labels, w(target), c.order.len());
                 c.order.push(target);
             }
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     c.preds = csr(f.nblocks(), in targets, in sources);
+    return_vector(inout work.ids, sink sources);
+    return_vector(inout work.ids, sink targets);
     true
 }
 
 // A jump into a block with one predecessor keeps its SSA values in the
 // same machine block; conditional edges and joins start a new one.
-fn cfg_groups(in f: Func, inout c: Cfg) {
+fn cfg_groups(in f: Func, inout c.{continuation, groups, label_count, labels, order, preds}: Cfg) {
     for k in 0..c.order.len() {
         let block = u32_at(in c.order, k);
         let mut joined = false;
@@ -685,12 +695,12 @@ fn cfg_groups(in f: Func, inout c: Cfg) {
         if !joined {
             set_u32(inout c.groups, w(block), block);
             set_u64(inout c.labels, w(block), c.label_count);
-            c.label_count = wrapping_add(c.label_count, 1);
+            c.label_count = c.label_count +% 1;
         }
     }
 }
 
-fn mark_home(inout c: Cfg, inout needs: ChunkSeq[u8], value: u32) {
+fn mark_home(inout c.{home_values}: Cfg, inout needs: ChunkSeq[u8], value: u32) {
     if needs.try_get(w(value)).unwrap_or(0) == 0 {
         let ok = needs.try_set(w(value), 1);
         c.home_values.push(value);
@@ -704,7 +714,7 @@ fn cfg_operand(
     entry: u32,
     group: u32,
     raw: u32,
-    inout c: Cfg,
+    inout c.{home_values, in_group, in_value, groups}: Cfg,
     inout needs: ChunkSeq[u8],
     inout seen: KeySet
 ) -> bool {
@@ -729,9 +739,13 @@ fn cfg_operand(
     true
 }
 
-fn cfg_incoming(in f: Func, entry: u32, inout c: Cfg) -> bool {
+fn cfg_incoming(
+    in f: Func,
+    entry: u32,
+    inout c.{groups, home_values, in_group, in_value, order}: Cfg
+) -> bool {
     let mut needs = filled_u8(f.nvalues());
-    let mut seen = new_keyset(wrapping_add(f.args.len(), 1));
+    let mut seen = new_keyset(f.args.len() +% 1);
     for k in 0..c.order.len() {
         let block = u32_at(in c.order, k);
         let group = u32_at(in c.groups, w(block));
@@ -765,7 +779,7 @@ fn cfg_incoming(in f: Func, entry: u32, inout c: Cfg) -> bool {
             for d in 0..w(f.ndests(i)) {
                 let dest = f.dest(f.dest_id(i, n32(d)));
                 for a in 0..w(dest.an) {
-                    let raw = u32_at(in f.args, wrapping_add(w(dest.a0), a));
+                    let raw = u32_at(in f.args, w(dest.a0) +% a);
                     if !cfg_operand(in f, entry, group, raw, inout c, inout needs, inout seen) {
                         return false;
                     }
@@ -779,9 +793,14 @@ fn cfg_incoming(in f: Func, entry: u32, inout c: Cfg) -> bool {
 
 // Gives each home value a run of frame cells that no other value with an
 // overlapping lifetime holds.
-fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
+fn cfg_homes(
+    in f: Func,
+    inout work.{ids, words}: WorkVectors,
+    inout c.{home_bytes, homes, groups, home_values, in_group, in_value, preds}: Cfg,
+    x86: bool
+) -> bool {
     let nblocks = f.nblocks();
-    let stride = wrapping_add(nblocks, wrapping_sub(WORD_BITS, 1)) / WORD_BITS;
+    let stride = (nblocks +% (WORD_BITS -% 1)) / WORD_BITS;
     // The hosted x86 encoder probes each page of the final frame, including
     // spills and these homes. Its signed-displacement limit still applies.
     // AArch64 addresses every slot of a frame up to its frame limit, so the
@@ -793,8 +812,14 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
         AARCH64_MAX_FRAME_BYTES / CFG_HOME_BYTES
     };
     let uses = csr(f.nvalues(), in c.in_value, in c.in_group);
-    let mut classes = ChunkSeq::new[u32]();
-    let mut occupied = ChunkSeq::new[u64]();
+    let mut classes = take_vector[u32](inout work.ids);
+    let mut occupied = take_vector[u64](inout work.words);
+    let mut words = take_vector[u64](inout work.words);
+    let mut pending = take_vector[u32](inout work.ids);
+    // Touch every slot before taking heap marks. A value queues each
+    // group once and records each nonempty bitmap word once.
+    words.resize(stride, 0);
+    pending.resize(nblocks, 0);
     let mut live = filled_u64(stride, 0);
     for h in 0..c.home_values.len() {
         let value = u32_at(in c.home_values, h);
@@ -805,12 +830,10 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
         } else if integer_width(ty) == 0 && float_width(ty) == 0 {
             return false;
         }
-        // Only the fixed bitmap and the chosen cell survive the search.
-        // On Stage 2 the worklist and boxed table reads otherwise accumulate
-        // across every value in a large graph.
+        words.clear();
+        pending.clear();
+        // Discard temporary boxed reads after each search.
         let scratch = stage2_heap_mark();
-        let mut words = ChunkSeq::new[u64]();
-        let mut pending = ChunkSeq::new[u32]();
         let def = owner(in f, value);
         if def == NONE {
             return false;
@@ -847,19 +870,19 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
         let ncells = classes.len();
         let mut start = ncells;
         if ncells >= width {
-            for s in 0..wrapping_add(wrapping_sub(ncells, width), 1) {
+            for s in 0..((ncells -% width) +% 1) {
                 let mut fits = true;
                 for j in 0..width {
-                    let cell = wrapping_add(s, j);
+                    let cell = s +% j;
                     if u32_at(in classes, cell) != ty {
                         fits = false;
                         break;
                     }
-                    let base = wrapping_mul(cell, stride);
+                    let base = cell *% stride;
                     for k in 0..words.len() {
-                        let at = u64_at(in words, k);
-                        let mask = u64_at(in live, at);
-                        if (u64_at(in occupied, wrapping_add(base, at)) & mask) != 0 {
+                        let at = u64_at(in words.as_slice(), k);
+                        let mask = u64_at(in live.as_slice(), at);
+                        if (u64_at(in occupied.as_slice(), base +% at) & mask) != 0 {
                             fits = false;
                             break;
                         }
@@ -878,7 +901,7 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
             stage2_heap_reset(scratch);
         }
         if start == ncells {
-            if wrapping_add(start, width) > max_cells {
+            if (start +% width) > max_cells {
                 return false;
             }
             for j in 0..width {
@@ -889,26 +912,30 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
             }
         }
         for k in 0..stride {
-            let bits = u64_at(in live, k);
+            let bits = u64_at(in live.as_slice(), k);
             if bits != 0 {
                 for j in 0..width {
-                    let base = wrapping_mul(wrapping_add(start, j), stride);
-                    let at = wrapping_add(base, k);
-                    let mask = u64_at(in occupied, at);
+                    let base = (start +% j) *% stride;
+                    let at = base +% k;
+                    let mask = u64_at(in occupied.as_slice(), at);
                     set_u64(inout occupied, at, mask | bits);
                 }
                 set_u64(inout live, k, 0);
             }
         }
-        set_u64(inout c.homes, w(value), wrapping_mul(start, CFG_HOME_BYTES));
+        set_u64(inout c.homes, w(value), start *% CFG_HOME_BYTES);
     }
-    c.home_bytes = wrapping_mul(classes.len(), CFG_HOME_BYTES);
+    c.home_bytes = classes.len() *% CFG_HOME_BYTES;
+    return_vector(inout work.ids, sink pending);
+    return_vector(inout work.words, sink words);
+    return_vector(inout work.words, sink occupied);
+    return_vector(inout work.ids, sink classes);
     true
 }
 
 // Reloads a group's incoming values from their homes, in value order.
 fn cfg_reload(
-    inout m: Machine,
+    inout m.{arity, words, work.ids}: Machine,
     in f: Func,
     in c: Cfg,
     in incoming: Csr,
@@ -916,7 +943,7 @@ fn cfg_reload(
     slot: u64,
     inout values: Values
 ) -> bool {
-    let mut sorted = ChunkSeq::new[u32]();
+    let mut sorted = take_vector[u32](inout m.work.ids);
     for k in 0..incoming.count(block) {
         sorted.push(incoming.item(block, k));
     }
@@ -924,7 +951,7 @@ fn cfg_reload(
     for k in 0..sorted.len() {
         let value = u32_at(in sorted, k);
         let ty = f.value_type(value);
-        let offset = u64_at(in c.homes, w(value));
+        let offset = u64_at(in c.homes.as_slice(), w(value));
         if offset == ABSENT {
             return false;
         }
@@ -950,18 +977,16 @@ fn cfg_reload(
         };
         values.set_lo(value, m.append(op, slot, offset, width));
         if ty == TY_I128 {
-            values.set_hi(
-                value,
-                m.append(OP_STACK_LOAD, slot, wrapping_add(offset, CFG_HOME_BYTES), width)
-            );
+            values.set_hi(value, m.append(OP_STACK_LOAD, slot, offset +% CFG_HOME_BYTES, width));
         }
     }
+    return_vector(inout m.work.ids, sink sorted);
     true
 }
 
 // Saves a block's homed definitions after emitting it.
 fn cfg_save(
-    inout m: Machine,
+    inout m.{arity, words}: Machine,
     in f: Func,
     in c: Cfg,
     current: u32,
@@ -972,7 +997,7 @@ fn cfg_save(
     if params {
         for k in 0..w(f.nparams(current)) {
             let value = f.param(current, n32(k));
-            let offset = u64_at(in c.homes, w(value));
+            let offset = u64_at(in c.homes.as_slice(), w(value));
             if offset != ABSENT
                 && !store_cfg_value(inout m, f.value_type(value), value, in values, slot, offset)
             {
@@ -987,7 +1012,7 @@ fn cfg_save(
         }
         for k in 0..w(f.nresults(i)) {
             let value = f.result(i, n32(k));
-            let offset = u64_at(in c.homes, w(value));
+            let offset = u64_at(in c.homes.as_slice(), w(value));
             if offset != ABSENT
                 && !store_cfg_value(inout m, f.value_type(value), value, in values, slot, offset)
             {
@@ -1005,7 +1030,7 @@ fn table_target(in f: Func, in c: Cfg, d: u32) -> u64 {
     if dest.an != 0 || f.nparams(dest.block) != 0 {
         return ABSENT;
     }
-    u64_at(in c.labels, w(dest.block))
+    u64_at(in c.labels.as_slice(), w(dest.block))
 }
 
 // Emits a group's terminator; `next_edge` numbers the edge labels.
@@ -1034,7 +1059,7 @@ fn cfg_terminator(
         let yes = f.dest_id(end, 0);
         let no = f.dest_id(end, 1);
         if f.dest(yes).an == 0 && f.dest(no).an == 0 {
-            let target = u64_at(in c.labels, w(f.dest(no).block));
+            let target = u64_at(in c.labels.as_slice(), w(f.dest(no).block));
             if target == ABSENT {
                 return false;
             }
@@ -1049,7 +1074,7 @@ fn cfg_terminator(
         if !cfg_edge(inout m, in f, no, in c.labels, in c.homes, slot, in values) {
             return false;
         }
-        next_edge = wrapping_add(next_edge, 1);
+        next_edge = next_edge +% 1;
         return true;
     }
     if row.cat == Cat::BrTable {
@@ -1061,7 +1086,7 @@ fn cfg_terminator(
         if default == ABSENT {
             return false;
         }
-        let cases = wrapping_sub(w(f.ndests(end)), 1);
+        let cases = w(f.ndests(end)) -% 1;
         if cases == 0 {
             let jumped = m.append(OP_JUMP_LABEL, default, 0, 0);
             return true;
@@ -1075,7 +1100,7 @@ fn cfg_terminator(
         }
         let table = m.append(OP_BRANCH_TABLE, index, cases, default);
         for k in 0..cases {
-            let target = table_target(in f, in c, f.dest_id(end, n32(wrapping_add(k, 1))));
+            let target = table_target(in f, in c, f.dest_id(end, n32(k +% 1)));
             if target == ABSENT {
                 return false;
             }
@@ -1113,11 +1138,11 @@ fn cfg_group(
     inout next_edge: u64
 ) -> bool {
     let home_slot = if block == entry && c.home_bytes != 0 {
-        wrapping_add(slot, 1)
+        slot +% 1
     } else {
         0
     };
-    let label = u64_at(in c.labels, w(block));
+    let label = u64_at(in c.labels.as_slice(), w(block));
     if label == ABSENT {
         return false;
     }
@@ -1147,7 +1172,7 @@ fn cfg_group(
         if f.inst(end).cat != Cat::Jump {
             return false;
         }
-        current = edge(in f, f.dest_id(end, 0), inout values);
+        current = edge(in f, f.dest_id(end, 0), inout values, inout m.work);
         if current == NONE {
             return false;
         }
@@ -1172,14 +1197,14 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
         homes: filled_u64(f.nvalues(), ABSENT),
         home_bytes: 0
     };
-    if !cfg_order(in f, entry, inout c) {
+    if !cfg_order(in f, entry, inout c, inout m.work) {
         return false;
     }
     cfg_groups(in f, inout c);
     if !cfg_incoming(in f, entry, inout c) {
         return false;
     }
-    if !cfg_homes(in f, inout c, m.t.x86) {
+    if !cfg_homes(in f, inout m.work, inout c, m.t.x86) {
         return false;
     }
     let incoming = csr(nblocks, in c.in_group, in c.in_value);
@@ -1224,7 +1249,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
 fn prefix_of(in words: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
     for k in 0..n {
-        r#out.push(u64_at(in words, k));
+        r#out.push(u64_at(in words.as_slice(), k));
     }
     r#out
 }
@@ -1276,18 +1301,19 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         return no_program_at(DECLINE_TAIL_SHAPE);
     }
     let mut m = Machine {
-        t: t,
-        arity: arity,
-        return_cells: return_cells,
-        float_return: float_return,
+        work: work_vectors(),
+        t,
+        arity,
+        return_cells,
+        float_return,
         words: filled_u64(HEADER_WORDS, 0),
         relocations: false,
         branches: 0,
         emitted: filled_u8(f.nblocks()),
         duplicated: 0,
         needs_cfg: false,
-        has_entry: has_entry,
-        entry: entry,
+        has_entry,
+        entry,
         decls: self::machine::used_decls(in f, in decls),
         failed: NONE
     };
@@ -1318,7 +1344,10 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
         return one_program(in m.words, true);
     }
-    let (kind, low, high) = if needs_labels(in f, block) {
+    let mut pending = take_vector[u32](inout m.work.ids);
+    let labels = needs_labels(in f, block, inout pending);
+    return_vector(inout m.work.ids, sink pending);
+    let (kind, low, high) = if labels {
         m.needs_cfg = true;
         (EXIT_NONE, 0, 0)
     } else {
@@ -1379,12 +1408,16 @@ pub fn windows_program(in f: Func, t: Target, in decls: Decls) -> Program {
     if !p.ok {
         return p;
     }
-    set_u64(inout p.words, ARGUMENT_COUNT, u64_at(in p.words, ARGUMENT_COUNT) | WINDOWS_ABI);
+    set_u64(
+        inout p.words,
+        ARGUMENT_COUNT,
+        u64_at(in p.words.as_slice(), ARGUMENT_COUNT) | WINDOWS_ABI
+    );
     if p.has_fallback {
         set_u64(
             inout p.fallback,
             ARGUMENT_COUNT,
-            u64_at(in p.fallback, ARGUMENT_COUNT) | WINDOWS_ABI
+            u64_at(in p.fallback.as_slice(), ARGUMENT_COUNT) | WINDOWS_ABI
         );
     }
     p
@@ -1429,7 +1462,7 @@ fn has(bits: u64, flag: u64) -> bool {
 fn push_words(inout r#out: ChunkSeq[u64], in words: ChunkSeq[u64]) {
     r#out.push(words.len());
     for k in 0..words.len() {
-        r#out.push(u64_at(in words, k));
+        r#out.push(u64_at(in words.as_slice(), k));
     }
 }
 
@@ -1530,10 +1563,10 @@ test {
         let mut widened = false;
         let mut at = HEADER_WORDS;
         while at < program.words.len() {
-            let op = u64_at(in program.words, at);
+            let op = u64_at(in program.words.as_slice(), at);
             if op == OP_VECTOR_CONSTANT {
-                zero = u64_at(in program.words, wrapping_add(at, 1)) == 0
-                    && u64_at(in program.words, wrapping_add(at, 2)) == 0;
+                zero = u64_at(in program.words.as_slice(), wrapping_add(at, 1)) == 0
+                    && u64_at(in program.words.as_slice(), wrapping_add(at, 2)) == 0;
             } else if op == OP_VECTOR_INSERT {
                 inserted = zero;
             } else if op == VECTOR_WIDEN {
@@ -1578,7 +1611,8 @@ test {
         let f = builder.into_func();
         let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
         let program = hosted_program(in f, target_flags(TARGET_X86), in decls);
-        program.ok && needs_labels(in f, entry) == (count > MAX_LINEARIZED_BRANCHES)
+        let mut pending = ChunkSeq::new[u32]();
+        program.ok && needs_labels(in f, entry, inout pending) == (count > MAX_LINEARIZED_BRANCHES)
     }
 
     fn test_linear_branch_budget_includes_both_arms() -> bool {
@@ -1595,10 +1629,10 @@ test {
             && !mark_live(inout live.as_slice_mut(), inout words, n32(last))
             && !mark_live(inout live.as_slice_mut(), inout words, n32(WORD_BITS))
             && words.len() == live.len()
-            && u64_at(in words, 0) == 0
-            && u64_at(in words, 1) == 1
-            && u64_at(in live, 0) == (1 | wrapping_shl_u64(1, n32(last)))
-            && u64_at(in live, 1) == 1
+            && u64_at(in words.as_slice(), 0) == 0
+            && u64_at(in words.as_slice(), 1) == 1
+            && u64_at(in live.as_slice(), 0) == (1 | wrapping_shl_u64(1, n32(last)))
+            && u64_at(in live.as_slice(), 1) == 1
     }
 
     // Keep one word more than a page live across a back edge. The landing
@@ -1678,7 +1712,7 @@ test {
         let mut zero: u64 = 0;
         let mut at = HEADER_WORDS;
         while at < program.words.len() {
-            let op = u64_at(in program.words, at);
+            let op = u64_at(in program.words.as_slice(), at);
             if op == OP_SIGN_EXTEND {
                 sign = wrapping_add(sign, 1);
             } else if op == OP_ZERO_EXTEND {

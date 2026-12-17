@@ -1,6 +1,7 @@
 // Straight-line Slice and ChunkSeq stores preserve length and untouched elements.
 // Contracts describe either the fully updated view or the Option returned by
 // try_get at an arbitrary probe. A function may also return an index offset.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
@@ -40,7 +41,7 @@ pub fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let sym = ident(inout p, in src)?;
-    Option::Some(Name { start: start, end: end, sym: sym })
+    Option::Some(Name { start, end, sym })
 }
 
 pub fn same(inout p: Parser, in src: Slice[u8], id: u32) -> bool {
@@ -60,7 +61,7 @@ pub fn receiver_place(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let sym = receiver(inout p, in src)?;
-    Option::Some(Name { start: start, end: end, sym: sym })
+    Option::Some(Name { start, end, sym })
 }
 
 pub fn same_place(inout p: Parser, in src: Slice[u8], root: u32, field: Option[u32]) -> bool {
@@ -188,7 +189,7 @@ pub fn post(
     }
 }
 
-fn argument_atom(in args: ChunkSeq[u32], symbol: u32) -> Option[u64] {
+fn argument_atom(in args: Slice[u32], symbol: u32) -> Option[u64] {
     for i in 0..args.len() {
         if args.try_get(i) == Option::Some(symbol) {
             return Option::Some(i);
@@ -236,16 +237,16 @@ pub fn update_obligation(
                 if at.sym != index {
                     return Option::None;
                 }
-                let written = argument_atom(in args, value.sym)?;
+                let written = argument_atom(in args.as_slice(), value.sym)?;
                 actual = branch(inout f, hit, written, actual)?;
             },
             _ => return Option::None,
         }
     }
-    let value = argument_atom(in args, wanted)?;
+    let value = argument_atom(in args.as_slice(), wanted)?;
     let expected = branch(inout f, probe_is_index, value, old_probe)?;
     let view_equal = equivalent(inout f, actual, expected)?;
-    let read_value = argument_atom(in args, readback)?;
+    let read_value = argument_atom(in args.as_slice(), readback)?;
     let at_index = equivalent(inout f, actual, read_value)?;
     let read_equal = assume(inout f, probe_is_index, at_index)?;
     let observations = assertion(inout f, view_equal, read_equal)?;
@@ -267,7 +268,7 @@ fn constant_side(sink bound: Int, in vc: Slice[u8], budget: u64, inout receipts:
     let mut coefficients = ChunkSeq::new[Int]();
     coefficients.push(from_i64(0));
     let mut rows = ChunkSeq::new[Row]();
-    rows.push(Row { coefficients: coefficients, bound: bound });
+    rows.push(Row { coefficients, bound });
     let none = ChunkSeq::new[Edge]();
     contradiction(1, in none, in rows, in Option::None, in vc, budget, inout receipts)
 }
@@ -391,8 +392,8 @@ pub fn check(
     if dst == index || !words(inout p, in src, in ": u64") {
         return Option::None;
     }
-    let mut args = ChunkSeq::new[u32]();
-    let mut indices = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout p.work.ids);
+    let mut indices = take_vector[u32](inout p.work.ids);
     indices.push(index);
     while take_word(inout p, in src, in ",") {
         let arg = ident(inout p, in src)?;
@@ -546,6 +547,7 @@ pub fn check(
         }
         stores.push(Operation::Write(receiver, at, value));
     }
+    return_vector[u32](inout p.work.ids, sink indices);
     let mut actual_offset: u64 = 0;
     if returns_offset {
         actual_offset = offset(inout p, in src, index)?;
@@ -595,7 +597,7 @@ pub fn check(
             )
                 .unwrap_or(INVALID);
             if status != VERIFIED {
-                return Option::Some(Report { status: status, start: first, end: first_end });
+                return Option::Some(Report { status, start: first, end: first_end });
             }
             if returns_offset {
                 let status = offset_obligation(
@@ -606,7 +608,7 @@ pub fn check(
                     inout receipts
                 );
                 if status != VERIFIED {
-                    return Option::Some(Report { status: status, start: second, end: end });
+                    return Option::Some(Report { status, start: second, end });
                 }
             }
             if emit {
@@ -615,6 +617,7 @@ pub fn check(
             return Option::Some(Report { status: VERIFIED, start: first, end: first_end });
         }
     }
+    return_vector[u32](inout p.work.ids, sink args);
     uncovered(inout receipts);
     // Each admitted scalar has at least two values. For a generic argument,
     // instantiate T with bool. A different argument or untouched pre-state
@@ -628,7 +631,7 @@ pub fn check(
         return Option::Some(Report { status: REFUTED, start: first, end: first_end });
     }
     if actual_offset != expected_offset {
-        return Option::Some(Report { status: REFUTED, start: second, end: end });
+        return Option::Some(Report { status: REFUTED, start: second, end });
     }
     if emit {
         output.extend(in erased.as_slice());

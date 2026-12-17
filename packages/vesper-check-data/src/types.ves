@@ -5,10 +5,15 @@
 // is one compare. That is most of why the census samples ran at 0.34x to
 // 0.87x of Rust's time; keep it.
 
-use self::util::{add, copy_seq, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use self::util::{
+    WorkVectors, add, copy_seq, fold, inc, inc32, n32, push_decimal, return_vector, take_vector,
+    u32_at, u64_at, u8_at, w, work_vectors
+};
 use self::names::{Names};
 
 const NONE32: u32 = 4294967295;
+const HASH_OFFSET_BASIS: u64 = 14695981039346656037;
+const PAIR_ARITY: u32 = 2;
 // Bits in half a u64 word, and its low half.
 const HALF_WORD_BITS: u64 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
@@ -41,7 +46,7 @@ pub fn fits_type_budget(in types: Types, ty: u32, inout remaining: u64) -> bool 
     if remaining == 0 {
         return false;
     }
-    remaining = wrapping_sub(remaining, 1);
+    remaining = remaining -% 1;
     for i in 0..types.arity(ty) {
         if !fits_type_budget(in types, types.arg(ty, i), inout remaining) {
             return false;
@@ -57,7 +62,7 @@ pub fn fits_type_budget(in types: Types, ty: u32, inout remaining: u64) -> bool 
             if remaining == 0 {
                 return false;
             }
-            remaining = wrapping_sub(remaining, 1);
+            remaining = remaining -% 1;
             let effect = types.effect_at(add(w(row.a), i));
             for j in 0..w(effect.n) {
                 let arg = u32_at(in types.items, add(w(effect.a), j));
@@ -130,6 +135,9 @@ pub copy struct EffNode {
 }
 
 pub struct Types {
+    // For checking passes that own the current heap. Scratch vectors never
+    // survive a clone or a rewind and do not participate in type identity.
+    work: WorkVectors,
     nodes: ChunkSeq[TypeNode],
     items: ChunkSeq[u32],
     passes: ChunkSeq[u8],
@@ -165,17 +173,18 @@ pub fn types_new(inout names: Names) -> Types {
 // Slot counts must be nonzero powers of two, as in `names_sized`.
 pub fn types_sized(inout names: Names, type_slots: u64, row_slots: u64) -> Types {
     let mut types = Types {
+        work: work_vectors(),
         nodes: ChunkSeq::new[TypeNode](),
         items: ChunkSeq::new[u32](),
         passes: ChunkSeq::new[u8](),
         hashes: ChunkSeq::new[u64](),
         slots: zero_slots(type_slots),
-        mask: wrapping_sub(type_slots, 1),
+        mask: type_slots -% 1,
         rows: ChunkSeq::new[RowNode](),
         effs: ChunkSeq::new[EffNode](),
         row_hashes: ChunkSeq::new[u64](),
         row_slots: zero_slots(row_slots),
-        row_mask: wrapping_sub(row_slots, 1),
+        row_mask: row_slots -% 1,
         s_dyn: names.intern(in "dyn".as_bytes()),
         s_u64: names.intern(in "u64".as_bytes()),
         s_i64: names.intern(in "i64".as_bytes()),
@@ -196,6 +205,16 @@ pub fn types_sized(inout names: Names, type_slots: u64, row_slots: u64) -> Types
     types
 }
 
+fn header_hash(kind: u8, mode: u8, name: u32, result: u32, row: u32, lit: i64) -> u64 {
+    let mut hash = fold(HASH_OFFSET_BASIS, widen_u64(kind));
+    hash = fold(hash, widen_u64(mode));
+    hash = fold(hash, w(name));
+    hash = fold(hash, w(result));
+    hash = fold(hash, w(row));
+    hash = fold(hash, wrapping_u64(lit));
+    hash
+}
+
 fn node_hash(
     kind: u8,
     mode: u8,
@@ -205,12 +224,7 @@ fn node_hash(
     row: u32,
     lit: i64
 ) -> u64 {
-    let mut hash = fold(14695981039346656037, widen_u64(kind));
-    hash = fold(hash, widen_u64(mode));
-    hash = fold(hash, w(name));
-    hash = fold(hash, w(result));
-    hash = fold(hash, w(row));
-    hash = fold(hash, wrapping_u64(lit));
+    let mut hash = header_hash(kind, mode, name, result, row, lit);
     for i in 0..items.len() {
         hash = fold(hash, w(u32_at(in items, i)));
     }
@@ -223,22 +237,21 @@ impl Types {
     // table, and every record that holds it, where it was (#5462).
     pub fn growth_mark(in self) -> u64 {
         let mut sum = self.nodes.len();
-        sum = wrapping_add(sum, self.items.len());
-        sum = wrapping_add(sum, self.passes.len());
-        sum = wrapping_add(sum, self.hashes.len());
-        sum = wrapping_add(sum, self.slots.len());
-        sum = wrapping_add(sum, self.rows.len());
-        sum = wrapping_add(sum, self.effs.len());
-        sum = wrapping_add(sum, self.row_hashes.len());
-        wrapping_add(sum, self.row_slots.len())
+        sum = sum +% self.items.len();
+        sum = sum +% self.passes.len();
+        sum = sum +% self.hashes.len();
+        sum = sum +% self.slots.len();
+        sum = sum +% self.rows.len();
+        sum = sum +% self.effs.len();
+        sum = sum +% self.row_hashes.len();
+        (sum +% self.row_slots.len())
     }
 
     // Moves the table's record to where the heap is now. Stage 2 copies a
-    // record on every write to one of its fields, so a caller that frees
-    // Stage 2's heap past a mark first writes a field (to the value it
-    // already holds) with the heap swapped into kept memory.
-    pub fn respine(inout self) {
-        self.mask = self.mask;
+    // record on every field write. Resetting the scratch space while the
+    // caller has swapped to kept memory also moves the record there.
+    pub fn respine(inout self.{work}) {
+        self.work = work_vectors();
     }
 
     pub fn t_mask(in self) -> u64 {
@@ -260,13 +273,16 @@ impl Types {
     // The tables' total entry count: it changes whenever anything is
     // interned, so equal sizes mean the tables gained nothing.
     pub fn size(in self) -> u64 {
-        wrapping_add(
-            wrapping_add(self.nodes.len(), self.items.len()),
-            wrapping_add(self.rows.len(), self.effs.len())
-        )
+        (self.nodes.len() +% self.items.len()) +% (self.rows.len() +% self.effs.len())
     }
 
-    pub fn reserve_types(inout self, nodes_cap: u64, items_cap: u64, rows_cap: u64, effs_cap: u64) {
+    pub fn reserve_types(
+        inout self.{effs, hashes, items, nodes, passes, row_hashes, rows},
+        nodes_cap: u64,
+        items_cap: u64,
+        rows_cap: u64,
+        effs_cap: u64
+    ) {
         self.nodes.reserve(nodes_cap);
         self.hashes.reserve(nodes_cap);
         self.items.reserve(items_cap);
@@ -279,15 +295,19 @@ impl Types {
     // Grows the node and row hash slots now so that `nodes_cap` nodes and
     // `rows_cap` rows fit without a later `grow` (see
     // `Names::reserve_slots`).
-    pub fn reserve_slots(inout self, nodes_cap: u64, rows_cap: u64) {
+    pub fn reserve_slots(
+        inout self.{hashes, mask, row_hashes, row_mask, row_slots, slots},
+        nodes_cap: u64,
+        rows_cap: u64
+    ) {
         loop {
-            if wrapping_mul(nodes_cap, 2) <= self.mask {
+            if (nodes_cap *% 2) <= self.mask {
                 break;
             }
             self.grow();
         }
         loop {
-            if wrapping_mul(rows_cap, 2) <= self.row_mask {
+            if (rows_cap *% 2) <= self.row_mask {
                 break;
             }
             self.grow_rows();
@@ -297,7 +317,7 @@ impl Types {
     pub fn clone_tail_in_heap(sink self, n_nodes: u64, n_rows: u64, n_effs: u64) -> Types {
         let mut types = self;
         let mut new_nodes = ChunkSeq::new[TypeNode]();
-        let tail_nodes = wrapping_sub(types.nodes.len(), n_nodes);
+        let tail_nodes = types.nodes.len() -% n_nodes;
         for i in n_nodes..types.nodes.len() {
             match types.nodes.try_get(i) {
                 Option::Some(node) => new_nodes.push(TypeNode {
@@ -332,7 +352,7 @@ impl Types {
             }
         }
         let mut new_rows = ChunkSeq::new[RowNode]();
-        let tail_rows = wrapping_sub(types.rows.len(), n_rows);
+        let tail_rows = types.rows.len() -% n_rows;
         for i in n_rows..types.rows.len() {
             match types.rows.try_get(i) {
                 Option::Some(row) => new_rows.push(RowNode { a: row.a, n: row.n, tail: row.tail }),
@@ -350,7 +370,7 @@ impl Types {
             }
         }
         let mut new_effs = ChunkSeq::new[EffNode]();
-        let tail_effs = wrapping_sub(types.effs.len(), n_effs);
+        let tail_effs = types.effs.len() -% n_effs;
         for i in n_effs..types.effs.len() {
             match types.effs.try_get(i) {
                 Option::Some(eff) => new_effs.push(EffNode {
@@ -381,6 +401,7 @@ impl Types {
 
     pub fn clone_in_heap(sink self) -> Types {
         let Types {
+            work: _old_work,
             nodes,
             items,
             passes,
@@ -402,25 +423,26 @@ impl Types {
             empty_row,
         } = self;
         Types {
-            nodes: nodes,
-            items: items,
-            passes: passes,
-            hashes: hashes,
-            slots: slots,
-            mask: mask,
-            rows: rows,
-            effs: effs,
-            row_hashes: row_hashes,
-            row_slots: row_slots,
-            row_mask: row_mask,
-            s_dyn: s_dyn,
-            s_u64: s_u64,
-            s_i64: s_i64,
-            s_i128: s_i128,
-            s_unit: s_unit,
-            unit: unit,
-            infer: infer,
-            empty_row: empty_row,
+            work: work_vectors(),
+            nodes,
+            items,
+            passes,
+            hashes,
+            slots,
+            mask,
+            rows,
+            effs,
+            row_hashes,
+            row_slots,
+            row_mask,
+            s_dyn,
+            s_u64,
+            s_i64,
+            s_i128,
+            s_unit,
+            unit,
+            infer,
+            empty_row,
         }
     }
 
@@ -465,14 +487,15 @@ impl Types {
             }
         }
         Types {
-            nodes: nodes,
+            work: work_vectors(),
+            nodes,
             items: copy_seq[u32](in self.items),
             passes: copy_seq[u8](in self.passes),
             hashes: copy_seq[u64](in self.hashes),
             slots: copy_seq[u32](in self.slots),
             mask: self.mask,
-            rows: rows,
-            effs: effs,
+            rows,
+            effs,
             row_hashes: copy_seq[u64](in self.row_hashes),
             row_slots: copy_seq[u32](in self.row_slots),
             row_mask: self.row_mask,
@@ -546,10 +569,10 @@ impl Types {
         }
     }
 
-    fn grow(inout self) {
-        let cap = wrapping_mul(add(self.mask, 1), 2);
+    fn grow(inout self.{mask, slots, hashes}) {
+        let cap = add(self.mask, 1) *% 2;
         let mut slots = zero_slots(cap);
-        let mask = wrapping_sub(cap, 1);
+        let mask = cap -% 1;
         for id in 0..self.hashes.len() {
             let mut probe = u64_at(in self.hashes, id) & mask;
             loop {
@@ -612,7 +635,7 @@ impl Types {
             if slot == 0 {
                 return NONE32;
             }
-            let id = wrapping_sub(slot, 1);
+            let id = slot -% 1;
             if u64_at(in self.hashes, w(id)) == hash
                 && self.same(id, kind, 0, name, in items, in no_passes, 0, 0, 0)
             {
@@ -646,7 +669,7 @@ impl Types {
             if slot == 0 {
                 break;
             }
-            let id = wrapping_sub(slot, 1);
+            let id = slot -% 1;
             if u64_at(in self.hashes, w(id)) == hash
                 && self.same(id, kind, mode, name, in items, in passes, result, row, lit)
             {
@@ -654,7 +677,6 @@ impl Types {
             }
             probe = inc(probe) & self.mask;
         }
-        let id = n32(self.nodes.len());
         let item_start = n32(self.items.len());
         for i in 0..items.len() {
             self.items.push(u32_at(in items, i));
@@ -664,19 +686,30 @@ impl Types {
                 self.passes.push(0);
             }
         }
-        self.nodes.push(TypeNode {
-            kind: kind,
-            mode: mode,
-            name: name,
+        let node = TypeNode {
+            kind,
+            mode,
+            name,
             a: item_start,
             n: n32(items.len()),
             r: result,
             r2: row,
-            lit: lit
-        });
+            lit
+        };
+        self.insert_node(node, hash, probe)
+    }
+
+    fn insert_node(
+        inout self.{hashes, mask, nodes, slots},
+        node: TypeNode,
+        hash: u64,
+        probe: u64
+    ) -> u32 {
+        let id = n32(self.nodes.len());
+        self.nodes.push(node);
         self.hashes.push(hash);
         let ok = self.slots.try_set(probe, inc32(id));
-        if wrapping_mul(self.hashes.len(), 2) > self.mask {
+        if (self.hashes.len() *% 2) > self.mask {
             self.grow();
         }
         id
@@ -698,6 +731,81 @@ impl Types {
 
     pub fn named(inout self, name: u32, in args: ChunkSeq[u32]) -> u32 {
         self.mk(TyKind::Named, 0, name, in args, 0, 0, 0)
+    }
+
+    // Hash unary and binary applications in the same order as mk_with.
+    // A hit leaves the type tables untouched, including their heap addresses.
+    fn small_type(
+        inout self.{hashes, items, mask, nodes, passes, slots},
+        kind: u8,
+        name: u32,
+        count: u32,
+        first: u32,
+        second: u32
+    ) -> u32 {
+        let mut hash = fold(header_hash(kind, 0, name, 0, 0, 0), w(first));
+        if count == PAIR_ARITY {
+            hash = fold(hash, w(second));
+        }
+        let mut probe = hash & self.mask;
+        loop {
+            let slot = u32_at(in self.slots, probe);
+            if slot == 0 {
+                break;
+            }
+            let id = slot -% 1;
+            if u64_at(in self.hashes, w(id)) == hash {
+                if let Option::Some(node) = self.nodes.try_get(w(id)) {
+                    if node.kind == kind
+                        && node.mode == 0
+                        && node.name == name
+                        && node.n == count
+                        && node.r == 0
+                        && node.r2 == 0
+                        && node.lit == 0
+                        && u32_at(in self.items, w(node.a)) == first
+                        && (count == 1 || u32_at(in self.items, inc(w(node.a))) == second)
+                    {
+                        return id;
+                    }
+                }
+            }
+            probe = inc(probe) & self.mask;
+        }
+        let start = n32(self.items.len());
+        self.items.push(first);
+        self.passes.push(0);
+        if count == PAIR_ARITY {
+            self.items.push(second);
+            self.passes.push(0);
+        }
+        let node = TypeNode { kind, mode: 0, name, a: start, n: count, r: 0, r2: 0, lit: 0 };
+        self.insert_node(node, hash, probe)
+    }
+
+    pub fn named1(
+        inout self.{hashes, items, mask, nodes, passes, slots},
+        name: u32,
+        argument: u32
+    ) -> u32 {
+        self.small_type(TyKind::Named, name, 1, argument, 0)
+    }
+
+    pub fn named2(
+        inout self.{hashes, items, mask, nodes, passes, slots},
+        name: u32,
+        first: u32,
+        second: u32
+    ) -> u32 {
+        self.small_type(TyKind::Named, name, PAIR_ARITY, first, second)
+    }
+
+    pub fn tuple2(
+        inout self.{hashes, items, mask, nodes, passes, slots},
+        first: u32,
+        second: u32
+    ) -> u32 {
+        self.small_type(TyKind::Tuple, 0, PAIR_ARITY, first, second)
     }
 
     pub fn named0(inout self, name: u32) -> u32 {
@@ -744,7 +852,7 @@ impl Types {
         in args: ChunkSeq[u32],
         tail: u32
     ) -> u32 {
-        let mut hash = fold(14695981039346656037, w(tail));
+        let mut hash = fold(HASH_OFFSET_BASIS, w(tail));
         for i in 0..effs.len() {
             let eff = match effs.try_get(i) {
                 Option::Some(eff) => eff,
@@ -761,7 +869,7 @@ impl Types {
             if slot == 0 {
                 break;
             }
-            let id = wrapping_sub(slot, 1);
+            let id = slot -% 1;
             if u64_at(in self.row_hashes, w(id)) == hash
                 && self.same_row(id, in effs, in args, tail)
             {
@@ -783,10 +891,10 @@ impl Types {
             }
             self.effs.push(EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n });
         }
-        self.rows.push(RowNode { a: eff_start, n: n32(effs.len()), tail: tail });
+        self.rows.push(RowNode { a: eff_start, n: n32(effs.len()), tail });
         self.row_hashes.push(hash);
         let ok = self.row_slots.try_set(probe, inc32(id));
-        if wrapping_mul(self.row_hashes.len(), 2) > self.row_mask {
+        if (self.row_hashes.len() *% 2) > self.row_mask {
             self.grow_rows();
         }
         id
@@ -826,10 +934,10 @@ impl Types {
         true
     }
 
-    fn grow_rows(inout self) {
-        let cap = wrapping_mul(add(self.row_mask, 1), 2);
+    fn grow_rows(inout self.{row_mask, row_slots, row_hashes}) {
+        let cap = add(self.row_mask, 1) *% 2;
         let mut slots = zero_slots(cap);
-        let mask = wrapping_sub(cap, 1);
+        let mask = cap -% 1;
         for id in 0..self.row_hashes.len() {
             let mut probe = u64_at(in self.row_hashes, id) & mask;
             loop {
@@ -939,7 +1047,7 @@ pub fn debug_row(in types: Types, in names: Names, row_id: u32, inout r#out: Chu
             push_text(inout r#out, "None");
         } else {
             push_text(inout r#out, "Some(");
-            debug_name(in names, wrapping_sub(eff.label, 1), inout r#out);
+            debug_name(in names, eff.label -% 1, inout r#out);
             r#out.push(41);
         }
         push_text(inout r#out, ", name: ");
@@ -958,7 +1066,7 @@ pub fn debug_row(in types: Types, in names: Names, row_id: u32, inout r#out: Chu
         push_text(inout r#out, "None");
     } else {
         push_text(inout r#out, "Some(");
-        debug_name(in names, wrapping_sub(row.tail, 1), inout r#out);
+        debug_name(in names, row.tail -% 1, inout r#out);
         r#out.push(41);
     }
     push_text(inout r#out, " }");
@@ -1062,14 +1170,14 @@ fn copy_effect(
 // Row-valued type arguments have a set of explicit effect instances. Keep
 // that identity independent of source order and of duplicates introduced by
 // substitution. Function signatures keep their original effect-row order.
-fn canonical_type_row(inout types: Types, row_id: u32) -> u32 {
+fn canonical_type_row(inout types: Types, row_id: u32, inout args: ChunkSeq[u32]) -> u32 {
     let row = types.row(row_id);
     if row.n <= 1 {
         return row_id;
     }
     let mut ordered = true;
     for i in 1..w(row.n) {
-        let left = types.effect_at(add(w(row.a), wrapping_sub(i, 1)));
+        let left = types.effect_at(add(w(row.a), i -% 1));
         let right = types.effect_at(add(w(row.a), i));
         if !effect_before(in types, left, right) {
             ordered = false;
@@ -1085,7 +1193,7 @@ fn canonical_type_row(inout types: Types, row_id: u32) -> u32 {
         let mut at = sorted.len();
         sorted.push(effect);
         while at != 0 {
-            let before = wrapping_sub(at, 1);
+            let before = at -% 1;
             let previous = match sorted.try_get(before) {
                 Option::Some(value) => value,
                 Option::None => break,
@@ -1099,7 +1207,7 @@ fn canonical_type_row(inout types: Types, row_id: u32) -> u32 {
         let _ = sorted.try_set(at, effect);
     }
     let mut effects = ChunkSeq::with_capacity[EffNode](w(row.n));
-    let mut args = ChunkSeq::new[u32]();
+    args.clear();
     let mut previous: Option[EffNode] = Option::None;
     for i in 0..sorted.len() {
         if let Option::Some(effect) = sorted.try_get(i) {
@@ -1144,9 +1252,21 @@ pub fn bind_type_parameters(
     ) {
         return false;
     }
+    if rows.is_empty() {
+        return true;
+    }
+    let mut work = work_vectors();
     for i in 0..rows.len() {
         if let Option::Some(row) = rows.try_get(i) {
-            if !bind_row_remainder(inout types, row, in parameters, first, count, inout vars) {
+            if !bind_row_remainder(
+                inout types,
+                row,
+                in parameters,
+                first,
+                count,
+                inout vars,
+                inout work
+            ) {
                 return false;
             }
         }
@@ -1154,7 +1274,7 @@ pub fn bind_type_parameters(
     true
 }
 
-fn is_bind_parameter(in parameters: ChunkSeq[u32], first: u64, count: u64, parameter: u32) -> bool {
+fn is_bind_parameter(in parameters: Slice[u32], first: u64, count: u64, parameter: u32) -> bool {
     if parameter == NONE32 {
         return false;
     }
@@ -1188,7 +1308,7 @@ fn bind_type_shape(
     let kind = types.kind(pattern);
     if kind == TyKind::Named && types.arity(pattern) == 0 {
         let parameter = types.name(pattern);
-        if is_bind_parameter(in parameters, first, count, parameter) {
+        if is_bind_parameter(in parameters.as_slice(), first, count, parameter) {
             return bind_parameter(inout vars, parameter, actual);
         }
     }
@@ -1224,12 +1344,13 @@ fn bind_row_remainder(
     in parameters: ChunkSeq[u32],
     first: u64,
     count: u64,
-    inout vars: Vars
+    inout vars: Vars,
+    inout work.{ids, bytes}: WorkVectors
 ) -> bool {
     let pattern = types.row(types.node(pair.pattern).r2);
-    let parameter = wrapping_sub(pattern.tail, 1);
-    if !is_bind_parameter(in parameters, first, count, parameter) {
-        return substitute(inout types, pair.pattern, in vars) == pair.actual;
+    let parameter = pattern.tail -% 1;
+    if !is_bind_parameter(in parameters.as_slice(), first, count, parameter) {
+        return substitute_with(inout types, pair.pattern, in vars, inout work) == pair.actual;
     }
     if pattern.n == 0 {
         return bind_parameter(inout vars, parameter, pair.actual);
@@ -1237,12 +1358,14 @@ fn bind_row_remainder(
     let actual = types.row(types.node(pair.actual).r2);
     let mut matched = ChunkSeq::new[bool]();
     matched.resize(w(actual.n), false);
+    let mut args = take_vector[u32](inout work.ids);
     for i in 0..w(pattern.n) {
         let required = types.effect_at(add(w(pattern.a), i));
-        let mut args = ChunkSeq::with_capacity[u32](w(required.n));
+        args.clear();
+        args.reserve(w(required.n));
         for j in 0..w(required.n) {
             let arg = u32_at(in types.items, add(w(required.a), j));
-            args.push(substitute(inout types, arg, in vars));
+            args.push(substitute_with(inout types, arg, in vars, inout work));
         }
         let mut found = false;
         for j in 0..w(actual.n) {
@@ -1264,11 +1387,12 @@ fn bind_row_remainder(
             }
         }
         if !found {
+            return_vector[u32](inout work.ids, sink args);
             return false;
         }
     }
     let mut effects = ChunkSeq::new[EffNode]();
-    let mut args = ChunkSeq::new[u32]();
+    args.clear();
     for i in 0..w(actual.n) {
         if matched.try_get(i) == Option::Some(false) {
             let effect = types.effect_at(add(w(actual.a), i));
@@ -1277,7 +1401,8 @@ fn bind_row_remainder(
     }
     let tail = types.mk_row(in effects, in args, actual.tail);
     // A remainder is a set of effects: its identity ignores their order.
-    let tail = canonical_type_row(inout types, tail);
+    let tail = canonical_type_row(inout types, tail, inout args);
+    return_vector[u32](inout work.ids, sink args);
     let remainder = types.row_type(tail);
     bind_parameter(inout vars, parameter, remainder)
 }
@@ -1314,7 +1439,7 @@ impl Vars {
     }
 
     pub fn is_empty(in self) -> bool {
-        self.keys.len() == 0
+        self.keys.is_empty()
     }
 }
 
@@ -1323,50 +1448,72 @@ impl Vars {
 // repeated instances.
 pub fn substitute(inout types: Types, ty: u32, in vars: Vars) -> u32 {
     let node = types.node(ty);
-    if node.kind == TyKind::Named {
-        if node.n == 0 {
-            let bound = vars.get(node.name);
-            if bound != NONE32 {
-                return bound;
-            }
-            return ty;
-        }
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
-        for i in 0..w(node.n) {
-            let arg = u32_at(in types.items, add(w(node.a), i));
-            let subst = substitute(inout types, arg, in vars);
-            args.push(subst);
-        }
-        return types.mk(TyKind::Named, 0, node.name, in args, 0, 0, 0);
+    if node.n == 0 && node.kind != TyKind::Fn && node.kind != TyKind::Row {
+        return substitute_leaf(node, ty, in vars);
     }
-    if node.kind == TyKind::Tuple {
-        if node.n == 0 {
-            return ty;
+    // The backend can rewind the heap on an interning hit. Keep scratch
+    // for this traversal local so a hit never changes the Types record.
+    let mut work = work_vectors();
+    substitute_with(inout types, ty, in vars, inout work)
+}
+
+fn substitute_leaf(node: TypeNode, ty: u32, in vars: Vars) -> u32 {
+    if node.kind == TyKind::Named {
+        let bound = vars.get(node.name);
+        if bound != NONE32 {
+            return bound;
         }
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
+    }
+    ty
+}
+
+fn substitute_with(
+    inout types: Types,
+    ty: u32,
+    in vars: Vars,
+    inout work.{ids, bytes}: WorkVectors
+) -> u32 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        if node.n == 0 {
+            return substitute_leaf(node, ty, in vars);
+        }
+        let mut args = take_vector[u32](inout work.ids);
+        args.reserve(w(node.n));
         for i in 0..w(node.n) {
             let arg = u32_at(in types.items, add(w(node.a), i));
-            let subst = substitute(inout types, arg, in vars);
+            let subst = substitute_with(inout types, arg, in vars, inout work);
             args.push(subst);
         }
-        return types.tuple(in args);
+        let id = if node.kind == TyKind::Named {
+            types.named(node.name, in args)
+        } else {
+            types.tuple(in args)
+        };
+        return_vector[u32](inout work.ids, sink args);
+        return id;
     }
     if node.kind == TyKind::Fn {
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
-        let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](w(node.n));
+        let mut args = take_vector[u32](inout work.ids);
+        let mut passes = take_vector[u8](inout work.bytes);
+        args.reserve(w(node.n));
+        passes.reserve(w(node.n));
         for i in 0..w(node.n) {
             let item_index = add(w(node.a), i);
             let arg = u32_at(in types.items, item_index);
             passes.push(u8_at(in types.passes, item_index));
-            let subst = substitute(inout types, arg, in vars);
+            let subst = substitute_with(inout types, arg, in vars, inout work);
             args.push(subst);
         }
-        let result = substitute(inout types, node.r, in vars);
-        let row = substitute_row(inout types, node.r2, in vars);
-        return types.mk_with(TyKind::Fn, node.mode, 0, in args, in passes, result, row, 0);
+        let result = substitute_with(inout types, node.r, in vars, inout work);
+        let row = substitute_row_with(inout types, node.r2, in vars, inout work);
+        let id = types.mk_with(TyKind::Fn, node.mode, 0, in args, in passes, result, row, 0);
+        return_vector[u32](inout work.ids, sink args);
+        return_vector[u8](inout work.bytes, sink passes);
+        return id;
     }
     if node.kind == TyKind::Row {
-        let row = substitute_row(inout types, node.r2, in vars);
+        let row = substitute_row_with(inout types, node.r2, in vars, inout work);
         return types.row_type(row);
     }
     ty
@@ -1375,15 +1522,25 @@ pub fn substitute(inout types: Types, ty: u32, in vars: Vars) -> u32 {
 // `ast::substitute_effects`: arguments substituted, an open tail bound to
 // a row variable spliced in, duplicates removed (first wins).
 pub fn substitute_row(inout types: Types, row_id: u32, in vars: Vars) -> u32 {
+    let mut work = work_vectors();
+    substitute_row_with(inout types, row_id, in vars, inout work)
+}
+
+fn substitute_row_with(
+    inout types: Types,
+    row_id: u32,
+    in vars: Vars,
+    inout work.{ids, bytes}: WorkVectors
+) -> u32 {
     let row = types.row(row_id);
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout work.ids);
     for i in 0..w(row.n) {
         let eff = types.effect_at(add(w(row.a), i));
         let arg_start = n32(args.len());
         for j in 0..w(eff.n) {
             let arg = u32_at(in types.items, add(w(eff.a), j));
-            let subst = substitute(inout types, arg, in vars);
+            let subst = substitute_with(inout types, arg, in vars, inout work);
             args.push(subst);
         }
         push_unique(
@@ -1395,7 +1552,7 @@ pub fn substitute_row(inout types: Types, row_id: u32, in vars: Vars) -> u32 {
     }
     let mut tail = row.tail;
     if row.tail != 0 {
-        let bound = vars.get(wrapping_sub(row.tail, 1));
+        let bound = vars.get(row.tail -% 1);
         if bound != NONE32 && types.kind(bound) == TyKind::Row {
             let inner = types.row(types.node(bound).r2);
             for i in 0..w(inner.n) {
@@ -1414,7 +1571,9 @@ pub fn substitute_row(inout types: Types, row_id: u32, in vars: Vars) -> u32 {
             tail = inner.tail;
         }
     }
-    types.mk_row(in effs, in args, tail)
+    let id = types.mk_row(in effs, in args, tail);
+    return_vector[u32](inout work.ids, sink args);
+    id
 }
 
 // Keeps the first of equal (label, name, args) instances. Rust compares
@@ -1461,6 +1620,19 @@ pub fn default_integer_name(in types: Types, node: TypeNode) -> u32 {
 
 pub fn default_type(inout types: Types, ty: u32) -> u32 {
     let node = types.node(ty);
+    if node.n == 0 && node.kind != TyKind::Fn {
+        if node.kind == TyKind::Lit {
+            let name = default_integer_name(in types, node);
+            return types.named0(name);
+        }
+        return ty;
+    }
+    let mut work = work_vectors();
+    default_with(inout types, ty, inout work)
+}
+
+fn default_with(inout types: Types, ty: u32, inout work.{ids, bytes}: WorkVectors) -> u32 {
+    let node = types.node(ty);
     if node.kind == TyKind::Lit {
         let name = default_integer_name(in types, node);
         return types.named0(name);
@@ -1469,44 +1641,62 @@ pub fn default_type(inout types: Types, ty: u32) -> u32 {
         if node.n == 0 {
             return ty;
         }
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
+        let mut args = take_vector[u32](inout work.ids);
+        args.reserve(w(node.n));
         for i in 0..w(node.n) {
             let arg = u32_at(in types.items, add(w(node.a), i));
-            let defaulted = default_type(inout types, arg);
+            let defaulted = default_with(inout types, arg, inout work);
             args.push(defaulted);
         }
-        return types.mk(node.kind, 0, node.name, in args, 0, 0, 0);
+        let id = types.mk(node.kind, 0, node.name, in args, 0, 0, 0);
+        return_vector[u32](inout work.ids, sink args);
+        return id;
     }
     if node.kind == TyKind::Fn {
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
-        let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](w(node.n));
+        let mut args = take_vector[u32](inout work.ids);
+        let mut passes = take_vector[u8](inout work.bytes);
+        args.reserve(w(node.n));
+        passes.reserve(w(node.n));
         for i in 0..w(node.n) {
             let item_index = add(w(node.a), i);
             passes.push(u8_at(in types.passes, item_index));
-            let defaulted = default_type(inout types, u32_at(in types.items, item_index));
+            let defaulted = default_with(
+                inout types,
+                u32_at(in types.items, item_index),
+                inout work
+            );
             args.push(defaulted);
         }
-        let result = default_type(inout types, node.r);
-        let row = default_row(inout types, node.r2);
-        return types.mk_with(TyKind::Fn, node.mode, 0, in args, in passes, result, row, 0);
+        let result = default_with(inout types, node.r, inout work);
+        let row = default_row(inout types, node.r2, inout work);
+        let id = types.mk_with(TyKind::Fn, node.mode, 0, in args, in passes, result, row, 0);
+        return_vector[u32](inout work.ids, sink args);
+        return_vector[u8](inout work.bytes, sink passes);
+        return id;
     }
     ty
 }
 
-fn default_row(inout types: Types, row_id: u32) -> u32 {
+fn default_row(inout types: Types, row_id: u32, inout work.{ids, bytes}: WorkVectors) -> u32 {
     let row = types.row(row_id);
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout work.ids);
     for i in 0..w(row.n) {
         let eff = types.effect_at(add(w(row.a), i));
         let arg_start = n32(args.len());
         for j in 0..w(eff.n) {
-            let defaulted = default_type(inout types, u32_at(in types.items, add(w(eff.a), j)));
+            let defaulted = default_with(
+                inout types,
+                u32_at(in types.items, add(w(eff.a), j)),
+                inout work
+            );
             args.push(defaulted);
         }
         effs.push(EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n });
     }
-    types.mk_row(in effs, in args, row.tail)
+    let id = types.mk_row(in effs, in args, row.tail);
+    return_vector[u32](inout work.ids, sink args);
+    id
 }
 
 // The high word of a literal's magnitude (`wide_literal`).
@@ -1537,7 +1727,7 @@ pub fn push_wide_decimal(inout r#out: ChunkSeq[u8], hi: u64, lo: u64) {
     let q_lower = lower / DECIMAL_BASE;
     let digit = lower % DECIMAL_BASE;
     push_wide_decimal(inout r#out, q_hi, (q_upper << HALF_WORD_BITS) | q_lower);
-    r#out.push(wrapping_u8(wrapping_add(digit, ASCII_ZERO)));
+    r#out.push(wrapping_u8(digit +% ASCII_ZERO));
 }
 
 // The type `ty` of the table `src` (names in `src_names`) as a type of the
@@ -1551,6 +1741,18 @@ pub fn copy_type(
     inout dst_names: Names,
     ty: u32
 ) -> u32 {
+    let mut pool = ChunkSeq::new[ChunkSeq[u32]]();
+    copy_type_with(in src, in src_names, inout dst, inout dst_names, ty, inout pool)
+}
+
+fn copy_type_with(
+    in src: Types,
+    in src_names: Names,
+    inout dst: Types,
+    inout dst_names: Names,
+    ty: u32,
+    inout pool: ChunkSeq[ChunkSeq[u32]]
+) -> u32 {
     let node = src.node(ty);
     if node.kind == TyKind::Lit {
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1559,17 +1761,101 @@ pub fn copy_type(
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return NONE32;
     }
-    let mut args = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout pool);
     for i in 0..widen_u64(node.n) {
-        let arg = copy_type(in src, in src_names, inout dst, inout dst_names, src.arg(ty, i));
+        let arg = copy_type_with(
+            in src,
+            in src_names,
+            inout dst,
+            inout dst_names,
+            src.arg(ty, i),
+            inout pool
+        );
         if arg == NONE32 {
+            return_vector[u32](inout pool, sink args);
             return NONE32;
         }
         args.push(arg);
     }
-    if node.kind == TyKind::Tuple {
-        return dst.tuple(in args);
+    let id = if node.kind == TyKind::Tuple {
+        dst.tuple(in args)
+    } else {
+        let name = dst_names.intern_from(in src_names, node.name);
+        dst.mk(TyKind::Named, node.mode, name, in args, 0, 0, 0)
+    };
+    return_vector[u32](inout pool, sink args);
+    id
+}
+
+test {
+    fn test_nested_substitution_keeps_arguments_and_effects_separate() -> bool {
+        let mut names = self::names::names_new();
+        let mut types = types_sized(inout names, 8, 4);
+        let parameter = names.intern(in "A".as_bytes());
+        let wrap = names.intern(in "Wrap".as_bytes());
+        let variable = types.named0(parameter);
+        let unit = types.unit;
+        let lit = types.literal(false, 5);
+        let input = types.named1(wrap, variable);
+        let other = types.named1(wrap, lit);
+        let tuple = types.tuple2(input, other);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(tuple);
+        args.push(input);
+        let mut passes = ChunkSeq::new[u8]();
+        passes.push(TyPass::Inout);
+        passes.push(TyPass::Sink);
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { label: 0, name: wrap, a: 0, n: 2 });
+        let row = types.mk_row(in effects, in args, 0);
+        let fun = types.mk_with(TyKind::Fn, TyMode::Copy, 0, in args, in passes, tuple, row, 0);
+        let mut vars = vars_new();
+        vars.set(parameter, unit);
+        let rewritten = substitute(inout types, fun, in vars);
+        let defaulted = default_type(inout types, rewritten);
+        let left = types.named1(wrap, unit);
+        let integer = default_type(inout types, lit);
+        let right = types.named1(wrap, integer);
+        let pair = types.tuple2(left, right);
+        let _ = args.try_set(0, pair);
+        let _ = args.try_set(1, left);
+        let new_row = types.mk_row(in effects, in args, 0);
+        let expected = types
+            .mk_with(TyKind::Fn, TyMode::Copy, 0, in args, in passes, pair, new_row, 0);
+        let mark = types.growth_mark();
+        let again = substitute(inout types, fun, in vars);
+        let mut dst_names = self::names::names_new();
+        let mut dst = types_sized(inout dst_names, 8, 4);
+        let copied = copy_type(in types, in names, inout dst, inout dst_names, pair);
+        let roundtrip = copy_type(in dst, in dst_names, inout types, inout names, copied);
+        expected == defaulted
+            && again == rewritten
+            && pair == roundtrip
+            && types.growth_mark() == mark
     }
-    let name = dst_names.intern_from(in src_names, node.name);
-    dst.mk(TyKind::Named, node.mode, name, in args, 0, 0, 0)
+
+    fn test_small_type_constructors_share_the_normal_intern_table() -> bool {
+        let mut names = self::names::names_new();
+        let mut types = types_sized(inout names, 8, 4);
+        let name = names.intern(in "Pair".as_bytes());
+        let left = types.unit;
+        let right = types.infer;
+        let mut args = ChunkSeq::new[u32]();
+        args.push(left);
+        let unary = types.named1(name, left);
+        let same = types.named(name, in args);
+        args.push(right);
+        let binary = types.named(name, in args);
+        let pair = types.tuple2(left, right);
+        let reversed = types.named2(name, right, left);
+        let mark = types.growth_mark();
+        unary == same
+            && unary != binary
+            && binary != reversed
+            && binary != pair
+            && types.named2(name, left, right) == binary
+            && types.tuple(in args) == pair
+            && types.named1(name, left) == unary
+            && types.growth_mark() == mark
+    }
 }

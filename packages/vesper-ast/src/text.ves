@@ -1,3 +1,4 @@
+use @vesper/check-data::util::{take_vector, return_vector};
 // Literal text: the values `vesper_syntax::parser` gives Float and String
 // tokens. A Float is `str::parse::<f64>` (correctly rounded, ties to even,
 // overflow to infinity), ignoring `_` separators and rounding with a small
@@ -55,7 +56,7 @@ pub fn push_string_literal(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
     r#out.push(QUOTE);
 }
 
-fn tb(in s: String, i: u64) -> u8 {
+fn tb(in s: Str, i: u64) -> u8 {
     match s.try_byte_at(i) {
         Option::Some(b) => b,
         Option::None => 0,
@@ -71,7 +72,7 @@ pub fn decode_string(in s: String, start: u64, end: u64, inout r#out: String) {
 
 pub fn try_decode_string(in s: String, start: u64, end: u64, inout r#out: String) -> bool {
     if tb(in s, start) == 114 {
-        let mut quote = wrapping_add(start, 1);
+        let mut quote = start +% 1;
         loop {
             if quote >= end {
                 return false;
@@ -79,10 +80,10 @@ pub fn try_decode_string(in s: String, start: u64, end: u64, inout r#out: String
             if tb(in s, quote) == 34 {
                 break;
             }
-            quote = wrapping_add(quote, 1);
+            quote = quote +% 1;
         }
-        let content = wrapping_add(quote, 1);
-        let stop = wrapping_sub(end, wrapping_sub(quote, start));
+        let content = quote +% 1;
+        let stop = end -% (quote -% start);
         if content <= stop && stop <= end {
             r#out.push_str(in s[content..stop]);
             return true;
@@ -93,7 +94,7 @@ pub fn try_decode_string(in s: String, start: u64, end: u64, inout r#out: String
     if triple_quote_at(in bytes, start) {
         decode_multiline(in s, in bytes, start, end, inout r#out)
     } else {
-        decode_cooked(in s, wrapping_add(start, 1), wrapping_sub(end, 1), false, inout r#out)
+        decode_cooked(in s, start +% 1, end -% 1, false, inout r#out)
     }
 }
 
@@ -168,7 +169,7 @@ fn decode_cooked(
             j = next;
             run = j;
         } else {
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
     }
 }
@@ -177,7 +178,7 @@ fn decode_cooked(
 
 // Little-endian 32-bit limbs, one per word, without high zero limbs.
 
-fn limb(in a: ChunkSeq[u64], i: u64) -> u64 {
+fn limb(in a: Slice[u64], i: u64) -> u64 {
     match a.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -187,17 +188,17 @@ fn limb(in a: ChunkSeq[u64], i: u64) -> u64 {
 fn trim(inout a: ChunkSeq[u64]) {
     loop {
         let n = a.len();
-        if n == 0 || limb(in a, wrapping_sub(n, 1)) != 0 {
+        if n == 0 || limb(in a.as_slice(), n -% 1) != 0 {
             return;
         }
-        a.truncate(wrapping_sub(n, 1));
+        a.truncate(n -% 1);
     }
 }
 
 fn mul_add_small(inout a: ChunkSeq[u64], m: u64, add: u64) {
     let mut carry = add;
     for i in 0..a.len() {
-        let v = wrapping_add(wrapping_mul(limb(in a, i), m), carry);
+        let v = (limb(in a.as_slice(), i) *% m) +% carry;
         a.try_set(i, v & 4294967295);
         carry = v >> 32;
     }
@@ -211,27 +212,27 @@ fn bitlen(in a: ChunkSeq[u64]) -> u64 {
     if n == 0 {
         return 0;
     }
-    let mut top = limb(in a, wrapping_sub(n, 1));
+    let mut top = limb(in a.as_slice(), n -% 1);
     let mut bits: u64 = 0;
     loop {
         if top == 0 {
             break;
         }
         top = top >> 1;
-        bits = wrapping_add(bits, 1);
+        bits = bits +% 1;
     }
-    wrapping_add(wrapping_mul(wrapping_sub(n, 1), 32), bits)
+    (((n -% 1) *% 32) +% bits)
 }
 
 fn bit(in a: ChunkSeq[u64], k: u64) -> bool {
-    ((limb(in a, k >> 5) >> (k & 31)) & 1) == 1
+    ((limb(in a.as_slice(), k >> 5) >> (k & 31)) & 1) == 1
 }
 
 // Whether any bit below `k` is set.
 fn any_below(in a: ChunkSeq[u64], k: u64) -> bool {
     let whole = k >> 5;
     for i in 0..whole {
-        if limb(in a, i) != 0 {
+        if limb(in a.as_slice(), i) != 0 {
             return true;
         }
     }
@@ -239,51 +240,61 @@ fn any_below(in a: ChunkSeq[u64], k: u64) -> bool {
     if part == 0 {
         return false;
     }
-    (limb(in a, whole) & wrapping_sub(wrapping_shl_u64(1, wrapping_u32(part)), 1)) != 0
+    (limb(in a.as_slice(), whole) & (wrapping_shl_u64(1, wrapping_u32(part)) -% 1)) != 0
 }
 
 // Bits `k..k + 64` of `a`.
 fn bits_at(in a: ChunkSeq[u64], k: u64) -> u64 {
     let i = k >> 5;
     let s = k & 31;
-    let w = limb(in a, i) | wrapping_shl_u64(limb(in a, wrapping_add(i, 1)), 32);
+    let w = limb(in a.as_slice(), i) | wrapping_shl_u64(limb(in a.as_slice(), i +% 1), 32);
     let lo = w >> s;
     if s == 0 {
         lo
     } else {
-        lo | wrapping_shl_u64(limb(in a, wrapping_add(i, 2)), wrapping_u32(wrapping_sub(64, s)))
+        lo | wrapping_shl_u64(limb(in a.as_slice(), i +% 2), wrapping_u32(64 -% s))
     }
 }
 
+const LIMB_BITS: u64 = 32;
+const LIMB_MASK: u64 = 4294967295;
+
 fn shl(inout a: ChunkSeq[u64], k: u64) {
-    if a.len() == 0 || k == 0 {
+    if a.is_empty() || k == 0 {
         return;
     }
     let words = k >> 5;
     let s = k & 31;
     let n = a.len();
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(wrapping_add(n, words), 1));
-    for i in 0..words {
-        r#out.push(0);
-    }
+
     let mut carry: u64 = 0;
     for i in 0..n {
-        let v = wrapping_shl_u64(limb(in a, i), wrapping_u32(s)) | carry;
-        r#out.push(v & 4294967295);
-        carry = v >> 32;
+        let v = wrapping_shl_u64(limb(in a.as_slice(), i), wrapping_u32(s)) | carry;
+        let _ = a.try_set(i, v & LIMB_MASK);
+        carry = v >> LIMB_BITS;
     }
-    r#out.push(carry);
-    a.clear();
-    for i in 0..r#out.len() {
-        a.push(limb(in r#out, i));
+    if carry != 0 {
+        a.push(carry);
     }
-    trim(inout a);
+    if words != 0 {
+        // Open space for the low zero limbs, then move high to low to avoid overlap.
+        let mut i = a.len();
+        a.resize(i +% words, 0);
+        while i > 0 {
+            i = i -% 1;
+            let v = limb(in a.as_slice(), i);
+            let _ = a.try_set(i +% words, v);
+        }
+        for j in 0..words {
+            let _ = a.try_set(j, 0);
+        }
+    }
 }
 
 fn shr1(inout a: ChunkSeq[u64]) {
     let n = a.len();
     for i in 0..n {
-        let v = (limb(in a, i) >> 1) | ((limb(in a, wrapping_add(i, 1)) & 1) << 31);
+        let v = (limb(in a.as_slice(), i) >> 1) | ((limb(in a.as_slice(), i +% 1) & 1) << 31);
         a.try_set(i, v);
     }
     trim(inout a);
@@ -299,9 +310,9 @@ fn cmp(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> i64 {
         if i == 0 {
             return 0;
         }
-        i = wrapping_sub(i, 1);
-        let x = limb(in a, i);
-        let y = limb(in b, i);
+        i = i -% 1;
+        let x = limb(in a.as_slice(), i);
+        let y = limb(in b.as_slice(), i);
         if x != y {
             return if x < y { -1 } else { 1 };
         }
@@ -313,25 +324,17 @@ fn cmp(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> i64 {
 fn sub(inout a: ChunkSeq[u64], in b: ChunkSeq[u64]) {
     let mut borrow: u64 = 0;
     for i in 0..a.len() {
-        let x = limb(in a, i);
-        let y = wrapping_add(limb(in b, i), borrow);
+        let x = limb(in a.as_slice(), i);
+        let y = limb(in b.as_slice(), i) +% borrow;
         if x >= y {
-            a.try_set(i, wrapping_sub(x, y));
+            a.try_set(i, x -% y);
             borrow = 0;
         } else {
-            a.try_set(i, wrapping_sub(wrapping_add(x, 4294967296), y));
+            a.try_set(i, (x +% 4294967296) -% y);
             borrow = 1;
         }
     }
     trim(inout a);
-}
-
-fn copy_of(in a: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let mut r#out = ChunkSeq::with_capacity[u64](a.len());
-    for i in 0..a.len() {
-        r#out.push(limb(in a, i));
-    }
-    r#out
 }
 
 // ---------------------------------------------------------------- floats
@@ -362,21 +365,21 @@ fn round_bits(in m: ChunkSeq[u64], x: i64, sticky: bool, binary32: bool) -> u64 
     let fraction_shift = wrapping_u32(wrapping_u64(fraction));
     let implicit_bit = wrapping_shl_u64(1, fraction_shift);
     let carry_bit = wrapping_shl_u64(implicit_bit, 1);
-    let guard_mask = wrapping_sub(wrapping_shl_u64(carry_bit, 1), 1);
+    let guard_mask = wrapping_shl_u64(carry_bit, 1) -% 1;
     let len = bitlen(in m);
     if len == 0 {
         return 0;
     }
-    let lead = wrapping_add(wrapping_sub(wrapping_i64(len), 1), x);
+    let lead = (wrapping_i64(len) -% 1) +% x;
     if lead > bias {
         return inf_bits(binary32);
     }
-    let mut low = wrapping_sub(lead, fraction);
-    let subnormal_lsb = wrapping_sub(1, wrapping_add(bias, fraction));
+    let mut low = lead -% fraction;
+    let subnormal_lsb = 1 -% (bias +% fraction);
     if low < subnormal_lsb {
         low = subnormal_lsb;
     }
-    let shift = wrapping_sub(low, x);
+    let shift = low -% x;
     let mut kept: u64 = 0;
     if shift <= 0 {
         kept = wrapping_shl_u64(
@@ -386,30 +389,30 @@ fn round_bits(in m: ChunkSeq[u64], x: i64, sticky: bool, binary32: bool) -> u64 
     } else {
         let sh = wrapping_u64(shift);
         kept = bits_at(in m, sh) & guard_mask;
-        let half = bit(in m, wrapping_sub(sh, 1));
-        let rest = sticky || any_below(in m, wrapping_sub(sh, 1));
+        let half = bit(in m, sh -% 1);
+        let rest = sticky || any_below(in m, sh -% 1);
         if half && (rest || (kept & 1) == 1) {
-            kept = wrapping_add(kept, 1);
+            kept = kept +% 1;
         }
         if kept == carry_bit {
             kept = implicit_bit;
-            low = wrapping_add(low, 1);
+            low = low +% 1;
         }
     }
-    let exponent = wrapping_add(low, fraction);
+    let exponent = low +% fraction;
     if exponent > bias {
         return inf_bits(binary32);
     }
     if kept < implicit_bit {
         return kept;
     }
-    let biased = wrapping_u64(wrapping_add(exponent, bias));
-    wrapping_shl_u64(biased, fraction_shift) | (kept & wrapping_sub(implicit_bit, 1))
+    let biased = wrapping_u64(exponent +% bias);
+    wrapping_shl_u64(biased, fraction_shift) | (kept & (implicit_bit -% 1))
 }
 
 const DIGIT_SEPARATOR: u8 = 95;
 
-fn number_byte(in src: ChunkSeq[u8], i: u64) -> u8 {
+fn number_byte(in src: Slice[u8], i: u64) -> u8 {
     match src.try_get(i) {
         Option::Some(c) => c,
         Option::None => 0,
@@ -418,7 +421,7 @@ fn number_byte(in src: ChunkSeq[u8], i: u64) -> u8 {
 
 fn digit(c: u8) -> u64 {
     if c >= 48 && c <= 57 {
-        widen_u64(wrapping_sub(c, 48))
+        widen_u64(c -% 48)
     } else {
         10
     }
@@ -426,27 +429,49 @@ fn digit(c: u8) -> u64 {
 
 // Track nonzero discarded digits for rounding and the scale of the retained prefix.
 fn discard_digit(sticky: bool, exponent: i64, digit: u64, fractional: bool) -> (bool, i64) {
-    let scale = if fractional {
-        exponent
-    } else {
-        wrapping_add(exponent, 1)
-    };
+    let scale = if fractional { exponent } else { exponent +% 1 };
     (sticky || digit != 0, scale)
 }
 
 // The f64 bit pattern of a decimal source float.
 pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
-    parse_float_bits(in src, start, end, false)
+    let mut scratch = ChunkSeq::new[ChunkSeq[u64]]();
+    float_literal(in src, start, end, false, inout scratch)
 }
 
 // Store the exact binary32 result in the AST's binary64 literal lane.
 pub fn parse_f32(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
-    let bits = wrapping_u32(parse_float_bits(in src, start, end, true));
-    to_bits_f64(widen_f64(from_bits_f32(bits)))
+    let mut scratch = ChunkSeq::new[ChunkSeq[u64]]();
+    float_literal(in src, start, end, true, inout scratch)
 }
 
-fn parse_float_bits(in src: ChunkSeq[u8], start: u64, end: u64, binary32: bool) -> u64 {
-    let mut d = ChunkSeq::new[u64]();
+pub fn float_literal(
+    in src: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    binary32: bool,
+    inout scratch: ChunkSeq[ChunkSeq[u64]]
+) -> u64 {
+    let mut digits = take_vector[u64](inout scratch);
+    let mut divisor = take_vector[u64](inout scratch);
+    let bits = parse_float_bits(in src, start, end, binary32, inout digits, inout divisor);
+    return_vector[u64](inout scratch, sink divisor);
+    return_vector[u64](inout scratch, sink digits);
+    if binary32 {
+        to_bits_f64(widen_f64(from_bits_f32(wrapping_u32(bits))))
+    } else {
+        bits
+    }
+}
+
+fn parse_float_bits(
+    in src: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    binary32: bool,
+    inout d: ChunkSeq[u64],
+    inout q: ChunkSeq[u64]
+) -> u64 {
     let mut nd: i64 = 0;
     let mut exp: i64 = 0;
     let mut dropped_nonzero = false;
@@ -456,14 +481,14 @@ fn parse_float_bits(in src: ChunkSeq[u8], start: u64, end: u64, binary32: bool) 
         if i >= end {
             break;
         }
-        let c = number_byte(in src, i);
+        let c = number_byte(in src.as_slice(), i);
         if c == DIGIT_SEPARATOR {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         if c == 46 {
             frac = true;
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         let v = digit(c);
@@ -473,41 +498,41 @@ fn parse_float_bits(in src: ChunkSeq[u8], start: u64, end: u64, binary32: bool) 
         if nd == 0 && v == 0 {
             // A leading zero.
             if frac {
-                exp = wrapping_sub(exp, 1);
+                exp = exp -% 1;
             }
         } else if nd < 800 {
             mul_add_small(inout d, 10, v);
-            if d.len() == 0 && v != 0 {
+            if d.is_empty() && v != 0 {
                 d.push(v);
             }
-            nd = wrapping_add(nd, 1);
+            nd = nd +% 1;
             if frac {
-                exp = wrapping_sub(exp, 1);
+                exp = exp -% 1;
             }
         } else {
             let (sticky, scale) = discard_digit(dropped_nonzero, exp, v, frac);
             dropped_nonzero = sticky;
             exp = scale;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     // The exponent part.
     if i < end {
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         let mut neg = false;
-        let c = number_byte(in src, i);
+        let c = number_byte(in src.as_slice(), i);
         if c == 43 || c == 45 {
             neg = c == 45;
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         let mut e: i64 = 0;
         loop {
             if i >= end {
                 break;
             }
-            let c = number_byte(in src, i);
+            let c = number_byte(in src.as_slice(), i);
             if c == DIGIT_SEPARATOR {
-                i = wrapping_add(i, 1);
+                i = i +% 1;
                 continue;
             }
             let v = digit(c);
@@ -515,25 +540,21 @@ fn parse_float_bits(in src: ChunkSeq[u8], start: u64, end: u64, binary32: bool) 
                 break;
             }
             if e < 100000000 {
-                e = wrapping_add(wrapping_mul(e, 10), wrapping_i64(v));
+                e = (e *% 10) +% wrapping_i64(v);
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
-        exp = if neg {
-            wrapping_sub(exp, e)
-        } else {
-            wrapping_add(exp, e)
-        };
+        exp = if neg { exp -% e } else { exp +% e };
     }
     if nd == 0 {
         return 0;
     }
     if dropped_nonzero {
         mul_add_small(inout d, 10, 1);
-        nd = wrapping_add(nd, 1);
-        exp = wrapping_sub(exp, 1);
+        nd = nd +% 1;
+        exp = exp -% 1;
     }
-    let top = wrapping_add(nd, exp);
+    let top = nd +% exp;
     if top > 310 {
         return inf_bits(binary32);
     }
@@ -546,38 +567,38 @@ fn parse_float_bits(in src: ChunkSeq[u8], start: u64, end: u64, binary32: bool) 
         }
         return round_bits(in d, 0, false, binary32);
     }
-    let mut q = ChunkSeq::new[u64]();
+
     q.push(1);
     for k in 0..wrapping_u64(wrapping_neg_i64(exp)) {
         mul_add_small(inout q, 10, 0);
     }
-    let k = wrapping_sub(wrapping_add(55, wrapping_i64(bitlen(in q))), wrapping_i64(bitlen(in d)));
+    let k = (55 +% wrapping_i64(bitlen(in q))) -% wrapping_i64(bitlen(in d));
     if k >= 0 {
         shl(inout d, wrapping_u64(k));
     } else {
         shl(inout q, wrapping_u64(wrapping_neg_i64(k)));
     }
     // Restoring division: quotient bits 56 down to 0.
-    let mut s = copy_of(in q);
-    shl(inout s, 56);
+
+    shl(inout q, 56);
     let mut quotient: u64 = 0;
     let mut b: u64 = 57;
     loop {
         if b == 0 {
             break;
         }
-        b = wrapping_sub(b, 1);
-        if cmp(in d, in s) >= 0 {
-            sub(inout d, in s);
+        b = b -% 1;
+        if cmp(in d, in q) >= 0 {
+            sub(inout d, in q);
             quotient = quotient | wrapping_shl_u64(1, wrapping_u32(b));
         }
-        shr1(inout s);
+        shr1(inout q);
     }
-    let mut m = ChunkSeq::new[u64]();
-    m.push(quotient & 4294967295);
-    m.push(quotient >> 32);
-    trim(inout m);
-    round_bits(in m, wrapping_neg_i64(k), d.len() != 0, binary32)
+    q.clear();
+    q.push(quotient & LIMB_MASK);
+    q.push(quotient >> LIMB_BITS);
+    trim(inout q);
+    round_bits(in q, wrapping_neg_i64(k), !d.is_empty(), binary32)
 }
 
 test {
@@ -620,12 +641,12 @@ test {
             return false;
         }
         sub(inout a, in one);
-        if a.len() != 1 || limb(in a, 0) != 0xffffffff || cmp(in one, in a) != -1 {
+        if a.len() != 1 || limb(in a.as_slice(), 0) != 0xffffffff || cmp(in one, in a) != -1 {
             return false;
         }
         shl(inout a, 33);
         shr1(inout a);
-        a.len() == 2 && limb(in a, 0) == 0 && limb(in a, 1) == 0xffffffff
+        a.len() == 2 && limb(in a.as_slice(), 0) == 0 && limb(in a.as_slice(), 1) == 0xffffffff
     }
 
     // @case empty(in "\"\"", in "")

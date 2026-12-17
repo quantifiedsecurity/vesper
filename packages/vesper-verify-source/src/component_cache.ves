@@ -49,6 +49,8 @@ pub struct Group {
 }
 
 pub struct Batch {
+    projection: ChunkSeq[u8],
+    exports: ChunkSeq[self::boolean_contract::Export],
     induction_query: bool,
     items: ChunkSeq[Item],
     mapping: ChunkSeq[u64],
@@ -62,6 +64,8 @@ pub struct Batch {
 
 pub fn empty() -> Batch {
     Batch {
+        projection: ChunkSeq::new[u8](),
+        exports: ChunkSeq::new[self::boolean_contract::Export](),
         induction_query: false,
         items: ChunkSeq::new[Item](),
         mapping: ChunkSeq::new[u64](),
@@ -79,9 +83,9 @@ fn kind(in t: Tokens, i: u64) -> u8 {
 }
 
 fn next(in t: Tokens, at: u64) -> u64 {
-    let mut i = wrapping_add(at, 1);
+    let mut i = at +% 1;
     while trivia_kind(kind(in t, i)) {
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     i
 }
@@ -90,7 +94,7 @@ fn items(in src: Slice[u8], in t: Tokens) -> Option[ChunkSeq[Item]] {
     let mut result = ChunkSeq::new[Item]();
     let mut i = 0u64;
     while trivia_kind(kind(in t, i)) {
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     while kind(in t, i) != k_eof() {
         if result.len() >= MAX_ITEMS {
@@ -114,7 +118,7 @@ fn items(in src: Slice[u8], in t: Tokens) -> Option[ChunkSeq[Item]] {
                 checked: false,
                 start: w32(in t.start, first),
                 end: token_end(in t, i),
-                first: first,
+                first,
                 after: next(in t, i)
             });
         } else {
@@ -176,21 +180,21 @@ fn items(in src: Slice[u8], in t: Tokens) -> Option[ChunkSeq[Item]] {
                     return Option::None;
                 }
                 if k == k_l_brace() {
-                    depth = wrapping_add(depth, 1);
+                    depth = depth +% 1;
                 }
                 if k == k_r_brace() {
-                    depth = wrapping_sub(depth, 1);
+                    depth = depth -% 1;
                 }
             }
             result.push(Item {
-                name: name,
-                name_start: name_start,
-                name_end: name_end,
+                name,
+                name_start,
+                name_end,
                 kind: category,
                 checked: category == EXEC && !unannotated(in t, in src, first, next(in t, i)),
                 start: w32(in t.start, first),
                 end: token_end(in t, i),
-                first: first,
+                first,
                 after: next(in t, i)
             });
         }
@@ -199,7 +203,7 @@ fn items(in src: Slice[u8], in t: Tokens) -> Option[ChunkSeq[Item]] {
     Option::Some(result)
 }
 
-fn dependencies(in t: Tokens, in items: ChunkSeq[Item]) -> Graph {
+fn dependencies(in t: Tokens, in items: Slice[Item]) -> Graph {
     let mut graph = graph_builder(wrapping_u32(items.len()));
     for i in 0..items.len() {
         match items.try_get(i) {
@@ -236,20 +240,24 @@ fn reachable(in graph: Graph, in components: Scc, c: u32) -> ChunkSeq[bool] {
     let mut marked = ChunkSeq::new[bool]();
     marked.resize(graph.node_count(), false);
     let mut pending = ChunkSeq::new[u32]();
+    pending.resize(graph.node_count(), 0);
+    let mut tail = 0u64;
     for j in 0..components.size(c) {
         let v = components.member(c, j);
         let ok = marked.try_set(widen_u64(v), true);
-        pending.push(v);
+        let _ = pending.try_set(tail, v);
+        tail = tail +% 1;
     }
     let mut head = 0u64;
-    while head < pending.len() {
+    while head < tail {
         let v = pending.try_get(head).unwrap_or(0);
-        head = wrapping_add(head, 1);
+        head = head +% 1;
         for j in 0..graph.succ_len(v) {
             let dest = graph.succ_at(v, j);
             if marked.try_get(widen_u64(dest)) == Option::Some(false) {
                 let ok = marked.try_set(widen_u64(dest), true);
-                pending.push(dest);
+                let _ = pending.try_set(tail, dest);
+                tail = tail +% 1;
             }
         }
     }
@@ -266,14 +274,14 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
         max_tokens(),
         max_diagnostics()
     );
-    if t.rejected || t.limited || diag.code.len() != 0 {
+    if t.rejected || t.limited || !diag.code.is_empty() {
         return batch;
     }
     batch.items = match items(in src, in t) {
         Option::Some(v) => v,
         Option::None => return batch,
     };
-    if batch.items.len() == 0 || wrapping_mul(t.kind.len(), batch.items.len()) > MAX_REFERENCES {
+    if batch.items.is_empty() || (t.kind.len() *% batch.items.len()) > MAX_REFERENCES {
         return empty();
     }
     let mut hashes = ChunkSeq::new[Digest]();
@@ -281,7 +289,7 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
         hashes.push(blake3(in src[item.start..item.end]));
     }
     let mut projected_bytes = 0u64;
-    let graph = dependencies(in t, in batch.items);
+    let graph = dependencies(in t, in batch.items.as_slice());
     let components = scc(in graph);
     batch.mapping.resize(batch.items.len(), NO_GROUP);
     for id in 0..components.count() {
@@ -303,7 +311,7 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
             continue;
         }
         let marked = reachable(in graph, in components, c);
-        let mut body = ChunkSeq::new[u8]();
+        batch.projection.clear();
         let mut logic = ChunkSeq::new[u8]();
         let mut trust = ChunkSeq::new[u8]();
         let mut deps = ChunkSeq::new[u64]();
@@ -321,15 +329,12 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
                         let ok = batch.mapping.try_set(j, batch.groups.len());
                     }
                     if v.kind == EXEC {
-                        projected_bytes = wrapping_add(
-                            projected_bytes,
-                            wrapping_add(1, wrapping_sub(v.end, v.start))
-                        );
+                        projected_bytes = projected_bytes +% (1 +% (v.end -% v.start));
                         if projected_bytes > max_source_bytes() {
                             return empty();
                         }
                         deps.push(j);
-                        digest_bytes(digest, inout body);
+                        digest_bytes(digest, inout batch.projection);
                     } else if v.kind == TRUST {
                         digest_bytes(digest, inout trust);
                     } else {
@@ -339,13 +344,13 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
                 Option::None => {},
             }
         }
-        let source = blake3(in body.as_slice());
+        let source = blake3(in batch.projection.as_slice());
         let defs = blake3(in logic.as_slice());
         let axioms = blake3(in trust.as_slice());
         let hint = component_hint(source, defs, axioms, budget);
         batch.groups.push(Group {
-            hint: hint,
-            source: source,
+            hint,
+            source,
             logic: defs,
             trust: axioms,
             dependencies: deps,
@@ -374,11 +379,11 @@ pub fn named_group(in batch: Batch, in source: Slice[u8], in name: Slice[u8]) ->
     Option::None
 }
 
-pub fn load(inout batch: Batch, i: u64, sink input: ChunkSeq[u8]) {
-    if input.len() > wrapping_sub(MAX_RECEIPT_BYTES, batch.input_bytes) {
+pub fn load(inout batch.{input_bytes, groups}: Batch, i: u64, sink input: ChunkSeq[u8]) {
+    if input.len() > (MAX_RECEIPT_BYTES -% batch.input_bytes) {
         return;
     }
-    batch.input_bytes = wrapping_add(batch.input_bytes, input.len());
+    batch.input_bytes = batch.input_bytes +% input.len();
     match batch.groups.try_get_mut(i) {
         Option::Some(group) => {
             group.tape = begin_component(group.source, group.logic, group.trust, sink input);
@@ -390,14 +395,14 @@ pub fn load(inout batch: Batch, i: u64, sink input: ChunkSeq[u8]) {
 // Lower the same checked executable slices at stable local offsets. The
 // whole module was resolved and lowered by the normal verifier before this
 // point. Each proof still uses its actual whole-module VC and original spans.
-pub fn bind(inout batch: Batch, in erased: ChunkSeq[u8]) {
+pub fn bind(inout batch.{projection, groups, items}: Batch, in erased: ChunkSeq[u8]) {
     for i in 0..batch.groups.len() {
         match batch.groups.try_get_mut(i) {
             Option::Some(group) => {
                 if !group.tape.enabled {
                     continue;
                 }
-                let mut projected = ChunkSeq::new[u8]();
+                batch.projection.clear();
                 for j in group.dependencies {
                     match batch.items.try_get(j) {
                         Option::Some(v) => {
@@ -405,25 +410,25 @@ pub fn bind(inout batch: Batch, in erased: ChunkSeq[u8]) {
                                 return;
                             }
                             let bytes = erased.as_slice();
-                            projected.extend(in bytes[v.start..v.end]);
-                            projected.push(NEWLINE);
+                            batch.projection.extend(in bytes[v.start..v.end]);
+                            batch.projection.push(NEWLINE);
                         },
                         Option::None => return,
                     }
                 }
-                match String::from_utf8(in projected.as_slice()) {
+                match String::from_utf8(in batch.projection.as_slice()) {
                     Option::Some(source) => {
                         let mut code = 0u64;
                         match lowered_for_verification(in source.as_str(), inout code) {
                             Option::Some(l) => {
-                                let mut ir = ChunkSeq::new[u8]();
+                                batch.projection.clear();
                                 dump_program(
                                     in l.program,
                                     in l.ctx.types,
                                     in l.ctx.names,
-                                    inout ir
+                                    inout batch.projection
                                 );
-                                bind_program(inout group.tape, in ir.as_slice());
+                                bind_program(inout group.tape, in batch.projection.as_slice());
                                 group.ready = true;
                             },
                             Option::None => {},
@@ -437,7 +442,12 @@ pub fn bind(inout batch: Batch, in erased: ChunkSeq[u8]) {
     }
 }
 
-pub fn exchange(inout batch: Batch, start: u64, entering: bool, inout tape: Receipts) {
+pub fn exchange(
+    inout batch.{available_output, groups, items, mapping}: Batch,
+    start: u64,
+    entering: bool,
+    inout tape: Receipts
+) {
     for j in 0..batch.items.len() {
         match batch.items.try_get(j) {
             Option::Some(v) => {
@@ -449,18 +459,10 @@ pub fn exchange(inout batch: Batch, start: u64, entering: bool, inout tape: Rece
                     Option::Some(group) => {
                         if group.ready {
                             if entering {
-                                group
-                                    .tape
-                                    .output_limit = wrapping_add(
-                                        group.tape.output.len(),
-                                        batch.available_output
-                                    );
+                                group.tape.output_limit = group.tape.output.len()
+                                    +% batch.available_output;
                             } else {
-                                batch
-                                    .available_output = wrapping_sub(
-                                        tape.output_limit,
-                                        tape.output.len()
-                                    );
+                                batch.available_output = tape.output_limit -% tape.output.len();
                             }
                             swap(inout group.tape, inout tape);
                         }

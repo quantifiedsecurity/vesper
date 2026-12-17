@@ -25,7 +25,7 @@ use @vesper/driver::{
 };
 use @vesper-std/env::{var_bytes, os, os_linux, os_macos, os_name, os_windows};
 use @vesper-std/process::{
-    ProcCommand, command_path, arg_bytes as proc_arg, spawn, wait, release, success, stdio,
+    ProcCommand, command_path, arg_bytes as proc_arg, spawn, release, success, stdio,
     stdout_stream as process_stdout, stderr_stream as process_stderr, null as process_null
 };
 use @vesper-std/fs::{
@@ -70,7 +70,8 @@ fn commands(
     Ffi[HybridDriver],
     Ffi[HybridCommands],
     Ffi[CodegenProgress],
-    Ffi[EbpfSys]
+    Ffi[EbpfSys],
+    Ffi[RunHost]
 ] {
     let code = run_command(in args);
     if code != delegate() {
@@ -90,7 +91,8 @@ pub fn main_code()
         Ffi[HybridDriver],
         Ffi[HybridCommands],
         Ffi[CodegenProgress],
-        Ffi[EbpfSys]
+        Ffi[EbpfSys],
+        Ffi[RunHost]
     ] {
     match open_compile() {
         Opened::OpenedCommand(args) => commands(in args),
@@ -98,7 +100,7 @@ pub fn main_code()
         Opened::OpenedSession(s0, o) => {
             let mut s = s0;
             let code = drive(inout s, in o);
-            dh_close(inout s);
+            dh_close(in s);
             code
         },
     }
@@ -125,7 +127,7 @@ fn drive(
         FrontEnd::FrontLib(package) => {
             let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
             lib_job_checks(in o, inout err);
-            if err.len() != 0 {
+            if !err.is_empty() {
                 return error(in err.as_slice());
             }
             if package && lib_build_vesper(in o) {
@@ -165,7 +167,7 @@ fn ends_with(in text: Slice[u8], in suffix: Slice[u8]) -> bool {
     if text.len() < suffix.len() {
         return false;
     }
-    starts_with(in text[wrapping_sub(text.len(), suffix.len())..text.len()], in suffix)
+    starts_with(in text[(text.len() -% suffix.len())..text.len()], in suffix)
 }
 
 // Whether a path under `src/` names a source file other than the root
@@ -257,7 +259,7 @@ fn lib_build_vesper(
     } else {
         lib_default_name(in input.as_slice(), os() == os_windows())
     };
-    if library.len() == 0 {
+    if library.is_empty() {
         return false;
     }
     let output = value(in o, slot_output());
@@ -419,7 +421,7 @@ fn build(
             return link_failed(in linker.as_slice(), failed);
         }
     }
-    let r = remove(inout s, in object.as_slice());
+    let r = remove(in s, in object.as_slice());
     if r != 0 {
         return r;
     }
@@ -453,7 +455,7 @@ fn supports_linker(in flag: Str) -> bool eff [Ffi[StdProcess]] {
         Result::Ok(child) => child,
         Result::Err(_) => return false,
     };
-    let status = wait(inout child);
+    let status = child.wait();
     release(sink child);
     match status {
         Result::Ok(code) => success(code),
@@ -512,7 +514,7 @@ fn link_object(
         Result::Ok(ch) => ch,
         Result::Err(e) => return error_word(e),
     };
-    let waited = wait(inout ch);
+    let waited = ch.wait();
     release(sink ch);
     match waited {
         Result::Ok(st) => {
@@ -589,10 +591,7 @@ fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 // diagnostic.
 const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
 
-fn wasm_build(
-    inout s: HostSession,
-    in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let r = step(inout s, step_wasm_input());
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -642,7 +641,7 @@ fn wasm_build(
         !o.optimize
     );
     if wrapped != 0 {
-        if diagnostic.len() != 0 {
+        if !diagnostic.is_empty() {
             let message = fmt{
                 new;
                 write_str(in "wasm32-wasip2: encoding: "),
@@ -689,12 +688,12 @@ fn wasm_build(
     };
     if failed != 0 {
         // A host with no staging prefix names the output itself.
-        let failed_path = if staged || temporary.len() == 0 {
+        let failed_path = if staged || temporary.is_empty() {
             path
         } else {
             temporary
         };
-        let detail = io_error_text(wrapping_sub(failed, 2));
+        let detail = io_error_text(failed -% 2);
         let message = fmt{
             new;
             write_bytes(in failed_path.as_slice()),
@@ -716,25 +715,17 @@ fn wasm_build(
 // `pack_text`'s packing at word `at` of `words`: its bytes, and the word
 // after it.
 pub fn unpack(in words: ChunkSeq[u64], at: u64, inout r#out: ChunkSeq[u8]) -> u64 {
-    let len = match words.try_get(at) {
-        Option::Some(n) => n,
-        Option::None => 0,
-    };
-    let n = wrapping_add(len, 7) / 8;
+    let len = words.try_get(at).unwrap_or(0);
+    let n = (len +% 7) / 8;
     for i in 0..n {
-        let w = match words.try_get(wrapping_add(wrapping_add(at, 1), i)) {
-            Option::Some(w) => w,
-            Option::None => 0,
-        };
+        let w = words.try_get(at +% 1 +% i).unwrap_or(0);
         for k in 0..8 {
-            if wrapping_add(wrapping_mul(i, 8), k) < len {
-                r#out.push(wrapping_u8(
-                    wrapping_shr_u64(w, wrapping_u32(wrapping_mul(k, 8))) & 255
-                ));
+            if (i *% 8 +% k) < len {
+                r#out.push(wrapping_u8(wrapping_shr_u64(w, wrapping_u32(k *% 8)) & 255));
             }
         }
     }
-    wrapping_add(wrapping_add(at, 1), n)
+    (at +% 1 +% n)
 }
 
 // The source diagnostic count and length-prefixed code and message
@@ -757,14 +748,14 @@ fn ebpf_build(
     }
     let input = text(in s);
     if r == EBPF_SOURCE_DIAGNOSTICS {
-        let source = value(in o, slot_input());
-        return ebpf_source_error(in source.as_slice(), in input.as_slice());
+        let mut path = value(in o, slot_input());
+        return ebpf_source_error(inout path, in input.as_slice());
     }
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let status = ebpf_backend_build(in input.as_slice(), inout object, inout tail);
     if status != 0 {
-        if tail.len() != 0 {
+        if !tail.is_empty() {
             if ebpf_object_diagnostic(status) {
                 return error(in tail.as_slice());
             }
@@ -801,24 +792,26 @@ fn ebpf_build(
     0
 }
 
-fn ebpf_source_error(in path: Slice[u8], in fields: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+fn ebpf_source_error(
+    inout message: ChunkSeq[u8],
+    in fields: Slice[u8]
+) -> i64 eff [Ffi[HybridDriver]] {
     let count = word_at(in fields, 0);
     let mut at = EBPF_WORD_BYTES;
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in "source has ".as_bytes());
+    message.extend(in ": source has ".as_bytes());
     write_u64(inout message, count);
     message.extend(in " diagnostic(s)".as_bytes());
     for _ in 0..count {
-        let code_start = wrapping_add(at, EBPF_WORD_BYTES);
-        let code_end = wrapping_add(code_start, word_at(in fields, at));
-        let message_start = wrapping_add(code_end, EBPF_WORD_BYTES);
-        at = wrapping_add(message_start, word_at(in fields, code_end));
+        let code_start = at +% EBPF_WORD_BYTES;
+        let code_end = code_start +% word_at(in fields, at);
+        let message_start = code_end +% EBPF_WORD_BYTES;
+        at = message_start +% word_at(in fields, code_end);
         message.extend(in "\n  [".as_bytes());
         message.extend(in fields[code_start..code_end]);
         message.extend(in "] ".as_bytes());
         message.extend(in fields[message_start..at]);
     }
-    ebpf_path_error(in path, in message.as_slice())
+    error(in message.as_slice())
 }
 
 fn ebpf_path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
@@ -840,7 +833,7 @@ fn is_windows_target(in o: Options) -> bool {
 }
 
 // Remove the object file: 0, or the exit code of the error.
-fn remove(inout s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn remove(in s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let path = match String::from_utf8(in object) {
         Option::Some(p) => p,
         Option::None => String::new(),
@@ -855,7 +848,7 @@ fn remove(inout s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs], Ff
     if failed == 0 {
         return 0;
     }
-    let m = io_error_text(wrapping_sub(failed, 2));
+    let m = io_error_text(failed -% 2);
     error(in m.as_slice())
 }
 
@@ -874,7 +867,7 @@ fn run(
     let world = world_of(text(in s));
     let name = value(in o, slot_entry());
     let message = run_entry_error(in world, in name.as_slice());
-    if message.len() != 0 {
+    if !message.is_empty() {
         return error(in message.as_bytes());
     }
     pass(inout s, step_run())

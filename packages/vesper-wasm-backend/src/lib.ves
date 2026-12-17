@@ -63,7 +63,7 @@ const DEFINE_PERM_FLOOR_BYTES: u64 = 268435456;
 
 // The bytes the define heap reserves for `insts` planned instances.
 fn define_perm_bytes(insts: u64) -> u64 {
-    let sized = wrapping_mul(insts, DEFINE_PERM_BYTES_PER_INST);
+    let sized = insts *% DEFINE_PERM_BYTES_PER_INST;
     if sized < DEFINE_PERM_FLOOR_BYTES {
         DEFINE_PERM_FLOOR_BYTES
     } else {
@@ -75,6 +75,15 @@ fn define_perm_bytes(insts: u64) -> u64 {
 const MAX_MEMORY_PAGES: u64 = 65536;
 // The most pages a wide (64-bit) heap may ask for: 16 GiB.
 const WIDE_MAX_PAGES: u64 = 262144;
+// Only the internal standalone executable builder may request 32 GiB.
+pub const EXE_BUILDER_PAGES: u64 = 524288;
+
+fn heap_supported(pages: u64, builder_heap: bool, threads: u64, plugin: bool) -> bool {
+    if builder_heap {
+        return pages == EXE_BUILDER_PAGES && threads == 0 && !plugin;
+    }
+    pages != 0 && pages <= WIDE_MAX_PAGES
+}
 
 // `wasm_backend::compile` up to the core module: the core bytes and the
 // WIT text, or the error. Component encoding stays in Rust.
@@ -92,8 +101,14 @@ fn compile(
     if wasip3 {
         facts.stack_switching = true;
     }
-    let mut no_syms = ChunkSeq::new[u8]();
-    compile_with_facts_core(sink ctx, sink program, sink facts, false, inout no_syms, inout refusal)
+    let (core, wit, functions, handlers, _) = compile_with_facts_core(
+        sink ctx,
+        sink program,
+        sink facts,
+        false,
+        inout refusal
+    );
+    (core, wit, functions, handlers)
 }
 
 fn compile_diag(
@@ -145,10 +160,18 @@ fn compile_with_facts_core(
     sink program: Program,
     sink facts: Facts,
     want_syms: bool,
-    inout syms_out: ChunkSeq[u8],
     inout refusal: ChunkSeq[u8]
-) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
-    if facts.max_pages == 0 || facts.max_pages > WIDE_MAX_PAGES {
+) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64], ChunkSeq[u8]) eff [Fail[WErr]] {
+    if !heap_supported(facts.max_pages, facts.builder_heap, facts.threads, facts.plugin) {
+        if facts.builder_heap {
+            refusal.extend(
+                in "the executable builder requires a single-threaded non-plugin heap of "
+                    .as_bytes()
+            );
+            push_decimal(inout refusal, EXE_BUILDER_PAGES);
+            refusal.extend(in " pages".as_bytes());
+            Fail::raise(werr(K_LIMIT, 0, E_MAX_PAGES));
+        }
         let limit_pages = if facts.max_pages == 0 {
             MAX_MEMORY_PAGES
         } else {
@@ -191,7 +214,7 @@ fn compile_with_facts_core(
         let mut d_perm_buf = ChunkSeq::new[u8]();
         d_perm_buf.reserve(perm_bytes);
         let d_perm_end = stage2_heap_mark();
-        let mut d_perm = wrapping_sub(d_perm_end, perm_bytes);
+        let mut d_perm = d_perm_end -% perm_bytes;
         let mut d_mark = d_perm_end;
         for i in 0..lowerer.plan.insts.len() {
             let n_mask = lowerer.ctx.names.mask_val();
@@ -245,11 +268,13 @@ fn compile_with_facts_core(
     lowerer.define_finish();
     let functions = lowerer.builder.function_count();
     let handlers = handler_report(in lowerer);
+    // Section assembly clears its buffer for reuse as the optional symbol table.
+    let mut syms_out = ChunkSeq::new[u8]();
+    let core = lowerer.builder.finish(max_pages, inout syms_out);
     if want_syms {
         append_fn_syms(in lowerer, inout syms_out);
     }
-    let core = lowerer.builder.finish(max_pages);
-    (core, wit, functions, handlers)
+    (core, wit, functions, handlers, syms_out)
 }
 
 pub fn compile_with_facts(
@@ -257,16 +282,13 @@ pub fn compile_with_facts(
     sink program: Program,
     sink facts: Facts
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
-    let mut dummy_syms = ChunkSeq::new[u8]();
-    let mut refusal = ChunkSeq::new[u8]();
-    compile_with_facts_core(
+    let (core, wit, functions, handlers, _) = compile_with_facts_diag(
         sink ctx,
         sink program,
         sink facts,
-        false,
-        inout dummy_syms,
-        inout refusal
-    )
+        false
+    );
+    (core, wit, functions, handlers)
 }
 
 pub fn compile_with_facts_diag(
@@ -275,17 +297,8 @@ pub fn compile_with_facts_diag(
     sink facts: Facts,
     want_syms: bool
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64], ChunkSeq[u8]) eff [Fail[WErr]] {
-    let mut syms_out = ChunkSeq::new[u8]();
     let mut refusal = ChunkSeq::new[u8]();
-    let (core, wit, functions, handlers) = compile_with_facts_core(
-        sink ctx,
-        sink program,
-        sink facts,
-        want_syms,
-        inout syms_out,
-        inout refusal
-    );
-    (core, wit, functions, handlers, syms_out)
+    compile_with_facts_core(sink ctx, sink program, sink facts, want_syms, inout refusal)
 }
 
 // The artifact's `handlers` (`HandlerLowering`, in plan order): their count,
@@ -304,7 +317,7 @@ fn handler_report(in lowerer: L) -> ChunkSeq[u64] {
         put_text_words(inout r#out, in effect.as_slice());
         r#out.push(handler_row.clause_count);
         for clause_offset in 0..handler_row.clause_count {
-            let clause = lowerer.plan.clause(wrapping_add(handler_row.clause_start, clause_offset));
+            let clause = lowerer.plan.clause(handler_row.clause_start +% clause_offset);
             r#out.push(clause.op);
             r#out.push(widen_u64(clause.mode));
         }
@@ -315,10 +328,8 @@ fn handler_report(in lowerer: L) -> ChunkSeq[u64] {
 const COMPILE_HEADER_WORDS: u64 = 2;
 
 fn compile_result_words(core_len: u64, wit_len: u64, handler_words: u64) -> u64 {
-    wrapping_add(
-        wrapping_add(COMPILE_HEADER_WORDS, handler_words),
-        wrapping_add(packed_text_words(core_len), packed_text_words(wit_len))
-    )
+    (COMPILE_HEADER_WORDS +% handler_words)
+        +% (packed_text_words(core_len) +% packed_text_words(wit_len))
 }
 
 // The harness entry: `[0, function count, packed core, packed WIT,
@@ -400,7 +411,7 @@ pub fn wasm_backend_target(
     if e.kind == no_error {
         return WasmModuleResult::WasmModule;
     }
-    if refusal.len() != 0 {
+    if !refusal.is_empty() {
         return WasmModuleResult::WasmRefusal(refusal);
     }
     if e.kind == K_UNSUPPORTED {
@@ -473,15 +484,15 @@ fn wide_refusal(in input: Slice[u8], in_function: bool) -> Option[ChunkSeq[u8]] 
         } else if k == 0 {
             main_row
         } else if k <= main_row {
-            wrapping_sub(k, 1)
+            k -% 1
         } else {
             k
         };
         let row = program.function(f);
         for b in 0..row.bc {
-            let blk = program.block(wrapping_add(row.b0, b));
+            let blk = program.block(row.b0 +% b);
             for i in 0..blk.ic {
-                let ty = program.inst(wrapping_add(blk.i0, i)).ty;
+                let ty = program.inst(blk.i0 +% i).ty;
                 let name = ctx.types.name(ty);
                 let wide = if ctx.names.spells(name, in "u128".as_bytes()) {
                     "u128"
@@ -490,7 +501,7 @@ fn wide_refusal(in input: Slice[u8], in_function: bool) -> Option[ChunkSeq[u8]] 
                 } else {
                     ""
                 };
-                if wide.len() != 0 {
+                if !wide.is_empty() {
                     let mut text = ChunkSeq::new[u8]();
                     text.extend(in "wasm32-wasip2: unsupported IntegerWidth".as_bytes());
                     if in_function {
@@ -562,7 +573,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in name.as_slice());
     } else if e.construct == U_OPERATION && e.site == E_UNKNOWN_IR_OPERATION {
         let name = input_name(in input, e.fn_sym);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
@@ -575,7 +586,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         // instruction for (the float math intrinsics `sqrt`, `abs`, `min`,
         // ...).
         let name = input_name(in input, e.fn_sym);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
@@ -597,9 +608,9 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
             text.extend(in operator.as_slice());
             text.push(39);
         }
-    } else if e.construct == U_OPERATION && vector_refusal(e.site).len() != 0 {
+    } else if e.construct == U_OPERATION && !vector_refusal(e.site).is_empty() {
         let name = input_name(in input, e.fn_sym);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
@@ -612,7 +623,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         // them, but not an exit through a handler that captures its
         // continuation.
         let name = input_name(in input, e.fn_sym);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
@@ -624,7 +635,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let ctx = read_ctx(inout reader, in input);
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
@@ -636,7 +647,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let ctx = read_ctx(inout reader, in input);
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Index in '".as_bytes());
@@ -658,7 +669,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let ctx = read_ctx(inout reader, in input);
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         let mut callee = ChunkSeq::new[u8]();
@@ -714,7 +725,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         }
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported GenericOperation in '".as_bytes());
@@ -726,7 +737,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let ctx = read_ctx(inout reader, in input);
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported LabelledEffectRow in '".as_bytes());
@@ -739,7 +750,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let ctx = read_ctx(inout reader, in input);
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported GenericEffectInstance in '".as_bytes());
@@ -752,7 +763,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let ctx = read_ctx(inout reader, in input);
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
-        if name.len() == 0 {
+        if name.is_empty() {
             return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported FunctionValue in '".as_bytes());
@@ -806,10 +817,8 @@ pub fn wasm_backend_compile_diag(in input: Str) -> ChunkSeq[u64] {
 pub fn wasm_backend_compile_diag_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     handle Fail[WErr] in {
         let (core, wit, functions, handlers, syms_out) = compile_diag(in input, true);
-        let total = wrapping_add(
-            compile_result_words(core.len(), wit.len(), handlers.len()),
-            packed_text_words(syms_out.len())
-        );
+        let total = compile_result_words(core.len(), wit.len(), handlers.len())
+            +% packed_text_words(syms_out.len());
         let mut r#out = ChunkSeq::with_capacity[u64](total);
         r#out.push(0);
         r#out.push(functions);
@@ -832,6 +841,16 @@ pub fn wasm_backend_compile_diag_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 test {
+    fn test_executable_heap_is_private_and_requires_the_exact_profile() -> bool {
+        heap_supported(EXE_BUILDER_PAGES, true, 0, false)
+            && !heap_supported(EXE_BUILDER_PAGES, false, 0, false)
+            && !heap_supported(EXE_BUILDER_PAGES, true, 1, false)
+            && !heap_supported(EXE_BUILDER_PAGES, true, 0, true)
+            && !heap_supported(WIDE_MAX_PAGES, true, 0, false)
+            && heap_supported(WIDE_MAX_PAGES, false, 0, false)
+            && !heap_supported(0, false, 0, false)
+    }
+
     fn test_define_perm_bytes_scales_with_instances_above_the_floor() -> bool {
         define_perm_bytes(0) == DEFINE_PERM_FLOOR_BYTES
             && define_perm_bytes(467) == DEFINE_PERM_FLOOR_BYTES

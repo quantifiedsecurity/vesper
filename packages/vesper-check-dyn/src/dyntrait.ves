@@ -5,6 +5,7 @@
 // escapes syntactically (E0631, E0632). Its outputs are the rewritten
 // module and the `params`, `forwards` and `boxed` tables of `Lowered`.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{ParamNode, FnNode, TraitRefNode, StmtNode};
 use @vesper/check-data::types::{Vars, vars_new, substitute_row};
 use self::core::{
@@ -12,34 +13,14 @@ use self::core::{
     pt, ty, named, new_generic, new_bound, stmt_at, arg_at, clause_at, param_at, set_param,
     effects_at, effect_at, generic_at, field_at, variant_at, adt_at, fn_at, set_fn, effect_decl_at,
     impl_at, trait_at, assoc_at, conf_at, item_at, intern_buf, buf_sym, nsym, tid, rid, type_name,
-    object_trait, boxed_traits, mentions_dyn, mentions_bare_dyn, mentions_name, fn_types,
-    pattern_names, without, diag_open, diag_close, dput, dsym, dtype, diag_text, display_into
+    object_trait, boxed_traits, mentions_dyn, mentions_bare_dyn, mentions_name, fn_types, type_scan,
+    scan_function, scan_methods, pattern_names, without, diag_open, diag_close, dput, dsym, dtype,
+    diag_text, display_into
 };
 
 const NONE: u32 = 4294967295;
 
 // ---------------------------------------------------------------- uses_dyn
-
-fn fn_mentions_dyn(inout ctx: D, func: u32) -> bool {
-    let mut type_spans = ChunkSeq::new[u32]();
-    fn_types(in ctx, func, false, inout type_spans);
-    let n = type_spans.len() / 3;
-    for i in 0..n {
-        if mentions_dyn(in ctx, u32_at(in type_spans, wrapping_mul(i, 3))) {
-            return true;
-        }
-    }
-    false
-}
-
-fn fns_mention_dyn(inout ctx: D, list: u32) -> bool {
-    for i in 0..ll(in ctx, list) {
-        if fn_mentions_dyn(inout ctx, la(in ctx, list, i)) {
-            return true;
-        }
-    }
-    false
-}
 
 fn adt_mentions(in ctx: D, adt: u32, bare: bool) -> bool {
     let adt_row = adt_at(in ctx, adt);
@@ -56,22 +37,23 @@ fn adt_mentions(in ctx: D, adt: u32, bare: bool) -> bool {
 }
 
 // `dyn_trait::uses_dyn`: whether the module writes `dyn` anywhere.
-pub fn uses_dyn(inout ctx: D) -> bool {
+pub fn uses_dyn(in ctx: D) -> bool {
+    let mut scan = type_scan(false);
     for i in 0..ctx.ast.m_items.len() {
         let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
         let node = item.node;
         let found = if item.kind == 2 {
-            fn_mentions_dyn(inout ctx, node)
+            scan_function(in ctx, inout scan, node)
         } else if item.kind == 4 {
             let impl_ = impl_at(in ctx, node);
-            mentions_dyn(in ctx, impl_.ty) || fns_mention_dyn(inout ctx, impl_.methods)
+            mentions_dyn(in ctx, impl_.ty) || scan_methods(in ctx, inout scan, impl_.methods)
         } else if item.kind == 5 {
-            fns_mention_dyn(inout ctx, trait_at(in ctx, node).methods)
+            scan_methods(in ctx, inout scan, trait_at(in ctx, node).methods)
         } else if item.kind == 6 {
             let conf = conf_at(in ctx, node);
-            fns_mention_dyn(inout ctx, conf.methods) || mentions_dyn(in ctx, conf.self_ty)
+            scan_methods(in ctx, inout scan, conf.methods) || mentions_dyn(in ctx, conf.self_ty)
         } else if item.kind == 3 {
-            fns_mention_dyn(inout ctx, effect_decl_at(in ctx, node).ops)
+            scan_methods(in ctx, inout scan, effect_decl_at(in ctx, node).ops)
         } else if item.kind == 1 {
             adt_mentions(in ctx, node, false)
         } else {
@@ -90,13 +72,14 @@ pub fn uses_dyn(inout ctx: D) -> bool {
 // holds `tr.to_string()`).
 fn display_hash(inout ctx: D, ast_ty: u32) -> u64 {
     ctx.scratch.clear();
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = take_vector[u8](inout ctx.vectors.bytes);
     display_into(inout ctx, ast_ty, inout text);
     let mut hash: u64 = 14695981039346656037;
     for i in 0..text.len() {
         let byte = text.try_get(i).unwrap_or(0);
-        hash = wrapping_mul(hash ^ widen_u64(byte), 1099511628211);
+        hash = (hash ^ widen_u64(byte)) *% 1099511628211;
     }
+    return_vector[u8](inout ctx.vectors.bytes, sink text);
     hash
 }
 
@@ -220,7 +203,7 @@ fn found_trait(inout ctx: D, trait_ty: u32, start: u32, end: u32) {
         return;
     }
     if check_once(inout ctx, trait_ty) {
-        object_safety(inout ctx, wrapping_sub(decl, 1), node.b, start, end);
+        object_safety(inout ctx, decl -% 1, node.b, start, end);
     }
     ctx.boxed.push(node.a);
 }
@@ -228,10 +211,10 @@ fn found_trait(inout ctx: D, trait_ty: u32, start: u32, end: u32) {
 fn found_in(inout ctx: D, in type_spans: ChunkSeq[u32]) {
     let n = type_spans.len() / 3;
     for i in 0..n {
-        let ast_ty = u32_at(in type_spans, wrapping_mul(i, 3));
-        let start = u32_at(in type_spans, inc(wrapping_mul(i, 3)));
-        let end = u32_at(in type_spans, wrapping_add(wrapping_mul(i, 3), 2));
-        let mut traits = ChunkSeq::new[u32]();
+        let ast_ty = u32_at(in type_spans, i *% 3);
+        let start = u32_at(in type_spans, inc(i *% 3));
+        let end = u32_at(in type_spans, (i *% 3) +% 2);
+        let mut traits = take_vector[u32](inout ctx.vectors.ids);
         let object = object_trait(in ctx, ast_ty);
         if object != NONE {
             traits.push(object);
@@ -240,20 +223,22 @@ fn found_in(inout ctx: D, in type_spans: ChunkSeq[u32]) {
         for j in 0..traits.len() {
             found_trait(inout ctx, u32_at(in traits, j), start, end);
         }
+        return_vector[u32](inout ctx.vectors.ids, sink traits);
     }
 }
 
 fn found_fns(inout ctx: D, list: u32) {
     for i in 0..ll(in ctx, list) {
-        let mut type_spans = ChunkSeq::new[u32]();
+        let mut type_spans = take_vector[u32](inout ctx.vectors.ids);
         fn_types(in ctx, la(in ctx, list, i), false, inout type_spans);
         found_in(inout ctx, in type_spans);
+        return_vector[u32](inout ctx.vectors.ids, sink type_spans);
     }
 }
 
 // ---------------------------------------------------------------- escapes
 
-fn second_class_name(inout ctx: D, name: u32, start: u32, end: u32) {
+fn second_class_name(inout ctx.{ast, diags}: D, name: u32, start: u32, end: u32) {
     let diag = diag_open(inout ctx, in "E0631");
     dput(inout ctx, in "the `dyn` parameter '");
     dsym(inout ctx, name);
@@ -311,7 +296,7 @@ fn bound_by(in ctx: D, pat: u32) -> ChunkSeq[u32] {
 // `escapes`: the syntactic second-class rule over `expr` with the `dyn`
 // parameters `live` in scope; `closure` inside a closure or handler.
 fn escapes(inout ctx: D, expr: u32, in live: ChunkSeq[u32], closure: bool) {
-    if live.len() == 0 {
+    if live.is_empty() {
         return;
     }
     let node = ex(in ctx, expr);
@@ -383,7 +368,7 @@ fn escapes(inout ctx: D, expr: u32, in live: ChunkSeq[u32], closure: bool) {
     } else if kind == 4 {
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            escapes(inout ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), in live, closure);
+            escapes(inout ctx, la(in ctx, node.b, inc(i *% 2)), in live, closure);
         }
     } else if kind == 7 || kind == 9 {
         escapes(inout ctx, node.a, in live, closure);
@@ -403,16 +388,17 @@ fn escapes(inout ctx: D, expr: u32, in live: ChunkSeq[u32], closure: bool) {
         escapes(inout ctx, node.a, in live, closure);
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
-            let bound = bound_by(in ctx, la(in ctx, node.b, wrapping_mul(i, 2)));
+            let bound = bound_by(in ctx, la(in ctx, node.b, i *% 2));
             let inner = without(in live, in bound);
-            escapes(inout ctx, la(in ctx, node.b, inc(wrapping_mul(i, 2))), in inner, closure);
+            escapes(inout ctx, la(in ctx, node.b, inc(i *% 2)), in inner, closure);
         }
     } else if kind == 15 {
-        let mut bound = ChunkSeq::new[u32]();
+        let mut bound = take_vector[u32](inout ctx.vectors.ids);
         for i in 0..ll(in ctx, node.a) {
             bound.push(param_at(in ctx, la(in ctx, node.a, i)).name);
         }
         let inner = without(in live, in bound);
+        return_vector[u32](inout ctx.vectors.ids, sink bound);
         escapes(inout ctx, node.e, in inner, true);
     } else if kind == 16 {
         if node.b != NONE {
@@ -421,11 +407,12 @@ fn escapes(inout ctx: D, expr: u32, in live: ChunkSeq[u32], closure: bool) {
         escapes(inout ctx, node.d, in live, closure);
         for i in 0..ll(in ctx, node.e) {
             let clause = clause_at(in ctx, la(in ctx, node.e, i));
-            let mut bound = ChunkSeq::new[u32]();
+            let mut bound = take_vector[u32](inout ctx.vectors.ids);
             for j in 0..ll(in ctx, clause.pats) {
                 pattern_names(in ctx, la(in ctx, clause.pats, j), inout bound);
             }
             let inner = without(in live, in bound);
+            return_vector[u32](inout ctx.vectors.ids, sink bound);
             escapes(inout ctx, clause.body, in inner, true);
         }
     } else if kind == 18 {
@@ -448,23 +435,23 @@ fn escapes(inout ctx: D, expr: u32, in live: ChunkSeq[u32], closure: bool) {
 // `bare_dyn_type`: the first type written in `func` that mentions `dyn`
 // other than as a boxed object or the object `Box::new[dyn Trait](x)`
 // boxes; returns (found, start, end).
-fn bare_dyn_type(in ctx: D, func: u32) -> (bool, u32, u32) {
-    let mut type_spans = ChunkSeq::new[u32]();
+fn bare_dyn_type(inout ctx: D, func: u32) -> (bool, u32, u32) {
+    let mut type_spans = take_vector[u32](inout ctx.vectors.ids);
     fn_types(in ctx, func, true, inout type_spans);
     let n = type_spans.len() / 3;
     for i in 0..n {
-        if mentions_bare_dyn(in ctx, u32_at(in type_spans, wrapping_mul(i, 3))) {
-            return (
-                true,
-                u32_at(in type_spans, inc(wrapping_mul(i, 3))),
-                u32_at(in type_spans, wrapping_add(wrapping_mul(i, 3), 2))
-            );
+        if mentions_bare_dyn(in ctx, u32_at(in type_spans, i *% 3)) {
+            let first = u32_at(in type_spans, inc(i *% 3));
+            let last = u32_at(in type_spans, (i *% 3) +% 2);
+            return_vector[u32](inout ctx.vectors.ids, sink type_spans);
+            return (true, first, last);
         }
     }
+    return_vector[u32](inout ctx.vectors.ids, sink type_spans);
     (false, 0, 0)
 }
 
-fn elsewhere(inout ctx: D, in what: Str, start: u32, end: u32) {
+fn elsewhere(inout ctx.{diags}: D, in what: Str, start: u32, end: u32) {
     let diag = diag_open(inout ctx, in "E0632");
     dput(
         inout ctx,
@@ -476,7 +463,8 @@ fn elsewhere(inout ctx: D, in what: Str, start: u32, end: u32) {
 
 fn fns_elsewhere(inout ctx: D, list: u32, in what: Str) {
     for i in 0..ll(in ctx, list) {
-        let (found, start, end) = bare_dyn_type(in ctx, la(in ctx, list, i));
+        let func = la(in ctx, list, i);
+        let (found, start, end) = bare_dyn_type(inout ctx, func);
         if found {
             elsewhere(inout ctx, in what, start, end);
         }
@@ -485,7 +473,12 @@ fn fns_elsewhere(inout ctx: D, list: u32, in what: Str) {
 
 // `params.insert(owner, own)`: the rows of an earlier insert of `owner`
 // stop counting.
-fn insert_params(inout ctx: D, owner: u32, in generics: ChunkSeq[u32], in traits: ChunkSeq[u32]) {
+fn insert_params(
+    inout ctx.{param_generic, param_live, param_owner, param_trait}: D,
+    owner: u32,
+    in generics: ChunkSeq[u32],
+    in traits: ChunkSeq[u32]
+) {
     for i in 0..ctx.param_owner.len() {
         if u32_at(in ctx.param_owner, i) == owner {
             let ok = ctx.param_live.try_set(i, 0);
@@ -513,9 +506,9 @@ fn insert_params(inout ctx: D, owner: u32, in generics: ChunkSeq[u32], in traits
 // `owner`) become hidden bounded type parameters.
 fn lower_function(inout ctx: D, func: u32, owner: u32) {
     let fnode = fn_at(in ctx, func);
-    let mut names = ChunkSeq::new[u32]();
-    let mut own_generics = ChunkSeq::new[u32]();
-    let mut own_traits = ChunkSeq::new[u32]();
+    let mut names = take_vector[u32](inout ctx.vectors.ids);
+    let mut own_generics = take_vector[u32](inout ctx.vectors.ids);
+    let mut own_traits = take_vector[u32](inout ctx.vectors.ids);
     let mut generics = list_words(in ctx, fnode.generics);
     let before = generics.len();
     for i in 0..ll(in ctx, fnode.params) {
@@ -547,7 +540,7 @@ fn lower_function(inout ctx: D, func: u32, owner: u32) {
         }
         let decl = table_get(in ctx.trait_by_name, trait_node.a);
         if decl != 0 && check_once(inout ctx, trait_ty) {
-            object_safety(inout ctx, wrapping_sub(decl, 1), trait_node.b, param.start, param.end);
+            object_safety(inout ctx, decl -% 1, trait_node.b, param.start, param.end);
         }
         ctx.buf.clear();
         ctx.buf.push_str(in "__dyn__");
@@ -614,7 +607,7 @@ fn lower_function(inout ctx: D, func: u32, owner: u32) {
             }
         );
     }
-    let (found, start, end) = bare_dyn_type(in ctx, func);
+    let (found, start, end) = bare_dyn_type(inout ctx, func);
     if found {
         diag_text(
             inout ctx,
@@ -624,14 +617,17 @@ fn lower_function(inout ctx: D, func: u32, owner: u32) {
             end
         );
     }
-    if own_generics.len() == 0 {
+    if own_generics.is_empty() {
         return;
     }
     let body = fn_at(in ctx, func).body;
     if body != NONE {
         escapes(inout ctx, body, in names, false);
     }
+    return_vector[u32](inout ctx.vectors.ids, sink names);
     insert_params(inout ctx, owner, in own_generics, in own_traits);
+    return_vector[u32](inout ctx.vectors.ids, sink own_generics);
+    return_vector[u32](inout ctx.vectors.ids, sink own_traits);
 }
 
 // `dyn_trait::lower`. Returns whether it succeeded (no diagnostics).
@@ -643,7 +639,7 @@ pub fn lower_dyn(inout ctx: D) -> bool {
         let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
         if item.kind == 5 {
             let name = trait_at(in ctx, item.node).name;
-            table_set(inout ctx.trait_by_name, name, wrapping_add(item.node, 1));
+            table_set(inout ctx.trait_by_name, name, item.node +% 1);
         }
     }
     // Every object and boxed object trait written anywhere.
@@ -651,9 +647,10 @@ pub fn lower_dyn(inout ctx: D) -> bool {
         let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
         let node = item.node;
         if item.kind == 2 {
-            let mut type_spans = ChunkSeq::new[u32]();
+            let mut type_spans = take_vector[u32](inout ctx.vectors.ids);
             fn_types(in ctx, node, false, inout type_spans);
             found_in(inout ctx, in type_spans);
+            return_vector[u32](inout ctx.vectors.ids, sink type_spans);
         } else if item.kind == 4 {
             found_fns(inout ctx, impl_at(in ctx, node).methods);
         } else if item.kind == 5 {
@@ -664,7 +661,7 @@ pub fn lower_dyn(inout ctx: D) -> bool {
             found_fns(inout ctx, effect_decl_at(in ctx, node).ops);
         } else if item.kind == 1 {
             let adt = adt_at(in ctx, node);
-            let mut type_spans = ChunkSeq::new[u32]();
+            let mut type_spans = take_vector[u32](inout ctx.vectors.ids);
             for j in 0..ll(in ctx, adt.variants) {
                 let variant = variant_at(in ctx, la(in ctx, adt.variants, j));
                 for field_index in 0..ll(in ctx, variant.fields) {
@@ -675,6 +672,7 @@ pub fn lower_dyn(inout ctx: D) -> bool {
                 }
             }
             found_in(inout ctx, in type_spans);
+            return_vector[u32](inout ctx.vectors.ids, sink type_spans);
         }
     }
     for i in 0..item_count {

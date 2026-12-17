@@ -4,6 +4,7 @@ use @vesper/run-input::{DEFAULT_REPLAY_FUEL, run_word_args_source, source_divisi
 pub use @vesper/run-input::{DIVISION_FAULT_NAME, MAX_REPLAY_SLICE_ELEMENTS};
 use @vesper/sundance::bitvec::{Builder};
 use @vesper/sundance::word_proof::{concrete_word_model, concrete_wire};
+use @vesper/sundance::dpll::LITERAL_RADIX;
 
 pub const MAX_REPLAY_INPUT_BITS: u64 = 64;
 
@@ -20,10 +21,10 @@ pub copy struct WordWitness {
     pub name_end: u64
 }
 
-fn decode_inputs(in model: ChunkSeq[u64], draft: WordWitness) -> WordWitness {
+fn decode_inputs(in model: Slice[u64], draft: WordWitness) -> WordWitness {
     let mut witness = draft;
     witness.inputs = 0;
-    for i in 0..wrapping_mul(witness.width, witness.arity) {
+    for i in 0..(witness.width *% witness.arity) {
         let bit = model.try_get(i).unwrap_or(0);
         witness.inputs = witness.inputs | wrapping_shl_u64(bit, wrapping_u32(i));
     }
@@ -49,11 +50,11 @@ pub fn confirm_division_fault(
     expected_start: u64,
     expected_end: u64
 ) -> Option[WordWitness] {
-    if draft.slice_params != 0 || wrapping_mul(draft.width, draft.arity) > MAX_REPLAY_INPUT_BITS {
+    if draft.slice_params != 0 || (draft.width *% draft.arity) > MAX_REPLAY_INPUT_BITS {
         return Option::None;
     }
     let model = concrete_word_model(in g, bad, budget, seed)?;
-    let mut w = decode_inputs(in model, draft);
+    let mut w = decode_inputs(in model.as_slice(), draft);
     let arguments = call_arguments(w);
     let inputs = arguments.as_slice();
     let (start, end) = source_division_fault(in src, in name, in inputs, DEFAULT_REPLAY_FUEL)?;
@@ -65,11 +66,11 @@ pub fn confirm_division_fault(
 }
 
 pub fn argument(w: WordWitness, index: u64) -> u64 {
-    let shifted = wrapping_shr_u64(w.inputs, wrapping_u32(wrapping_mul(w.width, index)));
+    let shifted = wrapping_shr_u64(w.inputs, wrapping_u32(w.width *% index));
     if w.width == MAX_REPLAY_INPUT_BITS {
         shifted
     } else {
-        let mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(w.width)), 1);
+        let mask = wrapping_shl_u64(1, wrapping_u32(w.width)) -% 1;
         shifted & mask
     }
 }
@@ -87,12 +88,12 @@ pub fn observe_return(
     seed: u64,
     draft: WordWitness
 ) -> Option[WordWitness] {
-    let n = wrapping_mul(draft.width, draft.arity);
+    let n = draft.width *% draft.arity;
     if n > MAX_REPLAY_INPUT_BITS {
         return Option::None;
     }
     let model = concrete_word_model(in g, bad, budget, seed)?;
-    let mut w = decode_inputs(in model, draft);
+    let mut w = decode_inputs(in model.as_slice(), draft);
     let arguments = call_arguments(w);
     let inputs = arguments.as_slice();
     w.result = run_word_args_source(
@@ -108,18 +109,26 @@ pub fn observe_return(
 // Evaluate a freshly lowered scalar predicate under the exact runtime arguments.
 // Its only free inputs are the declared parameters (or a dummy zero-arity bit).
 pub fn evaluate_predicate(w: WordWitness, in g: Builder, root: u64) -> Option[bool] {
-    let bits = wrapping_mul(w.width, w.arity);
+    let bits = w.width *% w.arity;
     if bits > MAX_REPLAY_INPUT_BITS || g.inputs != (if bits == 0 { 1 } else { bits }) {
         return Option::None;
     }
     let mut values = ChunkSeq::new[u64]();
+    values.resize(g.inputs +% g.left.len(), 0);
     for i in 0..g.inputs {
-        values.push(wrapping_shr_u64(w.inputs, wrapping_u32(i)) & 1);
+        let _ = values.try_set(i, wrapping_shr_u64(w.inputs, wrapping_u32(i)) & 1);
     }
     for i in 0..g.left.len() {
-        let left = concrete_wire(in values, g.left.try_get(i)?)?;
-        let right = concrete_wire(in values, g.right.try_get(i)?)?;
-        values.push(left & right);
+        let lhs = g.left.try_get(i)?;
+        let rhs = g.right.try_get(i)?;
+        let at = g.inputs +% i;
+        // Reject forward references even though the model is already sized.
+        if lhs / LITERAL_RADIX > at || rhs / LITERAL_RADIX > at {
+            return Option::None;
+        }
+        let left = concrete_wire(in values, lhs)?;
+        let right = concrete_wire(in values, rhs)?;
+        let _ = values.try_set(at, left & right);
     }
     Option::Some(concrete_wire(in values, root)? == 1)
 }

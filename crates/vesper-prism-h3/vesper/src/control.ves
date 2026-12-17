@@ -43,9 +43,9 @@ pub fn uni_new(
     max_streams: u64
 ) -> UniCore {
     UniCore {
-        server: server,
-        webtransport: webtransport,
-        max_streams: max_streams,
+        server,
+        webtransport,
+        max_streams,
         ids: ChunkSeq::new[u64](),
         kinds: ChunkSeq::new[u64](),
         held_len: ChunkSeq::new[u64](),
@@ -87,28 +87,28 @@ fn kind_at(in c: UniCore, i: u64) -> u64 {
     word(in c.kinds.as_slice(), i)
 }
 
-fn set_kind(inout c: UniCore, i: u64, kind: u64) {
+fn set_kind(inout c.{kinds}: UniCore, i: u64, kind: u64) {
     let _set = c.kinds.try_set(i, kind);
 }
 
-fn remove_at(inout c: UniCore, i: u64) {
+fn remove_at(inout c.{held, held_len, ids, kinds}: UniCore, i: u64) {
     remove_word(inout c.ids, i);
     remove_word(inout c.kinds, i);
     remove_word(inout c.held_len, i);
     let n = c.held.len();
-    let lo = wrapping_mul(i, HELD_MAX);
-    let _moved = c.held.try_copy_within(wrapping_add(lo, HELD_MAX), n, lo);
-    c.held.truncate(wrapping_sub(n, HELD_MAX));
+    let lo = i *% HELD_MAX;
+    let _moved = c.held.try_copy_within(lo +% HELD_MAX, n, lo);
+    c.held.truncate(n -% HELD_MAX);
 }
 
 // Appends bytes for the driver; returns their offset.
-fn put_out(inout c: UniCore, in bytes: Slice[u8]) -> u64 {
+fn put_out(inout c.{r#out}: UniCore, in bytes: Slice[u8]) -> u64 {
     let at = c.r#out.len();
     c.r#out.extend(in bytes);
     at
 }
 
-pub fn uni_clear(inout c: UniCore) {
+pub fn uni_clear(inout c.{cmds, r#out}: UniCore) {
     c.cmds.clear();
     c.r#out.clear();
 }
@@ -136,8 +136,8 @@ pub fn uni_accept(inout c: UniCore, id: u64) -> bool {
         let _a = c.ids.try_copy_within(i, n, inc(i));
         let _b = c.kinds.try_copy_within(i, n, inc(i));
         let _c = c.held_len.try_copy_within(i, n, inc(i));
-        let lo = wrapping_mul(i, HELD_MAX);
-        let _d = c.held.try_copy_within(lo, wrapping_mul(n, HELD_MAX), wrapping_add(lo, HELD_MAX));
+        let lo = i *% HELD_MAX;
+        let _d = c.held.try_copy_within(lo, n *% HELD_MAX, lo +% HELD_MAX);
         let _e = c.ids.try_set(i, id);
         let _f = c.kinds.try_set(i, KIND_PENDING);
         let _g = c.held_len.try_set(i, 0);
@@ -187,7 +187,7 @@ pub fn uni_bytes(inout c: UniCore, id: u64, in bytes: Slice[u8]) -> Result[bool,
 }
 
 fn typed_bytes(
-    inout c: UniCore,
+    inout c.{cmds, goaway, max_push_id, r#out, peer_settings, reader, server}: UniCore,
     id: u64,
     kind: u64,
     in bytes: Slice[u8]
@@ -196,29 +196,45 @@ fn typed_bytes(
         reader_push(inout c.reader, in bytes);
         return control_frames(inout c, id);
     }
-    if bytes.len() == 0 {
+    if bytes.is_empty() {
         return Result::Ok(true);
     }
     if kind == KIND_ENCODER {
         let at = put_out(inout c, in bytes);
-        c.cmds.push(UniCmd::ToDecoder { at: at, len: bytes.len() });
+        c.cmds.push(UniCmd::ToDecoder { at, len: bytes.len() });
     } else if kind == KIND_DECODER {
         let at = put_out(inout c, in bytes);
-        c.cmds.push(UniCmd::ToEncoder { at: at, len: bytes.len() });
+        c.cmds.push(UniCmd::ToEncoder { at, len: bytes.len() });
     }
     Result::Ok(true)
 }
 
 fn pending_bytes(
-    inout c: UniCore,
+    inout c.{
+        cmds,
+        goaway,
+        held,
+        held_len,
+        ids,
+        kinds,
+        max_push_id,
+        r#out,
+        peer_control,
+        peer_decoder,
+        peer_encoder,
+        peer_settings,
+        reader,
+        server,
+        webtransport
+    }: UniCore,
     i: u64,
     id: u64,
     in bytes: Slice[u8]
 ) -> Result[bool, ConnectionError] {
     let mut buf = ChunkSeq::new[u8]();
-    let lo = wrapping_mul(i, HELD_MAX);
+    let lo = i *% HELD_MAX;
     let had = word(in c.held_len.as_slice(), i);
-    buf.extend(in c.held[lo..wrapping_add(lo, had)]);
+    buf.extend(in c.held[lo..(lo +% had)]);
     buf.extend(in bytes);
     let t = match vdec(in buf.as_slice(), 0) {
         Option::Some(t) => t,
@@ -233,13 +249,13 @@ fn pending_bytes(
             Option::None => return hold(inout c, i, in buf.as_slice()),
         };
         remove_at(inout c, i);
-        let start = wrapping_add(n, s.used);
+        let start = n +% s.used;
         let at = put_out(inout c, in buf[start..len]);
         c.cmds.push(UniCmd::WebTransportStream {
             stream_id: id,
             session: s.value,
-            at: at,
-            len: wrapping_sub(len, start)
+            at,
+            len: len -% start
         });
         return Result::Ok(true);
     }
@@ -286,18 +302,25 @@ fn claim(inout s: Option[u64], id: u64) -> bool {
     }
 }
 
-fn hold(inout c: UniCore, i: u64, in buf: Slice[u8]) -> Result[bool, ConnectionError] {
+fn hold(
+    inout c.{held, held_len}: UniCore,
+    i: u64,
+    in buf: Slice[u8]
+) -> Result[bool, ConnectionError] {
     // A type and a session ID are 16 bytes at most, so `buf` fits.
-    let lo = wrapping_mul(i, HELD_MAX);
+    let lo = i *% HELD_MAX;
     let n = buf.len();
     for k in 0..n {
-        let _set = c.held.try_set(wrapping_add(lo, k), byte(in buf, k));
+        let _set = c.held.try_set(lo +% k, byte(in buf, k));
     }
     let _len = c.held_len.try_set(i, n);
     Result::Ok(true)
 }
 
-fn control_frames(inout c: UniCore, id: u64) -> Result[bool, ConnectionError] {
+fn control_frames(
+    inout c.{cmds, goaway, max_push_id, peer_settings, reader, server}: UniCore,
+    id: u64
+) -> Result[bool, ConnectionError] {
     loop {
         let f = match reader_next(inout c.reader) {
             Result::Ok(f) => f,
@@ -350,7 +373,11 @@ fn unexpected(id: u64, f: FrameOut) -> Result[bool, ConnectionError] {
     Result::Err(ConnectionError::FrameUnexpected { stream_id: id, frame_type: frame_type(f) })
 }
 
-fn control_frame(inout c: UniCore, id: u64, f: FrameOut) -> Result[bool, ConnectionError] {
+fn control_frame(
+    inout c.{cmds, goaway, max_push_id, peer_settings, server}: UniCore,
+    id: u64,
+    f: FrameOut
+) -> Result[bool, ConnectionError] {
     let first = match c.peer_settings {
         Option::Some(_s) => false,
         Option::None => true,

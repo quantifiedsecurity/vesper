@@ -58,7 +58,7 @@ pub struct Fe {
 
 pub fn fe_new(syms: Sy) -> Fe {
     Fe {
-        syms: syms,
+        syms,
         kinds: ChunkSeq::new[u32](),
         trait_of: ChunkSeq::new[u32](),
         fn_of: ChunkSeq::new[u32](),
@@ -175,7 +175,7 @@ fn find_dep_pkg(in fe: Fe, pkg_sym: u32) -> u64 {
 fn find_dep_trait(in decls: Decls, in fe: Fe, dep_index: u64, name: u32) -> u32 {
     let local_n = local_trait_count(in decls, in fe);
     for trait_index in local_n..decls.traits.len() {
-        let dep_offset = wrapping_sub(trait_index, local_n);
+        let dep_offset = trait_index -% local_n;
         if w(u32_at(in fe.dep_trait_pkg, dep_offset)) == dep_index
             && decls.trait_row(trait_index).name == name
         {
@@ -195,7 +195,7 @@ fn trait_key(
     inout r#out: ChunkSeq[u8]
 ) -> u32 {
     if tref.pkg != 0 {
-        let pkg_sym = wrapping_sub(tref.pkg, 1);
+        let pkg_sym = tref.pkg -% 1;
         let dep_index = find_dep_pkg(in fe, pkg_sym);
         if dep_index == NONE64 {
             head(inout r#out, "E0601", tref.span_start, tref.span_end);
@@ -225,13 +225,13 @@ fn trait_key(
         endl(inout r#out);
         return NONE32;
     }
-    wrapping_sub(trait_slot, 1)
+    (trait_slot -% 1)
 }
 
 // `Frontend::where_key`: like `trait_key`, without diagnostics.
 fn where_key(in decls: Decls, in fe: Fe, tref: TRef) -> u32 {
     if tref.pkg != 0 {
-        let dep_index = find_dep_pkg(in fe, wrapping_sub(tref.pkg, 1));
+        let dep_index = find_dep_pkg(in fe, tref.pkg -% 1);
         if dep_index == NONE64 {
             return NONE32;
         }
@@ -241,7 +241,7 @@ fn where_key(in decls: Decls, in fe: Fe, tref: TRef) -> u32 {
     if trait_slot == 0 {
         NONE32
     } else {
-        wrapping_sub(trait_slot, 1)
+        trait_slot -% 1
     }
 }
 
@@ -259,15 +259,24 @@ fn type_of_args_equal(in decls: Decls, a: Par, b: Par) -> bool {
 
 // ----------------------------------------------------------------- traits
 
+struct ValidationScratch {
+    seen: ChunkSeq[u32],
+    path: ChunkSeq[u32],
+    done: ChunkSeq[u32],
+    cycle: ChunkSeq[u32],
+    refs: ChunkSeq[u32]
+}
+
 fn validate_trait(
     in ctx: Ctx,
     in decls: Decls,
     in fe: Fe,
     trait_row: TraitRow,
+    inout seen: ChunkSeq[u32],
     inout r#out: ChunkSeq[u8]
 ) {
     let syms = fe.syms;
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    seen.clear();
     for i in 0..w(trait_row.gen_count) {
         let generic = decls.gen(add(w(trait_row.gen_start), i));
         if generic.name == syms.self_ty || !insert32(inout seen, generic.name) {
@@ -288,10 +297,10 @@ fn validate_trait(
             endl(inout r#out);
         }
     }
-    let mut methods: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    seen.clear();
     for i in 0..w(trait_row.method_count) {
         let method = decls.sig(add(w(trait_row.method_start), i));
-        if !insert32(inout methods, method.name) {
+        if !insert32(inout seen, method.name) {
             head(inout r#out, "E0600", method.span_start, method.span_end);
             put(inout r#out, "duplicate trait method '");
             nm(inout r#out, in ctx.names, method.name);
@@ -431,47 +440,37 @@ fn cycle_visit(
     trait_row: TraitRow,
     conf: Conf,
     name: u32,
-    inout path: ChunkSeq[u32],
-    inout done: ChunkSeq[u32],
-    inout cycle: ChunkSeq[u32]
+    inout scratch: ValidationScratch
 ) -> bool {
-    for i in 0..path.len() {
-        if u32_at(in path, i) == name {
-            for j in i..path.len() {
-                cycle.push(u32_at(in path, j));
+    for i in 0..scratch.path.len() {
+        if u32_at(in scratch.path, i) == name {
+            for j in i..scratch.path.len() {
+                let member = u32_at(in scratch.path, j);
+                scratch.cycle.push(member);
             }
-            cycle.push(name);
+            scratch.cycle.push(name);
             return true;
         }
     }
-    if !insert32(inout done, name) {
+    if !insert32(inout scratch.done, name) {
         return false;
     }
     let bound_ty = binding_of(in decls, conf, name);
     if bound_ty == NONE32 {
         return false;
     }
-    let mut next: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    cycle_refs(in types, in decls, syms, trait_row, bound_ty, inout next);
-    let depth = path.len();
-    path.push(name);
-    for k in 0..next.len() {
-        let next_name = u32_at(in next, k);
-        if cycle_visit(
-            in types,
-            in decls,
-            syms,
-            trait_row,
-            conf,
-            next_name,
-            inout path,
-            inout done,
-            inout cycle
-        ) {
+    let at = scratch.refs.len();
+    cycle_refs(in types, in decls, syms, trait_row, bound_ty, inout scratch.refs);
+    let depth = scratch.path.len();
+    scratch.path.push(name);
+    for k in at..scratch.refs.len() {
+        let next_name = u32_at(in scratch.refs, k);
+        if cycle_visit(in types, in decls, syms, trait_row, conf, next_name, inout scratch) {
             return true;
         }
     }
-    path.truncate(depth);
+    scratch.path.truncate(depth);
+    scratch.refs.truncate(at);
     false
 }
 
@@ -482,23 +481,16 @@ fn assoc_cycle(
     syms: Sy,
     trait_row: TraitRow,
     conf: Conf,
-    inout cycle: ChunkSeq[u32]
+    inout scratch: ValidationScratch
 ) -> bool {
-    let mut done: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.done.clear();
+    scratch.path.clear();
+    scratch.refs.clear();
+    scratch.cycle.clear();
     for i in 0..w(conf.bind_count) {
         let bind = decls.bind(add(w(conf.bind_start), i));
-        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        if cycle_visit(
-            in types,
-            in decls,
-            syms,
-            trait_row,
-            conf,
-            bind.name,
-            inout path,
-            inout done,
-            inout cycle
-        ) {
+
+        if cycle_visit(in types, in decls, syms, trait_row, conf, bind.name, inout scratch) {
             return true;
         }
     }
@@ -506,12 +498,13 @@ fn assoc_cycle(
 }
 
 fn validate_conformance(
-    inout ctx: Ctx,
+    inout ctx.{names, types, world}: Ctx,
     in decls: Decls,
     in fe: Fe,
     conf: Conf,
     tr_idx: u32,
     trait_row: TraitRow,
+    inout scratch: ValidationScratch,
     inout r#out: ChunkSeq[u8]
 ) {
     let syms = fe.syms;
@@ -541,7 +534,7 @@ fn validate_conformance(
             continue;
         }
         if !generic.row {
-            let arg_mode = mode_of(inout ctx.types, in ctx.names, in ctx.world, arg, in bounds);
+            let arg_mode = mode_of(in ctx.types, in ctx.names, in ctx.world, arg, in bounds);
             if arg_mode > generic.bound {
                 head(inout r#out, "E0606", tref.span_start, tref.span_end);
                 put(inout r#out, "trait argument ");
@@ -555,7 +548,7 @@ fn validate_conformance(
         }
     }
     // Associated types: exactly the trait's, each within its bound.
-    let mut given: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.seen.clear();
     for i in 0..w(conf.bind_count) {
         let bind = decls.bind(add(w(conf.bind_start), i));
         let mut assoc_idx = NONE32;
@@ -576,7 +569,7 @@ fn validate_conformance(
             endl(inout r#out);
             continue;
         }
-        if !insert32(inout given, bind.name) {
+        if !insert32(inout scratch.seen, bind.name) {
             head(inout r#out, "E0601", bind.span_start, bind.span_end);
             put(inout r#out, "associated type '");
             nm(inout r#out, in ctx.names, bind.name);
@@ -587,13 +580,7 @@ fn validate_conformance(
         if !contains_projection(in ctx.types, syms, bind.ty)
             && !mentions(in ctx.types, bind.ty, syms.self_ty)
         {
-            let bind_mode = mode_of(
-                inout ctx.types,
-                in ctx.names,
-                in ctx.world,
-                bind.ty,
-                in bounds
-            );
+            let bind_mode = mode_of(in ctx.types, in ctx.names, in ctx.world, bind.ty, in bounds);
             if bind_mode > assoc_decl.bound {
                 head(inout r#out, "E0606", bind.span_start, bind.span_end);
                 put(inout r#out, "associated type ");
@@ -608,7 +595,7 @@ fn validate_conformance(
     }
     for j in 0..w(trait_row.assoc_count) {
         let assoc = decls.assoc(add(w(trait_row.assoc_start), j));
-        if !contains32(in given, assoc.name) {
+        if !contains32(in scratch.seen, assoc.name) {
             head(inout r#out, "E0601", conf.span_start, conf.span_end);
             put(inout r#out, "missing associated type '");
             nm(inout r#out, in ctx.names, assoc.name);
@@ -616,24 +603,24 @@ fn validate_conformance(
             endl(inout r#out);
         }
     }
-    let mut cycle: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if assoc_cycle(in ctx.types, in decls, syms, trait_row, conf, inout cycle) {
+
+    if assoc_cycle(in ctx.types, in decls, syms, trait_row, conf, inout scratch) {
         head(inout r#out, "E0601", conf.span_start, conf.span_end);
         put(inout r#out, "associated type binding cycle: ");
-        for i in 0..cycle.len() {
+        for i in 0..scratch.cycle.len() {
             if i > 0 {
                 put(inout r#out, " -> ");
             }
-            nm(inout r#out, in ctx.names, u32_at(in cycle, i));
+            nm(inout r#out, in ctx.names, u32_at(in scratch.cycle, i));
         }
         endl(inout r#out);
     }
     // Methods: exactly the trait's, with matching signatures.
     let vars = trait_vars(inout ctx.types, in decls, syms, trait_row, conf);
-    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    scratch.seen.clear();
     for i in 0..w(conf.method_count) {
         let method = decls.sig(add(w(conf.method_start), i));
-        if !insert32(inout seen, method.name) {
+        if !insert32(inout scratch.seen, method.name) {
             head(inout r#out, "E0601", method.span_start, method.span_end);
             put(inout r#out, "method '");
             nm(inout r#out, in ctx.names, method.name);
@@ -668,12 +655,13 @@ fn validate_conformance(
             decls.sig(w(trait_sig_idx)),
             method,
             in vars,
+            inout scratch.path,
             inout r#out
         );
     }
     for j in 0..w(trait_row.method_count) {
         let trait_sig = decls.sig(add(w(trait_row.method_start), j));
-        if !contains32(in seen, trait_sig.name) {
+        if !contains32(in scratch.seen, trait_sig.name) {
             head(inout r#out, "E0601", conf.span_start, conf.span_end);
             put(inout r#out, "missing method '");
             nm(inout r#out, in ctx.names, trait_sig.name);
@@ -685,7 +673,7 @@ fn validate_conformance(
     }
     let local_n = local_trait_count(in decls, in fe);
     if w(tr_idx) >= local_n {
-        let dep_index = w(u32_at(in fe.dep_trait_pkg, wrapping_sub(w(tr_idx), local_n)));
+        let dep_index = w(u32_at(in fe.dep_trait_pkg, w(tr_idx) -% local_n));
         let adt_start = w(u32_at(in fe.dep_adt_start, dep_index));
         let adt_count = w(u32_at(in fe.dep_adt_count, dep_index));
         for j in 0..w(trait_row.method_count) {
@@ -748,20 +736,21 @@ fn validate_conformance(
 }
 
 fn conform(
-    inout ctx: Ctx,
+    inout ctx.{types}: Ctx,
     in decls: Decls,
     syms: Sy,
     trait_row: TraitRow,
     conf: Conf,
     ty: u32,
-    in vars: Vars
+    in vars: Vars,
+    inout stack: ChunkSeq[u32]
 ) -> u32 {
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    stack.clear();
     conform_type(inout ctx.types, in decls, syms, trait_row, conf, ty, in vars, inout stack)
 }
 
 fn compare_signature(
-    inout ctx: Ctx,
+    inout ctx.{types, names}: Ctx,
     in decls: Decls,
     syms: Sy,
     conf: Conf,
@@ -769,6 +758,7 @@ fn compare_signature(
     trait_sig: Sig,
     method: Sig,
     in vars: Vars,
+    inout stack: ChunkSeq[u32],
     inout r#out: ChunkSeq[u8]
 ) {
     if method.gen_count != 0 {
@@ -829,12 +819,12 @@ fn compare_signature(
         let want = if i == 0 {
             self_ty
         } else {
-            conform(inout ctx, in decls, syms, trait_row, conf, expected.ty, in vars)
+            conform(inout ctx, in decls, syms, trait_row, conf, expected.ty, in vars, inout stack)
         };
         let have = if i == 0 && ctx.types.kind(actual.ty) == TyKind::Infer {
             self_ty
         } else {
-            conform(inout ctx, in decls, syms, trait_row, conf, actual.ty, in own_vars)
+            conform(inout ctx, in decls, syms, trait_row, conf, actual.ty, in own_vars, inout stack)
         };
         if !same_type(in ctx.types, syms, want, have) {
             head(inout r#out, "E0602", actual.span_start, actual.span_end);
@@ -849,8 +839,26 @@ fn compare_signature(
             endl(inout r#out);
         }
     }
-    let want = conform(inout ctx, in decls, syms, trait_row, conf, trait_sig.result, in vars);
-    let have = conform(inout ctx, in decls, syms, trait_row, conf, method.result, in own_vars);
+    let want = conform(
+        inout ctx,
+        in decls,
+        syms,
+        trait_row,
+        conf,
+        trait_sig.result,
+        in vars,
+        inout stack
+    );
+    let have = conform(
+        inout ctx,
+        in decls,
+        syms,
+        trait_row,
+        conf,
+        method.result,
+        in own_vars,
+        inout stack
+    );
     if !same_type(in ctx.types, syms, want, have) {
         head(inout r#out, "E0602", method.span_start, method.span_end);
         put(inout r#out, "'");
@@ -861,8 +869,26 @@ fn compare_signature(
         display(in ctx.types, in ctx.names, want, inout r#out);
         endl(inout r#out);
     }
-    let want_ty = conform(inout ctx, in decls, syms, trait_row, conf, trait_sig.row, in vars);
-    let have_ty = conform(inout ctx, in decls, syms, trait_row, conf, method.row, in own_vars);
+    let want_ty = conform(
+        inout ctx,
+        in decls,
+        syms,
+        trait_row,
+        conf,
+        trait_sig.row,
+        in vars,
+        inout stack
+    );
+    let have_ty = conform(
+        inout ctx,
+        in decls,
+        syms,
+        trait_row,
+        conf,
+        method.row,
+        in own_vars,
+        inout stack
+    );
     let want = ctx.types.node(want_ty).r2;
     let have = ctx.types.node(have_ty).r2;
     let have_row = ctx.types.row(have);
@@ -894,7 +920,7 @@ fn compare_signature(
             nm(inout r#out, in ctx.names, method.name);
             put(inout r#out, "' performs ");
             if have_effect.label != 0 {
-                nm(inout r#out, in ctx.names, wrapping_sub(have_effect.label, 1));
+                nm(inout r#out, in ctx.names, have_effect.label -% 1);
                 put(inout r#out, ": ");
             }
             nm(inout r#out, in ctx.names, have_effect.name);
@@ -956,7 +982,7 @@ fn collect_bound(in ctx: Ctx, in decls: Decls, in fe: Fe, i: u64, inout r#out: C
     let fn_slot = at_symbol(in fe.fn_of, bound.owner);
     let mut found = false;
     if fn_slot != 0 {
-        let fn_row = decls.fn_row(w(wrapping_sub(fn_slot, 1)));
+        let fn_row = decls.fn_row(w(fn_slot -% 1));
         for j in 0..w(fn_row.gen_count) {
             let generic = decls.gen(add(w(fn_row.gen_start), j));
             if !found && generic.name == bound.param && !generic.row {
@@ -1059,11 +1085,11 @@ fn arg_err(in ctx: Ctx, ty: u32, inout err: ChunkSeq[u8]) -> bool {
     for i in 0..w(row.n) {
         let row_effect = ctx.types.effect_at(add(w(row.a), i));
         if row_effect.label != 0
-            && ctx.names.has_prefix(wrapping_sub(row_effect.label, 1), in "$".as_bytes())
-            && label_separator(in ctx.names, wrapping_sub(row_effect.label, 1)) == NONE64
+            && ctx.names.has_prefix(row_effect.label -% 1, in "$".as_bytes())
+            && label_separator(in ctx.names, row_effect.label -% 1) == NONE64
         {
             put(inout err, "checker-internal capability label \"");
-            nm(inout err, in ctx.names, wrapping_sub(row_effect.label, 1));
+            nm(inout err, in ctx.names, row_effect.label -% 1);
             put(inout err, "\" is not a stable source name");
             return true;
         }
@@ -1224,6 +1250,7 @@ fn lower_err(
     in fe: Fe,
     conf: Conf,
     trait_row: TraitRow,
+    inout stack: ChunkSeq[u32],
     inout err: ChunkSeq[u8]
 ) -> bool {
     let syms = fe.syms;
@@ -1303,7 +1330,7 @@ fn lower_err(
     own.set(syms.self_ty, conf.self_ty);
     for i in 0..w(conf.bind_count) {
         let bind = decls.bind(add(w(conf.bind_start), i));
-        let ty = conform(inout ctx, in decls, syms, trait_row, conf, bind.ty, in own);
+        let ty = conform(inout ctx, in decls, syms, trait_row, conf, bind.ty, in own, inout stack);
         if dto_err(in ctx, in decls, in fe, conf.gen_start, conf.gen_count, ty, inout err) {
             return true;
         }
@@ -1348,6 +1375,13 @@ fn sig_contains_projection(in types: Types, syms: Sy, in decls: Decls, sig: Sig)
 // `Frontend::new` for a package without dependencies: `collect_local`,
 // then the lowering failures of `lower_bindings`.
 pub fn declaration_pass(inout ctx: Ctx, in decls: Decls, inout fe: Fe, inout r#out: ChunkSeq[u8]) {
+    let mut scratch = ValidationScratch {
+        seen: ChunkSeq::new[u32](),
+        path: ChunkSeq::new[u32](),
+        done: ChunkSeq::new[u32](),
+        cycle: ChunkSeq::new[u32](),
+        refs: ChunkSeq::new[u32]()
+    };
     let syms = fe.syms;
     for i in 0..decls.fns.len() {
         let fn_row = decls.fn_row(i);
@@ -1380,7 +1414,7 @@ pub fn declaration_pass(inout ctx: Ctx, in decls: Decls, inout fe: Fe, inout r#o
             endl(inout r#out);
             continue;
         }
-        validate_trait(in ctx, in decls, in fe, trait_row, inout r#out);
+        validate_trait(in ctx, in decls, in fe, trait_row, inout scratch.seen, inout r#out);
         set_by_symbol(inout fe.trait_of, trait_row.name, n32(inc(i)));
     }
     for i in 0..decls.confs.len() {
@@ -1437,6 +1471,7 @@ pub fn declaration_pass(inout ctx: Ctx, in decls: Decls, inout fe: Fe, inout r#o
             conf,
             key,
             decls.trait_row(w(key)),
+            inout scratch,
             inout r#out
         );
         fe.acc_conf.push(n32(i));
@@ -1503,7 +1538,7 @@ pub fn declaration_pass(inout ctx: Ctx, in decls: Decls, inout fe: Fe, inout r#o
         let conf = decls.conf(w(u32_at(in fe.acc_conf, j)));
         let trait_row = decls.trait_row(w(u32_at(in fe.acc_trait, j)));
         let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if lower_err(inout ctx, in decls, in fe, conf, trait_row, inout err) {
+        if lower_err(inout ctx, in decls, in fe, conf, trait_row, inout scratch.path, inout err) {
             head(inout r#out, "E0607", conf.span_start, conf.span_end);
             put(inout r#out, "cannot lower ");
             path_text(inout r#out, in ctx.names, in decls, conf.model, u32_at(in fe.acc_path, j));

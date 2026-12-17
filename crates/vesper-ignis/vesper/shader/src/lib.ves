@@ -163,7 +163,7 @@ fn verify_shader_layout(
     in fields: Slice[WireField]
 ) -> Result[Unit, ShaderArtifactError] {
     let start = reflection.program.bitcode_offset;
-    let end = wrapping_add(start, reflection.program.bitcode_size);
+    let end = start +% reflection.program.bitcode_size;
     let outcome: LayoutCheck = handle Fail[BitstreamError] in {
         let records = reflection_metadata(in object, reflection);
         handle Fail[ConstantError] in {
@@ -208,10 +208,10 @@ pub fn reflection_module(in bytes: Slice[u8]) -> Result[DxilReflection, DxilErro
         Result::Err(error) => return Result::Err(error),
     };
     let start = reflection.bitcode_offset;
-    let end = wrapping_add(start, reflection.bitcode_size);
+    let end = start +% reflection.bitcode_size;
     handle Fail[BitstreamError] in {
         let module = find_module(in bytes[start..end]);
-        DxilReflection { program: reflection, module: module }
+        DxilReflection { program: reflection, module }
     } with {
         return value => Result::Ok(value),
         raise(error, _resume) => Result::Err(DxilError::ReflectionBitstream(error)),
@@ -226,10 +226,10 @@ pub fn reflection_metadata(
 ) -> BlockContents eff [Fail[BitstreamError]] {
     let start = reflection.program.bitcode_offset;
     let size = reflection.program.bitcode_size;
-    if start > bytes.len() || size > wrapping_sub(bytes.len(), start) {
+    if start > bytes.len() || size > (bytes.len() -% start) {
         return Fail::raise(BitstreamError::BitstreamTruncated);
     }
-    let bitcode = bytes[start..wrapping_add(start, size)];
+    let bitcode = bytes[start..(start +% size)];
     let module = read_local_block(in bitcode, reflection.module);
     let mut metadata = empty_contents();
     let mut found = false;
@@ -258,30 +258,26 @@ fn word(in bytes: Slice[u8], at: u64) -> u64 {
 
 fn program(in bytes: Slice[u8], start: u64, size: u64) -> Result[DxilProgram, DxilError] {
     if size < PROGRAM_HEADER_BYTES
-        || wrapping_mul(word(in bytes, wrapping_add(start, PROGRAM_SIZE_OFFSET)), WORD_BYTES)
-            != size
-        || word(in bytes, wrapping_add(start, BITCODE_HEADER_OFFSET)) != DXIL_MAGIC
+        || (word(in bytes, start +% PROGRAM_SIZE_OFFSET) *% WORD_BYTES) != size
+        || word(in bytes, start +% BITCODE_HEADER_OFFSET) != DXIL_MAGIC
     {
         return Result::Err(DxilError::ProgramHeader);
     }
-    let offset = wrapping_add(
-        BITCODE_HEADER_OFFSET,
-        word(in bytes, wrapping_add(start, BITCODE_OFFSET_FIELD))
-    );
-    let length = word(in bytes, wrapping_add(start, BITCODE_SIZE_FIELD));
+    let offset = BITCODE_HEADER_OFFSET +% word(in bytes, start +% BITCODE_OFFSET_FIELD);
+    let length = word(in bytes, start +% BITCODE_SIZE_FIELD);
     if offset < PROGRAM_HEADER_BYTES
         || offset > size
         || length < WORD_BYTES
-        || length > wrapping_sub(size, offset)
+        || length > (size -% offset)
     {
         return Result::Err(DxilError::BitcodeBounds);
     }
-    let bitcode = wrapping_add(start, offset);
+    let bitcode = start +% offset;
     if word(in bytes, bitcode) != LLVM_BITCODE_MAGIC {
         return Result::Err(DxilError::BitcodeMagic);
     }
     // ShaderKind is the high half of the first program word.
-    let version_and_kind = word(in bytes, wrapping_add(start, SHADER_MODEL_OFFSET));
+    let version_and_kind = word(in bytes, start +% SHADER_MODEL_OFFSET);
     Result::Ok(DxilProgram {
         shader_model: version_and_kind & LOW_BYTE_MASK,
         shader_kind: wrapping_shr_u64(version_and_kind, SHADER_KIND_SHIFT) & LOW_U16_MASK,
@@ -365,7 +361,7 @@ pub fn read_dxil(in bytes: Slice[u8]) -> Result[DxilProgram, DxilError] {
 pub fn read_dxil_reflection(in bytes: Slice[u8]) -> Result[DxilProgram, DxilError] {
     if bytes.len() >= PART_HEADER_BYTES && word(in bytes, 0) == STAT_MAGIC {
         let size = word(in bytes, WORD_BYTES);
-        if size != wrapping_sub(bytes.len(), PART_HEADER_BYTES) {
+        if size != (bytes.len() -% PART_HEADER_BYTES) {
             return Result::Err(DxilError::PartBounds);
         }
         return program(in bytes, PART_HEADER_BYTES, size);
@@ -395,25 +391,25 @@ fn read_container_part(in bytes: Slice[u8], tag: u64) -> Result[RootSignatureRan
         return Result::Err(DxilError::ContainerVersion);
     }
     let count = word(in bytes, PART_COUNT_OFFSET);
-    let table_size = wrapping_mul(count, WORD_BYTES);
-    if table_size > wrapping_sub(length, CONTAINER_HEADER_BYTES) {
+    let table_size = count *% WORD_BYTES;
+    if table_size > (length -% CONTAINER_HEADER_BYTES) {
         return Result::Err(DxilError::PartTable);
     }
-    let mut previous_end = wrapping_add(CONTAINER_HEADER_BYTES, table_size);
+    let mut previous_end = CONTAINER_HEADER_BYTES +% table_size;
     let mut program_start = 0;
     let mut program_size = 0;
     for i in 0..count {
-        let slot = wrapping_add(CONTAINER_HEADER_BYTES, wrapping_mul(i, WORD_BYTES));
+        let slot = CONTAINER_HEADER_BYTES +% (i *% WORD_BYTES);
         let part = word(in bytes, slot);
-        if part < previous_end || part > length || wrapping_sub(length, part) < PART_HEADER_BYTES {
+        if part < previous_end || part > length || (length -% part) < PART_HEADER_BYTES {
             return Result::Err(DxilError::PartBounds);
         }
-        let start = wrapping_add(part, PART_HEADER_BYTES);
-        let size = word(in bytes, wrapping_add(part, WORD_BYTES));
-        if size > wrapping_sub(length, start) {
+        let start = part +% PART_HEADER_BYTES;
+        let size = word(in bytes, part +% WORD_BYTES);
+        if size > (length -% start) {
             return Result::Err(DxilError::PartBounds);
         }
-        previous_end = wrapping_add(start, size);
+        previous_end = start +% size;
         if word(in bytes, part) == tag {
             if program_start != 0 {
                 return Result::Err(match tag {

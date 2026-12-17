@@ -32,7 +32,7 @@ pub copy struct Witness {
     pub name_end: u64
 }
 
-fn at(in words: ChunkSeq[u64], index: u64) -> u64 {
+fn at(in words: Slice[u64], index: u64) -> u64 {
     words.try_get(index).unwrap_or(0)
 }
 
@@ -42,9 +42,9 @@ pub fn bit(word: u64, index: u64) -> bool {
 
 fn returned(arity: u64, bits: u64, result: bool, block: u64) -> Witness {
     Witness {
-        arity: arity,
-        bits: bits,
-        result: result,
+        arity,
+        bits,
+        result,
         return_block: block,
         alternative_allowed: false,
         mutable_params: 0,
@@ -60,18 +60,14 @@ fn execute(in tape: ChunkSeq[u64], in runtime: ChunkSeq[u8]) -> Option[Witness] 
     let (value, block) = run_boolean(in runtime.as_slice(), in tape.as_slice())?;
     let mut bits: u64 = 0;
     for i in 0..tape.len() {
-        bits = bits | shl(at(in tape, i), wrapping_u32(i));
+        bits = bits | shl(at(in tape.as_slice(), i), wrapping_u32(i));
     }
     Option::Some(returned(tape.len(), bits, value, block))
 }
 
 fn violates(w: Witness, pre: u64, post: u64) -> bool {
     let rows = shl(1, wrapping_u32(w.arity));
-    let row = if w.result {
-        wrapping_add(rows, w.bits)
-    } else {
-        w.bits
-    };
+    let row = if w.result { rows +% w.bits } else { w.bits };
     bit(pre, w.bits) && !bit(post, row)
 }
 
@@ -106,7 +102,7 @@ pub struct DeferredReplay {
 }
 
 pub fn deferred(enabled: bool) -> DeferredReplay {
-    DeferredReplay { prepass_ms: 0, enabled: enabled, plan: Option::None }
+    DeferredReplay { prepass_ms: 0, enabled, plan: Option::None }
 }
 
 fn replay_target(in lowered: L, in name: Str) -> Option[u64] {
@@ -194,7 +190,7 @@ fn make_plan(
     {
         return Option::None;
     }
-    let outputs = wrapping_add(wrapping_sub(post_width, arity), if unit_result { 0 } else { 1 });
+    let outputs = (post_width -% arity) +% (if unit_result { 0 } else { 1 });
     let function = replay_target(in lowered, in name)?;
     let f = lowered.program.function(function);
     if lowered.program.op(f.ha) != arity {
@@ -215,23 +211,23 @@ fn make_plan(
     let rows = shl(1, wrapping_u32(arity));
     Option::Some(ReplayPlan {
         active: ChunkSeq::new[Candidate](),
-        runtime: runtime,
-        arity: arity,
-        mutable_params: mutable_params,
-        unit_result: unit_result,
+        runtime,
+        arity,
+        mutable_params,
+        unit_result,
         output_rows: shl(1, wrapping_u32(outputs)),
-        post: post,
-        name_start: name_start,
-        name_end: wrapping_add(name_start, name.len()),
-        edges: edges,
-        pending: pre & wrapping_sub(shl(1, wrapping_u32(rows)), 1),
+        post,
+        name_start,
+        name_end: name_start +% name.len(),
+        edges,
+        pending: pre & (shl(1, wrapping_u32(rows)) -% 1),
         completed: 0,
         remaining: budget
     })
 }
 
 pub fn has_replay_work(in plan: ReplayPlan) -> bool {
-    plan.active.len() != 0 || (plan.remaining != 0 && plan.pending != 0)
+    !plan.active.is_empty() || (plan.remaining != 0 && plan.pending != 0)
 }
 
 // Prefer a feasible opposite edge after each completed execution. A row is
@@ -245,7 +241,7 @@ fn start_candidate(inout plan: ReplayPlan) -> Option[Candidate] {
         let mut allowed: u64 = 0;
         let mut can_fail = false;
         for assignment in 0..plan.output_rows {
-            if bit(plan.post, wrapping_add(row, wrapping_mul(assignment, rows))) {
+            if bit(plan.post, row +% (assignment *% rows)) {
                 allowed = allowed | shl(1, wrapping_u32(assignment));
             } else {
                 can_fail = true;
@@ -254,10 +250,11 @@ fn start_candidate(inout plan: ReplayPlan) -> Option[Candidate] {
         if !can_fail {
             continue;
         }
-        plan.remaining = wrapping_sub(plan.remaining, 1);
+        plan.remaining = plan.remaining -% 1;
         let mut tape = ChunkSeq::new[u64]();
+        tape.resize(plan.arity, 0);
         for i in 0..plan.arity {
-            tape.push(if bit(row, i) { 1 } else { 0 });
+            let _ = tape.try_set(i, if bit(row, i) { 1 } else { 0 });
         }
         let execution = start_boolean_execution(
             in plan.runtime.as_slice(),
@@ -265,7 +262,7 @@ fn start_candidate(inout plan: ReplayPlan) -> Option[Candidate] {
             plan.mutable_params,
             plan.unit_result
         )?;
-        return Option::Some(Candidate { execution: execution, row: row, allowed: allowed });
+        return Option::Some(Candidate { execution, row, allowed });
     }
     Option::None
 }
@@ -274,7 +271,7 @@ fn start_candidate(inout plan: ReplayPlan) -> Option[Candidate] {
 // owner. The input and the active machine survive across ticks; a partial
 // execution never yields a witness.
 pub fn advance_quantum(inout plan: ReplayPlan) -> Option[Witness] {
-    if plan.active.len() == 0 {
+    if plan.active.is_empty() {
         let candidate = start_candidate(inout plan)?;
         plan.active.push(sink candidate);
         return Option::None;
@@ -303,7 +300,7 @@ pub fn advance_quantum(inout plan: ReplayPlan) -> Option[Witness] {
             if bit(observation.final_args, i) {
                 output = output | shl(1, index);
             }
-            index = wrapping_add(index, 1);
+            index = index +% 1;
         }
     }
     if observation.result {
@@ -327,7 +324,7 @@ pub fn advance_quantum(inout plan: ReplayPlan) -> Option[Witness] {
 pub fn advance_replay(inout plan: ReplayPlan) -> Option[Witness] {
     loop {
         let result = advance_quantum(inout plan);
-        if plan.active.len() == 0 {
+        if plan.active.is_empty() {
             return result;
         }
     }
@@ -347,7 +344,7 @@ pub fn find_contract(
     if mutable_params == 0 && !unit_result {
         let mut w = find(in lowered, in name, arity, pre, post, budget)?;
         w.name_start = name_start;
-        w.name_end = wrapping_add(name_start, name.len());
+        w.name_end = name_start +% name.len();
         return Option::Some(w);
     }
     let mut plan = make_plan(
@@ -390,21 +387,21 @@ pub fn find(
     let rows = shl(1, wrapping_u32(arity));
     let mut runs: u64 = 0;
     for i in 0..rows {
-        let row = wrapping_sub(wrapping_sub(rows, 1), i);
+        let row = (rows -% 1) -% i;
         if !bit(pre, row) {
             continue;
         }
         if runs >= budget {
             return Option::None;
         }
-        runs = wrapping_add(runs, 1);
+        runs = runs +% 1;
         let mut tape = ChunkSeq::new[u64]();
         for j in 0..arity {
             tape.push(if bit(row, j) { 1 } else { 0 });
         }
         match execute(in tape, in runtime) {
             Option::Some(w) => if violates(w, pre, post) {
-                let remaining = wrapping_sub(budget, runs);
+                let remaining = budget -% runs;
                 let limit = if remaining < MAX_SHRINK_RUNS {
                     remaining
                 } else {
@@ -433,7 +430,7 @@ pub fn find(
                 let alternative = if best.result {
                     best.bits
                 } else {
-                    wrapping_add(rows, best.bits)
+                    rows +% best.bits
                 };
                 best.alternative_allowed = bit(post, alternative);
                 best.post_bits = best.bits;

@@ -14,6 +14,8 @@ const S_IMPORT: u8 = 2;
 const S_FUNCTION: u8 = 3;
 const S_EXPORT: u8 = 7;
 const S_CODE: u8 = 10;
+// Local count, i32.const with its one-byte version, and end.
+const PROTOCOL_BODY_BYTES: u8 = 4;
 const OP_I32_CONST: u8 = 65;
 const OP_GET: u8 = 32;
 const OP_SET: u8 = 33;
@@ -96,11 +98,13 @@ fn export_fn(inout output: ChunkSeq[u8], in name: Slice[u8], index: u8) {
 }
 
 fn export_step_fn(inout output: ChunkSeq[u8], in name: Slice[u8], index: u8) {
-    let mut full = ChunkSeq::new[u8]();
-    full.extend(in SANDBOX_STEP_NAME.as_bytes());
-    full.push(b'#');
-    full.extend(in name);
-    export_fn(inout output, in full.as_slice(), index);
+    let prefix = SANDBOX_STEP_NAME.as_bytes();
+    put_uleb(inout output, prefix.len() +% 1 +% name.len());
+    output.extend(in prefix);
+    output.push(b'#');
+    output.extend(in name);
+    output.push(KIND_FUNC);
+    output.push(index);
 }
 
 fn op(inout code: ChunkSeq[u8], instruction: u8, operand: u8) {
@@ -121,7 +125,7 @@ fn reject_empty_arg(inout code: ChunkSeq[u8], arg_count: u8, offset: u8, skip_wh
     op(inout code, OP_IF, CODE_I32);
     op(inout code, OP_I32_CONST, 0);
     code.push(OP_ELSE);
-    load_arg(inout code, wrapping_add(offset, STRING_LENGTH_OFFSET));
+    load_arg(inout code, offset +% STRING_LENGTH_OFFSET);
     code.push(OP_EQZ);
     code.push(OP_END);
     code.push(OP_OR);
@@ -212,10 +216,10 @@ fn run_body(with_mode: bool) -> ChunkSeq[u8] {
 
 // Bridge the canonical step ABI to a guest command with an optional mode
 // string after the former arguments. Both modules share the guest's memory.
-pub fn sandbox_adapter_module(with_mode: bool) -> ChunkSeq[u8] {
+pub fn sandbox_adapter_module(with_mode: bool, inout body: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let mut output = ChunkSeq::new[u8]();
     module_head(inout output);
-    let mut body = ChunkSeq::new[u8]();
+    body.clear();
     body.push(
         if with_mode {
             TYPE_COUNT + 1
@@ -262,11 +266,10 @@ pub fn sandbox_adapter_module(with_mode: bool) -> ChunkSeq[u8] {
 
     body.clear();
     body.push(DEFINED_FUNCTIONS);
-    let mut protocol = ChunkSeq::new[u8]();
-    protocol.push(0);
-    op(inout protocol, OP_I32_CONST, PROTOCOL_VERSION);
-    protocol.push(OP_END);
-    put_bytes(inout body, in protocol.as_slice());
+    body.push(PROTOCOL_BODY_BYTES);
+    body.push(0);
+    op(inout body, OP_I32_CONST, PROTOCOL_VERSION);
+    body.push(OP_END);
     let run = run_body(with_mode);
     put_bytes(inout body, in run.as_slice());
     section(inout output, S_CODE, in body.as_slice());

@@ -16,7 +16,7 @@ use @vesper-std/fs::{IoError, is_file_path};
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_start, list_dir_path};
 use @vesper-std/process::{
     ProcCommand, arg_bytes, capture, command_path, env_bytes, null, release, spawn, stderr_stream,
-    stdio, stdout as child_stdout, stdout_stream, success, wait
+    stdio, stdout as child_stdout, stdout_stream, success
 };
 
 // The environment variable of the 32-bit Program Files directory, and
@@ -101,7 +101,7 @@ fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Ff
         let child = joined(in dir, in "\\", in name);
         let probe = joined(in child.as_slice(), in "", in marker);
         if is_file_path(in probe.as_slice())
-            && (best.len() == 0 || msvc_version_newer(in name, in best.as_slice()))
+            && (best.is_empty() || msvc_version_newer(in name, in best.as_slice()))
         {
             best = ChunkSeq::new[u8]();
             best.extend(in name);
@@ -133,7 +133,7 @@ fn installation(in program_files: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ff
         Result::Ok(child) => child,
         Result::Err(_) => return none,
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let text = child_stdout(in child);
     release(sink child);
     let ok = match waited {
@@ -196,7 +196,7 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
         },
     };
     let root = installation(in program_files.as_slice());
-    if root.len() == 0 {
+    if root.is_empty() {
         return tools;
     }
     let toolsets = joined(in root.as_slice(), in MSVC_TOOLSETS, in "".as_bytes());
@@ -204,7 +204,7 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
     push_str(inout marker, in MSVC_LINKER_DIR);
     push_str(inout marker, in MSVC_LINK);
     let version = newest_child(in toolsets.as_slice(), in marker.as_slice());
-    if version.len() == 0 {
+    if version.is_empty() {
         return tools;
     }
     let kits = joined(in program_files.as_slice(), in KITS_LIB, in "".as_bytes());
@@ -212,7 +212,7 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
     push_str(inout ucrt_marker, in UCRT_X64);
     push_str(inout ucrt_marker, in UCRT_STATIC);
     let sdk = newest_child(in kits.as_slice(), in ucrt_marker.as_slice());
-    if sdk.len() == 0 {
+    if sdk.is_empty() {
         return tools;
     }
     let toolset = joined(in toolsets.as_slice(), in "\\", in version.as_slice());
@@ -263,7 +263,7 @@ fn find_in_path_with(
     };
     let all = candidates.as_slice();
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(all.len(), 1) {
+    for i in 0..(all.len() +% 1) {
         let at_end = i == all.len();
         let is_nul = !at_end && match all.try_get(i) {
             Option::Some(b) => b == NUL,
@@ -271,8 +271,8 @@ fn find_in_path_with(
         };
         if at_end || is_nul {
             let candidate = all[start..i];
-            start = wrapping_add(i, 1);
-            if candidate.len() != 0 && is_file_path(in candidate) {
+            start = i +% 1;
+            if !candidate.is_empty() && is_file_path(in candidate) {
                 r#out.extend(in candidate);
                 return r#out;
             }
@@ -293,9 +293,10 @@ pub fn has_lib_env() -> bool eff [Ffi[StdEnv]] {
 // Give `command` the `LIB` and `PATH` of `tools` (found by `find_msvc_if`),
 // the linker's directory ahead of the caller's own `PATH`.
 pub fn apply_library_environment(
-    inout command: ProcCommand,
+    sink command: ProcCommand,
     in tools: MsvcTools
-) eff [Ffi[StdEnv], Ffi[StdProcess]] {
+) -> ProcCommand eff [Ffi[StdEnv]] {
+    let mut command = command;
     env_bytes(inout command, in LIB_VARIABLE, in tools.lib.as_slice());
     let old = var_bytes(in PATH_VARIABLE);
     let search = match old {
@@ -303,16 +304,18 @@ pub fn apply_library_environment(
         Option::None => msvc_search_path(in tools.bin.as_slice(), false, in "".as_bytes()),
     };
     env_bytes(inout command, in PATH_VARIABLE, in search.as_slice());
+    command
 }
 
 // Give `command` the environment a `cl.exe` run needs: what
 // `apply_library_environment` sets, and `INCLUDE`.
 pub fn apply_compile_environment(
-    inout command: ProcCommand,
+    sink command: ProcCommand,
     in tools: MsvcTools
-) eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    apply_library_environment(inout command, in tools);
+) -> ProcCommand eff [Ffi[StdEnv]] {
+    let mut command = apply_library_environment(sink command, in tools);
     env_bytes(inout command, in INCLUDE_VARIABLE, in tools.include.as_slice());
+    command
 }
 
 test {

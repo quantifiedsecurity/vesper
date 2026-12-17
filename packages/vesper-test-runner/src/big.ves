@@ -7,8 +7,7 @@ use @vesper-std/bytes::ascii::{
 };
 use @vesper/front::util::{integer_radix};
 use self::util::{
-    HEX_LETTER_BASE, HEX_PREFIX_BYTES, HEX_UPPER_LETTER_BASE, NOT_A_DIGIT, U32_MASK, add, byte, inc,
-    sub
+    HEX_LETTER_BASE, HEX_PREFIX_BYTES, HEX_UPPER_LETTER_BASE, NOT_A_DIGIT, U32_MASK, byte, inc
 };
 
 // A magnitude in 32-bit limbs: a limb's bits, the limbs of 128 bits, and
@@ -34,27 +33,27 @@ fn none() -> Big {
 // `m`; `ok` is false past `i128::MAX`.
 fn mul_add(x: Big, m: u64, a: u64) -> Big {
     let mask: u64 = U32_MASK;
-    let lo_low = wrapping_add(wrapping_mul(x.lo & mask, m), a);
-    let lo_high = wrapping_add(wrapping_mul(x.lo >> LIMB_BITS, m), lo_low >> LIMB_BITS);
+    let lo_low = ((x.lo & mask) *% m) +% a;
+    let lo_high = ((x.lo >> LIMB_BITS) *% m) +% (lo_low >> LIMB_BITS);
     let lo = (lo_low & mask) | wrapping_shl_u64(lo_high, LIMB_BITS);
     let carry = lo_high >> LIMB_BITS;
     // x.hi < 2^63 and m <= 16, so the product stays below 2^67: check it
     // in halves.
-    let hi_low = wrapping_add(wrapping_mul(x.hi & mask, m), carry);
-    let hi_high = wrapping_add(wrapping_mul(x.hi >> LIMB_BITS, m), hi_low >> LIMB_BITS);
+    let hi_low = ((x.hi & mask) *% m) +% carry;
+    let hi_high = ((x.hi >> LIMB_BITS) *% m) +% (hi_low >> LIMB_BITS);
     if hi_high >= HIGH_LIMB_SIGN {
         return none();
     }
-    Big { ok: true, neg: false, hi: (hi_low & mask) | wrapping_shl_u64(hi_high, LIMB_BITS), lo: lo }
+    Big { ok: true, neg: false, hi: (hi_low & mask) | wrapping_shl_u64(hi_high, LIMB_BITS), lo }
 }
 
 fn digit(ascii: u8, hex: bool) -> u64 {
     if ascii >= DIGIT_ZERO && ascii <= DIGIT_NINE {
-        widen_u64(wrapping_sub(ascii, DIGIT_ZERO))
+        widen_u64(ascii -% DIGIT_ZERO)
     } else if hex && ascii >= LOWER_A && ascii <= LOWER_F {
-        widen_u64(wrapping_sub(ascii, HEX_LETTER_BASE))
+        widen_u64(ascii -% HEX_LETTER_BASE)
     } else if hex && ascii >= UPPER_A && ascii <= UPPER_F {
-        widen_u64(wrapping_sub(ascii, HEX_UPPER_LETTER_BASE))
+        widen_u64(ascii -% HEX_UPPER_LETTER_BASE)
     } else {
         NOT_A_DIGIT
     }
@@ -124,39 +123,39 @@ pub fn as_u64(value: Big) -> (bool, u64) {
     }
 }
 
+const DECIMAL_RADIX: u64 = 10;
+
 // Appends the decimal spelling of `value` (`i128::to_string`).
 pub fn push_big(inout r#out: ChunkSeq[u8], value: Big) {
     if value.neg {
         r#out.push(HYPHEN);
     }
     let mask: u64 = U32_MASK;
-    let mut limbs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    limbs.push(value.hi >> LIMB_BITS);
-    limbs.push(value.hi & mask);
-    limbs.push(value.lo >> LIMB_BITS);
-    limbs.push(value.lo & mask);
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    loop {
-        let mut rem: u64 = 0;
-        let mut nonzero = false;
-        for k in 0..LIMBS {
-            let limb = limbs.try_get(k).unwrap_or(0);
-            let cur = wrapping_shl_u64(rem, LIMB_BITS) | limb;
-            let quot = cur / 10;
-            rem = cur % 10;
-            let ok = limbs.try_set(k, quot);
-            if quot != 0 {
-                nonzero = true;
-            }
-        }
-        digits.push(wrapping_u8(add(rem, widen_u64(DIGIT_ZERO))));
-        if !nonzero {
-            break;
+    let mut limbs: [u64; LIMBS] = [
+        value.hi >> LIMB_BITS,
+        value.hi & mask,
+        value.lo >> LIMB_BITS,
+        value.lo & mask
+    ];
+    append_limbs(inout r#out, inout limbs);
+}
+
+// Each recursive call divides the magnitude by ten. At most 39 calls
+// are live, and each appends its one remainder on the way back.
+fn append_limbs(inout dst: ChunkSeq[u8], inout limbs: [u64; LIMBS]) {
+    let mut rem: u64 = 0;
+    let mut nonzero = false;
+    for i in 0..limbs.len() {
+        let dividend = (rem << LIMB_BITS) +% limbs[i];
+        let quotient = dividend / DECIMAL_RADIX;
+        rem = dividend % DECIMAL_RADIX;
+        limbs[i] = quotient;
+        if quotient != 0 {
+            nonzero = true;
         }
     }
-    let n = digits.len();
-    for k in 0..n {
-        let digit_byte = digits.try_get(sub(sub(n, 1), k)).unwrap_or(DIGIT_ZERO);
-        r#out.push(digit_byte);
+    if nonzero {
+        append_limbs(inout dst, inout limbs);
     }
+    dst.push(DIGIT_ZERO +% wrapping_u8(rem));
 }

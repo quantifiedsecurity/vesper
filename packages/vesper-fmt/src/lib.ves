@@ -205,19 +205,19 @@ const E_IDEMPOTENT: u64 = 12;
 const U64_MAX: u64 = 18446744073709551615;
 
 fn fail(code: u64) eff [Fail[FmtFail]] {
-    Fail::raise(FmtFail { code: code, offset: 0 });
+    Fail::raise(FmtFail { code, offset: 0 });
 }
 
 fn fail_at(offset: u64) eff [Fail[FmtFail]] {
-    Fail::raise(FmtFail { code: E_SYNTAX, offset: offset });
+    Fail::raise(FmtFail { code: E_SYNTAX, offset });
 }
 
 // `a + b`, or `Overflow`.
 fn cadd(a: u64, b: u64) -> u64 eff [Fail[FmtFail]] {
-    if a > wrapping_sub(U64_MAX, b) {
+    if a > (U64_MAX -% b) {
         fail(E_OVERFLOW);
     }
-    wrapping_add(a, b)
+    (a +% b)
 }
 
 fn min64(a: u64, b: u64) -> u64 {
@@ -303,7 +303,7 @@ fn doc_new(in lim: Limits, capacity: u64) -> Doc {
     }
 }
 
-fn u32_at(in s: ChunkSeq[u32], i: u64) -> u64 {
+fn u32_at(in s: Slice[u32], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
@@ -318,21 +318,15 @@ fn kind_at(in d: Doc, id: u64) -> u8 {
 }
 
 fn width_at(in d: Doc, id: u64) -> u64 {
-    match d.width.try_get(id) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    d.width.try_get(id).unwrap_or(0)
 }
 
 fn depth_at(in d: Doc, id: u64) -> u64 {
-    u32_at(in d.depth, id)
+    u32_at(in d.depth.as_slice(), id)
 }
 
 fn byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(c) => c,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // Unicode scalars in `s[a..b]` (UTF-8 lead bytes).
@@ -340,7 +334,7 @@ fn chars(in s: Slice[u8], a: u64, b: u64) -> u64 {
     let mut n: u64 = 0;
     for i in a..b {
         if (byte(in s, i) & 192) != 128 {
-            n = wrapping_add(n, 1);
+            n = n +% 1;
         }
     }
     n
@@ -358,7 +352,7 @@ fn has_break(in s: Slice[u8], a: u64, b: u64) -> bool {
 }
 
 fn add_node(
-    inout d: Doc,
+    inout d.{a, b, depth, kind, width}: Doc,
     kind: u8,
     a: u64,
     b: u64,
@@ -377,7 +371,7 @@ fn add_node(
     id
 }
 
-fn begin(inout d: Doc) eff [Fail[FmtFail]] {
+fn begin(inout d.{w, kind, max_nodes}: Doc) eff [Fail[FmtFail]] {
     charge(inout d.w, 1);
     if d.kind.len() >= d.max_nodes {
         fail(E_NODE);
@@ -386,18 +380,18 @@ fn begin(inout d: Doc) eff [Fail[FmtFail]] {
 
 // `Doc::Text` or `Doc::Comment` of `src[s..e]`.
 fn push_text(
-    inout d: Doc,
+    inout d.{a, b, depth, kind, max_nodes, w, width}: Doc,
     in src: Slice[u8],
     s: u64,
     e: u64,
     comment: bool
 ) -> u64 eff [Fail[FmtFail]] {
     begin(inout d);
-    charge(inout d.w, wrapping_sub(e, s));
+    charge(inout d.w, e -% s);
     let line_comment = comment
-        && wrapping_sub(e, s) >= 2
+        && (e -% s) >= 2
         && byte(in src, s) == 47
-        && byte(in src, wrapping_add(s, 1)) == 47;
+        && byte(in src, s +% 1) == 47;
     let width = if line_comment || has_break(in src, s, e) {
         NONE
     } else {
@@ -409,7 +403,10 @@ fn push_text(
 
 // A leaf without a source range: `HardLine`, `SoftLineOrSpace`,
 // `SoftLineOrEmpty`, `Text(" ")` or `Text("\n")`.
-fn push_leaf(inout d: Doc, kind: u8) -> u64 eff [Fail[FmtFail]] {
+fn push_leaf(
+    inout d.{a, b, depth, kind, max_nodes, w, width}: Doc,
+    kind: u8
+) -> u64 eff [Fail[FmtFail]] {
     begin(inout d);
     let width = if kind == D_HARD || kind == D_NEWLINE {
         NONE
@@ -452,7 +449,7 @@ fn push_concat_range(
     end: u64
 ) -> u64 eff [Fail[FmtFail]] {
     begin(inout d);
-    let n = wrapping_sub(end, start);
+    let n = end -% start;
     if n > d.max_nodes {
         fail(E_NODE);
     }
@@ -489,7 +486,7 @@ fn push_concat2(inout d: Doc, x: u64, y: u64) -> u64 eff [Fail[FmtFail]] {
 fn text_len(in d: Doc, id: u64) -> u64 {
     let k = kind_at(in d, id);
     if k == D_TEXT || k == D_COMMENT {
-        wrapping_sub(u32_at(in d.b, id), u32_at(in d.a, id))
+        u32_at(in d.b.as_slice(), id) -% u32_at(in d.a.as_slice(), id)
     } else if k == D_SPACE || k == D_NEWLINE {
         1
     } else {
@@ -528,7 +525,7 @@ fn push_frame(in d: Doc, inout frames: ChunkSeq[u64], id: u64, flat: bool) eff [
 fn following_width(
     inout d: Doc,
     in src: Slice[u8],
-    in pending: ChunkSeq[u64],
+    in pending: Slice[u64],
     remaining: u64
 ) -> u64 eff [Fail[FmtFail]] {
     let mut width: u64 = 0;
@@ -539,11 +536,8 @@ fn following_width(
         if p == 0 {
             break;
         }
-        p = wrapping_sub(p, 1);
-        let top = match pending.try_get(p) {
-            Option::Some(e) => e,
-            Option::None => 0,
-        };
+        p = p -% 1;
+        let top = pending.try_get(p).unwrap_or(0);
         frames.truncate(0);
         frames.push(entry(0, entry_flat(top), entry_id(top)));
         loop {
@@ -552,20 +546,17 @@ fn following_width(
                 break;
             }
             charge(inout d.w, 1);
-            let last = wrapping_sub(nf, 1);
-            let frame = match frames.try_get(last) {
-                Option::Some(e) => e,
-                Option::None => 0,
-            };
+            let last = nf -% 1;
+            let frame = frames.try_get(last).unwrap_or(0);
             let fid = entry_id(frame);
             let fflat = entry_flat(frame);
             let mut vid: u64 = fid;
             let vflat = fflat;
             if kind_at(in d, fid) == D_CONCAT {
                 let next = entry_rest(frame);
-                if next < u32_at(in d.b, fid) {
-                    frames.try_set(last, entry(wrapping_add(next, 1), fflat, fid));
-                    vid = u32_at(in d.kids, wrapping_add(u32_at(in d.a, fid), next));
+                if next < u32_at(in d.b.as_slice(), fid) {
+                    frames.try_set(last, entry(next +% 1, fflat, fid));
+                    vid = u32_at(in d.kids.as_slice(), u32_at(in d.a.as_slice(), fid) +% next);
                 } else {
                     frames.truncate(last);
                     continue;
@@ -577,13 +568,13 @@ fn following_width(
             charge(inout d.w, text_len(in d, vid));
             let k = kind_at(in d, vid);
             if k == D_TEXT || k == D_COMMENT {
-                let s = u32_at(in d.a, vid);
-                let e = u32_at(in d.b, vid);
+                let s = u32_at(in d.a.as_slice(), vid);
+                let e = u32_at(in d.b.as_slice(), vid);
                 let cut = if s >= e {
                     e
                 } else {
                     match src[s..e].find_either(10, 13) {
-                        Option::Some(j) => wrapping_add(s, j),
+                        Option::Some(j) => s +% j,
                         Option::None => e,
                     }
                 };
@@ -603,10 +594,10 @@ fn following_width(
                     width = cadd(width, 1);
                 }
             } else if k == D_NEST {
-                push_frame(in d, inout frames, u32_at(in d.b, vid), vflat);
+                push_frame(in d, inout frames, u32_at(in d.b.as_slice(), vid), vflat);
                 continue;
             } else if k == D_GROUP {
-                push_frame(in d, inout frames, u32_at(in d.a, vid), false);
+                push_frame(in d, inout frames, u32_at(in d.a.as_slice(), vid), false);
                 continue;
             } else if k == D_CONCAT {
                 push_frame(in d, inout frames, vid, vflat);
@@ -620,7 +611,7 @@ fn following_width(
     width
 }
 
-fn append_check(in r#out: ChunkSeq[u8], n: u64, max: u64) eff [Fail[FmtFail]] {
+fn append_check(in r#out: Slice[u8], n: u64, max: u64) eff [Fail[FmtFail]] {
     if cadd(r#out.len(), n) > max {
         fail(E_OUTPUT);
     }
@@ -628,10 +619,7 @@ fn append_check(in r#out: ChunkSeq[u8], n: u64, max: u64) eff [Fail[FmtFail]] {
 
 // `Document::render`.
 fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
-    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(
-        src.len(),
-        wrapping_shr_u64(src.len(), 2)
-    ));
+    let mut r#out = ChunkSeq::with_capacity[u8](src.len() +% wrapping_shr_u64(src.len(), 2));
     let mut stack = ChunkSeq::with_capacity[u64](64);
     stack.push(entry(0, false, root));
     let mut column: u64 = 0;
@@ -641,11 +629,8 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
         if ns == 0 {
             break;
         }
-        let top = match stack.try_get(wrapping_sub(ns, 1)) {
-            Option::Some(e) => e,
-            Option::None => 0,
-        };
-        stack.truncate(wrapping_sub(ns, 1));
+        let top = stack.try_get(ns -% 1).unwrap_or(0);
+        stack.truncate(ns -% 1);
         let id = entry_id(top);
         let flat = entry_flat(top);
         let indent = entry_rest(top);
@@ -653,9 +638,9 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
         charge(inout d.w, text_len(in d, id));
         let k = kind_at(in d, id);
         if k == D_TEXT || k == D_COMMENT {
-            let s = u32_at(in d.a, id);
-            let e = u32_at(in d.b, id);
-            append_check(in r#out, wrapping_sub(e, s), max);
+            let s = u32_at(in d.a.as_slice(), id);
+            let e = u32_at(in d.b.as_slice(), id);
+            append_check(in r#out.as_slice(), e -% s, max);
             r#out.extend(src[s..e]);
             // The column after the text: its last line, or the line it
             // extends.
@@ -665,11 +650,11 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
                 if j <= s {
                     break;
                 }
-                if byte(in src, wrapping_sub(j, 1)) == 10 {
+                if byte(in src, j -% 1) == 10 {
                     nl = true;
                     break;
                 }
-                j = wrapping_sub(j, 1);
+                j = j -% 1;
             }
             column = if nl {
                 chars(in src, j, e)
@@ -677,46 +662,50 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
                 cadd(column, chars(in src, s, e))
             };
         } else if k == D_SPACE {
-            append_check(in r#out, 1, max);
+            append_check(in r#out.as_slice(), 1, max);
             r#out.push(32);
             column = cadd(column, 1);
         } else if k == D_NEWLINE {
-            append_check(in r#out, 1, max);
+            append_check(in r#out.as_slice(), 1, max);
             r#out.push(10);
             column = 0;
         } else if k == D_HARD || k == D_SOFT_SPACE || k == D_SOFT_EMPTY {
             if k == D_HARD || !flat {
-                append_check(in r#out, 1, max);
+                append_check(in r#out.as_slice(), 1, max);
                 r#out.push(10);
                 charge(inout d.w, indent);
-                append_check(in r#out, indent, max);
-                r#out.resize(wrapping_add(r#out.len(), indent), 32);
+                append_check(in r#out.as_slice(), indent, max);
+                r#out.resize(r#out.len() +% indent, 32);
                 column = indent;
             } else if k == D_SOFT_SPACE {
-                append_check(in r#out, 1, max);
+                append_check(in r#out.as_slice(), 1, max);
                 r#out.push(32);
                 column = cadd(column, 1);
             }
         } else if k == D_NEST {
-            stack.push(entry(cadd(indent, u32_at(in d.a, id)), flat, u32_at(in d.b, id)));
+            stack.push(entry(
+                cadd(indent, u32_at(in d.a.as_slice(), id)),
+                flat,
+                u32_at(in d.b.as_slice(), id)
+            ));
         } else if k == D_GROUP {
-            let inner = u32_at(in d.a, id);
+            let inner = u32_at(in d.a.as_slice(), id);
             let available = if column >= LINE_WIDTH {
                 0
             } else {
-                wrapping_sub(LINE_WIDTH, column)
+                LINE_WIDTH -% column
             };
             let width = width_at(in d, inner);
             let fits = if width != NONE && width <= available {
-                let room = wrapping_sub(available, width);
-                following_width(inout d, in src, in stack, room) <= room
+                let room = available -% width;
+                following_width(inout d, in src, in stack.as_slice(), room) <= room
             } else {
                 false
             };
             stack.push(entry(indent, fits, inner));
         } else if k == D_CONCAT {
-            let first = u32_at(in d.a, id);
-            let n = u32_at(in d.b, id);
+            let first = u32_at(in d.a.as_slice(), id);
+            let n = u32_at(in d.b.as_slice(), id);
             if cadd(stack.len(), n) > d.max_nodes {
                 fail(E_NODE);
             }
@@ -725,8 +714,8 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
                 if i == 0 {
                     break;
                 }
-                i = wrapping_sub(i, 1);
-                stack.push(entry(indent, flat, u32_at(in d.kids, wrapping_add(first, i))));
+                i = i -% 1;
+                stack.push(entry(indent, flat, u32_at(in d.kids.as_slice(), first +% i)));
             }
         }
         charge(inout d.w, 1);
@@ -827,18 +816,12 @@ fn is_binary_operator(k: u8) -> bool {
 }
 
 fn text_is(in src: Slice[u8], s: u64, e: u64, in word: Slice[u8]) -> bool {
-    if wrapping_sub(e, s) != word.len() {
+    if (e -% s) != word.len() {
         return false;
     }
     for i in 0..word.len() {
-        let a = match src.try_get(wrapping_add(s, i)) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        let b = match word.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 1,
-        };
+        let a = src.try_get(s +% i).unwrap_or(0);
+        let b = word.try_get(i).unwrap_or(1);
         if a != b {
             return false;
         }
@@ -928,7 +911,7 @@ fn opaque_word(in src: Slice[u8], s: u64, e: u64) -> bool {
 }
 
 fn next_significant(in t: Tokens, i: u64) -> u8 {
-    let mut next = wrapping_add(i, 1);
+    let mut next = i +% 1;
     loop {
         if next >= t.kind.len() {
             return K_EOF;
@@ -937,7 +920,7 @@ fn next_significant(in t: Tokens, i: u64) -> u8 {
         if !trivia(kind) {
             return kind;
         }
-        next = wrapping_add(next, 1);
+        next = next +% 1;
     }
 }
 
@@ -952,7 +935,7 @@ fn lex_hard(in src: Slice[u8]) -> Tokens eff [Fail[FmtFail]] {
         fail(E_TOKEN);
     }
     // Lexer errors are code 1 rows, in source order.
-    if d.code.len() != 0 {
+    if !d.code.is_empty() {
         let first = match d.start.try_get(0) {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
@@ -1013,17 +996,11 @@ fn gate(
         {
             fail(E_MACRO);
         }
-        let top = wrapping_sub(counts.len(), 1);
-        let mut counter = match counts.try_get(top) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        let mut step = match steps.try_get(top) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        total = wrapping_sub(total, counter);
-        let ifs = wrapping_sub(if_bases.len(), 1);
+        let top = counts.len() -% 1;
+        let mut counter = counts.try_get(top).unwrap_or(0);
+        let mut step = steps.try_get(top).unwrap_or(0);
+        total = total -% counter;
+        let ifs = if_bases.len() -% 1;
         if after_block && k == K_ELSE {
             // `} else` goes back to where its `if` started: every arm of an
             // `else if` chain is one component of the same expression, so a
@@ -1049,7 +1026,7 @@ fn gate(
             counter = 0;
             step = 0;
         } else if kind_step == STEP_OPERATOR {
-            counter = cadd(wrapping_sub(counter, step), 1);
+            counter = cadd(counter -% step, 1);
             step = 0;
         } else if kind_step == STEP_POSTFIX {
             counter = cadd(counter, 1);
@@ -1081,7 +1058,7 @@ fn gate(
             let open = if n == 0 {
                 K_EOF
             } else {
-                match stack.try_get(wrapping_sub(n, 1)) {
+                match stack.try_get(n -% 1) {
                     Option::Some(o) => o,
                     Option::None => K_EOF,
                 }
@@ -1089,22 +1066,16 @@ fn gate(
             if open != expected {
                 fail_at(s);
             }
-            stack.truncate(wrapping_sub(n, 1));
-            let last = wrapping_sub(counts.len(), 1);
-            let dropped = match counts.try_get(last) {
-                Option::Some(c) => c,
-                Option::None => 0,
-            };
-            total = wrapping_sub(total, dropped);
+            stack.truncate(n -% 1);
+            let last = counts.len() -% 1;
+            let dropped = counts.try_get(last).unwrap_or(0);
+            total = total -% dropped;
             counts.truncate(last);
             steps.truncate(last);
-            if_bases.truncate(wrapping_sub(if_bases.len(), 1));
-            if stack.len() == 0 {
-                let base = match counts.try_get(0) {
-                    Option::Some(c) => c,
-                    Option::None => 0,
-                };
-                total = wrapping_sub(total, base);
+            if_bases.truncate(if_bases.len() -% 1);
+            if stack.is_empty() {
+                let base = counts.try_get(0).unwrap_or(0);
+                total = total -% base;
                 counts.try_set(0, 0);
                 steps.try_set(0, 0);
             }
@@ -1112,10 +1083,10 @@ fn gate(
         }
         previous = k;
     }
-    if stack.len() != 0 {
+    if !stack.is_empty() {
         fail_at(src.len());
     }
-    charge(inout w, wrapping_mul(ntok, PARSE_UNITS_PER_TOKEN));
+    charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     t
 }
 
@@ -1148,7 +1119,7 @@ fn gate_once(in src: Slice[u8], in lim: Limits, inout w: Work) -> Gated eff [Fai
 // with `ntok` tokens: the same charges, without lexing again.
 fn gate_charge(len: u64, ntok: u64, inout w: Work) eff [Fail[FmtFail]] {
     charge(inout w, len);
-    charge(inout w, wrapping_mul(ntok, PARSE_UNITS_PER_TOKEN));
+    charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
 }
 
 // ---------------------------------------------------------------- layout
@@ -1195,7 +1166,7 @@ fn akind(in a: Atoms, i: u64) -> u8 {
     }
 }
 
-fn w32(in s: ChunkSeq[u32], i: u64) -> u64 {
+fn w32(in s: Slice[u32], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
@@ -1217,20 +1188,17 @@ const ATOM_SAME_LINE: u8 = 64;
 const ATOM_PATTERN: u8 = 128;
 
 fn aflags(in a: Atoms, i: u64) -> u8 {
-    match a.flags.try_get(i) {
-        Option::Some(f) => f,
-        Option::None => 0,
-    }
+    a.flags.try_get(i).unwrap_or(0)
 }
 
 fn pattern_follows(in at: Atoms, pos: u64) -> bool {
-    let mut i = wrapping_add(pos, 1);
+    let mut i = pos +% 1;
     loop {
         let k = akind(in at, i);
         if k != K_COMMENT && k != K_BLOCK_COMMENT {
             return (aflags(in at, i) & ATOM_PATTERN) != 0;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -1263,25 +1231,25 @@ fn bounds_alternative(in at: Atoms, i: u64, open: u8, close: u8) -> bool {
 // literal, perhaps negated (`-1 | 0x7538`).
 fn literal_alternatives(in at: Atoms, pipe: u64) -> bool {
     // The alternative after the `|`.
-    let mut next = wrapping_add(pipe, 1);
+    let mut next = pipe +% 1;
     if akind(in at, next) == K_MINUS {
-        next = wrapping_add(next, 1);
+        next = next +% 1;
     }
     if !is_literal(akind(in at, next))
-        || !bounds_alternative(in at, wrapping_add(next, 1), K_R_PAREN, K_R_BRACKET)
+        || !bounds_alternative(in at, next +% 1, K_R_PAREN, K_R_BRACKET)
     {
         return false;
     }
     // The alternative before it.
-    if pipe < 2 || !is_literal(akind(in at, wrapping_sub(pipe, 1))) {
+    if pipe < 2 || !is_literal(akind(in at, pipe -% 1)) {
         return false;
     }
-    let mut before = wrapping_sub(pipe, 2);
+    let mut before = pipe -% 2;
     if akind(in at, before) == K_MINUS {
         if before == 0 {
             return true;
         }
-        before = wrapping_sub(before, 1);
+        before = before -% 1;
     }
     bounds_alternative(in at, before, K_L_PAREN, K_L_BRACKET)
 }
@@ -1406,7 +1374,7 @@ copy struct LayoutBreak {
     level: u8
 }
 
-fn break_at(in breaks: ChunkSeq[LayoutBreak], i: u64) -> LayoutBreak {
+fn break_at(in breaks: Slice[LayoutBreak], i: u64) -> LayoutBreak {
     match breaks.try_get(i) {
         Option::Some(b) => b,
         Option::None => LayoutBreak { offset: 0, level: 0 },
@@ -1434,8 +1402,8 @@ fn new_chain() -> Chain {
     Chain { width: 0, dots: ChunkSeq::new[ChainDot](), calls: 0, ends_with_call: false }
 }
 
-fn chain_dot(inout chain: Chain, at: u64) {
-    chain.dots.push(ChainDot { at: at, before: chain.width });
+fn chain_dot(inout chain.{dots, width}: Chain, at: u64) {
+    chain.dots.push(ChainDot { at, before: chain.width });
 }
 
 fn chain_push(inout chain: Chain, width: u64, call: bool, kind: u8) eff [Fail[FmtFail]] {
@@ -1444,15 +1412,15 @@ fn chain_push(inout chain: Chain, width: u64, call: bool, kind: u8) eff [Fail[Fm
     } else {
         cadd(chain.width, width)
     };
-    if call && chain.dots.len() != 0 {
-        chain.calls = wrapping_add(chain.calls, 1);
+    if call && !chain.dots.is_empty() {
+        chain.calls = chain.calls +% 1;
         chain.ends_with_call = true;
     } else if kind != K_QUESTION && kind != K_SEMI && kind != K_COMMA {
         chain.ends_with_call = false;
     }
 }
 
-fn dot_at(in dots: ChunkSeq[ChainDot], i: u64) -> ChainDot {
+fn dot_at(in dots: Slice[ChainDot], i: u64) -> ChainDot {
     match dots.try_get(i) {
         Option::Some(dot) => dot,
         Option::None => ChainDot { at: 0, before: NONE },
@@ -1464,22 +1432,22 @@ fn chain_finish(
     inout line: ChunkSeq[u32],
     inout breaks: ChunkSeq[LayoutBreak],
     indent: u64,
-    inout d: Doc
+    inout d.{a, b, depth, kind, max_nodes, w, width}: Doc
 ) eff [Fail[FmtFail]] {
     let n = chain.dots.len();
     if n == 0 {
         chain = new_chain();
         return;
     }
-    let first = dot_at(in chain.dots, 0).at;
-    let before_last = dot_at(in chain.dots, wrapping_sub(n, 1)).before;
+    let first = dot_at(in chain.dots.as_slice(), 0).at;
+    let before_last = dot_at(in chain.dots.as_slice(), n -% 1).before;
     // The last step's flat width on a line of its own, or NONE when it holds
     // a line break.
     let alone = if chain.width == NONE || before_last == NONE {
         NONE
     } else {
         // The step's `.` follows the indent.
-        cadd(cadd(cadd(indent, INDENT_WIDTH), 1), wrapping_sub(chain.width, before_last))
+        cadd(cadd(cadd(indent, INDENT_WIDTH), 1), chain.width -% before_last)
     };
     let mut kept: u64 = 0;
     if chain.calls == 1 && chain.ends_with_call && (alone == NONE || alone > LINE_WIDTH) {
@@ -1489,23 +1457,23 @@ fn chain_finish(
             if kept >= n {
                 break;
             }
-            let root = dot_at(in chain.dots, kept).before;
+            let root = dot_at(in chain.dots.as_slice(), kept).before;
             if root == NONE || root > 4 {
                 break;
             }
-            kept = wrapping_add(kept, 1);
+            kept = kept +% 1;
         }
     }
     for i in 0..kept {
-        let offset = break_at(in breaks, dot_at(in chain.dots, i).at).offset;
+        let offset = break_at(in breaks.as_slice(), dot_at(in chain.dots.as_slice(), i).at).offset;
         let _ = line.try_set(offset, wrapping_u32(push_leaf(inout d, D_NIL)));
     }
     // No other break follows the chain's dots: an operator ends it.
     let total = breaks.len();
-    for i in wrapping_add(first, kept)..total {
-        let _ = breaks.try_set(wrapping_sub(i, kept), break_at(in breaks, i));
+    for i in (first +% kept)..total {
+        let _ = breaks.try_set(i -% kept, break_at(in breaks.as_slice(), i));
     }
-    breaks.truncate(wrapping_sub(total, kept));
+    breaks.truncate(total -% kept);
     chain = new_chain();
 }
 
@@ -1555,7 +1523,7 @@ fn layout_line(
     }
     let mut weakest: u8 = 255;
     for i in first..last {
-        let b = break_at(in breaks, i);
+        let b = break_at(in breaks.as_slice(), i);
         if b.level < weakest {
             weakest = b.level;
         }
@@ -1565,7 +1533,7 @@ fn layout_line(
     let mut child = first;
     let mut lead = NONE;
     for i in first..last {
-        let b = break_at(in breaks, i);
+        let b = break_at(in breaks.as_slice(), i);
         if b.level == weakest {
             if operand < b.offset {
                 let rhs = layout_line(
@@ -1586,9 +1554,9 @@ fn layout_line(
                     trail == NONE
                 )));
             }
-            lead = w32(in ids, b.offset);
-            operand = wrapping_add(b.offset, 1);
-            child = wrapping_add(i, 1);
+            lead = w32(in ids.as_slice(), b.offset);
+            operand = b.offset +% 1;
+            child = i +% 1;
         }
     }
     let rhs = layout_line(in ids, in breaks, operand, end, child, last, NONE, inout d);
@@ -1608,8 +1576,8 @@ fn concat_group(
     inout d: Doc,
     inout r#out: ChunkSeq[u32]
 ) eff [Fail[FmtFail]] {
-    if ids.len() != 0 {
-        let group = if breaks.len() == 0 {
+    if !ids.is_empty() {
+        let group = if breaks.is_empty() {
             let concat = push_concat(inout d, in ids.as_slice());
             push_group(inout d, concat)
         } else {
@@ -1632,7 +1600,7 @@ fn head_group(
     inout r#out: ChunkSeq[u32]
 ) eff [Fail[FmtFail]] {
     let separator = push_leaf(inout d, D_SOFT_SPACE);
-    let group = if breaks.len() == 0 {
+    let group = if breaks.is_empty() {
         ids.push(wrapping_u32(separator));
         let concat = push_concat(inout d, in ids.as_slice());
         push_group(inout d, concat)
@@ -1662,9 +1630,9 @@ fn has_outer_comma(in at: Atoms, start: u64, end: u64) -> bool {
             return true;
         }
         if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
     }
     false
@@ -1675,7 +1643,7 @@ fn scalar_list(in at: Atoms, start: u64, end: u8) -> bool {
     loop {
         let begin = i;
         if akind(in at, i) == K_MINUS {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         let k = akind(in at, i);
         let number = k == K_INT || k == K_FLOAT;
@@ -1685,15 +1653,15 @@ fn scalar_list(in at: Atoms, start: u64, end: u8) -> bool {
         {
             return false;
         }
-        let width = wrapping_sub(w32(in at.end, i), w32(in at.start, i));
-        if wrapping_add(width, wrapping_sub(i, begin)) > MAX_PACKED_SCALAR_BYTES {
+        let width = w32(in at.end.as_slice(), i) -% w32(in at.start.as_slice(), i);
+        if (width +% (i -% begin)) > MAX_PACKED_SCALAR_BYTES {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if akind(in at, i) != K_COMMA {
             return akind(in at, i) == end;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
         if akind(in at, i) == end {
             return true;
         }
@@ -1743,27 +1711,27 @@ fn tagged_layout(in at: Atoms, open: u64) -> u8 {
     }
     let n = at.kind.len();
     let mut depth: u64 = 0;
-    let mut i = wrapping_add(open, 1);
+    let mut i = open +% 1;
     loop {
         if i >= n {
             break;
         }
         let k = akind(in at, i);
         if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
             if depth == 0 {
                 break;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else if is_comment(k) {
             return TAG_NO;
         } else if k == K_SEMI && depth == 0 {
             return TAG_NO;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    if akind(in at, wrapping_add(open, 1)) == K_L_BRACE {
+    if akind(in at, open +% 1) == K_L_BRACE {
         TAG_HUG
     } else {
         TAG_LIST
@@ -1813,9 +1781,10 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
             return NONE;
         }
         if has_prev && spaced(prev, kind, unary) {
-            width = wrapping_add(width, 1);
+            width = width +% 1;
         }
-        width = wrapping_add(width, chars(in src, w32(in at.start, i), w32(in at.end, i)));
+        width = width
+            +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
         if width > SHORT_IF_ELSE_WIDTH {
             return NONE;
         }
@@ -1825,7 +1794,7 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
         prev = kind;
         if kind == K_L_BRACE {
             if depth == 0 && (state == 0 && tokens > 1 || state == 3) {
-                state = wrapping_add(state, 1);
+                state = state +% 1;
                 tokens = 0;
                 depth = 1;
             } else {
@@ -1846,20 +1815,20 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
         } else if depth == 0 && state != 0 {
             return NONE;
         } else if kind == K_L_PAREN || kind == K_L_BRACKET {
-            depth = wrapping_add(depth, 1);
-            tokens = wrapping_add(tokens, 1);
+            depth = depth +% 1;
+            tokens = tokens +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET || kind == K_R_BRACE {
             if depth == 0 {
                 return NONE;
             }
-            depth = wrapping_sub(depth, 1);
-            tokens = wrapping_add(tokens, 1);
+            depth = depth -% 1;
+            tokens = tokens +% 1;
         } else {
-            tokens = wrapping_add(tokens, 1);
+            tokens = tokens +% 1;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    let next = wrapping_add(close, 1);
+    let next = close +% 1;
     if next >= n {
         return close;
     }
@@ -1913,7 +1882,7 @@ const PARAMS_AFTER: u8 = 2;
 // to and including it.
 fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) -> u64 {
     let n = at.kind.len();
-    let mut i = wrapping_add(open, 1);
+    let mut i = open +% 1;
     let mut depth: u64 = 0;
     let mut has_prev = false;
     let mut prev: u8 = 0;
@@ -1942,9 +1911,9 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
             {
                 return NONE;
             }
-            width = wrapping_add(width, 1);
+            width = width +% 1;
             if has_prev {
-                width = wrapping_add(width, 1);
+                width = width +% 1;
             }
             return i;
         }
@@ -1974,22 +1943,23 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
             }
         }
         if space {
-            width = wrapping_add(width, 1);
+            width = width +% 1;
         }
-        width = wrapping_add(width, chars(in src, w32(in at.start, i), w32(in at.end, i)));
+        width = width
+            +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
         unary = (kind == K_MINUS || kind == K_BANG || kind == K_TILDE)
             && !(has_prev && ends_operand(prev));
         has_prev = true;
         prev = kind;
         if kind == K_L_PAREN || kind == K_L_BRACKET {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET {
             if depth == 0 {
                 return NONE;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -2006,7 +1976,7 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
 fn grouping_paren(in at: Atoms, open: u64) -> bool {
     let n = at.kind.len();
     let mut depth: u64 = 0;
-    for i in wrapping_add(open, 1)..n {
+    for i in (open +% 1)..n {
         let k = akind(in at, i);
         if k == K_COMMENT
             || k == K_BLOCK_COMMENT
@@ -2019,12 +1989,12 @@ fn grouping_paren(in at: Atoms, open: u64) -> bool {
             return false;
         }
         if k == K_L_PAREN || k == K_L_BRACKET {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if k == K_R_PAREN || k == K_R_BRACKET {
             if depth == 0 {
                 return true;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
     }
     false
@@ -2064,7 +2034,7 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
             method = true;
         }
         last = k;
-        open = wrapping_add(open, 1);
+        open = open +% 1;
     }
     let opener = akind(in at, open);
     let flags = aflags(in at, open);
@@ -2084,22 +2054,22 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
     for i in open..n {
         let k = akind(in at, i);
         if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
             if depth == 0 {
                 return NO_ARM_BODY;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 // `?` may follow the body (`Some(f(x)?)?`).
                 let mut tries: u64 = 0;
                 loop {
-                    if akind(in at, wrapping_add(wrapping_add(i, 1), tries)) != K_QUESTION {
+                    if akind(in at, (i +% 1) +% tries) != K_QUESTION {
                         break;
                     }
-                    tries = wrapping_add(tries, 1);
+                    tries = tries +% 1;
                 }
-                let after = akind(in at, wrapping_add(wrapping_add(i, 1), tries));
+                let after = akind(in at, (i +% 1) +% tries);
                 if after == K_COMMA || after == K_EOF || after == end {
                     return (i, tries);
                 }
@@ -2121,7 +2091,7 @@ fn span_width(
 ) -> u64 eff [Fail[FmtFail]] {
     let mut total = base;
     for i in from..to {
-        let w = width_at(in d, w32(in line, i));
+        let w = width_at(in d, w32(in line.as_slice(), i));
         if total == NONE || w == NONE {
             return NONE;
         }
@@ -2147,13 +2117,10 @@ fn hug_arm_body(
     if at >= breaks.len() {
         return;
     }
-    let b = break_at(in breaks, at);
+    let b = break_at(in breaks.as_slice(), at);
     let offset = b.offset;
     // A body whose chain still breaks at its dots moves to its own line.
-    if b.level != ARM_BODY_PRECEDENCE
-        || wrapping_add(at, 1) != breaks.len()
-        || wrapping_add(offset, 1) >= line.len()
-    {
+    if b.level != ARM_BODY_PRECEDENCE || (at +% 1) != breaks.len() || (offset +% 1) >= line.len() {
         return;
     }
     // The body and its arm's comma on a line of their own.
@@ -2161,7 +2128,7 @@ fn hug_arm_body(
     let alone = span_width(
         in d,
         in line,
-        wrapping_add(offset, 1),
+        offset +% 1,
         line.len(),
         cadd(cadd(indent, INDENT_WIDTH), comma_width)
     );
@@ -2171,10 +2138,10 @@ fn hug_arm_body(
     // The first line: the arm up to `=>`, a space, the body's path and its
     // opening delimiter.
     let docs = line.len();
-    if docs < wrapping_add(tries, 1) {
+    if docs < (tries +% 1) {
         return;
     }
-    let last = wrapping_sub(docs, wrapping_add(tries, 1));
+    let last = docs -% (tries +% 1);
     if last <= offset {
         return;
     }
@@ -2182,7 +2149,7 @@ fn hug_arm_body(
     if pattern_width == NONE {
         return;
     }
-    let head = span_width(in d, in line, wrapping_add(offset, 1), last, cadd(pattern_width, 1));
+    let head = span_width(in d, in line, offset +% 1, last, cadd(pattern_width, 1));
     if head == NONE || cadd(head, 1) > LINE_WIDTH {
         return;
     }
@@ -2193,11 +2160,11 @@ fn hug_arm_body(
         let _ = line.try_set(offset, wrapping_u32(space));
     } else {
         let pattern = layout_line(in line, in breaks, 0, offset, 0, at, NONE, inout d);
-        let mut hugged = ChunkSeq::with_capacity[u32](wrapping_sub(docs, offset));
+        let mut hugged = ChunkSeq::with_capacity[u32](docs -% offset);
         hugged.push(wrapping_u32(pattern));
         hugged.push(wrapping_u32(space));
-        for i in wrapping_add(offset, 1)..docs {
-            hugged.push(wrapping_u32(w32(in line, i)));
+        for i in (offset +% 1)..docs {
+            hugged.push(wrapping_u32(w32(in line.as_slice(), i)));
         }
         line = hugged;
     }
@@ -2206,7 +2173,7 @@ fn hug_arm_body(
 
 fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
     let n = at.kind.len();
-    let mut i = wrapping_add(open, 1);
+    let mut i = open +% 1;
     if i >= n {
         return NONE;
     }
@@ -2234,39 +2201,41 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
                 return NONE;
             }
             if kind == K_L_BRACE && depth == 0 {
-                if i < wrapping_add(open, 3) {
+                if i < (open +% 3) {
                     return NONE;
                 }
-                width = wrapping_add(width, 2);
+                width = width +% 2;
                 delimiter = i;
                 break;
             }
             if has_prev && spaced(prev, kind, unary) {
-                width = wrapping_add(width, 1);
+                width = width +% 1;
             }
-            width = wrapping_add(width, chars(in src, w32(in at.start, i), w32(in at.end, i)));
+            width = width
+                +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
             unary = (kind == K_MINUS || kind == K_BANG || kind == K_TILDE)
                 && !(has_prev && ends_operand(prev));
             has_prev = true;
             prev = kind;
             if kind == K_L_PAREN || kind == K_L_BRACKET {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             } else if kind == K_R_PAREN || kind == K_R_BRACKET {
                 if depth == 0 {
                     return NONE;
                 }
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             } else if kind == K_L_BRACE || kind == K_R_BRACE {
                 return NONE;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
     } else if delimiter == NONE {
         // A path: `Row`, `ast::Node`, `wrap`, `Option::Some`.
         width = 0;
-        if akind(in at, i) == K_SINK && akind(in at, wrapping_add(i, 1)) == K_UPPER {
-            width = wrapping_add(chars(in src, w32(in at.start, i), w32(in at.end, i)), 1);
-            i = wrapping_add(i, 1);
+        if akind(in at, i) == K_SINK && akind(in at, i +% 1) == K_UPPER {
+            width = chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i))
+                +% 1;
+            i = i +% 1;
         }
         let mut name = true;
         loop {
@@ -2279,18 +2248,18 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
             } else if kind == K_COLON_COLON && !name {
                 name = true;
             } else {
-                if kind == K_L_PAREN && !name && i > wrapping_add(open, 1) {
-                    width = wrapping_add(width, 1);
+                if kind == K_L_PAREN && !name && i > (open +% 1) {
+                    width = width +% 1;
                     delimiter = i;
                     break;
                 }
                 if kind == K_L_BRACE
                     && !name
-                    && akind(in at, wrapping_sub(i, 1)) == K_UPPER
+                    && akind(in at, i -% 1) == K_UPPER
                     && (aflags(in at, i) & ATOM_EXPR) != 0
                     && tagged_layout(in at, i) == TAG_NO
                 {
-                    width = wrapping_add(width, 2);
+                    width = width +% 2;
                     delimiter = i;
                     break;
                 }
@@ -2299,8 +2268,9 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
             if sugar_at(in at, i) {
                 return NONE;
             }
-            width = wrapping_add(width, chars(in src, w32(in at.start, i), w32(in at.end, i)));
-            i = wrapping_add(i, 1);
+            width = width
+                +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
+            i = i +% 1;
         }
     }
     // The delimiter holds something and closes right before the call's `)`.
@@ -2312,20 +2282,20 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
         }
         let kind = akind(in at, j);
         if kind == K_L_PAREN || kind == K_L_BRACKET || kind == K_L_BRACE {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET || kind == K_R_BRACE {
             if depth == 0 {
                 return NONE;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 break;
             }
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
-    let after = wrapping_add(j, 1);
-    if j > wrapping_add(delimiter, 1) && after < n && akind(in at, after) == K_R_PAREN {
+    let after = j +% 1;
+    if j > (delimiter +% 1) && after < n && akind(in at, after) == K_R_PAREN {
         width
     } else {
         NONE
@@ -2359,9 +2329,9 @@ fn delimited(
 ) -> (u64, bool, bool) eff [Fail[FmtFail]] {
     let n = at.kind.len();
     let inner_start = pos;
-    let open = wrapping_sub(pos, 1);
-    let cs = w32(in at.start, open);
-    let ce = w32(in at.end, open);
+    let open = pos -% 1;
+    let cs = w32(in at.start.as_slice(), open);
+    let ce = w32(in at.end.as_slice(), open);
     let c = layout.kind;
     let prev = layout.previous;
     let has_prev = prev != K_EOF;
@@ -2417,27 +2387,27 @@ fn delimited(
                 && prev != K_R_BRACKET
                 && prev != K_GT
                 && (prev != K_BANG || previous_unary))
-        && grouping_paren(in at, wrapping_sub(pos, 1));
+        && grouping_paren(in at, pos -% 1);
     // The column after the `(`.
     let mut after_open = NONE;
     if call || grouping {
         let mut at_column = line_start;
         for i in 0..line.len() {
-            let w = width_at(in d, w32(in line, i));
+            let w = width_at(in d, w32(in line.as_slice(), i));
             at_column = if at_column == NONE || w == NONE {
                 NONE
             } else {
-                wrapping_add(at_column, w)
+                at_column +% w
             };
         }
         if at_column != NONE {
-            after_open = wrapping_add(at_column, 1);
+            after_open = at_column +% 1;
         }
     }
     let mut overflow = NONE;
     if call && after_open != NONE {
-        let head = overflow_argument(in at, wrapping_sub(pos, 1), in src);
-        if head != NONE && wrapping_add(after_open, head) <= LINE_WIDTH {
+        let head = overflow_argument(in at, pos -% 1, in src);
+        if head != NONE && (after_open +% head) <= LINE_WIDTH {
             overflow = after_open;
         }
     }
@@ -2467,28 +2437,28 @@ fn delimited(
         inout d,
         in src
     );
-    let last_is_line_comment = pos > 0 && akind(in at, wrapping_sub(pos, 1)) == K_COMMENT;
+    let last_is_line_comment = pos > 0 && akind(in at, pos -% 1) == K_COMMENT;
     let mut before_close = pos;
     loop {
         if before_close == 0 {
             break;
         }
-        let last = akind(in at, wrapping_sub(before_close, 1));
+        let last = akind(in at, before_close -% 1);
         if last != K_COMMENT && last != K_BLOCK_COMMENT {
             break;
         }
-        before_close = wrapping_sub(before_close, 1);
+        before_close = before_close -% 1;
     }
     let trailing_comma = !is_block
         && before_close > inner_start
-        && akind(in at, wrapping_sub(before_close, 1)) == K_COMMA
-        && (!tuple || has_outer_comma(in at, inner_start, wrapping_sub(before_close, 1)));
+        && akind(in at, before_close -% 1) == K_COMMA
+        && (!tuple || has_outer_comma(in at, inner_start, before_close -% 1));
     if !(pos < n && akind(in at, pos) == close) {
         fail(E_CONSERVATION);
     }
-    let fs = w32(in at.start, pos);
-    let fe = w32(in at.end, pos);
-    pos = wrapping_add(pos, 1);
+    let fs = w32(in at.start.as_slice(), pos);
+    let fe = w32(in at.end.as_slice(), pos);
+    pos = pos +% 1;
     let finish = push_text(inout d, in src, fs, fe, false);
     let next = akind(in at, pos);
     let params = c == K_L_PAREN
@@ -2501,8 +2471,8 @@ fn delimited(
             || next == K_LOWER
                 && text_is(
                     in src,
-                    w32(in at.start, pos),
-                    w32(in at.end, pos),
+                    w32(in at.start.as_slice(), pos),
+                    w32(in at.end.as_slice(), pos),
                     in "where".as_bytes()
                 ));
     let node = if empty {
@@ -2658,7 +2628,7 @@ fn sequence(
                 || prev == K_BLOCK_COMMENT);
         let short_if_close = if starts_short_if {
             let close = short_if_else(in at, pos, end, in src);
-            let next = wrapping_add(close, 1);
+            let next = close +% 1;
             if close == NONE
                 || !starts_statement
                 || next >= n
@@ -2698,8 +2668,8 @@ fn sequence(
         let soft_block = is_block && short_close != NONE;
         // The block after an `if`, `match`, `for` or `while` head.
         let after_head = is_block && head;
-        let cs0 = w32(in at.start, pos);
-        let ce0 = w32(in at.end, pos);
+        let cs0 = w32(in at.start.as_slice(), pos);
+        let ce0 = w32(in at.end.as_slice(), pos);
         if c == K_IF
             || c == K_MATCH
             || c == K_LOWER
@@ -2731,8 +2701,8 @@ fn sequence(
             && (c == K_L_PAREN || c == K_L_BRACKET)
             && text_is(
                 in src,
-                w32(in at.start, pos -% 1),
-                w32(in at.end, pos -% 1),
+                w32(in at.start.as_slice(), pos -% 1),
+                w32(in at.end.as_slice(), pos -% 1),
                 in "yield".as_bytes()
             )
         {
@@ -2766,7 +2736,7 @@ fn sequence(
                 && !is_block
                 && c != K_COMMENT
                 && c != K_BLOCK_COMMENT
-                && (aflags(in at, wrapping_sub(pos, 1)) & ATOM_EXPR) != 0
+                && (aflags(in at, pos -% 1) & ATOM_EXPR) != 0
             {
                 G_ARM_BODY
             } else {
@@ -2870,10 +2840,7 @@ fn sequence(
             } else if or_pattern {
                 OR_PATTERN_PRECEDENCE
             } else if sugar == G_OPERATOR {
-                match at.slevel.try_get(pos) {
-                    Option::Some(l) => l,
-                    Option::None => 0,
-                }
+                at.slevel.try_get(pos).unwrap_or(0)
             } else if c == K_PIPE {
                 PIPE_PRECEDENCE
             } else {
@@ -2883,16 +2850,12 @@ fn sequence(
                 let (close, tries) = arm_body(in at, pos, end);
                 arm_at = breaks.len();
                 arm_tries = tries;
-                arm_last = if close == NONE {
-                    NONE
-                } else {
-                    wrapping_add(close, tries)
-                };
+                arm_last = if close == NONE { NONE } else { close +% tries };
             }
-            breaks.push(LayoutBreak { offset: line.len(), level: level });
+            breaks.push(LayoutBreak { offset: line.len(), level });
             line.push(wrapping_u32(lead));
             if spacing == G_EMPTY {
-                chain_dot(inout chain, wrapping_sub(breaks.len(), 1));
+                chain_dot(inout chain, breaks.len() -% 1);
             }
         }
         if is_block && !soft_block {
@@ -2900,7 +2863,7 @@ fn sequence(
             // breaks, with no space before its `{`.
             let separated = spacing == G_SOFT && list && after_comma && !inline;
             let spaced = (spacing == G_SOFT || spacing == G_SPACE) && !separated;
-            if spaced && after_head && (breaks.len() != 0 || line_grouped) {
+            if spaced && after_head && (!breaks.is_empty() || line_grouped) {
                 head_group(inout line, inout breaks, inout d, inout output);
                 line_grouped = false;
             } else {
@@ -2917,8 +2880,8 @@ fn sequence(
             short_docs = line.len();
             short_breaks = breaks.len();
         }
-        let cs = w32(in at.start, pos);
-        let ce = w32(in at.end, pos);
+        let cs = w32(in at.start.as_slice(), pos);
+        let ce = w32(in at.end.as_slice(), pos);
         let attribute = (f & ATOM_ITEM) != 0
             && has_prev
             && prev == K_AT
@@ -2929,27 +2892,27 @@ fn sequence(
                 || text_is(in src, cs, ce, in "derive".as_bytes())
                 || text_is(in src, cs, ce, in "export".as_bytes())
                 || text_is(in src, cs, ce, in "fip".as_bytes()));
-        let empty_block = is_block && akind(in at, wrapping_add(pos, 1)) == K_R_BRACE;
+        let empty_block = is_block && akind(in at, pos +% 1) == K_R_BRACE;
         let block_items = items && is_block && !item_fn;
         if c == K_FN {
             item_fn = true;
         }
-        pos = wrapping_add(pos, 1);
+        pos = pos +% 1;
         let (node, params, grouped) = if c == K_L_PAREN || c == K_L_BRACKET || c == K_L_BRACE {
             let layout = DelimiterLayout {
                 kind: c,
                 previous: if has_prev { prev } else { K_EOF },
                 flags: f,
                 tag: tagged,
-                is_block: is_block,
-                is_record: is_record,
-                hugged: hugged,
-                soft_block: soft_block,
-                attribute_args: attribute_args,
-                previous_unary: previous_unary,
+                is_block,
+                is_record,
+                hugged,
+                soft_block,
+                attribute_args,
+                previous_unary,
                 items: block_items,
-                indent: indent,
-                line_start: line_start
+                indent,
+                line_start
             };
             delimited(in at, inout pos, layout, in line, inout d, in src)
         } else {
@@ -2992,7 +2955,7 @@ fn sequence(
             // rules out, leaving nothing to group.
             if short_docs <= line.len() && short_breaks <= breaks.len() {
                 for i in short_breaks..breaks.len() {
-                    let b = break_at(in breaks, i);
+                    let b = break_at(in breaks.as_slice(), i);
                     let glue = push_leaf(inout d, if b.level == 12 { D_NIL } else { D_SPACE });
                     let _ = line.try_set(b.offset, wrapping_u32(glue));
                 }
@@ -3028,17 +2991,17 @@ fn sequence(
     chain_finish(inout chain, inout line, inout breaks, indent, inout d);
     concat_group(inout line, inout breaks, inout d, inout output);
     if (fill == FILL_SCALARS || fill == FILL_IMPORTS && !commented && prev != K_COMMA)
-        && separators.len() != 0
+        && !separators.is_empty()
     {
         let mut filled = ChunkSeq::new[u32]();
-        let first = u32_at(in separators, 0);
+        let first = u32_at(in separators.as_slice(), 0);
         for i in 0..first {
-            filled.push(wrapping_u32(u32_at(in output, i)));
+            filled.push(wrapping_u32(u32_at(in output.as_slice(), i)));
         }
         for i in 0..separators.len() {
-            let from = u32_at(in separators, i);
-            let to = if wrapping_add(i, 1) < separators.len() {
-                u32_at(in separators, wrapping_add(i, 1))
+            let from = u32_at(in separators.as_slice(), i);
+            let to = if (i +% 1) < separators.len() {
+                u32_at(in separators.as_slice(), i +% 1)
             } else {
                 output.len()
             };
@@ -3056,24 +3019,24 @@ fn sequence(
 // glued flags the layout reads.
 // Record which layout rules apply to the token's immediate CST parent.
 fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(n, 1));
+    let mut r#out = ChunkSeq::with_capacity[u8](n +% 1);
     for _ in 0..n {
         r#out.push(0);
     }
     let mut stack = ChunkSeq::new[u32]();
     for i in 0..ev.len() {
-        let e = u32_at(in ev, i);
+        let e = u32_at(in ev.as_slice(), i);
         if e == EV_FINISH {
             let depth = stack.len();
             if depth > 0 {
-                stack.truncate(wrapping_sub(depth, 1));
+                stack.truncate(depth -% 1);
             }
         } else if e >= EV_START_BASE {
-            stack.push(wrapping_u32(wrapping_sub(e, EV_START_BASE)));
+            stack.push(wrapping_u32(e -% EV_START_BASE));
         } else {
             let depth = stack.len();
             if depth > 0 {
-                let parent = u32_at(in stack, wrapping_sub(depth, 1));
+                let parent = u32_at(in stack.as_slice(), depth -% 1);
                 let flag = if parent == NODE_EXPR {
                     ATOM_EXPR
                 } else if parent == NODE_PATTERN {
@@ -3095,7 +3058,7 @@ fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
 fn atoms(in src: Slice[u8], in t: Tokens, in ev: ChunkSeq[u32]) -> Atoms {
     let n = t.kind.len();
     let parents = layout_parents(in ev, n);
-    let cap = wrapping_add(wrapping_shr_u64(n, 1), 1);
+    let cap = wrapping_shr_u64(n, 1) +% 1;
     let mut a = Atoms {
         kind: ChunkSeq::with_capacity[u8](cap),
         start: ChunkSeq::with_capacity[u32](cap),
@@ -3125,8 +3088,8 @@ fn atoms(in src: Slice[u8], in t: Tokens, in ev: ChunkSeq[u32]) -> Atoms {
                     }
                     match src[j..e].find_byte(10) {
                         Option::Some(at) => {
-                            lines = wrapping_add(lines, 1);
-                            j = wrapping_add(wrapping_add(j, at), 1);
+                            lines = lines +% 1;
+                            j = (j +% at) +% 1;
                         },
                         Option::None => {
                             j = e;
@@ -3177,7 +3140,7 @@ fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -
             if k != K_WHITESPACE && k != K_EOF {
                 break;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         loop {
             if j >= nb {
@@ -3187,7 +3150,7 @@ fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -
             if k != K_WHITESPACE && k != K_EOF {
                 break;
             }
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
         if i >= na || j >= nb {
             return i >= na && j >= nb;
@@ -3199,16 +3162,16 @@ fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -
         let e = tok_end(in ta, i);
         let s2 = tok_start(in tb, j);
         let e2 = tok_end(in tb, j);
-        if wrapping_sub(e, s) != wrapping_sub(e2, s2) {
+        if (e -% s) != (e2 -% s2) {
             return false;
         }
-        for x in 0..wrapping_sub(e, s) {
-            if byte(in a, wrapping_add(s, x)) != byte(in b, wrapping_add(s2, x)) {
+        for x in 0..(e -% s) {
+            if byte(in a, s +% x) != byte(in b, s2 +% x) {
                 return false;
             }
         }
-        i = wrapping_add(i, 1);
-        j = wrapping_add(j, 1);
+        i = i +% 1;
+        j = j +% 1;
     }
 }
 
@@ -3230,13 +3193,13 @@ fn may_have_test_block(in src: Slice[u8]) -> bool {
     if n < 4 {
         return false;
     }
-    for i in 0..wrapping_sub(n, 3) {
+    for i in 0..(n -% 3) {
         if byte(in src, i) == 116
-            && byte(in src, wrapping_add(i, 1)) == 101
-            && byte(in src, wrapping_add(i, 2)) == 115
-            && byte(in src, wrapping_add(i, 3)) == 116
+            && byte(in src, i +% 1) == 101
+            && byte(in src, i +% 2) == 115
+            && byte(in src, i +% 3) == 116
         {
-            let mut j = wrapping_add(i, 4);
+            let mut j = i +% 4;
             loop {
                 if j >= n {
                     break;
@@ -3248,15 +3211,15 @@ fn may_have_test_block(in src: Slice[u8]) -> bool {
                 if b != 32 && b != 9 && b != 10 && b != 13 && b != 11 && b != 12 {
                     break;
                 }
-                j = wrapping_add(j, 1);
+                j = j +% 1;
             }
             if j < n {
                 let b = byte(in src, j);
                 if b == 123 {
                     return true;
                 }
-                if b == 47 && wrapping_add(j, 1) < n {
-                    let c = byte(in src, wrapping_add(j, 1));
+                if b == 47 && (j +% 1) < n {
+                    let c = byte(in src, j +% 1);
                     if c == 47 || c == 42 {
                         return true;
                     }
@@ -3303,21 +3266,21 @@ fn surface_nodes(in ev: ChunkSeq[u32], in t: Tokens) -> ChunkSeq[u64] {
     let mut open = ChunkSeq::new[u64]();
     let mut seen: u64 = 0;
     for i in 0..ev.len() {
-        let e = u32_at(in ev, i);
+        let e = u32_at(in ev.as_slice(), i);
         if e == EV_FINISH {
             let depth = open.len();
             if depth > 0 {
-                let row = match open.try_get(wrapping_sub(depth, 1)) {
+                let row = match open.try_get(depth -% 1) {
                     Option::Some(r) => r,
                     Option::None => NONE,
                 };
-                open.truncate(wrapping_sub(depth, 1));
+                open.truncate(depth -% 1);
                 if row != NONE {
-                    r#out.try_set(wrapping_add(row, 2), seen);
+                    r#out.try_set(row +% 2, seen);
                 }
             }
         } else if e >= EV_START_BASE {
-            let kind = wrapping_sub(e, EV_START_BASE);
+            let kind = e -% EV_START_BASE;
             let tracked = (kind >= NODE_SUGAR_ITEM && kind <= NODE_SUGAR_PAT)
                 || (kind >= NODE_SUGAR_OPERATOR && kind <= NODE_SURFACE_MACRO_ARG);
             if tracked {
@@ -3331,7 +3294,7 @@ fn surface_nodes(in ev: ChunkSeq[u32], in t: Tokens) -> ChunkSeq[u64] {
         } else {
             let k = tok_kind(in t, e);
             if k != K_WHITESPACE && k != K_EOF {
-                seen = wrapping_add(seen, 1);
+                seen = seen +% 1;
             }
         }
     }
@@ -3339,25 +3302,22 @@ fn surface_nodes(in ev: ChunkSeq[u32], in t: Tokens) -> ChunkSeq[u64] {
 }
 
 // Whether `nodes` holds a sugar node (`parser::is_sugar_node`).
-fn has_sugar(in nodes: ChunkSeq[u64]) -> bool {
+fn has_sugar(in nodes: Slice[u64]) -> bool {
     let mut i: u64 = 0;
     loop {
         if i >= nodes.len() {
             break;
         }
-        let k = match nodes.try_get(i) {
-            Option::Some(k) => k,
-            Option::None => 0,
-        };
+        let k = nodes.try_get(i).unwrap_or(0);
         if k < NODE_SURFACE_MACRO_DECL {
             return true;
         }
-        i = wrapping_add(i, 3);
+        i = i +% 3;
     }
     false
 }
 
-fn same_words(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -3376,14 +3336,14 @@ fn previous_code(in at: Atoms, i: u64) -> u64 {
         if p == 0 {
             return NONE;
         }
-        p = wrapping_sub(p, 1);
+        p = p -% 1;
         if !is_comment(akind(in at, p)) {
             return p;
         }
     }
 }
 
-fn set_gap(inout at: Atoms, i: u64, gap: u8, level: u8) {
+fn set_gap(inout at.{sgap, slevel}: Atoms, i: u64, gap: u8, level: u8) {
     at.sgap.try_set(i, gap);
     at.slevel.try_set(i, level);
 }
@@ -3396,13 +3356,13 @@ fn mark_tagged(inout at: Atoms, i: u64) {
 
 // `Layout::join`: a same-line boundary that never swallows a line comment.
 fn join(inout at: Atoms, i: u64, gap: u8) {
-    if i > 0 && i < at.kind.len() && akind(in at, wrapping_sub(i, 1)) != K_COMMENT {
+    if i > 0 && i < at.kind.len() && akind(in at, i -% 1) != K_COMMENT {
         set_gap(inout at, i, gap, 0);
     }
 }
 
 fn join_level(inout at: Atoms, i: u64, gap: u8, level: u8) {
-    if i > 0 && i < at.kind.len() && akind(in at, wrapping_sub(i, 1)) != K_COMMENT {
+    if i > 0 && i < at.kind.len() && akind(in at, i -% 1) != K_COMMENT {
         set_gap(inout at, i, gap, level);
     }
 }
@@ -3413,8 +3373,8 @@ fn clause_boundary(inout at: Atoms, in src: Slice[u8], i: u64) {
     if brace == NONE || akind(in at, brace) != K_R_BRACE {
         return;
     }
-    let a = w32(in at.end, brace);
-    let b = w32(in at.start, i);
+    let a = w32(in at.end.as_slice(), brace);
+    let b = w32(in at.start.as_slice(), i);
     let mut newline = false;
     let mut x = a;
     loop {
@@ -3426,45 +3386,45 @@ fn clause_boundary(inout at: Atoms, in src: Slice[u8], i: u64) {
             newline = true;
             break;
         }
-        x = wrapping_add(x, 1);
+        x = x +% 1;
     }
     if newline {
         set_gap(inout at, i, G_HARD, 0);
     } else {
         // A comment between the brace and head belongs on this line too.
-        let mut j = wrapping_add(brace, 1);
+        let mut j = brace +% 1;
         loop {
             if j > i {
                 break;
             }
             join(inout at, j, G_SPACE);
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
     }
 }
 
 // `Layout::operator`: the atom after the operator, or NONE.
 fn sugar_operator(inout at: Atoms, in p: P, i: u64) -> u64 {
-    let raw = w32(in at.raw, i);
+    let raw = w32(in at.raw.as_slice(), i);
     let (tier, raw_end) = sugar_operator_at(in p, raw);
     if tier == 0 {
         return NONE;
     }
     // Operators cannot contain trivia, so their raw and atom lengths agree.
-    let end = wrapping_add(i, wrapping_sub(raw_end, raw));
-    let quoted = i > 0 && akind(in at, wrapping_sub(i, 1)) == K_BACKTICK;
+    let end = i +% (raw_end -% raw);
+    let quoted = i > 0 && akind(in at, i -% 1) == K_BACKTICK;
     if quoted {
         join(inout at, i, G_NONE);
     } else {
         join_level(inout at, i, G_OPERATOR, wrapping_u8(tier / 2));
     }
-    let mut j = wrapping_add(i, 1);
+    let mut j = i +% 1;
     loop {
         if j >= end {
             break;
         }
         join(inout at, j, G_NONE);
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     if end < at.kind.len() {
         let next = akind(in at, end);
@@ -3491,7 +3451,7 @@ fn ascii_punctuation(in src: Slice[u8], s: u64, e: u64) -> bool {
         if !punct {
             return false;
         }
-        x = wrapping_add(x, 1);
+        x = x +% 1;
     }
 }
 
@@ -3507,7 +3467,7 @@ fn sugar_group(inout at: Atoms, in p: P, in src: Slice[u8], start: u64, end: u64
         let k = akind(in at, i);
         let has_prev = i > 0;
         let prev = if has_prev {
-            akind(in at, wrapping_sub(i, 1))
+            akind(in at, i -% 1)
         } else {
             K_EOF
         };
@@ -3518,7 +3478,7 @@ fn sugar_group(inout at: Atoms, in p: P, in src: Slice[u8], start: u64, end: u64
                 continue;
             }
             // Introducing adjacency here could create a new operator.
-            let next = wrapping_add(i, 1);
+            let next = i +% 1;
             if next < at.kind.len() {
                 let nk = akind(in at, next);
                 let glued = (aflags(in at, next) & ATOM_GLUED) != 0;
@@ -3556,22 +3516,23 @@ fn sugar_group(inout at: Atoms, in p: P, in src: Slice[u8], start: u64, end: u64
             let repeat = if depth == 0 {
                 false
             } else {
-                let top = match parens.try_get(wrapping_sub(depth, 1)) {
-                    Option::Some(b) => b,
-                    Option::None => false,
-                };
-                parens.truncate(wrapping_sub(depth, 1));
+                let top = parens.try_get(depth -% 1).unwrap_or(false);
+                parens.truncate(depth -% 1);
                 top
             };
             if repeat {
-                let a1 = wrapping_add(i, 1);
-                let a2 = wrapping_add(i, 2);
+                let a1 = i +% 1;
+                let a2 = i +% 2;
                 let k1 = if a1 < end { akind(in at, a1) } else { K_EOF };
                 let k2 = if a2 < end { akind(in at, a2) } else { K_EOF };
                 if a1 < end && (k1 == K_STAR || k1 == K_PLUS) {
                     join(inout at, a1, G_NONE);
                 } else if a2 < end
-                    && ascii_punctuation(in src, w32(in at.start, a1), w32(in at.end, a1))
+                    && ascii_punctuation(
+                        in src,
+                        w32(in at.start.as_slice(), a1),
+                        w32(in at.end.as_slice(), a1)
+                    )
                     && (k2 == K_STAR || k2 == K_PLUS)
                 {
                     join(inout at, a1, G_NONE);
@@ -3579,15 +3540,12 @@ fn sugar_group(inout at: Atoms, in p: P, in src: Slice[u8], start: u64, end: u64
                 }
             }
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
-fn node_word(in nodes: ChunkSeq[u64], i: u64) -> u64 {
-    match nodes.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+fn node_word(in nodes: Slice[u64], i: u64) -> u64 {
+    nodes.try_get(i).unwrap_or(0)
 }
 
 // `sugar_layout::annotate`.
@@ -3603,17 +3561,17 @@ fn annotate(inout at: Atoms, in p: P, in src: Slice[u8], in nodes: ChunkSeq[u64]
         if r >= nodes.len() {
             break;
         }
-        let kind = node_word(in nodes, r);
-        let start = node_word(in nodes, wrapping_add(r, 1));
-        let end = node_word(in nodes, wrapping_add(r, 2));
-        r = wrapping_add(r, 3);
+        let kind = node_word(in nodes.as_slice(), r);
+        let start = node_word(in nodes.as_slice(), r +% 1);
+        let end = node_word(in nodes.as_slice(), r +% 2);
+        r = r +% 3;
         if start >= end {
             continue;
         }
         if kind == NODE_TAGGED_LITERAL {
-            join(inout at, wrapping_add(start, 1), G_NONE);
-            if akind(in at, wrapping_add(start, 1)) == K_L_BRACE {
-                mark_tagged(inout at, wrapping_add(start, 1));
+            join(inout at, start +% 1, G_NONE);
+            if akind(in at, start +% 1) == K_L_BRACE {
+                mark_tagged(inout at, start +% 1);
             }
         } else if kind == NODE_SUGAR_OPERATOR {
             let _ = sugar_operator(inout at, in p, start);
@@ -3626,28 +3584,25 @@ fn annotate(inout at: Atoms, in p: P, in src: Slice[u8], in nodes: ChunkSeq[u64]
             }
         } else if kind == NODE_SUGAR_HOLE {
             // In a typed hole the sort is the final token: `$name:sort`.
-            if akind(in at, wrapping_sub(end, 1)) == K_LOWER
-                && end >= 2
-                && akind(in at, wrapping_sub(end, 2)) == K_COLON
-            {
-                join(inout at, wrapping_sub(end, 1), G_NONE);
+            if akind(in at, end -% 1) == K_LOWER && end >= 2 && akind(in at, end -% 2) == K_COLON {
+                join(inout at, end -% 1, G_NONE);
             }
         } else if kind == NODE_SUGAR_DECL {
             if akind(in at, start) == K_AT {
-                let mut i = wrapping_add(start, 1);
+                let mut i = start +% 1;
                 loop {
                     if i >= end {
                         break;
                     }
-                    let s = w32(in at.start, i);
-                    let e = w32(in at.end, i);
+                    let s = w32(in at.start.as_slice(), i);
+                    let e = w32(in at.end.as_slice(), i);
                     if text_is(in src, s, e, in "pub".as_bytes())
                         || text_is(in src, s, e, in "sugar".as_bytes())
                     {
                         set_gap(inout at, i, G_HARD, 0);
                         break;
                     }
-                    i = wrapping_add(i, 1);
+                    i = i +% 1;
                 }
             }
         } else if kind == NODE_SUGAR_PATTERN
@@ -3688,7 +3643,7 @@ fn layout(
     opaque: bool
 ) -> Pass eff [Fail[FmtFail]] {
     let mut at = atoms(in src, in p.t, in p.ev);
-    if nodes.len() != 0 {
+    if !nodes.is_empty() {
         annotate(inout at, in p, in src, in nodes);
     }
     render_atoms(in src, in at, sink nodes, in lim, inout w, opaque)
@@ -3704,8 +3659,8 @@ fn render_atoms(
     opaque: bool
 ) -> Pass eff [Fail[FmtFail]] {
     let mut dl = lim;
-    dl.max_work = wrapping_sub(w.max, w.used);
-    let mut d = doc_new(in dl, wrapping_add(wrapping_mul(at.kind.len(), 3), 8));
+    dl.max_work = w.max -% w.used;
+    let mut d = doc_new(in dl, (at.kind.len() *% 3) +% 8);
     let mut pos: u64 = 0;
     let root = sequence(
         in at,
@@ -3725,7 +3680,7 @@ fn render_atoms(
     let r#out = render(inout d, in src, root);
     charge(inout w, d.w.used);
     charge(inout w, r#out.len());
-    Pass { r#out: r#out, nodes: nodes, doc: d, root: root, opaque: opaque }
+    Pass { r#out: r#out, nodes, doc: d, root, opaque }
 }
 
 fn first_diag(in p: P) -> u64 {
@@ -3746,7 +3701,7 @@ fn once_tokens(
     opaque: bool
 ) -> Pass eff [Fail[FmtFail]] {
     if opaque {
-        return once_macro(in src, sink t, in lim, inout w);
+        return once_macro(in src, in t, in lim, inout w);
     }
     let ntok = t.kind.len();
     // Ordinary modules use the compiler parser. Its batch mode skips the
@@ -3773,11 +3728,11 @@ fn once_tokens(
         } else {
             parse_tokens(in src, sink t, diags_new(), max_diagnostics(), hard_depth())
         };
-        if p.d.code.len() == 0 {
+        if p.d.code.is_empty() {
             return layout(in src, in p, ChunkSeq::new[u64](), in lim, inout w, false);
         }
         core_error = first_diag(in p);
-        charge(inout w, wrapping_mul(ntok, PARSE_UNITS_PER_TOKEN));
+        charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     }
     let mut d = diags_new();
     let st = lex_sugar_with_limits(
@@ -3791,14 +3746,14 @@ fn once_tokens(
         fail(E_TOKEN);
     }
     let p = parse_surface_tokens(in src, sink st, sink d, max_diagnostics(), hard_depth(), true);
-    if p.d.code.len() != 0 {
+    if !p.d.code.is_empty() {
         if core_error != NONE {
             fail_at(core_error);
         }
         fail_at(first_diag(in p));
     }
     let nodes = surface_nodes(in p.ev, in p.t);
-    if nodes.len() == 0 && core_error != NONE {
+    if nodes.is_empty() && core_error != NONE {
         fail_at(core_error);
     }
     if !macro_tokens_in_groups(in src, in p) {
@@ -3888,7 +3843,7 @@ fn macro_syntax(
     let ms = macro_parse(in src, ml);
     // A bare quote-spelled ordinary identifier is not enough to opt into a
     // profile that would otherwise permit formatting opaque payloads.
-    if ms.defs.len() == 0 {
+    if ms.defs.is_empty() {
         fail(E_MACRO);
     }
     if ms.t.kind.len() != ntok {
@@ -3941,23 +3896,20 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
     let mut groups: u64 = 0;
     let mut previous: u8 = K_EOF;
     for i in 0..p.ev.len() {
-        let e = u32_at(in p.ev, i);
+        let e = u32_at(in p.ev.as_slice(), i);
         if e == EV_FINISH {
             let n = open.len();
             if n > 0 {
-                let k = match open.try_get(wrapping_sub(n, 1)) {
-                    Option::Some(k) => k,
-                    Option::None => 0,
-                };
+                let k = open.try_get(n -% 1).unwrap_or(0);
                 if macro_group(k) {
-                    groups = wrapping_sub(groups, 1);
+                    groups = groups -% 1;
                 }
-                open.truncate(wrapping_sub(n, 1));
+                open.truncate(n -% 1);
             }
         } else if e >= EV_START_BASE {
-            let k = wrapping_sub(e, EV_START_BASE);
+            let k = e -% EV_START_BASE;
             if macro_group(k) {
-                groups = wrapping_add(groups, 1);
+                groups = groups +% 1;
             }
             open.push(k);
         } else {
@@ -3965,7 +3917,7 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
             if k == K_WHITESPACE || k == K_COMMENT || k == K_BLOCK_COMMENT {
                 continue;
             }
-            let parent = open.try_get(wrapping_sub(open.len(), 1)).unwrap_or(0);
+            let parent = open.try_get(open.len() -% 1).unwrap_or(0);
             let opaque = (parent != NODE_EXPR
                 && opaque_word(in src, tok_start(in p.t, e), tok_end(in p.t, e))
                 && next_significant(in p.t, e) == K_L_BRACE)
@@ -3979,20 +3931,17 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
     true
 }
 
-fn has_macro_node(in nodes: ChunkSeq[u64]) -> bool {
+fn has_macro_node(in nodes: Slice[u64]) -> bool {
     let mut i: u64 = 0;
     loop {
         if i >= nodes.len() {
             return false;
         }
-        let k = match nodes.try_get(i) {
-            Option::Some(k) => k,
-            Option::None => 0,
-        };
+        let k = nodes.try_get(i).unwrap_or(0);
         if k == NODE_SURFACE_MACRO_DECL || k == NODE_SURFACE_MACRO_CALL {
             return true;
         }
-        i = wrapping_add(i, 3);
+        i = i +% 3;
     }
 }
 
@@ -4001,15 +3950,15 @@ fn has_macro_node(in nodes: ChunkSeq[u64]) -> bool {
 // the strict macro parser instead.
 fn once_macro(
     in src: Slice[u8],
-    sink t: Tokens,
+    in t: Tokens,
     in lim: Limits,
     inout w: Work
 ) -> Pass eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let test_block = may_have_test_block(in src) && contains_test_block(in src, in t);
-    charge(inout w, wrapping_mul(ntok, PARSE_UNITS_PER_TOKEN));
+    charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     let mut ml = profile_limits(src.len(), ntok, in lim);
-    ml.max_work = min64(ml.max_work, wrapping_sub(w.max, w.used));
+    ml.max_work = min64(ml.max_work, w.max -% w.used);
     let mut d = diags_new();
     let st = lex_sugar_with_limits(
         in src,
@@ -4031,12 +3980,12 @@ fn once_macro(
         ml
     );
     let nodes = surface_nodes(in p.ev, in p.t);
-    if has_macro_node(in nodes) {
+    if has_macro_node(in nodes.as_slice()) {
         charge_profile(ntok, in ml, inout w);
     }
-    let sugar = has_sugar(in nodes)
-        || (p.d.code.len() == 0 && has_call_sugar(in src, in p.t, in p.ev, ml));
-    if p.d.code.len() != 0 {
+    let sugar = has_sugar(in nodes.as_slice())
+        || (p.d.code.is_empty() && has_call_sugar(in src, in p.t, in p.ev, ml));
+    if !p.d.code.is_empty() {
         // The batch macro parser skips test-only items. A mixed-module
         // error there must not be accepted through its recovery CST.
         if !sugar && !test_block {
@@ -4077,7 +4026,7 @@ fn lex_clause(in src: Slice[u8]) -> Option[Tokens] {
         max_tokens(),
         max_diagnostics()
     );
-    if t.rejected || t.limited || d.code.len() != 0 {
+    if t.rejected || t.limited || !d.code.is_empty() {
         Option::None
     } else {
         Option::Some(t)
@@ -4088,15 +4037,15 @@ fn lex_clause(in src: Slice[u8]) -> Option[Tokens] {
 // Treat their contiguous spelling as a single layout unit.
 fn operator_end(in t: Tokens, i: u64) -> u64 {
     let k = tok_kind(in t, i);
-    let j = wrapping_add(i, 1);
+    let j = i +% 1;
     if (k == K_EQ_EQ || k == K_TILDE) && tok_kind(in t, j) == K_GT {
         return j;
     }
     if (k == K_EQ || k == K_BANG)
         && tok_kind(in t, j) == K_TILDE
-        && tok_kind(in t, wrapping_add(j, 1)) == K_EQ
+        && tok_kind(in t, j +% 1) == K_EQ
     {
-        return wrapping_add(j, 1);
+        return j +% 1;
     }
     i
 }
@@ -4126,7 +4075,7 @@ fn proof_layout(
             break;
         }
         if k == K_WHITESPACE {
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             continue;
         }
         if is_comment(k) || has_break(in src, tok_start(in t, i), tok_end(in t, i)) {
@@ -4153,11 +4102,8 @@ fn proof_layout(
             if !after_operator {
                 breaks.push(ProofBreak {
                     position: flat.len(),
-                    rank: wrapping_add(
-                        wrapping_mul(priority, LINE_WIDTH),
-                        min64(depth, LINE_WIDTH)
-                    ),
-                    indent: wrapping_mul(PROOF_INDENT, min64(depth, MAX_HANGING_LEVELS))
+                    rank: (priority *% LINE_WIDTH) +% min64(depth, LINE_WIDTH),
+                    indent: PROOF_INDENT *% min64(depth, MAX_HANGING_LEVELS)
                 });
             }
             flat.push(SPACE);
@@ -4168,12 +4114,12 @@ fn proof_layout(
             trigger_depth = NONE;
         }
         if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
             if prev == k_spec_hash() && k == K_L_BRACKET {
                 trigger_depth = depth;
             }
         } else if depth > 0 && (k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE) {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         }
         if open || close {
             binder = open;
@@ -4183,14 +4129,14 @@ fn proof_layout(
         tight_after = open || unary || k == k_spec_hash();
         operand = ends_operand(k) && !after_keyword && last == i;
         prev = tok_kind(in t, last);
-        i = wrapping_add(last, 1);
+        i = last +% 1;
     }
     true
 }
 
 fn wrapped(
     in flat: Slice[u8],
-    in breaks: ChunkSeq[ProofBreak],
+    in breaks: Slice[ProofBreak],
     in indent: Slice[u8],
     in newline: Slice[u8],
     inout output: ChunkSeq[u8],
@@ -4198,10 +4144,8 @@ fn wrapped(
 ) eff [Fail[FmtFail]] {
     let mut start = 0u64;
     let mut next = 0u64;
-    let mut prefix = wrapping_add(indent.len(), MARKER.len());
-    while wrapping_add(prefix, wrapping_sub(flat.len(), start)) > LINE_WIDTH
-        && next < breaks.len()
-    {
+    let mut prefix = indent.len() +% MARKER.len();
+    while(prefix +% (flat.len() -% start)) > LINE_WIDTH && next < breaks.len() {
         let mut best = next;
         let mut chosen = match breaks.try_get(next) {
             Option::Some(b) => b,
@@ -4212,7 +4156,7 @@ fn wrapped(
                 Option::Some(value) => value,
                 Option::None => break
             };
-            if wrapping_add(prefix, wrapping_sub(b.position, start)) > LINE_WIDTH {
+            if (prefix +% (b.position -% start)) > LINE_WIDTH {
                 break;
             }
             if b.rank <= chosen.rank {
@@ -4220,12 +4164,9 @@ fn wrapped(
                 chosen = b;
             }
         }
-        prefix = wrapping_add(wrapping_add(indent.len(), CONTINUATION.len()), chosen.indent);
-        let added = wrapping_add(
-            wrapping_sub(chosen.position, start),
-            wrapping_add(newline.len(), prefix)
-        );
-        if wrapping_add(output.len(), added) > max_output {
+        prefix = (indent.len() +% CONTINUATION.len()) +% chosen.indent;
+        let added = (chosen.position -% start) +% (newline.len() +% prefix);
+        if (output.len() +% added) > max_output {
             fail(E_OUTPUT);
         }
         output.extend(in flat[start..chosen.position]);
@@ -4235,8 +4176,8 @@ fn wrapped(
         for pad in 0..chosen.indent {
             output.push(SPACE);
         }
-        start = wrapping_add(chosen.position, 1);
-        next = wrapping_add(best, 1);
+        start = chosen.position +% 1;
+        next = best +% 1;
     }
     output.extend(in flat[start..flat.len()]);
 }
@@ -4261,7 +4202,7 @@ pub fn format_comments(
     if host.limited || host.rejected {
         fail(E_TOKEN);
     }
-    let t = if d.code.len() == 0 {
+    let t = if d.code.is_empty() {
         host
     } else {
         // Inline specifications may contain trigger attributes outside comments.
@@ -4310,12 +4251,12 @@ pub fn format_comments(
         // Match the annotation's own line ending (including a CRLF at EOF).
         let mut eol = marker;
         while eol < src.len() && byte(in src, eol) != LF {
-            eol = wrapping_add(eol, 1);
+            eol = eol +% 1;
         }
         if eol == src.len() && c.line > 0 {
-            eol = wrapping_sub(c.line, 1);
+            eol = c.line -% 1;
         }
-        let newline = if eol > 0 && byte(in src, wrapping_sub(eol, 1)) == CR {
+        let newline = if eol > 0 && byte(in src, eol -% 1) == CR {
             "\r\n"
         } else {
             "\n"
@@ -4323,7 +4264,7 @@ pub fn format_comments(
         output.extend(in src[copied..c.start]);
         wrapped(
             in flat.as_slice(),
-            in breaks,
+            in breaks.as_slice(),
             in src[c.line..marker],
             in newline.as_bytes(),
             inout output,
@@ -4356,12 +4297,12 @@ pub fn format(
         fail(E_INPUT);
     }
     let lim = Limits {
-        max_input_bytes: max_input_bytes,
-        max_output_bytes: max_output_bytes,
-        max_tokens: max_tokens,
-        max_doc_nodes: max_doc_nodes,
-        max_depth: max_depth,
-        max_work: max_work
+        max_input_bytes,
+        max_output_bytes,
+        max_tokens,
+        max_doc_nodes,
+        max_depth,
+        max_work
     };
     let mut w = Work { used: 0, max: max_work };
     format_work(in src, in lim, inout w)
@@ -4391,7 +4332,7 @@ fn format_work(
     let again = once_tokens(in output.as_slice(), sink g2.t, in lim, inout w, g2.opaque);
     let second = again.r#out;
     if second.len() != output.len()
-        || !same_words(in first_nodes, in again.nodes)
+        || !same_words(in first_nodes.as_slice(), in again.nodes.as_slice())
         || again.opaque != opaque
     {
         fail(E_IDEMPOTENT);
@@ -4497,7 +4438,7 @@ pub fn no_proof_fail() -> ProofFail {
 }
 
 fn proof_fail(code: u64) -> ProofFail {
-    ProofFail { code: code, resource: 0, fmt: FmtFail { code: 0, offset: 0 } }
+    ProofFail { code, resource: 0, fmt: FmtFail { code: 0, offset: 0 } }
 }
 
 fn resource(r: u64) -> ProofFail {
@@ -4549,20 +4490,20 @@ copy struct Budget {
     max_metadata: u64
 }
 
-fn work(inout b: Budget, units: u64) -> bool {
+fn work(inout b.{remaining}: Budget, units: u64) -> bool {
     if units > b.remaining {
         return false;
     }
-    b.remaining = wrapping_sub(b.remaining, units);
+    b.remaining = b.remaining -% units;
     true
 }
 
 // `Budget::metadata`: the error, or `P_NONE`.
 fn metadata(inout b: Budget, bytes: u64) -> ProofFail {
-    if b.metadata > wrapping_sub(U64_MAX, bytes) {
+    if b.metadata > (U64_MAX -% bytes) {
         return resource(R_ARITHMETIC);
     }
-    b.metadata = wrapping_add(b.metadata, bytes);
+    b.metadata = b.metadata +% bytes;
     if b.metadata > b.max_metadata {
         return resource(R_METADATA);
     }
@@ -4591,7 +4532,7 @@ fn project(
     if f.code != P_NONE {
         return f;
     }
-    let f = metadata(inout b, wrapping_mul(l.max_depth, SIZE_FRAME));
+    let f = metadata(inout b, l.max_depth *% SIZE_FRAME);
     if f.code != P_NONE {
         return f;
     }
@@ -4608,17 +4549,17 @@ fn project(
         if top == 0 {
             break;
         }
-        let t = wrapping_sub(top, 1);
+        let t = top -% 1;
         if !work(inout b, 1) {
             return resource(R_WORK);
         }
-        let id = word(in s_id, t);
-        let depth = word(in s_depth, t);
-        let next = word(in s_next, t);
+        let id = word(in s_id.as_slice(), t);
+        let depth = word(in s_depth.as_slice(), t);
+        let next = word(in s_next.as_slice(), t);
         let k = kind_at(in d, id);
         if next == 0 {
             // Entering (a leaf or a node before its first child).
-            m.node_count = wrapping_add(m.node_count, 1);
+            m.node_count = m.node_count +% 1;
             if m.node_count > l.max_nodes {
                 return resource(R_NODES);
             }
@@ -4632,21 +4573,21 @@ fn project(
             if f.code != P_NONE {
                 return f;
             }
-            build_work = wrapping_add(build_work, wrapping_add(SIZE_MODEL_DOC, 4));
+            build_work = build_work +% (SIZE_MODEL_DOC +% 4);
             let text = k == D_TEXT || k == D_COMMENT || k == D_SPACE || k == D_NEWLINE;
             let mut ta: u64 = 0;
             let mut tb: u64 = 0;
             if k == D_TEXT || k == D_COMMENT {
-                ta = u32_at(in d.a, id);
-                tb = u32_at(in d.b, id);
+                ta = u32_at(in d.a.as_slice(), id);
+                tb = u32_at(in d.b.as_slice(), id);
             }
             let len = if k == D_SPACE || k == D_NEWLINE {
                 1
             } else {
-                wrapping_sub(tb, ta)
+                tb -% ta
             };
             if text {
-                m.text_bytes = wrapping_add(m.text_bytes, len);
+                m.text_bytes = m.text_bytes +% len;
                 if m.text_bytes > l.max_text_bytes {
                     return resource(R_TEXT);
                 }
@@ -4654,14 +4595,14 @@ fn project(
                 if f.code != P_NONE {
                     return f;
                 }
-                build_work = wrapping_add(build_work, len);
+                build_work = build_work +% len;
                 if k == D_COMMENT {
-                    m.comments = wrapping_add(m.comments, 1);
-                    let f = metadata(inout b, wrapping_add(SIZE_STRING, len));
+                    m.comments = m.comments +% 1;
+                    let f = metadata(inout b, SIZE_STRING +% len);
                     if f.code != P_NONE {
                         return f;
                     }
-                    build_work = wrapping_add(build_work, wrapping_add(SIZE_STRING, len));
+                    build_work = build_work +% (SIZE_STRING +% len);
                 }
             }
             // The model node.
@@ -4685,10 +4626,10 @@ fn project(
                 m.text_ends.push(m.text.len());
             } else if k == D_NEST {
                 m.kind.push(k);
-                m.arg.push(u32_at(in d.a, id));
+                m.arg.push(u32_at(in d.a.as_slice(), id));
             } else if k == D_CONCAT {
                 m.kind.push(k);
-                m.arg.push(u32_at(in d.b, id));
+                m.arg.push(u32_at(in d.b.as_slice(), id));
             } else {
                 m.kind.push(k);
                 m.arg.push(0);
@@ -4697,15 +4638,15 @@ fn project(
         // The next child, if any.
         let mut child = U64_MAX;
         if k == D_NEST && next == 0 {
-            child = u32_at(in d.b, id);
+            child = u32_at(in d.b.as_slice(), id);
         } else if k == D_GROUP && next == 0 {
-            child = u32_at(in d.a, id);
-        } else if k == D_CONCAT && next < u32_at(in d.b, id) {
-            child = u32_at(in d.kids, wrapping_add(u32_at(in d.a, id), next));
+            child = u32_at(in d.a.as_slice(), id);
+        } else if k == D_CONCAT && next < u32_at(in d.b.as_slice(), id) {
+            child = u32_at(in d.kids.as_slice(), u32_at(in d.a.as_slice(), id) +% next);
         }
         if child != U64_MAX {
-            let _ = s_next.try_set(t, wrapping_add(next, 1));
-            let cd = wrapping_add(depth, 1);
+            let _ = s_next.try_set(t, next +% 1);
+            let cd = depth +% 1;
             if cd > l.max_depth {
                 return resource(R_DEPTH);
             }
@@ -4724,11 +4665,8 @@ fn project(
     no_proof_fail()
 }
 
-fn word(in s: ChunkSeq[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
 }
 
 // What `format_for_verification` returns: the error, or the output, the
@@ -4797,7 +4735,7 @@ fn capture(
     let again = once_tokens(in output.as_slice(), sink g2.t, in lim, inout w, g2.opaque);
     let second = again.r#out;
     if second.len() != output.len()
-        || !same_words(in first_nodes, in again.nodes)
+        || !same_words(in first_nodes.as_slice(), in again.nodes.as_slice())
         || again.opaque != opaque
     {
         fail(E_IDEMPOTENT);
@@ -4817,20 +4755,11 @@ fn capture(
         }
     }
     // Pay for the source association before it runs.
-    let assoc = wrapping_add(
-        wrapping_add(wrapping_mul(src.len(), 8), wrapping_mul(lim.max_tokens, SIZE_TOKEN)),
-        wrapping_add(wrapping_mul(output.len(), 2), wrapping_mul(m.text_bytes, 2))
-    );
+    let assoc = ((src.len() *% 8) +% (lim.max_tokens *% SIZE_TOKEN))
+        +% ((output.len() *% 2) +% (m.text_bytes *% 2));
     charge(inout w, assoc);
     let z = Hash32 { w0: 0, w1: 0, w2: 0, w3: 0 };
-    Verified {
-        fail: no_proof_fail(),
-        output: output,
-        changed: changed,
-        source_hash: z,
-        output_hash: z,
-        model: m
-    }
+    Verified { fail: no_proof_fail(), output, changed, source_hash: z, output_hash: z, model: m }
 }
 
 // `format_for_verification(source, Limits::default(), ProofLimits::default())`.
@@ -4838,7 +4767,7 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
     let pl = proof_limits_default();
     let lim = proof_format_limits();
     let src = source.as_bytes();
-    let mut w = Work { used: 0, max: wrapping_add(lim.max_work, pl.max_work) };
+    let mut w = Work { used: 0, max: lim.max_work +% pl.max_work };
     w.used = pl.max_work;
     let mut v = handle Fail[FmtFail] in {
         capture(in src, in lim, inout w, in pl)
@@ -4852,16 +4781,13 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
     // The comments, in order, are the source's comment tokens.
     let mut d = diags_new();
     let t = lex_with_limits(in src, inout d, lim.max_input_bytes, lim.max_tokens, 1);
-    if t.rejected || d.code.len() != 0 {
+    if t.rejected || !d.code.is_empty() {
         return verified_fail(proof_fail(P_CONSERVATION));
     }
     let mut c: u64 = 0;
     let mut same = true;
     for i in 0..t.kind.len() {
-        let k = match t.kind.try_get(i) {
-            Option::Some(k) => k,
-            Option::None => 0,
-        };
+        let k = t.kind.try_get(i).unwrap_or(0);
         if k != 1 && k != 2 {
             continue;
         }
@@ -4874,7 +4800,7 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
             same = false;
             break;
         }
-        c = wrapping_add(c, 1);
+        c = c +% 1;
     }
     if !same || c != v.model.comments {
         return verified_fail(proof_fail(P_CONSERVATION));
@@ -4894,18 +4820,18 @@ fn comment_is(in m: Model, c: u64, in b: Slice[u8]) -> bool {
     if c >= m.comment_text.len() {
         return false;
     }
-    let t = word(in m.comment_text, c);
+    let t = word(in m.comment_text.as_slice(), c);
     let a = if t == 0 {
         0
     } else {
-        word(in m.text_ends, wrapping_sub(t, 1))
+        word(in m.text_ends.as_slice(), t -% 1)
     };
-    let e = word(in m.text_ends, t);
-    if wrapping_sub(e, a) != b.len() {
+    let e = word(in m.text_ends.as_slice(), t);
+    if (e -% a) != b.len() {
         return false;
     }
     for j in 0..b.len() {
-        if byte(in m.text.as_slice(), wrapping_add(a, j)) != byte(in b, j) {
+        if byte(in m.text.as_slice(), a +% j) != byte(in b, j) {
             return false;
         }
     }
@@ -4978,7 +4904,7 @@ fn copy_bytes(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
 fn copy_words(in s: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](s.len());
     for i in 0..s.len() {
-        r#out.push(word(in s, i));
+        r#out.push(word(in s.as_slice(), i));
     }
     r#out
 }
@@ -5015,9 +4941,9 @@ fn hex_word(inout r#out: ChunkSeq[u8], w: u64) {
 
 fn hex_digit(n: u64) -> u8 {
     if n < 10 {
-        wrapping_u8(wrapping_add(48, n))
+        wrapping_u8(48 +% n)
     } else {
-        wrapping_u8(wrapping_add(87, n))
+        wrapping_u8(87 +% n)
     }
 }
 
@@ -5108,7 +5034,7 @@ fn recovery_lex(in src: Slice[u8], in lim: Limits, inout w: Work) -> Tokens eff 
         }
         fail_at(first_diag_or(in d, n));
     }
-    if d.code.len() != 0 {
+    if !d.code.is_empty() {
         fail_at(first_diag_or(in d, n));
     }
     t
@@ -5176,7 +5102,7 @@ fn top_level_starts(
         if trivia(k) || k == K_EOF {
             continue;
         }
-        if stack.len() == 0 {
+        if stack.is_empty() {
             starts.push(tok_start(in t, i));
         }
         if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
@@ -5196,7 +5122,7 @@ fn top_level_starts(
             let open = if n == 0 {
                 K_EOF
             } else {
-                match stack.try_get(wrapping_sub(n, 1)) {
+                match stack.try_get(n -% 1) {
                     Option::Some(o) => o,
                     Option::None => K_EOF,
                 }
@@ -5204,7 +5130,7 @@ fn top_level_starts(
             if open != expected {
                 fail_at(tok_start(in t, i));
             }
-            stack.truncate(wrapping_sub(n, 1));
+            stack.truncate(n -% 1);
         }
     }
     starts
@@ -5218,13 +5144,13 @@ fn holds(in starts: ChunkSeq[u64], x: u64) -> bool {
         if lo >= hi {
             return false;
         }
-        let mid = wrapping_add(lo, (wrapping_sub(hi, lo)) >> 1);
-        let v = word(in starts, mid);
+        let mid = lo +% ((hi -% lo) >> 1);
+        let v = word(in starts.as_slice(), mid);
         if v == x {
             return true;
         }
         if v < x {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -5270,11 +5196,11 @@ fn recovery_once(
     let mut picked: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for j in 0..ndecl {
         charge(inout w, 1);
-        let at = wrapping_mul(j, DECL_WORDS);
-        if word(in r.decls, wrapping_add(at, D_KIND)) == DECL_FUNCTION
-            && word(in r.decls, wrapping_add(at, D_STATUS)) == DECL_COMPLETE
-            && word(in r.decls, wrapping_add(at, D_BODY_START)) != U64_MAX
-            && holds(in top, word(in r.decls, wrapping_add(at, D_START)))
+        let at = j *% DECL_WORDS;
+        if word(in r.decls.as_slice(), at +% D_KIND) == DECL_FUNCTION
+            && word(in r.decls.as_slice(), at +% D_STATUS) == DECL_COMPLETE
+            && word(in r.decls.as_slice(), at +% D_BODY_START) != U64_MAX
+            && holds(in top, word(in r.decls.as_slice(), at +% D_START))
         {
             picked.push(j);
         }
@@ -5284,17 +5210,17 @@ fn recovery_once(
     let mut edits: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut texts: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut formatted: u64 = 0;
-    if picked.len() != 0 {
+    if !picked.is_empty() {
         // `parse_complete_items`' prepaid allowance.
         charge(inout w, PARSER_WORK);
         for q in 0..picked.len() {
-            let at = wrapping_mul(word(in picked, q), DECL_WORDS);
-            let s = word(in r.decls, wrapping_add(at, D_START));
-            let e = word(in r.decls, wrapping_add(at, D_END));
+            let at = word(in picked.as_slice(), q) *% DECL_WORDS;
+            let s = word(in r.decls.as_slice(), at +% D_START);
+            let e = word(in r.decls.as_slice(), at +% D_END);
             if s > e || e > src.len() {
                 fail(E_CONSERVATION);
             }
-            let mut piece: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_sub(e, s));
+            let mut piece: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](e -% s);
             for i in s..e {
                 piece.push(byte(in src, i));
             }
@@ -5304,14 +5230,14 @@ fn recovery_once(
             }
             let r#out = f.r#out;
             let n = r#out.len();
-            if n == 0 || byte(in r#out.as_slice(), wrapping_sub(n, 1)) != 10 {
+            if n == 0 || byte(in r#out.as_slice(), n -% 1) != 10 {
                 fail(E_CONSERVATION);
             }
             // The declaration ends before its outside trivia: drop the
             // formatter's terminal LF.
-            let m = wrapping_sub(n, 1);
+            let m = n -% 1;
             formatted = cadd(formatted, 1);
-            let len = wrapping_sub(e, s);
+            let len = e -% s;
             charge(inout w, if len > m { len } else { m });
             let mut same = m == len;
             if same {
@@ -5338,15 +5264,15 @@ fn recovery_once(
     let mut end: u64 = 0;
     for k in 0..nedit {
         charge(inout w, 1);
-        let s = word(in edits, wrapping_mul(k, 4));
-        let e = word(in edits, wrapping_add(wrapping_mul(k, 4), 1));
+        let s = word(in edits.as_slice(), k *% 4);
+        let e = word(in edits.as_slice(), (k *% 4) +% 1);
         if s < end || e > src.len() || s > e {
             fail(E_CONSERVATION);
         }
         end = e;
-        let a = word(in edits, wrapping_add(wrapping_mul(k, 4), 2));
-        let b = word(in edits, wrapping_add(wrapping_mul(k, 4), 3));
-        size = cadd(wrapping_sub(size, wrapping_sub(e, s)), wrapping_sub(b, a));
+        let a = word(in edits.as_slice(), (k *% 4) +% 2);
+        let b = word(in edits.as_slice(), (k *% 4) +% 3);
+        size = cadd(size -% (e -% s), b -% a);
     }
     if size > lim.max_output_bytes || size > RECOVERY_HARD_SOURCE {
         fail(E_OUTPUT);
@@ -5354,12 +5280,12 @@ fn recovery_once(
     charge(inout w, size);
     let mut output: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](size);
     let mut cursor: u64 = 0;
-    let mut rows: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(nedit, 3));
+    let mut rows: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nedit *% 3);
     for k in 0..nedit {
-        let s = word(in edits, wrapping_mul(k, 4));
-        let e = word(in edits, wrapping_add(wrapping_mul(k, 4), 1));
-        let a = word(in edits, wrapping_add(wrapping_mul(k, 4), 2));
-        let b = word(in edits, wrapping_add(wrapping_mul(k, 4), 3));
+        let s = word(in edits.as_slice(), k *% 4);
+        let e = word(in edits.as_slice(), (k *% 4) +% 1);
+        let a = word(in edits.as_slice(), (k *% 4) +% 2);
+        let b = word(in edits.as_slice(), (k *% 4) +% 3);
         for i in cursor..s {
             output.push(byte(in src, i));
         }
@@ -5369,7 +5295,7 @@ fn recovery_once(
         cursor = e;
         rows.push(s);
         rows.push(e);
-        rows.push(wrapping_sub(b, a));
+        rows.push(b -% a);
     }
     for i in cursor..src.len() {
         output.push(byte(in src, i));
@@ -5377,16 +5303,16 @@ fn recovery_once(
     if output.len() != size {
         fail(E_CONSERVATION);
     }
-    RecoveryPass { output: output, edits: rows, formatted: formatted }
+    RecoveryPass { output, edits: rows, formatted }
 }
 
 // Whether bytes `a..b` of `x` equal bytes `c..d` of `y`.
 fn same_text(in x: Slice[u8], a: u64, b: u64, in y: Slice[u8], c: u64, d: u64) -> bool {
-    if wrapping_sub(b, a) != wrapping_sub(d, c) {
+    if (b -% a) != (d -% c) {
         return false;
     }
-    for i in 0..wrapping_sub(b, a) {
-        if byte(in x, wrapping_add(a, i)) != byte(in y, wrapping_add(c, i)) {
+    for i in 0..(b -% a) {
+        if byte(in x, a +% i) != byte(in y, c +% i) {
             return false;
         }
     }
@@ -5410,17 +5336,17 @@ fn inventory_equal(
         return false;
     }
     for j in 0..na {
-        let at = wrapping_mul(j, DECL_WORDS);
-        if word(in a.decls, wrapping_add(at, D_KIND)) != word(in b.decls, wrapping_add(at, D_KIND))
-            || word(in a.decls, wrapping_add(at, D_STATUS))
-                != word(in b.decls, wrapping_add(at, D_STATUS))
-            || (word(in a.decls, wrapping_add(at, D_BODY_START)) == U64_MAX)
-                != (word(in b.decls, wrapping_add(at, D_BODY_START)) == U64_MAX)
+        let at = j *% DECL_WORDS;
+        if word(in a.decls.as_slice(), at +% D_KIND) != word(in b.decls.as_slice(), at +% D_KIND)
+            || word(in a.decls.as_slice(), at +% D_STATUS)
+                != word(in b.decls.as_slice(), at +% D_STATUS)
+            || (word(in a.decls.as_slice(), at +% D_BODY_START) == U64_MAX)
+                != (word(in b.decls.as_slice(), at +% D_BODY_START) == U64_MAX)
         {
             return false;
         }
-        let an = word(in a.decls, wrapping_add(at, D_NAME_START));
-        let bn = word(in b.decls, wrapping_add(at, D_NAME_START));
+        let an = word(in a.decls.as_slice(), at +% D_NAME_START);
+        let bn = word(in b.decls.as_slice(), at +% D_NAME_START);
         if (an == U64_MAX) != (bn == U64_MAX) {
             return false;
         }
@@ -5428,10 +5354,10 @@ fn inventory_equal(
             && !same_text(
                 in a_src,
                 an,
-                word(in a.decls, wrapping_add(at, D_NAME_END)),
+                word(in a.decls.as_slice(), at +% D_NAME_END),
                 in b_src,
                 bn,
-                word(in b.decls, wrapping_add(at, D_NAME_END))
+                word(in b.decls.as_slice(), at +% D_NAME_END)
             )
         {
             return false;
@@ -5440,9 +5366,9 @@ fn inventory_equal(
     let ns = a.sites.len() / SITE_WORDS;
     charge(inout w, cadd(ns, ns));
     for j in 0..ns {
-        let at = wrapping_mul(j, SITE_WORDS);
-        if word(in a.sites, wrapping_add(at, 2)) != word(in b.sites, wrapping_add(at, 2))
-            || word(in a.sites, wrapping_add(at, 3)) != word(in b.sites, wrapping_add(at, 3))
+        let at = j *% SITE_WORDS;
+        if word(in a.sites.as_slice(), at +% 2) != word(in b.sites.as_slice(), at +% 2)
+            || word(in a.sites.as_slice(), at +% 3) != word(in b.sites.as_slice(), at +% 3)
         {
             return false;
         }
@@ -5470,8 +5396,8 @@ fn recovery_run(
     RecoveryFormat {
         ok: true,
         fail: FmtFail { code: 0, offset: 0 },
-        output: output,
-        changed: changed,
+        output,
+        changed,
         edits: first.edits,
         formatted: first.formatted
     }
@@ -5508,7 +5434,7 @@ fn recovery_check(
             if k != K_WHITESPACE && k != K_EOF {
                 break;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         loop {
             if j >= nb {
@@ -5518,7 +5444,7 @@ fn recovery_check(
             if k != K_WHITESPACE && k != K_EOF {
                 break;
             }
-            j = wrapping_add(j, 1);
+            j = j +% 1;
         }
         if i >= na && j >= nb {
             break;
@@ -5538,8 +5464,8 @@ fn recovery_check(
         {
             fail(E_CONSERVATION);
         }
-        i = wrapping_add(i, 1);
-        j = wrapping_add(j, 1);
+        i = i +% 1;
+        j = j +% 1;
     }
     if !inventory_equal(in src, in before, in r#out, in after, inout w) {
         fail(E_CONSERVATION);
@@ -5554,7 +5480,7 @@ fn recovery_check(
             again.len()
         }
     );
-    if second.edits.len() != 0
+    if !second.edits.is_empty()
         || !same_text(in r#out, 0, r#out.len(), in again.as_slice(), 0, again.len())
     {
         fail(E_IDEMPOTENT);
@@ -5574,12 +5500,12 @@ pub fn format_recovery(
     max_work: u64
 ) -> RecoveryFormat {
     let lim = Limits {
-        max_input_bytes: max_input_bytes,
-        max_output_bytes: max_output_bytes,
-        max_tokens: max_tokens,
-        max_doc_nodes: max_doc_nodes,
-        max_depth: max_depth,
-        max_work: max_work
+        max_input_bytes,
+        max_output_bytes,
+        max_tokens,
+        max_doc_nodes,
+        max_depth,
+        max_work
     };
     let mut w = Work { used: 0, max: max_work };
     handle Fail[FmtFail] in {

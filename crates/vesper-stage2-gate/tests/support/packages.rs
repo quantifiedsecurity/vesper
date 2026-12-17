@@ -1053,7 +1053,7 @@ pub fn run_stage2_probe_wasmtime_cli(
     stage2_cwasm: &Path,
     out_dir: &Path,
     out_wasm: &Path,
-) {
+) -> Result<Vec<u8>, String> {
     remove_stage2_sidecars(out_wasm);
     let out_name = out_wasm
         .file_name()
@@ -1074,14 +1074,34 @@ pub fn run_stage2_probe_wasmtime_cli(
         .args(["/out/wrap", &format!("/out/{out_name}"), "main"])
         .output()
         .expect("run stage2 under wasmtime CLI");
-    let notes = read_stage2_sidecar_notes(out_wasm);
-    assert!(
-        exec.status.success(),
-        "wasmtime CLI stage2 failed (status={}):\nstdout={}\nstderr={}{notes}",
-        exec.status,
-        String::from_utf8_lossy(&exec.stdout),
-        String::from_utf8_lossy(&exec.stderr),
-    );
+    // Wasmtime can exit successfully when the guest rejected a program.
+    // Capture diagnostics before the next probe reuses this output path.
+    let failure = |reason: &str| {
+        format!(
+            "wasmtime CLI stage2 {reason} (status={}):\nstdout={}\nstderr={}{}",
+            exec.status,
+            String::from_utf8_lossy(&exec.stdout),
+            String::from_utf8_lossy(&exec.stderr),
+            read_stage2_sidecar_notes(out_wasm),
+        )
+    };
+    if !exec.status.success() {
+        return Err(failure("failed"));
+    }
+    if std::fs::read_to_string(sidecar_path(out_wasm, ".err.txt"))
+        .is_ok_and(|text| !text.trim().is_empty())
+    {
+        return Err(failure("reported a compiler error"));
+    }
+    let bytes =
+        std::fs::read(out_wasm).map_err(|e| failure(&format!("output read failed: {e}")))?;
+    if !bytes.starts_with(COMPONENT_HEADER) {
+        return Err(failure(&format!(
+            "wrote no component ({} bytes)",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Builds the probe in `<dir>/wrap` with `compiler` into `<dir>/out.wasm`
@@ -1277,8 +1297,13 @@ pub fn check_compiler_packages_fixed_point(dir: &Path, chain: &Chain, cli: Optio
             }
         }
         if let Some((cli, cwasm)) = cli {
-            run_stage2_probe_wasmtime_cli(cli, cwasm, dir, &out_wasm);
-            let by_cli = std::fs::read(&out_wasm).unwrap_or_default();
+            let by_cli = match run_stage2_probe_wasmtime_cli(cli, cwasm, dir, &out_wasm) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failures.push(format!("{pkg_name}: {error}"));
+                    return None;
+                }
+            };
             if by_cli != first {
                 agree = false;
                 failures.push(format!(

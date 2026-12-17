@@ -101,7 +101,7 @@ pub struct Change {
     text: String
 }
 
-fn w(in seq: ChunkSeq[u64], i: u64) -> u64 {
+fn w(in seq: Slice[u64], i: u64) -> u64 {
     seq.try_get(i).unwrap_or(0)
 }
 
@@ -187,7 +187,7 @@ pub fn default_index() -> Limits {
 
 fn empty_store(limits: StoreLimits) -> Store {
     Store {
-        limits: limits,
+        limits,
         pool: String::new(),
         uri_off: ChunkSeq::new(),
         uri_len: ChunkSeq::new(),
@@ -210,7 +210,7 @@ fn spend(inout work: Work, n: u64) -> Unit eff [Fail[StoreError]] {
     if n > work.left {
         Fail::raise(StoreError::SWorkLimit);
     }
-    work.left = wrapping_sub(work.left, n);
+    work.left = work.left -% n;
 }
 
 fn mul(a: u64, b: u64) -> u64 eff [Fail[StoreError]] {
@@ -232,7 +232,7 @@ fn has_control(in uri: Str) -> bool {
             return true;
         }
         if c == Control::C1Lead {
-            let second = bytes.try_get(wrapping_add(i, 1)).unwrap_or(0);
+            let second = bytes.try_get(i +% 1).unwrap_or(0);
             if second >= Control::C1First && second < Control::C1End {
                 return true;
             }
@@ -243,7 +243,7 @@ fn has_control(in uri: Str) -> bool {
 
 // `valid_uri`.
 fn valid_uri(in store: Store, in uri: Str) -> bool {
-    !(uri.len() == 0 || uri.len() > store.limits.max_uri_bytes || has_control(in uri))
+    !(uri.is_empty() || uri.len() > store.limits.max_uri_bytes || has_control(in uri))
 }
 
 // `lookup_work`.
@@ -251,7 +251,7 @@ fn lookup_work(in store: Store) -> u64 eff [Fail[StoreError]] {
     if store.limits.max_uri_bytes == U64_MAX {
         Fail::raise(StoreError::SWorkLimit);
     }
-    mul(store.uri_off.len(), wrapping_add(store.limits.max_uri_bytes, 1))
+    mul(store.uri_off.len(), store.limits.max_uri_bytes +% 1)
 }
 
 // The row of `uri`, or the number of rows.
@@ -259,8 +259,8 @@ fn find(in store: Store, in uri: Str) -> u64 {
     let row_count = store.uri_off.len();
     let pool_bytes = store.pool.as_bytes();
     for i in 0..row_count {
-        let uri_start = w(in store.uri_off, i);
-        let uri_end = wrapping_add(uri_start, w(in store.uri_len, i));
+        let uri_start = w(in store.uri_off.as_slice(), i);
+        let uri_end = uri_start +% w(in store.uri_len.as_slice(), i);
         if pool_bytes[uri_start..uri_end].eq(in uri.as_bytes()) {
             return i;
         }
@@ -287,7 +287,7 @@ fn next_revision(in store: Store) -> u64 eff [Fail[StoreError]] {
     if store.revision == U64_MAX {
         Fail::raise(StoreError::SRevisionOverflow);
     }
-    wrapping_add(store.revision, 1)
+    (store.revision +% 1)
 }
 
 // `text_size`: the store's total with a text of `new_len` bytes in place of
@@ -299,11 +299,11 @@ fn text_size(in store: Store, new_len: u64, old_len: u64) -> u64 eff [Fail[Store
     if old_len > store.total {
         Fail::raise(StoreError::STotalLimit);
     }
-    let rest = wrapping_sub(store.total, old_len);
-    if new_len > wrapping_sub(U64_MAX, rest) {
+    let rest = store.total -% old_len;
+    if new_len > (U64_MAX -% rest) {
         Fail::raise(StoreError::STotalLimit);
     }
-    let total = wrapping_add(rest, new_len);
+    let total = rest +% new_len;
     if total > store.limits.max_total_bytes {
         Fail::raise(StoreError::STotalLimit);
     }
@@ -350,30 +350,26 @@ fn utf16_len(in text: Str) -> u64 {
     for i in 0..bytes.len() {
         let c = bytes.try_get(i).unwrap_or(0);
         if c < 128 || c >= 192 {
-            units = if c >= 240 {
-                wrapping_add(units, 2)
-            } else {
-                wrapping_add(units, 1)
-            };
+            units = if c >= 240 { units +% 2 } else { units +% 1 };
         }
     }
     units
 }
 
-fn append(inout store: Store, in text: Str) -> u64 {
+fn append(inout store.{pool}: Store, in text: Str) -> u64 {
     let at = store.pool.len();
     store.pool.push_str(in text);
     at
 }
 
 // Rewrites the arena with only the live URIs and texts.
-fn compact(inout store: Store) {
+fn compact(inout store.{live_bytes, pool, text_off, uri_off, text_len, uri_len}: Store) {
     let mut pool = String::new();
     for i in 0..store.uri_off.len() {
-        let uri_start = w(in store.uri_off, i);
-        let uri_end = wrapping_add(uri_start, w(in store.uri_len, i));
-        let text_start = w(in store.text_off, i);
-        let text_end = wrapping_add(text_start, w(in store.text_len, i));
+        let uri_start = w(in store.uri_off.as_slice(), i);
+        let uri_end = uri_start +% w(in store.uri_len.as_slice(), i);
+        let text_start = w(in store.text_off.as_slice(), i);
+        let text_end = text_start +% w(in store.text_len.as_slice(), i);
         let new_uri_off = pool.len();
         pool.push_str(in store.pool[uri_start..uri_end]);
         let new_text_off = pool.len();
@@ -385,8 +381,8 @@ fn compact(inout store: Store) {
     store.pool = pool;
 }
 
-fn maybe_compact(inout store: Store) {
-    let dead = wrapping_sub(store.pool.len(), store.live_bytes);
+fn maybe_compact(inout store.{live_bytes, pool, text_len, text_off, uri_len, uri_off}: Store) {
+    let dead = store.pool.len() -% store.live_bytes;
     if dead > COMPACT_SLACK && dead > store.live_bytes {
         compact(inout store);
     }
@@ -423,16 +419,16 @@ pub fn store_open(
     store.text_len.push(text.len());
     store.versions.push(version);
     store.revisions.push(revision);
-    store.live_bytes = wrapping_add(store.live_bytes, wrapping_add(uri.len(), text.len()));
+    store.live_bytes = store.live_bytes +% (uri.len() +% text.len());
     store.total = total;
     store.revision = revision;
-    wrapping_sub(store.uri_off.len(), 1)
+    (store.uri_off.len() -% 1)
 }
 
 // A copy of the text of row `at`.
 fn text_copy(in store: Store, at: u64) -> String {
-    let start = w(in store.text_off, at);
-    let end = wrapping_add(start, w(in store.text_len, at));
+    let start = w(in store.text_off.as_slice(), at);
+    let end = start +% w(in store.text_len.as_slice(), at);
     let mut copy = String::new();
     copy.push_str(in store.pool[start..end]);
     copy
@@ -448,7 +444,7 @@ pub fn store_change(
 ) -> u64 eff [Fail[StoreError]] {
     let at = lookup(in store, in uri);
     let old_version = store.versions.try_get(at).unwrap_or(0);
-    let old_len = w(in store.text_len, at);
+    let old_len = w(in store.text_len.as_slice(), at);
     if version <= old_version {
         Fail::raise(StoreError::SVersion);
     }
@@ -478,7 +474,7 @@ pub fn store_change(
                         change.range
                     );
                     if change.has_len {
-                        spend(inout work, wrapping_sub(range_end, range_start));
+                        spend(inout work, range_end -% range_start);
                         if utf16_len(in text[range_start..range_end]) != change.len {
                             Fail::raise(StoreError::SRangeLength);
                         }
@@ -488,11 +484,11 @@ pub fn store_change(
                 } else if change.has_len {
                     Fail::raise(StoreError::SRangeLength);
                 }
-                let keep = wrapping_sub(text.len(), wrapping_sub(end, start));
-                if change.text.len() > wrapping_sub(U64_MAX, keep) {
+                let keep = text.len() -% (end -% start);
+                if change.text.len() > (U64_MAX -% keep) {
                     Fail::raise(StoreError::SDocumentLimit);
                 }
-                let new_len = wrapping_add(keep, change.text.len());
+                let new_len = keep +% change.text.len();
                 total = text_size(in store, new_len, old_len);
                 spend(inout work, mul(new_len, Cost::Candidate));
                 let mut candidate = String::new();
@@ -510,7 +506,7 @@ pub fn store_change(
     let _ = store.text_len.try_set(at, text.len());
     let _ = store.versions.try_set(at, version);
     let _ = store.revisions.try_set(at, revision);
-    store.live_bytes = wrapping_add(wrapping_sub(store.live_bytes, old_len), text.len());
+    store.live_bytes = (store.live_bytes -% old_len) +% text.len();
     store.total = total;
     store.revision = revision;
     maybe_compact(inout store);
@@ -519,19 +515,19 @@ pub fn store_change(
 
 fn remove_u64(inout column: ChunkSeq[u64], at: u64) {
     let len = column.len();
-    for i in at..wrapping_sub(len, 1) {
-        let _ = column.try_set(i, w(in column, wrapping_add(i, 1)));
+    for i in at..(len -% 1) {
+        let _ = column.try_set(i, w(in column.as_slice(), i +% 1));
     }
-    column.truncate(wrapping_sub(len, 1));
+    column.truncate(len -% 1);
 }
 
 fn remove_i64(inout column: ChunkSeq[i64], at: u64) {
     let len = column.len();
-    for i in at..wrapping_sub(len, 1) {
-        let next_value = column.try_get(wrapping_add(i, 1)).unwrap_or(0);
+    for i in at..(len -% 1) {
+        let next_value = column.try_get(i +% 1).unwrap_or(0);
         let _ = column.try_set(i, next_value);
     }
-    column.truncate(wrapping_sub(len, 1));
+    column.truncate(len -% 1);
 }
 
 // The closed document `close` returns: its version, revision and text.
@@ -547,18 +543,18 @@ pub fn store_close(inout store: Store, in uri: Str) -> Closed eff [Fail[StoreErr
     let revision = next_revision(in store);
     let closed = Closed {
         version: store.versions.try_get(at).unwrap_or(0),
-        revision: w(in store.revisions, at),
+        revision: w(in store.revisions.as_slice(), at),
         text: text_copy(in store, at)
     };
-    let len = w(in store.text_len, at);
-    store.live_bytes = wrapping_sub(store.live_bytes, wrapping_add(len, w(in store.uri_len, at)));
+    let len = w(in store.text_len.as_slice(), at);
+    store.live_bytes = store.live_bytes -% (len +% w(in store.uri_len.as_slice(), at));
     remove_u64(inout store.uri_off, at);
     remove_u64(inout store.uri_len, at);
     remove_u64(inout store.text_off, at);
     remove_u64(inout store.text_len, at);
     remove_i64(inout store.versions, at);
     remove_u64(inout store.revisions, at);
-    store.total = wrapping_sub(store.total, len);
+    store.total = store.total -% len;
     store.revision = revision;
     maybe_compact(inout store);
     closed
@@ -582,21 +578,21 @@ pub fn doc_version(in store: Store, at: u64) -> i64 {
 }
 
 pub fn doc_revision(in store: Store, at: u64) -> u64 {
-    w(in store.revisions, at)
+    w(in store.revisions.as_slice(), at)
 }
 
 // The text of row `at`, appended to `out`.
 pub fn doc_text(in store: Store, at: u64, inout r#out: ChunkSeq[u8]) {
-    let start = w(in store.text_off, at);
-    let end = wrapping_add(start, w(in store.text_len, at));
+    let start = w(in store.text_off.as_slice(), at);
+    let end = start +% w(in store.text_len.as_slice(), at);
     let pool_bytes = store.pool.as_bytes();
     r#out.extend(in pool_bytes[start..end]);
 }
 
 // The URI of row `at`, appended to `out`.
 pub fn doc_uri(in store: Store, at: u64, inout r#out: ChunkSeq[u8]) {
-    let start = w(in store.uri_off, at);
-    let end = wrapping_add(start, w(in store.uri_len, at));
+    let start = w(in store.uri_off.as_slice(), at);
+    let end = start +% w(in store.uri_len.as_slice(), at);
     let pool_bytes = store.pool.as_bytes();
     r#out.extend(in pool_bytes[start..end]);
 }
@@ -615,7 +611,7 @@ pub fn store_revision(in store: Store) -> u64 {
 
 // Forces the store revision, as the Rust unit test does to reach
 // `RevisionOverflow`.
-pub fn store_set_revision(inout store: Store, revision: u64) {
+pub fn store_set_revision(inout store.{revision}: Store, revision: u64) {
     store.revision = revision;
 }
 

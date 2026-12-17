@@ -29,6 +29,31 @@ impl Temp {
     fn source(&self) -> PathBuf {
         self.0.join("main.ves")
     }
+
+    #[cfg(unix)]
+    fn build_package(&self) -> std::process::Output {
+        let package = self.0.join("package");
+        let output = self.0.join("output");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::create_dir(&output).unwrap();
+        fs::copy(self.source(), package.join("src/main.ves")).unwrap();
+        fs::write(
+            package.join("Loom.toml"),
+            r#"[package]
+name = "@vesper-test/region-sequence"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        support::vesper()
+            .arg("build")
+            .arg(package)
+            .arg("-o")
+            .arg(output.join("main"))
+            .output()
+            .unwrap()
+    }
 }
 
 impl Drop for Temp {
@@ -257,6 +282,107 @@ fn reject_stale_tuple() {
         "",
         "",
     );
+}
+
+#[test]
+fn region_sequence_growth_fault_has_the_same_native_status() {
+    faults(
+        r#"fn main() -> u64 {
+    region r(cap = 3) {
+        let mut items = r.seq[u32]();
+        items.push(42u32);
+        r.used()
+    }
+}"#,
+        "region bound exhausted",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn region_sequence_displaced_growth_preserves_prefix_and_cursor() {
+    let temp = Temp::new(
+        r#"fn main() -> u64 {
+    region r(cap = 16) {
+        let mut a = r.seq[u32]();
+        a.push(42u32);
+        let mut b = r.seq[u8]();
+        b.push(1u8);
+        a.push(7u32);
+        if a.try_reserve_exact(1) {
+            0u64
+        } else if a.try_get(0).unwrap_or(0u32) == 42u32 {
+            r.used()
+        } else {
+            0u64
+        }
+    }
+}"#,
+    );
+    let evaluated = support::vesper()
+        .arg("run")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(evaluated.status.success(), "{evaluated:?}");
+    let exe = temp.0.join("main");
+    let built = support::vesper()
+        .arg("build")
+        .arg(temp.source())
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let native = Command::new(&exe).output().unwrap();
+    let expected_bytes = 16;
+    assert_eq!(
+        String::from_utf8_lossy(&evaluated.stdout).trim(),
+        expected_bytes.to_string()
+    );
+    assert_eq!(native.status.code(), Some(expected_bytes), "{native:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn region_sequence_package_uses_the_native_entry() {
+    let temp = Temp::new(
+        r#"fn main() -> u64 {
+    region r(cap = 16) {
+        let mut a = r.seq[u32]();
+        a.push(42u32);
+        r.used()
+    }
+}"#,
+    );
+    let built = temp.build_package();
+    assert!(built.status.success(), "{built:?}");
+    let native = Command::new(temp.0.join("output/main")).output().unwrap();
+    let one_u32 = 4;
+    assert_eq!(native.status.code(), Some(one_u32), "{native:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn region_sequence_package_rejects_an_entry_with_parameters() {
+    let temp = Temp::new(
+        r#"fn main(x: u32) -> u64 {
+    region r(cap = 16) {
+        let mut a = r.seq[u32]();
+        a.push(x);
+        r.used()
+    }
+}"#,
+    );
+    let built = temp.build_package();
+    assert!(!built.status.success(), "{built:?}");
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(stderr.contains("main must take no arguments"), "{stderr}");
+    assert!(!temp.0.join("output/main").exists());
 }
 
 /// The same rejection must survive specialization.

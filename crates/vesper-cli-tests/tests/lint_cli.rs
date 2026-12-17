@@ -72,8 +72,6 @@ fn check(path: &Path) {
     );
 }
 #[test]
-// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
-#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn field_shorthand_fixes_local_names_and_preserves_comments() {
     let source = "copy struct Pair { a: u64, b: u64 }
 fn main() -> u64 {
@@ -87,8 +85,14 @@ fn main() -> u64 {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["fixable"], true);
     let report = f.json(&["--fix", "--semver-safe", "--json"]);
-    assert_eq!(report["applied_edits"], 1);
-    assert_eq!(f.text(), source.replace("a: a,", "a,"));
+    assert_eq!(findings(&report, "L0623").len(), 1);
+    assert_eq!(report["applied_edits"], 2);
+    assert_eq!(
+        f.text(),
+        source
+            .replace("a: a,", "a,")
+            .replace("wrapping_add(p.a, p.b)", "p.a +% p.b")
+    );
     assert!(findings(&f.json(&["--json"]), "L0104").is_empty());
     check(&f.path);
 }
@@ -105,13 +109,66 @@ fn main() -> u64 eff [PairEffects] {
 }";
     let f = Fixture::new(source);
     let before = f.json(&["--json"]);
+    assert_eq!(before["status"], "checked");
+    assert_eq!(before["skipped"], serde_json::json!([]));
     assert_eq!(findings(&before, "L0104").len(), 1);
     let unused = findings(&before, "L0102");
     assert_eq!(unused.len(), 2);
     assert!(unused.iter().all(|finding| finding["fixable"] == false));
+    let alias_start = source.rfind("PairEffects").unwrap();
+    for (finding, name) in unused.iter().zip(["A", "B"]) {
+        assert_eq!(finding["detail"]["effect"]["name"], name);
+        assert_eq!(
+            finding["span"],
+            serde_json::json!({"start":alias_start, "end":alias_start + "PairEffects".len()})
+        );
+    }
     let after = f.json(&["--fix", "--json"]);
     assert_eq!(after["applied_edits"], 1);
     assert_eq!(f.text(), source.replace("Pair { a: a }", "Pair { a }"));
+    check(&f.path);
+}
+
+#[test]
+fn equal_length_alias_expansion_keeps_callers_and_shared_declarations_intact() {
+    let source = "effect A { fn a(); } effect B { fn b(); }
+effect alias Empty = [];
+effect /* comment */ alias Both = [A, B];
+fn helper() eff [Empty, Both] {}
+fn main() eff [A, B] { helper() }";
+    let f = Fixture::new(source);
+    let report = f.json(&["--fix", "--json"]);
+    assert_eq!(report["status"], "checked");
+    assert_eq!(report["skipped"], serde_json::json!([]));
+    let unused = findings(&report, "L0102");
+    assert_eq!(unused.len(), 2, "{report}");
+    assert!(
+        unused
+            .iter()
+            .all(|d| d["function"] == "helper" && d["fixable"] == false)
+    );
+    assert_eq!(report["changed"], false);
+    assert_eq!(f.text(), source);
+}
+
+#[test]
+fn region_sequence_reads_and_writes_use_their_own_brand() {
+    let f = Fixture::new(
+        r#"fn inspect(in work: RegionSeq[r, u32]) -> u64 eff [r: Region, spare: Region] {
+    work.len()
+}
+fn append(inout work: RegionSeq[r, u32]) -> bool eff [r: Region] {
+    work.push(42u32);
+    true
+}
+fn main() -> u64 { 0u64 }"#,
+    );
+    let report = f.json(&["--json"]);
+    assert_eq!(report["status"], "checked");
+    let unused = findings(&report, "L0102");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["detail"]["effect"]["label"], "spare");
+    assert!(findings(&report, "L0204").is_empty());
 }
 
 #[test]
@@ -159,28 +216,42 @@ fn generic_instances_and_capability_labels_are_preserved() {
     let source = "effect Mark[T: mod copy] { fn touch(in value: T); }\nfn generic[T: mod copy](in value: T) eff [Mark[T]] { Mark::touch(in value); }\nfn main() eff [left: Mark[u64], right: Mark[u64], Mark[u32]] { left.touch(1); generic[u64](2); }\n";
     let f = Fixture::new(source);
     let r = f.json(&["--json"]);
+    assert_eq!(r["status"], "checked");
+    assert_eq!(r["skipped"], serde_json::json!([]));
     let unused = findings(&r, "L0102");
     assert_eq!(unused.len(), 1, "{r}");
     assert_eq!(unused[0]["detail"]["effect"]["args"][0]["Named"][0], "u32");
     f.json(&["--fix", "--json"]);
     let next = f.json(&["--json"]);
+    assert_eq!(next["skipped"], serde_json::json!([]));
     assert!(findings(&next, "L0102").is_empty());
     assert!(f.text().contains("left: Mark[u64], right: Mark[u64]"));
     check(&f.path);
 }
 #[test]
-fn semver_safe_rejects_unsupported_named_interface_and_preserves_original() {
-    let source = "effect E { fn act(); } fn main() eff [local: E] { }";
+fn semver_safe_locks_public_named_effects_and_contracts_private_rows() {
+    let source = "effect E { fn act(); } pub fn main() eff [local: E] { }";
     let f = Fixture::new(source);
-    let output = f.run(&["--json", "--fix", "--semver-safe"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("semver-safe"));
+    let report = f.json(&["--json", "--fix", "--semver-safe"]);
+    assert_eq!(report["semver"]["classification"], "patch");
+    assert_eq!(report["changed"], false);
+    let unused = findings(&report, "L0102");
+    assert_eq!(unused.len(), 1);
+    assert_eq!(unused[0]["fixable"], false);
+    assert_eq!(unused[0]["detail"]["effect"]["label"], "local");
     assert_eq!(f.text(), source);
     assert_eq!(f.json(&["--fix", "--json"])["changed"], true);
     assert!(findings(&f.json(&["--json"]), "L0102").is_empty());
+    let private = Fixture::new(&source.replace("pub fn", "fn"));
+    let fixed = private.json(&["--fix", "--semver-safe", "--json"]);
+    assert_eq!(fixed["changed"], true);
+    assert_eq!(fixed["semver"]["classification"], "patch");
+    assert!(findings(&private.json(&["--json"]), "L0102").is_empty());
+    check(&private.path);
 }
 #[test]
-fn handlers_closures_indirect_open_rows_and_recursion_are_conservative() {
+fn handlers_closures_indirect_open_rows_and_recursion_discharge_unused_effects() {
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
     let cases = [
         "effect E { fn ask() -> u64; } effect Spare { fn no(); } fn main() -> u64 eff [Spare] { handle E in { E::ask() } with { return x => x, ask(k) => 42, } }",
         "effect Spare { fn no(); } fn main() -> u64 eff [Spare] { let f = || -> u64 { 42 }; f() }",
@@ -191,19 +262,30 @@ fn handlers_closures_indirect_open_rows_and_recursion_are_conservative() {
     for source in cases {
         let f = Fixture::new(source);
         let r = f.json(&["--json"]);
-        assert!(findings(&r, "L0102").is_empty(), "{r}");
-        assert!(!r["skipped"].as_array().unwrap().is_empty());
-        assert_eq!(f.json(&["--fix", "--json"])["changed"], false);
-        assert_eq!(f.text(), source);
+        assert_eq!(r["status"], "checked");
+        assert_eq!(r["skipped"], serde_json::json!([]));
+        let unused = findings(&r, "L0102");
+        assert_eq!(unused.len(), 1, "{r}");
+        assert_eq!(unused[0]["detail"]["effect"]["name"], "Spare");
+        assert_eq!(f.json(&["--fix", "--json"])["changed"], true);
+        check(&f.path);
+        assert_eq!(
+            compact(&f.text()),
+            compact(&source.replace("eff [Spare]", "").replace("Spare | r", "r"))
+        );
+        assert!(findings(&f.json(&["--json"]), "L0102").is_empty());
     }
     let source = "effect E { fn ask() -> u64; } fn opaque() -> u64 { handle E in { E::ask() } with { return x=>x, ask(k)=>42, } } fn unused() eff [E] {}";
     let f = Fixture::new(source);
-    assert!(!f.run(&["--fix", "--json"]).status.success());
-    assert_eq!(f.text(), source);
+    let fixed = f.json(&["--fix", "--json"]);
+    assert_eq!(fixed["changed"], true);
+    let unused = findings(&fixed, "L0102");
+    assert_eq!(unused.len(), 1);
+    assert_eq!(unused[0]["function"], "unused");
+    assert_eq!(compact(&f.text()), compact(&source.replace("eff [E]", "")));
+    check(&f.path);
 }
 #[test]
-// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
-#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn checked_projection_accesses_include_callee_selectors_and_shadowed_locals() {
     let source = "copy struct Pair { left: u64, right: u64 }\nfn write_left(inout p.{left}: Pair) { p.left = 7; }\nfn update(inout p: Pair) { write_left(inout p); let p = 0; p; }\n";
     let f = Fixture::new(source);
@@ -215,12 +297,17 @@ fn checked_projection_accesses_include_callee_selectors_and_shadowed_locals() {
         projection[0]["detail"]["mutable_paths"],
         serde_json::json!([["left"]])
     );
-    assert_eq!(projection[0]["fixable"], false);
+    assert_eq!(projection[0]["fixable"], true);
     assert_eq!(
         f.json(&["--fix", "--semver-safe", "--json"])["changed"],
-        false
+        true
     );
-    assert_eq!(f.text(), source);
+    assert_eq!(
+        f.text(),
+        source.replace("update(inout p:", "update(inout p.{left}:")
+    );
+    check(&f.path);
+    assert!(findings(&f.json(&["--json"]), "L0101").is_empty());
 }
 #[test]
 fn projection_read_siblings_and_whole_root_calls_are_not_guessed() {
@@ -472,8 +559,12 @@ fn result_construction_is_supported_only_with_explicit_closed_types() {
     assert_eq!(f.text(), unsupported);
 }
 
+const EXPLICIT_POLICY_FILE: &str = "policy.toml";
+
 fn configured(fixture: &Fixture, policy: &str, args: &[&str]) -> Output {
-    let config = fixture.dir.join("Loom.toml");
+    // Explicit policy tests remain standalone even if the supplied TOML
+    // contains package metadata. Manifest discovery has its own fixtures.
+    let config = fixture.dir.join(EXPLICIT_POLICY_FILE);
     fs::write(&config, policy).unwrap();
     support::vesper()
         .arg("lint")
@@ -543,11 +634,9 @@ fn explicit_warn_and_deny_report_severity_provenance_and_exactly_one_outcome() {
         r["policy"]["provenance"]["blake3"],
         blake3::hash(config.as_bytes()).to_hex().to_string()
     );
-    assert!(
-        r["policy"]["provenance"]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("Loom.toml")
+    assert_eq!(
+        r["policy"]["provenance"]["path"],
+        serde_json::json!(f.dir.join(EXPLICIT_POLICY_FILE))
     );
     let out = configured(
         &f,
@@ -592,7 +681,7 @@ fn allowed_findings_are_suppressed_before_fix_selection() {
     check(&f.path);
 }
 #[test]
-fn configured_fix_clears_unused_deny_but_truthfully_reports_changed_when_other_deny_remains() {
+fn configured_fix_clears_unused_deny_and_rolls_back_if_another_deny_remains() {
     let f = Fixture::new(POLICY_SOURCE);
     let out = configured(
         &f,
@@ -609,18 +698,25 @@ fn configured_fix_clears_unused_deny_but_truthfully_reports_changed_when_other_d
     assert!(run.status.success());
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
     let f = Fixture::new(PROJECTION_POLICY_SOURCE);
-    let out = configured(
-        &f,
-        "[lints.vesper]\nunused_effect_capability='warn'\noverbroad_inout_projection='deny'",
-        &["--fix", "--semver-safe", "--json"],
-    );
+    let mixed =
+        "[lints.vesper]\nunused_effect_capability='warn'\noverbroad_inout_projection='deny'";
+    let initial = configured(&f, mixed, &["--json"]);
+    assert!(!initial.status.success());
+    let report = policy_report(&initial);
+    assert_eq!(report["status"], "denied");
+    assert_eq!(report["outcome"]["remaining_denied"], 1);
+    assert_eq!(findings(&report, "L0102")[0]["fixable"], true);
+    assert_eq!(findings(&report, "L0101")[0]["fixable"], false);
+    let out = configured(&f, mixed, &["--fix", "--semver-safe", "--json"]);
     assert!(!out.status.success());
     let r = policy_report(&out);
-    assert_eq!(r["status"], "denied");
-    assert_eq!(r["changed"], true);
-    assert!(r["applied_edits"].as_u64().unwrap() > 0);
-    assert_eq!(r["outcome"]["remaining_denied"], 1);
-    assert_ne!(f.text(), PROJECTION_POLICY_SOURCE);
+    assert_eq!(r["status"], "invalid");
+    assert_eq!(
+        r["error"],
+        "denied or unavailable lint prevents source replacement"
+    );
+    assert_eq!(f.text(), PROJECTION_POLICY_SOURCE);
+    assert_eq!(policy_report(&configured(&f, mixed, &["--json"])), report);
     check(&f.path);
 }
 #[test]
@@ -639,16 +735,35 @@ fn future_rules_are_explicitly_unavailable_and_unsupported_guarantees_preserve_s
     );
     assert_eq!(r["policy"]["plugin_packs_supported"], false);
     assert_eq!(r["diagnostics"].as_array().unwrap().len(), 1);
-    for config in [
+    let out = configured(
+        &f,
         "[lints.vesper]\ndemote_alloc_to_region='deny'",
+        &["--fix", "--json"],
+    );
+    assert!(!out.status.success());
+    let denied = policy_report(&out);
+    assert_eq!(denied["status"], "denied");
+    assert_eq!(
+        denied["outcome"]["unavailable_denied_rules"],
+        serde_json::json!(["demote_alloc_to_region"])
+    );
+    assert_eq!(denied["changed"], false);
+    assert_eq!(f.text(), POLICY_SOURCE);
+    let out = configured(
+        &f,
         "[lints.plugins]\n'@vesper-game/ignis-lints'={version='1',fuel_limit=100}",
-    ] {
-        let out = configured(&f, config, &["--fix", "--json"]);
-        assert!(!out.status.success());
-        let r = policy_report(&out);
-        assert_eq!(r["status"], "invalid");
-        assert_eq!(f.text(), POLICY_SOURCE);
-    }
+        &["--fix", "--json"],
+    );
+    assert!(!out.status.success());
+    let r = policy_report(&out);
+    assert_eq!(r["status"], "invalid");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("plugin packs are unsupported")
+    );
+    assert_eq!(f.text(), POLICY_SOURCE);
 }
 #[test]
 fn invalid_and_deep_hostile_policy_never_changes_source() {
@@ -784,8 +899,9 @@ fn nearest_manifest_applies_to_file_and_package_and_explicit_config_wins() {
     fs::write(&source, POLICY_SOURCE).unwrap();
     for path in [&source, &nested] {
         let out = support::vesper()
+            .current_dir(&f.dir)
             .arg("lint")
-            .arg(path)
+            .arg(path.strip_prefix(&f.dir).unwrap())
             .arg("--json")
             .output()
             .unwrap();
@@ -801,6 +917,9 @@ fn nearest_manifest_applies_to_file_and_package_and_explicit_config_wins() {
             &report
         };
         assert_eq!(report["policy"]["provenance"]["kind"], "discovered");
+        assert_eq!(report["status"], "checked");
+        assert_eq!(report["skipped"], serde_json::json!([]));
+        assert_eq!(report["outcome"]["suppressed"], 1);
         assert!(findings(report, "L0102").is_empty());
     }
     let out = support::vesper()
@@ -818,17 +937,28 @@ fn nearest_manifest_applies_to_file_and_package_and_explicit_config_wins() {
 }
 #[test]
 fn denied_rule_cannot_pass_on_conservatively_skipped_source_analysis() {
-    let source = "effect E{fn ask()->u64;} fn main()->u64{handle E in{E::ask()}with{return x=>x,ask(k)=>42,}}";
-    let f = Fixture::new(source);
-    let out = configured(
-        &f,
-        "[lints.vesper]\nunused_effect_capability='deny'",
-        &["--json"],
+    let handled = Fixture::new(
+        "effect E{fn ask()->u64;} fn main()->u64{handle E in{E::ask()}with{return x=>x,ask(k)=>42,}}",
     );
+    let deny = "[lints.vesper]\nunused_effect_capability='deny'";
+    let checked = configured(&handled, deny, &["--json"]);
+    assert!(checked.status.success());
+    let report = policy_report(&checked);
+    assert_eq!(report["status"], "checked");
+    assert_eq!(report["skipped"], serde_json::json!([]));
+    assert!(findings(&report, "L0102").is_empty());
+    // Operation-local generic parameters are opaque to the effect solver.
+    let source = "effect Ask { fn ask[T: mod copy](); } fn main() eff [Ask] { Ask::ask(); }";
+    let f = Fixture::new(source);
+    let out = configured(&f, deny, &["--json"]);
     assert!(!out.status.success());
     let r = policy_report(&out);
     assert_eq!(r["status"], "denied");
     assert_eq!(r["outcome"]["remaining_denied"], 0);
+    assert_eq!(
+        r["skipped"],
+        serde_json::json!([{"function":"main", "reason":"operation-local generics/outgoing effects"}])
+    );
     assert_eq!(
         r["outcome"]["unavailable_denied_rules"],
         serde_json::json!(["unused_effect_capability"])
@@ -839,10 +969,22 @@ fn denied_rule_cannot_pass_on_conservatively_skipped_source_analysis() {
 fn denied_rule_reports_unanalyzed_generated_trait_implementation_bodies() {
     let source = "effect Audit{fn event();} copy struct Item{} trait Score{fn score(in self)->u64 eff[Audit];} impl Score for Item{fn score(in self)->u64 eff[Audit]{1}} fn main()->u64{0}";
     let f = Fixture::new(source);
-    // Existing default warning behavior remains unchanged.
     let default = f.json(&["--json"]);
-    assert_eq!(default["status"], "checked");
+    assert_eq!(default["status"], "partial");
+    assert_eq!(default["skipped"].as_array().unwrap().len(), 1);
+    assert!(
+        default["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("typed lowering declined")
+    );
     assert_eq!(default["outcome"]["excluded_generated_bodies"], 1);
+    let generated = "fn score(in self)->u64 eff[Audit]{1}";
+    let start = source.find(generated).unwrap();
+    assert_eq!(
+        default["outcome"]["excluded_generated_spans"],
+        serde_json::json!([{"start": start, "end": start + generated.len()}])
+    );
     for rule in ["unused_effect_capability", "overbroad_inout_projection"] {
         let out = configured(
             &f,
@@ -865,7 +1007,7 @@ fn denied_rule_reports_unanalyzed_generated_trait_implementation_bodies() {
 #[cfg(unix)]
 fn explicit_policy_rejects_symlink_and_directory_without_source_changes() {
     let f = Fixture::new(POLICY_SOURCE);
-    let config = f.dir.join("policy.toml");
+    let config = f.dir.join(EXPLICIT_POLICY_FILE);
     fs::write(&config, "[lints.vesper]\nunused_effect_capability='allow'").unwrap();
     let link = f.dir.join("link.toml");
     std::os::unix::fs::symlink(&config, &link).unwrap();

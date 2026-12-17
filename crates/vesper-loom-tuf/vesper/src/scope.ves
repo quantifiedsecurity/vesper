@@ -11,17 +11,36 @@ const ON: u8 = 1;
 const OFF: u8 = 0;
 const PAIR: u64 = 2;
 const ASCII_COUNT: u64 = 128;
-const MAX_ARM_FLAGS: u64 = 128;
+const HALF_ASCII: u64 = 64;
+const MAX_GROUPS: u64 = 64;
+
+struct CharacterClass {
+    low: u64,
+    high: u64,
+    negated: bool,
+}
+
+fn bit(code: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(code % HALF_ASCII))
+}
+
+fn accepts_class(in table: CharacterClass, code: u64) -> bool {
+    let mask = if code < HALF_ASCII {
+        table.low
+    } else {
+        table.high
+    };
+    code < ASCII_COUNT && (((mask & bit(code)) != 0) != table.negated)
+}
 
 fn byte(in src: Slice[u8], i: u64) -> u8 {
     src.try_get(i).unwrap_or(0)
 }
 
-fn char_class(in p: Slice[u8], start: u64, inout table: ChunkSeq[u8]) -> u64 {
+fn char_class(in p: Slice[u8], start: u64, inout table: CharacterClass) -> u64 {
     let negated = byte(in p, start) == BANG || byte(in p, start) == CARET;
     let first = if negated { start +% 1 } else { start };
-    table.truncate(0);
-    table.resize(ASCII_COUNT, if negated { ON } else { OFF });
+    table = CharacterClass { low: 0, high: 0, negated };
     let mut i = first;
     while i < p.len() {
         let lo = byte(in p, i);
@@ -38,7 +57,11 @@ fn char_class(in p: Slice[u8], start: u64, inout table: ChunkSeq[u8]) -> u64 {
             return 0;
         }
         for code in wrapping_u64(lo)..(wrapping_u64(hi) +% 1) {
-            let _ = table.try_set(code, if negated { OFF } else { ON });
+            if code < HALF_ASCII {
+                table.low = table.low | bit(code);
+            } else {
+                table.high = table.high | bit(code);
+            }
         }
     }
     0
@@ -59,9 +82,11 @@ pub fn path_matches(in target: Slice[u8], in p: Slice[u8]) -> bool {
     let mut row = ChunkSeq::with_capacity[u8](width);
     row.resize(width, OFF);
     let _ = row.try_set(0, ON);
-    let mut table = ChunkSeq::with_capacity[u8](ASCII_COUNT);
+    let mut table = CharacterClass { low: 0, high: 0, negated: false };
     let mut branches = ChunkSeq::with_capacity[u8](width);
-    let mut arms = ChunkSeq::with_capacity[u8](MAX_ARM_FLAGS);
+    let mut groups: u64 = 0;
+    let mut incoming: u64 = 0;
+    let mut populated_arms: u64 = 0;
     let mut populated = false;
     let mut i: u64 = 0;
     while i < p.len() {
@@ -69,11 +94,12 @@ pub fn path_matches(in target: Slice[u8], in p: Slice[u8]) -> bool {
         let at = i;
         i = i +% 1;
         if token == BYTE_LBRACE {
-            if arms.len() >= MAX_ARM_FLAGS {
+            if groups >= MAX_GROUPS {
                 return false;
             }
-            arms.push(if populated { ON } else { OFF });
-            arms.push(OFF);
+            incoming = (incoming << 1) | (if populated { 1 } else { 0 });
+            populated_arms = populated_arms << 1;
+            groups = groups +% 1;
             populated = false;
             branches.extend(in row.as_slice());
             branches.resize(branches.len() +% width, OFF);
@@ -85,7 +111,7 @@ pub fn path_matches(in target: Slice[u8], in p: Slice[u8]) -> bool {
             let entry = accum -% width;
             // Globset ignores empty arms. A group containing only empty
             // arms leaves its incoming prefix matches unchanged.
-            let any = arms.pop().unwrap_or(OFF) == ON || populated;
+            let any = (populated_arms & 1) == 1 || populated;
             for j in 0..width {
                 let current = if populated {
                     row.try_get(j).unwrap_or(OFF)
@@ -102,9 +128,14 @@ pub fn path_matches(in target: Slice[u8], in p: Slice[u8]) -> bool {
             }
             if token == BYTE_RBRACE {
                 branches.truncate(entry);
-                populated = arms.pop().unwrap_or(OFF) == ON || any;
+                populated = (incoming & 1) == 1 || any;
+                incoming = incoming >> 1;
+                populated_arms = populated_arms >> 1;
+                groups = groups -% 1;
             } else {
-                arms.push(if any { ON } else { OFF });
+                if any {
+                    populated_arms = populated_arms | 1;
+                }
                 populated = false;
             }
         } else if token == BYTE_STAR {
@@ -136,7 +167,7 @@ pub fn path_matches(in target: Slice[u8], in p: Slice[u8]) -> bool {
                 let prev = end -% 1;
                 let b = byte(in target, prev);
                 let accepts = if token == BYTE_LBRACKET {
-                    table.try_get(wrapping_u64(b)) == Option::Some(ON)
+                    accepts_class(in table, wrapping_u64(b))
                 } else {
                     token == BYTE_QUESTION || b == literal
                 };

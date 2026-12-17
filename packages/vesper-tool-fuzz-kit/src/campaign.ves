@@ -21,7 +21,7 @@ use @vesper/crucible::{
     shrinker_next, shrinker_record, shrinker_stats
 };
 use @vesper/tool-kit::{byte_at, push_decimal};
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/hash::blake3::{blake3, digest_byte};
 
 // What the campaign configures besides the plan (`FuzzConfig::default()`).
 const INITIAL_RANDOM: u64 = 64;
@@ -107,21 +107,25 @@ pub struct Run {
     pub src: Source,
 }
 
-fn set_fail(inout f: Fate, in kind: Slice[u8], in detail: Slice[u8]) {
+fn begin_failure(inout f.{detail, kind, verdict}: Fate, in kind: Slice[u8]) {
     f.verdict = Verdict::Fail;
     f.kind.clear();
     f.kind.extend(in kind);
     f.detail.clear();
+}
+
+fn set_fail(inout f.{detail, kind, verdict}: Fate, in kind: Slice[u8], in detail: Slice[u8]) {
+    begin_failure(inout f, in kind);
     f.detail.extend(in detail);
 }
 
-fn set_invalid(inout f: Fate, why: u64) {
+fn set_invalid(inout f.{invalid, verdict}: Fate, why: u64) {
     f.verdict = Verdict::Invalid;
     f.invalid = why;
 }
 
 // A panic of the property: Crucible's failure of kind `panic`.
-fn set_panic(inout f: Fate, in message: Slice[u8]) {
+fn set_panic(inout f.{detail, kind, verdict}: Fate, in message: Slice[u8]) {
     set_fail(inout f, in KIND_PANIC.as_bytes(), in message);
 }
 
@@ -130,7 +134,7 @@ fn contains(in hay: Slice[u8], in needle: Str) -> bool {
     if k.len() > hay.len() {
         return false;
     }
-    let last = wrapping_sub(hay.len(), k.len());
+    let last = hay.len() -% k.len();
     let mut i: u64 = 0;
     loop {
         if i > last {
@@ -138,7 +142,7 @@ fn contains(in hay: Slice[u8], in needle: Str) -> bool {
         }
         let mut all = true;
         for j in 0..k.len() {
-            if byte_at(in hay, wrapping_add(i, j)) != byte_at(in k, j) {
+            if byte_at(in hay, i +% j) != byte_at(in k, j) {
                 all = false;
                 break;
             }
@@ -146,7 +150,7 @@ fn contains(in hay: Slice[u8], in needle: Str) -> bool {
         if all {
             break true;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -170,7 +174,7 @@ pub fn error_kind(in prefix: Str, in message: Slice[u8]) -> ChunkSeq[u8] {
             if chars >= ERROR_KIND_CHARS {
                 break;
             }
-            chars = wrapping_add(chars, 1);
+            chars = chars +% 1;
         }
         r#out.push(b);
     }
@@ -233,16 +237,16 @@ pub fn push_hex_literal(inout r#out: ChunkSeq[u8], value: u64) {
         if nibble != 0 || started || shift == 0 {
             started = true;
             let digit = if nibble < 10 {
-                wrapping_add(widen_u64(DIGIT_ZERO), nibble)
+                widen_u64(DIGIT_ZERO) +% nibble
             } else {
-                wrapping_add(87, nibble)
+                87 +% nibble
             };
             r#out.push(wrapping_u8(digit));
         }
         if shift == 0 {
             break;
         }
-        shift = wrapping_sub(shift, 4);
+        shift = shift -% 4;
     }
 }
 
@@ -256,12 +260,12 @@ fn edge_of(in call: Call) -> u64 {
         text.extend(in "err:".as_bytes());
     }
     text.extend(in call.text.as_slice());
-    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in text.as_slice()), inout digest);
+    let digest = blake3(in text.as_slice());
+
     let mut edge: u64 = 0;
     for i in 0..EDGE_BYTES {
-        let b = widen_u64(byte_at(in digest.as_slice(), i));
-        edge = edge | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(i, BYTE_BITS)));
+        let b = widen_u64(digest_byte(digest, i).unwrap_or(0));
+        edge = edge | wrapping_shl_u64(b, wrapping_u32(i *% BYTE_BITS));
     }
     edge
 }
@@ -298,7 +302,7 @@ fn empty_call() -> Call {
     }
 }
 
-fn native_failed(inout fate: Fate) -> NativeRun {
+fn native_failed(in fate: Fate) -> NativeRun {
     NativeRun {
         code: 1,
         trapped: false,
@@ -318,34 +322,34 @@ fn native_coverage_run(
     id: u64,
     in name: Slice[u8],
     in args: Slice[Value],
-    inout src: Source,
+    inout src.{probe}: Source,
     shadow: bool,
     inout fate: Fate
 ) -> NativeRun eff [Ffi[StdFs], Ffi[StdProcess]] {
     let run = coverage_run(inout c, id, in args, shadow);
     if run.status == 2 {
         set_panic(inout fate, in run.raised.as_slice());
-        return native_failed(inout fate);
+        return native_failed(in fate);
     }
     if run.status == 1 {
         set_fail(inout fate, in KIND_NATIVE_RUN.as_bytes(), in run.raised.as_slice());
-        return native_failed(inout fate);
+        return native_failed(in fate);
     }
     feed(in run, inout src.probe);
     if run.outcome == Outcome::Exhausted {
         set_invalid(inout fate, Invalid::Rejected);
-        let mut done = native_failed(inout fate);
+        let mut done = native_failed(in fate);
         done.code = 2;
         return done;
     }
     let reference = eval(inout c, in name, in args);
     if reference.status == CallStatus::Panicked {
         set_panic(inout fate, in reference.text.as_slice());
-        return native_failed(inout fate);
+        return native_failed(in fate);
     }
     if reference.status == CallStatus::Failed && is_fuel(in reference.text.as_slice()) {
         set_invalid(inout fate, Invalid::Rejected);
-        let mut done = native_failed(inout fate);
+        let mut done = native_failed(in fate);
         done.code = 2;
         return done;
     }
@@ -353,14 +357,14 @@ fn native_coverage_run(
     let evaluator_ok = reference.status == CallStatus::Returned;
     if returned && evaluator_ok {
         if run.has_result && reference.has_machine && reference.machine != run.result {
-            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            detail.extend(in name);
-            detail.extend(in ": native code returned ".as_bytes());
-            push_hex_literal(inout detail, run.result);
-            detail.extend(in ", evaluator returned ".as_bytes());
-            detail.extend(in reference.text.as_slice());
-            set_fail(inout fate, in KIND_NATIVE_DIVERGENCE.as_bytes(), in detail.as_slice());
-            return native_failed(inout fate);
+            begin_failure(inout fate, in KIND_NATIVE_DIVERGENCE.as_bytes());
+            fate.detail.extend(in name);
+            fate.detail.extend(in ": native code returned ".as_bytes());
+            push_hex_literal(inout fate.detail, run.result);
+            fate.detail.extend(in ", evaluator returned ".as_bytes());
+            fate.detail.extend(in reference.text.as_slice());
+
+            return native_failed(in fate);
         }
         return NativeRun {
             code: 0,
@@ -368,7 +372,7 @@ fn native_coverage_run(
             raised: ChunkSeq::new[u8](),
             has_native: run.has_result,
             native: run.result,
-            reference: reference,
+            reference,
         };
     }
     if !returned && !evaluator_ok {
@@ -378,7 +382,7 @@ fn native_coverage_run(
             raised: run.raised,
             has_native: false,
             native: 0,
-            reference: reference,
+            reference,
         };
     }
     let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -393,7 +397,7 @@ fn native_coverage_run(
         detail.extend(in reference.text.as_slice());
     }
     set_fail(inout fate, in KIND_NATIVE_DIVERGENCE.as_bytes(), in detail.as_slice());
-    native_failed(inout fate)
+    native_failed(in fate)
 }
 
 // `returned 0x..`, `returned` or `raised <effect>`.
@@ -461,11 +465,10 @@ fn fuzz_property(
                 let mut kind: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 kind.extend(in "native ".as_bytes());
                 kind.extend(in ours.raised.as_slice());
-                let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                detail.extend(in plan.name.as_slice());
-                detail.extend(in " raised ".as_bytes());
-                detail.extend(in ours.raised.as_slice());
-                set_fail(inout fate, in kind.as_slice(), in detail.as_slice());
+                begin_failure(inout fate, in kind.as_slice());
+                fate.detail.extend(in plan.name.as_slice());
+                fate.detail.extend(in " raised ".as_bytes());
+                fate.detail.extend(in ours.raised.as_slice());
             }
             return;
         }
@@ -487,20 +490,19 @@ fn fuzz_property(
         if !same_native(in ours, in theirs)
             || !same_outcome(in ours.reference, in theirs.reference)
         {
-            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            detail.extend(in plan.name.as_slice());
-            detail.push(32);
-            push_native_result(inout detail, in ours);
-            detail.extend(in " (".as_bytes());
-            push_outcome(inout detail, in ours.reference);
-            detail.extend(in "), shadow ".as_bytes());
-            detail.extend(in plan.shadow.as_slice());
-            detail.push(32);
-            push_native_result(inout detail, in theirs);
-            detail.extend(in " (".as_bytes());
-            push_outcome(inout detail, in theirs.reference);
-            detail.extend(in ") (both native)".as_bytes());
-            set_fail(inout fate, in KIND_DIVERGENCE.as_bytes(), in detail.as_slice());
+            begin_failure(inout fate, in KIND_DIVERGENCE.as_bytes());
+            fate.detail.extend(in plan.name.as_slice());
+            fate.detail.push(32);
+            push_native_result(inout fate.detail, in ours);
+            fate.detail.extend(in " (".as_bytes());
+            push_outcome(inout fate.detail, in ours.reference);
+            fate.detail.extend(in "), shadow ".as_bytes());
+            fate.detail.extend(in plan.shadow.as_slice());
+            fate.detail.push(32);
+            push_native_result(inout fate.detail, in theirs);
+            fate.detail.extend(in " (".as_bytes());
+            push_outcome(inout fate.detail, in theirs.reference);
+            fate.detail.extend(in ") (both native)".as_bytes());
         }
         return;
     }
@@ -531,15 +533,15 @@ fn fuzz_property(
             return;
         }
         if !same_outcome(in outcome, in other) {
-            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            detail.extend(in plan.name.as_slice());
-            detail.push(32);
-            push_outcome(inout detail, in outcome);
-            detail.extend(in ", shadow ".as_bytes());
-            detail.extend(in plan.shadow.as_slice());
-            detail.push(32);
-            push_outcome(inout detail, in other);
-            set_fail(inout fate, in KIND_DIVERGENCE.as_bytes(), in detail.as_slice());
+            begin_failure(inout fate, in KIND_DIVERGENCE.as_bytes());
+            fate.detail.extend(in plan.name.as_slice());
+            fate.detail.push(32);
+            push_outcome(inout fate.detail, in outcome);
+            fate.detail.extend(in ", shadow ".as_bytes());
+            fate.detail.extend(in plan.shadow.as_slice());
+            fate.detail.push(32);
+            push_outcome(inout fate.detail, in other);
+
             return;
         }
     } else if outcome.status == CallStatus::Failed {
@@ -655,9 +657,8 @@ fn refute_property(
         }
     }
     if fate.verdict == Verdict::Pass && !holds {
-        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push_debug_args(inout shown, in args.as_slice());
-        set_fail(inout fate, in KIND_REFUTED.as_bytes(), in shown.as_slice());
+        begin_failure(inout fate, in KIND_REFUTED.as_bytes());
+        push_debug_args(inout fate.detail, in args.as_slice());
     }
 }
 
@@ -668,8 +669,8 @@ fn contract_native(
     inout c: Compiler,
     in plan: Plan,
     in args: Slice[Value],
-    inout src: Source,
-    inout fate: Fate,
+    inout src.{probe}: Source,
+    inout fate.{detail, kind, verdict}: Fate,
     inout holds: bool
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
     let run = coverage_run(inout c, plan.coverage, in args, false);
@@ -740,7 +741,7 @@ pub fn execute(
         let mut holds = true;
         refute_property(inout c, in plan, inout src, inout fate, inout args_out, inout holds);
     }
-    Run { fate: fate, src: src }
+    Run { fate, src }
 }
 
 // ---------------------------------------------------------------------------
@@ -764,7 +765,7 @@ pub fn tapes_get(in t: Tapes, i: u64) -> ChunkSeq[u64] {
     let start = if i == 0 {
         0
     } else {
-        match t.ends.try_get(wrapping_sub(i, 1)) {
+        match t.ends.try_get(i -% 1) {
             Option::Some(e) => e,
             Option::None => 0,
         }
@@ -792,7 +793,10 @@ pub struct Report {
     pub found_at: u64,
 }
 
-fn keep(inout f: Fuzzer, in src: Source) {
+fn keep(
+    inout f.{c_cmp_off, c_cmps, c_max, c_off, c_solved, c_tag, c_vals}: Fuzzer,
+    in src: Source
+) {
     // Comparison words for `fuzzer_keep` come from the probe's records.
     fuzzer_keep(
         inout f,
@@ -942,9 +946,9 @@ fn push_hex_digits(inout r#out: ChunkSeq[u8], value: u64) {
     }
     let nibble = value & 15;
     let digit = if nibble < 10 {
-        wrapping_add(widen_u64(DIGIT_ZERO), nibble)
+        widen_u64(DIGIT_ZERO) +% nibble
     } else {
-        wrapping_add(87, nibble)
+        87 +% nibble
     };
     r#out.push(wrapping_u8(digit));
 }
@@ -971,7 +975,7 @@ pub fn shrink(
         push_debug_verdict(inout verdict, in first.fate);
         return Shrunk {
             ok: false,
-            verdict: verdict,
+            verdict,
             tape: ChunkSeq::new[u64](),
             kind: ChunkSeq::new[u8](),
             detail: ChunkSeq::new[u8](),
@@ -1011,8 +1015,8 @@ pub fn shrink(
         ok: true,
         verdict: ChunkSeq::new[u8](),
         tape: shrinker_best(in machine),
-        kind: kind,
-        detail: detail,
+        kind,
+        detail,
         runs: stats.runs,
     }
 }

@@ -8,6 +8,7 @@
 // tree is still written to its end so the caller needs no early exits.
 
 use @vesper/check-data::names::{Names};
+use @vesper/check-data::util::{WorkVectors, work_vectors};
 
 pub const FAIL_CLASS: Str = "Effect_Fail";
 pub const ARITH_OVERFLOW_TYPE: Str = "ArithOverflow";
@@ -117,6 +118,9 @@ pub const U_NOT: u64 = 1;
 pub const U_BOOL_NOT: u64 = 2;
 
 pub struct B {
+    // Each recursive generator leases its own vectors. Release them
+    // after the generated term has been copied into the word stream.
+    work: WorkVectors,
     words: ChunkSeq[u64],
     names: Names,
     failed: bool,
@@ -129,8 +133,9 @@ pub struct B {
 
 pub fn builder(sink names: Names) -> B {
     B {
+        work: work_vectors(),
         words: ChunkSeq::with_capacity[u64](4096),
-        names: names,
+        names,
         failed: false,
         err: ChunkSeq::new[u8](),
         quiet: 0,
@@ -143,54 +148,54 @@ fn put(inout r#out: ChunkSeq[u8], in text: Str) {
 
 fn hex(digit: u32) -> u8 {
     if digit < 10 {
-        wrapping_u8(wrapping_add(digit, 48))
+        wrapping_u8(digit +% 48)
     } else {
-        wrapping_u8(wrapping_add(digit, 87))
+        wrapping_u8(digit +% 87)
     }
 }
 
 impl B {
-    pub fn w(inout self, word: u64) {
+    pub fn w(inout self.{words}, word: u64) {
         self.words.push(word);
     }
 
     // A word to fill in later (a count or a size).
-    pub fn hole(inout self) -> u64 {
+    pub fn hole(inout self.{words}) -> u64 {
         let at = self.words.len();
         self.words.push(0);
         at
     }
 
-    pub fn fill(inout self, at: u64, value: u64) {
+    pub fn fill(inout self.{words}, at: u64, value: u64) {
         let ok = self.words.try_set(at, value);
     }
 
     // Fills `at` with the number of words written after it.
-    pub fn close(inout self, at: u64) {
-        let len = wrapping_sub(wrapping_sub(self.words.len(), at), 1);
+    pub fn close(inout self.{words}, at: u64) {
+        let len = (self.words.len() -% at) -% 1;
         self.fill(at, len);
     }
 
     // The text of symbol `sym`.
-    pub fn sym(inout self, sym: u32) {
+    pub fn sym(inout self.{words, names}, sym: u32) {
         let start = self.names.start(sym);
         let len = self.names.size(sym);
         self.words.push(start);
         self.words.push(len);
     }
 
-    pub fn intern(inout self, in text: Str) -> u32 {
+    pub fn intern(inout self.{names}, in text: Str) -> u32 {
         self.names.intern(in text.as_bytes())
     }
 
     // A fixed text.
-    pub fn text(inout self, in text: Str) {
+    pub fn text(inout self.{names, words}, in text: Str) {
         let interned = self.intern(in text);
         self.sym(interned);
     }
 
     // The symbol spelling `prefix` then symbol `sym` (then `suffix`).
-    pub fn joined(inout self, in prefix: Str, sym: u32, in suffix: Str) -> u32 {
+    pub fn joined(inout self.{names}, in prefix: Str, sym: u32, in suffix: Str) -> u32 {
         let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout spelling, in prefix);
         self.names.write(sym, inout spelling);
@@ -199,14 +204,14 @@ impl B {
     }
 
     // `$arg{i}`.
-    pub fn numbered(inout self, in prefix: Str, i: u64) -> u32 {
+    pub fn numbered(inout self.{names}, in prefix: Str, i: u64) -> u32 {
         let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout spelling, in prefix);
         put_decimal(inout spelling, i);
         self.names.intern(in spelling.as_slice())
     }
 
-    pub fn fail(inout self, in message: Str) {
+    pub fn fail(inout self.{err, failed}, in message: Str) {
         if !self.failed {
             self.failed = true;
             put(inout self.err, in message);
@@ -230,15 +235,15 @@ impl B {
             if byte < 32 || byte == 127 {
                 return false;
             }
-            if byte == 194 && wrapping_add(i, 1) < len {
-                let second = self.names.byte(sym, wrapping_add(i, 1));
+            if byte == 194 && (i +% 1) < len {
+                let second = self.names.byte(sym, i +% 1);
                 if second <= 159 || second == 171 || second == 187 {
                     return false;
                 }
             }
-            if byte == 226 && wrapping_add(i, 2) < len {
-                let second = self.names.byte(sym, wrapping_add(i, 1));
-                let third = self.names.byte(sym, wrapping_add(i, 2));
+            if byte == 226 && (i +% 2) < len {
+                let second = self.names.byte(sym, i +% 1);
+                let third = self.names.byte(sym, i +% 2);
                 if second == 128 && third >= 168 && third <= 174 {
                     return false;
                 }
@@ -247,13 +252,13 @@ impl B {
                 }
             }
             if byte == 239
-                && wrapping_add(i, 2) < len
-                && self.names.byte(sym, wrapping_add(i, 1)) == 187
-                && self.names.byte(sym, wrapping_add(i, 2)) == 191
+                && (i +% 2) < len
+                && self.names.byte(sym, i +% 1) == 187
+                && self.names.byte(sym, i +% 2) == 191
             {
                 return false;
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         true
     }
@@ -291,11 +296,11 @@ impl B {
                 put_escape(inout message, widen_u32(byte));
             } else if code_point != 0 {
                 put_escape(inout message, code_point);
-                i = wrapping_add(i, if code_point < 2048 { 1 } else { 2 });
+                i = i +% (if code_point < 2048 { 1 } else { 2 });
             } else {
                 message.push(byte);
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         put(
             inout message,
@@ -311,15 +316,15 @@ impl B {
     fn escaped_at(in self, sym: u32, i: u64) -> u32 {
         let len = self.names.size(sym);
         let byte = self.names.byte(sym, i);
-        if byte == 194 && wrapping_add(i, 1) < len {
-            let second = self.names.byte(sym, wrapping_add(i, 1));
+        if byte == 194 && (i +% 1) < len {
+            let second = self.names.byte(sym, i +% 1);
             if second <= 159 {
                 return widen_u32(second);
             }
         }
-        if (byte == 226 || byte == 239) && wrapping_add(i, 2) < len {
-            let second = widen_u32(self.names.byte(sym, wrapping_add(i, 1)));
-            let third = widen_u32(self.names.byte(sym, wrapping_add(i, 2)));
+        if (byte == 226 || byte == 239) && (i +% 2) < len {
+            let second = widen_u32(self.names.byte(sym, i +% 1));
+            let third = widen_u32(self.names.byte(sym, i +% 2));
             let code_point = ((widen_u32(byte) & 15) << 12) | ((second & 63) << 6) | (third & 63);
             if (code_point >= 8232 && code_point <= 8238)
                 || (code_point >= 8294 && code_point <= 8297)
@@ -346,7 +351,7 @@ impl B {
     }
 
     // A fixed one-component name.
-    pub fn name_fixed(inout self, in text: Str) {
+    pub fn name_fixed(inout self.{names, words}, in text: Str) {
         self.w(0);
         self.w(1);
         self.text(in text);
@@ -369,12 +374,12 @@ impl B {
     }
 
     // `named`: a fixed unrooted reference.
-    pub fn named(inout self, in text: Str) {
+    pub fn named(inout self.{names, words}, in text: Str) {
         self.w(T_REF);
         self.name_fixed(in text);
     }
 
-    pub fn named2(inout self, in namespace: Str, in member: Str) {
+    pub fn named2(inout self.{names, words}, in namespace: Str, in member: Str) {
         self.w(T_REF);
         self.w(0);
         self.w(2);
@@ -383,14 +388,14 @@ impl B {
     }
 
     // `global(&[a])`, rooted.
-    pub fn global(inout self, in a: Str) {
+    pub fn global(inout self.{names, words}, in a: Str) {
         self.w(T_REF);
         self.w(1);
         self.w(1);
         self.text(in a);
     }
 
-    pub fn global2(inout self, in a: Str, in b: Str) {
+    pub fn global2(inout self.{names, words}, in a: Str, in b: Str) {
         self.w(T_REF);
         self.w(1);
         self.w(2);
@@ -399,14 +404,14 @@ impl B {
     }
 
     // `Effect_Fail.raise` applied to the operand written next.
-    pub fn raise_app(inout self) {
+    pub fn raise_app(inout self.{names, words}) {
         let mark = self.app(1);
         self.named2(in FAIL_CLASS, in "raise");
         self.args(mark);
         self.arg();
     }
 
-    pub fn fail_action_prefix(inout self) {
+    pub fn fail_action_prefix(inout self.{names, words}) {
         self.w(T_DO);
         self.w(1);
         self.w(S_BIND);
@@ -415,19 +420,19 @@ impl B {
         self.raise_app();
     }
 
-    pub fn fail_action_end(inout self) {
+    pub fn fail_action_end(inout self.{names, words}) {
         self.w(T_ELIMINATE);
         self.named(in IMPOSSIBLE);
     }
 
     // `if divisor == 0 then raise DivisionByZero`. Write the divisor
     // between the prefix and the rest of the statement.
-    pub fn zero_divisor_prefix(inout self) {
+    pub fn zero_divisor_prefix(inout self.{words}) {
         self.w(S_IF);
         self.binary(OP_BOOL_EQ);
     }
 
-    pub fn zero_divisor_end(inout self) {
+    pub fn zero_divisor_end(inout self.{names, words}) {
         self.nat(in "0");
         self.w(1);
         self.w(S_EXPR);
@@ -439,12 +444,12 @@ impl B {
 
     // `match operand with` for Result propagation. Write the operand
     // between this prefix and `try_arms`.
-    pub fn try_prefix(inout self) {
+    pub fn try_prefix(inout self.{words}) {
         self.w(T_MATCH);
         self.w(RESULT_ARMS);
     }
 
-    fn except_pattern(inout self, in tag: Str, in binder: Str) {
+    fn except_pattern(inout self.{names, words}, in tag: Str, in binder: Str) {
         self.w(P_CTOR);
         self.w(1);
         self.w(2);
@@ -455,7 +460,7 @@ impl B {
         self.text(in binder);
     }
 
-    pub fn try_arms(inout self) {
+    pub fn try_arms(inout self.{names, words}) {
         self.except_pattern(in "ok", in TRY_VALUE);
         let mark = self.app(1);
         self.global2(in "Pure", in "pure");
@@ -470,13 +475,13 @@ impl B {
     }
 
     // `Sort::Type(0)`.
-    pub fn type0(inout self) {
+    pub fn type0(inout self.{words}) {
         self.w(T_TYPE);
         self.w(0);
     }
 
     // `Type → Type`.
-    pub fn monad_ty(inout self) {
+    pub fn monad_ty(inout self.{words}) {
         self.w(T_ARROW);
         self.type0();
         self.type0();
@@ -484,28 +489,28 @@ impl B {
 
     // An application of `n` arguments: write the function after this, then
     // `args()` with the mark, then each argument after `arg()`.
-    pub fn app(inout self, n: u64) -> u64 {
+    pub fn app(inout self.{words}, n: u64) -> u64 {
         self.w(T_APP);
         self.w(n);
         self.hole()
     }
 
-    pub fn args(inout self, mark: u64) {
+    pub fn args(inout self.{words}, mark: u64) {
         self.close(mark);
     }
 
-    pub fn arg(inout self) {
+    pub fn arg(inout self.{words}) {
         self.w(0);
     }
 
     // A named argument `(name := ...)`; write the value after it.
-    pub fn named_arg(inout self, in name: Str) {
+    pub fn named_arg(inout self.{names, words}, in name: Str) {
         self.w(1);
         self.text(in name);
     }
 
     // `app(named(f), [named(a)])` and longer, for fixed names.
-    pub fn app_named(inout self, in f: Str, in a: Str) {
+    pub fn app_named(inout self.{names, words}, in f: Str, in a: Str) {
         let mark = self.app(1);
         self.named(in f);
         self.args(mark);
@@ -514,38 +519,38 @@ impl B {
     }
 
     // A binder with a fixed name; write its type after it.
-    pub fn binder(inout self, kind: u64, in name: Str) {
+    pub fn binder(inout self.{names, words}, kind: u64, in name: Str) {
         self.w(kind);
         self.w(1);
         self.text(in name);
     }
 
     // An anonymous instance binder; write its type after it.
-    pub fn instance_binder(inout self) {
+    pub fn instance_binder(inout self.{words}) {
         self.w(B_INSTANCE);
         self.w(0);
     }
 
     // `implicit(name, Type)`.
-    pub fn implicit_type(inout self, in name: Str) {
+    pub fn implicit_type(inout self.{names, words}, in name: Str) {
         self.binder(B_IMPLICIT, in name);
         self.type0();
     }
 
     // `{m : Type → Type}`.
-    pub fn implicit_type_m(inout self) {
+    pub fn implicit_type_m(inout self.{names, words}) {
         self.binder(B_IMPLICIT, in "m");
         self.monad_ty();
     }
 
     // `[Monad m]`.
-    pub fn monad_instance(inout self) {
+    pub fn monad_instance(inout self.{names, words}) {
         self.instance_binder();
         self.app_named_global(in "Monad", in "m");
     }
 
     // `app(global(&[f]), [named(a)])`.
-    pub fn app_named_global(inout self, in f: Str, in a: Str) {
+    pub fn app_named_global(inout self.{names, words}, in f: Str, in a: Str) {
         let mark = self.app(1);
         self.global(in f);
         self.args(mark);
@@ -555,12 +560,12 @@ impl B {
 
     // `inferred`: a lambda over `n` fixed names, each `_`-typed; write the
     // names with `lambda_name`, then the body.
-    pub fn lambda(inout self, n: u64) {
+    pub fn lambda(inout self.{words}, n: u64) {
         self.w(T_FUN);
         self.w(n);
     }
 
-    pub fn lambda_name(inout self, in name: Str) {
+    pub fn lambda_name(inout self.{names, words}, in name: Str) {
         self.binder(B_EXPLICIT, in name);
         self.w(T_INFER);
     }
@@ -572,18 +577,18 @@ impl B {
         self.w(T_INFER);
     }
 
-    pub fn binary(inout self, op: u64) {
+    pub fn binary(inout self.{words}, op: u64) {
         self.w(T_BINARY);
         self.w(op);
     }
 
-    pub fn nat(inout self, in digits: Str) {
+    pub fn nat(inout self.{names, words}, in digits: Str) {
         self.w(T_NAT);
         self.text(in digits);
     }
 
     // The words written since `mark`, removed from the stream.
-    pub fn cut(inout self, mark: u64) -> ChunkSeq[u64] {
+    pub fn cut(inout self.{words}, mark: u64) -> ChunkSeq[u64] {
         let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for i in mark..self.words.len() {
             match self.words.try_get(i) {
@@ -595,7 +600,7 @@ impl B {
         r#out
     }
 
-    pub fn paste(inout self, in words: ChunkSeq[u64]) {
+    pub fn paste(inout self.{words}, in words: ChunkSeq[u64]) {
         for i in 0..words.len() {
             match words.try_get(i) {
                 Option::Some(word) => self.words.push(word),
@@ -617,13 +622,13 @@ impl B {
 
     // The words written since mark `mark`, as a term.
     pub fn since(in self, mark: u64) -> T {
-        T { a: mark, n: wrapping_sub(self.words.len(), mark) }
+        T { a: mark, n: self.words.len() -% mark }
     }
 
     // Writes a copy of `term`.
-    pub fn put(inout self, term: T) {
+    pub fn put(inout self.{words}, term: T) {
         for i in 0..term.n {
-            let word = self.words.try_get(wrapping_add(term.a, i)).unwrap_or(0);
+            let word = self.words.try_get(term.a +% i).unwrap_or(0);
             self.words.push(word);
         }
     }
@@ -650,7 +655,7 @@ fn put_escape(inout message: ChunkSeq[u8], code_point: u32) {
         if shift == 0 {
             break;
         }
-        shift = wrapping_sub(shift, 4);
+        shift = shift -% 4;
     }
     put(inout message, in "}");
 }
@@ -659,5 +664,5 @@ pub fn put_decimal(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= 10 {
         put_decimal(inout r#out, value / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % 10, 48)));
+    r#out.push(wrapping_u8((value % 10) +% 48));
 }

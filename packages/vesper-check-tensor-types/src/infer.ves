@@ -1,6 +1,7 @@
 // Shape inference and the static tensor rules (src/tensor_types/infer.rs):
 // signatures, obligations, the body checker and `analyze`.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/ast::{Ast, PatNode, lit_at, list_len, list_at, type_at, expr_at, pat_at};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/check-data::names::OR_PATTERN;
@@ -70,6 +71,7 @@ use self::kinds::{
     uses_clear,
     adt_kinds,
     mark_blocks,
+    finish_diag,
     push_diag,
     diag_truncate_to,
     function_mentions,
@@ -140,37 +142,53 @@ const MAX_INDEX_DIGITS: u64 = 18;
 
 // ----- small helpers ------------------------------------------------------------------
 
-fn err_s(inout state: St, code: u32, start: u64, end: u64, in message: Str) {
-    let mut bytes = ChunkSeq::new[u8]();
-    put(inout bytes, in message);
-    push_diag(inout state, code, start, end, in bytes);
+fn err_s(
+    inout state.{diag_codes, diag_ends, diag_msg_ends, diag_msg_starts, diag_starts, diag_text}: St,
+    code: u32,
+    start: u64,
+    end: u64,
+    in message: Str
+) {
+    let message_start = state.diag_text.len();
+    put(inout state.diag_text, in message);
+    finish_diag(inout state, code, start, end, message_start);
 }
 
 // A diagnostic whose message is `err`.
-fn err_last(inout state: St, code: u32, start: u64, end: u64) {
-    let mut message = ChunkSeq::new[u8]();
-    message.extend(in state.err.as_slice());
-    push_diag(inout state, code, start, end, in message);
+fn err_last(
+    inout state
+        .{diag_codes, diag_ends, diag_msg_ends, diag_msg_starts, diag_starts, diag_text, err}: St,
+    code: u32,
+    start: u64,
+    end: u64
+) {
+    let message_start = state.diag_text.len();
+    state.diag_text.extend(in state.err.as_slice());
+    finish_diag(inout state, code, start, end, message_start);
 }
 
-fn name_s(inout state: St, in text: Str) -> u32 {
+fn name_s(inout state.{names}: St, in text: Str) -> u32 {
     state.names.intern(in text.as_bytes())
 }
 
 fn adt1(inout state: St, name: u32, arg: u32) -> u32 {
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     items.push(ARG_TY);
     items.push(arg);
-    mk_ty(inout state, T_ADT, name, 0, in items)
+    let items_result = mk_ty(inout state, T_ADT, name, 0, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
+    items_result
 }
 
 fn adt2(inout state: St, name: u32, arg0: u32, arg1: u32) -> u32 {
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     items.push(ARG_TY);
     items.push(arg0);
     items.push(ARG_TY);
     items.push(arg1);
-    mk_ty(inout state, T_ADT, name, 0, in items)
+    let items_result = mk_ty(inout state, T_ADT, name, 0, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
+    items_result
 }
 
 // The `Arg::Ty` argument `i` of an Adt type, or NONE.
@@ -179,10 +197,10 @@ fn adt_ty_arg(in state: St, ty: u32, i: u64) -> u32 {
     if node.kind != T_ADT || i >= widen_u64(node.arity) {
         return NONE;
     }
-    if ty_item(in state, ty, wrapping_mul(i, PAIR)) != ARG_TY {
+    if ty_item(in state, ty, i *% PAIR) != ARG_TY {
         return NONE;
     }
-    ty_item(in state, ty, inc(wrapping_mul(i, PAIR)))
+    ty_item(in state, ty, inc(i *% PAIR))
 }
 
 fn or_unknown(in state: St, ty: u32) -> u32 {
@@ -281,9 +299,9 @@ fn bo_insert(in state: St, inout ctx: Cx, ob: Ob) {
         if j <= at {
             break;
         }
-        let prev = bo_get(in ctx, wrapping_sub(j, 1));
+        let prev = bo_get(in ctx, j -% 1);
         let ok = ctx.body_obs.try_set(j, prev);
-        j = wrapping_sub(j, 1);
+        j = j -% 1;
     }
     let ok2 = ctx.body_obs.try_set(at, ob);
 }
@@ -303,13 +321,29 @@ fn sig_ob_count(in ctx: Cx, row: u32) -> u64 {
 }
 
 fn sig_ob(in ctx: Cx, row: u32, i: u64) -> Ob {
-    ob_get(in ctx, wrapping_add(widen_u64(u32_at(in ctx.sig_ob_starts, widen_u64(row))), i))
+    ob_get(in ctx, widen_u64(u32_at(in ctx.sig_ob_starts, widen_u64(row))) +% i)
 }
 
 // Adds a signature row; generics and params are pushed by the caller
 // right before (their starts are given).
 fn add_sig(
-    inout ctx: Cx,
+    inout ctx.{
+        sig_ends,
+        sig_generic_counts,
+        sig_generic_starts,
+        sig_head_dims,
+        sig_kv_heads,
+        sig_names,
+        sig_ob_counts,
+        sig_ob_starts,
+        sig_param_counts,
+        sig_param_starts,
+        sig_results,
+        sig_starts,
+        sig_uses_pool,
+        sig_generic_names,
+        sig_param_tys
+    }: Cx,
     name: u32,
     generics_start: u64,
     params_start: u64,
@@ -323,10 +357,9 @@ fn add_sig(
     let row = wrapping_u32(ctx.sig_names.len());
     ctx.sig_names.push(name);
     ctx.sig_generic_starts.push(wrapping_u32(generics_start));
-    ctx.sig_generic_counts
-        .push(wrapping_u32(wrapping_sub(ctx.sig_generic_names.len(), generics_start)));
+    ctx.sig_generic_counts.push(wrapping_u32(ctx.sig_generic_names.len() -% generics_start));
     ctx.sig_param_starts.push(wrapping_u32(params_start));
-    ctx.sig_param_counts.push(wrapping_u32(wrapping_sub(ctx.sig_param_tys.len(), params_start)));
+    ctx.sig_param_counts.push(wrapping_u32(ctx.sig_param_tys.len() -% params_start));
     ctx.sig_results.push(result);
     ctx.sig_uses_pool.push(pool);
     ctx.sig_kv_heads.push(kv_heads);
@@ -338,7 +371,11 @@ fn add_sig(
     row
 }
 
-fn set_scope_from(inout ctx: Cx, in names: ChunkSeq[u32], in kinds: ChunkSeq[u8]) {
+fn set_scope_from(
+    inout ctx.{scope_kinds, scope_names}: Cx,
+    in names: ChunkSeq[u32],
+    in kinds: ChunkSeq[u8]
+) {
     ctx.scope_names.clear();
     ctx.scope_kinds.clear();
     let mut n = names.len();
@@ -354,7 +391,7 @@ fn set_scope_from(inout ctx: Cx, in names: ChunkSeq[u32], in kinds: ChunkSeq[u8]
 // `signature`: adds the function's signature, or pushes its diagnostic.
 fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     let func = fnn(in ast, fn_id);
-    let mut names = ChunkSeq::new[u32]();
+    let mut names = take_vector[u32](inout state.vectors.ids);
     for i in 0..list_len(in ast, func.generics) {
         let generic = genericn(in ast, list_at(in ast, func.generics, i));
         if !generic.row {
@@ -374,7 +411,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     }
     collect_kinds(in state, inout ctx, in ast, func.result);
     collect_row_kinds(in state, inout ctx, in ast, func.effects);
-    let mut kinds = ChunkSeq::new[u8]();
+    let mut kinds = take_vector[u8](inout state.vectors.bytes);
     let start = widen_u64(func.start);
     let end = widen_u64(func.end);
     if !resolve_kinds(inout state, in ctx, in names, inout kinds) {
@@ -383,24 +420,24 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     }
     set_scope_from(inout ctx, in names, in kinds);
     let name = nm(in state, func.name);
-    let mut param_tys = ChunkSeq::new[u32]();
-    let mut param_passes = ChunkSeq::new[u8]();
+    let mut param_tys = take_vector[u32](inout state.vectors.ids);
+    let mut param_passes = take_vector[u8](inout state.vectors.bytes);
     for i in 0..list_len(in ast, func.params) {
         let param = paramn(in ast, list_at(in ast, func.params, i));
         let param_ty = scope_ty(inout state, in ctx, in ast, param.ty);
         if param_ty == NONE {
             let code = err_code(in state);
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in "parameter '");
-            state.names.write(nm(in state, param.name), inout message);
-            put(inout message, in "': ");
-            message.extend(in state.err.as_slice());
-            push_diag(
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "parameter '");
+            state.names.write(nm(in state, param.name), inout state.diag_text);
+            put(inout state.diag_text, in "': ");
+            state.diag_text.extend(in state.err.as_slice());
+            finish_diag(
                 inout state,
                 code,
                 (widen_u64(param.start)),
                 (widen_u64(param.end)),
-                in message
+                message_start
             );
             return;
         }
@@ -410,12 +447,12 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     let result = scope_ty(inout state, in ctx, in ast, func.result);
     if result == NONE {
         let code = err_code(in state);
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "result of '");
-        state.names.write(name, inout message);
-        put(inout message, in "': ");
-        message.extend(in state.err.as_slice());
-        push_diag(inout state, code, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "result of '");
+        state.names.write(name, inout state.diag_text);
+        put(inout state.diag_text, in "': ");
+        state.diag_text.extend(in state.err.as_slice());
+        finish_diag(inout state, code, start, end, message_start);
         return;
     }
     let mut pool: u8 = 0;
@@ -466,10 +503,14 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     }
     let generics_start = ctx.sig_generic_names.len();
     ctx.sig_generic_names.extend(in names.as_slice());
+    return_vector[u32](inout state.vectors.ids, sink names);
     ctx.sig_generic_kinds.extend(in kinds.as_slice());
+    return_vector[u8](inout state.vectors.bytes, sink kinds);
     let params_start = ctx.sig_param_tys.len();
     ctx.sig_param_tys.extend(in param_tys.as_slice());
+    return_vector[u32](inout state.vectors.ids, sink param_tys);
     ctx.sig_param_passes.extend(in param_passes.as_slice());
+    return_vector[u8](inout state.vectors.bytes, sink param_passes);
     let row = add_sig(
         inout ctx,
         name,
@@ -503,8 +544,8 @@ fn info_variant(in state: St, in ctx: Cx, info_row: u32, variant: u32) -> u32 {
     let variants_start = widen_u64(u32_at(in ctx.info_variant_starts, widen_u64(info_row)));
     let variant_count = widen_u64(u32_at(in ctx.info_variant_counts, widen_u64(info_row)));
     for i in 0..variant_count {
-        if u32_at(in ctx.variant_names, wrapping_add(variants_start, i)) == variant {
-            return wrapping_u32(wrapping_add(variants_start, i));
+        if u32_at(in ctx.variant_names, variants_start +% i) == variant {
+            return wrapping_u32(variants_start +% i);
         }
     }
     NONE
@@ -538,10 +579,10 @@ fn adt_subst(in state: St, in ctx: Cx, info_row: u32, ty: u32) -> Subst {
     for i in 0..arg_count {
         let generic = u32_at(
             in ctx.info_generic_names,
-            wrapping_add(widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))), i)
+            widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))) +% i
         );
-        let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
-        let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
+        let tag = ty_item(in state, ty, i *% PAIR);
+        let id = ty_item(in state, ty, inc(i *% PAIR));
         if tag == ARG_DIM {
             set_dim(inout subst, generic, id);
         } else if tag == ARG_DTYPE {
@@ -564,22 +605,19 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
         let adt = adtn(in ast, item.node);
         let name = nm(in state, adt.name);
         let kinds_row = at32(in ctx.adt_kind_rows, name);
-        let mut names = ChunkSeq::new[u32]();
+        let mut names = take_vector[u32](inout state.vectors.ids);
         for generic_idx in 0..list_len(in ast, adt.generics) {
             names.push(nm(
                 in state,
                 genericn(in ast, list_at(in ast, adt.generics, generic_idx)).name
             ));
         }
-        let mut kinds = ChunkSeq::new[u8]();
+        let mut kinds = take_vector[u8](inout state.vectors.bytes);
         if kinds_row != NONE {
             for kind_idx in 0..widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(kinds_row))) {
                 kinds.push(u8_at(
                     in ctx.adt_kind_values,
-                    wrapping_add(
-                        widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(kinds_row))),
-                        kind_idx
-                    )
+                    widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(kinds_row))) +% kind_idx
                 ));
             }
         }
@@ -604,26 +642,26 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
                 if field_ty != NONE {
                     let field_kind = ty_node(in state, field_ty).kind;
                     if adt.mode != MODE_LINEAR && (field_kind == T_LEASE || field_kind == T_SEQ) {
-                        let mut message = ChunkSeq::new[u8]();
-                        put(inout message, in "field '");
-                        state.names.write(field_name, inout message);
-                        put(inout message, in "' holds a linear pool lease; '");
-                        state.names.write(name, inout message);
-                        put(inout message, in "' must be a linear type");
-                        push_diag(inout state, C_OPAQUE, start, end, in message);
+                        let message_start = state.diag_text.len();
+                        put(inout state.diag_text, in "field '");
+                        state.names.write(field_name, inout state.diag_text);
+                        put(inout state.diag_text, in "' holds a linear pool lease; '");
+                        state.names.write(name, inout state.diag_text);
+                        put(inout state.diag_text, in "' must be a linear type");
+                        finish_diag(inout state, C_OPAQUE, start, end, message_start);
                     }
                     ctx.variant_field_names.push(field_name);
                     ctx.variant_field_tys.push(field_ty);
                 } else {
                     let code = err_code(in state);
-                    let mut message = ChunkSeq::new[u8]();
-                    put(inout message, in "field '");
-                    state.names.write(field_name, inout message);
-                    put(inout message, in "' of '");
-                    state.names.write(name, inout message);
-                    put(inout message, in "': ");
-                    message.extend(in state.err.as_slice());
-                    push_diag(inout state, code, start, end, in message);
+                    let message_start = state.diag_text.len();
+                    put(inout state.diag_text, in "field '");
+                    state.names.write(field_name, inout state.diag_text);
+                    put(inout state.diag_text, in "' of '");
+                    state.names.write(name, inout state.diag_text);
+                    put(inout state.diag_text, in "': ");
+                    state.diag_text.extend(in state.err.as_slice());
+                    finish_diag(inout state, code, start, end, message_start);
                     ctx.variant_field_names.push(field_name);
                     ctx.variant_field_tys.push(state.unknown);
                 }
@@ -631,19 +669,20 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
             ctx.variant_names.push(nm(in state, variant.name));
             ctx.variant_field_starts.push(wrapping_u32(fields_start));
             ctx.variant_field_counts
-                .push(wrapping_u32(wrapping_sub(ctx.variant_field_names.len(), fields_start)));
+                .push(wrapping_u32(ctx.variant_field_names.len() -% fields_start));
         }
         let row = wrapping_u32(ctx.info_names.len());
         ctx.info_names.push(name);
         ctx.info_kind_starts.push(wrapping_u32(ctx.info_kind_values.len()));
         ctx.info_kind_counts.push(wrapping_u32(kinds.len()));
         ctx.info_kind_values.extend(in kinds.as_slice());
+        return_vector[u8](inout state.vectors.bytes, sink kinds);
         ctx.info_generic_starts.push(wrapping_u32(ctx.info_generic_names.len()));
         ctx.info_generic_counts.push(wrapping_u32(names.len()));
         ctx.info_generic_names.extend(in names.as_slice());
+        return_vector[u32](inout state.vectors.ids, sink names);
         ctx.info_variant_starts.push(wrapping_u32(variants_start));
-        ctx.info_variant_counts
-            .push(wrapping_u32(wrapping_sub(ctx.variant_names.len(), variants_start)));
+        ctx.info_variant_counts.push(wrapping_u32(ctx.variant_names.len() -% variants_start));
         let mut enum_flag: u8 = 0;
         if adt.is_enum {
             enum_flag = 1;
@@ -674,9 +713,9 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
             if j <= at {
                 break;
             }
-            let prev = u32_at(in sorted, wrapping_sub(j, 1));
+            let prev = u32_at(in sorted, j -% 1);
             let ok = sorted.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok2 = sorted.try_set(at, wrapping_u32(info_row));
     }
@@ -685,19 +724,19 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
 
 // ----- the body checker --------------------------------------------------------------------
 
-fn env_pop(inout ctx: Cx) {
+fn env_pop(inout ctx.{env_marks, env_names, env_tys}: Cx) {
     let n = ctx.env_marks.len();
     if n == 0 {
         return;
     }
-    let saved_len = u64_at(in ctx.env_marks, wrapping_sub(n, 1));
-    ctx.env_marks.truncate(wrapping_sub(n, 1));
+    let saved_len = u64_at(in ctx.env_marks, n -% 1);
+    ctx.env_marks.truncate(n -% 1);
     ctx.env_names.truncate(saved_len);
     ctx.env_tys.truncate(saved_len);
 }
 
-fn bind(inout ctx: Cx, name: u32, ty: u32) {
-    if ctx.env_marks.len() == 0 {
+fn bind(inout ctx.{env_names, env_tys, env_marks}: Cx, name: u32, ty: u32) {
+    if ctx.env_marks.is_empty() {
         return;
     }
     ctx.env_names.push(name);
@@ -710,7 +749,7 @@ fn lookup(in ctx: Cx, name: u32) -> u32 {
         if i == 0 {
             return NONE;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if u32_at(in ctx.env_names, i) == name {
             return u32_at(in ctx.env_tys, i);
         }
@@ -730,7 +769,7 @@ fn expect(
     let mut subst = subst_new();
     let code = unify_settle(inout state, inout subst, expected, actual);
     if code != 0 {
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = take_vector[u8](inout state.vectors.bytes);
         message.extend(in context.as_slice());
         put(inout message, in ": expected ");
         put_ty(in state, inout message, expected);
@@ -742,6 +781,7 @@ fn expect(
             message.push(CLOSE_PAREN);
         }
         push_diag(inout state, code, start, end, in message);
+        return_vector[u8](inout state.vectors.bytes, sink message);
     }
 }
 
@@ -774,7 +814,7 @@ fn require(inout state: St, inout ctx: Cx, ob: Ob, start: u64, end: u64) {
     if decision == DECIDE_TRUE {
         return;
     }
-    let mut message = ChunkSeq::new[u8]();
+    let mut message = take_vector[u8](inout state.vectors.bytes);
     if decision == DECIDE_FALSE {
         put_ob(in state, inout message, ob);
         push_diag(inout state, C_OBLIGATION, start, end, in message);
@@ -791,6 +831,7 @@ fn require(inout state: St, inout ctx: Cx, ob: Ob, start: u64, end: u64) {
         put_ob(in state, inout message, ob);
         push_diag(inout state, C_INFER, start, end, in message);
     }
+    return_vector[u8](inout state.vectors.bytes, sink message);
 }
 
 // `Body::tensor`: whether `ty` is a tensor; reports otherwise.
@@ -799,7 +840,7 @@ fn want_tensor(inout state: St, ty: u32, start: u64, end: u64, in what: ChunkSeq
     if kind == T_TENSOR {
         return true;
     }
-    let mut message = ChunkSeq::new[u8]();
+    let mut message = take_vector[u8](inout state.vectors.bytes);
     if kind == T_UNKNOWN {
         put(inout message, in "cannot determine the shape of ");
         message.extend(in what.as_slice());
@@ -811,6 +852,7 @@ fn want_tensor(inout state: St, ty: u32, start: u64, end: u64, in what: ChunkSeq
         put_ty(in state, inout message, ty);
         push_diag(inout state, C_SHAPE, start, end, in message);
     }
+    return_vector[u8](inout state.vectors.bytes, sink message);
     false
 }
 
@@ -869,23 +911,42 @@ fn join(
 }
 
 // `Body::opaque`.
-fn opaque(inout state: St, name: u32, start: u64, end: u64, in what: Str) -> bool {
+fn opaque(
+    inout state
+        .{
+            diag_codes,
+            diag_ends,
+            diag_msg_ends,
+            diag_msg_starts,
+            diag_starts,
+            diag_text,
+            names,
+            dims_name,
+            lease_name,
+            seq_name,
+            tensor_name
+        }: St,
+    name: u32,
+    start: u64,
+    end: u64,
+    in what: Str
+) -> bool {
     let base_name = last_segment(inout state, name);
     if base_name == state.tensor_name
         || base_name == state.lease_name
         || base_name == state.seq_name
         || base_name == state.dims_name
     {
-        let mut message = ChunkSeq::new[u8]();
-        message.push(APOSTROPHE);
-        state.names.write(base_name, inout message);
+        let message_start = state.diag_text.len();
+        state.diag_text.push(APOSTROPHE);
+        state.names.write(base_name, inout state.diag_text);
         put(
-            inout message,
+            inout state.diag_text,
             in "' values are created and consumed only by Tensor and KvCachePool operations; a source program cannot "
         );
-        put(inout message, in what);
-        put(inout message, in " one");
-        push_diag(inout state, C_OPAQUE, start, end, in message);
+        put(inout state.diag_text, in what);
+        put(inout state.diag_text, in " one");
+        finish_diag(inout state, C_OPAQUE, start, end, message_start);
         return true;
     }
     false
@@ -932,17 +993,14 @@ fn variant_fields(
     for i in 0..widen_u64(u32_at(in ctx.variant_field_counts, widen_u64(variant_row))) {
         field_names.push(u32_at(
             in ctx.variant_field_names,
-            wrapping_add(widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))), i)
+            widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% i
         ));
         let field_ty = sub_ty_or(
             inout state,
             in subst,
             u32_at(
                 in ctx.variant_field_tys,
-                wrapping_add(
-                    widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))),
-                    i
-                )
+                widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% i
             ),
             state.unknown
         );
@@ -958,7 +1016,7 @@ fn last_binding(in names: ChunkSeq[u32], name: u32) -> u64 {
         if i == 0 {
             return NO_INDEX;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if u32_at(in names, i) == name {
             return i;
         }
@@ -975,12 +1033,12 @@ fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u3
     let mut seen_first = false;
     let count = list_len(in ast, node.b) >> 1;
     for i in 0..count {
-        let choice_id = list_at(in ast, node.b, inc(wrapping_mul(i, PAIR)));
+        let choice_id = list_at(in ast, node.b, inc(i *% PAIR));
         let choice = pat_at(in ast, choice_id);
         let base = ctx.env_names.len();
         pattern(inout state, inout ctx, in ast, choice_id, ty);
-        let mut names = ChunkSeq::new[u32]();
-        let mut tys = ChunkSeq::new[u32]();
+        let mut names = take_vector[u32](inout state.vectors.ids);
+        let mut tys = take_vector[u32](inout state.vectors.ids);
         for k in base..ctx.env_names.len() {
             names.push(u32_at(in ctx.env_names, k));
             tys.push(u32_at(in ctx.env_tys, k));
@@ -1005,14 +1063,14 @@ fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u3
             }
         }
         if !same {
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in OR_BINDINGS_MESSAGE);
-            push_diag(
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in OR_BINDINGS_MESSAGE);
+            finish_diag(
                 inout state,
                 C_OR_BINDINGS,
                 widen_u64(choice.start),
                 widen_u64(choice.end),
-                in message
+                message_start
             );
             continue;
         }
@@ -1038,6 +1096,8 @@ fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u3
                 );
             }
         }
+        return_vector[u32](inout state.vectors.ids, sink names);
+        return_vector[u32](inout state.vectors.ids, sink tys);
     }
     for k in 0..first_names.len() {
         bind(inout ctx, u32_at(in first_names, k), u32_at(in first_tys, k));
@@ -1069,13 +1129,13 @@ fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
         if opaque(inout state, name, widen_u64(node.start), widen_u64(node.end), in "destructure") {
             return;
         }
-        let mut field_names = ChunkSeq::new[u32]();
-        let mut field_tys = ChunkSeq::new[u32]();
+        let mut field_names = take_vector[u32](inout state.vectors.ids);
+        let mut field_tys = take_vector[u32](inout state.vectors.ids);
         variant_fields(inout state, in ctx, name, ty, inout field_names, inout field_tys);
         let field_count = list_len(in ast, node.b) >> 1;
         for i in 0..field_count {
-            let field_name = nm(in state, list_at(in ast, node.b, wrapping_mul(i, PAIR)));
-            let sub_pat = list_at(in ast, node.b, inc(wrapping_mul(i, PAIR)));
+            let field_name = nm(in state, list_at(in ast, node.b, i *% PAIR));
+            let sub_pat = list_at(in ast, node.b, inc(i *% PAIR));
             let mut field_ty = state.unknown;
             for j in 0..field_names.len() {
                 if u32_at(in field_names, j) == field_name {
@@ -1085,6 +1145,8 @@ fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
             }
             pattern(inout state, inout ctx, in ast, sub_pat, field_ty);
         }
+        return_vector[u32](inout state.vectors.ids, sink field_names);
+        return_vector[u32](inout state.vectors.ids, sink field_tys);
     }
 }
 
@@ -1100,10 +1162,7 @@ fn field_index(in state: St, field_name: u32) -> u64 {
         if byte < DIGIT_ZERO || byte > DIGIT_NINE {
             return NO_INDEX;
         }
-        value = wrapping_add(
-            wrapping_mul(value, DECIMAL),
-            wrapping_sub(widen_u64(byte), widen_u64(DIGIT_ZERO))
-        );
+        value = (value *% DECIMAL) +% (widen_u64(byte) -% widen_u64(DIGIT_ZERO));
     }
     value
 }
@@ -1142,10 +1201,7 @@ fn field(inout state: St, in ctx: Cx, ty: u32, field_name: u32, start: u64, end:
         for i in 0..widen_u64(u32_at(in ctx.variant_field_counts, widen_u64(variant_row))) {
             if u32_at(
                 in ctx.variant_field_names,
-                wrapping_add(
-                    widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))),
-                    i
-                )
+                widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% i
             )
                 == field_name
             {
@@ -1154,10 +1210,7 @@ fn field(inout state: St, in ctx: Cx, ty: u32, field_name: u32, start: u64, end:
                     in subst,
                     u32_at(
                         in ctx.variant_field_tys,
-                        wrapping_add(
-                            widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))),
-                            i
-                        )
+                        widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% i
                     ),
                     state.unknown
                 );
@@ -1172,10 +1225,10 @@ fn field(inout state: St, in ctx: Cx, ty: u32, field_name: u32, start: u64, end:
 // fresh `?n` in `subst`; the fresh names go to `fresh`.
 fn fresh_generics(
     inout state: St,
-    inout ctx: Cx,
+    inout ctx.{fresh_count}: Cx,
     in names: ChunkSeq[u32],
     in kinds: ChunkSeq[u8],
-    inout subst: Subst,
+    inout subst.{dim_keys, dim_values, dtype_keys, dtype_values, ty_keys, ty_values}: Subst,
     inout fresh: ChunkSeq[u32]
 ) {
     for i in 0..names.len() {
@@ -1190,11 +1243,7 @@ fn fresh_generics(
             let dim = dim_var(inout state, fresh_name);
             set_dim(inout subst, generic, dim);
         } else if kind == KD_DTYPE {
-            set_dtype(
-                inout subst,
-                generic,
-                wrapping_add(DT_VAR, wrapping_mul(fresh_name, DT_NAME_STRIDE))
-            );
+            set_dtype(inout subst, generic, DT_VAR +% (fresh_name *% DT_NAME_STRIDE));
         } else {
             let var_ty = ty_named(inout state, T_VAR, fresh_name);
             set_ty(inout subst, generic, var_ty);
@@ -1221,7 +1270,7 @@ fn exprs_none(inout state: St, inout ctx: Cx, in ast: Ast, list: u32, pairs: boo
                 inout state,
                 inout ctx,
                 in ast,
-                list_at(in ast, list, inc(wrapping_mul(i, PAIR))),
+                list_at(in ast, list, inc(i *% PAIR)),
                 NONE
             );
         }
@@ -1268,7 +1317,7 @@ fn struct_literal(
     let mut variant = name;
     if colons < state.names.size(name) {
         adt = name_prefix(inout state, name, colons);
-        variant = name_suffix(inout state, name, wrapping_add(colons, PATH_SEPARATOR_LEN));
+        variant = name_suffix(inout state, name, colons +% PATH_SEPARATOR_LEN);
     }
     let mut info_row = at32(in ctx.info_rows, adt);
     if info_row == NONE {
@@ -1280,20 +1329,20 @@ fn struct_literal(
         adt = u32_at(in ctx.info_names, widen_u64(info_row));
     }
     let generic_count = info_gen_count(in ctx, info_row);
-    let mut generic_names = ChunkSeq::new[u32]();
-    let mut generic_kinds = ChunkSeq::new[u8]();
+    let mut generic_names = take_vector[u32](inout state.vectors.ids);
+    let mut generic_kinds = take_vector[u8](inout state.vectors.bytes);
     for i in 0..generic_count {
         generic_names.push(u32_at(
             in ctx.info_generic_names,
-            wrapping_add(widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))), i)
+            widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))) +% i
         ));
         generic_kinds.push(u8_at(
             in ctx.info_kind_values,
-            wrapping_add(widen_u64(u32_at(in ctx.info_kind_starts, widen_u64(info_row))), i)
+            widen_u64(u32_at(in ctx.info_kind_starts, widen_u64(info_row))) +% i
         ));
     }
     let mut renaming = subst_new();
-    let mut fresh = ChunkSeq::new[u32]();
+    let mut fresh = take_vector[u32](inout state.vectors.ids);
     fresh_generics(
         inout state,
         inout ctx,
@@ -1302,7 +1351,7 @@ fn struct_literal(
         inout renaming,
         inout fresh
     );
-    let mut items = ChunkSeq::new[u32]();
+    let mut items = take_vector[u32](inout state.vectors.ids);
     for i in 0..generic_count {
         let generic = u32_at(in generic_names, i);
         let kind = u8_at(in generic_kinds, i);
@@ -1318,6 +1367,7 @@ fn struct_literal(
         }
     }
     let declared = mk_ty(inout state, T_ADT, adt, 0, in items);
+    return_vector[u32](inout state.vectors.ids, sink items);
     let mut subst = subst_new();
     if expected != NONE {
         let checkpoint = mark(in subst);
@@ -1333,10 +1383,7 @@ fn struct_literal(
                 in state,
                 u32_at(
                     in ctx.variant_field_tys,
-                    wrapping_add(
-                        widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))),
-                        i
-                    )
+                    widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% i
                 )
             ) {
                 any_tensor = true;
@@ -1345,17 +1392,14 @@ fn struct_literal(
     }
     let field_count = list_len(in ast, fields) >> 1;
     for i in 0..field_count {
-        let field_name = nm(in state, list_at(in ast, fields, wrapping_mul(i, PAIR)));
-        let field_expr = list_at(in ast, fields, inc(wrapping_mul(i, PAIR)));
+        let field_name = nm(in state, list_at(in ast, fields, i *% PAIR));
+        let field_expr = list_at(in ast, fields, inc(i *% PAIR));
         let mut field_ty = state.unknown;
         if variant_row != NONE {
             for j in 0..widen_u64(u32_at(in ctx.variant_field_counts, widen_u64(variant_row))) {
                 if u32_at(
                     in ctx.variant_field_names,
-                    wrapping_add(
-                        widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))),
-                        j
-                    )
+                    widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% j
                 )
                     == field_name
                 {
@@ -1364,13 +1408,8 @@ fn struct_literal(
                         in renaming,
                         u32_at(
                             in ctx.variant_field_tys,
-                            wrapping_add(
-                                widen_u64(u32_at(
-                                    in ctx.variant_field_starts,
-                                    widen_u64(variant_row)
-                                )),
-                                j
-                            )
+                            widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row)))
+                                +% j
                         ),
                         state.unknown
                     );
@@ -1385,7 +1424,7 @@ fn struct_literal(
             let mut reason = ChunkSeq::new[u8]();
             reason.extend(in state.err.as_slice());
             let want_resolved = sub_ty_or(inout state, in subst, field_ty, field_ty);
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             put(inout message, in "field '");
             state.names.write(field_name, inout message);
             put(inout message, in "' of '");
@@ -1404,16 +1443,17 @@ fn struct_literal(
                 (widen_u64(expr_at(in ast, field_expr).end)),
                 in message
             );
+            return_vector[u8](inout state.vectors.bytes, sink message);
         }
     }
     let code = settle(inout state, inout subst);
     if code != 0 {
-        let mut message = ChunkSeq::new[u8]();
-        message.push(APOSTROPHE);
-        state.names.write(adt, inout message);
-        put(inout message, in "' literal: ");
-        message.extend(in state.err.as_slice());
-        push_diag(inout state, code, start, end, in message);
+        let message_start = state.diag_text.len();
+        state.diag_text.push(APOSTROPHE);
+        state.names.write(adt, inout state.diag_text);
+        put(inout state.diag_text, in "' literal: ");
+        state.diag_text.extend(in state.err.as_slice());
+        finish_diag(inout state, code, start, end, message_start);
     }
     for i in 0..generic_names.len() {
         let generic = u32_at(in generic_names, i);
@@ -1428,15 +1468,18 @@ fn struct_literal(
             && !(find(in subst.dim_keys, in subst.dim_values, fresh_var) != NONE)
             && any_tensor
         {
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in "cannot infer dimension '");
-            state.names.write(generic, inout message);
-            put(inout message, in "' of '");
-            state.names.write(adt, inout message);
-            put(inout message, in "'; annotate the binding");
-            push_diag(inout state, C_INFER, start, end, in message);
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "cannot infer dimension '");
+            state.names.write(generic, inout state.diag_text);
+            put(inout state.diag_text, in "' of '");
+            state.names.write(adt, inout state.diag_text);
+            put(inout state.diag_text, in "'; annotate the binding");
+            finish_diag(inout state, C_INFER, start, end, message_start);
         }
     }
+    return_vector[u32](inout state.vectors.ids, sink generic_names);
+    return_vector[u8](inout state.vectors.bytes, sink generic_kinds);
+    return_vector[u32](inout state.vectors.ids, sink fresh);
     sub_ty_or(inout state, in subst, declared, state.unknown)
 }
 
@@ -1447,11 +1490,11 @@ fn function_value(inout state: St, in ctx: Cx, name: u32, start: u64, end: u64) 
         return state.unknown;
     }
     let mut tensorish = has_tensor(in state, u32_at(in ctx.sig_results, widen_u64(row)));
-    let mut param_tys = ChunkSeq::new[u32]();
+    let mut param_tys = take_vector[u32](inout state.vectors.ids);
     for i in 0..widen_u64(u32_at(in ctx.sig_param_counts, widen_u64(row))) {
         let param_ty = u32_at(
             in ctx.sig_param_tys,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row))), i)
+            widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row))) +% i
         );
         if has_tensor(in state, param_ty) {
             tensorish = true;
@@ -1462,17 +1505,25 @@ fn function_value(inout state: St, in ctx: Cx, name: u32, start: u64, end: u64) 
         return state.unknown;
     }
     if widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) > 0 {
-        let mut message = ChunkSeq::new[u8]();
-        message.push(APOSTROPHE);
-        state.names.write(name, inout message);
+        let message_start = state.diag_text.len();
+        state.diag_text.push(APOSTROPHE);
+        state.names.write(name, inout state.diag_text);
         put(
-            inout message,
+            inout state.diag_text,
             in "' has generic parameters and cannot be used as a value; call it directly"
         );
-        push_diag(inout state, C_UNSUPPORTED, start, end, in message);
+        finish_diag(inout state, C_UNSUPPORTED, start, end, message_start);
         return state.unknown;
     }
-    mk_ty(inout state, T_FN, 0, u32_at(in ctx.sig_results, widen_u64(row)), in param_tys)
+    let param_tys_result = mk_ty(
+        inout state,
+        T_FN,
+        0,
+        u32_at(in ctx.sig_results, widen_u64(row)),
+        in param_tys
+    );
+    return_vector[u32](inout state.vectors.ids, sink param_tys);
+    param_tys_result
 }
 
 // `Body::indirect`.
@@ -1532,10 +1583,10 @@ fn strip_flexible(inout state: St, ty: u32) -> u32 {
         return state.unknown;
     }
     if node.kind == T_ADT {
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..widen_u64(node.arity) {
-            let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
-            let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
+            let tag = ty_item(in state, ty, i *% PAIR);
+            let id = ty_item(in state, ty, inc(i *% PAIR));
             items.push(tag);
             if tag == ARG_TY {
                 items.push(strip_flexible(inout state, id));
@@ -1543,10 +1594,12 @@ fn strip_flexible(inout state: St, ty: u32) -> u32 {
                 items.push(id);
             }
         }
-        return mk_ty(inout state, T_ADT, node.primary, 0, in items);
+        let checked = mk_ty(inout state, T_ADT, node.primary, 0, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
+        return checked;
     }
     if node.kind == T_TUPLE || node.kind == T_FN {
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..widen_u64(node.arity) {
             items.push(strip_flexible(inout state, ty_item(in state, ty, i)));
         }
@@ -1554,7 +1607,9 @@ fn strip_flexible(inout state: St, ty: u32) -> u32 {
         if node.kind == T_FN {
             result = strip_flexible(inout state, node.secondary);
         }
-        return mk_ty(inout state, node.kind, 0, result, in items);
+        let checked = mk_ty(inout state, node.kind, 0, result, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
+        return checked;
     }
     ty
 }
@@ -1570,7 +1625,7 @@ fn ob_subst(inout state: St, in env: Subst, ob: Ob) -> Ob {
     if dim == NONE || multiple == NONE {
         return Ob { kind: OB_FAILED, dim: 0, multiple: 0, reason: 0 };
     }
-    Ob { kind: ob.kind, dim: dim, multiple: multiple, reason: ob.reason }
+    Ob { kind: ob.kind, dim, multiple, reason: ob.reason }
 }
 
 // `Body::apply`: instantiate signature `row` (or the constructor in the
@@ -1588,7 +1643,7 @@ fn apply(
     pool: u8,
     pool_kv_heads: u32,
     pool_head_dim: u32,
-    in obs: ChunkSeq[Ob],
+    in obs: Slice[Ob],
     type_args: u32,
     args: u32,
     expected: u32
@@ -1596,7 +1651,7 @@ fn apply(
     let start = widen_u64(expr_at(in ast, expr_id).start);
     let end = widen_u64(expr_at(in ast, expr_id).end);
     let mut renaming = subst_new();
-    let mut fresh = ChunkSeq::new[u32]();
+    let mut fresh = take_vector[u32](inout state.vectors.ids);
     fresh_generics(
         inout state,
         inout ctx,
@@ -1660,7 +1715,7 @@ fn apply(
         if pool_mismatch {
             let callee_kv_solved = sub_dim_or(inout state, in subst, callee_kv);
             let callee_hd_solved = sub_dim_or(inout state, in subst, callee_hd);
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             message.push(APOSTROPHE);
             state.names.write(name, inout message);
             put(inout message, in "' uses KvCachePool[");
@@ -1673,6 +1728,7 @@ fn apply(
             put_dim(in state, inout message, caller_hd);
             message.push(CLOSE_BRACKET);
             push_diag(inout state, C_POOL, start, end, in message);
+            return_vector[u8](inout state.vectors.bytes, sink message);
         }
     }
     for i in 0..list_len(in ast, args) {
@@ -1685,18 +1741,18 @@ fn apply(
         let want = sub_ty_or(inout state, in subst, param_ty, state.unknown);
         let got = expr(inout state, inout ctx, in ast, arg_expr, want);
         if has_tensor(in state, param_ty) && got == state.unknown {
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in "cannot determine the shape of argument ");
-            push_decimal(inout message, inc(i));
-            put(inout message, in " of '");
-            state.names.write(name, inout message);
-            put(inout message, in "'; annotate it");
-            push_diag(
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "cannot determine the shape of argument ");
+            push_decimal(inout state.diag_text, inc(i));
+            put(inout state.diag_text, in " of '");
+            state.names.write(name, inout state.diag_text);
+            put(inout state.diag_text, in "'; annotate it");
+            finish_diag(
                 inout state,
                 C_INFER,
                 (widen_u64(expr_at(in ast, arg_expr).start)),
                 (widen_u64(expr_at(in ast, arg_expr).end)),
-                in message
+                message_start
             );
             continue;
         }
@@ -1705,7 +1761,7 @@ fn apply(
             let mut reason = ChunkSeq::new[u8]();
             reason.extend(in state.err.as_slice());
             let want_resolved = sub_ty_or(inout state, in subst, param_ty, param_ty);
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             put(inout message, in "argument ");
             push_decimal(inout message, inc(i));
             put(inout message, in " of '");
@@ -1726,19 +1782,20 @@ fn apply(
                 (widen_u64(expr_at(in ast, arg_expr).end)),
                 in message
             );
+            return_vector[u8](inout state.vectors.bytes, sink message);
         }
     }
     let code = settle(inout state, inout subst);
     if code != 0 {
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "call of '");
-        state.names.write(name, inout message);
-        put(inout message, in "': ");
-        message.extend(in state.err.as_slice());
-        push_diag(inout state, code, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "call of '");
+        state.names.write(name, inout state.diag_text);
+        put(inout state.diag_text, in "': ");
+        state.diag_text.extend(in state.err.as_slice());
+        finish_diag(inout state, code, start, end, message_start);
     }
     let mut env = subst_new();
-    let mut dims = ChunkSeq::new[u32]();
+    let mut dims = take_vector[u32](inout state.vectors.ids);
     for i in 0..generic_names.len() {
         if u8_at(in generic_kinds, i) != KD_DIM {
             continue;
@@ -1751,16 +1808,17 @@ fn apply(
             set_dim(inout env, generic, solved);
             dims.push(solved);
         } else {
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in "cannot infer dimension '");
-            state.names.write(generic, inout message);
-            put(inout message, in "' of '");
-            state.names.write(name, inout message);
-            put(inout message, in "'; annotate an argument or the result");
-            push_diag(inout state, C_INFER, start, end, in message);
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "cannot infer dimension '");
+            state.names.write(generic, inout state.diag_text);
+            put(inout state.diag_text, in "' of '");
+            state.names.write(name, inout state.diag_text);
+            put(inout state.diag_text, in "'; annotate an argument or the result");
+            finish_diag(inout state, C_INFER, start, end, message_start);
             return state.unknown;
         }
     }
+    return_vector[u32](inout state.vectors.ids, sink fresh);
     for i in 0..obs.len() {
         let raw_ob = match obs.try_get(i) {
             Option::Some(ob) => ob,
@@ -1774,17 +1832,19 @@ fn apply(
             continue;
         }
         if decide(in state, ob) == DECIDE_FALSE {
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             put(inout message, in "call of '");
             state.names.write(name, inout message);
             put(inout message, in "' violates its precondition: ");
             put_ob(in state, inout message, ob);
             push_diag(inout state, C_OBLIGATION, start, end, in message);
+            return_vector[u8](inout state.vectors.bytes, sink message);
         } else {
             require(inout state, inout ctx, ob, start, end);
         }
     }
     elab_insert(inout ctx, start, end, ELAB_DIMS, in dims);
+    return_vector[u32](inout state.vectors.ids, sink dims);
     let r#out = sub_ty_or(inout state, in subst, result, state.unknown);
     strip_flexible(inout state, r#out)
 }
@@ -1800,33 +1860,30 @@ fn apply_sig(
     args: u32,
     expected: u32
 ) -> u32 {
-    let mut generic_names = ChunkSeq::new[u32]();
-    let mut generic_kinds = ChunkSeq::new[u8]();
+    let mut generic_names = take_vector[u32](inout state.vectors.ids);
+    let mut generic_kinds = take_vector[u8](inout state.vectors.bytes);
     for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
         generic_names.push(u32_at(
             in ctx.sig_generic_names,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))), i)
+            widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))) +% i
         ));
         generic_kinds.push(u8_at(
             in ctx.sig_generic_kinds,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))), i)
+            widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))) +% i
         ));
     }
-    let mut param_tys = ChunkSeq::new[u32]();
+    let mut param_tys = take_vector[u32](inout state.vectors.ids);
     for i in 0..widen_u64(u32_at(in ctx.sig_param_counts, widen_u64(row))) {
         param_tys.push(u32_at(
             in ctx.sig_param_tys,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row))), i)
+            widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row))) +% i
         ));
     }
     let mut obs = ChunkSeq::new[Ob]();
     for i in 0..widen_u64(u32_at(in ctx.sig_ob_counts, widen_u64(row))) {
-        obs.push(ob_get(
-            in ctx,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_ob_starts, widen_u64(row))), i)
-        ));
+        obs.push(ob_get(in ctx, widen_u64(u32_at(in ctx.sig_ob_starts, widen_u64(row))) +% i));
     }
-    apply(
+    let generic_names_result = apply(
         inout state,
         inout ctx,
         in ast,
@@ -1839,11 +1896,15 @@ fn apply_sig(
         u8_at(in ctx.sig_uses_pool, widen_u64(row)),
         u32_at(in ctx.sig_kv_heads, widen_u64(row)),
         u32_at(in ctx.sig_head_dims, widen_u64(row)),
-        in obs,
+        in obs.as_slice(),
         type_args,
         args,
         expected
-    )
+    );
+    return_vector[u32](inout state.vectors.ids, sink generic_names);
+    return_vector[u8](inout state.vectors.bytes, sink generic_kinds);
+    return_vector[u32](inout state.vectors.ids, sink param_tys);
+    generic_names_result
 }
 
 // `Body::call`.
@@ -1913,28 +1974,25 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
     if info_row != NONE {
         let adt = u32_at(in ctx.info_names, widen_u64(info_row));
         let variant_row = info_variant(in state, in ctx, info_row, variant);
-        let mut param_tys = ChunkSeq::new[u32]();
+        let mut param_tys = take_vector[u32](inout state.vectors.ids);
         for i in 0..widen_u64(u32_at(in ctx.variant_field_counts, widen_u64(variant_row))) {
             param_tys.push(u32_at(
                 in ctx.variant_field_tys,
-                wrapping_add(
-                    widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))),
-                    i
-                )
+                widen_u64(u32_at(in ctx.variant_field_starts, widen_u64(variant_row))) +% i
             ));
         }
         let generic_count = info_gen_count(in ctx, info_row);
-        let mut generic_names = ChunkSeq::new[u32]();
-        let mut generic_kinds = ChunkSeq::new[u8]();
-        let mut items = ChunkSeq::new[u32]();
+        let mut generic_names = take_vector[u32](inout state.vectors.ids);
+        let mut generic_kinds = take_vector[u8](inout state.vectors.bytes);
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..generic_count {
             let generic = u32_at(
                 in ctx.info_generic_names,
-                wrapping_add(widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))), i)
+                widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))) +% i
             );
             let kind = u8_at(
                 in ctx.info_kind_values,
-                wrapping_add(widen_u64(u32_at(in ctx.info_kind_starts, widen_u64(info_row))), i)
+                widen_u64(u32_at(in ctx.info_kind_starts, widen_u64(info_row))) +% i
             );
             generic_names.push(generic);
             generic_kinds.push(kind);
@@ -1943,13 +2001,14 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
                 items.push(dim_var(inout state, generic));
             } else if kind == KD_DTYPE {
                 items.push(ARG_DTYPE);
-                items.push(wrapping_add(DT_VAR, wrapping_mul(generic, DT_NAME_STRIDE)));
+                items.push(DT_VAR +% (generic *% DT_NAME_STRIDE));
             } else {
                 items.push(ARG_TY);
                 items.push(ty_named(inout state, T_VAR, generic));
             }
         }
         let ctor_ty = mk_ty(inout state, T_ADT, adt, 0, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
         let obs = ChunkSeq::new[Ob]();
         let r#out = apply(
             inout state,
@@ -1964,11 +2023,14 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
             0,
             0,
             0,
-            in obs,
+            in obs.as_slice(),
             0,
             args,
             expected
         );
+        return_vector[u32](inout state.vectors.ids, sink param_tys);
+        return_vector[u32](inout state.vectors.ids, sink generic_names);
+        return_vector[u8](inout state.vectors.bytes, sink generic_kinds);
         let expr_node = expr_at(in ast, expr_id);
         elab_remove(inout ctx, widen_u64(expr_node.start), widen_u64(expr_node.end));
         return r#out;
@@ -1992,19 +2054,19 @@ fn arity(
         return true;
     }
     let arg_tys = args_none(inout state, inout ctx, in ast, args);
-    let mut message = ChunkSeq::new[u8]();
-    put(inout message, in "Tensor::");
-    state.names.write(op, inout message);
-    put(inout message, in " takes ");
-    push_decimal(inout message, expected_count);
-    put(inout message, in " argument(s), found ");
-    push_decimal(inout message, arg_count);
-    push_diag(
+    let message_start = state.diag_text.len();
+    put(inout state.diag_text, in "Tensor::");
+    state.names.write(op, inout state.diag_text);
+    put(inout state.diag_text, in " takes ");
+    push_decimal(inout state.diag_text, expected_count);
+    put(inout state.diag_text, in " argument(s), found ");
+    push_decimal(inout state.diag_text, arg_count);
+    finish_diag(
         inout state,
         C_SHAPE,
         (widen_u64(expr_at(in ast, expr_id).start)),
         (widen_u64(expr_at(in ast, expr_id).end)),
-        in message
+        message_start
     );
     false
 }
@@ -2038,20 +2100,20 @@ fn target_shape(
             }
             return true;
         }
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "Tensor::");
-        state.names.write(op, inout message);
-        put(inout message, in " needs a target shape: Tensor::");
-        state.names.write(op, inout message);
-        put(inout message, in "[[d, ...]](...)");
-        push_diag(inout state, C_INFER, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "Tensor::");
+        state.names.write(op, inout state.diag_text);
+        put(inout state.diag_text, in " needs a target shape: Tensor::");
+        state.names.write(op, inout state.diag_text);
+        put(inout state.diag_text, in "[[d, ...]](...)");
+        finish_diag(inout state, C_INFER, start, end, message_start);
         return false;
     }
-    let mut message = ChunkSeq::new[u8]();
-    put(inout message, in "Tensor::");
-    state.names.write(op, inout message);
-    put(inout message, in " takes one shape argument");
-    push_diag(inout state, C_KIND, start, end, in message);
+    let message_start = state.diag_text.len();
+    put(inout state.diag_text, in "Tensor::");
+    state.names.write(op, inout state.diag_text);
+    put(inout state.diag_text, in " takes one shape argument");
+    finish_diag(inout state, C_KIND, start, end, message_start);
     false
 }
 
@@ -2068,13 +2130,29 @@ fn elements(inout state: St, in shape: ChunkSeq[u32]) -> u32 {
 }
 
 // `Tensor::{op}: {m}` (the `mismatch` closure).
-fn mismatch(inout state: St, op: u32, start: u64, end: u64, in detail: ChunkSeq[u8]) -> u32 {
-    let mut message = ChunkSeq::new[u8]();
-    put(inout message, in "Tensor::");
-    state.names.write(op, inout message);
-    put(inout message, in ": ");
-    message.extend(in detail.as_slice());
-    push_diag(inout state, C_SHAPE, start, end, in message);
+fn mismatch(
+    inout state
+        .{
+            diag_codes,
+            diag_ends,
+            diag_msg_ends,
+            diag_msg_starts,
+            diag_starts,
+            diag_text,
+            names,
+            unknown
+        }: St,
+    op: u32,
+    start: u64,
+    end: u64,
+    in detail: ChunkSeq[u8]
+) -> u32 {
+    let message_start = state.diag_text.len();
+    put(inout state.diag_text, in "Tensor::");
+    state.names.write(op, inout state.diag_text);
+    put(inout state.diag_text, in ": ");
+    state.diag_text.extend(in detail.as_slice());
+    finish_diag(inout state, C_SHAPE, start, end, message_start);
     state.unknown
 }
 
@@ -2090,7 +2168,7 @@ fn rank_msg(in state: St, in what: Str, in shape: ChunkSeq[u32]) -> ChunkSeq[u8]
 
 // `broadcast(a, b)`: the shape into `out`, or false with the message.
 fn broadcast(
-    inout state: St,
+    in state: St,
     in lhs: ChunkSeq[u32],
     in rhs: ChunkSeq[u32],
     inout r#out: ChunkSeq[u32],
@@ -2105,11 +2183,11 @@ fn broadcast(
     for i in 0..rank {
         let mut lhs_dim = one;
         let mut rhs_dim = one;
-        if wrapping_add(i, lhs.len()) >= rank {
-            lhs_dim = u32_at(in lhs, wrapping_sub(wrapping_add(i, lhs.len()), rank));
+        if (i +% lhs.len()) >= rank {
+            lhs_dim = u32_at(in lhs, (i +% lhs.len()) -% rank);
         }
-        if wrapping_add(i, rhs.len()) >= rank {
-            rhs_dim = u32_at(in rhs, wrapping_sub(wrapping_add(i, rhs.len()), rank));
+        if (i +% rhs.len()) >= rank {
+            rhs_dim = u32_at(in rhs, (i +% rhs.len()) -% rank);
         }
         if lhs_dim == rhs_dim || rhs_dim == one {
             r#out.push(lhs_dim);
@@ -2176,21 +2254,21 @@ fn tensor_op(
     let op_arity = tensor_arity(in state, op);
     if op_arity == 0 {
         let arg_tys = args_none(inout state, inout ctx, in ast, args);
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "unknown tensor operation 'Tensor::");
-        state.names.write(op, inout message);
-        message.push(APOSTROPHE);
-        push_diag(inout state, C_UNSUPPORTED, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "unknown tensor operation 'Tensor::");
+        state.names.write(op, inout state.diag_text);
+        state.diag_text.push(APOSTROPHE);
+        finish_diag(inout state, C_UNSUPPORTED, start, end, message_start);
         return state.unknown;
     }
     let is_reshape = spells(in state, op, in "reshape");
     let is_fill = spells(in state, op, in "fill");
     if !is_reshape && !is_fill && list_len(in ast, type_args) > 0 {
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "Tensor::");
-        state.names.write(op, inout message);
-        put(inout message, in " takes no type arguments");
-        push_diag(inout state, C_KIND, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "Tensor::");
+        state.names.write(op, inout state.diag_text);
+        put(inout state.diag_text, in " takes no type arguments");
+        finish_diag(inout state, C_KIND, start, end, message_start);
     }
     if !arity(inout state, inout ctx, in ast, expr_id, op, args, op_arity) {
         return state.unknown;
@@ -2203,7 +2281,7 @@ fn tensor_op(
             (argn(in ast, list_at(in ast, args, 0)).expr),
             NONE
         );
-        let mut shape = ChunkSeq::new[u32]();
+        let mut shape = take_vector[u32](inout state.vectors.ids);
         if !target_shape(
             inout state,
             in ctx,
@@ -2217,7 +2295,9 @@ fn tensor_op(
             return state.unknown;
         }
         elab_insert(inout ctx, start, end, ELAB_SHAPE, in shape);
-        return mk_ty(inout state, T_TENSOR, 0, 0, in shape);
+        let checked = mk_ty(inout state, T_TENSOR, 0, 0, in shape);
+        return_vector[u32](inout state.vectors.ids, sink shape);
+        return checked;
     }
     let arg_tys = args_none(inout state, inout ctx, in ast, args);
     let mut arg0_start: u64 = 0;
@@ -2277,17 +2357,19 @@ fn tensor_op(
                 rhs_rank = MATRIX_RANK;
             }
             if lhs_shape.len() != MATRIX_RANK || rhs_shape.len() != rhs_rank {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout state.vectors.bytes);
                 put(inout message, in "expected ranks 2 and ");
                 push_decimal(inout message, rhs_rank);
                 put(inout message, in ", found ");
                 put_shape(in state, inout message, in lhs_shape);
                 put(inout message, in " and ");
                 put_shape(in state, inout message, in rhs_shape);
-                return mismatch(inout state, op, start, end, in message);
+                let checked = mismatch(inout state, op, start, end, in message);
+                return_vector[u8](inout state.vectors.bytes, sink message);
+                return checked;
             }
             if u32_at(in lhs_shape, 1) != u32_at(in rhs_shape, 0) {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout state.vectors.bytes);
                 put(inout message, in "inner dimensions differ: ");
                 put_shape(in state, inout message, in lhs_shape);
                 put(inout message, in " has ");
@@ -2297,33 +2379,49 @@ fn tensor_op(
                 put(inout message, in " has ");
                 put_dim(in state, inout message, u32_at(in rhs_shape, 0));
                 put(inout message, in " rows");
-                return mismatch(inout state, op, start, end, in message);
+                let checked = mismatch(inout state, op, start, end, in message);
+                return_vector[u8](inout state.vectors.bytes, sink message);
+                return checked;
             }
-            let mut shape = ChunkSeq::new[u32]();
+            let mut shape = take_vector[u32](inout state.vectors.ids);
             shape.push(u32_at(in lhs_shape, 0));
             if is_matmul {
                 shape.push(u32_at(in rhs_shape, 1));
             }
-            return mk_ty(inout state, T_TENSOR, 0, 0, in shape);
+            let checked = mk_ty(inout state, T_TENSOR, 0, 0, in shape);
+            return_vector[u32](inout state.vectors.ids, sink shape);
+            return checked;
         }
         if spells(in state, op, in "swiglu") {
             if arg0_ty != arg1_ty {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout state.vectors.bytes);
                 put(inout message, in "gate ");
                 put_shape(in state, inout message, in lhs_shape);
                 put(inout message, in " and up ");
                 put_shape(in state, inout message, in rhs_shape);
                 put(inout message, in " must have the same shape");
-                return mismatch(inout state, op, start, end, in message);
+                let checked = mismatch(inout state, op, start, end, in message);
+                return_vector[u8](inout state.vectors.bytes, sink message);
+                return checked;
             }
             return mk_ty(inout state, T_TENSOR, 0, 0, in lhs_shape);
         }
-        let mut r#out = ChunkSeq::new[u32]();
-        let mut message = ChunkSeq::new[u8]();
-        if broadcast(inout state, in lhs_shape, in rhs_shape, inout r#out, inout message) {
-            return mk_ty(inout state, T_TENSOR, 0, 0, in r#out);
-        }
-        return mismatch(inout state, op, start, end, in message);
+        let mut r#out = take_vector[u32](inout state.vectors.ids);
+        let mut message = take_vector[u8](inout state.vectors.bytes);
+        let checked = if broadcast(
+            in state,
+            in lhs_shape,
+            in rhs_shape,
+            inout r#out,
+            inout message
+        ) {
+            mk_ty(inout state, T_TENSOR, 0, 0, in r#out)
+        } else {
+            mismatch(inout state, op, start, end, in message)
+        };
+        return_vector[u32](inout state.vectors.ids, sink r#out);
+        return_vector[u8](inout state.vectors.bytes, sink message);
+        return checked;
     }
     if is_reshape {
         if !want_tensor(inout state, arg0_ty, arg0_start, arg0_end, in arg0_what) {
@@ -2331,7 +2429,7 @@ fn tensor_op(
         }
         let dtype = (ty_node(in state, arg0_ty).primary);
         let arg_shape = ty_items(in state, arg0_ty);
-        let mut target = ChunkSeq::new[u32]();
+        let mut target = take_vector[u32](inout state.vectors.ids);
         if !target_shape(
             inout state,
             in ctx,
@@ -2358,7 +2456,7 @@ fn tensor_op(
             return mismatch(inout state, op, start, end, in message);
         }
         if elem_count != target_count {
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             put_shape(in state, inout message, in arg_shape);
             put(inout message, in " has ");
             put_dim(in state, inout message, elem_count);
@@ -2366,10 +2464,14 @@ fn tensor_op(
             put_shape(in state, inout message, in target);
             put(inout message, in " has ");
             put_dim(in state, inout message, target_count);
-            return mismatch(inout state, op, start, end, in message);
+            let checked = mismatch(inout state, op, start, end, in message);
+            return_vector[u8](inout state.vectors.bytes, sink message);
+            return checked;
         }
         elab_insert(inout ctx, start, end, ELAB_SHAPE, in target);
-        return mk_ty(inout state, T_TENSOR, dtype, 0, in target);
+        let checked = mk_ty(inout state, T_TENSOR, dtype, 0, in target);
+        return_vector[u32](inout state.vectors.ids, sink target);
+        return checked;
     }
     if spells(in state, op, in "transpose")
         || spells(in state, op, in "softmax")
@@ -2390,10 +2492,12 @@ fn tensor_op(
                 let message = rank_msg(in state, in "rank 2", in arg_shape);
                 return mismatch(inout state, op, start, end, in message);
             }
-            let mut shape = ChunkSeq::new[u32]();
+            let mut shape = take_vector[u32](inout state.vectors.ids);
             shape.push(u32_at(in arg_shape, 1));
             shape.push(u32_at(in arg_shape, 0));
-            return mk_ty(inout state, T_TENSOR, dtype, 0, in shape);
+            let checked = mk_ty(inout state, T_TENSOR, dtype, 0, in shape);
+            return_vector[u32](inout state.vectors.ids, sink shape);
+            return checked;
         }
         if spells(in state, op, in "silu") {
             return arg0_ty;
@@ -2407,7 +2511,7 @@ fn tensor_op(
             require(
                 inout state,
                 inout ctx,
-                Ob { kind: OB_EVEN, dim: u32_at(in arg_shape, 1), multiple: 0, reason: reason },
+                Ob { kind: OB_EVEN, dim: u32_at(in arg_shape, 1), multiple: 0, reason },
                 start,
                 end
             );
@@ -2473,13 +2577,15 @@ fn tensor_op(
         let input_shape = ty_items(in state, arg0_ty);
         let weight_shape = ty_items(in state, arg1_ty);
         if input_shape.len() != 1 || arg0_ty != arg1_ty {
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             put(inout message, in "x ");
             put_shape(in state, inout message, in input_shape);
             put(inout message, in " and weight ");
             put_shape(in state, inout message, in weight_shape);
             put(inout message, in " must be the same rank-1 shape");
-            return mismatch(inout state, op, start, end, in message);
+            let checked = mismatch(inout state, op, start, end, in message);
+            return_vector[u8](inout state.vectors.bytes, sink message);
+            return checked;
         }
         return arg0_ty;
     }
@@ -2497,20 +2603,21 @@ fn tensor_op(
         push_diag(inout state, C_DTYPE, arg0_start, arg0_end, in message);
         return state.unknown;
     }
-    let block = (wrapping_sub(weight_dtype, DT_BLOCK) >> 1);
+    let block = ((weight_dtype -% DT_BLOCK) >> 1);
     let wire_status = at32(in ctx.wire_status, block);
     if wire_status == NONE || wire_status == WIRE_ABSENT {
         return state.unknown;
     }
     if wire_status >= WIRE_MISMATCH {
-        let row = widen_u64(wrapping_sub(wire_status, WIRE_MISMATCH));
+        let row = widen_u64(wire_status -% WIRE_MISMATCH);
         let msg_start = u64_at(in ctx.wire_msg_starts, row);
         let msg_end = u64_at(in ctx.wire_msg_ends, row);
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = take_vector[u8](inout state.vectors.bytes);
         for i in msg_start..msg_end {
             message.push(u8_at(in ctx.wire_text, i));
         }
         push_diag(inout state, C_WIRE, arg0_start, arg0_end, in message);
+        return_vector[u8](inout state.vectors.bytes, sink message);
         return state.unknown;
     }
     let weight_shape = ty_items(in state, arg0_ty);
@@ -2527,12 +2634,7 @@ fn tensor_op(
     require(
         inout state,
         inout ctx,
-        Ob {
-            kind: OB_DIVIDES,
-            dim: block_width,
-            multiple: u32_at(in weight_shape, 1),
-            reason: reason
-        },
+        Ob { kind: OB_DIVIDES, dim: block_width, multiple: u32_at(in weight_shape, 1), reason },
         start,
         end
     );
@@ -2553,18 +2655,22 @@ fn tensor_op(
     }
     let input_shape = ty_items(in state, arg1_ty);
     if input_shape.len() != 1 || u32_at(in input_shape, 0) != u32_at(in weight_shape, 1) {
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = take_vector[u8](inout state.vectors.bytes);
         put(inout message, in "weights ");
         put_shape(in state, inout message, in weight_shape);
         put(inout message, in " need an input of shape [");
         put_dim(in state, inout message, u32_at(in weight_shape, 1));
         put(inout message, in "], found ");
         put_shape(in state, inout message, in input_shape);
-        return mismatch(inout state, op, start, end, in message);
+        let checked = mismatch(inout state, op, start, end, in message);
+        return_vector[u8](inout state.vectors.bytes, sink message);
+        return checked;
     }
-    let mut shape = ChunkSeq::new[u32]();
+    let mut shape = take_vector[u32](inout state.vectors.ids);
     shape.push(u32_at(in weight_shape, 0));
-    mk_ty(inout state, T_TENSOR, 0, 0, in shape)
+    let shape_result = mk_ty(inout state, T_TENSOR, 0, 0, in shape);
+    return_vector[u32](inout state.vectors.ids, sink shape);
+    shape_result
 }
 
 // `Body::pool_dims`.
@@ -2576,7 +2682,7 @@ fn pool_dims(inout state: St, in ctx: Cx, kv_heads: u32, head_dim: u32, start: u
     let row_kv = u32_at(in ctx.sig_kv_heads, widen_u64(current_sig));
     let row_hd = u32_at(in ctx.sig_head_dims, widen_u64(current_sig));
     if row_kv != kv_heads || row_hd != head_dim {
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = take_vector[u8](inout state.vectors.bytes);
         put(inout message, in "this lease belongs to KvCachePool[");
         put_dim(in state, inout message, kv_heads);
         put(inout message, in ", ");
@@ -2587,6 +2693,7 @@ fn pool_dims(inout state: St, in ctx: Cx, kv_heads: u32, head_dim: u32, start: u
         put_dim(in state, inout message, row_hd);
         message.push(CLOSE_BRACKET);
         push_diag(inout state, C_POOL, start, end, in message);
+        return_vector[u8](inout state.vectors.bytes, sink message);
     }
 }
 
@@ -2634,23 +2741,23 @@ fn pool_op(
     let arg_count = list_len(in ast, args);
     if op_arity == UNKNOWN_POOL_OP {
         let arg_tys = args_none(inout state, inout ctx, in ast, args);
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "unknown pool operation 'KvCachePool::");
-        state.names.write(op, inout message);
-        message.push(APOSTROPHE);
-        push_diag(inout state, C_UNSUPPORTED, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "unknown pool operation 'KvCachePool::");
+        state.names.write(op, inout state.diag_text);
+        state.diag_text.push(APOSTROPHE);
+        finish_diag(inout state, C_UNSUPPORTED, start, end, message_start);
         return state.unknown;
     }
     if arg_count != op_arity {
         let arg_tys = args_none(inout state, inout ctx, in ast, args);
-        let mut message = ChunkSeq::new[u8]();
-        put(inout message, in "KvCachePool::");
-        state.names.write(op, inout message);
-        put(inout message, in " takes ");
-        push_decimal(inout message, op_arity);
-        put(inout message, in " argument(s), found ");
-        push_decimal(inout message, arg_count);
-        push_diag(inout state, C_SHAPE, start, end, in message);
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "KvCachePool::");
+        state.names.write(op, inout state.diag_text);
+        put(inout state.diag_text, in " takes ");
+        push_decimal(inout state.diag_text, op_arity);
+        put(inout state.diag_text, in " argument(s), found ");
+        push_decimal(inout state.diag_text, arg_count);
+        finish_diag(inout state, C_SHAPE, start, end, message_start);
         return state.unknown;
     }
     let arg_tys = args_none(inout state, inout ctx, in ast, args);
@@ -2681,14 +2788,14 @@ fn pool_op(
             head_dim = u32_at(in ctx.sig_head_dims, widen_u64(current_sig));
         }
         if kv_heads == NONE {
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in "KvCachePool::");
-            state.names.write(op, inout message);
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "KvCachePool::");
+            state.names.write(op, inout state.diag_text);
             put(
-                inout message,
+                inout state.diag_text,
                 in " needs the pool's dimensions: write KvCachePool[KvHeads, HeadDim] in the effect row or annotate the result"
             );
-            push_diag(inout state, C_INFER, start, end, in message);
+            finish_diag(inout state, C_INFER, start, end, message_start);
             return state.unknown;
         }
         if expected_kv != NONE {
@@ -2708,7 +2815,7 @@ fn pool_op(
     let arg0_node = ty_node(in state, arg0_ty);
     let arg0_expr = (argn(in ast, list_at(in ast, args, 0)).expr);
     if !((arg0_node.kind == T_SEQ && !is_page_op) || (arg0_node.kind == T_LEASE && is_page_op)) {
-        let mut message = ChunkSeq::new[u8]();
+        let mut message = take_vector[u8](inout state.vectors.bytes);
         if arg0_node.kind == T_UNKNOWN {
             put(
                 inout message,
@@ -2741,6 +2848,7 @@ fn pool_op(
                 in message
             );
         }
+        return_vector[u8](inout state.vectors.bytes, sink message);
         return state.unknown;
     }
     let kv_heads = arg0_node.primary;
@@ -2782,14 +2890,14 @@ fn pool_op(
                 );
             }
             let step_shape = ty_items(in state, arg_ty);
-            let mut want_shape = ChunkSeq::new[u32]();
+            let mut want_shape = take_vector[u32](inout state.vectors.ids);
             want_shape.push(kv_heads);
             want_shape.push(head_dim);
             let same = step_shape.len() == MATRIX_RANK
                 && u32_at(in step_shape, 0) == kv_heads
                 && u32_at(in step_shape, 1) == head_dim;
             if !same {
-                let mut message = ChunkSeq::new[u8]();
+                let mut message = take_vector[u8](inout state.vectors.bytes);
                 message.extend(in what.as_slice());
                 put(inout message, in ": the pool stores ");
                 put_shape(in state, inout message, in want_shape);
@@ -2802,7 +2910,9 @@ fn pool_op(
                     (widen_u64(expr_at(in ast, arg_expr).end)),
                     in message
                 );
+                return_vector[u8](inout state.vectors.bytes, sink message);
             }
+            return_vector[u32](inout state.vectors.ids, sink want_shape);
         }
         return result_of(inout state, state.unit);
     }
@@ -2831,7 +2941,7 @@ fn pool_op(
         }
         let query_shape = ty_items(in state, arg1_ty);
         if query_shape.len() != MATRIX_RANK || u32_at(in query_shape, 1) != head_dim {
-            let mut message = ChunkSeq::new[u8]();
+            let mut message = take_vector[u8](inout state.vectors.bytes);
             put(inout message, in "KvCachePool::attend: queries must be [QHeads, ");
             put_dim(in state, inout message, head_dim);
             put(inout message, in "], found ");
@@ -2843,13 +2953,14 @@ fn pool_op(
                 (widen_u64(expr_at(in ast, arg1_expr).end)),
                 in message
             );
+            return_vector[u8](inout state.vectors.bytes, sink message);
             return state.unknown;
         }
         let reason = name_s(inout state, in "grouped-query attention (QHeads % KvHeads == 0)");
         require(
             inout state,
             inout ctx,
-            Ob { kind: 1, dim: kv_heads, multiple: u32_at(in query_shape, 0), reason: reason },
+            Ob { kind: 1, dim: kv_heads, multiple: u32_at(in query_shape, 0), reason },
             start,
             end
         );
@@ -2946,7 +3057,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let match_expected = expected != NONE
             && expected_node.kind == T_TUPLE
             && widen_u64(expected_node.arity) == count;
-        let mut items = ChunkSeq::new[u32]();
+        let mut items = take_vector[u32](inout state.vectors.ids);
         for i in 0..count {
             let mut want = NONE;
             if match_expected {
@@ -2955,7 +3066,9 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             let elem_ty = expr(inout state, inout ctx, in ast, list_at(in ast, node.a, i), want);
             items.push(elem_ty);
         }
-        return mk_ty(inout state, T_TUPLE, 0, 0, in items);
+        let checked = mk_ty(inout state, T_TUPLE, 0, 0, in items);
+        return_vector[u32](inout state.vectors.ids, sink items);
+        return checked;
     }
     if kind == EX_STRUCT {
         return struct_literal(
@@ -3072,8 +3185,8 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let mut result = NONE;
         let arm_count = list_len(in ast, node.b) >> 1;
         for i in 0..arm_count {
-            let arm_pat = list_at(in ast, node.b, wrapping_mul(i, PAIR));
-            let body = list_at(in ast, node.b, inc(wrapping_mul(i, PAIR)));
+            let arm_pat = list_at(in ast, node.b, i *% PAIR);
+            let body = list_at(in ast, node.b, inc(i *% PAIR));
             ctx.env_marks.push(ctx.env_names.len());
             pattern(inout state, inout ctx, in ast, arm_pat, scrutinee);
             let mut want = expected;
@@ -3131,7 +3244,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     }
     if kind == EX_CLOSURE {
         ctx.env_marks.push(ctx.env_names.len());
-        let mut param_tys = ChunkSeq::new[u32]();
+        let mut param_tys = take_vector[u32](inout state.vectors.ids);
         for i in 0..list_len(in ast, node.a) {
             let param = paramn(in ast, list_at(in ast, node.a, i));
             let mut param_ty = scope_ty(inout state, in ctx, in ast, param.ty);
@@ -3159,20 +3272,22 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         if ret_ty == state.unknown {
             fn_ret_ty = closure_body_ty;
         }
-        return mk_ty(inout state, T_FN, 0, fn_ret_ty, in param_tys);
+        let checked = mk_ty(inout state, T_FN, 0, fn_ret_ty, in param_tys);
+        return_vector[u32](inout state.vectors.ids, sink param_tys);
+        return checked;
     }
     if kind == EX_HANDLE {
         let handled_effect = effectn(in ast, node.a);
         let effect_name = nm(in state, handled_effect.name);
         if effect_name == state.tensor_name || effect_name == state.kv_pool_name {
-            let mut message = ChunkSeq::new[u8]();
-            message.push(APOSTROPHE);
-            state.names.write(effect_name, inout message);
+            let message_start = state.diag_text.len();
+            state.diag_text.push(APOSTROPHE);
+            state.names.write(effect_name, inout state.diag_text);
             put(
-                inout message,
+                inout state.diag_text,
                 in "' is implemented by the host; a source handler could forge or drop tensors and leases"
             );
-            push_diag(inout state, C_HANDLER, start, end, in message);
+            finish_diag(inout state, C_HANDLER, start, end, message_start);
         }
         ctx.env_marks.push(ctx.env_names.len());
         if node.b != NONE {
@@ -3214,11 +3329,11 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
     for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
         ctx.scope_names.push(u32_at(
             in ctx.sig_generic_names,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))), i)
+            widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))) +% i
         ));
         ctx.scope_kinds.push(u8_at(
             in ctx.sig_generic_kinds,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))), i)
+            widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row))) +% i
         ));
     }
     let mut param_count = list_len(in ast, func.params);
@@ -3232,14 +3347,14 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
             nm(in state, param.name),
             u32_at(
                 in ctx.sig_param_tys,
-                wrapping_add(widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row))), i)
+                widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row))) +% i
             )
         );
     }
     if func.body != NONE {
         let ret_ty = u32_at(in ctx.sig_results, widen_u64(row));
         let body_ty = expr(inout state, inout ctx, in ast, func.body, ret_ty);
-        let mut context = ChunkSeq::new[u8]();
+        let mut context = take_vector[u8](inout state.vectors.bytes);
         put(inout context, in "body of '");
         state.names.write(nm(in state, func.name), inout context);
         context.push(APOSTROPHE);
@@ -3252,6 +3367,7 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
             widen_u64(expr_at(in ast, func.body).end),
             in context
         );
+        return_vector[u8](inout state.vectors.bytes, sink context);
     }
 }
 
@@ -3260,10 +3376,7 @@ fn sig_obs_equal(in ctx: Cx, row: u32) -> bool {
         return false;
     }
     for i in 0..ctx.body_obs.len() {
-        let sig_ob = ob_get(
-            in ctx,
-            wrapping_add(widen_u64(u32_at(in ctx.sig_ob_starts, widen_u64(row))), i)
-        );
+        let sig_ob = ob_get(in ctx, widen_u64(u32_at(in ctx.sig_ob_starts, widen_u64(row))) +% i);
         let body_ob = bo_get(in ctx, i);
         if sig_ob.kind != body_ob.kind
             || sig_ob.dim != body_ob.dim
@@ -3303,19 +3416,19 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                 }
             }
             if mentions {
-                let mut message = ChunkSeq::new[u8]();
-                put(inout message, in "effect '");
-                state.names.write(nm(in state, effect_decl.name), inout message);
+                let message_start = state.diag_text.len();
+                put(inout state.diag_text, in "effect '");
+                state.names.write(nm(in state, effect_decl.name), inout state.diag_text);
                 put(
-                    inout message,
+                    inout state.diag_text,
                     in "' mentions tensor types; only top-level functions and type declarations may (this slice)"
                 );
-                push_diag(
+                finish_diag(
                     inout state,
                     C_UNSUPPORTED,
                     (widen_u64(effect_decl.start)),
                     (widen_u64(effect_decl.end)),
-                    in message
+                    message_start
                 );
             }
         } else if item.kind == ITEM_IMPL {
@@ -3372,7 +3485,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
         }
     }
     // Functions with signatures, in item order.
-    let mut fns = ChunkSeq::new[u32]();
+    let mut fns = take_vector[u32](inout state.vectors.ids);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         if item.kind == ITEM_FN
@@ -3392,16 +3505,16 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
             let row = at32(in ctx.sig_rows, (nm(in state, func.name)));
             check_body(inout state, inout ctx, in ast, fn_id, row);
             if ctx.body_obs.len() > MAX_PRECONDITIONS {
-                let mut message = ChunkSeq::new[u8]();
-                message.push(APOSTROPHE);
-                state.names.write(nm(in state, func.name), inout message);
-                put(inout message, in "' infers more than 64 dimension preconditions");
-                push_diag(
+                let message_start = state.diag_text.len();
+                state.diag_text.push(APOSTROPHE);
+                state.names.write(nm(in state, func.name), inout state.diag_text);
+                put(inout state.diag_text, in "' infers more than 64 dimension preconditions");
+                finish_diag(
                     inout state,
                     C_OBLIGATION,
                     (widen_u64(func.start)),
                     (widen_u64(func.end)),
-                    in message
+                    message_start
                 );
                 continue;
             }
@@ -3436,9 +3549,10 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
             );
         }
     }
+    return_vector[u32](inout state.vectors.ids, sink fns);
     // Keep the first of each (code, span, message).
     let n = state.diag_codes.len();
-    let mut keep = ChunkSeq::new[u8]();
+    let mut keep = take_vector[u8](inout state.vectors.bytes);
     for i in 0..n {
         let mut is_duplicate = false;
         for j in 0..i {
@@ -3474,6 +3588,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
         }
         msg_ends.push(text.len());
     }
+    return_vector[u8](inout state.vectors.bytes, sink keep);
     state.diag_codes = codes;
     state.diag_starts = diag_starts;
     state.diag_ends = diag_ends;

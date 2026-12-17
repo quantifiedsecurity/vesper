@@ -72,7 +72,7 @@ pub copy struct ResultKind {
 }
 
 fn kind_of(class: u64, bits: u64) -> ResultKind {
-    ResultKind { class: class, bits: bits }
+    ResultKind { class, bits }
 }
 
 // An integer name's width (`IntegerKind::bits`), or 0.
@@ -189,7 +189,7 @@ struct Walk {
     calls: ChunkSeq[u32],
 }
 
-fn slot(in table: ChunkSeq[u64], sym: u32) -> u64 {
+fn slot(in table: Slice[u64], sym: u32) -> u64 {
     table.try_get(widen_u64(sym)).unwrap_or(NO_SLOT)
 }
 
@@ -208,7 +208,7 @@ fn set_slot(inout table: ChunkSeq[u64], sym: u32, value: u64) {
 fn functions_by_name(in p: Program) -> ChunkSeq[u64] {
     let mut table = ChunkSeq::new[u64]();
     for f in 0..p.fn_count() {
-        set_slot(inout table, p.function(f).name, wrapping_add(f, 1));
+        set_slot(inout table, p.function(f).name, f +% 1);
     }
     table
 }
@@ -220,12 +220,12 @@ struct Cursor {
 
 fn next(in p: Program, inout c: Cursor) -> u64 {
     let x = p.op(c.at);
-    c.at = wrapping_add(c.at, 1);
+    c.at = c.at +% 1;
     x
 }
 
 fn skip(inout c: Cursor, n: u64) {
-    c.at = wrapping_add(c.at, n);
+    c.at = c.at +% n;
 }
 
 // What one function's header refuses before it is lowered: an argument of
@@ -273,12 +273,12 @@ fn values_refusal(in l: L, row: FnRow) -> Plan {
     for i in 0..np {
         skip(inout c, 2);
         let k = next(in l.program, inout c);
-        skip(inout c, wrapping_add(k, 3));
+        skip(inout c, k +% 3);
     }
     // The result and effects.
     skip(inout c, 2);
     let bounds = next(in l.program, inout c);
-    skip(inout c, wrapping_mul(bounds, 2));
+    skip(inout c, bounds *% 2);
     let captures = next(in l.program, inout c);
     skip(inout c, captures);
     // Values (value, type), then locals (name, type).
@@ -338,7 +338,7 @@ fn instruction_refusal(
         if capability != 0 || types != 0 || inout_arg {
             return refused(EFFECT_CALL, 0, 0);
         }
-        if slot(in by_name, callee) == NO_SLOT {
+        if slot(in by_name.as_slice(), callee) == NO_SLOT {
             return refused(UNRESOLVED_CALL, callee, 0);
         }
         calls.push(callee);
@@ -369,9 +369,12 @@ fn instruction_refusal(
     if op == Op::Read {
         // Root, path, pass, then the projections' paths.
         let root = narrow(p.op(inst.a));
-        let path = p.op(wrapping_add(inst.a, 1));
-        let projections = p.op(wrapping_add(inst.a, 3));
-        if path_nonempty(in p, path) || projections != 0 || slot(in by_name, root) != NO_SLOT {
+        let path = p.op(inst.a +% 1);
+        let projections = p.op(inst.a +% 3);
+        if path_nonempty(in p, path)
+            || projections != 0
+            || slot(in by_name.as_slice(), root) != NO_SLOT
+        {
             return refused(PROJECTED_READ, 0, 0);
         }
         return refused(PLANNED, 0, 0);
@@ -385,17 +388,15 @@ fn instruction_refusal(
 // `acyclic`: Kahn's walk over the blocks' successor edges.
 fn acyclic(in p: Program, row: FnRow) -> bool {
     let mut indegree = ChunkSeq::new[u64]();
+    indegree.resize(row.bc, 0);
     for b in 0..row.bc {
-        indegree.push(0);
-    }
-    for b in 0..row.bc {
-        let block = p.block(wrapping_add(row.b0, b));
-        for i in block.ta..wrapping_add(block.ta, block.tn) {
+        let block = p.block(row.b0 +% b);
+        for i in block.ta..(block.ta +% block.tn) {
             if p.tag(i) == Tag::Block {
                 let target = p.op(i);
                 match indegree.try_get(target) {
                     Option::Some(d) => {
-                        let _ = indegree.try_set(target, wrapping_add(d, 1));
+                        let _ = indegree.try_set(target, d +% 1);
                     },
                     // `native batch invalid CFG target`: a lowering never
                     // writes one.
@@ -416,12 +417,12 @@ fn acyclic(in p: Program, row: FnRow) -> bool {
             Option::Some(b) => b,
             Option::None => break,
         };
-        visited = wrapping_add(visited, 1);
-        let block = p.block(wrapping_add(row.b0, b));
-        for i in block.ta..wrapping_add(block.ta, block.tn) {
+        visited = visited +% 1;
+        let block = p.block(row.b0 +% b);
+        for i in block.ta..(block.ta +% block.tn) {
             if p.tag(i) == Tag::Block {
                 let target = p.op(i);
-                let d = wrapping_sub(indegree.try_get(target).unwrap_or(1), 1);
+                let d = indegree.try_get(target).unwrap_or(1) -% 1;
                 let _ = indegree.try_set(target, d);
                 if d == 0 {
                     todo.push(target);
@@ -453,7 +454,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
             Option::Some(n) => n,
             Option::None => break,
         };
-        if name != NO_SYMBOL && slot(in walk.slots, name) != NO_SLOT {
+        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name) != NO_SLOT {
             continue;
         }
         if walk.function.len() == MAX_FUNCTIONS {
@@ -462,19 +463,19 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         let index = if name == NO_SYMBOL {
             NO_SLOT
         } else {
-            slot(in by_name, name)
+            slot(in by_name.as_slice(), name)
         };
         if index == NO_SLOT {
             return refused(UNKNOWN_FUNCTION, name, 0);
         }
-        let row = l.program.function(wrapping_sub(index, 1));
+        let row = l.program.function(index -% 1);
         let header = header_refusal(in l, row, name == entry_sym);
         if header.refusal != PLANNED {
             return header;
         }
-        blocks = wrapping_add(blocks, row.bc);
+        blocks = blocks +% row.bc;
         for b in 0..row.bc {
-            instructions = wrapping_add(instructions, l.program.block(wrapping_add(row.b0, b)).ic);
+            instructions = instructions +% l.program.block(row.b0 +% b).ic;
         }
         if instructions > MAX_IR_INSTRUCTIONS || blocks > MAX_IR_BLOCKS {
             return refused(IR_VOLUME, 0, 0);
@@ -486,10 +487,10 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         let calls_at = walk.calls.len();
         let mut cost = row.bc;
         for b in 0..row.bc {
-            let block = l.program.block(wrapping_add(row.b0, b));
-            cost = wrapping_add(cost, block.ic);
+            let block = l.program.block(row.b0 +% b);
+            cost = cost +% block.ic;
             for i in 0..block.ic {
-                let inst = l.program.inst(wrapping_add(block.i0, i));
+                let inst = l.program.inst(block.i0 +% i);
                 let r = instruction_refusal(
                     in l.program,
                     in by_name,
@@ -509,7 +510,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         set_slot(inout walk.slots, name, walk.function.len());
         walk.own.push(cost);
         walk.calls_at.push(calls_at);
-        walk.calls_len.push(wrapping_sub(walk.calls.len(), calls_at));
+        walk.calls_len.push(walk.calls.len() -% calls_at);
     }
     expanded(in walk, entry_sym, in l)
 }
@@ -539,11 +540,9 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
             let at = walk.calls_at.try_get(f).unwrap_or(0);
             let len = walk.calls_len.try_get(f).unwrap_or(0);
             let mut ready = true;
-            for k in at..wrapping_add(at, len) {
-                let callee = wrapping_sub(
-                    slot(in walk.slots, walk.calls.try_get(k).unwrap_or(0)),
-                    1
-                );
+            for k in at..(at +% len) {
+                let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
+                    -% 1;
                 ready = ready && done.try_get(callee).unwrap_or(false);
             }
             if !ready {
@@ -551,13 +550,11 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
             }
             let mut total = walk.own.try_get(f).unwrap_or(0);
             let mut deepest: u64 = 1;
-            for k in at..wrapping_add(at, len) {
-                let callee = wrapping_sub(
-                    slot(in walk.slots, walk.calls.try_get(k).unwrap_or(0)),
-                    1
-                );
-                total = wrapping_add(total, cost.try_get(callee).unwrap_or(0));
-                let d = wrapping_add(depth.try_get(callee).unwrap_or(0), 1);
+            for k in at..(at +% len) {
+                let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
+                    -% 1;
+                total = total +% cost.try_get(callee).unwrap_or(0);
+                let d = depth.try_get(callee).unwrap_or(0) +% 1;
                 if d > deepest {
                     deepest = d;
                 }
@@ -568,14 +565,14 @@ fn expanded(in walk: Walk, entry_sym: u32, in l: L) -> Plan {
             let _ = cost.try_set(f, total);
             let _ = depth.try_set(f, deepest);
             let _ = done.try_set(f, true);
-            finished = wrapping_add(finished, 1);
+            finished = finished +% 1;
         }
         if finished == before {
             return refused(RECURSION, 0, 0);
         }
     }
-    let entry = wrapping_sub(slot(in walk.slots, entry_sym), 1);
-    let row = l.program.function(wrapping_sub(walk.function.try_get(entry).unwrap_or(1), 1));
+    let entry = slot(in walk.slots.as_slice(), entry_sym) -% 1;
+    let row = l.program.function(walk.function.try_get(entry).unwrap_or(1) -% 1);
     Plan {
         refusal: PLANNED,
         refusal_name: 0,
@@ -593,7 +590,7 @@ fn entry_result(in l: L, row: FnRow) -> ResultKind {
     for i in 0..np {
         skip(inout c, 2);
         let k = next(in l.program, inout c);
-        skip(inout c, wrapping_add(k, 3));
+        skip(inout c, k +% 3);
     }
     result_kind(in l.ctx.types, in l.ctx.names, narrow(next(in l.program, inout c)))
 }

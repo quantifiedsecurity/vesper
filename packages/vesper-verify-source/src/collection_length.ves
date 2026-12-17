@@ -1,4 +1,5 @@
 // Verify scalar record observations and intrinsic projections of sequence lengths.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
 };
@@ -104,7 +105,7 @@ fn scalar_constant(in l: L, inst: InstRow) -> Option[(bool, u64, u64)] {
         || inst.n != CONSTANT_WORDS
         || inst.has_token != 0
         || inst.fallible != 0
-        || l.program.op(wrapping_add(inst.a, CONSTANT_HIGH)) != 0
+        || l.program.op(inst.a +% CONSTANT_HIGH) != 0
     {
         return Option::None;
     }
@@ -112,7 +113,7 @@ fn scalar_constant(in l: L, inst: InstRow) -> Option[(bool, u64, u64)] {
     if ty.kind != TyKind::Named || ty.n != 0 {
         return Option::None;
     }
-    let value = l.program.op(wrapping_add(inst.a, CONSTANT_VALUE));
+    let value = l.program.op(inst.a +% CONSTANT_VALUE);
     let kind = l.program.op(inst.a);
     if kind == Lit::Bool {
         if ty.name == l.ctx.world.k.bool_ && value <= 1 {
@@ -138,11 +139,11 @@ pub fn constructed_field(
     in field: Slice[u8]
 ) -> Option[InstRow] {
     let mut found: Option[u64] = Option::None;
-    let start = wrapping_add(constructor.a, DATA_HEADER_WORDS);
-    let end = wrapping_add(constructor.a, constructor.n);
+    let start = constructor.a +% DATA_HEADER_WORDS;
+    let end = constructor.a +% constructor.n;
     let mut at = start;
     while at < end {
-        let operand = wrapping_add(at, 1);
+        let operand = at +% 1;
         if l.program.tag(at) != Tag::Name || l.program.tag(operand) != Tag::Value {
             return Option::None;
         }
@@ -152,11 +153,11 @@ pub fn constructed_field(
             }
             found = Option::Some(l.program.op(operand));
         }
-        at = wrapping_add(at, DATA_FIELD_WORDS);
+        at = at +% DATA_FIELD_WORDS;
     }
     let value = found?;
-    for offset in 0..wrapping_sub(block.ic, 1) {
-        let inst = l.program.inst(wrapping_add(block.i0, offset));
+    for offset in 0..(block.ic -% 1) {
+        let inst = l.program.inst(block.i0 +% offset);
         if widen_u64(inst.dest) == value {
             return Option::Some(inst);
         }
@@ -180,10 +181,10 @@ fn constructor_input(
     in l: L,
     inst: InstRow,
     in src: Slice[u8],
-    in parameters: ChunkSeq[FieldSpan]
+    in parameters: Slice[FieldSpan]
 ) -> Option[u32] {
-    let path = wrapping_add(inst.a, READ_PATH);
-    let mode = l.program.op(wrapping_add(inst.a, READ_MODE));
+    let path = inst.a +% READ_PATH;
+    let mode = l.program.op(inst.a +% READ_MODE);
     let ty = l.ctx.types.node(inst.ty);
     if inst.op != Op::Read
         || inst.n != READ_WORDS
@@ -192,7 +193,7 @@ fn constructor_input(
         || l.program.tag(inst.a) != Tag::Name
         || l.program.tag(path) != Tag::Path
         || l.program.path(l.program.op(path)).n > 1
-        || l.program.op(wrapping_add(inst.a, READ_PROJECTIONS)) != 0
+        || l.program.op(inst.a +% READ_PROJECTIONS) != 0
         || (mode != TyPass::In && mode != TyPass::Sink)
         || ty.kind != TyKind::Named
         || ty.n != 0
@@ -215,7 +216,7 @@ pub fn constructor_fields(
     in expected: ChunkSeq[ResultField],
     in parameters: ChunkSeq[FieldSpan],
     complete: bool,
-    inout receipts: Receipts
+    inout receipts.{program, enabled}: Receipts
 ) -> Option[ChunkSeq[bool]] {
     if has_contract(in erased) {
         return Option::None;
@@ -238,23 +239,22 @@ pub fn constructor_fields(
     {
         return Option::None;
     }
-    let last = wrapping_sub(block.ic, 1);
+    let last = block.ic -% 1;
     for offset in 0..last {
-        let inst = l.program.inst(wrapping_add(block.i0, offset));
+        let inst = l.program.inst(block.i0 +% offset);
         if scalar_constant(in l, inst) == Option::None {
-            constructor_input(in l, inst, in src, in parameters)?;
+            constructor_input(in l, inst, in src, in parameters.as_slice())?;
         }
     }
-    let constructor = l.program.inst(wrapping_add(block.i0, last));
+    let constructor = l.program.inst(block.i0 +% last);
     if constructor.op != Op::Data
         || constructor.has_token != 0
         || constructor.fallible != 0
         || constructor.n < DATA_HEADER_WORDS
-        || (wrapping_sub(constructor.n, DATA_HEADER_WORDS) & wrapping_sub(DATA_FIELD_WORDS, 1)) != 0
+        || ((constructor.n -% DATA_HEADER_WORDS) & (DATA_FIELD_WORDS -% 1)) != 0
         || l.program.op(block.ta) != widen_u64(constructor.dest)
         || (complete
-            && constructor.n
-                != wrapping_add(DATA_HEADER_WORDS, wrapping_mul(expected.len(), DATA_FIELD_WORDS)))
+            && constructor.n != (DATA_HEADER_WORDS +% (expected.len() *% DATA_FIELD_WORDS)))
     {
         return Option::None;
     }
@@ -267,7 +267,7 @@ pub fn constructor_fields(
             in src[post.field.start..post.field.end]
         )?;
         if let Option::Some(parameter) = post.parameter {
-            let root = constructor_input(in l, inst, in src, in parameters)?;
+            let root = constructor_input(in l, inst, in src, in parameters.as_slice())?;
             let ty = l.ctx.types.node(inst.ty);
             if ty.name != l.ctx.world.k.bool_
                 && self::word_contract::signed_type_width(in l.ctx.names, ty.name)
@@ -275,7 +275,7 @@ pub fn constructor_fields(
             {
                 return Option::None;
             }
-            let path = l.program.op(wrapping_add(inst.a, READ_PATH));
+            let path = l.program.op(inst.a +% READ_PATH);
             let same_path = matches_member(in l, path, post.member, in src);
             agrees.push(
                 same_path && l.ctx.names.spells(root, in src[parameter.start..parameter.end])
@@ -315,13 +315,13 @@ fn scalar_path(
             return Option::None;
         }
         if is_len && take_word(inout p, in src, in "(") {
-            if fields.len() == 0 || !take_word(inout p, in src, in ")") {
+            if fields.is_empty() || !take_word(inout p, in src, in ")") {
                 return Option::None;
             }
             length = true;
             break;
         }
-        let bare_start = wrapping_add(field_start, RAW_IDENTIFIER_PREFIX.len());
+        let bare_start = field_start +% RAW_IDENTIFIER_PREFIX.len();
         let name_start = if bare_start < p.last_end
             && src[field_start..bare_start].eq(in RAW_IDENTIFIER_PREFIX.as_bytes())
         {
@@ -331,17 +331,13 @@ fn scalar_path(
         };
         fields.push(FieldSpan { start: name_start, end: p.last_end });
     }
-    if fields.len() == 0 {
+    if fields.is_empty() {
         return Option::None;
     }
     Option::Some((fields, length))
 }
 
-fn same_path(
-    in src: Slice[u8],
-    in left: ChunkSeq[FieldSpan],
-    in right: ChunkSeq[FieldSpan]
-) -> bool {
+fn same_path(in src: Slice[u8], in left: Slice[FieldSpan], in right: Slice[FieldSpan]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -358,7 +354,7 @@ fn same_path(
     true
 }
 
-fn declared(record: u32, in records: ChunkSeq[u32]) -> bool {
+fn declared(record: u32, in records: Slice[u32]) -> bool {
     for known in records {
         if record == known {
             return true;
@@ -370,7 +366,7 @@ fn declared(record: u32, in records: ChunkSeq[u32]) -> bool {
 fn inhabited_type(inout p: Parser, in src: Slice[u8], in records: ChunkSeq[u32]) -> bool {
     if kind(in p) == k_upper() {
         if let Option::Some(record) = symbol(inout p, k_upper()) {
-            return declared(record, in records);
+            return declared(record, in records.as_slice());
         }
         return false;
     }
@@ -450,17 +446,17 @@ fn receiver_layout(
     selected: Option[(FieldSpan, u32)],
     distinguish: Option[u32]
 ) -> bool {
-    let mut records = ChunkSeq::new[u32]();
+    let mut records = take_vector[u32](inout p.work.ids);
     let mut found = selected == Option::None;
     let mut distinct = distinguish == Option::None;
     while kind(in p) != k_eof() {
         let public = take_word(inout p, in src, in "pub");
         if allow_constant && spells(in p, in src, in "const") {
-            return found && distinct && declared(receiver, in records);
+            return found && distinct && declared(receiver, in records.as_slice());
         }
         let copy_mode = take_word(inout p, in src, in "copy");
         if allow_enum_tail && spells(in p, in src, in "enum") {
-            return found && distinct && declared(receiver, in records);
+            return found && distinct && declared(receiver, in records.as_slice());
         }
         if !take_word(inout p, in src, in "struct") {
             return false;
@@ -469,7 +465,7 @@ fn receiver_layout(
             Option::Some(record) => record,
             Option::None => return false,
         };
-        if declared(record, in records) || !take_word(inout p, in src, in "{") {
+        if declared(record, in records.as_slice()) || !take_word(inout p, in src, in "{") {
             return false;
         }
         if distinguish == Option::Some(record) && !copy_mode {
@@ -518,7 +514,9 @@ fn receiver_layout(
         }
         records.push(record);
     }
-    found && distinct && declared(receiver, in records)
+    let records_result = found && distinct && declared(receiver, in records.as_slice());
+    return_vector[u32](inout p.work.ids, sink records);
+    records_result
 }
 
 fn scalar_definition(in l: L, value: u64, stop: u64) -> bool {
@@ -540,8 +538,8 @@ fn scalar_comparison_ir(in l: L, expected: u64) -> bool {
     for i in 0..l.program.insts.len() {
         let inst = l.program.inst(i);
         if inst.op == Op::Binary {
-            let left = wrapping_add(inst.a, LEFT_VALUE);
-            let right = wrapping_add(inst.a, RIGHT_VALUE);
+            let left = inst.a +% LEFT_VALUE;
+            let right = inst.a +% RIGHT_VALUE;
             if inst.n != BINARY_WORDS
                 || l.program.tag(left) != Tag::Value
                 || l.program.tag(right) != Tag::Value
@@ -550,13 +548,17 @@ fn scalar_comparison_ir(in l: L, expected: u64) -> bool {
             {
                 return false;
             }
-            compared = wrapping_add(compared, 1);
+            compared = compared +% 1;
         }
     }
     compared == expected
 }
 
-fn lowered(in text: Slice[u8], reads_length: Option[bool], inout receipts: Receipts) -> bool {
+fn lowered(
+    in text: Slice[u8],
+    reads_length: Option[bool],
+    inout receipts.{enabled, program}: Receipts
+) -> bool {
     lower_checked(in text, reads_length, 1, 0, inout receipts)
 }
 
@@ -565,7 +567,7 @@ fn lower_checked(
     reads_length: Option[bool],
     functions: u64,
     comparisons: u64,
-    inout receipts: Receipts
+    inout receipts.{program, enabled}: Receipts
 ) -> bool {
     if has_contract(in text) {
         return false;
@@ -714,10 +716,35 @@ fn fallback_value(
     Option::Some(value)
 }
 
-fn indexed_start(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u32] {
+// A guarded singleton either returns its selected value or writes it into
+// a fresh local initially holding the fallback. Keep the local's identity
+// through the entire proof so shadowed and redirected writes decline.
+fn indexed_start(
+    inout p: Parser,
+    in src: Slice[u8],
+    index: u32,
+    wide: bool
+) -> Option[(u32, Option[(u32, Fallback)])] {
     if !words(inout p, in src, in "{ let") {
         return Option::None;
     }
+    let init = if take_word(inout p, in src, in "mut") {
+        let local = symbol(inout p, k_lower())?;
+        if local == index
+            || !take_word(inout p, in src, in ":")
+            || result_width(inout p, in src) != Option::Some(wide)
+            || !take_word(inout p, in src, in "=")
+        {
+            return Option::None;
+        }
+        let fallback = fallback_body(inout p, in src)?;
+        if !words(inout p, in src, in "; let") {
+            return Option::None;
+        }
+        Option::Some((local, fallback))
+    } else {
+        Option::None
+    };
     let at = symbol(inout p, k_lower())?;
     if !take_word(inout p, in src, in "=")
         || !widened_index(inout p, in src, index)
@@ -725,7 +752,34 @@ fn indexed_start(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u32] 
     {
         return Option::None;
     }
-    Option::Some(at)
+    Option::Some((at, init))
+}
+
+fn assignment(inout p: Parser, in src: Slice[u8], target: Option[u32]) -> bool {
+    if target == Option::None {
+        take_word(inout p, in src, in "return")
+    } else {
+        symbol(inout p, k_lower()) == target && take_word(inout p, in src, in "=")
+    }
+}
+
+fn indexed_end(
+    inout p: Parser,
+    in src: Slice[u8],
+    init: Option[(u32, Fallback)]
+) -> Option[Fallback] {
+    let fallback = if let Option::Some((target, value)) = init {
+        if symbol(inout p, k_lower()) != Option::Some(target) {
+            return Option::None;
+        }
+        value
+    } else {
+        fallback_body(inout p, in src)?
+    };
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(fallback)
 }
 
 // Read the first element of a guarded singleton view of the specified table.
@@ -734,9 +788,11 @@ pub fn singleton_loop(
     in src: Slice[u8],
     in receiver: Slice[u8],
     at: u32,
-    in table: Slice[u8]
+    in table: Slice[u8],
+    target: Option[u32]
 ) -> Option[u32] {
-    if !take_word(inout p, in src, in "if")
+    if target == Option::Some(at)
+        || !take_word(inout p, in src, in "if")
         || symbol(inout p, k_lower()) != Option::Some(at)
         || !take_word(inout p, in src, in "<")
         || !same_member(inout p, in src, in receiver, in table)
@@ -757,9 +813,9 @@ pub fn singleton_loop(
         || symbol(inout p, k_lower()) != Option::Some(view)
         || !take_word(inout p, in src, in "[")
         || symbol(inout p, k_lower()) != Option::Some(at)
-        || !words(inout p, in src, in ".. wrapping_add (")
-        || symbol(inout p, k_lower()) != Option::Some(at)
-        || !words(inout p, in src, in ", 1 ) ] {")
+        || !self::generic_slice_read::singleton_end(inout p, in src, at)
+        || target == Option::Some(view)
+        || target == Option::Some(row)
     {
         return Option::None;
     }
@@ -775,17 +831,23 @@ fn indexed_body(
     index: u32,
     in table: Slice[u8],
     in field: Slice[u8],
-    widened: bool
+    widened: bool,
+    wide: bool
 ) -> Option[Fallback] {
-    let at = indexed_start(inout p, in src, index)?;
-    let row = singleton_loop(inout p, in src, in receiver, at, in table)?;
-    if !take_word(inout p, in src, in "return")
+    let (at, init) = indexed_start(inout p, in src, index, wide)?;
+    let target = if let Option::Some((local, _)) = init {
+        Option::Some(local)
+    } else {
+        Option::None
+    };
+    let row = singleton_loop(inout p, in src, in receiver, at, in table, target)?;
+    if !assignment(inout p, in src, target)
         || (widened && !words(inout p, in src, in "widen_u64 ("))
         || symbol(inout p, k_lower()) != Option::Some(row)
     {
         return Option::None;
     }
-    if field.len() != 0 {
+    if !field.is_empty() {
         if !take_word(inout p, in src, in ".")
             || !declaration_field(inout p, in src, in field, widened)
         {
@@ -797,11 +859,7 @@ fn indexed_body(
     if !words(inout p, in src, in "; } }") {
         return Option::None;
     }
-    let fallback = fallback_body(inout p, in src)?;
-    if !take_word(inout p, in src, in "}") {
-        return Option::None;
-    }
-    Option::Some(fallback)
+    indexed_end(inout p, in src, init)
 }
 
 // Parse the widened field of the instruction row named in a contract.
@@ -845,11 +903,18 @@ fn chained_body(
     in base_field: Slice[u8],
     in values: Slice[u8],
     in field: Slice[u8],
-    widened: bool
+    widened: bool,
+    wide: bool
 ) -> Option[Fallback] {
-    let at = indexed_start(inout p, in src, index)?;
-    let row = singleton_loop(inout p, in src, in receiver, at, in rows)?;
+    let (at, init) = indexed_start(inout p, in src, index, wide)?;
+    let target = if let Option::Some((local, _)) = init {
+        Option::Some(local)
+    } else {
+        Option::None
+    };
+    let row = singleton_loop(inout p, in src, in receiver, at, in rows, target)?;
     if at == key
+        || target == Option::Some(key)
         || row == key
         || receiver_name == Option::Some(row)
         || !take_word(inout p, in src, in "if")
@@ -863,38 +928,39 @@ fn chained_body(
         return Option::None;
     }
     let offset = symbol(inout p, k_lower())?;
-    if !words(inout p, in src, in "= wrapping_add ( widen_u64 (")
+    if !take_word(inout p, in src, in "=") {
+        return Option::None;
+    }
+    let prefix = take_word(inout p, in src, in "wrapping_add");
+    if (prefix && !take_word(inout p, in src, in "("))
+        || !words(inout p, in src, in "widen_u64 (")
         || symbol(inout p, k_lower()) != Option::Some(row)
         || !take_word(inout p, in src, in ".")
         || !declaration_field(inout p, in src, in base_field, true)
-        || !take_word(inout p, in src, in ",")
+        || !take_word(inout p, in src, in if prefix { "," } else { "+%" })
         || symbol(inout p, k_lower()) != Option::Some(key)
-        || !words(inout p, in src, in ") ;")
+        || (prefix && !take_word(inout p, in src, in ")"))
+        || !take_word(inout p, in src, in ";")
     {
         return Option::None;
     }
-    let selected = singleton_loop(inout p, in src, in receiver, offset, in values)?;
-    if !take_word(inout p, in src, in "return")
+    let selected = singleton_loop(inout p, in src, in receiver, offset, in values, target)?;
+    if !assignment(inout p, in src, target)
         || (widened && !words(inout p, in src, in "widen_u64 ("))
         || symbol(inout p, k_lower()) != Option::Some(selected)
     {
         return Option::None;
     }
-    if field.len() != 0 {
-        if !take_word(inout p, in src, in ".")
-            || !declaration_field(inout p, in src, in field, widened)
-        {
-            return Option::None;
-        }
+    if (!field.is_empty())
+        && (!take_word(inout p, in src, in ".")
+            || !declaration_field(inout p, in src, in field, widened))
+    {
+        return Option::None;
     }
     if !words(inout p, in src, in "; } } } } }") {
         return Option::None;
     }
-    let fallback = fallback_body(inout p, in src)?;
-    if !take_word(inout p, in src, in "}") {
-        return Option::None;
-    }
-    Option::Some(fallback)
+    indexed_end(inout p, in src, init)
 }
 
 fn chained_contract(
@@ -988,7 +1054,8 @@ fn chained_contract(
         in base_field,
         in values,
         in src[field_start..field_end],
-        widened
+        widened,
+        wide
     )?;
     let actual = fallback_value(inout p, in src, receiver_type, wide, fallback)?;
     Option::Some((start, end, expected == actual, CHAINED_GOALS))
@@ -1002,8 +1069,18 @@ fn lookup_test(inout p: Parser, in src: Slice[u8], index: u32) -> Option[(bool, 
     if indexed && (!widened_index(inout p, in src, index) || !take_word(inout p, in src, in ">=")) {
         return Option::None;
     }
-    let (lo, hi) = projection(inout p, in src, in "self".as_bytes())?;
-    if !indexed && !words(inout p, in src, in "== 0") {
+    let (lo, hi) = member(inout p, in src, in "self".as_bytes())?;
+    if !take_word(inout p, in src, in ".") {
+        return Option::None;
+    }
+    let test = if indexed {
+        "len ( )"
+    } else if spells(in p, in src, in "is_empty") {
+        "is_empty ( )"
+    } else {
+        "len ( ) == 0"
+    };
+    if !words(inout p, in src, in test) {
         return Option::None;
     }
     Option::Some((indexed, lo, hi))
@@ -1072,9 +1149,9 @@ fn guarded_lookup(
             return Option::None;
         }
         if take_word(inout p, in src, in "{") {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if take_word(inout p, in src, in "}") {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else {
             advance(inout p);
         }
@@ -1196,7 +1273,16 @@ fn indexed_contract(
         return Option::None;
     }
     let end = p.last_end;
-    let fallback = indexed_body(inout p, in src, in receiver, index, in table, in field, widened)?;
+    let fallback = indexed_body(
+        inout p,
+        in src,
+        in receiver,
+        index,
+        in table,
+        in field,
+        widened,
+        wide
+    )?;
     let actual = fallback_value(inout p, in src, receiver_type, wide, fallback)?;
     Option::Some((start, end, expected == actual, INDEXED_GOALS, 1))
 }
@@ -1239,9 +1325,9 @@ fn field_comparison(
         return Option::None;
     }
     if forward {
-        Option::Some(FieldComparison { first: left, second: right, equal: equal })
+        Option::Some(FieldComparison { first: left, second: right, equal })
     } else {
-        Option::Some(FieldComparison { first: right, second: left, equal: equal })
+        Option::Some(FieldComparison { first: right, second: left, equal })
     }
 }
 
@@ -1278,7 +1364,7 @@ fn selector_comparison(
     let expected_eof: Option[u64] = if take_word(inout p, in src, in "||") {
         let (again, reads_length) = scalar_path(inout p, in src, in receiver)?;
         if reads_length
-            || !same_path(in src, in fields, in again)
+            || !same_path(in src, in fields.as_slice(), in again.as_slice())
             || !take_word(inout p, in src, in "==")
         {
             return Option::None;
@@ -1365,7 +1451,7 @@ fn selector_comparison(
     let parameter = src[parameter_start..parameter_end];
     let (actual, actual_length) = scalar_path(inout p, in src, in parameter)?;
     if actual_length
-        || !same_path(in src, in fields, in actual)
+        || !same_path(in src, in fields.as_slice(), in actual.as_slice())
         || !take_word(inout p, in src, in "}")
     {
         return Option::None;
@@ -1441,7 +1527,7 @@ fn comparison_report(
         REFUTED
     };
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());
@@ -1499,8 +1585,8 @@ fn record_comparison(
     }
     let actual = field_comparison(inout p, in src, in first, in second)?;
     if !take_word(inout p, in src, in "}")
-        || !same_path(in src, in expected.first, in actual.first)
-        || !same_path(in src, in expected.second, in actual.second)
+        || !same_path(in src, in expected.first.as_slice(), in actual.first.as_slice())
+        || !same_path(in src, in expected.second.as_slice(), in actual.second.as_slice())
         || !inhabited_receiver(inout p, in src, first_type, false, false)
     {
         return Option::None;
@@ -1530,10 +1616,10 @@ fn record_comparison(
 fn rebuilt_fields(
     in erased: Slice[u8],
     in src: Slice[u8],
-    in expected: ChunkSeq[ResultField],
+    in expected: Slice[ResultField],
     in parameters: ChunkSeq[FieldSpan],
     in selected: Slice[u8],
-    inout receipts: Receipts
+    inout receipts.{program, enabled}: Receipts
 ) -> Option[ChunkSeq[bool]] {
     if parameters.len() != 1 || has_contract(in erased) {
         return Option::None;
@@ -1547,17 +1633,17 @@ fn rebuilt_fields(
         if !l.ctx.names.spells(f.name, in selected) {
             continue;
         }
-        let first = wrapping_add(f.ha, 1);
+        let first = f.ha +% 1;
         let root = l.program.op(first);
         if l.program.op(f.ha) != 1
             || !l.program.trailer_plain(f)
-            || l.program.op(wrapping_add(first, self::PARAM_PASS_OFFSET)) != TyPass::In
-            || l.program.op(wrapping_add(first, self::PARAM_PROJECTIONS_OFFSET)) != 0
+            || l.program.op(first +% self::PARAM_PASS_OFFSET) != TyPass::In
+            || l.program.op(first +% self::PARAM_PROJECTIONS_OFFSET) != 0
         {
             return Option::None;
         }
         for j in 0..f.bc {
-            let b = l.program.block(wrapping_add(f.b0, j));
+            let b = l.program.block(f.b0 +% j);
             if b.term == Term::Return {
                 if let Option::Some(_) = exit {
                     return Option::None;
@@ -1565,7 +1651,7 @@ fn rebuilt_fields(
                 exit = Option::Some(b);
             }
             for k in 0..b.ic {
-                let inst = l.program.inst(wrapping_add(b.i0, k));
+                let inst = l.program.inst(b.i0 +% k);
                 let op = inst.op;
                 if op == Op::Write {
                     let place = wrapping_u32(l.program.op(inst.a));
@@ -1577,7 +1663,7 @@ fn rebuilt_fields(
                         return Option::None;
                     }
                 } else if op == Op::Read {
-                    let pass = l.program.op(wrapping_add(inst.a, READ_MODE));
+                    let pass = l.program.op(inst.a +% READ_MODE);
                     if l.program.op(inst.a) == root && pass != TyPass::In && pass != TyPass::Sink {
                         return Option::None;
                     }
@@ -1599,7 +1685,7 @@ fn rebuilt_fields(
     if block.ic == 0 || block.tn != 1 || l.program.tag(block.ta) != Tag::Value {
         return Option::None;
     }
-    let last = wrapping_sub(wrapping_add(block.i0, block.ic), 1);
+    let last = (block.i0 +% block.ic) -% 1;
     let data = l.program.inst(last);
     if data.op != Op::Data
         || data.has_token != 0
@@ -1616,14 +1702,14 @@ fn rebuilt_fields(
             return Option::None;
         }
         let inst = constructed_field(in l, block, data, in src[post.field.start..post.field.end])?;
-        let root = constructor_input(in l, inst, in src, in parameters)?;
+        let root = constructor_input(in l, inst, in src, in parameters.as_slice())?;
         let ty = l.ctx.types.node(inst.ty);
         if ty.name != l.ctx.world.k.bool_
             && self::word_contract::type_width(in l.ctx.names, ty.name) == 0
         {
             return Option::None;
         }
-        let path = l.program.op(wrapping_add(inst.a, READ_PATH));
+        let path = l.program.op(inst.a +% READ_PATH);
         agrees.push(
             matches_member(in l, path, post.member, in src)
                 && l.ctx.names.spells(root, in src[parameter.start..parameter.end])
@@ -1697,16 +1783,16 @@ fn record_result(
             (false, unsigned_literal(inout p, in src)?)
         };
         expected.push(ResultField {
-            field: field,
-            start: start,
+            field,
+            start,
             end: p.last_end,
-            value: value,
-            boolean: boolean,
-            parameter: parameter,
-            member: member
+            value,
+            boolean,
+            parameter,
+            member
         });
     }
-    if expected.len() == 0 || !spells(in p, in src, in "{") {
+    if expected.is_empty() || !spells(in p, in src, in "{") {
         return Option::None;
     }
     let mut erased = ChunkSeq::new[u8]();
@@ -1716,7 +1802,7 @@ fn record_result(
         rebuilt_fields(
             in erased.as_slice(),
             in src,
-            in expected,
+            in expected.as_slice(),
             in parameters,
             in src[fn_name.start..fn_name.end],
             inout receipts
@@ -1746,7 +1832,7 @@ fn record_result(
         };
         if status != VERIFIED {
             let post = expected.try_get(i)?;
-            return Option::Some(Report { status: status, start: post.start, end: post.end });
+            return Option::Some(Report { status, start: post.start, end: post.end });
         }
     }
     if emit {
@@ -1823,28 +1909,25 @@ fn cursor_step(
             return Option::None;
         }
         // Before copy propagation a final read returns the saved word.
-        let mut end = wrapping_add(block.i0, block.ic);
-        let last = l.program.inst(wrapping_sub(end, 1));
+        let mut end = block.i0 +% block.ic;
+        let last = l.program.inst(end -% 1);
         if last.op == Op::Read {
             if block.ic == STEP_SUFFIX || l.program.op(block.ta) != widen_u64(last.dest) {
                 return Option::None;
             }
-            end = wrapping_sub(end, 1);
+            end = end -% 1;
         }
-        let base = wrapping_sub(end, STEP_SUFFIX);
+        let base = end -% STEP_SUFFIX;
         for j in block.i0..base {
             let inst = l.program.inst(j);
             if inst.op == Op::Read {
-                let mode = l.program.op(wrapping_add(inst.a, READ_MODE));
+                let mode = l.program.op(inst.a +% READ_MODE);
                 if mode != TyPass::In && mode != TyPass::Sink {
                     return Option::None;
                 }
             } else if inst.op == Op::Seq || inst.op == Op::Call {
-                for k in 0..l.program.op(wrapping_add(inst.a, 1)) {
-                    let at = wrapping_add(
-                        wrapping_add(inst.a, CALL_HEADER),
-                        wrapping_mul(k, CALL_ARG)
-                    );
+                for k in 0..l.program.op(inst.a +% 1) {
+                    let at = (inst.a +% CALL_HEADER) +% (k *% CALL_ARG);
                     let mode = l.program.op(at);
                     if mode != TyPass::In && mode != TyPass::Sink {
                         return Option::None;
@@ -1855,13 +1938,13 @@ fn cursor_step(
             }
         }
         let read = l.program.inst(base);
-        let step = l.program.inst(wrapping_add(base, 1));
-        let plus = l.program.inst(wrapping_add(base, STEP_ADD));
-        let write = l.program.inst(wrapping_add(base, STEP_WRITE));
+        let step = l.program.inst(base +% 1);
+        let plus = l.program.inst(base +% STEP_ADD);
+        let write = l.program.inst(base +% STEP_WRITE);
         let tag = l.program.op(step.a);
-        let value = l.program.op(wrapping_add(step.a, CONSTANT_VALUE));
+        let value = l.program.op(step.a +% CONSTANT_VALUE);
         let ty = l.ctx.types.node(plus.ty);
-        let path = l.program.op(wrapping_add(read.a, READ_PATH));
+        let path = l.program.op(read.a +% READ_PATH);
         let mut target = ChunkSeq::new[u8]();
         target.extend(in "self.".as_bytes());
         target.extend(in field);
@@ -1871,28 +1954,26 @@ fn cursor_step(
             || step.op != Op::Const
             || step.n != CONSTANT_WORDS
             || (tag != Lit::Int && tag != Lit::WideInt)
-            || l.program.op(wrapping_add(step.a, CONSTANT_HIGH)) != 0
+            || l.program.op(step.a +% CONSTANT_HIGH) != 0
             || read.op != Op::Read
             || read.n != READ_WORDS
             || !l.ctx.names.spells(wrapping_u32(l.program.op(read.a)), in "self".as_bytes())
             || l.program.path(path).n != 1
             || !l.ctx.names.spells(l.program.path_name(path, 0), in field)
-            || l.program.op(wrapping_add(read.a, READ_PROJECTIONS)) != 0
+            || l.program.op(read.a +% READ_PROJECTIONS) != 0
             || plus.op != Op::Binary
             || plus.n != BINARY_WORDS
             || !l.ctx.names.spells(
                 wrapping_u32(l.program.op(plus.a)),
                 in self::word_contract::WRAPPING_ADD.as_bytes()
             )
-            || l.program.op(wrapping_add(plus.a, LEFT_VALUE)) != widen_u64(read.dest)
-            || l.program.op(wrapping_add(plus.a, RIGHT_VALUE)) != widen_u64(step.dest)
+            || l.program.op(plus.a +% LEFT_VALUE) != widen_u64(read.dest)
+            || l.program.op(plus.a +% RIGHT_VALUE) != widen_u64(step.dest)
             || write.op != Op::Write
             || write.n != ASSIGNMENT_WORDS
             || !l.ctx.names.spells(wrapping_u32(l.program.op(write.a)), in target.as_slice())
-            || !l.ctx
-                .names
-                .spells(wrapping_u32(l.program.op(wrapping_add(write.a, 1))), in "=".as_bytes())
-            || l.program.op(wrapping_add(write.a, ASSIGNED_VALUE)) != widen_u64(plus.dest)
+            || !l.ctx.names.spells(wrapping_u32(l.program.op(write.a +% 1)), in "=".as_bytes())
+            || l.program.op(write.a +% ASSIGNED_VALUE) != widen_u64(plus.dest)
         {
             return Option::None;
         }
@@ -1992,7 +2073,7 @@ pub fn check(
             if raw_identifier(in src[start..end]) || !words(inout p, in src, in ": i64") {
                 return Option::None;
             }
-            parameters.push(FieldSpan { start: start, end: end });
+            parameters.push(FieldSpan { start, end });
         }
         if !take_word(inout p, in src, in ")") {
             return Option::None;
@@ -2030,7 +2111,7 @@ pub fn check(
             {
                 break;
             }
-            parameters.push(FieldSpan { start: start, end: end });
+            parameters.push(FieldSpan { start, end });
         }
         let arrow = p.pos;
         if words(inout p, in src, in ") ->") && kind(in p) == k_upper() {
@@ -2118,7 +2199,7 @@ pub fn check(
             };
         }
         if status != VERIFIED {
-            return Option::Some(Report { status: status, start: start, end: end });
+            return Option::Some(Report { status, start, end });
         }
         if emit {
             output.extend(in erased.as_slice());
@@ -2154,7 +2235,7 @@ pub fn check(
         if actual_length != length || (length && actual.len() != 1) {
             return Option::None;
         }
-        same_path(in src, in fields, in actual)
+        same_path(in src, in fields.as_slice(), in actual.as_slice())
     };
     let body_end = p.last_end;
     if !take_word(inout p, in src, in "}")
@@ -2196,7 +2277,7 @@ pub fn check(
         REFUTED
     };
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());

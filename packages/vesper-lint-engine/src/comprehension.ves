@@ -13,7 +13,7 @@ use @vesper/front::kinds::{k_block_comment, k_comment, k_eof};
 use @vesper/front::lex::{lex_sugar_raw_with_limits, max_diagnostics, max_tokens, trivia_kind};
 use @vesper/sugar::reverse::{ReverseSugarMatch};
 use @vesper-std/arena::{idx_from_raw};
-use self::idioms::{IdiomFinding, push_children};
+use self::idioms::{IdiomFinding, expression_walk};
 use self::perf_lints::{loop_element_read, pure_projection, wrapping_operands};
 use self::preflight::{MAX_SOURCE_BYTES};
 
@@ -95,7 +95,7 @@ fn numeric_projection(in a: Ast, e: ExprNode, element: u32, depth: u64) -> bool 
     {
         return false;
     }
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     numeric_projection(in a, expr_at(in a, e.b), element, child)
         && numeric_projection(in a, expr_at(in a, e.c), element, child)
 }
@@ -116,7 +116,7 @@ fn count_predicate(in a: Ast, e: ExprNode, element: u32, depth: u64) -> bool {
     let left = expr_at(in a, e.b);
     let right = expr_at(in a, e.c);
     let op = lint_name_bytes(in a, e.a);
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     if op.as_slice().eq(in "&&".as_bytes()) || op.as_slice().eq(in "||".as_bytes()) {
         return count_predicate(in a, left, element, child)
             && count_predicate(in a, right, element, child);
@@ -360,26 +360,16 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[Accumulator] {
     })
 }
 
-fn accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[Accumulator] {
+fn accumulators(in a: Ast, in sorted: Slice[u32]) -> ChunkSeq[Accumulator] {
     let mut findings = ChunkSeq::new[Accumulator]();
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(a.exprs.len(), false);
-    let mut stack = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in a, true);
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in a, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() {
             continue;
         }
-        stack.push(f.body);
-        loop {
-            let id = match stack.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            if visited.try_get(widen_u64(id)).unwrap_or(true) {
-                continue;
-            }
-            let _ = visited.try_set(widen_u64(id), true);
+        walk.start(f.body);
+        while let Option::Some(id) = walk.next(in a) {
             let block = expr_at(in a, id);
             if block.start < block.end {
                 match accumulator(in a, block, fi) {
@@ -387,7 +377,6 @@ fn accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[Accumulator] {
                     Option::None => {},
                 }
             }
-            push_children(in a, block, inout stack);
         }
     }
     findings
@@ -399,7 +388,7 @@ pub fn comprehension_findings(
     in sorted: ChunkSeq[u32]
 ) -> ChunkSeq[IdiomFinding] {
     let mut findings = ChunkSeq::new[IdiomFinding]();
-    for item in accumulators(in a, in sorted) {
+    for item in accumulators(in a, in sorted.as_slice()) {
         // The iterable forms require package replay to prove resolved operations.
         if item.variant == VARIANT_COLLECT
             || item.variant == VARIANT_WRAPPING_SUM
@@ -436,7 +425,7 @@ fn fold_cost(in bytes: Slice[u8]) -> u64 {
         max_tokens(),
         max_diagnostics()
     );
-    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+    if tokens.rejected || tokens.limited || !d.code.is_empty() {
         return 0;
     }
     let mut count: u64 = 0;
@@ -445,7 +434,7 @@ fn fold_cost(in bytes: Slice[u8]) -> u64 {
             return 0;
         }
         if k != k_eof() && !trivia_kind(k) {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     count
@@ -455,8 +444,8 @@ fn has_marker(in bytes: Slice[u8], in marker: Slice[u8]) -> bool {
     if marker.len() > bytes.len() {
         return false;
     }
-    for start in 0..=wrapping_sub(bytes.len(), marker.len()) {
-        if bytes[start..wrapping_add(start, marker.len())].eq(in marker) {
+    for start in 0..=(bytes.len() -% marker.len()) {
+        if bytes[start..(start +% marker.len())].eq(in marker) {
             return true;
         }
     }
@@ -481,11 +470,11 @@ pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatc
             max_tokens(),
             false
         );
-        if lowered.p.d.code.len() != 0 {
+        if !lowered.p.d.code.is_empty() {
             return matches;
         }
         let sorted = lint_sorted_functions(in lowered.ast);
-        for item in accumulators(in lowered.ast, in sorted) {
+        for item in accumulators(in lowered.ast, in sorted.as_slice()) {
             let name = match item.variant {
                 VARIANT_SUM | VARIANT_WRAPPING_SUM => "sum",
                 VARIANT_COUNT => "count",

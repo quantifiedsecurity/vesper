@@ -9,6 +9,7 @@ _SOURCE = _FIXTURE + "/caller/src/lib.ves"
 _TIMEOUT = 120
 _PERMISSION_ERROR = "cannot preserve source permissions on this host"
 _LARGE_COMMENT_LINES = 9000
+_BLOCK_STATEMENTS_OVER_TOKEN_LIMIT = 5000
 _LONG_CALL_CHAIN = 10
 _PROJECTION = "pub copy struct Pair { pub a: u64, pub b: u64 }\npub fn update(inout p: Pair) { p.a = 1; }\n"
 _OUTPUT_LIMIT = 64 * 1024
@@ -17,7 +18,7 @@ _READ_WRITE = 0o644
 _WASI_TARGET = "wasm32-wasip2"
 _LINUX_TARGET = "x86_64-unknown-linux-gnu"
 _STD_CORE = "/packages/vesper-std/core"
-_STD_SOURCE = "fn value(ok: bool) -> u64 eff [Fail[u64]] {\n    if ok {\n        1\n    } else {\n        let failure = 9;\n        Fail::raise(failure)\n    }\n}\n"
+_STD_SOURCE = "fn value(ok: bool) -> u64 eff [Fail[u64]] {\n    if !(ok) {\n        Fail::raise({ 9 })\n    } else {\n        1\n    }\n}\n"
 _CALLERS = _PROJECTION.replace("pub fn", "fn") + "fn relay(inout p: Pair) { update(inout p); }\npub fn api(inout p: Pair) { relay(inout p); }\n"
 _CROSS_CALLERS = "use self::updates::{Pair, update};\nfn relay(inout p: Pair) { update(inout p); }\npub fn api(inout p: Pair) { relay(inout p); }\n"
 _PINNED_CALLER = "use self::updates::{Pair, update as change};\nfn relay(inout p: Pair) { let f: fn(inout Pair) -> Unit = change; f(inout p); }\n"
@@ -163,9 +164,12 @@ def _check_targets(ctx, root, work, wasmtime, cli):
         files = decode_object(utf8(result.stdout))["files"]
         if len(files) != 1 or not files[0]["path"].endswith(profile + "/lib.ves"):
             fail("Unexpected source selection for " + target)
-        fixes = [item for item in files[0]["report"]["diagnostics"] if item["code"] == code and item["fixable"]]
-        if len(fixes) != 1:
-            fail("Missing target-specific fix for " + target + ": " + utf8(result.stdout))
+        proposals = [item for item in files[0]["report"]["diagnostics"] if item["code"] == code]
+        if len(proposals) != 1 or proposals[0]["fixable"]:
+            fail("Expected one target-specific advisory for " + target)
+        replay = _run(ctx, root, work, wasmtime, cli, ["lint", "profiles", "--target", target, "--json", "--fix"])
+        if replay.code == 0 or decode_object(utf8(replay.stdout))["error"] != _PERMISSION_ERROR:
+            fail("Target-specific fix did not reach publication for " + target)
     denied = _run(ctx, root, work, wasmtime, cli, ["lint", "profiles", "--target", "unknown-target", "--json"])
     if denied.code == 0 or decode_object(utf8(denied.stdout))["status"] != "invalid":
         fail("Lint accepted an unsupported target")
@@ -197,8 +201,10 @@ def _lint_package(ctx: TaskContext) -> int:
         fail("Package lint failed: " + utf8(result.stderr))
     report = decode_object(utf8(result.stdout))
     findings = [item for item in report["diagnostics"] if item["code"] == "L0502"]
-    if len(findings) != 1 or "check_it" not in findings[0]["message"] or not findings[0]["fixable"]:
-        fail("Expected exactly one fixable recommendation for the resolved sugar alias")
+    # Read-only graph reports describe candidates. Only --fix proves the
+    # cross-module overlay, which _check_replay exercises below.
+    if len(findings) != 1 or "check_it" not in findings[0]["message"] or findings[0]["fixable"]:
+        fail("Expected one advisory for the resolved sugar alias before replay")
     span = findings[0]["span"]
     if not original[span["start"]:span["end"]].startswith("if (flag)"):
         fail("Expected a span in the authored caller source")
@@ -215,8 +221,8 @@ def _lint_package(ctx: TaskContext) -> int:
     if len(files) != 1:
         fail("Expected exactly one root file")
     folds = [item for item in files[0]["report"]["diagnostics"] if item["code"] == "L0502"]
-    if len(folds) != 1 or not folds[0]["fixable"] or "@fixture/lint-sugar-author" not in folds[0]["detail"]["import"]:
-        fail("Expected an automatic fold with an import from the direct dependency")
+    if len(folds) != 1 or folds[0]["fixable"] or "@fixture/lint-sugar-author" not in folds[0]["detail"]["import"]:
+        fail("Expected a fold advisory with an import from the direct dependency")
     _check_replay(ctx, root, work, wasmtime, cli, direct)
 
     # Assembly qualifies symbols in a sibling module. The edit must still
@@ -227,8 +233,8 @@ def _lint_package(ctx: TaskContext) -> int:
     ctx.std.fs.write(root + "/" + sibling, private_source)
     helper = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--json"])
     updates = [item for item in decode_object(utf8(helper.stdout))["diagnostics"] if item["code"] == "L0101"]
-    if helper.code != 0 or len(updates) != 1 or not updates[0]["fixable"]:
-        fail("Missing projection fix for a qualified module symbol")
+    if helper.code != 0 or len(updates) != 1 or updates[0]["fixable"]:
+        fail("Expected a projection advisory for a qualified module symbol")
     joint = _run(ctx, root, work, wasmtime, cli, ["lint", _FIXTURE + "/caller", "--fix", "--json"])
     if joint.code == 0 or decode_object(utf8(joint.stdout))["error"] != _PERMISSION_ERROR:
         fail("Joint overlay failed before permission verification: " + utf8(joint.stderr))
@@ -281,16 +287,22 @@ def _lint_package(ctx: TaskContext) -> int:
     safe = _run(ctx, root, work, wasmtime, cli, ["lint", "example.ves", "--fix", "--semver-safe", "--json"])
     if safe.code != 0 or decode_object(utf8(safe.stdout))["changed"] or ctx.std.fs.read_to_string(path) != _PROJECTION:
         fail("SemVer-safe lint must preserve the exported signature")
-    # Exceed only the typed token budget. Read-only lint retains a bounded
-    # syntax report, while fixing cannot use this partial evidence.
-    large = ("// keep\n" * _LARGE_COMMENT_LINES) + private_source
-    ctx.std.fs.write(root + "/" + sibling, large)
-    partial = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--json"])
-    if partial.code != 0 or decode_object(utf8(partial.stdout))["status"] != "partial":
-        fail("Large package modules must retain their partial diagnostics")
-    guarded = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--fix", "--json"])
-    if guarded.code == 0 or decode_object(utf8(guarded.stdout))["status"] != "invalid" or ctx.std.fs.read_to_string(root + "/" + sibling) != large:
-        fail("The typed analysis budget must still guard publication")
+    # Package budgets count tokens per block. Leading trivia still permits
+    # checked analysis, and a single oversized block must fail before editing.
+    comments = "// keep\n" * _LARGE_COMMENT_LINES
+    ctx.std.fs.write(root + "/" + sibling, comments + private_source)
+    large = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--json"])
+    report = decode_object(utf8(large.stdout))
+    projections = [item for item in report["diagnostics"] if item["code"] == "L0101"]
+    if large.code != 0 or report["status"] != "checked" or len(projections) != 1 or projections[0]["span"]["start"] < len(comments):
+        fail("Leading trivia lost the checked projection or its source offset")
+    oversized = "fn large() {" + ("0;" * _BLOCK_STATEMENTS_OVER_TOKEN_LIMIT) + "}\n" + private_source
+    ctx.std.fs.write(root + "/" + sibling, oversized)
+    for flags in [[], ["--fix"]]:
+        guarded = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--json"] + flags)
+        error = decode_object(utf8(guarded.stdout))
+        if guarded.code == 0 or error["status"] != "invalid" or "token limit" not in error["error"] or ctx.std.fs.read_to_string(root + "/" + sibling) != oversized:
+            fail("The package token budget must guard analysis and publication")
 
     _check_targets(ctx, root, work, wasmtime, cli)
     ctx.std.io.stdout.write("Stage 2 lint passed alias, import, visibility, tie, projection, target, directory and replay checks\n")

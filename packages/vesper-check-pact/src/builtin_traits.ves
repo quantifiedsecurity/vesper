@@ -445,25 +445,21 @@ fn type_conforms(
     false
 }
 
-fn emit_diag(
-    inout r#out: ChunkSeq[u8],
-    in code: Str,
-    span_start: u64,
-    span_end: u64,
-    in msg: ChunkSeq[u8]
-) {
+fn start_diag(inout r#out: ChunkSeq[u8], in code: Str, span_start: u64, span_end: u64) -> u64 {
     put_str(inout r#out, in code);
     r#out.push(32);
     put_num(inout r#out, span_start);
     r#out.push(32);
     put_num(inout r#out, span_end);
     r#out.push(32);
-    for i in 0..msg.len() {
-        let byte = u8_at(in msg, i);
+    r#out.len()
+}
+
+fn end_diag(inout r#out: ChunkSeq[u8], start: u64) {
+    for i in start..r#out.len() {
+        let byte = u8_at(in r#out, i);
         if byte == 10 {
-            r#out.push(1);
-        } else {
-            r#out.push(byte);
+            let _ = r#out.try_set(i, 1);
         }
     }
     r#out.push(10);
@@ -484,7 +480,7 @@ fn str_eq_bytes(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
 }
 
 fn eq_items_contain(
-    in buf: ChunkSeq[u8],
+    in buf: Slice[u8],
     in offs: ChunkSeq[u32],
     in lens: ChunkSeq[u32],
     in needle: Slice[u8]
@@ -499,54 +495,63 @@ fn eq_items_contain(
     false
 }
 
+struct DeriveScratch {
+    ty_text: ChunkSeq[u8],
+    where_buf: ChunkSeq[u8],
+    where_offs: ChunkSeq[u32],
+    where_lens: ChunkSeq[u32],
+    item: ChunkSeq[u8],
+}
+
 fn emit_derived_conformance(
     in module: BuiltinMod,
     struct_info: StructInfo,
     trait_name: u32,
+    inout scratch: DeriveScratch,
     inout r#out: ChunkSeq[u8]
 ) {
-    let mut ty_text = ChunkSeq::new[u8]();
-    put_sym(inout ty_text, in module.ctx.names, struct_info.name);
+    scratch.ty_text.clear();
+    put_sym(inout scratch.ty_text, in module.ctx.names, struct_info.name);
     if struct_info.gen_count > 0 {
-        ty_text.push(91);
+        scratch.ty_text.push(91);
         for gi in 0..w(struct_info.gen_count) {
             if gi > 0 {
-                put_str(inout ty_text, ", ");
+                put_str(inout scratch.ty_text, ", ");
             }
             put_sym(
-                inout ty_text,
+                inout scratch.ty_text,
                 in module.ctx.names,
                 u32_at(in module.gen_names, add(w(struct_info.gen_start), gi))
             );
         }
-        ty_text.push(93);
+        scratch.ty_text.push(93);
     }
 
-    let mut head = ChunkSeq::new[u8]();
+    put_str(inout r#out, "impl");
     if struct_info.gen_count > 0 {
-        head.push(91);
+        r#out.push(91);
         for gi in 0..w(struct_info.gen_count) {
             if gi > 0 {
-                put_str(inout head, ", ");
+                put_str(inout r#out, ", ");
             }
             put_sym(
-                inout head,
+                inout r#out,
                 in module.ctx.names,
                 u32_at(in module.gen_names, add(w(struct_info.gen_start), gi))
             );
             let gen_bound = u8_at(in module.gen_bounds, add(w(struct_info.gen_start), gi));
             if gen_bound == M_AFFINE {
-                put_str(inout head, ": mod affine");
+                put_str(inout r#out, ": mod affine");
             } else if gen_bound == M_COPY {
-                put_str(inout head, ": mod copy");
+                put_str(inout r#out, ": mod copy");
             }
         }
-        head.push(93);
+        r#out.push(93);
     }
 
-    let mut where_buf = ChunkSeq::new[u8]();
-    let mut where_offs = ChunkSeq::new[u32]();
-    let mut where_lens = ChunkSeq::new[u32]();
+    scratch.where_buf.clear();
+    scratch.where_offs.clear();
+    scratch.where_lens.clear();
 
     for gi in 0..w(struct_info.gen_count) {
         let gen_name = u32_at(in module.gen_names, add(w(struct_info.gen_start), gi));
@@ -562,12 +567,12 @@ fn emit_derived_conformance(
             }
         }
         if mentioned {
-            let start = n32(where_buf.len());
-            put_sym(inout where_buf, in module.ctx.names, gen_name);
-            put_str(inout where_buf, ": ");
-            put_sym(inout where_buf, in module.ctx.names, trait_name);
-            where_offs.push(start);
-            where_lens.push(n32(wrapping_sub(where_buf.len(), w(start))));
+            let start = n32(scratch.where_buf.len());
+            put_sym(inout scratch.where_buf, in module.ctx.names, gen_name);
+            put_str(inout scratch.where_buf, ": ");
+            put_sym(inout scratch.where_buf, in module.ctx.names, trait_name);
+            scratch.where_offs.push(start);
+            scratch.where_lens.push(n32(scratch.where_buf.len() -% w(start)));
         }
     }
 
@@ -576,126 +581,114 @@ fn emit_derived_conformance(
         if own_bound.owner != struct_info.name {
             continue;
         }
-        let mut item = ChunkSeq::new[u8]();
-        put_sym(inout item, in module.ctx.names, own_bound.param);
-        put_str(inout item, ": ");
-        put_sym(inout item, in module.ctx.names, own_bound.trait_name);
+        scratch.item.clear();
+        put_sym(inout scratch.item, in module.ctx.names, own_bound.param);
+        put_str(inout scratch.item, ": ");
+        put_sym(inout scratch.item, in module.ctx.names, own_bound.trait_name);
         if own_bound.arg_count > 0 {
-            item.push(91);
+            scratch.item.push(91);
             for ai in 0..w(own_bound.arg_count) {
                 if ai > 0 {
-                    put_str(inout item, ", ");
+                    put_str(inout scratch.item, ", ");
                 }
                 display(
                     in module.ctx.types,
                     in module.ctx.names,
                     u32_at(in module.bound_args, add(w(own_bound.arg_start), ai)),
-                    inout item
+                    inout scratch.item
                 );
             }
-            item.push(93);
+            scratch.item.push(93);
         }
-        if !eq_items_contain(in where_buf, in where_offs, in where_lens, in item.as_slice()) {
-            let start = n32(where_buf.len());
-            where_buf.extend(in item.as_slice());
-            where_offs.push(start);
-            where_lens.push(n32(item.len()));
+        if !eq_items_contain(
+            in scratch.where_buf.as_slice(),
+            in scratch.where_offs,
+            in scratch.where_lens,
+            in scratch.item.as_slice()
+        ) {
+            let start = n32(scratch.where_buf.len());
+            scratch.where_buf.extend(in scratch.item.as_slice());
+            scratch.where_offs.push(start);
+            scratch.where_lens.push(n32(scratch.item.len()));
         }
     }
 
-    put_str(inout r#out, "impl");
-    r#out.extend(in head.as_slice());
     r#out.push(32);
     put_sym(inout r#out, in module.ctx.names, trait_name);
     put_str(inout r#out, " for ");
-    r#out.extend(in ty_text.as_slice());
-    if where_offs.len() > 0 {
+    r#out.extend(in scratch.ty_text.as_slice());
+    if scratch.where_offs.len() > 0 {
         put_str(inout r#out, " where ");
-        for wi in 0..where_offs.len() {
+        for wi in 0..scratch.where_offs.len() {
             if wi > 0 {
                 put_str(inout r#out, ", ");
             }
-            let start = w(u32_at(in where_offs, wi));
-            let len = w(u32_at(in where_lens, wi));
-            r#out.extend(in where_buf[start..add(start, len)]);
+            let start = w(u32_at(in scratch.where_offs, wi));
+            let len = w(u32_at(in scratch.where_lens, wi));
+            r#out.extend(in scratch.where_buf[start..add(start, len)]);
         }
     }
     put_str(inout r#out, " { ");
 
     if module.ctx.names.spells(trait_name, in "Eq".as_bytes()) {
         put_str(inout r#out, "fn eq(in self, in other: ");
-        r#out.extend(in ty_text.as_slice());
+        r#out.extend(in scratch.ty_text.as_slice());
         put_str(inout r#out, ") -> bool { ");
-        let mut body = ChunkSeq::new[u8]();
-        put_str(inout body, "true");
-        let mut fi = w(struct_info.field_count);
-        loop {
-            if fi == 0 {
-                break;
-            }
-            fi = wrapping_sub(fi, 1);
+        for fi in 0..w(struct_info.field_count) {
             let field_name = u32_at(in module.field_names, add(w(struct_info.field_start), fi));
-            let mut next = ChunkSeq::new[u8]();
-            put_str(inout next, "if Eq::eq(self.");
-            put_sym(inout next, in module.ctx.names, field_name);
-            put_str(inout next, ", other.");
-            put_sym(inout next, in module.ctx.names, field_name);
-            put_str(inout next, ") { ");
-            next.extend(in body.as_slice());
-            put_str(inout next, " } else { false }");
-            body = next;
+            put_str(inout r#out, "if Eq::eq(self.");
+            put_sym(inout r#out, in module.ctx.names, field_name);
+            put_str(inout r#out, ", other.");
+            put_sym(inout r#out, in module.ctx.names, field_name);
+            put_str(inout r#out, ") { ");
         }
-        r#out.extend(in body.as_slice());
+        put_str(inout r#out, "true");
+        for _ in 0..w(struct_info.field_count) {
+            put_str(inout r#out, " } else { false }");
+        }
+
         put_str(inout r#out, " }");
     } else if module.ctx.names.spells(trait_name, in "Ord".as_bytes()) {
         put_str(inout r#out, "fn cmp(in self, in other: ");
-        r#out.extend(in ty_text.as_slice());
+        r#out.extend(in scratch.ty_text.as_slice());
         put_str(inout r#out, ") -> Ordering { ");
-        let mut body = ChunkSeq::new[u8]();
-        put_str(inout body, "Equal");
-        let mut fi = w(struct_info.field_count);
-        loop {
-            if fi == 0 {
-                break;
-            }
-            fi = wrapping_sub(fi, 1);
-            let field_name = u32_at(in module.field_names, add(w(struct_info.field_start), fi));
-            let mut next = ChunkSeq::new[u8]();
-            if str_eq_bytes(in body.as_slice(), in "Equal".as_bytes()) {
-                put_str(inout next, "Ord::cmp(self.");
-                put_sym(inout next, in module.ctx.names, field_name);
-                put_str(inout next, ", other.");
-                put_sym(inout next, in module.ctx.names, field_name);
-                next.push(41);
-            } else {
-                put_str(inout next, "match Ord::cmp(self.");
-                put_sym(inout next, in module.ctx.names, field_name);
-                put_str(inout next, ", other.");
-                put_sym(inout next, in module.ctx.names, field_name);
-                put_str(inout next, ") { Equal => ");
-                next.extend(in body.as_slice());
-                put_str(inout next, ", unequal => unequal }");
-            }
-            body = next;
+        let count = w(struct_info.field_count);
+        if count == 0 {
+            put_str(inout r#out, "Equal");
         }
-        r#out.extend(in body.as_slice());
+        for fi in 0..count {
+            let field_name = u32_at(in module.field_names, add(w(struct_info.field_start), fi));
+            if fi +% 1 < count {
+                put_str(inout r#out, "match ");
+            }
+            put_str(inout r#out, "Ord::cmp(self.");
+            put_sym(inout r#out, in module.ctx.names, field_name);
+            put_str(inout r#out, ", other.");
+            put_sym(inout r#out, in module.ctx.names, field_name);
+            put_str(inout r#out, ")");
+            if fi +% 1 < count {
+                put_str(inout r#out, " { Equal => ");
+            }
+        }
+        for _ in 1..count {
+            put_str(inout r#out, ", unequal => unequal }");
+        }
+
         put_str(inout r#out, " }");
     } else {
         put_str(inout r#out, "fn hash(in self) -> u64 { ");
-        let mut body = ChunkSeq::new[u8]();
-        put_str(inout body, in OFFSET_STR);
+        for _ in 0..w(struct_info.field_count) {
+            put_str(inout r#out, in HASH_MIX);
+            put_str(inout r#out, "(");
+        }
+        put_str(inout r#out, in OFFSET_STR);
         for fi in 0..w(struct_info.field_count) {
             let field_name = u32_at(in module.field_names, add(w(struct_info.field_start), fi));
-            let mut next = ChunkSeq::new[u8]();
-            put_str(inout next, in HASH_MIX);
-            next.push(40);
-            next.extend(in body.as_slice());
-            put_str(inout next, ", Hash::hash(self.");
-            put_sym(inout next, in module.ctx.names, field_name);
-            put_str(inout next, "))");
-            body = next;
+            put_str(inout r#out, ", Hash::hash(self.");
+            put_sym(inout r#out, in module.ctx.names, field_name);
+            put_str(inout r#out, "))");
         }
-        r#out.extend(in body.as_slice());
+
         put_str(inout r#out, " }");
     }
     put_str(inout r#out, " }\n");
@@ -735,11 +728,11 @@ fn read_builtin_mod(in bytes: Slice[u8]) -> BuiltinMod {
         structs.push(StructInfo {
             name: struct_name,
             mode: struct_mode,
-            is_enum: is_enum,
-            has_row_gen: has_row_gen,
-            gen_start: gen_start,
+            is_enum,
+            has_row_gen,
+            gen_start,
             gen_count: n32(gen_count),
-            field_start: field_start,
+            field_start,
             field_count: n32(field_count)
         });
     }
@@ -764,17 +757,17 @@ fn read_builtin_mod(in bytes: Slice[u8]) -> BuiltinMod {
         let span_start = reader.word(in bytes);
         let span_end = reader.word(in bytes);
         confs.push(ConfInfo {
-            is_canonical: is_canonical,
-            pkg_none: pkg_none,
-            trait_name: trait_name,
-            targ_count: targ_count,
-            self_ty: self_ty,
-            gen_start: gen_start,
+            is_canonical,
+            pkg_none,
+            trait_name,
+            targ_count,
+            self_ty,
+            gen_start,
             gen_count: n32(gen_count),
-            has_where: has_where,
-            empty_body: empty_body,
-            span_start: span_start,
-            span_end: span_end
+            has_where,
+            empty_body,
+            span_start,
+            span_end
         });
     }
 
@@ -790,36 +783,38 @@ fn read_builtin_mod(in bytes: Slice[u8]) -> BuiltinMod {
         for _ in 0..arg_count {
             bound_args.push(u32_at(in ctx.tmap, reader.word(in bytes)));
         }
-        own_bounds.push(OwnBound {
-            owner: owner,
-            param: param,
-            trait_name: trait_name,
-            arg_start: arg_start,
-            arg_count: n32(arg_count)
-        });
+        own_bounds
+            .push(OwnBound { owner, param, trait_name, arg_start, arg_count: n32(arg_count) });
     }
 
     BuiltinMod {
-        ctx: ctx,
-        gen_names: gen_names,
-        gen_bounds: gen_bounds,
-        field_names: field_names,
-        field_tys: field_tys,
-        structs: structs,
-        confs: confs,
-        own_bounds: own_bounds,
-        bound_args: bound_args
+        ctx,
+        gen_names,
+        gen_bounds,
+        field_names,
+        field_tys,
+        structs,
+        confs,
+        own_bounds,
+        bound_args
     }
 }
 
 pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let module = read_builtin_mod(in bytes);
     let mut diags = ChunkSeq::new[u8]();
+
+    let mut count: u64 = 0;
     let mut req_trait = ChunkSeq::new[u32]();
+    req_trait.resize(module.confs.len(), 0);
     let mut req_struct_idx = ChunkSeq::new[u64]();
+    req_struct_idx.resize(module.confs.len(), 0);
     let mut req_struct_name = ChunkSeq::new[u32]();
+    req_struct_name.resize(module.confs.len(), 0);
     let mut req_span_start = ChunkSeq::new[u64]();
+    req_span_start.resize(module.confs.len(), 0);
     let mut req_span_end = ChunkSeq::new[u64]();
+    req_span_end.resize(module.confs.len(), 0);
 
     for ci in 0..module.confs.len() {
         let conf = conf_at(in module, ci);
@@ -855,45 +850,44 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
             }
         }
         if target_idx == NONE64 {
-            let mut msg = ChunkSeq::new[u8]();
-            put_str(inout msg, "an empty `impl ");
-            put_sym(inout msg, in module.ctx.names, conf.trait_name);
-            put_str(inout msg, " for ");
-            display(in module.ctx.types, in module.ctx.names, conf.self_ty, inout msg);
-            put_str(inout msg, "` derives ");
-            put_sym(inout msg, in module.ctx.names, conf.trait_name);
+            let start = start_diag(inout diags, "E0616", conf.span_start, conf.span_end);
+            put_str(inout diags, "an empty `impl ");
+            put_sym(inout diags, in module.ctx.names, conf.trait_name);
+            put_str(inout diags, " for ");
+            display(in module.ctx.types, in module.ctx.names, conf.self_ty, inout diags);
+            put_str(inout diags, "` derives ");
+            put_sym(inout diags, in module.ctx.names, conf.trait_name);
             put_str(
-                inout msg,
+                inout diags,
                 ", which needs a struct of this package with all its parameters in order and no where clause (for example `impl[T] "
             );
-            put_sym(inout msg, in module.ctx.names, conf.trait_name);
-            put_str(inout msg, " for Pair[T] {}`); write the methods of ");
-            put_sym(inout msg, in module.ctx.names, conf.trait_name);
-            put_str(inout msg, " otherwise");
-            emit_diag(inout diags, "E0616", conf.span_start, conf.span_end, in msg);
+            put_sym(inout diags, in module.ctx.names, conf.trait_name);
+            put_str(inout diags, " for Pair[T] {}`); write the methods of ");
+            put_sym(inout diags, in module.ctx.names, conf.trait_name);
+            put_str(inout diags, " otherwise");
+            end_diag(inout diags, start);
             continue;
         }
-        req_trait.push(conf.trait_name);
-        req_struct_idx.push(target_idx);
-        req_struct_name.push(struct_at(in module, target_idx).name);
-        req_span_start.push(conf.span_start);
-        req_span_end.push(conf.span_end);
+        let _ = req_trait.try_set(count, conf.trait_name);
+        let _ = req_struct_idx.try_set(count, target_idx);
+        let _ = req_struct_name.try_set(count, struct_at(in module, target_idx).name);
+        let _ = req_span_start.try_set(count, conf.span_start);
+        let _ = req_span_end.try_set(count, conf.span_end);
+        count = count +% 1;
     }
 
     // Group accepted derivations by struct index in module struct order (matching BTreeMap by name?
     // Wait: Rust groups `Derived` by `BTreeMap<String, Vec<(&str, Span)>>`; we emit in `(struct, trait)` order
     // or sort structs by name if needed; each impl is independent).
-    let mut ok_trait = ChunkSeq::new[u32]();
-    let mut ok_struct_idx = ChunkSeq::new[u64]();
+    req_trait.truncate(count);
+    req_struct_name.truncate(count);
 
     for req_idx in 0..req_trait.len() {
         let trait_name = u32_at(in req_trait, req_idx);
         let struct_idx = u64_at(in req_struct_idx, req_idx);
         let struct_info = struct_at(in module, struct_idx);
         let mut memo_state = ChunkSeq::with_capacity[u8](module.structs.len());
-        for _ in 0..module.structs.len() {
-            memo_state.push(0);
-        }
+        memo_state.resize(module.structs.len(), 0);
         let mut bad_field: u64 = NONE64;
         for fi in 0..w(struct_info.field_count) {
             let field_ty = u32_at(in module.field_tys, add(w(struct_info.field_start), fi));
@@ -917,31 +911,29 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
                 add(w(struct_info.field_start), bad_field)
             );
             let field_ty = u32_at(in module.field_tys, add(w(struct_info.field_start), bad_field));
-            let mut msg = ChunkSeq::new[u8]();
-            put_str(inout msg, "cannot derive ");
-            put_sym(inout msg, in module.ctx.names, trait_name);
-            put_str(inout msg, " for '");
-            put_sym(inout msg, in module.ctx.names, struct_info.name);
-            put_str(inout msg, "': field '");
-            put_sym(inout msg, in module.ctx.names, field_name);
-            put_str(inout msg, "' of type ");
-            display(in module.ctx.types, in module.ctx.names, field_ty, inout msg);
-            put_str(inout msg, " does not conform to ");
-            put_sym(inout msg, in module.ctx.names, trait_name);
-            put_str(inout msg, " (derive or write ");
-            put_sym(inout msg, in module.ctx.names, trait_name);
-            put_str(inout msg, " for it first)");
-            emit_diag(
+            let start = start_diag(
                 inout diags,
                 "E0616",
                 u64_at(in req_span_start, req_idx),
-                u64_at(in req_span_end, req_idx),
-                in msg
+                u64_at(in req_span_end, req_idx)
             );
+            put_str(inout diags, "cannot derive ");
+            put_sym(inout diags, in module.ctx.names, trait_name);
+            put_str(inout diags, " for '");
+            put_sym(inout diags, in module.ctx.names, struct_info.name);
+            put_str(inout diags, "': field '");
+            put_sym(inout diags, in module.ctx.names, field_name);
+            put_str(inout diags, "' of type ");
+            display(in module.ctx.types, in module.ctx.names, field_ty, inout diags);
+            put_str(inout diags, " does not conform to ");
+            put_sym(inout diags, in module.ctx.names, trait_name);
+            put_str(inout diags, " (derive or write ");
+            put_sym(inout diags, in module.ctx.names, trait_name);
+            put_str(inout diags, " for it first)");
+            end_diag(inout diags, start);
+
             continue;
         }
-        ok_trait.push(trait_name);
-        ok_struct_idx.push(struct_idx);
     }
 
     let mut r#out = ChunkSeq::new[u64]();
@@ -953,9 +945,23 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     }
     r#out.push(1);
     let mut impls = ChunkSeq::new[u8]();
-    for oi in 0..ok_trait.len() {
-        let struct_info = struct_at(in module, u64_at(in ok_struct_idx, oi));
-        emit_derived_conformance(in module, struct_info, u32_at(in ok_trait, oi), inout impls);
+    // A diagnostic aborts the entire batch, so every request left here is valid.
+    let mut scratch = DeriveScratch {
+        ty_text: ChunkSeq::new[u8](),
+        where_buf: ChunkSeq::new[u8](),
+        where_offs: ChunkSeq::new[u32](),
+        where_lens: ChunkSeq::new[u32](),
+        item: ChunkSeq::new[u8](),
+    };
+    for oi in 0..count {
+        let struct_info = struct_at(in module, u64_at(in req_struct_idx, oi));
+        emit_derived_conformance(
+            in module,
+            struct_info,
+            u32_at(in req_trait, oi),
+            inout scratch,
+            inout impls
+        );
     }
     let packed_impls = pack_text(in impls);
     r#out.extend(in packed_impls.as_slice());
@@ -978,10 +984,10 @@ fn is_builtin_trait_name(in names: Names, symbol: u32) -> bool {
 fn bytes_contains(in hay: Slice[u8], start: u64, end: u64, in needle: Str) -> bool {
     let needle_bytes = needle.as_bytes();
     let needle_len = needle_bytes.len();
-    if end < start || wrapping_sub(end, start) < needle_len {
+    if end < start || (end -% start) < needle_len {
         return false;
     }
-    let limit = add(wrapping_sub(wrapping_sub(end, start), needle_len), 1);
+    let limit = add((end -% start) -% needle_len, 1);
     for offset in 0..limit {
         let base = add(start, offset);
         let mut eq = true;

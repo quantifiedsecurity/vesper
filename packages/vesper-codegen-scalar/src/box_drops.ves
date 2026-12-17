@@ -48,11 +48,25 @@ pub copy struct Release {
 // The graph gate checks the same structural subset the planner decodes.
 // Only a complete plan proves the named local or SSA value is a leaf box.
 pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
-    let mut schedule = ChunkSeq::new[Release]();
-    releases(in p, p.function(fi), inout schedule) && schedule.len() != 0
+    let (valid, any, _) = decode_releases(in p, p.function(fi), false);
+    valid && any
 }
 
-fn releases(in p: Program, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
+// The gate validates the entire trailer without building the schedule.
+fn decode_releases(in p: Program, f: FnRow, collect: bool) -> (bool, bool, ChunkSeq[Release]) {
+    let mut schedule = ChunkSeq::new[Release]();
+    let mut any = false;
+    let valid = scan_releases(in p, f, collect, inout any, inout schedule);
+    (valid, any, schedule)
+}
+
+fn scan_releases(
+    in p: Program,
+    f: FnRow,
+    collect: bool,
+    inout any: bool,
+    inout schedule: ChunkSeq[Release]
+) -> bool {
     if f.tn < TRAILER_TABLES || p.op(f.ta) != 0 || p.op(inc(f.ta)) != 0 {
         return false;
     }
@@ -109,13 +123,17 @@ fn releases(in p: Program, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool 
                 if at > end {
                     return false;
                 }
+                any = true;
+                if !collect {
+                    continue;
+                }
                 schedule.push(Release {
-                    block: block,
+                    block,
                     point: phase,
-                    instruction: instruction,
-                    kind: kind,
-                    id: id,
-                    ty: p.op(wrapping_sub(at, 1))
+                    instruction,
+                    kind,
+                    id,
+                    ty: p.op(at -% 1)
                 });
             }
         }
@@ -135,15 +153,16 @@ impl Gen {
     }
 
     fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
-        if f.tn != 0
-            && !self.program.trailer_plain(f)
-            && !releases(in self.program, f, inout schedule)
-        {
-            return false;
+        if f.tn != 0 && !self.program.trailer_plain(f) {
+            let (valid, _, decoded) = decode_releases(in self.program, f, true);
+            if !valid {
+                return false;
+            }
+            schedule = decoded;
         }
         if self.ctx.world.box_active
-            && (h.fails.len() != 0 || self.nested_depth != 0)
-            && (schedule.len() != 0
+            && (!h.fails.is_empty() || self.nested_depth != 0)
+            && (!schedule.is_empty()
                 || self.has_leaf_box(in h.vty)
                 || self.has_leaf_box(in h.lty)
                 || self.has_leaf_box(in h.pty))
@@ -282,8 +301,8 @@ test {
 
     fn test_box_release_points_and_ids() -> bool {
         let p = drop_program(0);
-        let mut schedule = ChunkSeq::new[Release]();
-        if !releases(in p, p.function(0), inout schedule) || schedule.len() != 2 {
+        let (valid, _, schedule) = decode_releases(in p, p.function(0), true);
+        if !valid || schedule.len() != 2 {
             return false;
         }
         let mut words = ChunkSeq::new[u64]();

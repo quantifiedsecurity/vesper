@@ -2,6 +2,7 @@
 // the remaining code. Check the exact same input expression in the contract
 // and the executable, including receiver names and all call arguments.
 // The proof treats the suffix result as an arbitrary Boolean.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
 };
@@ -63,18 +64,18 @@ fn expression_token(k: u8) -> bool {
         || k == k_amp()
 }
 
-fn matching_guard(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+fn matching_guard(inout p: Parser, in src: Slice[u8], after_empty: Option[u64]) -> Option[u64] {
     let first = p.pos;
     let mut depth = 0u64;
     loop {
         let k = kind(in p);
         if k == k_l_paren() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if k == k_r_paren() {
             if depth == 0 {
                 break;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else if !expression_token(k) || spells(in p, in src, in "result") {
             return Option::None;
         }
@@ -88,7 +89,32 @@ fn matching_guard(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if !words(inout p, in src, in "{ if") {
         return Option::None;
     }
-    for i in first..stop {
+    // When the first disjunct is the zero-length test on a borrowed
+    // ChunkSeq parameter, its intrinsic is_empty() is equivalent. Require
+    // exactly that same receiver and compare the entire remaining guard.
+    let mut next = first;
+    if let Option::Some(rest) = after_empty {
+        let receiver = src[w32(in p.tokens.start, first)..token_end(in p.tokens, first)];
+        if kind(in p) != k_lower()
+            || !src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)].eq(in receiver)
+        {
+            return Option::None;
+        }
+        advance(inout p);
+        if !take_word(inout p, in src, in ".") {
+            return Option::None;
+        }
+        let test = if spells(in p, in src, in "is_empty") {
+            "is_empty ( ) ||"
+        } else {
+            "len ( ) == 0 ||"
+        };
+        if !words(inout p, in src, in test) {
+            return Option::None;
+        }
+        next = rest;
+    }
+    for i in next..stop {
         if trivia_kind(p.tokens.kind.try_get(i)?) {
             continue;
         }
@@ -160,7 +186,7 @@ pub fn check(
     }
     p.pos = saved_params;
     p.last_end = params_end;
-    let mut sequences = ChunkSeq::new[u32]();
+    let mut sequences = take_vector[u32](inout p.work.ids);
     if !take_word(inout p, in src, in "(") || !parameter(inout p, in src, inout sequences) {
         return Option::None;
     }
@@ -169,7 +195,7 @@ pub fn check(
             return Option::None;
         }
     }
-    if sequences.len() == 0 || !words(inout p, in src, in ") -> bool") {
+    if sequences.is_empty() || !words(inout p, in src, in ") -> bool") {
         return Option::None;
     }
     let start = w32(in p.tokens.start, p.pos);
@@ -180,19 +206,22 @@ pub fn check(
     // counterexample when the first disjunct has an empty-sequence witness.
     let saved = p.pos;
     let prior_end = p.last_end;
-    let mut empty_witness = false;
+    let mut after_empty: Option[u64] = Option::None;
     if kind(in p) == k_lower() {
         for sequence in sequences {
             if sequence == token_sym(in p.tokens, p.pos) {
                 advance(inout p);
-                empty_witness = words(inout p, in src, in ". len ( ) == 0 ||");
+                if words(inout p, in src, in ". len ( ) == 0 ||") {
+                    after_empty = Option::Some(p.pos);
+                }
                 break;
             }
         }
     }
+    return_vector[u32](inout p.work.ids, sink sequences);
     p.pos = saved;
     p.last_end = prior_end;
-    let end = matching_guard(inout p, in src)?;
+    let end = matching_guard(inout p, in src, after_empty)?;
     if !words(inout p, in src, in "{ return") {
         return Option::None;
     }
@@ -209,7 +238,7 @@ pub fn check(
     let source = String::from_utf8(in erased.as_slice())?;
     let mut decline: u64 = 0;
     let l = lowered_option_source(in source.as_str(), inout decline)?;
-    if accepts && !empty_witness {
+    if accepts && after_empty == Option::None {
         return Option::Some(unlocated(UNKNOWN));
     }
     if receipts.enabled {
@@ -223,7 +252,7 @@ pub fn check(
     }
     let status = obligation(accepts, budget, inout receipts).unwrap_or(INVALID);
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());

@@ -3,7 +3,7 @@
 // `infer`. Types are ids of the check-data arena, so the clones Rust makes
 // are copies and `==` on types and rows is one compare.
 
-use @vesper/check-data::util::{add, n32, u32_at, u8_at, w};
+use @vesper/check-data::util::{add, n32, u32_at, u8_at, w, take_vector, return_vector};
 use @vesper/check-data::types::{
     EffNode, RowNode, TypeNode, Types, Vars, TyKind, bind_type_parameters, literal_hi
 };
@@ -204,7 +204,7 @@ pub fn row_buf(in types: Types, row_id: u32) -> RowBuf {
 
 impl RowBuf {
     // Appends arena instance `e` (its arguments copied).
-    pub fn push(inout self, in types: Types, e: EffNode) {
+    pub fn push(inout self.{args, effects}, in types: Types, e: EffNode) {
         let arg_start = n32(self.args.len());
         for j in 0..w(e.n) {
             self.args.push(item(in types, add(w(e.a), j)));
@@ -273,13 +273,16 @@ pub fn union_rows(inout types: Types, into: u32, from: u32) -> u32 {
 
 fn mk_fn(inout types: Types, like: u32, result: u32, row: u32, mode: u8) -> u32 {
     let like_node = types.node(like);
-    let mut params: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(like_node.n));
-    let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](w(like_node.n));
+    let mut params = take_vector[u32](inout types.work.ids);
+    let mut passes = take_vector[u8](inout types.work.bytes);
     for i in 0..w(like_node.n) {
         params.push(item(in types, add(w(like_node.a), i)));
         passes.push(u8_at(in types.passes, add(w(like_node.a), i)));
     }
-    types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, row, 0)
+    let fn_type = types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, row, 0);
+    return_vector[u32](inout types.work.ids, sink params);
+    return_vector[u8](inout types.work.bytes, sink passes);
+    fn_type
 }
 
 // `check::refine_annotation(expected, actual)`.
@@ -296,17 +299,20 @@ pub fn refine_annotation(inout types: Types, expected: u32, actual: u32) -> u32 
         if w(actual_node.n) < zip_len {
             zip_len = w(actual_node.n);
         }
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](zip_len);
+        let mut args = take_vector[u32](inout types.work.ids);
         for i in 0..zip_len {
             let expected_arg = item(in types, add(w(expected_node.a), i));
             let actual_arg = item(in types, add(w(actual_node.a), i));
             let refined = refine_annotation(inout types, expected_arg, actual_arg);
             args.push(refined);
         }
-        if expected_node.kind == TyKind::Named {
-            return types.named(expected_node.name, in args);
-        }
-        return types.tuple(in args);
+        let ty = if expected_node.kind == TyKind::Named {
+            types.named(expected_node.name, in args)
+        } else {
+            types.tuple(in args)
+        };
+        return_vector[u32](inout types.work.ids, sink args);
+        return ty;
     }
     if expected_node.kind == TyKind::Fn && actual_node.kind == TyKind::Fn {
         let mut row = row_buf(in types, actual_node.r2);
@@ -347,7 +353,7 @@ pub fn join_types(inout types: Types, known: Known, a: u32, b: u32, inout errors
             joined_lit = lit_min(a_lit, b_lit);
         }
         if !default_fits(known, joined_lit, a_lit) || !default_fits(known, joined_lit, b_lit) {
-            errors = wrapping_add(errors, 1);
+            errors = errors +% 1;
         }
         return mk_lit(inout types, joined_lit);
     }
@@ -363,17 +369,20 @@ pub fn join_types(inout types: Types, known: Known, a: u32, b: u32, inout errors
         && a_node.n == b_node.n)
         || (a_node.kind == TyKind::Tuple && b_node.kind == TyKind::Tuple && a_node.n == b_node.n)
     {
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(a_node.n));
+        let mut args = take_vector[u32](inout types.work.ids);
         for i in 0..w(a_node.n) {
             let a_arg = item(in types, add(w(a_node.a), i));
             let b_arg = item(in types, add(w(b_node.a), i));
             let joined_arg = join_types(inout types, known, a_arg, b_arg, inout errors);
             args.push(joined_arg);
         }
-        if a_node.kind == TyKind::Named {
-            return types.named(a_node.name, in args);
-        }
-        return types.tuple(in args);
+        let ty = if a_node.kind == TyKind::Named {
+            types.named(a_node.name, in args)
+        } else {
+            types.tuple(in args)
+        };
+        return_vector[u32](inout types.work.ids, sink args);
+        return ty;
     }
     if a_node.kind == TyKind::Fn && b_node.kind == TyKind::Fn {
         let row = union_rows(inout types, a_node.r2, b_node.r2);
@@ -482,7 +491,7 @@ pub fn infer(
         if expected_row.tail == 0 {
             return;
         }
-        let row_var = wrapping_sub(expected_row.tail, 1);
+        let row_var = expected_row.tail -% 1;
         let actual_row = types.row(actual_node.r2);
         // The instances of `actual_row` that no instance of `expected_row` names
         // (name and label).

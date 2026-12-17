@@ -34,6 +34,7 @@ use @vesper/stage2::{
     stage2_lower_dir_tensor
 };
 use @vesper/stage2::loader::{PackageGraph};
+use @vesper/stage2::region_flow::{builtin_region};
 use @vesper/stage2::ffi::{jit_calls_checked, jit_imports};
 use self::{foreign_inputs_with_discovery, jit_object_error, link_plan_for};
 
@@ -147,6 +148,8 @@ pub struct CallsInput {
     links: ChunkSeq[u8],
     // the index in `tail` of the entry task's flags word (`mark_emit_entry`)
     entry_flags_at: u64,
+    // Only the hosted entry compiler lowers the built-in region handler.
+    region_entry: bool,
 }
 
 fn row_kind(kind: u8) -> u64 {
@@ -652,7 +655,7 @@ fn calls_input_of(
             err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
             return CallsInput {
                 declined: CALLS_FRONT_END,
-                err: err,
+                err,
                 head: ChunkSeq::new[u64](),
                 tail: ChunkSeq::new[u64](),
                 det_float: false,
@@ -661,7 +664,8 @@ fn calls_input_of(
                 foreign: false,
                 libraries: ChunkSeq::new[ChunkSeq[u8]](),
                 links: ChunkSeq::new[u8](),
-                entry_flags_at: 0
+                entry_flags_at: 0,
+                region_entry: false
             };
         },
     };
@@ -682,7 +686,7 @@ fn calls_input_of(
         Option::None => {
             return CallsInput {
                 declined: CALLS_FRONT_END,
-                err: err,
+                err,
                 head: ChunkSeq::new[u64](),
                 tail: ChunkSeq::new[u64](),
                 det_float: false,
@@ -691,7 +695,8 @@ fn calls_input_of(
                 foreign: false,
                 libraries: ChunkSeq::new[ChunkSeq[u8]](),
                 links: ChunkSeq::new[u8](),
-                entry_flags_at: 0
+                entry_flags_at: 0,
+                region_entry: false
             };
         },
     };
@@ -828,7 +833,7 @@ pub fn put_calls_wire(inout q: ChunkSeq[u8], in c: CallsInput) {
 // Marks the entry task of `c` as `emit`'s: @vesper/native-lib then accepts
 // any `main` as Rust's `emit --emit object|clif` does, where only `build`
 // requires no arguments and an integer or Unit result.
-pub fn mark_emit_entry(inout c: CallsInput) {
+pub fn mark_emit_entry(inout c.{tail, entry_flags_at}: CallsInput) {
     let flags = u64_at(in c.tail, c.entry_flags_at);
     let _ = c.tail.try_set(c.entry_flags_at, flags | TASK_EMIT);
 }
@@ -876,7 +881,7 @@ fn calls_input_from_lowered(
     if root_syms.is_empty() {
         return CallsInput {
             declined: CALLS_NO_ROOT,
-            err: err,
+            err,
             head: ChunkSeq::new[u64](),
             tail: ChunkSeq::new[u64](),
             det_float: false,
@@ -885,13 +890,14 @@ fn calls_input_from_lowered(
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
             links: ChunkSeq::new[u8](),
-            entry_flags_at: 0
+            entry_flags_at: 0,
+            region_entry: false
         };
     }
     if object_walk && !optimize && !lw.low.ast.hds.is_empty() {
         return CallsInput {
             declined: CALLS_UNOPT_HANDLER,
-            err: err,
+            err,
             head: ChunkSeq::new[u64](),
             tail: ChunkSeq::new[u64](),
             det_float: false,
@@ -900,10 +906,11 @@ fn calls_input_from_lowered(
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
             links: ChunkSeq::new[u8](),
-            entry_flags_at: 0
+            entry_flags_at: 0,
+            region_entry: false
         };
     }
-    let views = element_view_spans(inout lw);
+    let views = element_view_spans(in lw);
     let det_float = names_effect(in lw, in DET_FLOAT);
     let verified = requested != 0 || !policy.is_empty() || needs_verifiers(in lw, det_float);
     let source_section = if verified && !library {
@@ -936,7 +943,7 @@ fn calls_input_from_lowered(
     if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout tail) {
         return CallsInput {
             declined: CALLS_FEATURES,
-            err: err,
+            err,
             head: ChunkSeq::new[u64](),
             tail: ChunkSeq::new[u64](),
             det_float: false,
@@ -945,7 +952,8 @@ fn calls_input_from_lowered(
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
             links: ChunkSeq::new[u8](),
-            entry_flags_at: 0
+            entry_flags_at: 0,
+            region_entry: false
         };
     }
     // The task list ends the calls section: the first root's flags word is
@@ -958,17 +966,50 @@ fn calls_input_from_lowered(
     put_handler_facts(in lw.low, inout tail);
     CallsInput {
         declined: CALLS_OK,
-        err: err,
+        err,
         head: o,
-        tail: tail,
-        det_float: det_float,
-        verified: verified,
+        tail,
+        det_float,
+        verified,
         verifier_source: source_section,
-        foreign: foreign,
-        libraries: libraries,
+        foreign,
+        libraries,
         links: ChunkSeq::new[u8](),
-        entry_flags_at: entry_flags_at
+        entry_flags_at,
+        region_entry: !library
+            && !verified
+            && !foreign
+            && region_executable(in lw, u32_at(in root_syms, 0))
     }
+}
+
+fn region_executable(in lw: Lowered, entry: u32) -> bool {
+    // Entry objects can export arbitrary signatures. An executable must
+    // meet declare_task's main ABI and cannot require a session wrapper.
+    let f = match lw.low.ast.fns.try_get(lw.low.ast.fn_index(entry)) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let effects = lw.low.ctx.types.row(f.effects);
+    if f.param_count != 0 || f.generic_count != 0 || effects.n != 0 || effects.tail != 0 {
+        return false;
+    }
+    let result = lw.low.ctx.types.name(f.result);
+    let empty_tuple = lw.low.ctx.types.kind(f.result) == TyKind::Tuple
+        && lw.low.ctx.types.arity(f.result) == 0;
+    let k = lw.low.ctx.world.k;
+    if !k.is_integer(result) && result != k.unit && !empty_tuple {
+        return false;
+    }
+    let region = lw.low.ctx.world.k.region;
+    for i in 0..lw.low.ast.hds.len() {
+        if let Option::Some(h) = lw.low.ast.hds.try_get(i) {
+            if h.eff_name == region {
+                return builtin_region(in lw.low.ast, in lw.low.ctx.names, region);
+            }
+        }
+    }
+    false
 }
 
 const NEWLINE: u8 = 10;
@@ -1276,7 +1317,7 @@ fn entry_has_pulse_session(in lw: Lowered, in roots: Slice[u8]) -> bool {
 const FOREIGN_EFFECT: Str = "Ffi$";
 const TRACE_EFFECT: Str = "Trace";
 
-fn native_call_row(inout lw: Lowered, id: u32) -> u32 {
+fn native_call_row(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u32) -> u32 {
     let row = lw.low.ctx.types.row(id);
     if row.tail != 0 || row.n == 0 {
         return id;
@@ -1327,7 +1368,10 @@ fn native_call_row(inout lw: Lowered, id: u32) -> u32 {
 // where the encoder writes a Row type: the Row type of each function's
 // row (by IR AST function), also put in the program header of the
 // function lowered from it.
-fn effect_types(inout lw: Lowered, native_entry: bool) -> ChunkSeq[u32] {
+fn effect_types(
+    inout lw.{low.ast, low.ctx.names, low.ctx.types, low.program}: Lowered,
+    native_entry: bool
+) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut by_name: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..lw.low.ast.fns.len() {
@@ -1371,7 +1415,7 @@ fn effect_types(inout lw: Lowered, native_entry: bool) -> ChunkSeq[u32] {
 // preserving full rows (including marker effects) on both sides.
 pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[u8] {
     let mut lw = checked;
-    let views = element_view_sites(inout lw);
+    let views = element_view_sites(in lw);
     let rows = effect_types(inout lw, false);
     let mut facts = ChunkSeq::new[u64]();
     put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout facts);
@@ -1732,8 +1776,10 @@ const BOUND_WORDS: u64 = 2;
 // and each once; none when there are none. An element type whose mode is
 // unknown here counts as a view; a type parameter takes the bound of the
 // graph it is read in (`T: mod copy` is a copy element, not a view).
-pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
-    let views = element_view_sites(inout lw);
+pub fn element_view_spans(
+    in lw.{low.ast, low.ctx.names, low.ctx.types, low.ctx.world, low.program}: Lowered
+) -> ChunkSeq[u64] {
+    let views = element_view_sites(in lw);
     let mut words = ChunkSeq::with_capacity[u64](views.len() *% VIEW_SPAN_WORDS);
     for view in views.as_slice() {
         words.push(view.start);
@@ -1765,7 +1811,9 @@ fn view_index(sink candidates: ChunkSeq[SpanRow]) -> ChunkSeq[SpanRow] {
     unique
 }
 
-fn element_view_sites(inout lw: Lowered) -> ChunkSeq[SpanRow] {
+fn element_view_sites(
+    in lw.{low.ctx.types, low.ast, low.ctx.names, low.ctx.world, low.program}: Lowered
+) -> ChunkSeq[SpanRow] {
     let mut candidates = ChunkSeq::new[SpanRow]();
     let ex_len = lw.low.ast.exs.len();
     for ii in 0..ex_len {
@@ -1842,7 +1890,7 @@ fn element_view_sites(inout lw: Lowered) -> ChunkSeq[SpanRow] {
                         } else {
                             let elem = lw.low.ctx.types.arg(inst.ty, 0);
                             let mode = mode_of(
-                                inout lw.low.ctx.types,
+                                in lw.low.ctx.types,
                                 in lw.low.ctx.names,
                                 in lw.low.ctx.world,
                                 elem,
@@ -1886,7 +1934,7 @@ fn function_bounds(in program: Program, ha: u64) -> Bounds {
     r#out
 }
 
-fn drop_callee_types(inout lw: Lowered) {
+fn drop_callee_types(inout lw.{low.ast, low.ctx.world}: Lowered) {
     // The checker's expression types are sorted by source key, so
     // each callee's row is found by a binary search, not a scan of them
     // all: Stage 2's self-built heap frees nothing, and a scan per callee

@@ -53,19 +53,10 @@ fn text(inout r#out: ChunkSeq[u8], in s: Str) {
 }
 
 pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut n = value;
-    loop {
-        digits.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
-        n = n / DECIMAL_BASE;
-        if n == 0 {
-            break;
-        }
+    if value >= DECIMAL_BASE {
+        push_decimal(inout r#out, value / DECIMAL_BASE);
     }
-    let len = digits.len();
-    for i in 0..len {
-        r#out.push(byte(in digits.as_slice(), wrapping_sub(wrapping_sub(len, 1), i)));
-    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL_BASE));
 }
 
 // `String::from_utf8_lossy` of `bytes`, for a valid sequence copied and
@@ -81,7 +72,7 @@ pub fn push_lossy(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
             break;
         }
         let n = seq_len(in bytes, i);
-        let end = wrapping_add(i, n);
+        let end = i +% n;
         if n != 0 && end <= bytes.len() && is_utf8(in bytes[i..end]) {
             r#out.extend(in bytes[i..end]);
             i = end;
@@ -89,7 +80,7 @@ pub fn push_lossy(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
             r#out.push(REPLACEMENT_FIRST);
             r#out.push(REPLACEMENT_SECOND);
             r#out.push(REPLACEMENT_THIRD);
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
     }
 }
@@ -128,26 +119,20 @@ pub fn push_debug(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
     r#out.push(QUOTE);
 }
 
+const HEX_RADIX: u64 = 16;
+
 // `{:x}`.
 fn push_hex(inout r#out: ChunkSeq[u8], value: u64) {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut n = value;
-    loop {
-        let d = wrapping_u8(n & 15);
-        if d < 10 {
-            digits.push(wrapping_add(DIGIT_ZERO, d));
-        } else {
-            digits.push(wrapping_add(LETTER_A_LESS_TEN, d));
-        }
-        n = wrapping_shr_u64(n, 4);
-        if n == 0 {
-            break;
-        }
+    if value >= HEX_RADIX {
+        push_hex(inout r#out, value / HEX_RADIX);
     }
-    let len = digits.len();
-    for i in 0..len {
-        r#out.push(byte(in digits.as_slice(), wrapping_sub(wrapping_sub(len, 1), i)));
-    }
+    let digit = value % HEX_RADIX;
+    let base = if digit < DECIMAL_BASE {
+        DIGIT_ZERO
+    } else {
+        LETTER_A_LESS_TEN
+    };
+    r#out.push(base +% wrapping_u8(digit));
 }
 
 pub fn domain_name(tag: u8) -> Str {
@@ -273,7 +258,7 @@ struct Reader {
 
 fn read_u8(in b: Slice[u8], inout rd: Reader) -> u8 {
     let v = byte(in b, rd.at);
-    rd.at = wrapping_add(rd.at, 1);
+    rd.at = rd.at +% 1;
     v
 }
 
@@ -282,7 +267,7 @@ fn read_u64(in b: Slice[u8], inout rd: Reader) -> u64 {
         Option::Some(v) => v,
         Option::None => 0,
     };
-    rd.at = wrapping_add(rd.at, WORD_BYTES);
+    rd.at = rd.at +% WORD_BYTES;
     v
 }
 
@@ -291,19 +276,19 @@ fn read_u64(in b: Slice[u8], inout rd: Reader) -> u64 {
 fn read_span(in b: Slice[u8], inout rd: Reader, inout start: u64) -> u64 {
     let n = read_u64(in b, inout rd);
     start = rd.at;
-    rd.at = wrapping_add(rd.at, n);
+    rd.at = rd.at +% n;
     rd.at
 }
 
 fn push_id_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
-    let end = wrapping_add(rd.at, ID_BYTES);
+    let end = rd.at +% ID_BYTES;
     push_id(inout r#out, in b[rd.at..end]);
     rd.at = end;
 }
 
 // `DerivationKey`'s `Display`: `drv:b3v1:<hex>` of its 32 bytes.
 fn push_key_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
-    let end = wrapping_add(rd.at, DIGEST_BYTES);
+    let end = rd.at +% DIGEST_BYTES;
     text(inout r#out, in "drv:b3v1:");
     hex_into(in b[rd.at..end], inout r#out);
     rd.at = end;
@@ -328,35 +313,35 @@ fn push_debug_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
 pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
     let words = tree_scan(in enc);
     let n = words.len();
-    let end = wrapping_sub(n, 3);
-    let entries = wrapping_sub(end, 0) / 5;
+    let end = n -% 3;
+    let entries = (end -% 0) / 5;
     let mut previous_at: u64 = 0;
     let mut previous_len: u64 = 0;
     for k in 0..entries {
-        let base = wrapping_mul(k, 5);
+        let base = k *% 5;
         let at = word(in words.as_slice(), base);
-        let len = word(in words.as_slice(), wrapping_add(base, 1));
-        let size = word(in words.as_slice(), wrapping_add(base, 3));
-        let local = word(in words.as_slice(), wrapping_add(base, 4));
+        let len = word(in words.as_slice(), base +% 1);
+        let size = word(in words.as_slice(), base +% 3);
+        let local = word(in words.as_slice(), base +% 4);
         if local == 1 {
             text(inout r#out, in "entries are not in strictly ascending byte order (");
-            push_debug(inout r#out, in enc[previous_at..wrapping_add(previous_at, previous_len)]);
+            push_debug(inout r#out, in enc[previous_at..(previous_at +% previous_len)]);
             text(inout r#out, in " then ");
-            push_debug(inout r#out, in enc[at..wrapping_add(at, len)]);
+            push_debug(inout r#out, in enc[at..(at +% len)]);
             r#out.push(41);
             return;
         }
         if local == 2 {
             text(inout r#out, in "directory entry ");
-            push_debug(inout r#out, in enc[at..wrapping_add(at, len)]);
+            push_debug(inout r#out, in enc[at..(at +% len)]);
             text(inout r#out, in " carries a nonzero size");
             return;
         }
         if local != 0 {
             text(inout r#out, in "invalid entry name ");
-            push_debug(inout r#out, in enc[at..wrapping_add(at, len)]);
+            push_debug(inout r#out, in enc[at..(at +% len)]);
             text(inout r#out, in ": ");
-            text(inout r#out, in name_reason(wrapping_sub(local, 16)));
+            text(inout r#out, in name_reason(local -% 16));
             return;
         }
         previous_at = at;
@@ -364,8 +349,8 @@ pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
         let _ = size;
     }
     let status = word(in words.as_slice(), end);
-    let d1 = word(in words.as_slice(), wrapping_add(end, 1));
-    let d2 = word(in words.as_slice(), wrapping_add(end, 2));
+    let d1 = word(in words.as_slice(), end +% 1);
+    let d2 = word(in words.as_slice(), end +% 2);
     match status {
         1 => text(inout r#out, in "not a tree encoding (bad magic)"),
         2 => {
@@ -386,7 +371,7 @@ pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
         },
         _ => {
             text(inout r#out, in "invalid entry name ");
-            push_debug(inout r#out, in enc[d1..wrapping_add(d1, d2)]);
+            push_debug(inout r#out, in enc[d1..(d1 +% d2)]);
             text(inout r#out, in ": name is not valid UTF-8");
         },
     }
@@ -396,8 +381,8 @@ pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
 // fields and then its code, the last byte.
 pub fn error_text_of(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let code = byte(in reply, wrapping_sub(reply.len(), 1));
-    let b = reply[0..wrapping_sub(reply.len(), 1)];
+    let code = byte(in reply, reply.len() -% 1);
+    let b = reply[0..(reply.len() -% 1)];
     let mut rd = Reader { at: 0 };
     if code == E_IO {
         let op = read_u8(in b, inout rd);

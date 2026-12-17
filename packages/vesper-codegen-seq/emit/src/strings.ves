@@ -28,11 +28,11 @@ pub const STR_RESERVE: u64 = 10;
 const BOUNDARY_FAULT: i64 = 2;
 const UADD_OVERFLOW: u32 = 1;
 
-fn str_word(inout b: Builder, ptr: Value, offset: i32) -> Value {
+fn str_word(inout b.{raw}: Builder, ptr: Value, offset: i32) -> Value {
     ins_load(inout b, ty_i64(), PLAIN, ptr, offset)
 }
 
-fn str_value(inout b: Builder, in m: Module, len: Value, cap: Value, data: Value) -> Value {
+fn str_value(inout b.{raw}: Builder, in m: Module, len: Value, cap: Value, data: Value) -> Value {
     let ptr = alloc(inout b, in m, 24);
     ins_store(inout b, PLAIN, len, ptr, LEN);
     ins_store(inout b, PLAIN, cap, ptr, CAP);
@@ -40,13 +40,13 @@ fn str_value(inout b: Builder, in m: Module, len: Value, cap: Value, data: Value
     ptr
 }
 
-fn str_byte(inout b: Builder, value: Value, i: Value) -> Value {
+fn str_byte(inout b.{raw}: Builder, value: Value, i: Value) -> Value {
     let data = str_word(inout b, value, DATA);
     let at = ins_iadd(inout b, data, i);
     ins_uload8(inout b, ty_i64(), PLAIN, at, 0)
 }
 
-fn str_boundary(inout b: Builder, in m: Module, value: Value, i: Value, len: Value) -> Value {
+fn str_boundary(inout b.{raw}: Builder, in m: Module, value: Value, i: Value, len: Value) -> Value {
     let at_end = ins_icmp(inout b, cc_eq(), i, len);
     let scratch = alloc(inout b, in m, 8);
     let data = str_word(inout b, value, DATA);
@@ -58,7 +58,13 @@ fn str_boundary(inout b: Builder, in m: Module, value: Value, i: Value, len: Val
     ins_bor(inout b, at_end, lead)
 }
 
-fn str_reserve(inout b: Builder, inout m: Module, h: Value, needed: Value) {
+fn str_reserve(
+    inout b.{raw}: Builder,
+    inout m: Module,
+    inout a: ChunkSeq[u32],
+    h: Value,
+    needed: Value
+) {
     let cap = str_word(inout b, h, CAP);
     let fits = ins_icmp(inout b, cc_ule(), needed, cap);
     let grow = create_block(inout b);
@@ -66,8 +72,7 @@ fn str_reserve(inout b: Builder, inout m: Module, h: Value, needed: Value) {
     ins_brif0(inout b, fits, done, grow);
     switch_to_block(inout b, grow);
     let stride = ins_iconst(inout b, ty_i64(), 1);
-    let args = ChunkSeq::new[u32]();
-    let mut a = args;
+    a.clear();
     a.push(h.id);
     a.push(stride.id);
     a.push(needed.id);
@@ -78,28 +83,41 @@ fn str_reserve(inout b: Builder, inout m: Module, h: Value, needed: Value) {
 
 // `str_append`: `n` bytes from `src` appended to the string at `h`, grown
 // first when past its capacity (the body hook's `push_str` too).
-pub fn str_append(inout b: Builder, inout m: Module, h: Value, src: Value, n: Value) {
+pub fn str_append(
+    inout b.{raw}: Builder,
+    inout m: Module,
+    inout args: ChunkSeq[u32],
+    h: Value,
+    src: Value,
+    n: Value
+) {
     let len = str_word(inout b, h, LEN);
     let needed = ins_iadd(inout b, len, n);
-    str_reserve(inout b, inout m, h, needed);
+    str_reserve(inout b, inout m, inout args, h, needed);
     let data = str_word(inout b, h, DATA);
     let dst = ins_iadd(inout b, data, len);
     seq_copy_run(inout b, in m, dst, src, n);
     ins_store(inout b, PLAIN, needed, h, LEN);
 }
 
-fn cont_byte(inout b: Builder, c: Value, shift: i64) -> Value {
+fn cont_byte(inout b.{raw}: Builder, c: Value, shift: i64) -> Value {
     let v = ins_ushr_imm(inout b, c, shift);
     let v = ins_band_imm(inout b, v, 63);
     ins_bor_imm(inout b, v, 128)
 }
 
-fn lead_byte(inout b: Builder, c: Value, shift: i64, tag: i64) -> Value {
+fn lead_byte(inout b.{raw}: Builder, c: Value, shift: i64, tag: i64) -> Value {
     let v = ins_ushr_imm(inout b, c, shift);
     ins_bor_imm(inout b, v, tag)
 }
 
-pub fn str_push_char(inout b: Builder, inout m: Module, s: Value, c: Value) -> Value {
+pub fn str_push_char(
+    inout b.{raw}: Builder,
+    inout m: Module,
+    inout args: ChunkSeq[u32],
+    s: Value,
+    c: Value
+) -> Value {
     let scratch = alloc(inout b, in m, 8);
     let one = ins_icmp_imm(inout b, cc_ult(), c, 128);
     let two = ins_icmp_imm(inout b, cc_ult(), c, 2048);
@@ -152,7 +170,7 @@ pub fn str_push_char(inout b: Builder, inout m: Module, s: Value, c: Value) -> V
     let done = create_block(inout b);
     ins_brif0(inout b, valid, push, done);
     switch_to_block(inout b, push);
-    str_append(inout b, inout m, s, scratch, width);
+    str_append(inout b, inout m, inout args, s, scratch, width);
     ins_jump0(inout b, done);
     switch_to_block(inout b, done);
     ins_uextend(inout b, ty_i64(), valid)
@@ -161,7 +179,13 @@ pub fn str_push_char(inout b: Builder, inout m: Module, s: Value, c: Value) -> V
 // `StrOp::SubStr` of the string `s` from `lo` to `hi`: an interval or
 // char-boundary fault reports (`vesper_seq_fault`) and gives an empty view.
 // Also the scalar body emitter's.
-pub fn str_sub_str(inout b: Builder, inout m: Module, s: Value, lo: Value, hi: Value) -> Value {
+pub fn str_sub_str(
+    inout b.{raw}: Builder,
+    inout m: Module,
+    s: Value,
+    lo: Value,
+    hi: Value
+) -> Value {
     let len = str_word(inout b, s, LEN);
     let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
     let inside = ins_icmp(inout b, cc_ule(), hi, len);
@@ -207,7 +231,7 @@ pub fn str_sub_str(inout b: Builder, inout m: Module, s: Value, lo: Value, hi: V
     str_value(inout b, in m, n, z, at)
 }
 
-pub fn emit_str_order(inout b: Builder, x: Value, y: Value) -> Value {
+pub fn emit_str_order(inout b.{raw}: Builder, x: Value, y: Value) -> Value {
     let xl = ins_load(inout b, ty_i64(), PLAIN, x, LEN);
     let yl = ins_load(inout b, ty_i64(), PLAIN, y, LEN);
     let xd = ins_load(inout b, ty_i64(), PLAIN, x, DATA);

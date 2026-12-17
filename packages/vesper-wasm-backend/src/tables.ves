@@ -16,10 +16,10 @@ use self::enc::{
     Code, OP_BLOCK, OP_ELSE, OP_END, OP_I32_AND, OP_I32_EQ, OP_I32_OR, OP_I64_ADD, OP_I64_AND,
     OP_I64_EQZ, OP_I64_EXTEND_I32_U, OP_I64_GE_U, OP_I64_GT_U, OP_I64_LE_U, OP_I64_LT_U, OP_I64_NE,
     OP_I64_OR, OP_I64_SHL, OP_I64_SHR_U, OP_I64_SUB, OP_IF, OP_LOOP, OP_RETURN, OP_SELECT,
-    OP_I64_EQ, OP_UNREACHABLE, code_for
+    OP_I64_EQ, OP_UNREACHABLE, code_for, VIEW_LEN_SHIFT, WIDE_VIEW_LEN_SHIFT, BUILDER_VIEW_LEN_SHIFT
 };
 use self::ir::{FnInfo};
-use self::lower::{L, lowerer_new, set64};
+use self::lower::{L, lowerer_new, set64, checkout, recycle};
 use self::module::{Builder, PAGE_BYTES, wide_heap};
 use self::plan::{
     Cx, Inst, SH_ENUM, SH_SCALAR, SH_STR, SH_STRUCT, SH_TUPLE, Syms, dummy_cx, empty_plan
@@ -33,9 +33,7 @@ const U_EXTERNAL_FUNCTION: u8 = 11;
 const U_OPERATION: u8 = 13;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
-// `enc::VIEW_LEN_SHIFT` and `enc::WIDE_VIEW_LEN_SHIFT`.
-const VIEW_LEN_SHIFT: i64 = 32;
-const WIDE_VIEW_LEN_SHIFT: i64 = 34;
+const U128_WORD_COUNT: u64 = 2;
 const TABLE_PREFIX: Str = "$table$";
 const NEGATION_OPERATOR: Str = "-";
 const F32_SIGN_BIT: u64 = 2147483648;
@@ -84,23 +82,6 @@ impl L {
         addr
     }
 
-    fn static_words(inout self, in words: ChunkSeq[u64]) -> u64 {
-        let count = words.len();
-        if count == 0 {
-            return 0;
-        }
-        let mut bytes = ChunkSeq::new[u8]();
-        for i in 0..count {
-            let word_val = u64_at(in words, i);
-            for byte_index in 0..8 {
-                bytes.push(wrapping_u8(
-                    wrapping_shr_u64(word_val, wrapping_u32((byte_index *% 8))) & 255
-                ));
-            }
-        }
-        self.builder.data(in bytes)
-    }
-
     // Evaluate the straight-line initializer into the Wasm layout. An
     // aggregate word is the address of its immutable data.
     fn constant_value(inout self, name: u32) -> u64 eff [Fail[WErr]] {
@@ -113,8 +94,8 @@ impl L {
             Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
         }
         let blk = self.ctx.ir.program.block(row.b0);
-        let mut dests = ChunkSeq::new[u64]();
-        let mut vals = ChunkSeq::new[u64]();
+        let mut dests = checkout(inout self.cur_fn.work.words);
+        let mut vals = checkout(inout self.cur_fn.work.words);
         let mut result = if blk.term == Term::Return {
             self.ctx.ir.word(blk.ta)
         } else {
@@ -136,10 +117,10 @@ impl L {
                     let addr = self.string_literal(text);
                     self.literal_view(add(addr, 8), self.ctx.names.size(text))
                 } else if self.is_u128(instr.ty) {
-                    let mut wide_words = ChunkSeq::new[u64]();
-                    wide_words.push(lo);
-                    wide_words.push(hi);
-                    self.static_words(in wide_words)
+                    let (addr, start) = self.builder.data_words(U128_WORD_COUNT);
+                    self.builder.set_data_word(start, 0, lo);
+                    self.builder.set_data_word(start, 1, hi);
+                    addr
                 } else {
                     wrapping_u64(self.constant_bits(lit_kind, lo, hi, instr.ty))
                 }
@@ -168,22 +149,21 @@ impl L {
                     self.constant_value(callee)
                 }
             } else if instr.op == Op::Tuple {
-                let mut words = ChunkSeq::new[u64]();
                 let n_elems = self.ctx.ir.word(args_at);
+                let (addr, start) = self.builder.data_words(n_elems);
                 for i in 0..n_elems {
                     let elem_val = self.ctx.ir.word(add(inc(args_at), i));
-                    words.push(lookup_word(in dests, in vals, elem_val));
+                    self.builder.set_data_word(start, i, lookup_word(in dests, in vals, elem_val));
                 }
-                self.static_words(in words)
+                addr
             } else if instr.op == Op::Data {
                 let cname = n32(self.ctx.ir.word(args_at));
                 let (index, is_enum, shape) = self.ctx.variant_of(instr.ty, cname);
                 let n_fields = self.ctx.field_count(shape, index);
                 let base: u64 = if is_enum { 1 } else { 0 };
-                let mut words = ChunkSeq::new[u64]();
-                words.resize(add(n_fields, base), 0);
+                let (addr, start) = self.builder.data_words(add(n_fields, base));
                 if is_enum {
-                    set64(inout words, 0, index);
+                    self.builder.set_data_word(start, 0, index);
                 }
                 let n = self.ctx.ir.word(inc(args_at));
                 for i in 0..n {
@@ -194,9 +174,9 @@ impl L {
                         Fail::raise(werr(K_INVALID, 0, 195));
                     }
                     let field_word = lookup_word(in dests, in vals, vid);
-                    set64(inout words, wrapping_u32(add(slot, base)), field_word);
+                    self.builder.set_data_word(start, add(slot, base), field_word);
                 }
-                self.static_words(in words)
+                addr
             } else {
                 Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
                 0
@@ -204,7 +184,10 @@ impl L {
             dests.push(w(instr.dest));
             vals.push(word_val);
         }
-        lookup_word(in dests, in vals, result)
+        let value = lookup_word(in dests, in vals, result);
+        recycle(inout self.cur_fn.work.words, sink vals);
+        recycle(inout self.cur_fn.work.words, sink dests);
+        value
     }
 
     // A host capability of the plan: the WASI libraries.
@@ -246,7 +229,10 @@ impl L {
         false
     }
 
-    fn is_inline_scalar(inout self, ty: u32) -> bool {
+    fn is_inline_scalar(
+        inout self.{ctx.syms.i128_, ctx.syms.u128_, ctx.types, ctx.known},
+        ty: u32
+    ) -> bool {
         if self.is_u128(ty) {
             return false;
         }
@@ -293,13 +279,7 @@ impl L {
             return 0;
         }
         if shape.kind == SH_TUPLE {
-            if mode_of(
-                inout self.ctx.types,
-                in self.ctx.names,
-                in self.ctx.world,
-                shape.ty,
-                in bounds
-            )
+            if mode_of(in self.ctx.types, in self.ctx.names, in self.ctx.world, shape.ty, in bounds)
                 != TyMode::Copy
             {
                 return NONE64;
@@ -319,7 +299,7 @@ impl L {
                     return NONE64;
                 }
             } else if mode_of(
-                inout self.ctx.types,
+                in self.ctx.types,
                 in self.ctx.names,
                 in self.ctx.world,
                 shape.ty,
@@ -345,7 +325,7 @@ impl L {
                     return NONE64;
                 }
             } else if mode_of(
-                inout self.ctx.types,
+                in self.ctx.types,
                 in self.ctx.names,
                 in self.ctx.world,
                 shape.ty,
@@ -393,7 +373,10 @@ impl L {
     // Mark the current function when its body calls a function that moves
     // the heap pointer, itself or through its callees (see
     // `emit_scalar_return_rewind`).
-    pub fn scan_heap_moves(inout self, fn_index: u64) {
+    pub fn scan_heap_moves(
+        inout self.{cur_fn.heap_moves, ctx.ir.program, heap_movers},
+        fn_index: u64
+    ) {
         let name = self.ctx.ir.program.function(fn_index).name;
         self.cur_fn.heap_moves = self.heap_movers.try_get(w(name)).unwrap_or(1) != 0;
     }
@@ -405,13 +388,13 @@ impl L {
     pub fn find_heap_movers(inout self) {
         let name_count = self.ctx.names.len();
         self.heap_movers.resize(name_count, 0);
-        let mut heads = ChunkSeq::new[u64]();
+        let mut heads = checkout(inout self.cur_fn.work.words);
         heads.resize(name_count, 0);
         // Reverse edges by callee symbol. Heads and links are one-based
         // indices so the same zero sentinel works for both.
-        let mut callers = ChunkSeq::new[u32]();
-        let mut next = ChunkSeq::new[u64]();
-        let mut pending = ChunkSeq::new[u32]();
+        let mut callers = checkout(inout self.cur_fn.work.ids);
+        let mut next = checkout(inout self.cur_fn.work.words);
+        let mut pending = checkout(inout self.cur_fn.work.ids);
         for fn_index in 0..self.ctx.ir.program.fn_count() {
             let row = self.ctx.ir.program.function(fn_index);
             let name = w(row.name);
@@ -459,6 +442,10 @@ impl L {
                 }
             }
         }
+        recycle(inout self.cur_fn.work.ids, sink pending);
+        recycle(inout self.cur_fn.work.words, sink next);
+        recycle(inout self.cur_fn.work.ids, sink callers);
+        recycle(inout self.cur_fn.work.words, sink heads);
     }
 
     // Whether `callee` is a heap intrinsic that moves the heap pointer.
@@ -801,7 +788,9 @@ impl L {
 
     // The view of `len` static bytes at `addr` (`Code::view_shift`).
     pub fn literal_view(in self, addr: u64, len: u64) -> u64 {
-        let shift = if self.heap_wide() {
+        let shift = if self.ctx.facts.builder_heap {
+            BUILDER_VIEW_LEN_SHIFT
+        } else if self.heap_wide() {
             WIDE_VIEW_LEN_SHIFT
         } else {
             VIEW_LEN_SHIFT
@@ -809,7 +798,28 @@ impl L {
         addr | wrapping_shl_u64(len, wrapping_u32(wrapping_u64(shift)))
     }
 
-    pub fn pre_reserve_define_all(inout self) -> ChunkSeq[u64] {
+    pub fn pre_reserve_define_all(
+        inout self.{
+            builder.bodies,
+            builder.data,
+            builder.declared,
+            builder.funcs,
+            builder.table,
+            builder.types,
+            builder.vals,
+            copy_fns,
+            ctx.names,
+            ctx.types,
+            eq,
+            eq_pending,
+            hcap_name,
+            hcap_off,
+            strings,
+            tables,
+            trampolines,
+            wide_fns
+        }
+    ) -> ChunkSeq[u64] {
         let m_types = (self.builder.types.len() +% 2048);
         let m_vals = (self.builder.vals.len() +% 16384);
         let m_funcs = (self.builder.funcs.len() +% 8192);
@@ -1211,75 +1221,75 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         syms: ctx_syms,
     };
     let fresh_builder = Builder {
-        imports: imports,
-        data: data,
-        gap_at: gap_at,
-        gap: gap,
-        heap_global: heap_global,
-        data_start: data_start,
-        workers: workers,
-        types: types,
-        vals: vals,
+        imports,
+        data,
+        gap_at,
+        gap,
+        heap_global,
+        data_start,
+        workers,
+        types,
+        vals,
         funcs: b_funcs,
-        bodies: bodies,
-        globals: globals,
-        table: table,
-        continuation_type: continuation_type,
-        declared: declared,
-        tags: tags,
-        exports: exports,
-        text: text,
+        bodies,
+        globals,
+        table,
+        continuation_type,
+        declared,
+        tags,
+        exports,
+        text,
     };
     let fresh_lowerer = L {
         ctx: fresh_ctx,
-        plan: plan,
+        plan,
         builder: fresh_builder,
-        funcs: funcs,
-        heap: heap,
-        prof_site: prof_site,
-        prof_n: prof_n,
-        prof_peak_n: prof_peak_n,
-        prof_log: prof_log,
-        prof_peak: prof_peak,
-        abort: abort,
-        may_abort: may_abort,
-        non_aborting: non_aborting,
-        exit_owner: exit_owner,
-        exit_value: exit_value,
-        cps: cps,
-        tail_mark: tail_mark,
-        region_free: region_free,
-        env_keys: env_keys,
-        env_globals: env_globals,
-        alloc: alloc,
-        dispatch_ty: dispatch_ty,
-        fx: fx,
-        cps_points: cps_points,
-        eq: eq,
-        eq_pending: eq_pending,
-        trampolines: trampolines,
-        h_str_eq: h_str_eq,
-        h_fmod: h_fmod,
-        h_seq_reserve: h_seq_reserve,
-        h_bytes_eq: h_bytes_eq,
-        h_bytes_cmp: h_bytes_cmp,
-        h_utf8: h_utf8,
-        host: host,
-        seqs: seqs,
+        funcs,
+        heap,
+        prof_site,
+        prof_n,
+        prof_peak_n,
+        prof_log,
+        prof_peak,
+        abort,
+        may_abort,
+        non_aborting,
+        exit_owner,
+        exit_value,
+        cps,
+        tail_mark,
+        region_free,
+        env_keys,
+        env_globals,
+        alloc,
+        dispatch_ty,
+        fx,
+        cps_points,
+        eq,
+        eq_pending,
+        trampolines,
+        h_str_eq,
+        h_fmod,
+        h_seq_reserve,
+        h_bytes_eq,
+        h_bytes_cmp,
+        h_utf8,
+        host,
+        seqs,
         box_bytes,
         caller_slots,
-        strings: strings,
-        tables: tables,
-        wide_fns: wide_fns,
+        strings,
+        tables,
+        wide_fns,
         copy_fns: copies,
-        hfns: hfns,
-        hcap_name: hcap_name,
-        hcap_off: hcap_off,
-        arity: arity,
-        instructions: instructions,
-        max_instructions: max_instructions,
-        heap_movers: heap_movers,
-        cur_fn: cur_fn,
+        hfns,
+        hcap_name,
+        hcap_off,
+        arity,
+        instructions,
+        max_instructions,
+        heap_movers,
+        cur_fn,
     };
     let next_perm = stage2_heap_swap(scratch_at_rebuild);
     (fresh_lowerer, next_perm)

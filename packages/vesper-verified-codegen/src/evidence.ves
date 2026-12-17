@@ -11,7 +11,9 @@
 
 use self::lower::{E_INVALID, U_EFFECT, U_MATCH, VErr, ap, err, tx, unsup};
 use self::exprs::{Ex, Hx, P_BIND, P_WILD, X_HANDLE, nested_instance, nested_name};
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, push_decimal, return_vector, take_vector, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{EffNode, TyKind, Types};
 use @vesper/check-data::input::{Ctx};
@@ -33,7 +35,7 @@ fn set32(inout t: ChunkSeq[u32], i: u64, v: u32) {
     let ok = t.try_set(i, v);
 }
 
-fn fn_at(in fns: ChunkSeq[FnRow], i: u64) -> FnRow {
+fn fn_at(in fns: Slice[FnRow], i: u64) -> FnRow {
     match fns.try_get(i) {
         Option::Some(x) => x,
         Option::None => FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 0, ta: 0, tn: 0 },
@@ -66,17 +68,17 @@ pub fn less(in names: Names, a: u32, b: u32) -> bool {
 
 // ----- the header ---------------------------------------------------------------
 
-// The parameters (names, types) of `f`.
-fn params_of(in p: Program, f: FnRow, inout names: ChunkSeq[u32], inout tys: ChunkSeq[u32]) {
-    let mut at = f.ha;
-    let np = p.op(at);
-    at = inc(at);
-    for i in 0..np {
-        names.push(n32(p.op(at)));
-        let k = p.op(add(at, 2));
-        tys.push(n32(p.op(add(at, add(3, k)))));
-        at = add(at, add(6, k));
-    }
+const PARAM_PATH_COUNT: u64 = 2;
+const PARAM_TYPE_OFFSET: u64 = 3;
+const PARAM_FIXED_WORDS: u64 = 6;
+
+// Read the next parameter directly from its variable-width header row.
+fn next_parameter(in p: Program, inout at: u64) -> (u32, u32) {
+    let name = n32(p.op(at));
+    let paths = p.op(add(at, PARAM_PATH_COUNT));
+    let ty = n32(p.op(add(at, add(PARAM_TYPE_OFFSET, paths))));
+    at = add(at, add(PARAM_FIXED_WORDS, paths));
+    (name, ty)
 }
 
 // The index of the header's locals count word.
@@ -85,16 +87,16 @@ fn locals_at(in p: Program, f: FnRow) -> u64 {
     let np = p.op(at);
     at = inc(at);
     for i in 0..np {
-        let k = p.op(add(at, 2));
-        at = add(at, add(6, k));
+        let k = p.op(add(at, PARAM_PATH_COUNT));
+        at = add(at, add(PARAM_FIXED_WORDS, k));
     }
     at = add(at, 2);
     let nb = p.op(at);
-    at = add(at, add(1, wrapping_mul(nb, 2)));
+    at = add(at, add(1, nb *% 2));
     let nc = p.op(at);
     at = add(at, add(1, nc));
     let nv = p.op(at);
-    add(at, add(1, wrapping_mul(nv, 2)))
+    add(at, add(1, nv *% 2))
 }
 
 // Whether `s` names a parameter or a local of `f`.
@@ -106,13 +108,13 @@ fn is_bound(in p: Program, f: FnRow, s: u32) -> bool {
         if n32(p.op(at)) == s {
             return true;
         }
-        let k = p.op(add(at, 2));
-        at = add(at, add(6, k));
+        let k = p.op(add(at, PARAM_PATH_COUNT));
+        at = add(at, add(PARAM_FIXED_WORDS, k));
     }
     let la = locals_at(in p, f);
     let nl = p.op(la);
     for i in 0..nl {
-        if n32(p.op(add(inc(la), wrapping_mul(i, 2)))) == s {
+        if n32(p.op(add(inc(la), i *% 2))) == s {
             return true;
         }
     }
@@ -152,13 +154,13 @@ fn copy_header(inout p: Program, f: FnRow, in drop: ChunkSeq[u32]) -> (u64, u64)
         if !has32(in drop, n32(p.op(scan))) {
             kept = inc(kept);
         }
-        let k = p.op(add(scan, 2));
-        scan = add(scan, add(6, k));
+        let k = p.op(add(scan, PARAM_PATH_COUNT));
+        scan = add(scan, add(PARAM_FIXED_WORDS, k));
     }
     p.put(kept, Tag::Raw);
     for i in 0..np {
-        let k = p.op(add(at, 2));
-        let len = add(6, k);
+        let k = p.op(add(at, PARAM_PATH_COUNT));
+        let len = add(PARAM_FIXED_WORDS, k);
         if !has32(in drop, n32(p.op(at))) {
             for j in at..add(at, len) {
                 copy_word(inout p, j);
@@ -173,19 +175,19 @@ fn copy_header(inout p: Program, f: FnRow, in drop: ChunkSeq[u32]) -> (u64, u64)
     let nl = p.op(la);
     let mut kl: u64 = 0;
     for i in 0..nl {
-        if !has32(in drop, n32(p.op(add(inc(la), wrapping_mul(i, 2))))) {
+        if !has32(in drop, n32(p.op(add(inc(la), i *% 2)))) {
             kl = inc(kl);
         }
     }
     p.put(kl, Tag::Raw);
     for i in 0..nl {
-        let k = add(inc(la), wrapping_mul(i, 2));
+        let k = add(inc(la), i *% 2);
         if !has32(in drop, n32(p.op(k))) {
             copy_word(inout p, k);
             copy_word(inout p, inc(k));
         }
     }
-    (start, wrapping_sub(p.ops.len(), start))
+    (start, p.ops.len() -% start)
 }
 
 // ----- uses -----------------------------------------------------------------------
@@ -224,27 +226,32 @@ fn bump(inout counts: ChunkSeq[u32], v: u64) {
 
 // ----- names ----------------------------------------------------------------------
 
+const SUFFIX_OPEN: u8 = 60;
+const SUFFIX_CLOSE: u8 = 62;
+const SUFFIX_SEPARATOR: u8 = 44;
+const SUFFIX_ASSIGN: u8 = 61;
+
 // `with_suffix(name, item)`: `item` added to the instance suffix of `name`.
 fn with_suffix(inout names: Names, name: u32, in item: ChunkSeq[u8]) -> u32 {
     let n = names.size(name);
     let mut lt = false;
     for i in 0..n {
-        if names.byte(name, i) == 60 {
+        if names.byte(name, i) == SUFFIX_OPEN {
             lt = true;
         }
     }
     let mut t = ChunkSeq::new[u8]();
-    if lt && n > 0 && names.byte(name, wrapping_sub(n, 1)) == 62 {
-        for i in 0..wrapping_sub(n, 1) {
+    if lt && n > 0 && names.byte(name, n -% 1) == SUFFIX_CLOSE {
+        for i in 0..(n -% 1) {
             t.push(names.byte(name, i));
         }
-        t.push(44);
+        t.push(SUFFIX_SEPARATOR);
     } else {
         names.write(name, inout t);
-        t.push(60);
+        t.push(SUFFIX_OPEN);
     }
     t.extend(in item.as_slice());
-    t.push(62);
+    t.push(SUFFIX_CLOSE);
     names.intern(in t.as_slice())
 }
 
@@ -281,7 +288,7 @@ fn nested_of(
 fn alias_or(in p: Program, at: u64, s: u32) -> u32 {
     let n = p.op(at);
     for i in 0..n {
-        let k = add(inc(at), wrapping_mul(i, 2));
+        let k = add(inc(at), i *% 2);
         if n32(p.op(k)) == s {
             return n32(p.op(inc(k)));
         }
@@ -324,25 +331,34 @@ fn rebuild(
         p.blocks.push(BlockRow {
             ha: blk.ha,
             hn: blk.hn,
-            i0: i0,
-            ic: wrapping_sub(p.insts.len(), i0),
+            i0,
+            ic: p.insts.len() -% i0,
             term: blk.term,
             ta: blk.ta,
             tn: blk.tn
         });
     }
-    FnRow { name: name, ha: ha, hn: hn, b0: b0, bc: f.bc, ta: f.ta, tn: f.tn }
+    FnRow { name, ha, hn, b0, bc: f.bc, ta: f.ta, tn: f.tn }
 }
 
 // Install `row` as the function of its name.
-fn install(inout p: Program, inout idx: ChunkSeq[u32], row: FnRow) {
+fn install(inout p.{fns}: Program, inout idx: ChunkSeq[u32], row: FnRow) {
     let k = w(u32_at(in idx, w(row.name)));
     if k != 0 {
-        let ok = p.fns.try_set(wrapping_sub(k, 1), row);
+        let ok = p.fns.try_set(k -% 1, row);
         return;
     }
     p.fns.push(row);
     set32(inout idx, w(row.name), n32(p.fns.len()));
+}
+
+// Read analysis is complete before descending into nested handlers. Children
+// can reuse these buffers even when their caller has more siblings to visit.
+struct ReadAnalysis {
+    destinations: ChunkSeq[u32],
+    targets: ChunkSeq[u32],
+    counts: ChunkSeq[u32],
+    called: ChunkSeq[u32]
 }
 
 // `substitute_tree`: copy `old` (and its nested functions) as `new` with the
@@ -357,16 +373,17 @@ fn substitute_tree(
     new: u32,
     in keys: ChunkSeq[u32],
     in vals: ChunkSeq[u32],
-    inout made: ChunkSeq[FnRow]
+    inout made: ChunkSeq[FnRow],
+    inout work: ReadAnalysis
 ) -> bool {
     let fx = w(u32_at(in idx, w(old)));
     if fx == 0 {
         return false;
     }
-    let f = fn_at(in p.fns, wrapping_sub(fx, 1));
+    let f = fn_at(in p.fns.as_slice(), fx -% 1);
     // reads of a substituted parameter: (dest, target)
-    let mut td = ChunkSeq::new[u32]();
-    let mut tt = ChunkSeq::new[u32]();
+    work.destinations.clear();
+    work.targets.clear();
     for bi in 0..f.bc {
         let blk = p.block(add(f.b0, bi));
         for k in 0..blk.ic {
@@ -378,8 +395,8 @@ fn substitute_tree(
                         if p.path(p.op(inc(i.a))).n != 0 {
                             return false;
                         }
-                        td.push(i.dest);
-                        tt.push(u32_at(in vals, j));
+                        work.destinations.push(i.dest);
+                        work.targets.push(u32_at(in vals, j));
                     }
                 }
             }
@@ -387,30 +404,30 @@ fn substitute_tree(
     }
     // Every read of a substituted parameter is the callee of one indirect
     // call.
-    let mut counts = ChunkSeq::new[u32]();
-    use_counts(in p, f, inout counts);
-    let mut called = ChunkSeq::new[u32]();
+    work.counts.clear();
+    use_counts(in p, f, inout work.counts);
+    work.called.clear();
     for bi in 0..f.bc {
         let blk = p.block(add(f.b0, bi));
         for k in 0..blk.ic {
             let i = p.inst(add(blk.i0, k));
             if i.op == Op::Indirect {
                 let callee = n32(p.op(i.a));
-                if has32(in td, callee) {
+                if has32(in work.destinations, callee) {
                     let n = p.op(inc(i.a));
                     for j in 0..n {
-                        if has32(in td, n32(p.op(add(add(i.a, 3), wrapping_mul(j, 4))))) {
+                        if has32(in work.destinations, n32(p.op(add(add(i.a, 3), j *% 4)))) {
                             return false;
                         }
                     }
-                    called.push(callee);
+                    work.called.push(callee);
                 }
             }
         }
     }
-    for j in 0..td.len() {
-        let v = u32_at(in td, j);
-        if !has32(in called, v) || u32_at(in counts, w(v)) != 1 {
+    for j in 0..work.destinations.len() {
+        let v = u32_at(in work.destinations, j);
+        if !has32(in work.called, v) || u32_at(in work.counts, w(v)) != 1 {
             return false;
         }
     }
@@ -423,15 +440,15 @@ fn substitute_tree(
         let i0 = p.insts.len();
         for k in 0..blk.ic {
             let mut i = p.inst(add(blk.i0, k));
-            if has32(in td, i.dest) {
+            if has32(in work.destinations, i.dest) {
                 continue;
             }
             if i.op == Op::Indirect {
                 let callee = n32(p.op(i.a));
-                for j in 0..td.len() {
-                    if u32_at(in td, j) == callee {
+                for j in 0..work.destinations.len() {
+                    if u32_at(in work.destinations, j) == callee {
                         let a = p.ops.len();
-                        p.put(w(u32_at(in tt, j)), Tag::Name);
+                        p.put(w(u32_at(in work.targets, j)), Tag::Name);
                         for q in inc(i.a)..add(i.a, i.n) {
                             copy_word(inout p, q);
                         }
@@ -439,7 +456,7 @@ fn substitute_tree(
                         p.put(0, Tag::OptName);
                         i.op = Op::Call;
                         i.a = a;
-                        i.n = wrapping_sub(p.ops.len(), a);
+                        i.n = p.ops.len() -% a;
                     }
                 }
             } else if i.op == Op::Closure {
@@ -458,21 +475,21 @@ fn substitute_tree(
         p.blocks.push(BlockRow {
             ha: blk.ha,
             hn: blk.hn,
-            i0: i0,
-            ic: wrapping_sub(p.insts.len(), i0),
+            i0,
+            ic: p.insts.len() -% i0,
             term: blk.term,
             ta: blk.ta,
             tn: blk.tn
         });
     }
-    made.push(FnRow { name: new, ha: ha, hn: hn, b0: b0, bc: f.bc, ta: f.ta, tn: f.tn });
+    made.push(FnRow { name: new, ha, hn, b0, bc: f.bc, ta: f.ta, tn: f.tn });
     for q in 0..nested.len() {
         let i = match nested.try_get(q) {
             Option::Some(x) => x,
             Option::None => p.inst(0),
         };
-        let mut olds = ChunkSeq::new[u32]();
-        let mut news = ChunkSeq::new[u32]();
+        let mut olds = take_vector[u32](inout c.types.work.ids);
+        let mut news = take_vector[u32](inout c.types.work.ids);
         nested_of(inout c.names, in p, in ex, old, i, inout olds);
         nested_of(inout c.names, in p, in ex, new, i, inout news);
         let aliases = add(i.a, 3);
@@ -482,14 +499,12 @@ fn substitute_tree(
             if hx == 0 {
                 continue;
             }
-            let h = fn_at(in p.fns, wrapping_sub(hx, 1));
-            let mut pn = ChunkSeq::new[u32]();
-            let mut pt = ChunkSeq::new[u32]();
-            params_of(in p, h, inout pn, inout pt);
-            let mut ik = ChunkSeq::new[u32]();
-            let mut iv = ChunkSeq::new[u32]();
-            for r in 0..pn.len() {
-                let name = u32_at(in pn, r);
+            let h = fn_at(in p.fns.as_slice(), hx -% 1);
+            let mut parameter = inc(h.ha);
+            let mut ik = take_vector[u32](inout c.types.work.ids);
+            let mut iv = take_vector[u32](inout c.types.work.ids);
+            for r in 0..p.op(h.ha) {
+                let (name, _) = next_parameter(in p, inout parameter);
                 let source = alias_or(in p, aliases, name);
                 for s in 0..keys.len() {
                     if u32_at(in keys, s) == source {
@@ -498,7 +513,7 @@ fn substitute_tree(
                     }
                 }
             }
-            if !substitute_tree(
+            let copied = substitute_tree(
                 inout c,
                 inout p,
                 in ex,
@@ -507,25 +522,179 @@ fn substitute_tree(
                 u32_at(in news, j),
                 in ik,
                 in iv,
-                inout made
-            ) {
+                inout made,
+                inout work
+            );
+            return_vector(inout c.types.work.ids, sink iv);
+            return_vector(inout c.types.work.ids, sink ik);
+            if !copied {
+                return_vector(inout c.types.work.ids, sink news);
+                return_vector(inout c.types.work.ids, sink olds);
                 return false;
             }
         }
+        return_vector(inout c.types.work.ids, sink news);
+        return_vector(inout c.types.work.ids, sink olds);
     }
     true
 }
 
-// `specialize_function_arguments`.
+const SPECIALIZATION_LIMIT: u64 = 100000;
+const CALL_HEADER_WORDS: u64 = 2;
+const ARGUMENT_WORDS: u64 = 4;
+const FIRST_ARGUMENT_VALUE: u64 = 3;
+
+copy struct NamedRead {
+    dest: u32,
+    target: u32
+}
+
+copy struct Substitution {
+    argument: u64,
+    parameter: u32,
+    target: u32
+}
+
+copy struct CallEdit {
+    block: u64,
+    instruction: u64,
+    callee: u32,
+    first: u64,
+    end: u64
+}
+
+// Reuse the plan across the work queue. A call edit owns a range of
+// substitutions in argument order, independent of the sorted instance name.
+struct SpecializationPlan {
+    reads: ChunkSeq[NamedRead],
+    counts: ChunkSeq[u32],
+    edits: ChunkSeq[CallEdit],
+    substitutions: ChunkSeq[Substitution]
+}
+
+fn plan_specialization(
+    in c: Ctx,
+    in p: Program,
+    f: FnRow,
+    in idx: ChunkSeq[u32],
+    inout plan: SpecializationPlan
+) {
+    plan.reads.clear();
+    plan.counts.clear();
+    plan.edits.clear();
+    plan.substitutions.clear();
+    for bi in 0..f.bc {
+        let blk = p.block(add(f.b0, bi));
+        for k in 0..blk.ic {
+            let i = p.inst(add(blk.i0, k));
+            if i.op == Op::Read {
+                let root = n32(p.op(i.a));
+                if p.path(p.op(inc(i.a))).n == 0
+                    && !is_bound(in p, f, root)
+                    && u32_at(in idx, w(root)) != 0
+                {
+                    plan.reads.push(NamedRead { dest: i.dest, target: root });
+                }
+            }
+        }
+    }
+    if plan.reads.is_empty() {
+        return;
+    }
+    use_counts(in p, f, inout plan.counts);
+    for bi in 0..f.bc {
+        let blk = p.block(add(f.b0, bi));
+        for k in 0..blk.ic {
+            let i = p.inst(add(blk.i0, k));
+            if i.op != Op::Call {
+                continue;
+            }
+            let callee = n32(p.op(i.a));
+            let n = p.op(inc(i.a));
+            let tat = add(add(i.a, CALL_HEADER_WORDS), n *% ARGUMENT_WORDS);
+            let nt = p.op(tat);
+            let cap = p.op(add(inc(tat), nt));
+            if cap != 0 {
+                continue;
+            }
+            let gx = w(u32_at(in idx, w(callee)));
+            if gx == 0 {
+                continue;
+            }
+            let g = fn_at(in p.fns.as_slice(), gx -% 1);
+            if p.op(g.ha) != n {
+                continue;
+            }
+            let first = plan.substitutions.len();
+            let mut at = inc(g.ha);
+            for j in 0..n {
+                let (parameter, ty) = next_parameter(in p, inout at);
+                let v = n32(p.op(add(add(i.a, FIRST_ARGUMENT_VALUE), j *% ARGUMENT_WORDS)));
+                if u32_at(in plan.counts, w(v)) != 1 {
+                    continue;
+                }
+                for r in 0..plan.reads.len() {
+                    if let Option::Some(binding) = plan.reads.try_get(r) {
+                        if binding.dest == v && c.types.node(ty).kind == TyKind::Fn {
+                            plan.substitutions.push(Substitution {
+                                argument: j,
+                                parameter,
+                                target: binding.target
+                            });
+                        }
+                    }
+                }
+            }
+            let end = plan.substitutions.len();
+            if end > first {
+                plan.edits.push(CallEdit { block: bi, instruction: k, callee, first, end });
+            }
+        }
+    }
+}
+
+// Scratch for constructing and installing an instance. The work queue
+// can revisit a call many times while new callees are installed.
+struct InstanceScratch {
+    analysis: ReadAnalysis,
+    keys: ChunkSeq[u32],
+    vals: ChunkSeq[u32],
+    suffix: ChunkSeq[u8],
+    made: ChunkSeq[FnRow],
+    order: ChunkSeq[FnRow],
+    dead: ChunkSeq[u32]
+}
+
 fn specialize_function_arguments(
     inout c: Ctx,
     inout p: Program,
     in ex: Ex,
-    inout idx: ChunkSeq[u32]
+    inout idx: ChunkSeq[u32],
+    inout queue: ChunkSeq[u32]
 ) {
-    let mut queue = ChunkSeq::new[u32]();
+    let mut plan = SpecializationPlan {
+        reads: ChunkSeq::new[NamedRead](),
+        counts: ChunkSeq::new[u32](),
+        edits: ChunkSeq::new[CallEdit](),
+        substitutions: ChunkSeq::new[Substitution]()
+    };
+    let mut scratch = InstanceScratch {
+        analysis: ReadAnalysis {
+            destinations: ChunkSeq::new[u32](),
+            targets: ChunkSeq::new[u32](),
+            counts: ChunkSeq::new[u32](),
+            called: ChunkSeq::new[u32]()
+        },
+        keys: ChunkSeq::new[u32](),
+        vals: ChunkSeq::new[u32](),
+        suffix: ChunkSeq::new[u8](),
+        made: ChunkSeq::new[FnRow](),
+        order: ChunkSeq::new[FnRow](),
+        dead: ChunkSeq::new[u32]()
+    };
+    queue.clear();
     for i in 0..p.fns.len() {
-        queue.push(fn_at(in p.fns, i).name);
+        queue.push(fn_at(in p.fns.as_slice(), i).name);
     }
     let mut head: u64 = 0;
     let mut rounds: u64 = 0;
@@ -536,143 +705,54 @@ fn specialize_function_arguments(
         let name = u32_at(in queue, head);
         head = inc(head);
         rounds = inc(rounds);
-        if rounds > 100000 {
+        if rounds > SPECIALIZATION_LIMIT {
             return;
         }
         let fx = w(u32_at(in idx, w(name)));
         if fx == 0 {
             continue;
         }
-        let f = fn_at(in p.fns, wrapping_sub(fx, 1));
-        // reads of named functions: (dest, function)
-        let mut rd = ChunkSeq::new[u32]();
-        let mut rf = ChunkSeq::new[u32]();
-        for bi in 0..f.bc {
-            let blk = p.block(add(f.b0, bi));
-            for k in 0..blk.ic {
-                let i = p.inst(add(blk.i0, k));
-                if i.op == Op::Read {
-                    let root = n32(p.op(i.a));
-                    if p.path(p.op(inc(i.a))).n == 0
-                        && !is_bound(in p, f, root)
-                        && u32_at(in idx, w(root)) != 0
-                    {
-                        rd.push(i.dest);
-                        rf.push(root);
-                    }
-                }
-            }
-        }
-        if rd.len() == 0 {
-            continue;
-        }
-        let mut counts = ChunkSeq::new[u32]();
-        use_counts(in p, f, inout counts);
-        // edits: (block, instruction, callee, substitutions sa..sa+sn of
-        // (argument index, parameter, function))
-        let mut eb = ChunkSeq::new[u64]();
-        let mut ek = ChunkSeq::new[u64]();
-        let mut ec = ChunkSeq::new[u32]();
-        let mut esa = ChunkSeq::new[u64]();
-        let mut esn = ChunkSeq::new[u64]();
-        let mut sj = ChunkSeq::new[u64]();
-        let mut sp = ChunkSeq::new[u32]();
-        let mut st = ChunkSeq::new[u32]();
-        for bi in 0..f.bc {
-            let blk = p.block(add(f.b0, bi));
-            for k in 0..blk.ic {
-                let i = p.inst(add(blk.i0, k));
-                if i.op != Op::Call {
-                    continue;
-                }
-                let callee = n32(p.op(i.a));
-                let n = p.op(inc(i.a));
-                let tat = add(add(i.a, 2), wrapping_mul(n, 4));
-                let nt = p.op(tat);
-                let cap = p.op(add(inc(tat), nt));
-                if cap != 0 {
-                    continue;
-                }
-                let gx = w(u32_at(in idx, w(callee)));
-                if gx == 0 {
-                    continue;
-                }
-                let g = fn_at(in p.fns, wrapping_sub(gx, 1));
-                let mut gn = ChunkSeq::new[u32]();
-                let mut gt = ChunkSeq::new[u32]();
-                params_of(in p, g, inout gn, inout gt);
-                if gn.len() != n {
-                    continue;
-                }
-                let sa = sj.len();
-                for j in 0..n {
-                    let v = n32(p.op(add(add(i.a, 3), wrapping_mul(j, 4))));
-                    for r in 0..rd.len() {
-                        if u32_at(in rd, r) == v {
-                            let is_fn = c.types.node(u32_at(in gt, j)).kind == TyKind::Fn;
-                            if is_fn && u32_at(in counts, w(v)) == 1 {
-                                sj.push(j);
-                                sp.push(u32_at(in gn, j));
-                                st.push(u32_at(in rf, r));
-                            }
-                        }
-                    }
-                }
-                if sj.len() > sa {
-                    eb.push(bi);
-                    ek.push(k);
-                    ec.push(callee);
-                    esa.push(sa);
-                    esn.push(wrapping_sub(sj.len(), sa));
-                }
-            }
-        }
-        // Argument reads are removed after every call is rewritten, so the
-        // recorded instruction positions stay valid.
-        let mut dead = ChunkSeq::new[u32]();
-        for e in 0..eb.len() {
-            let sa = u64_at(in esa, e);
-            let sn = u64_at(in esn, e);
-            let callee = u32_at(in ec, e);
-            // the substitution, sorted by parameter name
-            let mut keys = ChunkSeq::new[u32]();
-            let mut vals = ChunkSeq::new[u32]();
-            for q in sa..add(sa, sn) {
-                let pk = u32_at(in sp, q);
-                let pv = u32_at(in st, q);
-                let mut pos = keys.len();
-                for r in 0..keys.len() {
-                    if less(in c.names, pk, u32_at(in keys, r)) {
+        let f = fn_at(in p.fns.as_slice(), fx -% 1);
+        plan_specialization(in c, in p, f, in idx, inout plan);
+        // Remove the reads only after rewriting every call so that the
+        // original instruction positions remain valid.
+        scratch.dead.clear();
+        for e in 0..plan.edits.len() {
+            let edit = match plan.edits.try_get(e) {
+                Option::Some(row) => row,
+                Option::None => continue,
+            };
+            let callee = edit.callee;
+            scratch.keys.clear();
+            scratch.vals.clear();
+            // Instance names use parameter-name order.
+            for q in edit.first..edit.end {
+                let entry = match plan.substitutions.try_get(q) {
+                    Option::Some(row) => row,
+                    Option::None => continue,
+                };
+                let mut pos = scratch.keys.len();
+                for r in 0..scratch.keys.len() {
+                    if less(in c.names, entry.parameter, u32_at(in scratch.keys, r)) {
                         pos = r;
                         break;
                     }
                 }
-                keys.push(0);
-                vals.push(0);
-                let mut r = wrapping_sub(keys.len(), 1);
-                loop {
-                    if r <= pos {
-                        break;
-                    }
-                    let ok = keys.try_set(r, u32_at(in keys, wrapping_sub(r, 1)));
-                    let ok2 = vals.try_set(r, u32_at(in vals, wrapping_sub(r, 1)));
-                    r = wrapping_sub(r, 1);
-                }
-                let ok = keys.try_set(pos, pk);
-                let ok2 = vals.try_set(pos, pv);
+                insert32(inout scratch.keys, pos, entry.parameter);
+                insert32(inout scratch.vals, pos, entry.target);
             }
-            let mut item = ChunkSeq::new[u8]();
-            for r in 0..keys.len() {
+            scratch.suffix.clear();
+            for r in 0..scratch.keys.len() {
                 if r > 0 {
-                    item.push(44);
+                    scratch.suffix.push(SUFFIX_SEPARATOR);
                 }
-                c.names.write(u32_at(in keys, r), inout item);
-                item.push(61);
-                c.names.write(u32_at(in vals, r), inout item);
+                c.names.write(u32_at(in scratch.keys, r), inout scratch.suffix);
+                scratch.suffix.push(SUFFIX_ASSIGN);
+                c.names.write(u32_at(in scratch.vals, r), inout scratch.suffix);
             }
-            let new = with_suffix(inout c.names, callee, in item);
+            let new = with_suffix(inout c.names, callee, in scratch.suffix);
             if u32_at(in idx, w(new)) == 0 {
-                let mut made = ChunkSeq::new[FnRow]();
+                scratch.made.clear();
                 if !substitute_tree(
                     inout c,
                     inout p,
@@ -680,105 +760,121 @@ fn specialize_function_arguments(
                     in idx,
                     callee,
                     new,
-                    in keys,
-                    in vals,
-                    inout made
+                    in scratch.keys,
+                    in scratch.vals,
+                    inout scratch.made,
+                    inout scratch.analysis
                 ) {
                     continue;
                 }
                 // `made` is a map: the last copy of a name wins, in name
                 // order.
-                let mut order = ChunkSeq::new[FnRow]();
-                let mut q = made.len();
+                scratch.order.clear();
+                let mut q = scratch.made.len();
                 loop {
                     if q == 0 {
                         break;
                     }
-                    q = wrapping_sub(q, 1);
-                    let row = fn_at(in made, q);
+                    q = q -% 1;
+                    let row = fn_at(in scratch.made.as_slice(), q);
                     let mut dup = false;
-                    for r in 0..order.len() {
-                        if fn_at(in order, r).name == row.name {
+                    for r in 0..scratch.order.len() {
+                        if fn_at(in scratch.order.as_slice(), r).name == row.name {
                             dup = true;
                         }
                     }
                     if dup {
                         continue;
                     }
-                    let mut pos = order.len();
-                    for r in 0..order.len() {
-                        if less(in c.names, row.name, fn_at(in order, r).name) {
+                    let mut pos = scratch.order.len();
+                    for r in 0..scratch.order.len() {
+                        if less(in c.names, row.name, fn_at(in scratch.order.as_slice(), r).name) {
                             pos = r;
                             break;
                         }
                     }
-                    order.push(row);
-                    let mut r = wrapping_sub(order.len(), 1);
+                    scratch.order.push(row);
+                    let mut r = scratch.order.len() -% 1;
                     loop {
                         if r <= pos {
                             break;
                         }
-                        let ok = order.try_set(r, fn_at(in order, wrapping_sub(r, 1)));
-                        r = wrapping_sub(r, 1);
+                        let ok = scratch
+                            .order
+                            .try_set(r, fn_at(in scratch.order.as_slice(), r -% 1));
+                        r = r -% 1;
                     }
-                    let ok = order.try_set(pos, row);
+                    let ok = scratch.order.try_set(pos, row);
                 }
-                for r in 0..order.len() {
-                    let row = fn_at(in order, r);
+                for r in 0..scratch.order.len() {
+                    let row = fn_at(in scratch.order.as_slice(), r);
                     queue.push(row.name);
                     install(inout p, inout idx, row);
                 }
             }
             // The call: the new callee, without the substituted arguments.
-            let cur = fn_at(in p.fns, wrapping_sub(w(u32_at(in idx, w(name))), 1));
-            let b = u64_at(in eb, e);
-            let k = u64_at(in ek, e);
+            let cur = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(name))) -% 1);
+            let b = edit.block;
+            let k = edit.instruction;
             let blk = p.block(add(cur.b0, b));
             let i = p.inst(add(blk.i0, k));
             let n = p.op(inc(i.a));
             let a = p.ops.len();
             p.put(w(new), Tag::Name);
+            // A single merge with the ordered substitutions both copies
+            // and counts the retained arguments.
+            let count_at = p.ops.len();
+            p.put(0, Tag::Raw);
             let mut kept: u64 = 0;
+            let mut cursor = edit.first;
+            let arguments = add(i.a, CALL_HEADER_WORDS);
             for j in 0..n {
-                let mut removed = false;
-                for q in sa..add(sa, sn) {
-                    if u64_at(in sj, q) == j {
-                        removed = true;
+                let at = add(arguments, j *% ARGUMENT_WORDS);
+                let mut drop = false;
+                while cursor < edit.end {
+                    let sub = match plan.substitutions.try_get(cursor) {
+                        Option::Some(row) => row,
+                        Option::None => break,
+                    };
+                    if sub.argument != j {
+                        break;
                     }
+                    cursor = inc(cursor);
+                    drop = true;
                 }
-                if !removed {
-                    kept = inc(kept);
-                }
-            }
-            p.put(kept, Tag::Raw);
-            for j in 0..n {
-                let at = add(add(i.a, 2), wrapping_mul(j, 4));
-                let mut removed = false;
-                for q in sa..add(sa, sn) {
-                    if u64_at(in sj, q) == j {
-                        removed = true;
-                    }
-                }
-                if removed {
-                    dead.push(n32(p.op(inc(at))));
+                if drop {
+                    scratch.dead.push(n32(p.op(inc(at))));
                 } else {
-                    for q in at..add(at, 4) {
+                    kept = inc(kept);
+                    for q in at..add(at, ARGUMENT_WORDS) {
                         copy_word(inout p, q);
                     }
                 }
             }
-            for q in add(add(i.a, 2), wrapping_mul(n, 4))..add(i.a, i.n) {
+            let _ = p.ops.try_set(count_at, kept);
+            for q in add(arguments, n *% ARGUMENT_WORDS)..add(i.a, i.n) {
                 copy_word(inout p, q);
             }
-            let en = wrapping_sub(p.ops.len(), a);
+            let en = p.ops.len() -% a;
             let none = ChunkSeq::new[u32]();
             let row = rebuild(inout p, cur, name, cur.ha, cur.hn, b, k, a, en, in none);
             install(inout p, inout idx, row);
             queue.push(name);
         }
-        if dead.len() > 0 {
-            let cur = fn_at(in p.fns, wrapping_sub(w(u32_at(in idx, w(name))), 1));
-            let row = rebuild(inout p, cur, name, cur.ha, cur.hn, NONE, NONE, 0, 0, in dead);
+        if scratch.dead.len() > 0 {
+            let cur = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(name))) -% 1);
+            let row = rebuild(
+                inout p,
+                cur,
+                name,
+                cur.ha,
+                cur.hn,
+                NONE,
+                NONE,
+                0,
+                0,
+                in scratch.dead
+            );
             install(inout p, inout idx, row);
         }
     }
@@ -786,14 +882,16 @@ fn specialize_function_arguments(
 
 // `prune`: only the functions the entry reaches by calls and handlers.
 fn prune(
-    inout c: Ctx,
+    inout c.{names}: Ctx,
     inout p: Program,
     in ex: Ex,
     in idx: ChunkSeq[u32],
-    in entries: ChunkSeq[u32]
+    in entries: ChunkSeq[u32],
+    inout queue: ChunkSeq[u32],
+    inout seen: ChunkSeq[u32]
 ) {
-    let mut seen = ChunkSeq::new[u32]();
-    let mut queue = ChunkSeq::new[u32]();
+    seen.clear();
+    queue.clear();
     let mut keep = ChunkSeq::new[FnRow]();
     queue.extend(in entries.as_slice());
     let mut head: u64 = 0;
@@ -811,7 +909,7 @@ fn prune(
         if fx == 0 {
             continue;
         }
-        let f = fn_at(in p.fns, wrapping_sub(fx, 1));
+        let f = fn_at(in p.fns.as_slice(), fx -% 1);
         keep.push(f);
         for bi in 0..f.bc {
             let blk = p.block(add(f.b0, bi));
@@ -855,14 +953,14 @@ pub struct EF {
     tn: u64,
 }
 
-fn blk_at(in bs: ChunkSeq[BlockRow], i: u64) -> BlockRow {
+fn blk_at(in bs: Slice[BlockRow], i: u64) -> BlockRow {
     match bs.try_get(i) {
         Option::Some(x) => x,
         Option::None => BlockRow { ha: 0, hn: 0, i0: 0, ic: 0, term: 0, ta: 0, tn: 0 },
     }
 }
 
-fn ins_at(in is: ChunkSeq[InstRow], i: u64) -> InstRow {
+fn ins_at(in is: Slice[InstRow], i: u64) -> InstRow {
     match is.try_get(i) {
         Option::Some(x) => x,
         Option::None => InstRow {
@@ -919,22 +1017,22 @@ fn load(in p: Program, f: FnRow) -> EF {
     at = add(at, 2);
     ef.ma = at;
     let nb = p.op(at);
-    at = add(at, add(1, wrapping_mul(nb, 2)));
+    at = add(at, add(1, nb *% 2));
     let nc = p.op(at);
     at = add(at, add(1, nc));
-    ef.mn = wrapping_sub(at, ef.ma);
+    ef.mn = at -% ef.ma;
     let nv = p.op(at);
     at = inc(at);
     for i in 0..nv {
-        ef.vv.push(n32(p.op(add(at, wrapping_mul(i, 2)))));
-        ef.vt.push(n32(p.op(add(at, inc(wrapping_mul(i, 2))))));
+        ef.vv.push(n32(p.op(add(at, i *% 2))));
+        ef.vt.push(n32(p.op(add(at, inc(i *% 2)))));
     }
-    at = add(at, wrapping_mul(nv, 2));
+    at = add(at, nv *% 2);
     let nl = p.op(at);
     at = inc(at);
     for i in 0..nl {
-        ef.ln.push(n32(p.op(add(at, wrapping_mul(i, 2)))));
-        ef.lt.push(n32(p.op(add(at, inc(wrapping_mul(i, 2))))));
+        ef.ln.push(n32(p.op(add(at, i *% 2))));
+        ef.lt.push(n32(p.op(add(at, inc(i *% 2)))));
     }
     for bi in 0..f.bc {
         let blk = p.block(add(f.b0, bi));
@@ -945,7 +1043,7 @@ fn load(in p: Program, f: FnRow) -> EF {
         ef.blocks.push(BlockRow {
             ha: blk.ha,
             hn: blk.hn,
-            i0: i0,
+            i0,
             ic: blk.ic,
             term: blk.term,
             ta: blk.ta,
@@ -979,30 +1077,30 @@ fn emit(inout p: Program, in ef: EF) -> FnRow {
         p.put(w(u32_at(in ef.ln, i)), Tag::Name);
         p.put(w(u32_at(in ef.lt, i)), Tag::Type);
     }
-    let hn = wrapping_sub(p.ops.len(), ha);
+    let hn = p.ops.len() -% ha;
     let b0 = p.blocks.len();
     for bi in 0..ef.blocks.len() {
-        let blk = blk_at(in ef.blocks, bi);
+        let blk = blk_at(in ef.blocks.as_slice(), bi);
         let i0 = p.insts.len();
         for k in 0..blk.ic {
-            p.insts.push(ins_at(in ef.ins, add(blk.i0, k)));
+            p.insts.push(ins_at(in ef.ins.as_slice(), add(blk.i0, k)));
         }
         p.blocks.push(BlockRow {
             ha: blk.ha,
             hn: blk.hn,
-            i0: i0,
+            i0,
             ic: blk.ic,
             term: blk.term,
             ta: blk.ta,
             tn: blk.tn
         });
     }
-    FnRow { name: ef.name, ha: ha, hn: hn, b0: b0, bc: ef.blocks.len(), ta: ef.ta, tn: ef.tn }
+    FnRow { name: ef.name, ha, hn, b0, bc: ef.blocks.len(), ta: ef.ta, tn: ef.tn }
 }
 
 fn load_fn(in p: Program, in idx: ChunkSeq[u32], name: u32) -> EF {
     let fx = w(u32_at(in idx, w(name)));
-    load(in p, fn_at(in p.fns, wrapping_sub(fx, 1)))
+    load(in p, fn_at(in p.fns.as_slice(), fx -% 1))
 }
 
 fn exists(in idx: ChunkSeq[u32], name: u32) -> bool {
@@ -1020,7 +1118,7 @@ fn ef_value(in ef: EF, v: u32) -> u32 {
 }
 
 // `values.insert(v, t)`.
-fn ef_set_value(inout ef: EF, v: u32, t: u32) {
+fn ef_set_value(inout ef.{vt, vv}: EF, v: u32, t: u32) {
     let mut pos = ef.vv.len();
     for i in 0..ef.vv.len() {
         let x = u32_at(in ef.vv, i);
@@ -1038,7 +1136,7 @@ fn ef_set_value(inout ef: EF, v: u32, t: u32) {
 }
 
 // `locals.insert(n, t)`.
-fn ef_set_local(in names: Names, inout ef: EF, n: u32, t: u32) {
+fn ef_set_local(in names: Names, inout ef.{ln, lt}: EF, n: u32, t: u32) {
     let mut pos = ef.ln.len();
     for i in 0..ef.ln.len() {
         let x = u32_at(in ef.ln, i);
@@ -1055,28 +1153,32 @@ fn ef_set_local(in names: Names, inout ef: EF, n: u32, t: u32) {
     insert32(inout ef.lt, pos, t);
 }
 
-fn ef_remove_local(inout ef: EF, n: u32) {
-    let mut ln = ChunkSeq::new[u32]();
-    let mut lt = ChunkSeq::new[u32]();
+fn ef_remove_local(inout ef.{ln, lt}: EF, n: u32) {
+    let mut kept: u64 = 0;
     for i in 0..ef.ln.len() {
-        if u32_at(in ef.ln, i) != n {
-            ln.push(u32_at(in ef.ln, i));
-            lt.push(u32_at(in ef.lt, i));
+        let name = u32_at(in ef.ln, i);
+        if name != n {
+            if kept != i {
+                let ty = u32_at(in ef.lt, i);
+                let _ = ef.ln.try_set(kept, name);
+                let _ = ef.lt.try_set(kept, ty);
+            }
+            kept = inc(kept);
         }
     }
-    ef.ln = ln;
-    ef.lt = lt;
+    ef.ln.truncate(kept);
+    ef.lt.truncate(kept);
 }
 
 fn insert32(inout s: ChunkSeq[u32], pos: u64, x: u32) {
     s.push(0);
-    let mut r = wrapping_sub(s.len(), 1);
+    let mut r = s.len() -% 1;
     loop {
         if r <= pos {
             break;
         }
-        let ok = s.try_set(r, u32_at(in s, wrapping_sub(r, 1)));
-        r = wrapping_sub(r, 1);
+        let ok = s.try_set(r, u32_at(in s, r -% 1));
+        r = r -% 1;
     }
     let ok = s.try_set(pos, x);
 }
@@ -1086,14 +1188,14 @@ fn next_value(in p: Program, in ef: EF) -> u64 {
     let mut top: u64 = 0;
     let mut any = false;
     for i in 0..ef.ins.len() {
-        let d = w(ins_at(in ef.ins, i).dest);
+        let d = w(ins_at(in ef.ins.as_slice(), i).dest);
         if !any || d > top {
             top = d;
             any = true;
         }
     }
     for bi in 0..ef.blocks.len() {
-        let blk = blk_at(in ef.blocks, bi);
+        let blk = blk_at(in ef.blocks.as_slice(), bi);
         for j in blk.ha..add(blk.ha, blk.hn) {
             if p.tag(j) == Tag::Value {
                 let d = p.op(j);
@@ -1114,31 +1216,37 @@ fn next_value(in p: Program, in ef: EF) -> u64 {
     if any { inc(top) } else { 0 }
 }
 
-// The values instruction `i` reads (`op_uses`), into `out`.
-fn inst_uses(in p: Program, i: InstRow, inout r#out: ChunkSeq[u32]) {
+// A handle refers to a value only when its optional state is present.
+// Other instructions read precisely the operands tagged as values.
+fn uses_any(in p: Program, i: InstRow, in values: ChunkSeq[u32]) -> bool {
     if i.op == Op::Handle {
-        if p.op(i.a) != 0 {
-            r#out.push(n32(p.op(inc(i.a))));
-        }
-        return;
+        return p.op(i.a) != 0 && has32(in values, n32(p.op(inc(i.a))));
     }
     for j in i.a..add(i.a, i.n) {
-        if p.tag(j) == Tag::Value {
-            r#out.push(n32(p.op(j)));
+        if p.tag(j) == Tag::Value && has32(in values, n32(p.op(j))) {
+            return true;
         }
     }
+    false
 }
 
 fn ef_use_counts(in p: Program, in ef: EF, inout counts: ChunkSeq[u32]) {
     for i in 0..ef.ins.len() {
-        let mut us = ChunkSeq::new[u32]();
-        inst_uses(in p, ins_at(in ef.ins, i), inout us);
-        for j in 0..us.len() {
-            bump(inout counts, w(u32_at(in us, j)));
+        let inst = ins_at(in ef.ins.as_slice(), i);
+        if inst.op == Op::Handle {
+            if p.op(inst.a) != 0 {
+                bump(inout counts, w(n32(p.op(inc(inst.a)))));
+            }
+            continue;
+        }
+        for j in inst.a..add(inst.a, inst.n) {
+            if p.tag(j) == Tag::Value {
+                bump(inout counts, w(n32(p.op(j))));
+            }
         }
     }
     for bi in 0..ef.blocks.len() {
-        let blk = blk_at(in ef.blocks, bi);
+        let blk = blk_at(in ef.blocks.as_slice(), bi);
         for j in blk.ta..add(blk.ta, blk.tn) {
             if p.tag(j) == Tag::Value {
                 bump(inout counts, p.op(j));
@@ -1163,6 +1271,26 @@ fn row_has(in t: Types, ty: u32, name: u32) -> bool {
     false
 }
 
+// The capability-to-region mapping spans the entire program. The other
+// buffers are reused when constructing each rewritten effect row.
+struct RowScratch {
+    capabilities: ChunkSeq[u32],
+    regions: ChunkSeq[u32],
+    effects: ChunkSeq[EffNode],
+    args: ChunkSeq[u32],
+    labels: ChunkSeq[u32]
+}
+
+fn row_scratch() -> RowScratch {
+    RowScratch {
+        capabilities: ChunkSeq::new[u32](),
+        regions: ChunkSeq::new[u32](),
+        effects: ChunkSeq::new[EffNode](),
+        args: ChunkSeq::new[u32](),
+        labels: ChunkSeq::new[u32]()
+    }
+}
+
 // The row `ty` with the effects named `drop` removed, the region labels
 // `regions` maps relabeled (each region label kept once) and the region
 // capabilities `caps` added where no effect has their label.
@@ -1171,8 +1299,7 @@ fn edit_row(
     ty: u32,
     drop: u32,
     region: u32,
-    in rk: ChunkSeq[u32],
-    in rv: ChunkSeq[u32],
+    inout work.{args, effects, labels, capabilities, regions}: RowScratch,
     in caps: ChunkSeq[u32]
 ) -> u32 {
     let node = t.node(ty);
@@ -1180,9 +1307,9 @@ fn edit_row(
         return ty;
     }
     let row = t.row(node.r2);
-    let mut es: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut labels = ChunkSeq::new[u32]();
+    work.effects.clear();
+    work.args.clear();
+    work.labels.clear();
     for i in 0..w(row.n) {
         let e = t.effect_at(add(w(row.a), i));
         if e.name == drop {
@@ -1191,28 +1318,28 @@ fn edit_row(
         let mut label = e.label;
         if e.name == region {
             if label != 0 {
-                for j in 0..rk.len() {
-                    if u32_at(in rk, j) == wrapping_sub(label, 1) {
-                        label = n32(inc(w(u32_at(in rv, j))));
+                for j in 0..work.capabilities.len() {
+                    if u32_at(in work.capabilities, j) == (label -% 1) {
+                        label = n32(inc(w(u32_at(in work.regions, j))));
                     }
                 }
             }
-            if has32(in labels, label) {
+            if has32(in work.labels, label) {
                 continue;
             }
-            labels.push(label);
+            work.labels.push(label);
         }
-        let a = n32(args.len());
+        let a = n32(work.args.len());
         for j in 0..w(e.n) {
-            args.push(u32_at(in t.items, add(w(e.a), j)));
+            work.args.push(u32_at(in t.items, add(w(e.a), j)));
         }
-        es.push(EffNode { label: label, name: e.name, a: a, n: e.n });
+        work.effects.push(EffNode { label, name: e.name, a, n: e.n });
     }
     for j in 0..caps.len() {
         let l = n32(inc(w(u32_at(in caps, j))));
         let mut found = false;
-        for q in 0..es.len() {
-            match es.try_get(q) {
+        for q in 0..work.effects.len() {
+            match work.effects.try_get(q) {
                 Option::Some(e) => {
                     if e.label == l {
                         found = true;
@@ -1222,10 +1349,10 @@ fn edit_row(
             }
         }
         if !found {
-            es.push(EffNode { label: l, name: region, a: 0, n: 0 });
+            work.effects.push(EffNode { label: l, name: region, a: 0, n: 0 });
         }
     }
-    let r = t.mk_row(in es, in args, row.tail);
+    let r = t.mk_row(in work.effects, in work.args, row.tail);
     t.row_type(r)
 }
 
@@ -1235,8 +1362,8 @@ fn edit_row(
 // and type `ty`, pushed to `out`; returns the argument's four words
 // (pass, value, place root + 1, place path) in `ops[at..at+4]`.
 fn read_argument(
-    inout p: Program,
-    inout ef: EF,
+    inout p.{ops, tags}: Program,
+    inout ef.{vt, vv}: EF,
     inout r#out: ChunkSeq[InstRow],
     inout next: u64,
     root: u32,
@@ -1253,8 +1380,8 @@ fn read_argument(
     p.put(pass, Tag::Raw);
     p.put(0, Tag::Raw);
     r#out.push(InstRow {
-        dest: dest,
-        ty: ty,
+        dest,
+        ty,
         s0: i.s0,
         s1: i.s1,
         has_token: 0,
@@ -1262,7 +1389,7 @@ fn read_argument(
         tout: 0,
         fallible: 0,
         op: Op::Read,
-        a: a,
+        a,
         n: 4
     });
     ef_set_value(inout ef, dest, ty);
@@ -1301,8 +1428,8 @@ fn call_row(
     p.put(0, Tag::Raw);
     p.put(0, Tag::OptName);
     InstRow {
-        dest: dest,
-        ty: ty,
+        dest,
+        ty,
         s0: i.s0,
         s1: i.s1,
         has_token: 0,
@@ -1310,8 +1437,8 @@ fn call_row(
         tout: 0,
         fallible: 0,
         op: Op::Call,
-        a: a,
-        n: wrapping_sub(p.ops.len(), a)
+        a,
+        n: p.ops.len() -% a
     }
 }
 
@@ -1354,9 +1481,9 @@ fn block_value_type(in ef: EF, bi: u64, v: u32) -> u32 {
     if t != NONE32 {
         return t;
     }
-    let blk = blk_at(in ef.blocks, bi);
+    let blk = blk_at(in ef.blocks.as_slice(), bi);
     for k in 0..blk.ic {
-        let i = ins_at(in ef.ins, add(blk.i0, k));
+        let i = ins_at(in ef.ins.as_slice(), add(blk.i0, k));
         if i.dest == v {
             return i.ty;
         }
@@ -1364,37 +1491,66 @@ fn block_value_type(in ef: EF, bi: u64, v: u32) -> u32 {
     NONE32
 }
 
+// Retain capacity across clauses. Calls and their resumed values, tails and
+// type changes apply to one clause. Aliases and bindings last one block.
+struct ResumeScratch {
+    reads: ChunkSeq[u32],
+    counts: ChunkSeq[u32],
+    calls: ChunkSeq[u32],
+    values: ChunkSeq[u32],
+    tails: ChunkSeq[u32],
+    retyped: ChunkSeq[u32],
+    rebound: ChunkSeq[u32],
+    alias: ChunkSeq[u32],
+    bound: ChunkSeq[u32]
+}
+
+fn resume_scratch() -> ResumeScratch {
+    ResumeScratch {
+        reads: ChunkSeq::new[u32](),
+        counts: ChunkSeq::new[u32](),
+        calls: ChunkSeq::new[u32](),
+        values: ChunkSeq::new[u32](),
+        tails: ChunkSeq::new[u32](),
+        retyped: ChunkSeq::new[u32](),
+        rebound: ChunkSeq::new[u32](),
+        alias: ChunkSeq::new[u32](),
+        bound: ChunkSeq::new[u32]()
+    }
+}
+
 // `tail_resumptive`: check that clause `c` (with `pats` pattern parameters,
 // the continuation last) resumes only in tail position, and rewrite it to
 // return the value it resumes with. 0 and the capture parameters in
 // `captures`, or the failure (`why_text`).
 fn tail_resumptive(
-    inout c: Ctx,
+    in c: Ctx,
     inout p: Program,
     in ex: Ex,
     inout ef: EF,
     pats: u64,
     never: u32,
-    inout captures: ChunkSeq[u32]
+    inout captures: ChunkSeq[u32],
+    inout work: ResumeScratch
 ) -> u8 {
     let np = ef.pn.len();
     if pats == 0 || np < pats {
         return 1;
     }
-    let resume = u32_at(in ef.pn, wrapping_sub(np, 1));
-    let kty = u32_at(in ef.pt, wrapping_sub(np, 1));
+    let resume = u32_at(in ef.pn, np -% 1);
+    let kty = u32_at(in ef.pt, np -% 1);
     if c.types.node(kty).kind != TyKind::Fn {
         return 1;
     }
-    let mut reads = ChunkSeq::new[u32]();
+    work.reads.clear();
     for q in 0..ef.ins.len() {
-        let i = ins_at(in ef.ins, q);
+        let i = ins_at(in ef.ins.as_slice(), q);
         if i.op == Op::Read && n32(p.op(i.a)) == resume && p.path(p.op(inc(i.a))).n == 0 {
-            reads.push(i.dest);
+            work.reads.push(i.dest);
         }
     }
     for q in 0..ef.ins.len() {
-        let i = ins_at(in ef.ins, q);
+        let i = ins_at(in ef.ins.as_slice(), q);
         if i.op == Op::Read && n32(p.op(i.a)) == resume && p.path(p.op(inc(i.a))).n != 0 {
             return 2;
         }
@@ -1412,103 +1568,97 @@ fn tail_resumptive(
             }
         }
     }
-    if reads.len() == 0 {
+    if work.reads.is_empty() {
         return 4;
     }
-    let mut counts = ChunkSeq::new[u32]();
-    ef_use_counts(in p, in ef, inout counts);
+    work.counts.clear();
+    ef_use_counts(in p, in ef, inout work.counts);
     // resumed: (call dest, resumed value)
-    let mut rk = ChunkSeq::new[u32]();
-    let mut rv = ChunkSeq::new[u32]();
+    work.calls.clear();
+    work.values.clear();
     for q in 0..ef.ins.len() {
-        let i = ins_at(in ef.ins, q);
+        let i = ins_at(in ef.ins.as_slice(), q);
         if i.op == Op::Indirect {
             let callee = n32(p.op(i.a));
-            if has32(in reads, callee) {
+            if has32(in work.reads, callee) {
                 if p.op(inc(i.a)) != 1 {
                     return 5;
                 }
                 let arg = n32(p.op(add(i.a, 3)));
-                if u32_at(in counts, w(callee)) != 1 || has32(in reads, arg) {
+                if u32_at(in work.counts, w(callee)) != 1 || has32(in work.reads, arg) {
                     return 6;
                 }
-                let at = find32(in rk, i.dest);
+                let at = find32(in work.calls, i.dest);
                 if at == NONE {
-                    rk.push(i.dest);
-                    rv.push(arg);
+                    work.calls.push(i.dest);
+                    work.values.push(arg);
                 } else {
-                    let ok = rv.try_set(at, arg);
+                    let ok = work.values.try_set(at, arg);
                 }
             }
         }
     }
-    if rk.len() != reads.len() {
+    if work.calls.len() != work.reads.len() {
         return 6;
     }
-    let mut tails = ChunkSeq::new[u32]();
-    let mut retyped = ChunkSeq::new[u32]();
-    let mut rebound = ChunkSeq::new[u32]();
+    work.tails.clear();
+    work.retyped.clear();
+    work.rebound.clear();
     for bi in 0..ef.blocks.len() {
-        let blk = blk_at(in ef.blocks, bi);
-        let mut alias = ChunkSeq::new[u32]();
-        let mut bound = ChunkSeq::new[u32]();
+        let blk = blk_at(in ef.blocks.as_slice(), bi);
+        work.alias.clear();
+        work.bound.clear();
         for k in 0..blk.ic {
-            let i = ins_at(in ef.ins, add(blk.i0, k));
-            if alias.len() > 0 {
-                if i.op == Op::Bind && has32(in alias, n32(p.op(i.a))) {
+            let i = ins_at(in ef.ins.as_slice(), add(blk.i0, k));
+            if work.alias.len() > 0 {
+                if i.op == Op::Bind && has32(in work.alias, n32(p.op(i.a))) {
                     let kind = p.op(inc(i.a));
                     if kind == 1 {
                         let n = n32(p.op(add(i.a, 4)));
-                        if !has32(in bound, n) {
-                            bound.push(n);
+                        if !has32(in work.bound, n) {
+                            work.bound.push(n);
                         }
                     } else if kind != 0 {
                         return 7;
                     }
                 } else if i.op == Op::Read
                     && p.path(p.op(inc(i.a))).n == 0
-                    && has32(in bound, n32(p.op(i.a)))
+                    && has32(in work.bound, n32(p.op(i.a)))
                 {
-                    alias.push(i.dest);
-                    if !has32(in retyped, i.dest) {
-                        retyped.push(i.dest);
+                    work.alias.push(i.dest);
+                    if !has32(in work.retyped, i.dest) {
+                        work.retyped.push(i.dest);
                     }
                 } else {
                     return 7;
                 }
-            } else if has32(in rk, i.dest) {
-                alias.push(i.dest);
-            } else {
-                let mut us = ChunkSeq::new[u32]();
-                inst_uses(in p, i, inout us);
-                for j in 0..us.len() {
-                    if has32(in rk, u32_at(in us, j)) {
-                        return 7;
-                    }
-                }
+            } else if has32(in work.calls, i.dest) {
+                work.alias.push(i.dest);
+            } else if uses_any(in p, i, in work.calls) {
+                return 7;
             }
         }
-        for j in 0..bound.len() {
-            if !has32(in rebound, u32_at(in bound, j)) {
-                rebound.push(u32_at(in bound, j));
+        for j in 0..work.bound.len() {
+            if !has32(in work.rebound, u32_at(in work.bound, j)) {
+                work.rebound.push(u32_at(in work.bound, j));
             }
         }
         let is_return = blk.term == Term::Return;
         let r = n32(p.op(blk.ta));
-        if alias.len() > 0 {
-            if is_return && has32(in alias, r) {
-                tails.push(r);
+        if work.alias.len() > 0 {
+            if is_return && has32(in work.alias, r) {
+                work.tails.push(r);
             } else {
                 return 7;
             }
         } else {
             for j in blk.ta..add(blk.ta, blk.tn) {
-                if p.tag(j) == Tag::Value && has32(in rk, n32(p.op(j))) {
+                if p.tag(j) == Tag::Value && has32(in work.calls, n32(p.op(j))) {
                     return 7;
                 }
             }
         }
-        if is_return && !has32(in tails, r) {
+        if is_return && !has32(in work.tails, r) {
             let t = block_value_type(in ef, bi, r);
             if t == NONE32 || c.types.name(t) != never {
                 return 8;
@@ -1520,18 +1670,18 @@ fn tail_resumptive(
     let mut ins = ChunkSeq::new[InstRow]();
     let mut blocks = ChunkSeq::new[BlockRow]();
     for bi in 0..ef.blocks.len() {
-        let mut blk = blk_at(in ef.blocks, bi);
+        let mut blk = blk_at(in ef.blocks.as_slice(), bi);
         let i0 = ins.len();
         for k in 0..blk.ic {
-            let mut i = ins_at(in ef.ins, add(blk.i0, k));
-            if has32(in reads, i.dest) || has32(in rk, i.dest) {
+            let mut i = ins_at(in ef.ins.as_slice(), add(blk.i0, k));
+            if has32(in work.reads, i.dest) || has32(in work.calls, i.dest) {
                 continue;
             }
             if i.op == Op::Bind {
-                let at = find32(in rk, n32(p.op(i.a)));
+                let at = find32(in work.calls, n32(p.op(i.a)));
                 if at != NONE {
                     let a = p.ops.len();
-                    p.put(w(u32_at(in rv, at)), Tag::Value);
+                    p.put(w(u32_at(in work.values, at)), Tag::Value);
                     for q in inc(i.a)..add(i.a, i.n) {
                         copy_word(inout p, q);
                     }
@@ -1541,11 +1691,11 @@ fn tail_resumptive(
             ins.push(i);
         }
         blk.i0 = i0;
-        blk.ic = wrapping_sub(ins.len(), i0);
+        blk.ic = ins.len() -% i0;
         if blk.term == Term::Return {
-            let at = find32(in rk, n32(p.op(blk.ta)));
+            let at = find32(in work.calls, n32(p.op(blk.ta)));
             if at != NONE {
-                let v = u32_at(in rv, at);
+                let v = u32_at(in work.values, at);
                 let ta = p.ops.len();
                 p.put(w(v), Tag::Value);
                 blk.ta = ta;
@@ -1554,7 +1704,7 @@ fn tail_resumptive(
                     result = ef_value(in ef, v);
                     if result == NONE32 {
                         for q in i0..ins.len() {
-                            let x = ins_at(in ins, q);
+                            let x = ins_at(in ins.as_slice(), q);
                             if x.dest == v && result == NONE32 {
                                 result = x.ty;
                             }
@@ -1575,27 +1725,27 @@ fn tail_resumptive(
         return 9;
     }
     ef.result = result;
-    for j in 0..rebound.len() {
-        ef_set_local(in c.names, inout ef, u32_at(in rebound, j), result);
+    for j in 0..work.rebound.len() {
+        ef_set_local(in c.names, inout ef, u32_at(in work.rebound, j), result);
     }
-    for j in 0..retyped.len() {
-        ef_set_value(inout ef, u32_at(in retyped, j), result);
+    for j in 0..work.retyped.len() {
+        ef_set_value(inout ef, u32_at(in work.retyped, j), result);
     }
     for q in 0..ef.ins.len() {
-        let mut i = ins_at(in ef.ins, q);
-        if has32(in retyped, i.dest) {
+        let mut i = ins_at(in ef.ins.as_slice(), q);
+        if has32(in work.retyped, i.dest) {
             i.ty = result;
             let ok = ef.ins.try_set(q, i);
         }
     }
-    let last = wrapping_sub(ef.pn.len(), 1);
+    let last = ef.pn.len() -% 1;
     ef.pn.truncate(last);
     ef.pt.truncate(last);
     ef.pp.truncate(last);
     ef.pwa.truncate(last);
     ef.pwn.truncate(last);
     ef_remove_local(inout ef, resume);
-    let ncap = wrapping_sub(inc(ef.pn.len()), pats);
+    let ncap = inc(ef.pn.len()) -% pats;
     for j in 0..ncap {
         captures.push(u32_at(in ef.pn, j));
     }
@@ -1630,7 +1780,7 @@ fn ev_param(in s: Site, capture: u32) -> u64 {
 }
 
 // Evidence parameter words: name, pass, no projections, type, no span.
-fn param_words(inout p: Program, name: u32, pass: u64, ty: u32) -> u64 {
+fn param_words(inout p.{ops, tags}: Program, name: u32, pass: u64, ty: u32) -> u64 {
     let a = p.ops.len();
     p.put(w(name), Tag::Name);
     p.put(pass, Tag::Raw);
@@ -1671,12 +1821,12 @@ fn specialize(
     in ex: Ex,
     inout idx: ChunkSeq[u32],
     in s: Site,
-    in rk: ChunkSeq[u32],
-    in rv: ChunkSeq[u32],
+    inout rows: RowScratch,
     old: u32,
     new: u32,
     inout queue: ChunkSeq[u32],
     inout done: ChunkSeq[u32],
+    inout arguments: ChunkSeq[u64],
     region: u32,
     empty: u64
 ) eff [Fail[VErr]] {
@@ -1691,7 +1841,7 @@ fn specialize(
     }
     let mut ef = load_fn(in p, in idx, old);
     ef.name = new;
-    ef.effects = edit_row(inout c.types, ef.effects, s.effect, region, in rk, in rv, in s.caps);
+    ef.effects = edit_row(inout c.types, ef.effects, s.effect, region, inout rows, in s.caps);
     for j in 0..s.evn.len() {
         let name = u32_at(in s.evn, j);
         let pass = u64_at(in s.evp, j);
@@ -1709,19 +1859,19 @@ fn specialize(
     c.names.write(s.effect, inout prefix);
     ap(inout prefix, "::");
     let plen = prefix.len();
-    let mut olds = ChunkSeq::new[u32]();
-    let mut news = ChunkSeq::new[u32]();
+    let mut olds = take_vector[u32](inout c.types.work.ids);
+    let mut news = take_vector[u32](inout c.types.work.ids);
     let mut ins = ChunkSeq::new[InstRow]();
     let mut blocks = ChunkSeq::new[BlockRow]();
     for bi in 0..ef.blocks.len() {
-        let mut blk = blk_at(in ef.blocks, bi);
+        let mut blk = blk_at(in ef.blocks.as_slice(), bi);
         let mut r#out = ChunkSeq::new[InstRow]();
         for k in 0..blk.ic {
-            let mut i = ins_at(in ef.ins, add(blk.i0, k));
+            let mut i = ins_at(in ef.ins.as_slice(), add(blk.i0, k));
             if i.op == Op::Call {
                 let callee = n32(p.op(i.a));
                 let n = p.op(inc(i.a));
-                let tat = add(add(i.a, 2), wrapping_mul(n, 4));
+                let tat = add(add(i.a, 2), n *% 4);
                 let nt = p.op(tat);
                 let cap = p.op(add(inc(tat), nt));
                 if cap == 0 && c.names.has_prefix(callee, in prefix.as_slice()) {
@@ -1737,7 +1887,7 @@ fn specialize(
                         ap(inout d, " without a clause");
                         Fail::raise(uerr(in c.names, old, sink d));
                     }
-                    let mut argw = ChunkSeq::new[u64]();
+                    arguments.clear();
                     let ca = u64_at(in s.oca, ci);
                     for q in ca..add(ca, u64_at(in s.ocn, ci)) {
                         let cn = u32_at(in s.cap, q);
@@ -1758,7 +1908,7 @@ fn specialize(
                             i,
                             empty
                         );
-                        argw.push(at);
+                        arguments.push(at);
                     }
                     let ka = u64_at(in s.oka, ci);
                     if n != u64_at(in s.okn, ci) {
@@ -1768,14 +1918,14 @@ fn specialize(
                     }
                     for q in 0..n {
                         if u8_at(in s.keep, add(ka, q)) != 0 {
-                            argw.push(add(add(i.a, 2), wrapping_mul(q, 4)));
+                            arguments.push(add(add(i.a, 2), q *% 4));
                         }
                     }
                     let a = p.ops.len();
                     p.put(w(u32_at(in s.of, ci)), Tag::Name);
-                    p.put(argw.len(), Tag::Raw);
-                    for q in 0..argw.len() {
-                        let at = u64_at(in argw, q);
+                    p.put(arguments.len(), Tag::Raw);
+                    for q in 0..arguments.len() {
+                        let at = u64_at(in arguments, q);
                         for z in at..add(at, 4) {
                             copy_word(inout p, z);
                         }
@@ -1784,16 +1934,16 @@ fn specialize(
                         copy_word(inout p, z);
                     }
                     i.a = a;
-                    i.n = wrapping_sub(p.ops.len(), a);
+                    i.n = p.ops.len() -% a;
                 } else if cap == 0
                     && c.names.size(callee) > 0
                     && c.names.byte(callee, 0) != 36
                     && exists(in idx, callee)
                     && row_has(in c.types, load_effects(in p, in idx, callee), s.effect)
                 {
-                    let mut argw = ChunkSeq::new[u64]();
+                    arguments.clear();
                     for q in 0..n {
-                        argw.push(add(add(i.a, 2), wrapping_mul(q, 4)));
+                        arguments.push(add(add(i.a, 2), q *% 4));
                     }
                     for e in 0..s.evn.len() {
                         let at = read_argument(
@@ -1807,7 +1957,7 @@ fn specialize(
                             i,
                             empty
                         );
-                        argw.push(at);
+                        arguments.push(at);
                     }
                     queue.push(callee);
                     let mut item = ChunkSeq::new[u8]();
@@ -1815,9 +1965,9 @@ fn specialize(
                     let renamed = with_suffix(inout c.names, callee, in item);
                     let a = p.ops.len();
                     p.put(w(renamed), Tag::Name);
-                    p.put(argw.len(), Tag::Raw);
-                    for q in 0..argw.len() {
-                        let at = u64_at(in argw, q);
+                    p.put(arguments.len(), Tag::Raw);
+                    for q in 0..arguments.len() {
+                        let at = u64_at(in arguments, q);
                         for z in at..add(at, 4) {
                             copy_word(inout p, z);
                         }
@@ -1826,7 +1976,7 @@ fn specialize(
                         copy_word(inout p, z);
                     }
                     i.a = a;
-                    i.n = wrapping_sub(p.ops.len(), a);
+                    i.n = p.ops.len() -% a;
                 }
             } else if i.op == Op::Exit {
                 i = exit_owned_by(inout p, i, old, new);
@@ -1843,7 +1993,7 @@ fn specialize(
                 let mut ty = ef_value(in ef, callee);
                 if ty == NONE32 {
                     for q in 0..r#out.len() {
-                        let x = ins_at(in r#out, q);
+                        let x = ins_at(in r#out.as_slice(), q);
                         if x.dest == callee && ty == NONE32 {
                             ty = x.ty;
                         }
@@ -1862,7 +2012,7 @@ fn specialize(
         blk.i0 = ins.len();
         blk.ic = r#out.len();
         for q in 0..r#out.len() {
-            ins.push(ins_at(in r#out, q));
+            ins.push(ins_at(in r#out.as_slice(), q));
         }
         blocks.push(blk);
     }
@@ -1879,21 +2029,23 @@ fn specialize(
                 in ex,
                 inout idx,
                 in s,
-                in rk,
-                in rv,
+                inout rows,
                 o,
                 u32_at(in news, j),
                 inout queue,
                 inout done,
+                inout arguments,
                 region,
                 empty
             );
         }
     }
+    return_vector(inout c.types.work.ids, sink news);
+    return_vector(inout c.types.work.ids, sink olds);
 }
 
 fn load_effects(in p: Program, in idx: ChunkSeq[u32], name: u32) -> u32 {
-    let f = fn_at(in p.fns, wrapping_sub(w(u32_at(in idx, w(name))), 1));
+    let f = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(name))) -% 1);
     let mut at = f.ha;
     let np = p.op(at);
     at = inc(at);
@@ -1905,18 +2057,20 @@ fn load_effects(in p: Program, in idx: ChunkSeq[u32], name: u32) -> u32 {
 }
 
 // `lower::assigned_capture` on a function of the program (symbol + 1, or 0).
-fn assigned_capture_of(inout c: Ctx, in p: Program, f: FnRow) -> u32 {
-    let mut pn = ChunkSeq::new[u32]();
-    let mut pt = ChunkSeq::new[u32]();
-    params_of(in p, f, inout pn, inout pt);
-    let mut by_value = ChunkSeq::new[u32]();
+fn assigned_capture_of(
+    inout c.{names}: Ctx,
+    in p: Program,
+    f: FnRow,
+    inout by_value: ChunkSeq[u32]
+) -> u32 {
+    by_value.clear();
     let mut at = inc(f.ha);
-    for i in 0..pn.len() {
+    for i in 0..p.op(f.ha) {
         if p.op(inc(at)) != 1 {
             by_value.push(n32(p.op(at)));
         }
-        let k = p.op(add(at, 2));
-        at = add(at, add(6, k));
+        let k = p.op(add(at, PARAM_PATH_COUNT));
+        at = add(at, add(PARAM_FIXED_WORDS, k));
     }
     for bi in 0..f.bc {
         let blk = p.block(add(f.b0, bi));
@@ -1947,10 +2101,10 @@ fn assigned_capture_of(inout c: Ctx, in p: Program, f: FnRow) -> u32 {
             } else if i.op == Op::Call {
                 let n = p.op(inc(i.a));
                 for j in 0..n {
-                    let a = add(add(i.a, 2), wrapping_mul(j, 4));
+                    let a = add(add(i.a, 2), j *% 4);
                     let root = p.op(add(a, 2));
                     if p.op(a) == 1 && root != 0 {
-                        let r = n32(wrapping_sub(root, 1));
+                        let r = n32(root -% 1);
                         if has32(in by_value, r) {
                             return n32(inc(w(r)));
                         }
@@ -1980,26 +2134,37 @@ fn tag_number(in names: Names, tag: u32, inout r#out: ChunkSeq[u8]) {
     }
 }
 
+// One scratch space per evidence pass, shared by the sites in rewrite order.
+struct HandlerScratch {
+    rows: RowScratch,
+    resume: ResumeScratch,
+    functions: ChunkSeq[u32],
+    by_value: ChunkSeq[u32],
+    number: ChunkSeq[u8],
+    queue: ChunkSeq[u32],
+    done: ChunkSeq[u32],
+    arguments: ChunkSeq[u64]
+}
+
 // `site`: rewrite the `handle` instruction `k` of block `b` of `parent`.
 fn site(
     inout c: Ctx,
     inout p: Program,
     in ex: Ex,
     inout idx: ChunkSeq[u32],
-    in rk: ChunkSeq[u32],
-    in rv: ChunkSeq[u32],
     parent: u32,
     b: u64,
     k: u64,
     tag: u32,
     inout sites: Sites,
+    inout work: HandlerScratch,
     region: u32,
     never: u32,
     empty: u64
 ) eff [Fail[VErr]] {
     let pf = load_fn(in p, in idx, parent);
-    let pb = blk_at(in pf.blocks, b);
-    let i = ins_at(in pf.ins, add(pb.i0, k));
+    let pb = blk_at(in pf.blocks.as_slice(), b);
+    let i = ins_at(in pf.ins.as_slice(), add(pb.i0, k));
     if i.op != Op::Handle || k >= pb.ic {
         Fail::raise(err(E_INVALID, tx("not a handle instruction")));
     }
@@ -2030,26 +2195,23 @@ fn site(
             Fail::raise(err(E_INVALID, sink d));
         }
     }
-    let mut clause_fns = ChunkSeq::new[u32]();
+    work.functions.clear();
+    work.functions.push(body_fn);
+    work.functions.push(ret_fn);
+    let first_clause = work.functions.len();
     for j in 0..x.on {
         let cl = ex.clause(add(x.oa, j));
         let cn = nested_name(inout c.names, "handler_clause", cl.s0, cl.s1);
-        clause_fns.push(nested_instance(inout c.names, parent, cn));
+        work.functions.push(nested_instance(inout c.names, parent, cn));
     }
-    let mut checked = ChunkSeq::new[u32]();
-    checked.push(body_fn);
-    checked.push(ret_fn);
-    for j in 0..clause_fns.len() {
-        checked.push(u32_at(in clause_fns, j));
-    }
-    for j in 0..checked.len() {
-        let g = u32_at(in checked, j);
+    for j in 0..work.functions.len() {
+        let g = u32_at(in work.functions, j);
         if exists(in idx, g) {
-            let f = fn_at(in p.fns, wrapping_sub(w(u32_at(in idx, w(g))), 1));
-            let root = assigned_capture_of(inout c, in p, f);
+            let f = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(g))) -% 1);
+            let root = assigned_capture_of(inout c, in p, f, inout work.by_value);
             if root != 0 {
                 let mut d = d_eff(in c.names, "handler for ", e, " assigns the captured place '");
-                c.names.write(wrapping_sub(root, 1), inout d);
+                c.names.write(root -% 1, inout d);
                 ap(inout d, "'");
                 Fail::raise(uerr(in c.names, parent, sink d));
             }
@@ -2057,7 +2219,7 @@ fn site(
     }
     let mut s = Site {
         effect: e,
-        tag: tag,
+        tag,
         evn: ChunkSeq::new[u32](),
         evc: ChunkSeq::new[u32](),
         evl: ChunkSeq::new[u32](),
@@ -2073,11 +2235,11 @@ fn site(
         keep: ChunkSeq::new[u8](),
         caps: ChunkSeq::new[u32](),
     };
-    let mut num = ChunkSeq::new[u8]();
-    tag_number(in c.names, tag, inout num);
+    work.number.clear();
+    tag_number(in c.names, tag, inout work.number);
     for j in 0..x.on {
         let cl = ex.clause(add(x.oa, j));
-        let function = u32_at(in clause_fns, j);
+        let function = u32_at(in work.functions, add(first_clause, j));
         if !exists(in idx, function) {
             let mut d = tx("clause ");
             c.names.write(function, inout d);
@@ -2090,7 +2252,7 @@ fn site(
         }
         let ka = s.keep.len();
         let mut kept: u64 = 0;
-        for q in 0..wrapping_sub(cl.pn, 1) {
+        for q in 0..(cl.pn -% 1) {
             let pk = ex.pat_kind(cl, q);
             if pk == P_BIND {
                 s.keep.push(1);
@@ -2105,21 +2267,22 @@ fn site(
                 ));
             }
         }
-        if ex.pat_kind(cl, wrapping_sub(cl.pn, 1)) != P_BIND {
+        if ex.pat_kind(cl, cl.pn -% 1) != P_BIND {
             let mut d = d_eff(in c.names, "handler for ", e, ": clause ");
             c.names.write(cl.name, inout d);
             ap(inout d, " never resumes (only tail-resumptive handlers)");
             Fail::raise(uerr(in c.names, parent, sink d));
         }
-        let mut captures = ChunkSeq::new[u32]();
+        let first_capture = s.cap.len();
         let why = tail_resumptive(
-            inout c,
+            in c,
             inout p,
             in ex,
             inout cf,
             inc(kept),
             never,
-            inout captures
+            inout s.cap,
+            inout work.resume
         );
         if why != 0 {
             let mut d = d_eff(in c.names, "handler for ", e, ": clause ");
@@ -2136,26 +2299,27 @@ fn site(
             Fail::raise(uerr(in c.names, parent, sink d));
         }
         let none = ChunkSeq::new[u32]();
-        cf.effects = edit_row(inout c.types, cf.effects, NONE32, region, in rk, in rv, in none);
+        cf.effects = edit_row(inout c.types, cf.effects, NONE32, region, inout work.rows, in none);
         let node = c.types.node(cf.effects);
         if node.kind == TyKind::Row {
             let row = c.types.row(node.r2);
             for q in 0..w(row.n) {
                 let ef = c.types.effect_at(add(w(row.a), q));
                 if ef.name == region && ef.label != 0 {
-                    let l = wrapping_sub(ef.label, 1);
+                    let l = ef.label -% 1;
                     if c.names.byte(l, 0) != 36 && !has32(in s.caps, l) {
                         s.caps.push(l);
                     }
                 }
             }
         }
-        for q in 0..captures.len() {
+        let capture_count = s.cap.len() -% first_capture;
+        for q in 0..capture_count {
             let pn = u32_at(in cf.pn, q);
             if ev_param(in s, pn) == NONE {
                 let local = alias_or(in p, aliases, pn);
                 let mut t = tx("$ev");
-                t.extend(in num.as_slice());
+                t.extend(in work.number.as_slice());
                 t.push(46);
                 c.names.write(pn, inout t);
                 let name = c.names.intern(in t.as_slice());
@@ -2170,40 +2334,37 @@ fn site(
         sites.et.push(tag);
         s.on.push(cl.name);
         s.of.push(function);
-        s.oca.push(s.cap.len());
-        s.ocn.push(captures.len());
-        for q in 0..captures.len() {
-            s.cap.push(u32_at(in captures, q));
-        }
+        s.oca.push(first_capture);
+        s.ocn.push(capture_count);
         s.oka.push(ka);
-        s.okn.push(wrapping_sub(cl.pn, 1));
+        s.okn.push(cl.pn -% 1);
         let row = emit(inout p, in cf);
         install(inout p, inout idx, row);
     }
     // The body, in place, then everything with the effect it reaches.
-    let mut queue = ChunkSeq::new[u32]();
-    let mut done = ChunkSeq::new[u32]();
+    work.queue.clear();
+    work.done.clear();
     specialize(
         inout c,
         inout p,
         in ex,
         inout idx,
         in s,
-        in rk,
-        in rv,
+        inout work.rows,
         body_fn,
         body_fn,
-        inout queue,
-        inout done,
+        inout work.queue,
+        inout work.done,
+        inout work.arguments,
         region,
         empty
     );
     let mut head: u64 = 0;
     loop {
-        if head >= queue.len() {
+        if head >= work.queue.len() {
             break;
         }
-        let g = u32_at(in queue, head);
+        let g = u32_at(in work.queue, head);
         head = inc(head);
         let mut item = ChunkSeq::new[u8]();
         c.names.write(tag, inout item);
@@ -2214,12 +2375,12 @@ fn site(
             in ex,
             inout idx,
             in s,
-            in rk,
-            in rv,
+            inout work.rows,
             g,
             new,
-            inout queue,
-            inout done,
+            inout work.queue,
+            inout work.done,
+            inout work.arguments,
             region,
             empty
         );
@@ -2245,7 +2406,7 @@ fn site(
     let mut f = load_fn(in p, in idx, parent);
     let mut next = next_value(in p, in f);
     let mut r#out = ChunkSeq::new[InstRow]();
-    let mut argw = ChunkSeq::new[u64]();
+    work.arguments.clear();
     for q in 0..bf.pn.len() {
         let pn = u32_at(in bf.pn, q);
         let ei = find32(in s.evn, pn);
@@ -2265,13 +2426,13 @@ fn site(
             i,
             empty
         );
-        argw.push(at);
+        work.arguments.push(at);
     }
     let value = n32(next);
     next = inc(next);
-    r#out.push(call_row(inout p, body_fn, in argw, value, bf.result, i));
+    r#out.push(call_row(inout p, body_fn, in work.arguments, value, bf.result, i));
     ef_set_value(inout f, value, bf.result);
-    let mut argw2 = ChunkSeq::new[u64]();
+    work.arguments.clear();
     for q in 0..rf.pn.len() {
         let pn = u32_at(in rf.pn, q);
         if ret_bind != NONE32 && pn == ret_bind {
@@ -2280,7 +2441,7 @@ fn site(
             p.put(w(value), Tag::Value);
             p.put(0, Tag::OptName);
             p.put(0, Tag::Path);
-            argw2.push(at);
+            work.arguments.push(at);
             continue;
         }
         let root = alias_or(in p, aliases, pn);
@@ -2295,9 +2456,9 @@ fn site(
             i,
             empty
         );
-        argw2.push(at);
+        work.arguments.push(at);
     }
-    let mut last = call_row(inout p, ret_fn, in argw2, i.dest, i.ty, i);
+    let mut last = call_row(inout p, ret_fn, in work.arguments, i.dest, i.ty, i);
     last.has_token = i.has_token;
     last.tin = i.tin;
     last.tout = i.tout;
@@ -2306,19 +2467,19 @@ fn site(
     let mut ins = ChunkSeq::new[InstRow]();
     let mut blocks = ChunkSeq::new[BlockRow]();
     for bi in 0..f.blocks.len() {
-        let mut blk = blk_at(in f.blocks, bi);
+        let mut blk = blk_at(in f.blocks.as_slice(), bi);
         let i0 = ins.len();
         for q in 0..blk.ic {
             if bi == b && q == k {
                 for z in 0..r#out.len() {
-                    ins.push(ins_at(in r#out, z));
+                    ins.push(ins_at(in r#out.as_slice(), z));
                 }
             } else {
-                ins.push(ins_at(in f.ins, add(blk.i0, q)));
+                ins.push(ins_at(in f.ins.as_slice(), add(blk.i0, q)));
             }
         }
         blk.i0 = i0;
-        blk.ic = wrapping_sub(ins.len(), i0);
+        blk.ic = ins.len() -% i0;
         blocks.push(blk);
     }
     f.ins = ins;
@@ -2382,11 +2543,11 @@ fn is_region_block(in names: Names, in ex: Ex, x: Hx, region: u32, active: bool)
         if c < 48 || c > 57 {
             return false;
         }
-        let d = widen_u64(wrapping_sub(c, 48));
-        if v > wrapping_sub(NONE, d) / 10 {
+        let d = widen_u64(c -% 48);
+        if v > (NONE -% d) / 10 {
             return false;
         }
-        v = wrapping_add(wrapping_mul(v, 10), d);
+        v = (v *% 10) +% d;
         i = inc(i);
     }
     true
@@ -2396,7 +2557,7 @@ fn is_region_block(in names: Names, in ex: Ex, x: Hx, region: u32, active: bool)
 fn sorted_names(in names: Names, in p: Program) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::new[u32]();
     for i in 0..p.fns.len() {
-        let s = fn_at(in p.fns, i).name;
+        let s = fn_at(in p.fns.as_slice(), i).name;
         let mut pos = r#out.len();
         for r in 0..r#out.len() {
             if less(in names, s, u32_at(in r#out, r)) {
@@ -2418,11 +2579,27 @@ pub fn evidence(
     entry: u32,
     regions_active: bool
 ) -> Sites eff [Fail[VErr]] {
-    let mut entries = ChunkSeq::new[u32]();
+    let mut entries = take_vector[u32](inout c.types.work.ids);
     entries.push(entry);
     let skip = ChunkSeq::new[u64]();
     let mut at: u64 = 0;
-    evidence_from(inout c, inout p, in ex, in entries, regions_active, in skip, inout at)
+    let sites = evidence_from(
+        inout c,
+        inout p,
+        in ex,
+        in entries,
+        regions_active,
+        in skip,
+        inout at
+    );
+    return_vector(inout c.types.work.ids, sink entries);
+    sites
+}
+
+copy struct HandlerPosition {
+    function: u32,
+    block: u64,
+    instruction: u64
 }
 
 // `rewrite` from every symbol of `entries`, leaving out the sites whose
@@ -2439,15 +2616,27 @@ pub fn evidence_from(
     in skip: ChunkSeq[u64],
     inout at: u64
 ) -> Sites eff [Fail[VErr]] {
-    let mut idx = ChunkSeq::new[u32]();
+    let mut idx = take_vector[u32](inout c.types.work.ids);
     for i in 0..p.fns.len() {
-        set32(inout idx, w(fn_at(in p.fns, i).name), n32(inc(i)));
+        set32(inout idx, w(fn_at(in p.fns.as_slice(), i).name), n32(inc(i)));
     }
-    specialize_function_arguments(inout c, inout p, in ex, inout idx);
-    prune(inout c, inout p, in ex, in idx, in entries);
+    // Specialization, reachability, and handler rewrites run in sequence.
+    // Each phase resets the queue and its visited set before using them.
+    let mut work = HandlerScratch {
+        rows: row_scratch(),
+        resume: resume_scratch(),
+        functions: ChunkSeq::new[u32](),
+        by_value: ChunkSeq::new[u32](),
+        number: ChunkSeq::new[u8](),
+        queue: ChunkSeq::new[u32](),
+        done: ChunkSeq::new[u32](),
+        arguments: ChunkSeq::new[u64]()
+    };
+    specialize_function_arguments(inout c, inout p, in ex, inout idx, inout work.queue);
+    prune(inout c, inout p, in ex, in idx, in entries, inout work.queue, inout work.done);
     idx.clear();
     for i in 0..p.fns.len() {
-        set32(inout idx, w(fn_at(in p.fns, i).name), n32(inc(i)));
+        set32(inout idx, w(fn_at(in p.fns.as_slice(), i).name), n32(inc(i)));
     }
     let mut sites = sites_new();
     let fail = c.names.intern(in "Fail".as_bytes());
@@ -2456,16 +2645,10 @@ pub fn evidence_from(
     let none = ChunkSeq::new[u32]();
     let empty = p.add_path(in none);
     let order = sorted_names(in c.names, in p);
-    // region labels by the checker's capability label `$cap<start>`
-    let mut rk = ChunkSeq::new[u32]();
-    let mut rv = ChunkSeq::new[u32]();
-    // sites: (function, block, instruction)
-    let mut sf = ChunkSeq::new[u32]();
-    let mut sb = ChunkSeq::new[u64]();
-    let mut sk = ChunkSeq::new[u64]();
+    let mut positions = ChunkSeq::new[HandlerPosition]();
     for oi in 0..order.len() {
         let name = u32_at(in order, oi);
-        let f = fn_at(in p.fns, wrapping_sub(w(u32_at(in idx, w(name))), 1));
+        let f = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(name))) -% 1);
         for bi in 0..f.bc {
             let blk = p.block(add(f.b0, bi));
             for k in 0..blk.ic {
@@ -2478,27 +2661,26 @@ pub fn evidence_from(
                     continue;
                 }
                 if is_region_block(in c.names, in ex, x, region, regions_active) {
+                    // Look up region labels by the checker's capability label `$cap<start>`.
                     let mut t = tx("$cap");
                     push_decimal(inout t, x.s0);
                     let cs = c.names.intern(in t.as_slice());
-                    let at = find32(in rk, cs);
+                    let at = find32(in work.rows.capabilities, cs);
                     if at == NONE {
-                        rk.push(cs);
-                        rv.push(wrapping_sub(x.label, 1));
+                        work.rows.capabilities.push(cs);
+                        work.rows.regions.push(x.label -% 1);
                     } else {
-                        let ok = rv.try_set(at, wrapping_sub(x.label, 1));
+                        let ok = work.rows.regions.try_set(at, x.label -% 1);
                     }
                 }
                 if x.effect != fail && x.effect != region {
-                    sf.push(name);
-                    sb.push(bi);
-                    sk.push(k);
+                    positions.push(HandlerPosition { function: name, block: bi, instruction: k });
                 }
             }
         }
     }
     // Rewriting a site moves the instructions after it; go backwards.
-    let ns = sf.len();
+    let ns = positions.len();
     for n in 0..ns {
         let mut skipped = false;
         for q in 0..skip.len() {
@@ -2509,14 +2691,18 @@ pub fn evidence_from(
         if skipped {
             continue;
         }
-        let j = wrapping_sub(wrapping_sub(ns, 1), n);
-        let name = u32_at(in sf, j);
+        let j = (ns -% 1) -% n;
+        let position = match positions.try_get(j) {
+            Option::Some(value) => value,
+            Option::None => Fail::raise(err(E_INVALID, tx("missing handler position"))),
+        };
+        let name = position.function;
         at = (w(name) << 32) | n;
-        let b = u64_at(in sb, j);
-        let k = u64_at(in sk, j);
+        let b = position.block;
+        let k = position.instruction;
         let f = load_fn(in p, in idx, name);
-        let blk = blk_at(in f.blocks, b);
-        let i = ins_at(in f.ins, add(blk.i0, k));
+        let blk = blk_at(in f.blocks.as_slice(), b);
+        let i = ins_at(in f.ins.as_slice(), add(blk.i0, k));
         if i.op != Op::Handle || k >= blk.ic {
             Fail::raise(err(E_INVALID, tx("not a handle instruction")));
         }
@@ -2531,17 +2717,54 @@ pub fn evidence_from(
             inout p,
             in ex,
             inout idx,
-            in rk,
-            in rv,
             name,
             b,
             k,
             tag,
             inout sites,
+            inout work,
             region,
             never,
             empty
         );
     }
+    return_vector(inout c.types.work.ids, sink idx);
     sites
+}
+
+test {
+    use @vesper/check-data::input::{ctx_new};
+
+    fn test_rewriting_rows_retains_capability_map_and_resets_labels() -> bool {
+        let mut c = ctx_new();
+        let mut work = row_scratch();
+        let region = c.names.intern(in "Region".as_bytes());
+        let effect = c.names.intern(in "Read".as_bytes());
+        let capability = c.names.intern(in "$cap42".as_bytes());
+        let local = c.names.intern(in "local".as_bytes());
+        work.capabilities.push(capability);
+        work.regions.push(local);
+        let local_label = n32(inc(w(local)));
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { name: region, label: n32(inc(w(capability))), a: 0, n: 0 });
+        effects.push(EffNode { name: region, label: local_label, a: 0, n: 0 });
+        effects.push(EffNode { name: effect, label: 0, a: 0, n: 1 });
+        let mut args = ChunkSeq::new[u32]();
+        args.push(c.types.unit);
+        let row = c.types.mk_row(in effects, in args, 0);
+        let ty = c.types.row_type(row);
+        let none = ChunkSeq::new[u32]();
+        let first = edit_row(inout c.types, ty, NONE32, region, inout work, in none);
+        let second = edit_row(inout c.types, ty, effect, region, inout work, in none);
+        let a = c.types.row(c.types.node(first).r2);
+        let b = c.types.row(c.types.node(second).r2);
+        let retained = c.types.effect_at(inc(w(a.a)));
+        a.n == 2
+            && retained.name == effect
+            && retained.n == 1
+            && u32_at(in c.types.items, w(retained.a)) == c.types.unit
+            && b.n == 1
+            && c.types.effect_at(w(b.a)).name == region
+            && c.types.effect_at(w(b.a)).label == local_label
+    }
 }

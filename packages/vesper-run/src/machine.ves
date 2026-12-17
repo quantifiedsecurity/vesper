@@ -19,6 +19,7 @@
 use @vesper/check-data::util::{
     add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
 };
+use self::softfloat::{equal32, equal64};
 use self::frames::{copy_frames, scalar_frames};
 use @vesper/check-data::names::{Names, OUT_STORAGE};
 use @vesper/check-data::types::{TyKind, TyPass, Types, substitute};
@@ -47,7 +48,10 @@ use self::wide::{
     shift_wide, signed_of
 };
 use self::vector::{vector_io, vector_op};
-use self::regions::{Rb, Rm, region_end, region_finish, region_perform, value_layout_size};
+use self::regions::{
+    Rb, Rm, RegionBuffer, reserve_region, region_end, region_finish, region_perform,
+    value_layout_size
+};
 use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
 use self::observe::{
     MAX_KINDS, Obs, obs_consume, obs_entries, obs_entry_kind, obs_entry_live, obs_mint, obs_new,
@@ -128,7 +132,7 @@ pub const F64_CANONICAL_NAN: u64 = 9221120237041090560;
 pub const F32_CANONICAL_NAN: u64 = 2143289344;
 
 // Frame kinds (`Frame::IrResume`, `Frame::Try`).
-const FR_IR: u8 = 0;
+pub const FR_IR: u8 = 0;
 const FR_TRY: u8 = 1;
 // `Frame::Handler`: `func_index` is its effect-table site, `block` and `ip`
 // the start and count of its captured environment in `hcap_*` (a state
@@ -177,6 +181,8 @@ const SITE_VECTOR: u64 = 10;
 const SITE_VECTOR_IO: u64 = 11;
 // A call of the generated `Pinned::address` (no words).
 const SITE_FOREIGN_MEMORY: u64 = 12;
+pub const SITE_GENERIC_ORDER: u64 = 13;
+pub const GENERIC_COUNT_OFFSET: u64 = 2;
 // The words of a vector operation site after its kind: seven fixed words,
 // then the literal lane indices (their count is the seventh).
 const VECTOR_SITE_FIXED_WORDS: u64 = 7;
@@ -246,6 +252,8 @@ pub copy struct Fi {
     value_count: u64,
     first_block: u64,
     reached: bool,
+    // Link in the pending stack while scanning reachable functions.
+    pending_next: u64,
     // The effects row type (`Row`), or 0 when it has none.
     effects: u32,
 }
@@ -304,6 +312,7 @@ copy struct Cl {
 
 // A sequence: its elements `seq_items[at..at + len]`, with room for `cap`.
 copy struct Sq {
+    buffer: u64,
     at: u64,
     len: u64,
     cap: u64,
@@ -459,6 +468,9 @@ pub struct M {
     // Sequences, their elements and slice views.
     seqs: ChunkSeq[Sq],
     seq_items: ChunkSeq[Val],
+    region_buffers: ChunkSeq[RegionBuffer],
+    // Reused for generic substitution at region sequence constructors.
+    sequence_keys: ChunkSeq[u32],
     slices: ChunkSeq[Sl],
     // Strings and their bytes; per literal symbol its string + 1, or 0.
     strs: ChunkSeq[Sr],
@@ -488,6 +500,7 @@ pub struct M {
     // handler serial that keys it at the same index in `book_ids`; the box
     // and watermark tables of every block, and the handle field symbols.
     books: ChunkSeq[Book],
+    book_spare: ChunkSeq[Book],
     book_ids: ChunkSeq[u64],
     rboxes: ChunkSeq[Rb],
     rmarks: ChunkSeq[Rm],
@@ -561,9 +574,9 @@ pub fn unit() -> Val {
 
 pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
     M {
-        ctx: ctx,
-        program: program,
-        fuel: fuel,
+        ctx,
+        program,
+        fuel,
         entry: NONE64,
         fns: ChunkSeq::new[Fi](),
         params: ChunkSeq::new[Pm](),
@@ -631,6 +644,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         h_serial: 0,
         seqs: ChunkSeq::new[Sq](),
         seq_items: ChunkSeq::new[Val](),
+        region_buffers: ChunkSeq::new[RegionBuffer](),
+        sequence_keys: ChunkSeq::new[u32](),
         slices: ChunkSeq::new[Sl](),
         strs: ChunkSeq::new[Sr](),
         str_bytes: ChunkSeq::new[u8](),
@@ -651,6 +666,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         obs: obs_new(),
         vtab_sym: 0,
         books: ChunkSeq::new[Book](),
+        book_spare: ChunkSeq::new[Book](),
         book_ids: ChunkSeq::new[u64](),
         rboxes: ChunkSeq::new[Rb](),
         rmarks: ChunkSeq::new[Rm](),
@@ -688,7 +704,7 @@ pub const FOREIGN_PREFIX: Str = "Ffi$";
 pub fn is_foreign_effect(in machine: M, effect: u32) -> bool {
     let start = machine.ctx.names.start(effect);
     let want = FOREIGN_PREFIX.as_bytes();
-    if wrapping_sub(machine.ctx.names.end(effect), start) < want.len() {
+    if (machine.ctx.names.end(effect) -% start) < want.len() {
         return false;
     }
     for i in 0..want.len() {
@@ -724,13 +740,13 @@ pub fn put_sym(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
 pub fn put_signed(inout r#out: ChunkSeq[u8], value: i64) {
     if value < 0 {
         r#out.push(45);
-        push_decimal(inout r#out, wrapping_u64(wrapping_sub(0, value)));
+        push_decimal(inout r#out, wrapping_u64(0 -% value));
     } else {
         push_decimal(inout r#out, wrapping_u64(value));
     }
 }
 
-pub fn fail(inout machine: M, in text: Str) {
+pub fn fail(inout machine.{failed, message}: M, in text: Str) {
     if !machine.failed {
         machine.failed = true;
         machine.message.clear();
@@ -739,7 +755,12 @@ pub fn fail(inout machine: M, in text: Str) {
 }
 
 // `"<prefix>'<sym>'<suffix>"`, as Rust's `format!("{prefix}'{sym}'{suffix}")`.
-fn fail_sym(inout machine: M, in prefix: Str, sym: u32, in suffix: Str) {
+fn fail_sym(
+    inout machine.{failed, message, ctx.names}: M,
+    in prefix: Str,
+    sym: u32,
+    in suffix: Str
+) {
     if !machine.failed {
         machine.failed = true;
         machine.message.clear();
@@ -749,7 +770,7 @@ fn fail_sym(inout machine: M, in prefix: Str, sym: u32, in suffix: Str) {
     }
 }
 
-pub fn decline(inout machine: M, in reason: Str, sym: u32) {
+pub fn decline(inout machine.{declined, message, ctx.names}: M, in reason: Str, sym: u32) {
     if !machine.declined {
         machine.declined = true;
         machine.message.clear();
@@ -843,7 +864,7 @@ const DATA_FIELD_WORDS: u64 = 2;
 // A call argument's pass word for `inout` (`Pass::Inout`).
 pub const PASS_INOUT: u64 = 1;
 // Words per call argument: pass, value, root + 1, path.
-const ARG_WORDS: u64 = 4;
+pub const ARG_WORDS: u64 = 4;
 // A continuation value's payload: its `conts` index in the low half, its
 // serial in the high half.
 const CONT_SERIAL: u64 = 4294967296;
@@ -862,7 +883,7 @@ fn opt_name_word(in machine: M, word: u64) -> u64 {
     if word == 0 {
         0
     } else {
-        inc(name_word(in machine, wrapping_sub(word, 1)))
+        inc(name_word(in machine, word -% 1))
     }
 }
 
@@ -969,6 +990,13 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
                     }
                 );
             }
+        } else if kind == SITE_GENERIC_ORDER {
+            let count = reader.word(in bytes);
+            machine.sites.push(count);
+            for j in 0..count {
+                let name = name_word(in machine, reader.word(in bytes));
+                machine.sites.push(name);
+            }
         } else if kind == SITE_ELEMENT_BIND {
             machine.sites.push(reader.word(in bytes));
             machine.sites.push(reader.word(in bytes));
@@ -1063,7 +1091,7 @@ pub fn site(in machine: M, inst_id: u64, kind: u64) -> u64 {
     if slot == 0 {
         return NONE64;
     }
-    let at = wrapping_sub(slot, 1);
+    let at = slot -% 1;
     if site_word(in machine, add(at, SITE_KIND)) != kind {
         return NONE64;
     }
@@ -1080,7 +1108,7 @@ fn site_fn(in machine: M, word: u64) -> u64 {
     if word == 0 {
         NONE64
     } else {
-        fn_index(in machine, n32(wrapping_sub(word, 1)))
+        fn_index(in machine, n32(word -% 1))
     }
 }
 
@@ -1091,7 +1119,7 @@ fn clause_end(in machine: M, at: u64) -> u64 {
 
 // `scan` of handle site `at`: its bodies are reached, or the machine
 // declines what it does not run yet.
-fn scan_handle(inout machine: M, at: u64, inout work: ChunkSeq[u64]) {
+fn scan_handle(inout machine: M, at: u64, inout work: u64) {
     if (site_word(in machine, add(at, HS_FLAGS)) & FLAG_INIT_COERCE) != 0 {
         decline(inout machine, "a typed state initializer", NONE32);
         return;
@@ -1120,10 +1148,7 @@ fn scan_handle(inout machine: M, at: u64, inout work: ChunkSeq[u64]) {
         // The last pattern binds the continuation.
         let pat_count = site_word(in machine, add(clause_at, CL_PAT_COUNT));
         if pat_count != 0 {
-            let cont = site_word(
-                in machine,
-                add(add(clause_at, CL_PATS), wrapping_sub(pat_count, 1))
-            );
+            let cont = site_word(in machine, add(add(clause_at, CL_PATS), pat_count -% 1));
             if cont != PAT_WILD && cont != PAT_OTHER {
                 if clause >= machine.cont_names.len() {
                     machine.cont_names.resize(inc(clause), 0);
@@ -1157,7 +1182,7 @@ fn install(inout machine: M) {
             if machine.fuel == 0 {
                 fail(inout machine, "execution fuel exhausted");
             }
-            machine.fuel = wrapping_sub(machine.fuel, 1);
+            machine.fuel = machine.fuel -% 1;
         }
         if machine.failed {
             return;
@@ -1177,7 +1202,7 @@ fn install(inout machine: M) {
     let mut slots: ChunkSeq[En] = ChunkSeq::new[En]();
     let alias_at = add(inst.a, HO_ALIAS_COUNT);
     for i in 0..machine.program.op(alias_at) {
-        let pair_at = add(inc(alias_at), wrapping_mul(i, ALIAS_PAIR_WORDS));
+        let pair_at = add(inc(alias_at), i *% ALIAS_PAIR_WORDS);
         let name = n32(machine.program.op(pair_at));
         let bound_index = binding(in machine, n32(machine.program.op(inc(pair_at))));
         if bound_index != NONE64 {
@@ -1187,9 +1212,9 @@ fn install(inout machine: M) {
                 machine.segs.push(u32_at(in machine.segs, add(env_entry.seg_start, j)));
             }
             slots.push(En {
-                name: name,
+                name,
                 cell: env_entry.cell,
-                seg_start: seg_start,
+                seg_start,
                 seg_count: env_entry.seg_count
             });
         }
@@ -1203,7 +1228,7 @@ fn install(inout machine: M) {
             if k == 0 {
                 break;
             }
-            k = wrapping_sub(k, 1);
+            k = k -% 1;
             let slot = match slots.try_get(k) {
                 Option::Some(found) => found,
                 Option::None => En { name: 0, cell: 0, seg_start: 0, seg_count: 0 },
@@ -1226,7 +1251,7 @@ fn install(inout machine: M) {
     machine.h_serial = inc(machine.h_serial);
     handler_frame.serial = machine.h_serial;
     handler_frame.block = hcap_start;
-    handler_frame.ip = wrapping_sub(machine.hcap_names.len(), hcap_start);
+    handler_frame.ip = machine.hcap_names.len() -% hcap_start;
     if stateful {
         handler_frame.ty = HANDLER_STATE;
         machine.hcap_names.push(NONE32);
@@ -1256,10 +1281,10 @@ fn install(inout machine: M) {
             func_index: body,
             block: fn_info.first_block,
             ip: 0,
-            val_base: val_base,
-            env_base: env_base,
-            cell_base: cell_base,
-            seg_base: seg_base,
+            val_base,
+            env_base,
+            cell_base,
+            seg_base,
             dest: 0,
             ty: 0,
             kind: FR_IR,
@@ -1284,7 +1309,7 @@ fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
         });
         machine.env.push(En {
             name: u32_at(in machine.hcap_names, add(handler.block, i)),
-            cell: cell,
+            cell,
             seg_start: 0,
             seg_count: 0
         });
@@ -1295,7 +1320,7 @@ fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
     machine.vals.resize(add(handler.val_base, fn_info.value_count), undef());
     machine
         .frame = Fr {
-            func_index: func_index,
+            func_index,
             block: fn_info.first_block,
             ip: 0,
             val_base: handler.val_base,
@@ -1347,7 +1372,7 @@ fn handler_return(inout machine: M, handler: Fr, value: Val) {
 // Binds pattern word `pat` (`_` or a binding) to `value`.
 fn bind_word(inout machine: M, pat: u64, value: Val) {
     if pat != PAT_WILD {
-        bind_new(inout machine, n32(wrapping_sub(pat, 1)), value);
+        bind_new(inout machine, n32(pat -% 1), value);
     }
 }
 
@@ -1420,79 +1445,9 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
         fail(inout machine, "operation handler pattern arity mismatch");
         return;
     }
-    let mut args: ChunkSeq[Val] = ChunkSeq::new[Val]();
-    for j in 0..arg_count {
-        args.push(match machine.arg_vals.try_get(j) {
-            Option::Some(value) => value,
-            Option::None => undef(),
-        });
-    }
-    if stateful {
-        args.push(state);
-    }
-    args.push(cont);
-    // An `inout` argument's clause pattern binds the caller's place, not a
-    // copy (`bind_pattern_slot`): its cell and path, read in the caller's
-    // frame before the clause frame drops the arena above the handler.
-    let mut place_cell: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut place_seg_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut place_seg_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut place_segs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    // A place born in the handled body lives in the continuation's snapshot:
-    // the cell's index in `k_cells`, else NONE64.
-    let mut place_born: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // An element view's sequence value (the arena above the handler is dropped).
-    let mut place_elem: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut place_elem_vals: ChunkSeq[Val] = ChunkSeq::new[Val]();
     let cont_index = cont.payload & CONT_INDEX_MASK;
-    let cont_cells = kt_at(in machine, cont_index).cell_start;
-    for j in 0..arg_count {
-        let mut cell = NONE64;
-        let mut born = NONE64;
-        let mut elem_flag: u64 = 0;
-        let mut elem_val = undef();
-        let seg_start = place_segs.len();
-        let root = u64_at(in machine.arg_roots, j);
-        if root != 0 && u64_at(in machine.arg_passes, j) == PASS_INOUT {
-            let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
-            if bound_index != NONE64 {
-                let env_entry = entry(in machine, bound_index);
-                if env_entry.cell >= handler.cell_base {
-                    born = add(cont_cells, wrapping_sub(env_entry.cell, handler.cell_base));
-                } else {
-                    cell = env_entry.cell;
-                }
-                for k in 0..env_entry.seg_count {
-                    place_segs.push(u32_at(in machine.segs, add(env_entry.seg_start, k)));
-                }
-                let path = u64_at(in machine.arg_paths, j);
-                let path_row = machine.program.path(path);
-                for k in 0..path_row.n {
-                    place_segs.push(machine.program.path_name(path, k));
-                }
-                if u64_at(in machine.arg_elems, j) == ARG_DYNAMIC_ELEMENT {
-                    place_segs.push(u32_at(in machine.arg_elem_segs, j));
-                }
-            }
-        }
-        let elem = u64_at(in machine.arg_elems, j);
-        if cell == NONE64
-            && born == NONE64
-            && elem != 0
-            && elem != ARG_DYNAMIC_ELEMENT
-            && u64_at(in machine.arg_passes, j) == PASS_INOUT
-        {
-            elem_flag = 1;
-            elem_val = val_at(in machine.cells, wrapping_sub(elem, 1));
-            place_segs.push(u32_at(in machine.arg_elem_segs, j));
-        }
-        place_cell.push(cell);
-        place_born.push(born);
-        place_elem.push(elem_flag);
-        place_elem_vals.push(elem_val);
-        place_seg_start.push(seg_start);
-        place_seg_count.push(wrapping_sub(place_segs.len(), seg_start));
-    }
+    let snapshot = kt_at(in machine, cont_index);
+    let places = clause_places(in machine, handler.cell_base, snapshot.cell_start);
     clause_frame(
         inout machine,
         handler,
@@ -1500,53 +1455,134 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
     );
     // The clause frame names its continuation (`clause_running`).
     machine.frame.serial = machine.k_serial;
+    let mut next_place: u64 = 0;
     for j in 0..pat_count {
         let pat = site_word(in machine, add(add(clause, CL_PATS), j));
-        if pat != PAT_WILD {
-            let name = n32(wrapping_sub(pat, 1));
-            let mut cell = if j < arg_count {
-                u64_at(in place_cell, j)
-            } else {
-                NONE64
-            };
-            let born = if j < arg_count {
-                u64_at(in place_born, j)
-            } else {
-                NONE64
-            };
-            if cell == NONE64 && born == NONE64 && j < arg_count && u64_at(in place_elem, j) != 0 {
-                cell = machine.cells.len();
-                machine.cells.push(val_at(in place_elem_vals, j));
-            }
-            if cell == NONE64 && born != NONE64 {
-                // The clause's place starts as the snapshot's cell; a resume
-                // copies the clause's writes back into the snapshot.
-                cell = machine.cells.len();
-                machine.cells.push(val_at(in machine.k_cells, born));
-                machine.k_writebacks.push(kt_at(in machine, cont_index).serial);
-                machine.k_writebacks.push(born);
-                machine.k_writebacks.push(cell);
-            }
-            if cell != NONE64 {
-                let seg_start = machine.segs.len();
-                for k in 0..u64_at(in place_seg_count, j) {
-                    machine.segs.push(u32_at(in place_segs, add(u64_at(in place_seg_start, j), k)));
+        match places.rows.try_get(next_place) {
+            Option::Some(place) => {
+                if place.arg == j {
+                    next_place = inc(next_place);
+                    if pat != PAT_WILD {
+                        bind_clause_place(
+                            inout machine,
+                            n32(pat -% 1),
+                            place,
+                            in places.segs.as_slice(),
+                            snapshot.serial
+                        );
+                    }
+                    continue;
                 }
-                machine.env.push(En {
-                    name: name,
-                    cell: cell,
-                    seg_start: seg_start,
-                    seg_count: u64_at(in place_seg_count, j)
-                });
-            } else {
-                let value = match args.try_get(j) {
-                    Option::Some(found_value) => found_value,
-                    Option::None => undef(),
-                };
-                bind_new(inout machine, name, value);
+            },
+            Option::None => {},
+        }
+        // clause_frame leaves arg_vals intact.
+        let value = if j < arg_count {
+            val_at(in machine.arg_vals, j)
+        } else if stateful && j == arg_count {
+            state
+        } else {
+            cont
+        };
+        bind_word(inout machine, pat, value);
+    }
+}
+
+// Only resolved `inout` arguments bind places. Save them in argument
+// order before clause_frame drops the arena above the handler. A row
+// names either a surviving cell, a snapshot cell or an element view.
+copy struct ClausePlace {
+    arg: u64,
+    cell: u64,
+    born: u64,
+    elem_val: Val,
+    seg_start: u64,
+    seg_count: u64,
+}
+
+struct ClausePlaces {
+    rows: ChunkSeq[ClausePlace],
+    segs: ChunkSeq[u32],
+}
+
+fn clause_places(in machine: M, cell_base: u64, cont_cells: u64) -> ClausePlaces {
+    let mut rows = ChunkSeq::new[ClausePlace]();
+    let mut segs = ChunkSeq::new[u32]();
+    for j in 0..machine.arg_vals.len() {
+        if u64_at(in machine.arg_passes, j) != PASS_INOUT {
+            continue;
+        }
+        let mut cell = NONE64;
+        let mut born = NONE64;
+        let mut elem_val = undef();
+        let seg_start = segs.len();
+        let root = u64_at(in machine.arg_roots, j);
+        if root != 0 {
+            let bound_index = binding(in machine, n32(root -% 1));
+            if bound_index != NONE64 {
+                let env_entry = entry(in machine, bound_index);
+                if env_entry.cell >= cell_base {
+                    born = add(cont_cells, env_entry.cell -% cell_base);
+                } else {
+                    cell = env_entry.cell;
+                }
+                for k in 0..env_entry.seg_count {
+                    segs.push(u32_at(in machine.segs, add(env_entry.seg_start, k)));
+                }
+                let path = u64_at(in machine.arg_paths, j);
+                let path_row = machine.program.path(path);
+                for k in 0..path_row.n {
+                    segs.push(machine.program.path_name(path, k));
+                }
+                if u64_at(in machine.arg_elems, j) == ARG_DYNAMIC_ELEMENT {
+                    segs.push(u32_at(in machine.arg_elem_segs, j));
+                }
             }
         }
+        if cell == NONE64 && born == NONE64 {
+            let elem = u64_at(in machine.arg_elems, j);
+            if elem == 0 || elem == ARG_DYNAMIC_ELEMENT {
+                continue;
+            }
+            elem_val = val_at(in machine.cells, elem -% 1);
+            segs.push(u32_at(in machine.arg_elem_segs, j));
+        }
+        rows.push(ClausePlace {
+            arg: j,
+            cell,
+            born,
+            elem_val,
+            seg_start,
+            seg_count: segs.len() -% seg_start
+        });
     }
+    ClausePlaces { rows, segs }
+}
+
+fn bind_clause_place(
+    inout machine.{cells, env, k_cells, k_writebacks, segs}: M,
+    name: u32,
+    place: ClausePlace,
+    in segs: Slice[u32],
+    serial: u64
+) {
+    let mut cell = place.cell;
+    if place.born != NONE64 {
+        // The clause's place starts as the snapshot's cell; a resume
+        // copies the clause's writes back into the snapshot.
+        cell = machine.cells.len();
+        machine.cells.push(val_at(in machine.k_cells, place.born));
+        machine.k_writebacks.push(serial);
+        machine.k_writebacks.push(place.born);
+        machine.k_writebacks.push(cell);
+    } else if cell == NONE64 {
+        cell = machine.cells.len();
+        machine.cells.push(place.elem_val);
+    }
+    let seg_start = machine.segs.len();
+    let seg_count = place.seg_count;
+    machine.segs.extend(in segs[place.seg_start..add(place.seg_start, seg_count)]);
+    machine.env.push(En { name, cell, seg_start, seg_count });
 }
 
 // The stack index of the handler an operation of `effect` with instance
@@ -1557,7 +1593,7 @@ pub fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
     if label != 0 {
         // A lowered dereference carries the normalized capability, not
         // the source spelling. Resolve it before a same-named inner handler.
-        let sym = n32(wrapping_sub(label, 1));
+        let sym = n32(label -% 1);
         if effect == machine.ctx.world.k.region && bound_label(in machine, sym) {
             let target = static_key(in machine, sym);
             if target != NONE32 {
@@ -1589,14 +1625,14 @@ pub fn val_at(in seq: ChunkSeq[Val], index: u64) -> Val {
     }
 }
 
-fn fr_at(in seq: ChunkSeq[Fr], index: u64) -> Fr {
+fn fr_at(in seq: Slice[Fr], index: u64) -> Fr {
     match seq.try_get(index) {
         Option::Some(frame) => frame,
         Option::None => fr_zero(),
     }
 }
 
-fn en_at(in seq: ChunkSeq[En], index: u64) -> En {
+fn en_at(in seq: Slice[En], index: u64) -> En {
     match seq.try_get(index) {
         Option::Some(found) => found,
         Option::None => En { name: 0, cell: 0, seg_start: 0, seg_count: 0 },
@@ -1639,12 +1675,12 @@ fn capture(inout machine: M, found: u64) -> Val {
     // ended without resuming it. Its snapshot is released.
     loop {
         let count = machine.conts.len();
-        if count == 0 || kt_at(in machine, wrapping_sub(count, 1)).depth < found {
+        if count == 0 || kt_at(in machine, count -% 1).depth < found {
             break;
         }
         // A clause still running (a nested handler's clause performing to
         // an outer handler) resumes its continuation later.
-        if clause_running(in machine, kt_at(in machine, wrapping_sub(count, 1)).serial) {
+        if clause_running(in machine, kt_at(in machine, count -% 1).serial) {
             break;
         }
         drop_last(inout machine);
@@ -1661,7 +1697,7 @@ fn capture(inout machine: M, found: u64) -> Val {
     let below = if found == 0 {
         fr_zero()
     } else {
-        stack_at(in machine, wrapping_sub(found, 1))
+        stack_at(in machine, found -% 1)
     };
     let index = machine.conts.len();
     machine.conts.push(Kt {
@@ -1677,7 +1713,7 @@ fn capture(inout machine: M, found: u64) -> Val {
         seg_base: handler.seg_base,
         hcap_base: handler.block,
         depth: found,
-        below: below,
+        below,
         serial: machine.k_serial,
         taken: false,
         host: 0,
@@ -1691,7 +1727,7 @@ fn capture(inout machine: M, found: u64) -> Val {
         machine.k_vals.push(val_at(in machine.vals, i));
     }
     for i in handler.env_base..machine.env.len() {
-        machine.k_env.push(en_at(in machine.env, i));
+        machine.k_env.push(en_at(in machine.env.as_slice(), i));
     }
     for i in handler.cell_base..machine.cells.len() {
         machine.k_cells.push(val_at(in machine.cells, i));
@@ -1703,7 +1739,7 @@ fn capture(inout machine: M, found: u64) -> Val {
         machine.k_hnames.push(u32_at(in machine.hcap_names, i));
         machine.k_hvals.push(val_at(in machine.hcap_vals, i));
     }
-    Val { tag: T_CONT, payload: add(index, wrapping_mul(machine.k_serial, CONT_SERIAL)) }
+    Val { tag: T_CONT, payload: add(index, machine.k_serial *% CONT_SERIAL) }
 }
 
 fn same_frame(lhs: Fr, rhs: Fr) -> bool {
@@ -1724,9 +1760,7 @@ fn same_frame(lhs: Fr, rhs: Fr) -> bool {
 fn resume_cont(inout machine: M, cont: Val) {
     let index = cont.payload & CONT_INDEX_MASK;
     let k = kt_at(in machine, index);
-    if index >= machine.conts.len()
-        || wrapping_mul(k.serial, CONT_SERIAL) != wrapping_sub(cont.payload, index)
-    {
+    if index >= machine.conts.len() || (k.serial *% CONT_SERIAL) != (cont.payload -% index) {
         decline(inout machine, "a released continuation", NONE32);
         return;
     }
@@ -1737,7 +1771,7 @@ fn resume_cont(inout machine: M, cont: Val) {
     let mut taken = k;
     taken.taken = true;
     let ok = machine.conts.try_set(index, taken);
-    let handler = fr_at(in machine.k_frames, k.frame_start);
+    let handler = fr_at(in machine.k_frames.as_slice(), k.frame_start);
     let expected = if handler.ty == HANDLER_STATE { 2 } else { 1 };
     if machine.arg_vals.len() != expected {
         fail(inout machine, "continuation expects ");
@@ -1751,14 +1785,14 @@ fn resume_cont(inout machine: M, cont: Val) {
         decline(inout machine, "an escaped continuation", NONE32);
         return;
     }
-    if k.depth != 0 && !same_frame(stack_at(in machine, wrapping_sub(k.depth, 1)), k.below) {
+    if k.depth != 0 && !same_frame(stack_at(in machine, k.depth -% 1), k.below) {
         decline(inout machine, "an escaped continuation", NONE32);
         return;
     }
     // The clause's writes to an `inout` place of the handled body become the
     // snapshot's value of it.
     for i in 0..machine.k_writebacks.len() / WRITEBACK_WORDS {
-        let at = wrapping_mul(i, WRITEBACK_WORDS);
+        let at = i *% WRITEBACK_WORDS;
         if u64_at(in machine.k_writebacks, at) == k.serial {
             let live = u64_at(in machine.k_writebacks, add(at, 2));
             if live < machine.cells.len() {
@@ -1801,11 +1835,11 @@ fn resume_cont(inout machine: M, cont: Val) {
     } else {
         next.hcap_start
     };
-    let val_delta = wrapping_sub(machine.vals.len(), k.val_base);
-    let env_delta = wrapping_sub(machine.env.len(), k.env_base);
-    let cell_delta = wrapping_sub(machine.cells.len(), k.cell_base);
-    let seg_delta = wrapping_sub(machine.segs.len(), k.seg_base);
-    let hcap_delta = wrapping_sub(machine.hcap_names.len(), k.hcap_base);
+    let val_delta = machine.vals.len() -% k.val_base;
+    let env_delta = machine.env.len() -% k.env_base;
+    let cell_delta = machine.cells.len() -% k.cell_base;
+    let seg_delta = machine.segs.len() -% k.seg_base;
+    let hcap_delta = machine.hcap_names.len() -% k.hcap_base;
     for i in k.val_start..val_end {
         machine.vals.push(val_at(in machine.k_vals, i));
     }
@@ -1822,7 +1856,7 @@ fn resume_cont(inout machine: M, cont: Val) {
     // Entries into the saved cells and segments move with them; aliases of
     // places below the handler stay.
     for i in k.env_start..env_end {
-        let mut env_entry = en_at(in machine.k_env, i);
+        let mut env_entry = en_at(in machine.k_env.as_slice(), i);
         if env_entry.cell >= k.cell_base {
             env_entry.cell = add(env_entry.cell, cell_delta);
         }
@@ -1835,14 +1869,14 @@ fn resume_cont(inout machine: M, cont: Val) {
     // segments (`clos_cells`); the ones the saved frames made, inside the
     // restored range, move too. A closure made by the clause after the
     // capture keeps its places, even where their numbers fall in that range.
-    let saved_cells = wrapping_sub(cell_end, k.cell_start);
-    let saved_segs = wrapping_sub(seg_end, k.seg_start);
+    let saved_cells = cell_end -% k.cell_start;
+    let saved_segs = seg_end -% k.seg_start;
     for i in 0..k.clos_end {
         let shared = u64_at(in machine.clos_cells, i);
         if shared == 0 {
             continue;
         }
-        let cell = wrapping_sub(shared, 1);
+        let cell = shared -% 1;
         // The segments of the path move on their own account: a root cell
         // below the handler can carry a path made inside the activation.
         if cell >= k.cell_base && cell < add(k.cell_base, saved_cells) {
@@ -1862,7 +1896,7 @@ fn resume_cont(inout machine: M, cont: Val) {
     // aliases into the moved arenas. Their snapshots and recorded bases stay
     // in the coordinates they were captured in, which is what `resume_cont`
     // relocates from.
-    let depth_delta = wrapping_sub(machine.stack.len(), k.snap_depth);
+    let depth_delta = machine.stack.len() -% k.snap_depth;
     for j in 0..machine.conts.len() {
         let mut inner = kt_at(in machine, j);
         if j == index || inner.host != k.serial {
@@ -1875,7 +1909,7 @@ fn resume_cont(inout machine: M, cont: Val) {
             kt_at(in machine, inc(j)).env_start
         };
         for e in inner.env_start..env_stop {
-            let mut env_entry = en_at(in machine.k_env, e);
+            let mut env_entry = en_at(in machine.k_env.as_slice(), e);
             if env_entry.cell < inner.cell_base && env_entry.cell >= k.cell_base {
                 env_entry.cell = add(env_entry.cell, cell_delta);
                 let ok = machine.k_env.try_set(e, env_entry);
@@ -1892,7 +1926,7 @@ fn resume_cont(inout machine: M, cont: Val) {
         let ok = machine.conts.try_set(j, inner);
     }
     for i in k.frame_start..frame_end {
-        let mut frame = fr_at(in machine.k_frames, i);
+        let mut frame = fr_at(in machine.k_frames.as_slice(), i);
         frame.val_base = add(frame.val_base, val_delta);
         frame.env_base = add(frame.env_base, env_delta);
         frame.cell_base = add(frame.cell_base, cell_delta);
@@ -1964,20 +1998,20 @@ fn index_of(in machine: M, sym: u32) -> u64 {
         if byte < 48 || byte > 57 {
             return NONE64;
         }
-        let digit = widen_u64(wrapping_sub(byte, 48));
+        let digit = widen_u64(byte -% 48);
         if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
             return NONE64;
         }
-        value = wrapping_add(wrapping_mul(value, 10), digit);
+        value = (value *% 10) +% digit;
     }
     value
 }
 
 // The symbol of the text after the last `::` of `sym` (`rsplit("::")`).
-pub fn short_of(inout machine: M, sym: u32) -> u32 {
+pub fn short_of(inout machine.{ctx.names, short_syms}: M, sym: u32) -> u32 {
     let cached = u32_at(in machine.short_syms, w(sym));
     if cached != 0 {
-        return wrapping_sub(cached, 1);
+        return cached -% 1;
     }
     let text_start = machine.ctx.names.start(sym);
     let text_end = machine.ctx.names.end(sym);
@@ -2004,12 +2038,12 @@ pub fn short_of(inout machine: M, sym: u32) -> u32 {
     if w(sym) >= machine.short_syms.len() {
         machine.short_syms.resize(inc(w(sym)), 0);
     }
-    let ok = machine.short_syms.try_set(w(sym), wrapping_add(short_sym, 1));
+    let ok = machine.short_syms.try_set(w(sym), short_sym +% 1);
     short_sym
 }
 
 // `World::constructor(name)`: the variant's symbol, or NONE32.
-fn ctor_of(inout machine: M, sym: u32) -> u32 {
+fn ctor_of(in machine: M, sym: u32) -> u32 {
     let text_start = machine.ctx.names.start(sym);
     let text_end = machine.ctx.names.end(sym);
     let mut sep_count: u64 = 0;
@@ -2058,7 +2092,7 @@ fn ctor_of(inout machine: M, sym: u32) -> u32 {
 
 // ----- types -------------------------------------------------------------------
 
-pub fn int_kind(inout machine: M, ty: u32) -> u8 {
+pub fn int_kind(inout machine.{type_kinds, ctx.types, ctx.world.k}: M, ty: u32) -> u8 {
     let ty_index = w(ty);
     let cached = u8_at(in machine.type_kinds, ty_index);
     if ty_index < machine.type_kinds.len() && cached != TK_UNSEEN {
@@ -2166,7 +2200,7 @@ fn is_float(value: Val) -> bool {
 
 // A 128-bit value: its bit pattern joins `wides` and the payload indexes it
 // (`Value::Wide`; values never change, so the table only grows).
-fn wide_val(inout machine: M, signed: bool, pattern: u128) -> Val {
+fn wide_val(inout machine.{wides}: M, signed: bool, pattern: u128) -> Val {
     let index = machine.wides.len();
     machine.wides.push(pattern);
     Val { tag: if signed { W_I128 } else { W_U128 }, payload: index }
@@ -2225,7 +2259,7 @@ fn kind_min(kind: u8) -> i128 {
 }
 
 fn wide_min_pattern() -> u128 {
-    wrapping_add(I128_MAX_PATTERN, 1)
+    I128_MAX_PATTERN +% 1
 }
 
 fn kind_max(kind: u8) -> u128 {
@@ -2349,11 +2383,11 @@ fn wide_binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u
         return wide_val(inout machine, signed, saturating_wide(signed, op, a, b));
     }
     if op == B_WADD {
-        return wide_val(inout machine, signed, wrapping_add(a, b));
+        return wide_val(inout machine, signed, a +% b);
     } else if op == B_WSUB {
-        return wide_val(inout machine, signed, wrapping_sub(a, b));
+        return wide_val(inout machine, signed, a -% b);
     } else if op == B_WMUL {
-        return wide_val(inout machine, signed, wrapping_mul(a, b));
+        return wide_val(inout machine, signed, a *% b);
     } else if op == B_AND {
         return wide_val(inout machine, signed, a & b);
     } else if op == B_OR {
@@ -2413,8 +2447,8 @@ fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
         for i in 0..w(row.n) {
             let label = machine.ctx.types.effect_at(add(w(row.a), i)).label;
             if label != 0
-                && !has_prefix(in machine, wrapping_sub(label, 1), "$latent:")
-                && !bound_label(in machine, wrapping_sub(label, 1))
+                && !has_prefix(in machine, label -% 1, "$latent:")
+                && !bound_label(in machine, label -% 1)
             {
                 return false;
             }
@@ -2462,7 +2496,7 @@ fn inner_effects(in machine: M, ty: u32, depth: u64) -> bool {
 fn op_code(in machine: M, sym: u32) -> u64 {
     let text_start = machine.ctx.names.start(sym);
     let text_end = machine.ctx.names.end(sym);
-    let len = wrapping_sub(text_end, text_start);
+    let len = text_end -% text_start;
     if len == 1 {
         let byte = u8_at(in machine.ctx.names.text, text_start);
         if byte == 43 {
@@ -2617,7 +2651,7 @@ fn unary_code(in machine: M, sym: u32) -> u64 {
     if kind == TK_NONE {
         return 0;
     }
-    add(add(U_CONV, wrapping_mul(family, CONV_STRIDE)), widen_u64(kind))
+    add(add(U_CONV, family *% CONV_STRIDE), widen_u64(kind))
 }
 
 // The float conversions and bit reinterpretations (`float_conversion`,
@@ -2655,11 +2689,41 @@ fn float_unary_code(in machine: M, sym: u32) -> u64 {
     if op == NONE64 {
         return 0;
     }
-    add(U_FLOAT, add(wrapping_mul(op, FLOAT_KINDS), kind))
+    add(U_FLOAT, add(op *% FLOAT_KINDS, kind))
 }
 
 // Reads every function's header: parameters, value count, first block.
-pub fn load(inout machine: M, entry_index: u64) {
+pub fn load(
+    inout machine
+        .{
+            aux,
+            block_params,
+            ctx.names,
+            declined,
+            div_zero_sym,
+            dot_sym,
+            entry,
+            err_sym,
+            fail_sym,
+            fn_of,
+            fns,
+            index_field_sym,
+            index_sym,
+            message,
+            none_sym,
+            ok_sym,
+            overflow_sym,
+            params,
+            raise_sym,
+            region_sym,
+            some_sym,
+            vtab_sym,
+            zero_sym,
+            ctx.nmap,
+            program
+        }: M,
+    entry_index: u64
+) {
     machine.ok_sym = machine.ctx.names.intern(in "Ok".as_bytes());
     machine.err_sym = machine.ctx.names.intern(in "Err".as_bytes());
     machine.zero_sym = machine.ctx.names.intern(in "0".as_bytes());
@@ -2691,14 +2755,14 @@ pub fn load(inout machine: M, entry_index: u64) {
             // type, span start, end
             let param_ty = n32(machine.program.op(cursor));
             cursor = add(cursor, 3);
-            machine.params.push(Pm { name: name, pass: pass, ty: param_ty });
+            machine.params.push(Pm { name, pass, ty: param_ty });
         }
         // result, effects
         let result_effects = n32(machine.program.op(inc(cursor)));
         cursor = add(cursor, 2);
         let bounds_at = cursor;
         let bound_count = machine.program.op(bounds_at);
-        cursor = add(inc(cursor), wrapping_mul(bound_count, BOUND_WORDS));
+        cursor = add(inc(cursor), bound_count *% BOUND_WORDS);
         let name_count = machine.program.op(cursor);
         cursor = add(inc(cursor), name_count);
         let value_entries = machine.program.op(cursor);
@@ -2716,7 +2780,7 @@ pub fn load(inout machine: M, entry_index: u64) {
             let block_id = add(fn_row.b0, block_index);
             let block = machine.program.block(block_id);
             let token_in_count = machine.program.op(inc(block.ha));
-            let params_at = add(add(block.ha, 3), wrapping_mul(token_in_count, 2));
+            let params_at = add(add(block.ha, 3), token_in_count *% 2);
             let ok = machine.block_params.try_set(block_id, params_at);
             let block_param_count = machine.program.op(params_at);
             for j in 0..block_param_count {
@@ -2734,12 +2798,13 @@ pub fn load(inout machine: M, entry_index: u64) {
         }
         machine.fns.push(Fi {
             name: fn_row.name,
-            param_start: param_start,
-            param_count: param_count,
-            bounds_at: bounds_at,
-            value_count: value_count,
+            param_start,
+            param_count,
+            bounds_at,
+            value_count,
             first_block: fn_row.b0,
             reached: false,
+            pending_next: NONE64,
             effects: result_effects
         });
         if w(fn_row.name) >= machine.fn_of.len() {
@@ -2752,16 +2817,12 @@ pub fn load(inout machine: M, entry_index: u64) {
         decline(inout machine, "the entry has no lowered body", NONE32);
         return;
     }
-    machine.entry = w(wrapping_sub(entry_slot, 1));
+    machine.entry = w(entry_slot -% 1);
 }
 
 fn fn_index(in machine: M, sym: u32) -> u64 {
     let slot = u32_at(in machine.fn_of, w(sym));
-    if slot == 0 {
-        NONE64
-    } else {
-        w(wrapping_sub(slot, 1))
-    }
+    if slot == 0 { NONE64 } else { w(slot -% 1) }
 }
 
 // The end of the pattern at operand `at`.
@@ -2793,7 +2854,7 @@ fn pat_end(in machine: M, at: u64) -> u64 {
 
 // Declines a literal the machine has no value for: a byte string in a
 // pattern (a byte string constant is a slice over fresh bytes).
-fn scan_literal(inout machine: M, at: u64, bytes_ok: bool) {
+fn scan_literal(inout machine.{ctx.names, declined, message, program}: M, at: u64, bytes_ok: bool) {
     let kind = machine.program.op(at);
     if bytes_ok && kind == widen_u64(Lit::ByteString) {
         return;
@@ -2830,47 +2891,74 @@ fn scan_pattern(inout machine: M, at: u64) {
     }
 }
 
-fn reach(inout machine: M, func_index: u64, inout work: ChunkSeq[u64]) {
+fn reach(inout machine.{fns}: M, func_index: u64, inout work: u64) {
     match machine.fns.try_get(func_index) {
         Option::Some(fn_info) => {
             if !fn_info.reached {
                 let mut updated = fn_info;
                 updated.reached = true;
+                updated.pending_next = work;
                 let ok = machine.fns.try_set(func_index, updated);
-                work.push(func_index);
+                work = func_index;
             }
         },
         Option::None => {},
     }
 }
 
+const PLACE_DOT: u8 = 46;
+
+// Reuse segments already interned by the program. Only a new name needs
+// a copy because interning it may grow the table that owns the bytes.
+fn place_segment(inout names: Names, start: u64, end: u64) -> u32 {
+    if start >= end {
+        return names.intern(in "".as_bytes());
+    }
+    let sym = names.lookup(in names.text[start..end]);
+    if sym != NONE32 {
+        return sym;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](end -% start);
+    bytes.extend(in names.text[start..end]);
+    names.intern(in bytes.as_slice())
+}
+
 // Splits a `Write` place at its dots into a `writes` row.
-fn split_place(inout machine: M, place: u32, code: u64, element: bool) -> u64 {
+fn split_place(
+    inout machine.{ctx.names, write_segs, writes}: M,
+    place: u32,
+    code: u64,
+    element: bool
+) -> u64 {
     let text_start = machine.ctx.names.start(place);
     let text_end = machine.ctx.names.end(place);
-    let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut part: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let seg_start = machine.write_segs.len();
+    let mut root = NONE32;
+    let mut start = text_start;
     for i in text_start..text_end {
-        let byte = u8_at(in machine.ctx.names.text, i);
-        if byte == 46 {
-            parts.push(machine.ctx.names.intern(in part[0..part.len()]));
-            part.clear();
-        } else {
-            part.push(byte);
+        if u8_at(in machine.ctx.names.text, i) == PLACE_DOT {
+            let segment = place_segment(inout machine.ctx.names, start, i);
+            if start == text_start {
+                root = segment;
+            } else {
+                machine.write_segs.push(segment);
+            }
+            start = inc(i);
         }
     }
-    parts.push(machine.ctx.names.intern(in part[0..part.len()]));
-    let seg_start = machine.write_segs.len();
-    for i in 1..parts.len() {
-        machine.write_segs.push(u32_at(in parts, i));
+    let last = place_segment(inout machine.ctx.names, start, text_end);
+    if start == text_start {
+        root = last;
+    } else {
+        machine.write_segs.push(last);
     }
     let row = machine.writes.len();
     machine.writes.push(Wr {
-        root: u32_at(in parts, 0),
-        seg_start: seg_start,
-        seg_count: wrapping_sub(parts.len(), 1),
-        code: code,
-        element: element
+        root,
+        seg_start,
+        seg_count: machine.write_segs.len() -% seg_start,
+        code,
+        element
     });
     row
 }
@@ -2896,7 +2984,11 @@ const SC_KEY: u64 = 3;
 // `scan` of the `dyn` call at site `at`: every vtable it names is complete and its
 // slot functions are reached; an unresolved or boxed object is declined.
 // Reaches every slot function of vtable `vtable`; false when a slot is missing.
-fn reach_vtable(inout machine: M, vtable: u64, inout work: ChunkSeq[u64]) -> bool {
+fn reach_vtable(
+    inout machine.{fns, vtab_slots, vtab_starts}: M,
+    vtable: u64,
+    inout work: u64
+) -> bool {
     let start = u64_at(in machine.vtab_starts, vtable);
     let slots = u64_at(in machine.vtab_slots, start);
     for j in 0..slots {
@@ -2909,10 +3001,10 @@ fn reach_vtable(inout machine: M, vtable: u64, inout work: ChunkSeq[u64]) -> boo
     true
 }
 
-fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: ChunkSeq[u64]) {
+fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: u64) {
     let count = site_word(in machine, add(at, DC_COUNT));
     for i in 0..count {
-        let row = add(add(at, DC_ROWS), wrapping_mul(i, DC_ROW_WORDS));
+        let row = add(add(at, DC_ROWS), i *% DC_ROW_WORDS);
         let how = site_word(in machine, inc(row));
         let argument = site_word(in machine, add(row, 2));
         if how == DYN_VTABLE {
@@ -2934,24 +3026,20 @@ fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: ChunkSeq[u6
 }
 
 pub fn scan(inout machine: M) {
-    let mut work: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut work = NONE64;
     reach(inout machine, machine.entry, inout work);
-    loop {
+    while work != NONE64 {
         if machine.declined {
             return;
         }
-        let func_index = match work.pop() {
-            Option::Some(func_index) => func_index,
-            Option::None => {
-                break;
-            },
-        };
+        let func_index = work;
         let fn_info = match machine.fns.try_get(func_index) {
             Option::Some(found) => found,
             Option::None => {
                 break;
             },
         };
+        work = fn_info.pending_next;
         let fn_row = machine.program.function(func_index);
         // Header types: parameters, result, effects aside, values.
         let mut cursor = fn_row.ha;
@@ -2964,8 +3052,8 @@ pub fn scan(inout machine: M) {
             let path_count = machine.program.op(add(cursor, 2));
             cursor = add(cursor, add(3, path_count));
             let param_type = n32(machine.program.op(cursor));
-            if cont_name != 0 && param_name == wrapping_sub(cont_name, 1) {
-                cont_type = wrapping_add(param_type, 1);
+            if cont_name != 0 && param_name == (cont_name -% 1) {
+                cont_type = param_type +% 1;
             } else if !type_ok(in machine, param_type, 0) {
                 decline(inout machine, "a parameter type of ", fn_info.name);
             } else if inner_effects(in machine, param_type, 0) {
@@ -2990,9 +3078,9 @@ pub fn scan(inout machine: M) {
                 // type resolved.
                 let reads_cont = cont_name != 0
                     && inst.op == Op::Read
-                    && n32(machine.program.op(inst.a)) == wrapping_sub(cont_name, 1)
+                    && n32(machine.program.op(inst.a)) == (cont_name -% 1)
                     && machine.program.op(inc(inst.a)) == 0;
-                if !(cont_type != 0 && inst.ty == wrapping_sub(cont_type, 1))
+                if !(cont_type != 0 && inst.ty == (cont_type -% 1))
                     && !reads_cont
                     && !type_ok(in machine, inst.ty, 0)
                 {
@@ -3027,7 +3115,7 @@ pub fn scan(inout machine: M) {
                             op_start = add(op_start, ELEMENT_WRITE_PREFIX_LEN);
                         }
                         // The operator spelled before its `=`: `<<=` is `<<`.
-                        let op_end = wrapping_sub(machine.ctx.names.end(op_sym), 1);
+                        let op_end = machine.ctx.names.end(op_sym) -% 1;
                         let mut op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
                         for at in op_start..op_end {
                             op_text.push(u8_at(in machine.ctx.names.text, at));
@@ -3066,7 +3154,7 @@ pub fn scan(inout machine: M) {
                     }
                     let ok = machine.aux.try_set(inst_id, code);
                 } else if op == Op::Data {
-                    let ctor = ctor_of(inout machine, n32(machine.program.op(operand_at)));
+                    let ctor = ctor_of(in machine, n32(machine.program.op(operand_at)));
                     let ok = machine
                         .aux
                         .try_set(inst_id, if ctor == NONE32 { 0 } else { inc(w(ctor)) });
@@ -3204,17 +3292,17 @@ pub fn kid(in machine: M, kid_index: u64) -> Val {
 }
 
 // A new aggregate from `kids[a..]` (appended by the caller).
-pub fn make(inout machine: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
-    let kid_count = wrapping_sub(machine.kids.len(), kid_start);
+pub fn make(inout machine.{heap, kids}: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
+    let kid_count = machine.kids.len() -% kid_start;
     if tag == T_TUPLE && kid_count == 0 {
         return unit();
     }
     let heap_index = machine.heap.len();
-    machine.heap.push(Agg { ctor: ctor, kid_start: kid_start, kid_count: kid_count });
-    Val { tag: tag, payload: heap_index }
+    machine.heap.push(Agg { ctor, kid_start, kid_count });
+    Val { tag, payload: heap_index }
 }
 
-pub fn push_kid(inout machine: M, name: u32, value: Val) {
+pub fn push_kid(inout machine.{kid_names, kids}: M, name: u32, value: Val) {
     machine.kids.push(value);
     machine.kid_names.push(name);
 }
@@ -3234,8 +3322,8 @@ pub fn sym_less(in machine: M, lhs: u32, rhs: u32) -> bool {
     let lhs_end = machine.ctx.names.end(lhs);
     let rhs_start = machine.ctx.names.start(rhs);
     let rhs_end = machine.ctx.names.end(rhs);
-    let lhs_len = wrapping_sub(lhs_end, lhs_start);
-    let rhs_len = wrapping_sub(rhs_end, rhs_start);
+    let lhs_len = lhs_end -% lhs_start;
+    let rhs_len = rhs_end -% rhs_start;
     let common_len = if lhs_len < rhs_len { lhs_len } else { rhs_len };
     for i in 0..common_len {
         let lhs_byte = u8_at(in machine.ctx.names.text, add(lhs_start, i));
@@ -3245,6 +3333,50 @@ pub fn sym_less(in machine: M, lhs: u32, rhs: u32) -> bool {
         }
     }
     lhs_len < rhs_len
+}
+
+// An empty order denotes the original field order. Only allocate indices
+// upon the first inversion. Both Display and the JSON wire format sort
+// names lexically, except that Display shows all-numbered fields by number.
+pub fn ordered_field(in order: Slice[u64], i: u64) -> u64 {
+    match order.try_get(i) {
+        Option::Some(index) => index,
+        Option::None => i,
+    }
+}
+
+pub fn field_order(in machine: M, aggregate: Agg, numeric: bool) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 1..aggregate.kid_count {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev_field = ordered_field(in order.as_slice(), j -% 1);
+            let cur_field = ordered_field(in order.as_slice(), j);
+            let prev_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, prev_field));
+            let cur_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, cur_field));
+            let less = if numeric {
+                index_of(in machine, cur_sym) < index_of(in machine, prev_sym)
+            } else {
+                sym_less(in machine, cur_sym, prev_sym)
+            };
+            if !less {
+                break;
+            }
+            if order.is_empty() {
+                order = ChunkSeq::with_capacity[u64](aggregate.kid_count);
+                for k in 0..aggregate.kid_count {
+                    order.push(k);
+                }
+            }
+            let first = order.try_set(j -% 1, cur_field);
+            let second = order.try_set(j, prev_field);
+            j = j -% 1;
+        }
+    }
+    order
 }
 
 // `Value::Display`.
@@ -3341,34 +3473,7 @@ pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64)
                 numeric = false;
             }
         }
-        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for i in 0..aggregate.kid_count {
-            order.push(i);
-        }
-        // insertion sort (data values have few fields)
-        for i in 1..aggregate.kid_count {
-            let mut j = i;
-            loop {
-                if j == 0 {
-                    break;
-                }
-                let prev_field = u64_at(in order, wrapping_sub(j, 1));
-                let cur_field = u64_at(in order, j);
-                let prev_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, prev_field));
-                let cur_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, cur_field));
-                let less = if numeric {
-                    index_of(in machine, cur_sym) < index_of(in machine, prev_sym)
-                } else {
-                    sym_less(in machine, cur_sym, prev_sym)
-                };
-                if !less {
-                    break;
-                }
-                let ok1 = order.try_set(wrapping_sub(j, 1), cur_field);
-                let ok2 = order.try_set(j, prev_field);
-                j = wrapping_sub(j, 1);
-            }
-        }
+        let order = field_order(in machine, aggregate, numeric);
         if numeric {
             r#out.push(40);
         } else {
@@ -3378,7 +3483,7 @@ pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64)
             if i > 0 {
                 put(inout r#out, ", ");
             }
-            let kid_index = add(aggregate.kid_start, u64_at(in order, i));
+            let kid_index = add(aggregate.kid_start, ordered_field(in order.as_slice(), i));
             if !numeric {
                 put_sym(inout r#out, in machine.ctx.names, u32_at(in machine.kid_names, kid_index));
                 put(inout r#out, ": ");
@@ -3456,10 +3561,10 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
     }
     // IEEE 754 equality: a NaN equals nothing, and -0 equals 0.
     if lhs.tag == T_F64 {
-        return rhs.tag == T_F64 && f64_of(lhs) == f64_of(rhs);
+        return rhs.tag == T_F64 && equal64(f64_of(lhs), f64_of(rhs));
     }
     if lhs.tag == T_F32 {
-        return rhs.tag == T_F32 && f32_of(lhs) == f32_of(rhs);
+        return rhs.tag == T_F32 && equal32(f32_of(lhs), f32_of(rhs));
     }
     if lhs.tag == T_TUPLE && rhs.tag == T_TUPLE {
         let lhs_agg = agg(in machine, lhs);
@@ -3553,7 +3658,7 @@ fn array_segment(inout machine: M, i: u64) -> u32 {
 }
 
 // The path segment of sequence element `i` (`element_segment`): `#i`.
-fn element_segment(inout machine: M, i: u64) -> u32 {
+fn element_segment(inout machine.{ctx.names}: M, i: u64) -> u32 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.push(ELEMENT_MARK);
     push_decimal(inout text, i);
@@ -3573,7 +3678,7 @@ fn element_index(in machine: M, seg: u32) -> u64 {
         if byte < ASCII_ZERO || byte > ASCII_NINE || value > ELEMENT_INDEX_LIMIT {
             return NONE64;
         }
-        value = add(wrapping_mul(value, DECIMAL_RADIX), widen_u64(wrapping_sub(byte, ASCII_ZERO)));
+        value = add(value *% DECIMAL_RADIX, widen_u64(byte -% ASCII_ZERO));
     }
     if inc(text_start) == text_end {
         return NONE64;
@@ -3702,7 +3807,7 @@ pub fn binding(in machine: M, name: u32) -> u64 {
         if index <= machine.frame.env_base {
             return NONE64;
         }
-        index = wrapping_sub(index, 1);
+        index = index -% 1;
         match machine.env.try_get(index) {
             Option::Some(env_entry) => {
                 if env_entry.name == name {
@@ -3722,7 +3827,7 @@ fn entry(in machine: M, index: u64) -> En {
 }
 
 // `machine.path` = the slot path of binding `env_entry`.
-fn slot_path(inout machine: M, env_entry: En) {
+fn slot_path(inout machine.{path, segs}: M, env_entry: En) {
     machine.path.clear();
     for i in 0..env_entry.seg_count {
         machine.path.push(u32_at(in machine.segs, add(env_entry.seg_start, i)));
@@ -3743,14 +3848,12 @@ fn bind_new(inout machine: M, name: u32, value: Val) {
         }
         let cell = machine.cells.len();
         machine.cells.push(value);
-        let ok = machine
-            .env
-            .try_set(bound_index, En { name: name, cell: cell, seg_start: 0, seg_count: 0 });
+        let ok = machine.env.try_set(bound_index, En { name, cell, seg_start: 0, seg_count: 0 });
         return;
     }
     let cell = machine.cells.len();
     machine.cells.push(value);
-    machine.env.push(En { name: name, cell: cell, seg_start: 0, seg_count: 0 });
+    machine.env.push(En { name, cell, seg_start: 0, seg_count: 0 });
 }
 
 // ----- patterns ----------------------------------------------------------------
@@ -3786,9 +3889,9 @@ fn bind_element_view(inout machine: M, at: u64) {
     machine.segs.push(segment);
     let cell = machine.cells.len();
     machine.cells.push(seq);
-    let name = n32(wrapping_sub(name_word, 1));
+    let name = n32(name_word -% 1);
     let bound_index = binding(in machine, name);
-    let bound = En { name: name, cell: cell, seg_start: seg_start, seg_count: 1 };
+    let bound = En { name, cell, seg_start, seg_count: 1 };
     if bound_index != NONE64 {
         let ok = machine.env.try_set(bound_index, bound);
     } else {
@@ -3830,9 +3933,9 @@ fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
     }
     if kind == widen_u64(Lit::Float) {
         if value.tag == T_F64 {
-            return from_bits_f64(lo) == f64_of(value);
+            return equal64(from_bits_f64(lo), f64_of(value));
         }
-        return value.tag == T_F32 && nearest_f32(from_bits_f64(lo)) == f32_of(value);
+        return value.tag == T_F32 && equal32(nearest_f32(from_bits_f64(lo)), f32_of(value));
     }
     if kind == widen_u64(Lit::String) {
         return value.tag == T_STR && text_spells(in machine, value, n32(lo));
@@ -3912,7 +4015,7 @@ fn pin_place(inout machine: M, id: u32, cell: u64) {
 
 // Forgets the recorded places: they live from the `Read` of a scrutinee to
 // the `Bind` of the arm, and never across a call or a return.
-fn pin_clear(inout machine: M) {
+fn pin_clear(inout machine.{pin_vals, pin_cells, pin_seg_starts, pin_seg_counts}: M) {
     machine.pin_vals.clear();
     machine.pin_cells.clear();
     machine.pin_seg_starts.clear();
@@ -3926,7 +4029,7 @@ fn pin_for(in machine: M, id: u32) -> u64 {
         if index == 0 {
             return NONE64;
         }
-        index = wrapping_sub(index, 1);
+        index = index -% 1;
         if u32_at(in machine.pin_vals, index) == id {
             return index;
         }
@@ -3990,7 +4093,7 @@ fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
             let seg = tuple_segment(inout machine, i);
             machine.pin_path.push(seg);
             bind_pattern_part(inout machine, sub_at, cell);
-            machine.pin_path.truncate(wrapping_sub(machine.pin_path.len(), 1));
+            machine.pin_path.truncate(machine.pin_path.len() -% 1);
             sub_at = pat_end(in machine, sub_at);
         }
     } else if kind == widen_u64(Pat::Constructor) {
@@ -3999,7 +4102,7 @@ fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
         for i in 0..n {
             machine.pin_path.push(n32(machine.program.op(sub_at)));
             bind_pattern_part(inout machine, inc(sub_at), cell);
-            machine.pin_path.truncate(wrapping_sub(machine.pin_path.len(), 1));
+            machine.pin_path.truncate(machine.pin_path.len() -% 1);
             sub_at = pat_end(in machine, inc(sub_at));
         }
     }
@@ -4052,7 +4155,9 @@ const PASS_IN: u64 = 0;
 // variant of their own name and no fields or generics (`top` in
 // src/tool_facts.rs). More than `MAX_KINDS` of them is declined: Rust keeps
 // the first ones in name order.
-pub fn observe_begin(inout machine: M) {
+pub fn observe_begin(
+    inout machine.{ctx.names, declined, message, obs.kinds, obs.on, ctx.world}: M
+) {
     machine.obs.on = true;
     for i in 0..machine.ctx.world.adts.len() {
         let adt = machine.ctx.world.adt(n32(i));
@@ -4109,28 +4214,34 @@ const PASS_SINK: u64 = 2;
 // matches is read from a borrowed place (`fip::borrowed_scrutinees`): matched
 // by a terminator and read from a parameter that is not a `sink` one, or from
 // a name a borrowed binding made. A borrowed value is inspected, not consumed.
-fn borrowed_scrutinee(in machine: M, func_index: u64, value_id: u64) -> bool {
+fn borrowed_scrutinee(inout machine: M, func_index: u64, value_id: u64) -> bool {
+    // scan fixes the IR, parameter passes and element view codes before
+    // execution. Every binding in the same function has the same fixed point.
+    if machine.obs.borrow_func == func_index {
+        return has_word(in machine.obs.borrowed, value_id);
+    }
+    machine.obs.borrow_func = func_index;
+    machine.obs.matched.clear();
+    machine.obs.borrowed.clear();
+    machine.obs.borrowed_names.clear();
     let fn_row = machine.program.function(func_index);
     let fn_info = func(in machine, func_index);
-    let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for bi in 0..fn_row.bc {
         let block = machine.program.block(add(fn_row.b0, bi));
         if block.term == Term::Match {
-            matched.push(machine.program.op(block.ta));
+            machine.obs.matched.push(machine.program.op(block.ta));
         }
     }
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..fn_info.param_count {
         match machine.params.try_get(add(fn_info.param_start, i)) {
             Option::Some(param) => {
                 if param.pass != PASS_SINK {
-                    names.push(param.name);
+                    machine.obs.borrowed_names.push(param.name);
                 }
             },
             Option::None => {},
         }
     }
-    let mut borrowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut changed = true;
     while changed {
         changed = false;
@@ -4141,9 +4252,15 @@ fn borrowed_scrutinee(in machine: M, func_index: u64, value_id: u64) -> bool {
                 if inst.op == Op::Read {
                     let dest = w(inst.dest);
                     let read_borrowed = machine.program.op(add(inst.a, READ_PASS_AT)) == PASS_IN
-                        || has_symbol(in names, n32(machine.program.op(inst.a)));
-                    if !has_word(in borrowed, dest) && has_word(in matched, dest) && read_borrowed {
-                        borrowed.push(dest);
+                        || has_symbol(
+                            in machine.obs.borrowed_names,
+                            n32(machine.program.op(inst.a))
+                        );
+                    if !has_word(in machine.obs.borrowed, dest)
+                        && has_word(in machine.obs.matched, dest)
+                        && read_borrowed
+                    {
+                        machine.obs.borrowed.push(dest);
                         changed = true;
                     }
                 } else if inst.op == Op::Seq {
@@ -4152,20 +4269,23 @@ fn borrowed_scrutinee(in machine: M, func_index: u64, value_id: u64) -> bool {
                     let dest = w(inst.dest);
                     let code = u64_at(in machine.aux, add(block.i0, ii));
                     let is_view = code == SQ_TRY_GET || code == add(SQ_HOISTED, SQ_TRY_GET);
-                    if is_view && !has_word(in borrowed, dest) && has_word(in matched, dest) {
-                        borrowed.push(dest);
+                    if is_view
+                        && !has_word(in machine.obs.borrowed, dest)
+                        && has_word(in machine.obs.matched, dest)
+                    {
+                        machine.obs.borrowed.push(dest);
                         changed = true;
                     }
                 } else if inst.op == Op::Bind
-                    && has_word(in borrowed, machine.program.op(inst.a))
-                    && pattern_names(in machine, inc(inst.a), inout names)
+                    && has_word(in machine.obs.borrowed, machine.program.op(inst.a))
+                    && pattern_names(inout machine, inc(inst.a))
                 {
                     changed = true;
                 }
             }
         }
     }
-    has_word(in borrowed, value_id)
+    has_word(in machine.obs.borrowed, value_id)
 }
 
 fn has_word(in words: ChunkSeq[u64], word: u64) -> bool {
@@ -4186,22 +4306,22 @@ fn has_symbol(in symbols: ChunkSeq[u32], symbol: u32) -> bool {
     false
 }
 
-// Adds the names pattern `at` binds to `names`; whether any was new.
-fn pattern_names(in machine: M, at: u64, inout names: ChunkSeq[u32]) -> bool {
+// Adds the names pattern `at` binds as borrowed; whether any was new.
+fn pattern_names(inout machine: M, at: u64) -> bool {
     let kind = machine.program.op(at);
     let body_at = add(at, PATTERN_BODY_AT);
     let mut added = false;
     if kind == widen_u64(Pat::Bind) {
         let name = n32(machine.program.op(body_at));
-        if !has_symbol(in names, name) {
-            names.push(name);
+        if !has_symbol(in machine.obs.borrowed_names, name) {
+            machine.obs.borrowed_names.push(name);
             added = true;
         }
     } else if kind == widen_u64(Pat::Tuple) {
         let n = machine.program.op(body_at);
         let mut sub_at = inc(body_at);
         for i in 0..n {
-            if pattern_names(in machine, sub_at, inout names) {
+            if pattern_names(inout machine, sub_at) {
                 added = true;
             }
             sub_at = pat_end(in machine, sub_at);
@@ -4210,7 +4330,7 @@ fn pattern_names(in machine: M, at: u64, inout names: ChunkSeq[u32]) -> bool {
         let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
         let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
         for i in 0..n {
-            if pattern_names(in machine, inc(sub_at), inout names) {
+            if pattern_names(inout machine, inc(sub_at)) {
                 added = true;
             }
             sub_at = pat_end(in machine, inc(sub_at));
@@ -4242,50 +4362,35 @@ fn observable_leaf(tag: u8) -> bool {
 // `Runtime::run` validating the result for the observer: a result it cannot
 // walk, or one past the node or depth limits, marks the observation truncated.
 fn observe_result(inout machine: M, value: Val) {
-    let mut pending: ChunkSeq[Val] = ChunkSeq::new[Val]();
-    let mut depths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    pending.push(value);
-    depths.push(1);
     let mut visited: u64 = 0;
-    loop {
-        let current = match pending.pop() {
-            Option::Some(found) => found,
-            Option::None => break,
-        };
-        let depth = match depths.pop() {
-            Option::Some(found) => found,
-            Option::None => break,
-        };
-        visited = inc(visited);
-        if visited > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
-            machine.obs.truncated = true;
-            return;
-        }
-        let mut children: u64 = 0;
-        if current.tag == T_TUPLE || current.tag == T_DATA {
-            children = agg(in machine, current).kid_count;
-        } else if !observable_leaf(current.tag) {
-            machine.obs.truncated = true;
-            return;
-        }
-        if add(add(visited, pending.len()), children) > MAX_VALUE_NODES {
-            machine.obs.truncated = true;
-            return;
-        }
-        if children == 0 {
-            continue;
-        }
-        let next_depth = inc(depth);
-        if next_depth > MAX_VALUE_DEPTH {
-            machine.obs.truncated = true;
-            return;
-        }
-        let aggregate = agg(in machine, current);
-        for k in 0..children {
-            pending.push(kid(in machine, add(aggregate.kid_start, k)));
-            depths.push(next_depth);
+    if !observable_value(in machine, value, 1, inout visited) {
+        machine.obs.truncated = true;
+    }
+}
+
+// Bound the call stack by the observer's depth limit. Walk children
+// directly, so even a wide result needs no pending-value or depth arrays.
+fn observable_value(in machine: M, value: Val, depth: u64, inout visited: u64) -> bool {
+    visited = inc(visited);
+    if visited > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
+        return false;
+    }
+    if value.tag != T_TUPLE && value.tag != T_DATA {
+        return observable_leaf(value.tag);
+    }
+    let aggregate = agg(in machine, value);
+    if aggregate.kid_count > MAX_VALUE_NODES -% visited {
+        return false;
+    }
+    let mut i = aggregate.kid_count;
+    while i > 0 {
+        i = i -% 1;
+        let child = kid(in machine, add(aggregate.kid_start, i));
+        if !observable_value(in machine, child, inc(depth), inout visited) {
+            return false;
         }
     }
+    true
 }
 
 // Whether the observer lost track of a value: it stopped minting at a limit.
@@ -4537,7 +4642,7 @@ fn unary_at(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure
         return unary(inout machine, code, value, inout failure);
     }
     let conversion = if code >= U_FLOAT {
-        wrapping_sub(code, U_FLOAT) / FLOAT_KINDS
+        (code -% U_FLOAT) / FLOAT_KINDS
     } else {
         NONE64
     };
@@ -4547,7 +4652,7 @@ fn unary_at(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure
     let operand = flush_val(in machine, inst_id, value);
     let mut result = unary(inout machine, code, operand, inout failure);
     if conversion == FC_WIDEN || conversion == FC_NEAREST {
-        let kind = wrapping_sub(code, U_FLOAT) % FLOAT_KINDS;
+        let kind = (code -% U_FLOAT) % FLOAT_KINDS;
         if (operand.tag == T_F32 && kind == FK_F64) || (operand.tag == T_F64 && kind == FK_F32) {
             result = canonical_val(in machine, result);
         }
@@ -4556,7 +4661,7 @@ fn unary_at(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure
 }
 
 // `binary` of two `f64` values.
-fn f64_binary(inout machine: M, op: u8, a: f64, b: f64) -> Val {
+fn f64_binary(inout machine.{failed, message}: M, op: u8, a: f64, b: f64) -> Val {
     if op == B_ADD {
         return f64_val(a + b);
     } else if op == B_SUB {
@@ -4568,9 +4673,9 @@ fn f64_binary(inout machine: M, op: u8, a: f64, b: f64) -> Val {
     } else if op == B_REM {
         return f64_val(a % b);
     } else if op == B_EQ {
-        return bool_val(a == b);
+        return bool_val(equal64(a, b));
     } else if op == B_NE {
-        return bool_val(a != b);
+        return bool_val(!equal64(a, b));
     } else if op == B_LT {
         return bool_val(a < b);
     } else if op == B_LE {
@@ -4585,7 +4690,7 @@ fn f64_binary(inout machine: M, op: u8, a: f64, b: f64) -> Val {
 }
 
 // `binary` of two `f32` values.
-fn f32_binary(inout machine: M, op: u8, a: f32, b: f32) -> Val {
+fn f32_binary(inout machine.{failed, message}: M, op: u8, a: f32, b: f32) -> Val {
     if op == B_ADD {
         return f32_val(a + b);
     } else if op == B_SUB {
@@ -4597,9 +4702,9 @@ fn f32_binary(inout machine: M, op: u8, a: f32, b: f32) -> Val {
     } else if op == B_REM {
         return f32_val(a % b);
     } else if op == B_EQ {
-        return bool_val(a == b);
+        return bool_val(equal32(a, b));
     } else if op == B_NE {
-        return bool_val(a != b);
+        return bool_val(!equal32(a, b));
     } else if op == B_LT {
         return bool_val(a < b);
     } else if op == B_LE {
@@ -4615,9 +4720,13 @@ fn f32_binary(inout machine: M, op: u8, a: f32, b: f32) -> Val {
 
 // A float conversion or bit reinterpretation (`float_unary`); `code` is
 // at least U_FLOAT.
-fn float_unary(inout machine: M, code: u64, value: Val) -> Val {
-    let op = wrapping_sub(code, U_FLOAT) / FLOAT_KINDS;
-    let kind = wrapping_sub(code, U_FLOAT) % FLOAT_KINDS;
+fn float_unary(
+    inout machine.{ctx.names, declined, failed, message}: M,
+    code: u64,
+    value: Val
+) -> Val {
+    let op = (code -% U_FLOAT) / FLOAT_KINDS;
+    let kind = (code -% U_FLOAT) % FLOAT_KINDS;
     if op == FC_WIDEN || op == FC_NEAREST {
         // `nearest_float`: an `f32` widens exactly, an `f64` rounds to the
         // nearest `f32`; `integer_to_float` rounds an integer once.
@@ -4682,7 +4791,7 @@ fn float_unary(inout machine: M, code: u64, value: Val) -> Val {
 
 // `float_to_integer_checked`: the float truncated toward zero, or an
 // overflow when it is NaN or outside the kind's range.
-fn float_to_integer_checked(inout machine: M, kind: u8, value: Val, inout failure: u8) -> Val {
+fn float_to_integer_checked(in machine: M, kind: u8, value: Val, inout failure: u8) -> Val {
     let f = if value.tag == T_F32 {
         widen_f64(f32_of(value))
     } else {
@@ -4698,7 +4807,7 @@ fn float_to_integer_checked(inout machine: M, kind: u8, value: Val, inout failur
     let above = nearest_f64(wrapping_u64(max_of(kind))) + 1.0;
     // For 64 bits `lowest - 1.0` rounds back to `lowest`: compare inclusively.
     let below = lowest - 1.0;
-    let in_low = if below == lowest {
+    let in_low = if equal64(below, lowest) {
         f >= lowest
     } else {
         f > below
@@ -4731,18 +4840,18 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     if code == U_NEG && value.tag == T_F32 {
         return Val { tag: T_F32, payload: value.payload ^ F32_SIGN };
     }
-    if code >= U_CONV && is_float(value) && wrapping_sub(code, U_CONV) / CONV_STRIDE == C_NARROW {
+    if code >= U_CONV && is_float(value) && (code -% U_CONV) / CONV_STRIDE == C_NARROW {
         // A checked float-to-integer conversion (`float_to_integer_checked`).
-        let narrow_kind = wrapping_u8(wrapping_sub(code, U_CONV) % CONV_STRIDE);
+        let narrow_kind = wrapping_u8((code -% U_CONV) % CONV_STRIDE);
         if is_wide_kind(narrow_kind) {
             decline(inout machine, "a float-to-128-bit conversion", NONE32);
             return undef();
         }
-        return float_to_integer_checked(inout machine, narrow_kind, value, inout failure);
+        return float_to_integer_checked(in machine, narrow_kind, value, inout failure);
     }
     if code >= U_CONV {
-        let family = wrapping_sub(code, U_CONV) / CONV_STRIDE;
-        let target_kind = wrapping_u8(wrapping_sub(code, U_CONV) % CONV_STRIDE);
+        let family = (code -% U_CONV) / CONV_STRIDE;
+        let target_kind = wrapping_u8((code -% U_CONV) % CONV_STRIDE);
         if !is_float(value) && (is_wide_kind(value.tag) || is_wide_kind(target_kind)) {
             if !is_integer(value) {
                 fail(inout machine, "invalid conversion operand");
@@ -4819,7 +4928,7 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     if code == U_INV {
         return int_val(value.tag, not(value.tag, exact_value));
     }
-    let negated = wrapping_sub(0, exact_value);
+    let negated = 0 -% exact_value;
     if !fits(value.tag, negated) {
         failure = F_OVERFLOW;
         return undef();
@@ -4836,11 +4945,11 @@ fn val(in machine: M, id: u64) -> Val {
     }
 }
 
-fn set_val(inout machine: M, id: u64, value: Val) {
+fn set_val(inout machine.{vals, frame.val_base}: M, id: u64, value: Val) {
     let ok = machine.vals.try_set(add(machine.frame.val_base, id), value);
 }
 
-fn undefined(inout machine: M, id: u64) {
+fn undefined(inout machine.{failed, message}: M, id: u64) {
     if !machine.failed {
         machine.failed = true;
         machine.message.clear();
@@ -4869,6 +4978,7 @@ pub fn func(in machine: M, func_index: u64) -> Fi {
             value_count: 0,
             first_block: 0,
             reached: false,
+            pending_next: NONE64,
             effects: 0
         },
     }
@@ -4882,7 +4992,23 @@ pub fn param(in machine: M, index: u64) -> Pm {
 }
 
 // Ends the current activation with `value` (`Control::Return`).
-fn leave(inout machine: M, value: Val) {
+fn leave(
+    inout machine
+        .{
+            cells,
+            control,
+            env,
+            ret_value,
+            segs,
+            vals,
+            frame,
+            pin_vals,
+            pin_cells,
+            pin_seg_starts,
+            pin_seg_counts
+        }: M,
+    value: Val
+) {
     pin_clear(inout machine);
     let frame = machine.frame;
     machine.vals.truncate(frame.val_base);
@@ -4918,7 +5044,11 @@ fn exit_to(inout machine: M, owner: u32) {
 }
 
 // Suspends the current activation for a call or `?` (`Frame::IrResume`).
-fn suspend(inout machine: M, dest: u32, ty: u32) {
+fn suspend(
+    inout machine.{stack, frame, pin_vals, pin_cells, pin_seg_starts, pin_seg_counts}: M,
+    dest: u32,
+    ty: u32
+) {
     pin_clear(inout machine);
     let mut frame = machine.frame;
     frame.dest = dest;
@@ -4939,7 +5069,7 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
     machine.arg_elems.clear();
     machine.arg_elem_segs.clear();
     for i in 0..n {
-        let arg_at = add(inc(args_at), wrapping_mul(i, ARG_WORDS));
+        let arg_at = add(inc(args_at), i *% ARG_WORDS);
         machine.arg_passes.push(machine.program.op(arg_at));
         let value = get(inout machine, machine.program.op(inc(arg_at)));
         machine.arg_vals.push(value);
@@ -5235,9 +5365,9 @@ fn atomic_call(inout machine: M, code: u64) {
         if code == AT_SWAP {
             updated.payload = wrap(kind, rhs);
         } else if code == AT_FETCH_ADD {
-            updated.payload = wrap(kind, wrapping_add(lhs, rhs));
+            updated.payload = wrap(kind, lhs +% rhs);
         } else if code == AT_FETCH_SUB {
-            updated.payload = wrap(kind, wrapping_sub(lhs, rhs));
+            updated.payload = wrap(kind, lhs -% rhs);
         } else if code == AT_FETCH_AND {
             updated.payload = wrap(kind, widen_i128(low_old & low_operand));
         } else if code == AT_FETCH_OR {
@@ -5265,7 +5395,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
         fail(inout machine, "argument arity mismatch");
         return;
     }
-    let skip = wrapping_sub(fn_info.param_count, arg_count);
+    let skip = fn_info.param_count -% arg_count;
     let val_base = machine.vals.len();
     let env_base = machine.env.len();
     let cell_base = machine.cells.len();
@@ -5278,7 +5408,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             let root = u64_at(in machine.arg_roots, i);
             let mut found = false;
             if root != 0 {
-                let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
+                let bound_index = binding(in machine, n32(root -% 1));
                 if bound_index != NONE64 {
                     let env_entry = entry(in machine, bound_index);
                     let seg_start = machine.segs.len();
@@ -5296,8 +5426,8 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                     slots.push(En {
                         name: param_row.name,
                         cell: env_entry.cell,
-                        seg_start: seg_start,
-                        seg_count: wrapping_sub(machine.segs.len(), seg_start)
+                        seg_start,
+                        seg_count: machine.segs.len() -% seg_start
                     });
                     found = true;
                 }
@@ -5307,12 +5437,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 // An element view: the sequence's cell and the element's segment.
                 let seg_start = machine.segs.len();
                 machine.segs.push(u32_at(in machine.arg_elem_segs, i));
-                slots.push(En {
-                    name: param_row.name,
-                    cell: wrapping_sub(elem, 1),
-                    seg_start: seg_start,
-                    seg_count: 1
-                });
+                slots.push(En { name: param_row.name, cell: elem -% 1, seg_start, seg_count: 1 });
                 found = true;
             }
             let value = val_at(in machine.arg_vals, i);
@@ -5320,7 +5445,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 // A slice view shares its sequence.
                 let cell = machine.cells.len();
                 machine.cells.push(value);
-                slots.push(En { name: param_row.name, cell: cell, seg_start: 0, seg_count: 0 });
+                slots.push(En { name: param_row.name, cell, seg_start: 0, seg_count: 0 });
             } else if !found {
                 fail(inout machine, "inout argument requires place");
                 return;
@@ -5331,7 +5456,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             value = bind_evidence(inout machine, value, param_row.ty, true);
             let cell = machine.cells.len();
             machine.cells.push(value);
-            slots.push(En { name: param_row.name, cell: cell, seg_start: 0, seg_count: 0 });
+            slots.push(En { name: param_row.name, cell, seg_start: 0, seg_count: 0 });
         }
     }
     if machine.declined {
@@ -5343,10 +5468,10 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
     machine.dyn_site = 0;
     let mut dyn_entries: ChunkSeq[En] = ChunkSeq::new[En]();
     if dyn_site != 0 {
-        let at = wrapping_sub(dyn_site, 1);
+        let at = dyn_site -% 1;
         let dyn_count = site_word(in machine, add(at, DC_COUNT));
         for i in 0..dyn_count {
-            let row = add(add(at, DC_ROWS), wrapping_mul(i, DC_ROW_WORDS));
+            let row = add(add(at, DC_ROWS), i *% DC_ROW_WORDS);
             let how = site_word(in machine, inc(row));
             let argument = site_word(in machine, add(row, 2));
             let mut vtable = argument;
@@ -5364,8 +5489,8 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             let cell = machine.cells.len();
             machine.cells.push(Val { tag: T_VTAB, payload: vtable });
             dyn_entries.push(En {
-                name: n32(wrapping_sub(site_word(in machine, row), 1)),
-                cell: cell,
+                name: n32(site_word(in machine, row) -% 1),
+                cell,
                 seg_start: 0,
                 seg_count: 0
             });
@@ -5383,9 +5508,9 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             }
             machine.env.push(En {
                 name: u32_at(in machine.clos_names, add(cap_start, i)),
-                cell: wrapping_sub(shared, 1),
+                cell: (shared -% 1),
                 seg_start: seg_start,
-                seg_count: wrapping_sub(machine.segs.len(), seg_start)
+                seg_count: (machine.segs.len() -% seg_start)
             });
             continue;
         }
@@ -5393,7 +5518,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
         machine.cells.push(val_at(in machine.clos_vals, add(cap_start, i)));
         machine.env.push(En {
             name: u32_at(in machine.clos_names, add(cap_start, i)),
-            cell: cell,
+            cell,
             seg_start: 0,
             seg_count: 0
         });
@@ -5413,13 +5538,13 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
     machine.vals.resize(add(val_base, fn_info.value_count), undef());
     machine
         .frame = Fr {
-            func_index: func_index,
+            func_index,
             block: fn_info.first_block,
             ip: 0,
-            val_base: val_base,
-            env_base: env_base,
-            cell_base: cell_base,
-            seg_base: seg_base,
+            val_base,
+            env_base,
+            cell_base,
+            seg_base,
             dest: 0,
             ty: 0,
             kind: FR_IR,
@@ -5480,10 +5605,7 @@ fn stub_call(inout machine: M, at: u64) {
         invoke(inout machine, u64_at(in machine.vtab_slots, add(inc(object_start), object_slot)));
         return;
     }
-    let vtable = find_vtable(
-        in machine,
-        n32(wrapping_sub(site_word(in machine, add(at, SC_KEY)), 1))
-    );
+    let vtable = find_vtable(in machine, n32(site_word(in machine, add(at, SC_KEY)) -% 1));
     if vtable == NONE64 {
         decline(inout machine, "a vtable call outside its object's activation", NONE32);
         return;
@@ -5696,9 +5818,9 @@ fn step(inout machine: M) {
                 pat_bind(inout machine, inc(operand_at), value);
             }
             if machine.obs.on
-                && machine.obs.kinds.len() != 0
+                && !machine.obs.kinds.is_empty()
                 && !borrowed_scrutinee(
-                    in machine,
+                    inout machine,
                     machine.frame.func_index,
                     machine.program.op(operand_at)
                 )
@@ -5822,14 +5944,14 @@ fn step(inout machine: M) {
         let n = machine.program.op(inc(operand_at));
         let kid_start = machine.kids.len();
         for i in 0..n {
-            let field_at = add(add(operand_at, DATA_FIELDS_AT), wrapping_mul(i, DATA_FIELD_WORDS));
+            let field_at = add(add(operand_at, DATA_FIELDS_AT), i *% DATA_FIELD_WORDS);
             let value = get(inout machine, machine.program.op(inc(field_at)));
             push_kid(inout machine, n32(machine.program.op(field_at)), value);
         }
         if machine.failed {
             return;
         }
-        let ctor = n32(wrapping_sub(ctor_code, 1));
+        let ctor = n32(ctor_code -% 1);
         result = make(inout machine, T_DATA, ctor, kid_start);
         if machine.obs.on
             && n == 0
@@ -6224,7 +6346,9 @@ fn resume(inout machine: M) -> bool {
 
 // `Runtime::run` of the entry with no arguments: the value's text in
 // `message`, or the error in `message` with `failed`.
-pub fn clear_entry_arguments(inout machine: M) {
+pub fn clear_entry_arguments(
+    inout machine.{arg_elem_segs, arg_elems, arg_passes, arg_paths, arg_roots, arg_vals}: M
+) {
     machine.arg_vals.clear();
     machine.arg_elems.clear();
     machine.arg_roots.clear();
@@ -6259,7 +6383,7 @@ pub fn entry_step(inout machine: M) -> bool {
         fail(inout machine, "execution fuel exhausted");
         return true;
     }
-    machine.fuel = wrapping_sub(machine.fuel, 1);
+    machine.fuel = machine.fuel -% 1;
     if machine.control == C_IR {
         step(inout machine);
     } else if machine.control == C_INSTALL {
@@ -6290,10 +6414,10 @@ fn drive_with_scratch(inout machine: M, compact: bool) {
             if machine.failed || machine.declined || machine.foreign_wait {
                 break;
             }
-            if machine.wides.len() != 0
-                || machine.segs.len() != 0
-                || machine.heap.len() != 0
-                || machine.evs.len() != 0
+            if !machine.wides.is_empty()
+                || !machine.segs.is_empty()
+                || !machine.heap.is_empty()
+                || !machine.evs.is_empty()
             {
                 // An intermediate value requires a separate store.
                 next = 0;
@@ -6305,8 +6429,8 @@ fn drive_with_scratch(inout machine: M, compact: bool) {
             // base, and no frame holds pointers into another frame.
             let top = stage2_heap_mark();
             copy_frames(inout machine);
-            let used = wrapping_sub(stage2_heap_mark(), top);
-            if used < wrapping_sub(top, base) {
+            let used = stage2_heap_mark() -% top;
+            if used < (top -% base) {
                 stage2_heap_reset(base);
                 copy_frames(inout machine);
             }
@@ -6326,7 +6450,7 @@ pub fn finish_entry(inout machine: M) {
     }
     machine.message.clear();
     let value = machine.ret_value;
-    if machine.obs.on && machine.obs.kinds.len() != 0 {
+    if machine.obs.on && !machine.obs.kinds.is_empty() {
         observe_result(inout machine, value);
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -6340,7 +6464,7 @@ fn drop_last(inout machine: M) {
     if count == 0 {
         return;
     }
-    let k = kt_at(in machine, wrapping_sub(count, 1));
+    let k = kt_at(in machine, count -% 1);
     machine.k_frames.truncate(k.frame_start);
     machine.k_vals.truncate(k.val_start);
     machine.k_env.truncate(k.env_start);
@@ -6348,7 +6472,7 @@ fn drop_last(inout machine: M) {
     machine.k_segs.truncate(k.seg_start);
     machine.k_hnames.truncate(k.hcap_start);
     machine.k_hvals.truncate(k.hcap_start);
-    machine.conts.truncate(wrapping_sub(count, 1));
+    machine.conts.truncate(count -% 1);
 }
 
 // ----- sequences -----------------------------------------------------------------
@@ -6379,6 +6503,9 @@ const SQ_EXTEND_REVERSED: u64 = 22;
 const SQ_RESIZE: u64 = 23;
 const SQ_SWAP: u64 = 24;
 const SQ_REPLACE: u64 = 25;
+// Codes up to 47 belong to byte operations.
+const SQ_RESERVE_EXACT: u64 = 48;
+const SQ_TRY_RESERVE_EXACT: u64 = 49;
 // String primitives (`SeqOp::Str`), below `SQ_WIDE`.
 const SQ_STR_LEN: u64 = 101;
 const SQ_STR_BYTE_AT: u64 = 102;
@@ -6471,6 +6598,10 @@ fn seq_code(in machine: M, sym: u32) -> u64 {
         SQ_TRUNCATE
     } else if spells(in machine, sym, "Reserve") {
         SQ_RESERVE
+    } else if spells(in machine, sym, "ReserveExact") {
+        SQ_RESERVE_EXACT
+    } else if spells(in machine, sym, "TryReserveExact") {
+        SQ_TRY_RESERVE_EXACT
     } else if spells(in machine, sym, "Extend") {
         SQ_EXTEND
     } else if spells(in machine, sym, "Finish") {
@@ -6578,7 +6709,7 @@ fn seq_code(in machine: M, sym: u32) -> u64 {
 pub fn sq_at(in machine: M, id: u64) -> Sq {
     match machine.seqs.try_get(id) {
         Option::Some(found) => found,
-        Option::None => Sq { at: 0, len: 0, cap: 0 },
+        Option::None => Sq { at: 0, len: 0, cap: 0, buffer: NONE64 },
     }
 }
 
@@ -6589,13 +6720,13 @@ fn sl_at(in machine: M, id: u64) -> Sl {
     }
 }
 
-pub fn new_seq(inout machine: M) -> Val {
+pub fn new_seq(inout machine.{seqs, seq_items}: M) -> Val {
     let id = machine.seqs.len();
-    machine.seqs.push(Sq { at: machine.seq_items.len(), len: 0, cap: 0 });
+    machine.seqs.push(Sq { at: machine.seq_items.len(), len: 0, cap: 0, buffer: NONE64 });
     Val { tag: T_SEQ, payload: id }
 }
 
-pub fn new_slice(inout machine: M, view: Sl) -> Val {
+pub fn new_slice(inout machine.{slices}: M, view: Sl) -> Val {
     let id = machine.slices.len();
     machine.slices.push(view);
     Val { tag: T_SLICE, payload: id }
@@ -6619,7 +6750,7 @@ pub fn grow(inout machine: M, id: u64, extra: u64) {
     if need <= sq.cap {
         return;
     }
-    let mut cap = wrapping_mul(sq.cap, 2);
+    let mut cap = sq.cap *% 2;
     if cap < need {
         cap = need;
     }
@@ -6631,23 +6762,25 @@ pub fn grow(inout machine: M, id: u64, extra: u64) {
         machine.seq_items.push(val_at(in machine.seq_items, add(sq.at, i)));
     }
     machine.seq_items.resize(add(at, cap), undef());
-    let ok = machine.seqs.try_set(id, Sq { at: at, len: sq.len, cap: cap });
+    let ok = machine.seqs.try_set(id, Sq { at, len: sq.len, cap, buffer: sq.buffer });
 }
 
 pub fn push_item(inout machine: M, id: u64, value: Val) {
     grow(inout machine, id, 1);
     let sq = sq_at(in machine, id);
     let ok = machine.seq_items.try_set(add(sq.at, sq.len), value);
-    let set = machine.seqs.try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap });
+    let set = machine
+        .seqs
+        .try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap, buffer: sq.buffer });
 }
 
 fn set_len(inout machine: M, id: u64, len: u64) {
     let sq = sq_at(in machine, id);
-    let ok = machine.seqs.try_set(id, Sq { at: sq.at, len: len, cap: sq.cap });
+    let ok = machine.seqs.try_set(id, Sq { at: sq.at, len, cap: sq.cap, buffer: sq.buffer });
 }
 
 // `index`: an unsigned integer, or a non-negative `i64`.
-pub fn seq_index(inout machine: M, value: Val) -> u64 {
+pub fn seq_index(inout machine.{failed, message}: M, value: Val) -> u64 {
     if value.tag == K_U8 || value.tag == K_U16 || value.tag == K_U32 || value.tag == K_U64 {
         return value.payload;
     }
@@ -6674,7 +6807,7 @@ pub fn seq_view(inout machine: M, value: Val) -> Sl {
 }
 
 // The sequence of a `ChunkSeq` value (`seq`).
-pub fn seq_id(inout machine: M, value: Val) -> u64 {
+pub fn seq_id(inout machine.{failed, message}: M, value: Val) -> u64 {
     if value.tag == T_SEQ {
         return value.payload;
     }
@@ -6683,7 +6816,11 @@ pub fn seq_id(inout machine: M, value: Val) -> u64 {
 }
 
 // `Option::Some(value)` when `has`, else `Option::None`.
-pub fn option_val(inout machine: M, has: bool, value: Val) -> Val {
+pub fn option_val(
+    inout machine.{heap, kid_names, kids, none_sym, some_sym, zero_sym}: M,
+    has: bool,
+    value: Val
+) -> Val {
     let kid_start = machine.kids.len();
     if has {
         push_kid(inout machine, machine.zero_sym, value);
@@ -6711,9 +6848,9 @@ pub fn str_at(in machine: M, id: u64) -> Sr {
 }
 
 // A string of the bytes `str_bytes[at..]` pushed since `at`.
-pub fn new_str(inout machine: M, at: u64) -> Val {
+pub fn new_str(inout machine.{strs, str_bytes}: M, at: u64) -> Val {
     let id = machine.strs.len();
-    machine.strs.push(Sr { at: at, len: wrapping_sub(machine.str_bytes.len(), at) });
+    machine.strs.push(Sr { at, len: machine.str_bytes.len() -% at });
     Val { tag: T_STR, payload: id }
 }
 
@@ -6745,7 +6882,7 @@ fn byte_string(inout machine: M, sym: u32) -> Val {
         if widen_u64(lead) >= UTF8_LEAD2 && i < text_end {
             // A scalar of 0x80..=0xFF: two bytes.
             let cont = widen_u64(u8_at(in machine.ctx.names.text, i));
-            byte = wrapping_mul(widen_u64(lead) & BYTE_LEAD2_MASK, BYTE_LEAD2_STEP)
+            byte = ((widen_u64(lead) & BYTE_LEAD2_MASK) *% BYTE_LEAD2_STEP)
                 | (cont & UTF8_CONT_MASK);
             i = inc(i);
         }
@@ -6755,11 +6892,11 @@ fn byte_string(inout machine: M, sym: u32) -> Val {
     new_slice(inout machine, Sl { seq: seq.payload, start: 0, len: count })
 }
 
-fn lit_str(inout machine: M, sym: u32) -> Val {
+fn lit_str(inout machine.{lit_strs, str_bytes, strs, ctx.names}: M, sym: u32) -> Val {
     let index = w(sym);
     let cached = u64_at(in machine.lit_strs, index);
     if cached != 0 {
-        return Val { tag: T_STR, payload: wrapping_sub(cached, 1) };
+        return Val { tag: T_STR, payload: cached -% 1 };
     }
     let at = machine.str_bytes.len();
     let text_start = machine.ctx.names.start(sym);
@@ -6808,7 +6945,7 @@ fn text_order(in machine: M, lhs: Val, rhs: Val) -> u8 {
 fn text_spells(in machine: M, text: Val, sym: u32) -> bool {
     let range = str_at(in machine, text.payload);
     let text_start = machine.ctx.names.start(sym);
-    if wrapping_sub(machine.ctx.names.end(sym), text_start) != range.len {
+    if (machine.ctx.names.end(sym) -% text_start) != range.len {
         return false;
     }
     for i in 0..range.len {
@@ -6839,7 +6976,7 @@ fn write_receiver(inout machine: M, updated: Val) {
         fail(inout machine, "string update requires a place");
         return;
     }
-    let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
+    let bound_index = binding(in machine, n32(root -% 1));
     if bound_index == NONE64 {
         fail(inout machine, "undefined string receiver place");
         return;
@@ -6866,7 +7003,7 @@ pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
     if elem != 0 && elem != ARG_DYNAMIC_ELEMENT {
         machine.path.clear();
         machine.path.push(u32_at(in machine.arg_elem_segs, index));
-        write_path(inout machine, wrapping_sub(elem, 1), updated);
+        write_path(inout machine, elem -% 1, updated);
         return;
     }
     let root = u64_at(in machine.arg_roots, index);
@@ -6874,7 +7011,7 @@ pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
         fail(inout machine, "swap and replace require places");
         return;
     }
-    let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
+    let bound_index = binding(in machine, n32(root -% 1));
     if bound_index == NONE64 {
         fail(inout machine, "undefined swap or replace place");
         return;
@@ -6893,18 +7030,18 @@ pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
 
 // Pushes a lead byte `lead_tag | c >> (6 * conts)`, then `conts`
 // continuation bytes of scalar value `c`, high bits first.
-fn push_encoded(inout machine: M, c: u64, lead_tag: u64, conts: u32) {
-    let lead = wrapping_shr_u64(c, wrapping_mul(conts, UTF8_CONT_SHIFT));
+fn push_encoded(inout machine.{str_bytes}: M, c: u64, lead_tag: u64, conts: u32) {
+    let lead = wrapping_shr_u64(c, conts *% UTF8_CONT_SHIFT);
     machine.str_bytes.push(wrapping_u8(lead_tag | lead));
     for i in 0..conts {
-        let k = wrapping_sub(wrapping_sub(conts, 1), i);
-        let payload = wrapping_shr_u64(c, wrapping_mul(k, UTF8_CONT_SHIFT)) & UTF8_CONT_MASK;
+        let k = (conts -% 1) -% i;
+        let payload = wrapping_shr_u64(c, k *% UTF8_CONT_SHIFT) & UTF8_CONT_MASK;
         machine.str_bytes.push(wrapping_u8(UTF8_CONT_TAG | payload));
     }
 }
 
 // `String::push` of scalar value `c` onto the bytes being built.
-fn push_utf8(inout machine: M, c: u64) {
+fn push_utf8(inout machine.{str_bytes}: M, c: u64) {
     if c < UTF8_FIRST2 {
         machine.str_bytes.push(wrapping_u8(c));
     } else if c < UTF8_FIRST3 {
@@ -6989,7 +7126,7 @@ fn str_op(inout machine: M, code: u64, inout oob: bool) -> Val {
             return unit();
         }
         let id = machine.strs.len();
-        machine.strs.push(Sr { at: add(range.at, lo), len: wrapping_sub(hi, lo) });
+        machine.strs.push(Sr { at: add(range.at, lo), len: hi -% lo });
         return Val { tag: T_STR, payload: id };
     }
     if code == SQ_STR_PUSH_STR {
@@ -7037,17 +7174,17 @@ fn str_op(inout machine: M, code: u64, inout oob: bool) -> Val {
 // `IndexOutOfBounds` the caller raises.
 fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
     if code >= SQ_VECTOR_IO {
-        return vector_io(inout machine, wrapping_sub(code, SQ_VECTOR_IO), inout oob);
+        return vector_io(inout machine, code -% SQ_VECTOR_IO, inout oob);
     }
     if code >= SQ_GUARD {
-        return guard_op(inout machine, wrapping_sub(code, SQ_GUARD));
+        return guard_op(inout machine, code -% SQ_GUARD);
     }
     let arg0 = val_at(in machine.arg_vals, 0);
     let arg1 = val_at(in machine.arg_vals, 1);
     let arg2 = val_at(in machine.arg_vals, 2);
     if code > SQ_HOISTED {
         // A hoisted access is its checked access under a guard that held.
-        let value = seq_op(inout machine, wrapping_sub(code, SQ_HOISTED), inout oob);
+        let value = seq_op(inout machine, code -% SQ_HOISTED, inout oob);
         if oob {
             oob = false;
             decline(inout machine, "a hoisted access out of bounds", NONE32);
@@ -7055,7 +7192,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         return value;
     }
     if code > SQ_WIDE {
-        return wide_op(inout machine, wrapping_sub(code, SQ_WIDE), inout oob);
+        return wide_op(inout machine, code -% SQ_WIDE, inout oob);
     }
     if code >= SQ_STR_LEN && code <= SQ_STR_RESERVE {
         return str_op(inout machine, code, inout oob);
@@ -7082,7 +7219,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
     }
     if code == SQ_PUSH {
         let id = seq_id(inout machine, arg0);
-        if !machine.failed {
+        if !machine.failed && reserve_region(inout machine, id, 1, false, false) {
             push_item(inout machine, id, arg1);
         }
         return unit();
@@ -7093,8 +7230,8 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if machine.failed || sq.len == 0 {
             return option_val(inout machine, false, unit());
         }
-        let value = val_at(in machine.seq_items, add(sq.at, wrapping_sub(sq.len, 1)));
-        set_len(inout machine, id, wrapping_sub(sq.len, 1));
+        let value = val_at(in machine.seq_items, add(sq.at, sq.len -% 1));
+        set_len(inout machine, id, sq.len -% 1);
         return option_val(inout machine, true, value);
     }
     if code == SQ_GET || code == SQ_SET || code == SQ_TRY_GET || code == SQ_TRY_SET {
@@ -7133,7 +7270,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if view.len == 0 {
             return option_val(inout machine, false, unit());
         }
-        let value = item(in machine, view, wrapping_sub(view.len, 1));
+        let value = item(in machine, view, view.len -% 1);
         return option_val(inout machine, true, value);
     }
     if code == SQ_CLEAR {
@@ -7151,15 +7288,21 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         }
         return unit();
     }
-    if code == SQ_RESERVE {
+    if code == SQ_RESERVE || code == SQ_RESERVE_EXACT || code == SQ_TRY_RESERVE_EXACT {
         let n = seq_index(inout machine, arg1);
         let id = seq_id(inout machine, arg0);
+        let fallible = code == SQ_TRY_RESERVE_EXACT;
+        let success = !machine.failed
+            && reserve_region(inout machine, id, n, code != SQ_RESERVE, fallible);
+        if fallible {
+            return bool_val(success);
+        }
         return unit();
     }
     if code == SQ_EXTEND || code == SQ_EXTEND_REVERSED {
         let view = seq_view(inout machine, arg1);
         let id = seq_id(inout machine, arg0);
-        if machine.failed {
+        if machine.failed || !reserve_region(inout machine, id, view.len, false, false) {
             return unit();
         }
         // Copy out first: the source may be a view of the same sequence.
@@ -7168,7 +7311,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
             let at = if code == SQ_EXTEND {
                 i
             } else {
-                wrapping_sub(wrapping_sub(view.len, 1), i)
+                (view.len -% 1) -% i
             };
             items.push(item(in machine, view, at));
         }
@@ -7202,7 +7345,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if lo <= hi && hi <= view.len {
             return new_slice(
                 inout machine,
-                Sl { seq: view.seq, start: add(view.start, lo), len: wrapping_sub(hi, lo) }
+                Sl { seq: view.seq, start: add(view.start, lo), len: hi -% lo }
             );
         }
         fail(inout machine, "ChunkSeq fault: slice interval ");
@@ -7257,7 +7400,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if machine.failed {
             return unit();
         }
-        if !(at <= view.len && src.len <= wrapping_sub(view.len, at)) {
+        if !(at <= view.len && src.len <= (view.len -% at)) {
             if total {
                 return bool_val(false);
             }
@@ -7308,9 +7451,9 @@ fn wide_code(in machine: M, sym: u32) -> u64 {
             put_flag(inout text, ", total: ", (flags & WIDE_TOTAL) != 0);
             put(inout text, " })");
             if machine.ctx.names.spells(sym, in text.as_slice()) {
-                return add(add(SQ_WIDE, wrapping_mul(bytes, BITS_PER_BYTE)), flags);
+                return add(add(SQ_WIDE, bytes *% BITS_PER_BYTE), flags);
             }
-            bytes = wrapping_mul(bytes, WIDE_WIDTH_STEP);
+            bytes = bytes *% WIDE_WIDTH_STEP;
         }
     }
     0
@@ -7327,7 +7470,7 @@ fn wide_op(inout machine: M, form: u64, inout oob: bool) -> Val {
     if machine.failed {
         return unit();
     }
-    let inside = at <= view.len && n <= wrapping_sub(view.len, at);
+    let inside = at <= view.len && n <= (view.len -% at);
     if write {
         if inside {
             let value = seq_index(inout machine, val_at(in machine.arg_vals, 2));
@@ -7335,12 +7478,8 @@ fn wide_op(inout machine: M, form: u64, inout oob: bool) -> Val {
                 return unit();
             }
             for k in 0..n {
-                let byte_index = if big {
-                    wrapping_sub(wrapping_sub(n, 1), k)
-                } else {
-                    k
-                };
-                let shift_by = wrapping_u32(wrapping_mul(byte_index, BITS_PER_BYTE));
+                let byte_index = if big { (n -% 1) -% k } else { k };
+                let shift_by = wrapping_u32(byte_index *% BITS_PER_BYTE);
                 let byte = wrapping_shr_u64(value, shift_by) & BYTE_MASK;
                 set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte });
             }
@@ -7359,10 +7498,10 @@ fn wide_op(inout machine: M, form: u64, inout oob: bool) -> Val {
             let item_index = if big {
                 add(at, k)
             } else {
-                add(at, wrapping_sub(wrapping_sub(n, 1), k))
+                add(at, (n -% 1) -% k)
             };
             let byte = seq_index(inout machine, item(in machine, view, item_index));
-            value = wrapping_mul(value, inc(BYTE_MASK)) | (byte & BYTE_MASK);
+            value = (value *% inc(BYTE_MASK)) | (byte & BYTE_MASK);
         }
     }
     let kind = if n == WIDE_U16_BYTES {
@@ -7426,7 +7565,7 @@ fn live_handler(in machine: M, serial: u64) -> u64 {
         if i == 0 {
             return NONE64;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER && frame.serial == serial {
             return i;
@@ -7445,7 +7584,7 @@ fn find_handler(inout machine: M, key: u64, effect: u32) -> u64 {
         if i == 0 {
             return NONE64;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
             let provides = if key != 0 {
@@ -7481,7 +7620,7 @@ pub fn find_labelled(inout machine: M, label: u64) -> u64 {
         if i == 0 {
             return NONE64;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
             if site_word(in machine, add(frame.func_index, HS_LABEL)) == label {
@@ -7521,7 +7660,7 @@ fn push_evidence(inout machine: M) {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
             machine.evs.push(Ev {
@@ -7573,7 +7712,7 @@ fn find_static(inout machine: M, key: u32) -> u64 {
         if i == 0 {
             return NONE64;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
             if site_word(in machine, add(frame.func_index, HS_STATIC)) == w(key) {
@@ -7608,11 +7747,10 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
     let row = machine.ctx.types.row(node.r2);
     for i in 0..w(row.n) {
         let effect_node = machine.ctx.types.effect_at(add(w(row.a), i));
-        let bound = effect_node.label != 0
-            && bound_label(in machine, wrapping_sub(effect_node.label, 1));
+        let bound = effect_node.label != 0 && bound_label(in machine, effect_node.label -% 1);
         let mut found = NONE64;
         if bound {
-            let key = static_key(in machine, wrapping_sub(effect_node.label, 1));
+            let key = static_key(in machine, effect_node.label -% 1);
             if key != NONE32 {
                 found = find_static(inout machine, key);
             }
@@ -7686,7 +7824,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
         if effect_node.label == 0 {
             continue;
         }
-        let label = wrapping_sub(effect_node.label, 1);
+        let label = effect_node.label -% 1;
         let scoped = bound_label(in machine, label);
         let mut found = NONE64;
         if scoped {
@@ -7707,7 +7845,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
             serial: handler.serial,
             site: handler.func_index,
             effect: effect_node.name,
-            alias: alias,
+            alias,
             label_alias: w(effect_node.label)
         });
         if formal != 0 && formal != w(effect_node.label) {
@@ -7720,7 +7858,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
             });
         }
     }
-    let count = wrapping_sub(machine.evs.len(), start);
+    let count = machine.evs.len() -% start;
     push_evidence_frame(inout machine, start, count);
 }
 
@@ -7743,7 +7881,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         let mut any_bound = false;
         for i in 0..w(row.n) {
             let label = machine.ctx.types.effect_at(add(w(row.a), i)).label;
-            if label != 0 && bound_label(in machine, wrapping_sub(label, 1)) {
+            if label != 0 && bound_label(in machine, label -% 1) {
                 any_bound = true;
             }
         }
@@ -7767,7 +7905,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         machine.evs.truncate(start);
         return value;
     }
-    let count = wrapping_sub(machine.evs.len(), start);
+    let count = machine.evs.len() -% start;
     if value.tag == T_CLOS {
         let closure = cl_at(in machine, value.payload);
         let id = machine.closures.len();
@@ -7781,7 +7919,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         return Val { tag: T_CLOS, payload: id };
     }
     let id = machine.bounds.len();
-    machine.bounds.push(Bd { callee: callee, ev_start: start, ev_count: count });
+    machine.bounds.push(Bd { callee, ev_start: start, ev_count: count });
     Val { tag: T_BOUND, payload: id }
 }
 
@@ -7793,7 +7931,7 @@ fn bd_at(in machine: M, id: u64) -> Bd {
 }
 
 // Pushes an evidence frame over `evs[start..start + count]` for a call.
-fn push_evidence_frame(inout machine: M, start: u64, count: u64) {
+fn push_evidence_frame(inout machine.{stack}: M, start: u64, count: u64) {
     if count == 0 {
         return;
     }
@@ -7845,7 +7983,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
             fail(inout machine, "execution fuel exhausted");
             return;
         }
-        machine.fuel = wrapping_sub(machine.fuel, 1);
+        machine.fuel = machine.fuel -% 1;
     }
     let cap_start = machine.clos_names.len();
     let alias_at = add(inst.a, CO_ALIAS_COUNT);
@@ -7853,7 +7991,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
     for i in 0..site_word(in machine, add(at, CS_FREE_COUNT)) {
         let name = n32(site_word(in machine, add(add(at, CS_FREE), i)));
         for j in 0..alias_count {
-            let pair_at = add(inc(alias_at), wrapping_mul(j, ALIAS_PAIR_WORDS));
+            let pair_at = add(inc(alias_at), j *% ALIAS_PAIR_WORDS);
             if n32(machine.program.op(pair_at)) == name {
                 let bound_index = binding(in machine, n32(machine.program.op(inc(pair_at))));
                 if bound_index != NONE64 {
@@ -7886,10 +8024,10 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
     let id = machine.closures.len();
     machine.closures.push(Cl {
         site: at,
-        cap_start: cap_start,
-        cap_count: wrapping_sub(machine.clos_names.len(), cap_start),
-        ev_start: ev_start,
-        ev_count: wrapping_sub(machine.evs.len(), ev_start)
+        cap_start,
+        cap_count: machine.clos_names.len() -% cap_start,
+        ev_start,
+        ev_count: machine.evs.len() -% ev_start
     });
     suspend(inout machine, inst.dest, inst.ty);
     machine.ret_value = Val { tag: T_CLOS, payload: id };

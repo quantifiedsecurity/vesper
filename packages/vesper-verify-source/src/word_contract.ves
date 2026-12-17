@@ -1,4 +1,5 @@
 // Source contracts over fixed-width words.
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::boolean_contract::{
     Parser, Report, unlocated, advance, kind, take, take_word, typed_signature
 };
@@ -27,7 +28,7 @@ use @vesper/sundance::word_proof::{
 use @vesper/sundance::cdcl::{SAT, UNSAT};
 use @vesper/coma::contract::{
     VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID, WEAK_INVARIANT, INVARIANT_REFUTED,
-    DECREASES_REFUTED
+    DECREASES_REFUTED, UNSUPPORTED_REGION_SEQUENCE
 };
 
 pub const BYTE_BITS: u64 = 8;
@@ -123,7 +124,7 @@ fn word_width(in text: Slice[u8]) -> u64 {
 fn preceding(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
     let mut i = index;
     while i != 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if !trivia_kind(tokens.kind.try_get(i).unwrap_or(k_eof())) {
             return i;
         }
@@ -132,9 +133,9 @@ fn preceding(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
 }
 
 fn following(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
-    let mut next = wrapping_add(index, 1);
+    let mut next = index +% 1;
     while next < tokens.kind.len() && trivia_kind(tokens.kind.try_get(next).unwrap_or(k_eof())) {
-        next = wrapping_add(next, 1);
+        next = next +% 1;
     }
     next
 }
@@ -163,7 +164,7 @@ fn effect_row_opener(in tokens: @vesper/front::Tokens, in src: Slice[u8], region
     while current < region {
         let token = tokens.kind.try_get(current).unwrap_or(k_eof());
         if token == k_r_bracket() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if token == k_l_bracket() {
             if depth == 0 {
                 return self::boolean_contract::token_spells(
@@ -173,7 +174,7 @@ fn effect_row_opener(in tokens: @vesper/front::Tokens, in src: Slice[u8], region
                     in EFFECT_ROW
                 );
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else if token == k_l_brace() || token == k_r_brace() || token == k_eof() {
             return false;
         }
@@ -217,10 +218,10 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
                 return false;
             }
             if k == k_l_bracket() {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
             if k == k_r_bracket() {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             }
         }
         let name = preceding(in tokens, i);
@@ -278,7 +279,7 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             return if width == 0 && has_contract {
                 zero_arg_result
             } else {
-                WordType { width: width, signed: signed }
+                WordType { width, signed }
             };
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
@@ -322,7 +323,7 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             }
             colon = k == k_colon();
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     missing
 }
@@ -386,7 +387,7 @@ pub fn cast_signed(sink bits: ChunkSeq[u64], output: u64) -> Option[ChunkSeq[u64
     }
     let mut cast = bits;
     if output > input {
-        let sign = cast.try_get(wrapping_sub(input, 1))?;
+        let sign = cast.try_get(input -% 1)?;
         cast.resize(output, sign);
     } else {
         cast.truncate(output);
@@ -394,8 +395,8 @@ pub fn cast_signed(sink bits: ChunkSeq[u64], output: u64) -> Option[ChunkSeq[u64
     Option::Some(cast)
 }
 
-fn signed_extension(in bits: ChunkSeq[u64], width: u64) -> bool {
-    let sign = bits.try_get(wrapping_sub(width, 1));
+fn signed_extension(in bits: Slice[u64], width: u64) -> bool {
+    let sign = bits.try_get(width -% 1);
     for index in width..bits.len() {
         if bits.try_get(index) != sign {
             return false;
@@ -407,29 +408,32 @@ fn signed_extension(in bits: ChunkSeq[u64], width: u64) -> bool {
 // The sign terms only affect the upper half of the wrapping product.
 fn wide_signed_product(
     inout graph: Builder,
-    in left: ChunkSeq[u64],
-    in right: ChunkSeq[u64],
+    in left: Slice[u64],
+    in right: Slice[u64],
     zero: u64
 ) -> Option[ChunkSeq[u64]] {
-    let sign = wrapping_sub(SINGLE_BITS, 1);
+    let sign = SINGLE_BITS -% 1;
     let left_sign = left.try_get(sign)?;
     let right_sign = right.try_get(sign)?;
     let mut a = ChunkSeq::new[u64]();
+    a.resize(DOUBLE_BITS, zero);
     let mut b = ChunkSeq::new[u64]();
+    b.resize(a.len(), zero);
     let mut subtract_a = ChunkSeq::new[u64]();
     let mut subtract_b = ChunkSeq::new[u64]();
     for index in 0..SINGLE_BITS {
         let x = left.try_get(index)?;
         let y = right.try_get(index)?;
-        a.push(x);
-        b.push(y);
+        let _ = a.try_set(index, x);
+        let _ = b.try_set(index, y);
         subtract_a.push(conjunction(inout graph, x, right_sign)?);
         subtract_b.push(conjunction(inout graph, y, left_sign)?);
     }
-    a.resize(DOUBLE_BITS, zero);
-    b.resize(DOUBLE_BITS, zero);
+
     let mut product = combine(inout graph, in a, in b, Operator::WordMultiply)?;
-    let mut upper = ChunkSeq::new[u64]();
+    // The factor storage is free once the product has been formed.
+    let mut upper = b;
+    upper.clear();
     for index in SINGLE_BITS..DOUBLE_BITS {
         upper.push(product.try_get(index)?);
     }
@@ -451,21 +455,30 @@ pub fn widened_signed_multiply(
     if left.len() != DOUBLE_BITS || right.len() != DOUBLE_BITS {
         return Option::None;
     }
-    let width = if signed_extension(in left, BYTE_BITS) && signed_extension(in right, BYTE_BITS) {
+    let width = if signed_extension(in left.as_slice(), BYTE_BITS)
+        && signed_extension(in right.as_slice(), BYTE_BITS)
+    {
         BYTE_BITS
-    } else if signed_extension(in left, HALF_BITS) && signed_extension(in right, HALF_BITS) {
+    } else if signed_extension(in left.as_slice(), HALF_BITS)
+        && signed_extension(in right.as_slice(), HALF_BITS)
+    {
         HALF_BITS
-    } else if signed_extension(in left, SINGLE_BITS) && signed_extension(in right, SINGLE_BITS) {
-        return wide_signed_product(inout graph, in left, in right, zero);
     } else {
+        if signed_extension(in left.as_slice(), SINGLE_BITS)
+            && signed_extension(in right.as_slice(), SINGLE_BITS)
+        {
+            return wide_signed_product(inout graph, in left.as_slice(), in right.as_slice(), zero);
+        }
         return Option::None;
     };
-    let product_width = wrapping_mul(width, 2);
+    let product_width = width *% 2;
     let mut a = ChunkSeq::new[u64]();
+    a.resize(product_width, 0);
     let mut b = ChunkSeq::new[u64]();
+    b.resize(product_width, 0);
     for index in 0..product_width {
-        a.push(left.try_get(index)?);
-        b.push(right.try_get(index)?);
+        let _ = a.try_set(index, left.try_get(index)?);
+        let _ = b.try_set(index, right.try_get(index)?);
     }
     let product = combine(inout graph, in a, in b, Operator::WordMultiply)?;
     cast_signed(sink product, DOUBLE_BITS)
@@ -510,7 +523,7 @@ pub fn signed_power_two_division(
     if width == 0 || divisor.len() != width {
         return Option::None;
     }
-    let last = wrapping_sub(width, 1);
+    let last = width -% 1;
     let mut power: Option[u64] = Option::None;
     for i in 0..width {
         let bit = divisor.try_get(i)?;
@@ -546,10 +559,7 @@ pub fn leading_zero_bits(
     count.truncate(SINGLE_BITS);
     // Scanning from the low end lets the highest set bit determine the count.
     for i in 0..DOUBLE_BITS {
-        let mut candidate = self::word_region::constant_word(
-            wrapping_sub(DOUBLE_BITS, wrapping_add(i, 1)),
-            falsity
-        );
+        let mut candidate = self::word_region::constant_word(DOUBLE_BITS -% (i +% 1), falsity);
         candidate.truncate(SINGLE_BITS);
         let bit = input.try_get(i)?;
         count = self::place_word::checked_word_selection(inout graph, bit, in candidate, in count)?;
@@ -617,7 +627,7 @@ fn expression(
     }
     let mut a = ChunkSeq::new[u64]();
     if take(inout p, k_l_paren()) {
-        a = match expression(inout p, in src, inout w, 0, wrapping_add(depth, 1)) {
+        a = match expression(inout p, in src, inout w, 0, depth +% 1) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -660,7 +670,7 @@ fn expression(
             advance(inout p);
             let start = w32(in p.tokens.start, p.pos);
             for b in 0..w.width {
-                a.push(input_bit(wrapping_add(wrapping_mul(index, w.width), b)));
+                a.push(input_bit((index *% w.width) +% b));
             }
             if p.sequence_params.try_get(index) == Option::Some(true) {
                 let pos = p.pos;
@@ -672,13 +682,7 @@ fn expression(
                     if chunk || !w.allow_result || !self::slice_word::index_start(inout p, in src) {
                         return Option::None;
                     }
-                    let sub = match expression(
-                        inout p,
-                        in src,
-                        inout w,
-                        0,
-                        wrapping_add(depth, 1)
-                    ) {
+                    let sub = match expression(inout p, in src, inout w, 0, depth +% 1) {
                         Option::Some(v) => v,
                         Option::None => return Option::None,
                     };
@@ -695,7 +699,7 @@ fn expression(
                         wire: bound,
                         unconditional_wire: bound,
                         activation: w.bound_guard,
-                        start: start,
+                        start,
                         end: p.last_end
                     });
                     a = match self::word_memory::observe(inout w.memory, inout w.g, index, in sub) {
@@ -708,7 +712,7 @@ fn expression(
             if !take(inout p, k_l_paren()) {
                 return Option::None;
             }
-            let operand = expression(inout p, in src, inout w, 0, wrapping_add(depth, 1))?;
+            let operand = expression(inout p, in src, inout w, 0, depth +% 1)?;
             if !take(inout p, k_r_paren()) {
                 return Option::None;
             }
@@ -723,7 +727,7 @@ fn expression(
                 if !take(inout p, k_l_paren()) {
                     return Option::None;
                 }
-                let operand = expression(inout p, in src, inout w, 0, wrapping_add(depth, 1))?;
+                let operand = expression(inout p, in src, inout w, 0, depth +% 1)?;
                 if !take(inout p, k_r_paren()) {
                     return Option::None;
                 }
@@ -743,7 +747,7 @@ fn expression(
                 if !take(inout p, k_l_paren()) {
                     return Option::None;
                 }
-                let nested = wrapping_add(depth, 1);
+                let nested = depth +% 1;
                 let lhs = match expression(inout p, in src, inout w, 0, nested) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -788,12 +792,12 @@ fn expression(
             end
         };
         let (ok, bits) = integer_word(in src, start, digits_end);
-        let magnitude = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(literal_width, 1)));
+        let magnitude = wrapping_shl_u64(1, wrapping_u32(literal_width -% 1));
         if !ok || (w.signed && (bits > magnitude || (!negative && bits == magnitude))) {
             return Option::None;
         }
         let mut value = if negative {
-            wrapping_sub(0, bits) & (magnitude | wrapping_sub(magnitude, 1))
+            (0 -% bits) & (magnitude | (magnitude -% 1))
         } else {
             bits
         };
@@ -857,13 +861,7 @@ fn expression(
             return Option::None;
         }
         advance(inout p);
-        let b = match expression(
-            inout p,
-            in src,
-            inout w,
-            wrapping_add(prec, 1),
-            wrapping_add(depth, 1)
-        ) {
+        let b = match expression(inout p, in src, inout w, prec +% 1, depth +% 1) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -947,9 +945,9 @@ fn grouped_condition(in p: Parser) -> bool {
     for i in p.pos..p.tokens.kind.len() {
         let token = p.tokens.kind.try_get(i).unwrap_or(k_eof());
         if token == k_l_paren() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if token == k_r_paren() {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 return false;
             }
@@ -1003,16 +1001,15 @@ fn independent_conjuncts(in p: Parser, in src: Slice[u8]) -> bool {
             break;
         }
         if token == k_l_paren() {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if token == k_r_paren() {
             if depth == 0 {
                 break;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
         } else if depth == 0
             && (token == k_or()
-                || (token == k_eq_eq()
-                    && p.tokens.kind.try_get(wrapping_add(i, 1)) == Option::Some(k_gt())))
+                || (token == k_eq_eq() && p.tokens.kind.try_get(i +% 1) == Option::Some(k_gt())))
         {
             return false;
         }
@@ -1031,7 +1028,7 @@ fn condition(
     if depth >= MAX_DEPTH || w.g.left.len() > MAX_SOURCE_GATES {
         return Option::None;
     }
-    let nested = wrapping_add(depth, 1);
+    let nested = depth +% 1;
     let first = if grouped_condition(in p) {
         advance(inout p);
         let value = condition(inout p, in src, inout w, LOGICAL_IMPLIES, nested, false);
@@ -1048,7 +1045,7 @@ fn condition(
     };
     loop {
         let token = kind(in p);
-        let next = wrapping_add(p.pos, 1);
+        let next = p.pos +% 1;
         let rank = if token == k_eq_eq() && p.tokens.kind.try_get(next) == Option::Some(k_gt()) {
             LOGICAL_IMPLIES
         } else if token == k_or() {
@@ -1081,7 +1078,7 @@ fn condition(
         let minimum = if rank == LOGICAL_IMPLIES {
             rank
         } else {
-            wrapping_add(rank, 1)
+            rank +% 1
         };
         let rhs = condition(inout p, in src, inout w, minimum, nested, false);
         w.bound_guard = activation;
@@ -1134,7 +1131,7 @@ fn observed_postcondition(
     witness: WordWitness,
     result_width: u64
 ) -> Option[bool] {
-    let bits = wrapping_mul(witness.arity, witness.width);
+    let bits = witness.arity *% witness.width;
     let mut graph = fresh_graph(witness.width, bits, false, p.induction_query)?;
     graph.allow_result = true;
     for i in 0..result_width {
@@ -1152,7 +1149,7 @@ fn observed_postcondition(
     p.pos = post.token;
     p.last_end = post.prior_end;
     let root = condition(inout p, in src, inout graph, LOGICAL_IMPLIES, 0, post.split_and);
-    let same_clause = p.last_end == end && graph.bounds.len() == 0;
+    let same_clause = p.last_end == end && graph.bounds.is_empty();
     p.pos = saved_token;
     p.last_end = saved_end;
     if !same_clause {
@@ -1183,11 +1180,11 @@ fn fresh_graph(width: u64, bits: u64, signed: bool, induction: bool) -> Option[W
     Option::Some(WordGraph {
         memory: self::word_memory::empty(bits, opposite(falsity)),
         bounds: ChunkSeq::new[Goal](),
-        g: g,
-        width: width,
-        signed: signed,
+        g,
+        width,
+        signed,
         signed_product: Option::None,
-        falsity: falsity,
+        falsity,
         result_bits: ChunkSeq::new[u64](),
         bound_index: bits,
         payload_name: Option::None,
@@ -1233,7 +1230,7 @@ fn scoped_assertions(
             }
         }
         if !self::scoped_assertion::finish(inout p, in src, in self::scoped_assertion::BIT_VECTOR)
-            || local.bounds.len() != 0
+            || !local.bounds.is_empty()
         {
             return unlocated(INVALID);
         }
@@ -1256,11 +1253,11 @@ fn scoped_assertions(
                 } else {
                     UNKNOWN
                 },
-                start: start,
+                start,
                 end: p.last_end
             };
         }
-        checked = wrapping_add(checked, 1);
+        checked = checked +% 1;
     }
     unlocated(VERIFIED)
 }
@@ -1282,7 +1279,7 @@ pub fn check_with_evidence(
     width: u64,
     budget: u64,
     seed: u64,
-    inout evidence: Premises
+    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises
 ) -> (String, Report) {
     let mut receipts = seeded_trial(seed);
     check_with_receipts(inout p, in src, width, budget, inout receipts, inout evidence)
@@ -1294,7 +1291,7 @@ pub fn check_with_receipts(
     width: u64,
     budget: u64,
     inout receipts: Receipts,
-    inout evidence: Premises
+    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises
 ) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
@@ -1354,7 +1351,7 @@ pub fn verify_with_evidence(
     inout erased: ChunkSeq[u8],
     inout receipts: Receipts,
     inout capture: Capture,
-    inout evidence: Premises
+    inout evidence.{enabled, lean_requested, loop_proofs, trigger_growth}: Premises
 ) -> (String, Report) {
     let declaration_token = p.pos;
     let declaration_end = p.last_end;
@@ -1384,7 +1381,7 @@ pub fn verify_with_evidence(
     if report.status != UNKNOWN || slice_joins != SliceJoins::UsedSliceJoin || budget == 0 {
         if !proof
             && budget != 0
-            && name.len() != 0
+            && !name.is_empty()
             && (report.status == INVALID || report.status == UNKNOWN)
         {
             if let Option::Some(induction) = self::recursive_handler_invariant::verify(
@@ -1453,7 +1450,7 @@ fn verify_with_joins(
     inout receipts: Receipts,
     inout capture: Capture,
     inout slice_joins: SliceJoins,
-    inout evidence: Premises
+    inout evidence.{loop_proofs, trigger_growth, enabled, lean_requested}: Premises
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let seed = receipts.seed;
@@ -1477,7 +1474,7 @@ fn verify_with_joins(
     } else {
         p.word_result_width
     };
-    let bits = wrapping_mul(width, p.params.len());
+    let bits = width *% p.params.len();
     let mut slice_params: u64 = 0;
     for i in 0..p.sequence_params.len() {
         if p.sequence_params.try_get(i) == Option::Some(true) {
@@ -1594,20 +1591,20 @@ fn verify_with_joins(
         let mut depth: u64 = 1;
         let mut mutable_bindings = ChunkSeq::new[u64]();
         let mut loops = ChunkSeq::new[self::word_loop::Spec]();
-        let mut symbols = ChunkSeq::new[u32]();
+        let mut symbols = take_vector[u32](inout p.work.ids);
         let mut ambiguous = false;
         while depth != 0 {
             if kind(in p) == k_eof() {
                 return (name, invalid);
             }
             if kind(in p) == k_l_brace() {
-                depth = wrapping_add(depth, 1);
+                depth = depth +% 1;
             }
             if kind(in p) == k_r_brace() {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
             }
             if self::boolean_contract::spells(in p, in src, in self::word_loop::LOOP_WORD) {
-                if signed || mutable_bindings.len() == 0 {
+                if signed || mutable_bindings.is_empty() {
                     return (name, invalid);
                 }
                 let spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
@@ -1631,7 +1628,7 @@ fn verify_with_joins(
                             ambiguous = true;
                         }
                     }
-                    if loops.len() != 0 || depth != 1 {
+                    if !loops.is_empty() || depth != 1 {
                         ambiguous = true;
                     }
                     symbols.push(symbol);
@@ -1642,13 +1639,13 @@ fn verify_with_joins(
             advance(inout p);
         }
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
-        let has_loop = loops.len() != 0;
+        let has_loop = !loops.is_empty();
         if loops.len() == 1 {
             match loops.try_get(0) {
                 Option::Some(spec) => {
                     if let Option::Some(first) = spec.invariants.try_get(0) {
                         if let Option::Some(last) = spec.invariants
-                            .try_get(wrapping_sub(spec.invariants.len(), 1))
+                            .try_get(spec.invariants.len() -% 1)
                         {
                             invariant_span = Option::Some((first.start, last.end));
                         }
@@ -1657,8 +1654,9 @@ fn verify_with_joins(
                 Option::None => return (name, invalid),
             }
         }
-        let head_bits = wrapping_mul(wrapping_mul(width, symbols.len()), loops.len());
-        w.bound_index = wrapping_add(bits, head_bits);
+        let head_bits = (width *% symbols.len()) *% loops.len();
+        return_vector[u32](inout p.work.ids, sink symbols);
+        w.bound_index = bits +% head_bits;
         let mut first_read = w.bound_index;
         for at in clauses_at..p.pos {
             if self::boolean_contract::token_spells(
@@ -1667,7 +1665,7 @@ fn verify_with_joins(
                 in src,
                 in self::integer_binders::UNIVERSAL
             ) {
-                first_read = wrapping_add(first_read, width);
+                first_read = first_read +% width;
                 break;
             }
         }
@@ -1675,7 +1673,7 @@ fn verify_with_joins(
             if (has_loop && ambiguous) || w.bound_index > MAX_WORD_INDUCTION_INPUT_BITS {
                 return (name, invalid);
             }
-            let inputs = wrapping_add(first_read, wrapping_mul(width, reads));
+            let inputs = first_read +% (width *% reads);
             w.g = match new(inputs) {
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
@@ -1693,7 +1691,7 @@ fn verify_with_joins(
         after_body = p.pos;
         self::boolean_contract::erase_span(inout erased, clause_byte, body_byte);
         let mut projected_body: u64 = 0;
-        let mut projected_declarations = ChunkSeq::new[u8]();
+        let mut projected_declarations = take_vector[u8](inout p.work.bytes);
         projected_declarations.extend(in declarations);
         if signed && narrow_word_width(width) {
             self::word_effects::include_signed_leaves(
@@ -1713,11 +1711,20 @@ fn verify_with_joins(
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
+        return_vector[u8](inout p.work.bytes, sink projected_declarations);
         let mut code: u64 = 0;
         let lowered = match lowered_with_region_accounting(in source.as_str(), inout code) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
+        if let Option::Some((start, end)) = self::word_region::sequence_site(
+            in lowered,
+            projected_body,
+            body_byte,
+            end_byte
+        ) {
+            return (name, Report { status: UNSUPPORTED_REGION_SEQUENCE, start, end });
+        }
         if receipts.enabled {
             let mut ir = ChunkSeq::new[u8]();
             dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
@@ -1766,7 +1773,7 @@ fn verify_with_joins(
         p.last_end = signature_end;
     }
     let mut pre = opposite(falsity);
-    let mut requirements = ChunkSeq::new[u64]();
+    let mut requirements = take_vector[u64](inout p.work.words);
     let mut sorted_roots = ChunkSeq::new[SortedUse]();
     let safety_count = goals.len();
     let mut post_sites = ChunkSeq::new[PostReplay]();
@@ -1784,7 +1791,7 @@ fn verify_with_joins(
             if count >= MAX_CLAUSES {
                 return (name, invalid);
             }
-            count = wrapping_add(count, 1);
+            count = count +% 1;
             match self::ordered_sequence::lookup(in p, p.pos) {
                 Option::Some(law) => {
                     if post {
@@ -1793,7 +1800,7 @@ fn verify_with_joins(
                     let law_start = w32(in p.tokens.start, p.pos);
                     match self::slice_word::ordered_receiver(inout p, in src, law) {
                         Option::Some(root) => sorted_roots.push(SortedUse {
-                            root: root,
+                            root,
                             span: GuardSpan { start: law_start, end: p.last_end }
                         }),
                         Option::None => return (name, invalid),
@@ -1835,11 +1842,10 @@ fn verify_with_joins(
                         wire: opposite(bad),
                         unconditional_wire: wire,
                         activation: outcome.guard,
-                        start: start,
+                        start,
                         end: p.last_end
                     });
-                    post_sites
-                        .push(PostReplay { token: begin, prior_end: end, split_and: split_and });
+                    post_sites.push(PostReplay { token: begin, prior_end: end, split_and });
                 }
             } else {
                 let wire = match condition(
@@ -1932,7 +1938,7 @@ fn verify_with_joins(
         });
     }
     if capture == Capture::CountGoals {
-        if goals.len() != 0 {
+        if !goals.is_empty() {
             capture = Capture::CountedWordGoals(goals.len());
         }
         return (name, unlocated(UNKNOWN));
@@ -2084,17 +2090,17 @@ fn verify_with_joins(
                 && slice_params == 0
                 && capture == Capture::Requested;
             let runtime_post = i >= safety_count && i < post_end;
-            if result == SAT && (runtime_fault || runtime_post) && runtime_source.len() != 0 {
+            if result == SAT && (runtime_fault || runtime_post) && !runtime_source.is_empty() {
                 let draft = WordWitness {
                     arity: p.params.len(),
-                    width: width,
+                    width,
                     inputs: 0,
-                    slice_params: slice_params,
+                    slice_params,
                     chunk_params: p.chunk_sequence_params,
                     result: 0,
                     division_by_zero: false,
-                    name_start: name_start,
-                    name_end: wrapping_add(name_start, name.len())
+                    name_start,
+                    name_end: name_start +% name.len()
                 };
                 if runtime_fault {
                     let replay = self::word_replay::confirm_division_fault(
@@ -2105,15 +2111,13 @@ fn verify_with_joins(
                         budget,
                         seed,
                         draft,
-                        wrapping_add(runtime_body, wrapping_sub(goal.start, original_runtime_body)),
-                        wrapping_add(runtime_body, wrapping_sub(goal.end, original_runtime_body))
+                        runtime_body +% (goal.start -% original_runtime_body),
+                        runtime_body +% (goal.end -% original_runtime_body)
                     );
                     if let Option::Some(witness) = replay {
                         capture = Capture::RecordedWord(witness);
                     }
-                } else if let Option::Some(post) = post_sites
-                    .try_get(wrapping_sub(i, safety_count))
-                {
+                } else if let Option::Some(post) = post_sites.try_get(i -% safety_count) {
                     let observed = self::word_replay::observe_return(
                         in runtime_source.as_str(),
                         in name.as_str(),
@@ -2137,10 +2141,7 @@ fn verify_with_joins(
                         }
                         if holds == Option::Some(true) {
                             if let Option::Some((start, end)) = invariant_span {
-                                return (
-                                    name,
-                                    Report { status: WEAK_INVARIANT, start: start, end: end }
-                                );
+                                return (name, Report { status: WEAK_INVARIANT, start, end });
                             }
                         }
                     }
@@ -2156,6 +2157,7 @@ fn verify_with_joins(
             );
         }
     }
+    return_vector[u64](inout p.work.words, sink requirements);
     @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before_goals, goals.len());
     (name, unlocated(VERIFIED))
 }

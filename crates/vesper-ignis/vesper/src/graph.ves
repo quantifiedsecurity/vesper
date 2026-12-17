@@ -173,7 +173,7 @@ pub fn graph_new() -> Graph {
     }
 }
 
-pub fn graph_add_queue(inout g: Graph, kind: QueueKind) -> QueueOutcome {
+pub fn graph_add_queue(inout g.{queues}: Graph, kind: QueueKind) -> QueueOutcome {
     let n = g.queues.len();
     if n > MAX_QUEUE_INDEX {
         QueueOutcome::TooManyQueues
@@ -220,7 +220,7 @@ pub fn graph_add_buffer(inout g: Graph, size: u64) -> ResourceOutcome {
         let index = wrapping_u32(g.resources.len());
         g.resources.push(Resource {
             texture: false,
-            size: size,
+            size,
             mips: 0,
             slices: 0,
             planes: 0,
@@ -244,8 +244,8 @@ pub fn graph_add_texture(
     if mips == 0 || slices == 0 || planes == 0 {
         ResourceOutcome::ZeroDimension
     } else {
-        let ms = wrapping_mul(widen_u64(mips), widen_u64(slices));
-        let count = wrapping_mul(ms, widen_u64(planes));
+        let ms = widen_u64(mips) *% widen_u64(slices);
+        let count = ms *% widen_u64(planes);
         if ms > 0xffffffff || count > 0xffffffff {
             ResourceOutcome::CountOverflow
         } else if count > MAX_SUBRESOURCES {
@@ -259,12 +259,12 @@ pub fn graph_add_texture(
             g.resources.push(Resource {
                 texture: true,
                 size: 0,
-                mips: mips,
-                slices: slices,
-                planes: planes,
-                initial_layout: initial_layout,
-                has_final: has_final,
-                final_layout: final_layout
+                mips,
+                slices,
+                planes,
+                initial_layout,
+                has_final,
+                final_layout
             });
             ResourceOutcome::Added(index)
         }
@@ -272,7 +272,7 @@ pub fn graph_add_texture(
 }
 
 fn subresource_count(r: Resource) -> u64 {
-    wrapping_mul(wrapping_mul(widen_u64(r.mips), widen_u64(r.slices)), widen_u64(r.planes))
+    (widen_u64(r.mips) *% widen_u64(r.slices)) *% widen_u64(r.planes)
 }
 
 // `ByteRange::resolve`: `[offset, end)` within `len`, or None.
@@ -281,10 +281,10 @@ fn resolve_bytes(offset: u64, size: u64, len: u64) -> Option[(u64, u64)] {
         Option::None
     } else if size == max_u64() {
         Option::Some((offset, len))
-    } else if offset > wrapping_sub(max_u64(), size) {
+    } else if offset > (max_u64() -% size) {
         Option::None
     } else {
-        let end = wrapping_add(offset, size);
+        let end = offset +% size;
         if size != 0 && end <= len {
             Option::Some((offset, end))
         } else {
@@ -298,8 +298,8 @@ fn resolve_axis(first: u32, count: u32, len: u32) -> u32 {
     if first >= len || count == 0 {
         0
     } else if count == 0xffffffff {
-        wrapping_sub(len, first)
-    } else if wrapping_add(widen_u64(first), widen_u64(count)) <= widen_u64(len) {
+        len -% first
+    } else if (widen_u64(first) +% widen_u64(count)) <= widen_u64(len) {
         count
     } else {
         0
@@ -325,8 +325,8 @@ fn resolve_range(r: SubresourceRange, res: Resource) -> Option[SubresourceRange]
 }
 
 fn axis_overlaps(a0: u32, an: u32, b0: u32, bn: u32) -> bool {
-    widen_u64(a0) < wrapping_add(widen_u64(b0), widen_u64(bn))
-        && widen_u64(b0) < wrapping_add(widen_u64(a0), widen_u64(an))
+    widen_u64(a0) < (widen_u64(b0) +% widen_u64(bn))
+        && widen_u64(b0) < (widen_u64(a0) +% widen_u64(an))
 }
 
 // `overlaps`: byte ranges or subresource boxes intersect.
@@ -381,70 +381,54 @@ fn validate_use(in g: Graph, queue: QueueKind, use_index: u64, u: UseDesc) -> Us
     };
     let access = u.access;
     if access == 0 || access == no_access() || (access & ~known_access()) != 0 {
-        return UseCheck::Refused(PassOutcome::InvalidAccess {
-            use_index: use_index,
-            access: access
-        });
+        return UseCheck::Refused(PassOutcome::InvalidAccess { use_index, access });
     }
     let sync = u.sync;
     if sync == 0 || (sync & split_bit()) != 0 {
-        return UseCheck::Refused(PassOutcome::InvalidSync { use_index: use_index, sync: sync });
+        return UseCheck::Refused(PassOutcome::InvalidSync { use_index, sync });
     }
     let bad = access_incompatible_with_sync(access, sync);
     if bad != 0 {
-        return UseCheck::Refused(PassOutcome::AccessSyncMismatch {
-            use_index: use_index,
-            access: bad,
-            sync: sync
-        });
+        return UseCheck::Refused(PassOutcome::AccessSyncMismatch { use_index, access: bad, sync });
     }
     if !access_contains(queue_supported_access(queue), access) {
-        return UseCheck::Refused(PassOutcome::QueueAccess { use_index: use_index, access: access });
+        return UseCheck::Refused(PassOutcome::QueueAccess { use_index, access });
     }
     if !access_contains(queue_supported_sync(queue), sync) {
-        return UseCheck::Refused(PassOutcome::QueueSync { use_index: use_index, sync: sync });
+        return UseCheck::Refused(PassOutcome::QueueSync { use_index, sync });
     }
     if !info.texture && u.bytes {
         if (access & texture_only_access()) != 0 {
-            return UseCheck::Refused(PassOutcome::AccessResourceKindMismatch {
-                use_index: use_index,
-                access: access
-            });
+            return UseCheck::Refused(PassOutcome::AccessResourceKindMismatch { use_index, access });
         }
         match resolve_bytes(u.offset, u.size, info.size) {
             Option::Some((start, end)) => UseCheck::Valid(Use {
                 resource: u.resource,
                 bytes: true,
-                start: start,
-                end: end,
+                start,
+                end,
                 range: empty_range(),
-                access: access,
-                sync: sync,
+                access,
+                sync,
                 has_layout: false,
                 layout: Layout::Undefined
             }),
-            Option::None => UseCheck::Refused(PassOutcome::InvalidRange { use_index: use_index }),
+            Option::None => UseCheck::Refused(PassOutcome::InvalidRange { use_index }),
         }
     } else if info.texture && !u.bytes {
         if (access & buffer_only_access()) != 0 {
-            return UseCheck::Refused(PassOutcome::AccessResourceKindMismatch {
-                use_index: use_index,
-                access: access
-            });
+            return UseCheck::Refused(PassOutcome::AccessResourceKindMismatch { use_index, access });
         }
         if u.has_layout {
             if u.layout == Layout::Undefined || !layout_allows(u.layout, access) {
                 return UseCheck::Refused(PassOutcome::AccessLayoutMismatch {
-                    use_index: use_index,
-                    access: access,
+                    use_index,
+                    access,
                     layout: u.layout
                 });
             }
             if !queue_supports_layout(queue, u.layout) {
-                return UseCheck::Refused(PassOutcome::QueueLayout {
-                    use_index: use_index,
-                    layout: u.layout
-                });
+                return UseCheck::Refused(PassOutcome::QueueLayout { use_index, layout: u.layout });
             }
         }
         match resolve_range(u.range, info) {
@@ -454,12 +438,12 @@ fn validate_use(in g: Graph, queue: QueueKind, use_index: u64, u: UseDesc) -> Us
                 start: 0,
                 end: 0,
                 range: r,
-                access: access,
-                sync: sync,
+                access,
+                sync,
                 has_layout: u.has_layout,
                 layout: u.layout
             }),
-            Option::None => UseCheck::Refused(PassOutcome::InvalidRange { use_index: use_index }),
+            Option::None => UseCheck::Refused(PassOutcome::InvalidRange { use_index }),
         }
     } else {
         UseCheck::Refused(PassOutcome::ForeignHandle)
@@ -487,7 +471,7 @@ fn get_use(in uses: Slice[Use], i: u64) -> Use {
 fn check_pairs(in uses: Slice[Use]) -> PassOutcome {
     let n = uses.len();
     for i in 0..n {
-        for j in wrapping_add(i, 1)..n {
+        for j in (i +% 1)..n {
             let a = get_use(in uses, i);
             let b = get_use(in uses, j);
             if a.resource == b.resource && uses_overlap(a, b) {
@@ -542,7 +526,7 @@ pub fn graph_add_pass(inout g: Graph, queue: u64, in descs: Slice[UseDesc]) -> P
             Option::None => (),
         }
     }
-    match check_pairs(in g.uses[first..wrapping_add(first, count)]) {
+    match check_pairs(in g.uses[first..(first +% count)]) {
         PassOutcome::Added(_) => (),
         other => {
             g.uses.truncate(first);
@@ -554,7 +538,11 @@ pub fn graph_add_pass(inout g: Graph, queue: u64, in descs: Slice[UseDesc]) -> P
 }
 
 // `add_dependency`: `after` runs after `before`.
-pub fn graph_add_dependency(inout g: Graph, before: u64, after: u64) -> DependencyOutcome {
+pub fn graph_add_dependency(
+    inout g.{explicit, passes}: Graph,
+    before: u64,
+    after: u64
+) -> DependencyOutcome {
     let n = g.passes.len();
     if before >= n || after >= n {
         return DependencyOutcome::ForeignHandle;

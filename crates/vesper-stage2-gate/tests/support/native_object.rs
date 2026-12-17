@@ -915,6 +915,162 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
              f(x)\n\
          }\n\
          copy struct RegionPair { left: i64, right: i64 }\n\
+         pub fn region_sequence_f32(x: f32, y: f32) -> f32 {\n\
+             region r(cap = 64) {\n\
+                 let mut a = r.seq[f32]();\n\
+                 a.push(x);\n\
+                 let ok = a.try_set(0, y);\n\
+                 let mut b = r.seq[f32]();\n\
+                 b.push(x);\n\
+                 a.push(x);\n\
+                 a.try_get(0).unwrap_or(x)\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_f64(x: f64, y: f64) -> f64 {\n\
+             region r(cap = 64) {\n\
+                 let mut a = r.seq[f64]();\n\
+                 a.push(x);\n\
+                 let ok = a.try_set(0, y);\n\
+                 let mut b = r.seq[f64]();\n\
+                 b.push(x);\n\
+                 a.push(x);\n\
+                 a.try_get(0).unwrap_or(x)\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_growth() -> u64 {\n\
+             region r(cap = 32) {\n\
+                 let mut work = r.seq[u32]();\n\
+                 work.push(1u32);\n\
+                 work.push(2u32);\n\
+                 work.push(3u32);\n\
+                 work.push(4u32);\n\
+                 work.push(5u32);\n\
+                 r.used()\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_wide_relocation() -> u64 {\n\
+             region r(cap = 64) {\n\
+                 let mut a = r.seq[u128]();\n\
+                 a.push(123456789123456789123456789u128);\n\
+                 let mut b = r.seq[u8]();\n\
+                 b.push(5u8);\n\
+                 a.push(9u128);\n\
+                 match a.try_get(0) {\n\
+                     Some(x) => match x { 123456789123456789123456789u128 => r.used(), _ => 0u64 },\n\
+                     None => 0u64,\n\
+                 }\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_rollback() -> u64 {\n\
+             region r(cap = 7) {\n\
+                 let mut a = r.seq[u8]();\n\
+                 a.push(1u8);\n\
+                 if a.try_reserve_exact(7) { 0u64 } else {\n\
+                     a.reserve_exact(6);\n\
+                     a.clear();\n\
+                     a.push(2u8);\n\
+                     r.used()\n\
+                 }\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_mixed() -> u64 {\n\
+             region r(cap = 18) {\n\
+                 let mut a = r.seq[u8]();\n\
+                 a.push(7u8);\n\
+                 let x = r.box(6u64);\n\
+                 a.push(5u8);\n\
+                 r.used() +% *x +% (a.try_get(0).unwrap_or(0u8) :> u64)\n\
+             }\n\
+         }\n\
+         copy struct Triple { a: u64, b: u64, c: u64 }\n\
+         pub fn region_sequence_product() -> u64 {\n\
+             region r(cap = 104) {\n\
+                 let mut a = r.seq[Triple]();\n\
+                 a.push(Triple { a: 5u64, b: 7u64, c: 11u64 });\n\
+                 let mut b = r.seq[u8]();\n\
+                 b.push(1u8);\n\
+                 a.push(Triple { a: 2u64, b: 4u64, c: 6u64 });\n\
+                 let miss = a.try_set(9, Triple { a: 0u64, b: 0u64, c: 0u64 });\n\
+                 let hit = a.try_set(1, Triple { a: 3u64, b: 9u64, c: 15u64 });\n\
+                 match a.pop() {\n\
+                     Some(t) => if miss || !hit { 0u64 } else { r.used() +% t.b +% match a.try_get(0) { Some(first) => first.b, None => 0u64 } },\n\
+                     None => 0u64,\n\
+                 }\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_record_limit() -> u64 {\n\
+             region r(cap = 1048577) {\n\
+                 for i in 0..1048576u64 {\n\
+                     let mut a = r.seq[u8]();\n\
+                     a.push(i as% u8);\n\
+                 }\n\
+                 let mut b = r.seq[u8]();\n\
+                 if b.try_reserve_exact(1) { 0u64 } else { r.used() }\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_early() -> u64 {\n\
+             let used = region r(cap = 8192) {\n\
+                 let mut a = r.seq[u32]();\n\
+                 a.push(42u32);\n\
+                 if a.len() == 1 { return r.used(); }\n\
+                 0u64\n\
+             };\n\
+             used +% 1u64\n\
+         }\n\
+         fn append_countdown[r: Region](inout work: RegionSeq[r, u32], n: u32) -> u64 eff [r: Region] {\n\
+             if n == 0u32 { return work.len(); }\n\
+             work.push(n);\n\
+             append_countdown[r: Region](inout work, n -% 1u32)\n\
+         }\n\
+         pub fn region_sequence_recursive() -> u64 {\n\
+             region r(cap = 32) {\n\
+                 let mut a = r.seq[u32]();\n\
+                 let count = append_countdown[r: Region](inout a, 8u32);\n\
+                 r.used() +% count +% (a.try_get(0).unwrap_or(0u32) :> u64)\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_indexed() -> u64 {\n\
+             region r(cap = 90) {\n\
+                 let mut a = r.seq[u8]();\n\
+                 a.push(5u8);\n\
+                 let items = r.slice(1u64, 2u64);\n\
+                 let slots = r.slots(40u64, 3u64);\n\
+                 r.set(items, r.get(slots));\n\
+                 a.push(6u8);\n\
+                 r.used() +% r.get(r.at(items, 0u64)) +% (a.try_get(0).unwrap_or(0u8) :> u64)\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_marks() -> u64 {\n\
+             region r(cap = 16) {\n\
+                 let m = r.checkpoint();\n\
+                 let _ = r.box(99u64);\n\
+                 r.rewind(sink m);\n\
+                 let mut a = r.seq[u32]();\n\
+                 a.push(42u32);\n\
+                 let _ = a;\n\
+                 let k = r.checkpoint();\n\
+                 let _ = r.box(99u64);\n\
+                 r.commit(sink k);\n\
+                 r.used()\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_default() -> u64 {\n\
+             region r {\n\
+                 let mut a = r.seq[u8]();\n\
+                 a.reserve_exact(8192);\n\
+                 let x = r.box(10u64);\n\
+                 a.push(22u8);\n\
+                 r.used() +% *x\n\
+             }\n\
+         }\n\
+         pub fn region_sequence_large() -> u64 {\n\
+             region r(cap = 4194304) {\n\
+                 let mut a = r.seq[u8]();\n\
+                 a.reserve_exact(4194304);\n\
+                 a.push(1u8);\n\
+                 r.used()\n\
+             }\n\
+         }\n\
          pub fn region_storage(extra: bool) -> u64 {\n\
              region r(128) {\n\
                  let a = r.box(());\n\
@@ -1300,6 +1456,20 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         "wide_signed",
         "captured_calls",
         "typed_scope_shadow",
+        "region_sequence_f32",
+        "region_sequence_f64",
+        "region_sequence_growth",
+        "region_sequence_wide_relocation",
+        "region_sequence_rollback",
+        "region_sequence_mixed",
+        "region_sequence_product",
+        "region_sequence_record_limit",
+        "region_sequence_early",
+        "region_sequence_recursive",
+        "region_sequence_indexed",
+        "region_sequence_marks",
+        "region_sequence_default",
+        "region_sequence_large",
         "region_storage",
         "region_timeline_reuse",
         "ambient_region_calls",
@@ -1797,6 +1967,20 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
          extern int64_t product_payload(int16_t);\n\
          extern int64_t bound_product_payload(int16_t);\n\
          extern uint64_t wide_flow(uint64_t, uint64_t);\n\
+         extern float region_sequence_f32(float, float);\n\
+         extern double region_sequence_f64(double, double);\n\
+         extern uint64_t region_sequence_growth(void);\n\
+         extern uint64_t region_sequence_wide_relocation(void);\n\
+         extern uint64_t region_sequence_rollback(void);\n\
+         extern uint64_t region_sequence_mixed(void);\n\
+         extern uint64_t region_sequence_product(void);\n\
+         extern uint64_t region_sequence_record_limit(void);\n\
+         extern uint64_t region_sequence_early(void);\n\
+         extern uint64_t region_sequence_recursive(void);\n\
+         extern uint64_t region_sequence_indexed(void);\n\
+         extern uint64_t region_sequence_marks(void);\n\
+         extern uint64_t region_sequence_default(void);\n\
+         extern uint64_t region_sequence_large(void);\n\
          extern uint64_t region_storage(bool);\n\
          extern uint64_t region_timeline_reuse(void);\n\
          extern uint64_t ambient_region_calls(void);\n\
@@ -2036,6 +2220,30 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
              if (enclosing_abandon(7) != 7 || enclosing_abandon(-11) != -11) return 65;\n\
              if (shared_handler_locals(1, 1) != 40403 || shared_handler_locals(-6, 9) != 40497) return 65;\n\
              if (widened_native(10) != 914 || widened_native(-10) != -1106) return 65;\n\
+             const uint32_t f32_samples[] = { 0, 0x80000000, 0x7fc00001, 0x7f800000, 1, 0x40490fdb };\n\
+             const uint64_t f64_samples[] = { 0, 0x8000000000000000, 0x7ff8000000000001, 0x7ff0000000000000, 1, 0x400921fb54442d18 };\n\
+             for (unsigned i = 0; i < sizeof(f32_samples) / sizeof(f32_samples[0]); ++i) {\n\
+                 union { float value; uint32_t bits; } x = { .bits = f32_samples[i] };\n\
+                 x.value = region_sequence_f32(1.0f, x.value);\n\
+                 if (x.bits != f32_samples[i]) return 65;\n\
+             }\n\
+             for (unsigned i = 0; i < sizeof(f64_samples) / sizeof(f64_samples[0]); ++i) {\n\
+                 union { double value; uint64_t bits; } x = { .bits = f64_samples[i] };\n\
+                 x.value = region_sequence_f64(1.0, x.value);\n\
+                 if (x.bits != f64_samples[i]) return 65;\n\
+             }\n\
+             if (region_sequence_growth() != 32) return 65;\n\
+             if (region_sequence_wide_relocation() != 64) return 65;\n\
+             if (region_sequence_rollback() != 7) return 65;\n\
+             if (region_sequence_mixed() != 31) return 65;\n\
+             if (region_sequence_product() != 96) return 65;\n\
+             if (region_sequence_record_limit() != 1048576) return 65;\n\
+             if (region_sequence_early() != 4) return 65;\n\
+             if (region_sequence_recursive() != 48) return 102;\n\
+             if (region_sequence_indexed() != 135) return 101;\n\
+             if (region_sequence_marks() != 16) return 65;\n\
+             if (region_sequence_default() != 8210) return 65;\n\
+             if (region_sequence_large() != 4194304) return 65;\n\
              if (region_storage(false) != 32 || region_storage(true) != 48) return 65;\n\
              if (region_timeline_reuse() != 39) return 65;\n\
              if (ambient_region_calls() != 95) return 65;\n\
@@ -2342,8 +2550,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     .unwrap();
     assert_ne!(compile("main"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("E0796"));
-    {
-        let fixture = "fault_bound.ves";
+    for fixture in ["fault_bound.ves", "fault_sequence.ves"] {
         let expected = "vesper: native region fault: region bound exhausted\n";
         std::fs::copy(
             repo().join("tests/fixtures/regions").join(fixture),

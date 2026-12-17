@@ -37,9 +37,7 @@ use self::branches::{
     propagate_branch_conditions, sink_compares, thread_branches, thread_constant_param_jumps,
     thread_decided_branches
 };
-use @vesper/check-data::util::{
-    stage2_heap_mark, stage2_heap_reset, stage2_heap_room, stage2_heap_swap
-};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_room};
 use @vesper/clif::{Func, inc, n32, read_func, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     CC_EQ, CC_NE, F_STACK_SLOT, NONE, OP_BAND, OP_BITCAST, OP_BOR, OP_BRIF, OP_BXOR, OP_F32CONST,
@@ -141,7 +139,7 @@ pub fn type_bits(ty: u64) -> u64 {
 
 // `x & ((1i64 << bits) - 1)`, the shift wrapping as Rust's release build's.
 pub fn low_bits(x: u64, bits: u64) -> u64 {
-    x & wrapping_sub(wrapping_shl_u64(1, wrapping_u32(bits & SHIFT_MASK)), 1)
+    x & (wrapping_shl_u64(1, wrapping_u32(bits & SHIFT_MASK)) -% 1)
 }
 
 // An optional constant: `some` false is `None`.
@@ -155,7 +153,7 @@ pub fn none() -> Konst {
 }
 
 pub fn some(v: u64) -> Konst {
-    Konst { some: true, v: v }
+    Konst { some: true, v }
 }
 
 // `constant` (`constant_with` with nothing known).
@@ -181,7 +179,7 @@ fn constant(in f: Func, v0: u32, depth: u64) -> Konst {
             }
         );
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     if op == OP_UEXTEND || op == OP_IREDUCE {
         let a = constant(in f, f.arg(i, 0), next);
         if !a.some {
@@ -437,7 +435,7 @@ fn pred_counts(in f: Func) -> ChunkSeq[u32] {
         for d in 0..f.ndests(i) {
             let b = w(f.dest_block(i, d));
             let n = u32_at(in preds, b);
-            let ok = preds.try_set(b, wrapping_add(n, 1));
+            let ok = preds.try_set(b, n +% 1);
         }
     }
     preds
@@ -496,7 +494,7 @@ fn merge_blocks(inout f: Func) {
                 if j == 0 {
                     break;
                 }
-                j = wrapping_sub(j, 1);
+                j = j -% 1;
                 let p = u32_at(in params, j);
                 f.remove_param(p);
                 f.alias(p, u32_at(in args, j));
@@ -543,13 +541,13 @@ pub fn edges_of(in f: Func) -> Edges {
         }
     }
     for b in 0..nb {
-        let sum = wrapping_add(at.try_get(b).unwrap_or(0), at.try_get(inc(b)).unwrap_or(0));
+        let sum = at.try_get(b).unwrap_or(0) +% at.try_get(inc(b)).unwrap_or(0);
         let ok = at.try_set(inc(b), sum);
     }
     let total = at.try_get(nb).unwrap_or(0);
     let mut fill = ChunkSeq::new[u64]();
     fill.extend(in at.as_slice());
-    let mut e = Edges { at: at, inst: ChunkSeq::new[u32](), dest: ChunkSeq::new[u64]() };
+    let mut e = Edges { at, inst: ChunkSeq::new[u32](), dest: ChunkSeq::new[u64]() };
     e.inst.resize(total, NONE);
     e.dest.resize(total, 0);
     for k in 0..all.len() {
@@ -590,7 +588,7 @@ fn remove_constant_params(inout f: Func) {
                 if i == 0 {
                     break;
                 }
-                i = wrapping_sub(i, 1);
+                i = i -% 1;
                 let p = u32_at(in params, i);
                 let p_ty = f.value_type(p);
                 let mut only_val = NONE;
@@ -678,7 +676,7 @@ fn remove_constant_params(inout f: Func) {
 // The key of the argument an edge passes for parameter `i`: odd for a
 // candidate parameter's class, even for any other value, 0 for none (a
 // try_call result or exception argument, or no argument at all).
-fn congruent_key(in f: Func, in class: ChunkSeq[u64], inst: u32, k: u64, i: u64) -> u64 {
+fn congruent_key(in f: Func, in class: Slice[u64], inst: u32, k: u64, i: u64) -> u64 {
     let a = if i < f.dest_nargs(inst, k) {
         f.dest_arg(inst, k, i)
     } else {
@@ -690,17 +688,17 @@ fn congruent_key(in f: Func, in class: ChunkSeq[u64], inst: u32, k: u64, i: u64)
     let v = w(f.resolve(a));
     let c = class.try_get(v).unwrap_or(0);
     if c != 0 {
-        inc(wrapping_add(c, c))
+        inc(c +% c)
     } else {
-        wrapping_add(wrapping_add(v, v), KEY_VALUE_BIAS)
+        (v +% v) +% KEY_VALUE_BIAS
     }
 }
 
 // Whether the `n` keys of member `a` and member `b` match in `sigs`.
-fn same_signature(in sigs: ChunkSeq[u64], n: u64, a: u64, b: u64) -> bool {
+fn same_signature(in sigs: Slice[u64], n: u64, a: u64, b: u64) -> bool {
     for x in 0..n {
-        let ka = sigs.try_get(wrapping_add(wrapping_mul(a, n), x)).unwrap_or(0);
-        let kb = sigs.try_get(wrapping_add(wrapping_mul(b, n), x)).unwrap_or(0);
+        let ka = sigs.try_get((a *% n) +% x).unwrap_or(0);
+        let kb = sigs.try_get((b *% n) +% x).unwrap_or(0);
         if ka != kb {
             return false;
         }
@@ -755,7 +753,7 @@ fn merge_congruent_params(inout f: Func) {
             let block = u32_at(in blocks, q);
             let lo = e.at.try_get(w(block)).unwrap_or(0);
             let hi = e.at.try_get(inc(w(block))).unwrap_or(0);
-            let n = wrapping_sub(hi, lo);
+            let n = hi -% lo;
             let params = params_of(in f, block);
             for i in 0..params.len() {
                 let c = class.try_get(w(u32_at(in params, i))).unwrap_or(0);
@@ -781,7 +779,7 @@ fn merge_congruent_params(inout f: Func) {
                     for x in lo..hi {
                         let inst = u32_at(in e.inst, x);
                         let k = e.dest.try_get(x).unwrap_or(0);
-                        let key = congruent_key(in f, in class, inst, k, idx);
+                        let key = congruent_key(in f, in class.as_slice(), inst, k, idx);
                         if key == 0 {
                             has_none = 1;
                         }
@@ -797,7 +795,7 @@ fn merge_congruent_params(inout f: Func) {
                         for r in 0..reps.len() {
                             let rm = reps.try_get(r).unwrap_or(0);
                             if unique.try_get(rm).unwrap_or(0) == 0
-                                && same_signature(in sigs, n, m, rm)
+                                && same_signature(in sigs.as_slice(), n, m, rm)
                             {
                                 found = r;
                                 break;
@@ -851,7 +849,7 @@ fn merge_congruent_params(inout f: Func) {
             if m == 0 {
                 break;
             }
-            m = wrapping_sub(m, 1);
+            m = m -% 1;
             let i = merge_at.try_get(m).unwrap_or(0);
             let p = u32_at(in params, i);
             for x in lo..hi {
@@ -1058,128 +1056,62 @@ const CLEANUP_REACHABILITY_OFFSET: u64 = 2;
 
 fn is_cleanup_round(in steps: Slice[u64], start: u64) -> bool {
     steps.try_get(start).unwrap_or(NOT_PORTED) == STEP_MERGE_BLOCKS
-        && steps.try_get(wrapping_add(start, CLEANUP_FOLD_OFFSET)).unwrap_or(NOT_PORTED)
+        && steps.try_get(start +% CLEANUP_FOLD_OFFSET).unwrap_or(NOT_PORTED)
             == STEP_FOLD_CONSTANT_BRANCHES
-        && steps.try_get(wrapping_add(start, CLEANUP_REACHABILITY_OFFSET)).unwrap_or(NOT_PORTED)
+        && steps.try_get(start +% CLEANUP_REACHABILITY_OFFSET).unwrap_or(NOT_PORTED)
             == STEP_REMOVE_UNREACHABLE
 }
 
-// Each edit leaves dead rows and table buffers on Stage 2's bump heap, which
-// grows without bound over a long step list on one large function (the
-// hybrid_wasm_backend object step, #5054). Between steps the function is
-// copied into one of two holes reserved below the work area, and the heap is
-// reset to the work area's start: the copy is complete before anything is
-// freed, and the two holes alternate so a copy never overwrites the rows it
-// reads. A hole is this many bytes per byte of input words, at least the
-// minimum and at most the maximum.
-const COMPACT_HOLE_PER_INPUT_BYTE: u64 = 4;
-const COMPACT_HOLE_MIN_BYTES: u64 = 1048576;
-const COMPACT_HOLE_MAX_BYTES: u64 = 805306368;
-// Heap growth since the last copy that makes the next one worth its time.
+// Passes leave obsolete rows and buffers on the Stage 2 bump heap. Bound
+// their lifetime without reserving two input-sized arenas for every function.
 const COMPACT_GARBAGE_BYTES: u64 = 134217728;
-// At most a quarter (one part in this many) of the heap's room after the
-// holes may build up as garbage before a copy: a worker of a threaded build
-// has a 256 MiB slab, which 128 MiB of garbage, the holes and a large
-// function outgrow (#7626). A compiler's main heap has far more room.
 const COMPACT_ROOM_PARTS: u64 = 4;
-// Room kept at a hole's end past a measured copy.
 const COMPACT_SLACK_BYTES: u64 = 4096;
 
-struct Compactor {
-    // the first byte of the work area, above both holes (0: no heap marks)
-    work: u64,
-    hole_a: u64,
-    hole_b: u64,
-    // the hole the next copy goes to
-    to_b: bool,
-    enabled: bool,
-    // the heap growth since the last copy that starts the next one
-    garbage: u64,
-}
-
-fn compactor_new(in words: Slice[u8]) -> Compactor {
-    let off = Compactor {
-        work: 0,
-        hole_a: 0,
-        hole_b: 0,
-        to_b: false,
-        enabled: false,
-        garbage: COMPACT_GARBAGE_BYTES
-    };
-    if stage2_heap_mark() == 0 {
-        return off;
-    }
-    let mut hole = wrapping_add(
-        wrapping_mul(words.len(), COMPACT_HOLE_PER_INPUT_BYTE),
-        COMPACT_HOLE_MIN_BYTES
-    );
-    if hole > COMPACT_HOLE_MAX_BYTES {
-        hole = COMPACT_HOLE_MAX_BYTES;
-    }
-    let hole_a = stage2_heap_mark();
-    let mut a = ChunkSeq::new[u8]();
-    a.reserve(hole);
-    let hole_b = stage2_heap_mark();
-    let mut b = ChunkSeq::new[u8]();
-    b.reserve(hole);
-    let work = stage2_heap_mark();
+// A worker's slab can be much smaller than the compiler's main heap.
+fn compact_interval() -> u64 {
     let room = stage2_heap_room() / COMPACT_ROOM_PARTS;
-    let garbage = if room != 0 && room < COMPACT_GARBAGE_BYTES {
+    if room != 0 && room < COMPACT_GARBAGE_BYTES {
         room
     } else {
         COMPACT_GARBAGE_BYTES
-    };
-    Compactor {
-        work: work,
-        hole_a: hole_a,
-        hole_b: hole_b,
-        to_b: false,
-        enabled: true,
-        garbage: garbage
     }
 }
 
-// `f` copied into the next hole when enough garbage has built up since the
-// work area began and the copy fits the hole. Only `f` is live above the
-// work area's start when this is called.
-fn compact_func(inout f: Func, inout c: Compactor) {
-    if !c.enabled {
-        return;
+// Only f is live above base. First copy it above the working set. A second
+// identical deep copy can reclaim the working set if it fits below the first
+// copy. Otherwise keep f untouched and retry after the next interval.
+// The returned cursor excludes retained rows from the next garbage count.
+fn compact_func(inout f: Func, base: u64, last: u64, interval: u64) -> u64 {
+    if base == 0 {
+        return last;
     }
     let top = stage2_heap_mark();
-    if top < c.work || wrapping_sub(top, c.work) < c.garbage {
-        return;
+    if top < last || top -% last < interval {
+        return last;
     }
-    // Measured at the top first, so that a copy that would not fit the hole
-    // never writes past it.
-    let measured = f.compacted();
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    stage2_heap_reset(top);
-    let (from, room) = if c.to_b {
-        (c.hole_b, wrapping_sub(c.work, c.hole_b))
-    } else {
-        (c.hole_a, wrapping_sub(c.hole_b, c.hole_a))
-    };
-    if wrapping_add(need, COMPACT_SLACK_BYTES) > room {
-        c.enabled = false;
-        return;
+    let high = f.compacted();
+    let need = stage2_heap_mark() -% top;
+    let available = top -% base;
+    if need > available || available -% need < COMPACT_SLACK_BYTES {
+        stage2_heap_reset(top);
+        return top;
     }
-    let s_top = stage2_heap_swap(from);
-    let copied = f.compacted();
-    let _ = stage2_heap_swap(s_top);
-    stage2_heap_reset(c.work);
-    f = copied;
-    c.to_b = !c.to_b;
+    stage2_heap_reset(base);
+    f = high.compacted();
+    stage2_heap_mark()
 }
 
 // `steps` (all ported) in order on the function `words` encodes: the edit
 // script.
 pub fn run_steps(in words: Slice[u8], in steps: Slice[u64]) -> ChunkSeq[u64] {
-    let mut c = compactor_new(in words);
+    let interval = compact_interval();
+    let base = stage2_heap_mark();
+    let mut last = base;
     let mut f = read_func(in words);
     let mut k: u64 = 0;
     while k < steps.len() {
-        compact_func(inout f, inout c);
+        last = compact_func(inout f, base, last, interval);
         if !is_cleanup_round(in steps, k) {
             run_step(inout f, steps.try_get(k).unwrap_or(STEP_REMOVE_UNREACHABLE));
             k = inc(k);
@@ -1187,16 +1119,16 @@ pub fn run_steps(in words: Slice[u8], in steps: Slice[u64]) -> ChunkSeq[u64] {
         }
         let before = f.edit_word_count();
         merge_blocks(inout f);
-        compact_func(inout f, inout c);
+        last = compact_func(inout f, base, last, interval);
         fold_constant_branches(inout f);
-        compact_func(inout f, inout c);
+        last = compact_func(inout f, base, last, interval);
         remove_unreachable(inout f);
-        k = wrapping_add(k, CLEANUP_ROUND_STEPS);
+        k = k +% CLEANUP_ROUND_STEPS;
         // These three passes record every edit. A round with no edits
         // leaves the same input for the following identical rounds.
         if f.edit_word_count() == before {
             while is_cleanup_round(in steps, k) {
-                k = wrapping_add(k, CLEANUP_ROUND_STEPS);
+                k = k +% CLEANUP_ROUND_STEPS;
             }
         }
     }
@@ -1212,7 +1144,7 @@ pub fn clif_opt_run_words(in input: Str) -> ChunkSeq[u64] {
     let n = bytes.try_read_u64_le(0).unwrap_or(0);
     let mut steps = ChunkSeq::new[u64]();
     for k in 0..n {
-        let at = wrapping_mul(inc(k), STEP_BYTES);
+        let at = inc(k) *% STEP_BYTES;
         let step = bytes.try_read_u64_le(at).unwrap_or(NOT_PORTED);
         if !is_ported(step) {
             r#out.push(NOT_PORTED);
@@ -1220,7 +1152,7 @@ pub fn clif_opt_run_words(in input: Str) -> ChunkSeq[u64] {
         }
         steps.push(step);
     }
-    let start = wrapping_mul(inc(n), STEP_BYTES);
+    let start = inc(n) *% STEP_BYTES;
     let end = bytes.len();
     if start > end {
         r#out.push(NOT_PORTED);

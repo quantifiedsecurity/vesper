@@ -4,6 +4,7 @@
 // (an open row), core typing writes a `U effect` row after the function's
 // `F` row, so a consumer of its diagnostics knows they may be incomplete.
 
+use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{TyKind, Vars, substitute};
 use self::exprs::{
@@ -59,7 +60,7 @@ const SPAN_SHIFT: u64 = 1;
 const SPAN_START: u64 = 0;
 const SPAN_END: u64 = 1;
 
-fn put_row(inout ck: Ck, name: u32) {
+fn put_row(inout ck.{r#out, ctx.names}: Ck, name: u32) {
     ck.r#out.extend(in ROW_UNHANDLED.as_bytes());
     ck.ctx.names.write(name, inout ck.r#out);
     ck.r#out.push(NEWLINE);
@@ -100,7 +101,7 @@ fn same_name_count(in ck: Ck, name: u32) -> u64 {
     let mut count: u64 = 0;
     for i in 0..w(sig.inst_count) {
         if ck.inst(add(w(sig.inst_start), i)).name == name {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     count
@@ -140,7 +141,7 @@ pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
         || !(plain
             || labeled_region(in ck, request)
             || is_latent_request(in ck, request.label)
-            || is_handler_request(inout ck, request.label))
+            || is_handler_request(in ck, request.label))
     {
         put_row(inout ck, request.name);
         return;
@@ -148,15 +149,7 @@ pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
     if plain {
         fail(inout ck, UNHANDLED_PLAIN, w(request.name), 0, 0, start, end);
     } else {
-        fail(
-            inout ck,
-            UNHANDLED_LATENT,
-            w(request.name),
-            w(wrapping_sub(request.label, 1)),
-            0,
-            start,
-            end
-        );
+        fail(inout ck, UNHANDLED_LATENT, w(request.name), w(request.label -% 1), 0, start, end);
     }
 }
 
@@ -164,7 +157,7 @@ pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
 // whose capabilities the call does not instantiate: the argument rules of
 // `apply_args` that core typing follows only to decide the program may be
 // invalid.
-pub fn unported_argument(inout ck: Ck) {
+pub fn unported_argument(inout ck.{r#out}: Ck) {
     ck.r#out.extend(in ROW_UNHANDLED.as_bytes());
     ck.r#out.extend(in ARGUMENT_REQUIREMENT.as_bytes());
     ck.r#out.push(NEWLINE);
@@ -180,13 +173,13 @@ pub fn resolved(inout ck: Ck, request: Inst, found: u64) {
 
 // A request inside a closure whose declared row neither has nor infers
 // it (E0401).
-pub fn undeclared(inout ck: Ck, request: Inst) {
+pub fn undeclared(inout ck.{ctx.names, r#out}: Ck, request: Inst) {
     put_row(inout ck, request.name);
 }
 
 // A closure with a declared row whose body observed effects from outside
 // it: Rust's E0401 when its row does not include them.
-pub fn closure_observed(inout ck: Ck, obs_start: u64) {
+pub fn closure_observed(inout ck.{ctx.names, r#out, observed}: Ck, obs_start: u64) {
     for i in obs_start..ck.observed.len() {
         match ck.observed.try_get(i) {
             Option::Some(o) => put_row(inout ck, o.name),
@@ -197,7 +190,7 @@ pub fn closure_observed(inout ck: Ck, obs_start: u64) {
 
 // A call of a function with an open row: its instances and tail are not
 // followed (E0401, E0406).
-pub fn open_row(inout ck: Ck, sig: FnSig) {
+pub fn open_row(inout ck.{ctx.names, r#out}: Ck, sig: FnSig) {
     put_row(inout ck, sig.name);
 }
 
@@ -272,7 +265,7 @@ pub fn callee_rows_unported(
                 arg_start: start,
                 arg_count: written.arg_count
             };
-            let outcome = row_outcome(inout ck, request);
+            let outcome = row_outcome(in ck, request);
             // The order of a row variable's instances among the callee's
             // own is not followed: those rows stay a `U` row.
             if outcome != ROW_PROVIDED && sig.row_tail != 0 {
@@ -301,7 +294,7 @@ pub fn callee_rows_unported(
 // capability it does not follow: the `U` row. An instance labeled with a
 // capability of the checked function is provided by its declaration.
 fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
-    let bound = vars.get(wrapping_sub(sig.row_tail, 1));
+    let bound = vars.get(sig.row_tail -% 1);
     // A row variable the call binds to nothing is the checked function's own
     // when it spells the same name: `apply` observes it as the function's
     // tail, and reports E0406 (declined here) for any other name.
@@ -340,13 +333,13 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
         for j in 0..w(eff.n) {
             ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
         }
-        let request = Inst { name: eff.name, label: label, arg_start: start, arg_count: eff.n };
+        let request = Inst { name: eff.name, label, arg_start: start, arg_count: eff.n };
         // An instance labeled with a capability requests that capability:
         // the checked function's row provides it only by declaring it.
         let provided = if label != 0 {
             own_capability(inout ck, request)
         } else {
-            accepted(inout ck, request)
+            accepted(in ck, request)
         };
         if provided {
             continue;
@@ -362,7 +355,7 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
         // An unlabeled request (or one with a latent label, which Rust
         // prints whole): E0400 when a capability of the effect has other
         // arguments, E0401 when the row has none.
-        let outcome = row_outcome(inout ck, request);
+        let outcome = row_outcome(in ck, request);
         if outcome == ROW_MISMATCH {
             mismatch(inout ck, request, call);
         } else {
@@ -405,15 +398,7 @@ pub fn declared_effect_rows(inout ck: Ck, sig: FnSig, start: u64, end: u64) {
 // Rust's E0406 at the call `start..end`: the row variable `tail` (its name
 // + 1) is bound by nothing and is not the checked function's own tail.
 pub fn cannot_infer_row(inout ck: Ck, tail: u32, start: u64, end: u64) {
-    fail(
-        inout ck,
-        "E0406 cannot infer effect row '$n'",
-        w(wrapping_sub(tail, 1)),
-        0,
-        0,
-        start,
-        end
-    );
+    fail(inout ck, "E0406 cannot infer effect row '$n'", w(tail -% 1), 0, 0, start, end);
 }
 
 // Whether the capability `request` is labeled with is one of the checked
@@ -463,8 +448,8 @@ fn own_capability(inout ck: Ck, request: Inst) -> bool {
 // those arguments; accepted unless the capability's arguments are not
 // compatible with the request's (E0400), or no capability has the effect
 // (E0401).
-fn accepted(inout ck: Ck, request: Inst) -> bool {
-    row_outcome(inout ck, request) == ROW_PROVIDED
+fn accepted(in ck: Ck, request: Inst) -> bool {
+    row_outcome(in ck, request) == ROW_PROVIDED
 }
 
 // Rust's E0400 at the call `call`: the capability resolving `request` has
@@ -490,7 +475,7 @@ fn missing(inout ck: Ck, request: Inst, call: Ex) {
     fail(inout ck, UNHANDLED_PLAIN, w(request.name), 0, 0, call.start, call.end);
 }
 
-fn row_outcome(inout ck: Ck, request: Inst) -> u8 {
+fn row_outcome(in ck: Ck, request: Inst) -> u8 {
     let sig = ck.fsig(ck.current);
     let mut closed = true;
     for j in 0..w(request.arg_count) {
@@ -529,7 +514,7 @@ fn row_outcome(inout ck: Ck, request: Inst) -> u8 {
 }
 
 // Whether the function's row declares `Fail[error]`.
-pub fn declares_fail(inout ck: Ck, in error: Str) -> bool {
+pub fn declares_fail(in ck: Ck, in error: Str) -> bool {
     // Lookups, not interns: a name the world does not hold is declared by
     // no row, and adding one would shift every later name's id in the
     // context the lowering reads.
@@ -599,7 +584,7 @@ fn op_first(a: FailingOp, b: FailingOp) -> bool {
 // Whether the function declares `Fail` of a closed error other than `error`:
 // a request for `Fail[error]` resolves to that capability and Rust reports
 // E0400 (its arguments do not match), not E0401.
-fn fail_mismatch(inout ck: Ck, in error: Str) -> bool {
+fn fail_mismatch(in ck: Ck, in error: Str) -> bool {
     let fail_sym = ck.ctx.names.lookup(in FAIL_NAME.as_bytes());
     if fail_sym == NO_NAME {
         return false;
@@ -624,27 +609,22 @@ fn fail_mismatch(inout ck: Ck, in error: Str) -> bool {
 
 // The unhandled failing operations among `rows` (start and end pairs of the
 // kind `overflow`), unless the function declares `Fail` of that error.
-fn collect_ops(
-    inout ck: Ck,
-    in rows: ChunkSeq[u64],
-    overflow: bool,
-    inout ops: ChunkSeq[FailingOp]
-) {
+fn collect_ops(in ck: Ck, in rows: ChunkSeq[u64], overflow: bool, inout ops: ChunkSeq[FailingOp]) {
     let error = if overflow {
         ARITH_OVERFLOW
     } else {
         RUNTIME_ERROR
     };
-    if rows.len() == 0 || declares_fail(inout ck, error) {
+    if rows.is_empty() || declares_fail(in ck, error) {
         return;
     }
-    let mismatch = fail_mismatch(inout ck, error);
+    let mismatch = fail_mismatch(in ck, error);
     for i in 0..rows.len() >> SPAN_SHIFT {
-        let record = wrapping_mul(i, SPAN_WIDTH);
+        let record = i *% SPAN_WIDTH;
         let start = u64_at(in rows, add(record, SPAN_START));
         let end = u64_at(in rows, add(record, SPAN_END));
         if !followed(in ck, start, end) {
-            ops.push(FailingOp { start: start, end: end, overflow: overflow, mismatch: mismatch });
+            ops.push(FailingOp { start, end, overflow, mismatch });
         }
     }
 }
@@ -655,10 +635,24 @@ fn collect_ops(
 // and handler. Rust reports each one where it types the operation
 // (`failure_here`), so a function with other errors is checked again to
 // order the rows.
-pub fn failure_pending(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool {
-    let mut ops: ChunkSeq[FailingOp] = ChunkSeq::new[FailingOp]();
-    collect_ops(inout ck, in rows, !partial, inout ops);
-    ops.len() != 0
+pub fn failure_pending(in ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool {
+    let error = if partial {
+        RUNTIME_ERROR
+    } else {
+        ARITH_OVERFLOW
+    };
+    if rows.is_empty() || declares_fail(in ck, error) {
+        return false;
+    }
+    for i in 0..rows.len() >> SPAN_SHIFT {
+        let record = i *% SPAN_WIDTH;
+        let start = u64_at(in rows, add(record, SPAN_START));
+        let end = u64_at(in rows, add(record, SPAN_END));
+        if !followed(in ck, start, end) {
+            return true;
+        }
+    }
+    false
 }
 
 // `primitive_failure` and `overflow_failure` at the top of a function: Rust's
@@ -672,10 +666,10 @@ pub fn failure_here(inout ck: Ck, ex: Ex) {
             ARITH_OVERFLOW
         };
         if op_fails(inout ck.facts, ex.start, ex.end, partial)
-            && !declares_fail(inout ck, error)
+            && !declares_fail(in ck, error)
             && !followed(in ck, ex.start, ex.end)
         {
-            let message = if fail_mismatch(inout ck, error) {
+            let message = if fail_mismatch(in ck, error) {
                 MISMATCH_FAIL
             } else {
                 UNHANDLED_FAIL
@@ -696,24 +690,24 @@ pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkS
         return;
     }
     let mut ops: ChunkSeq[FailingOp] = ChunkSeq::new[FailingOp]();
-    collect_ops(inout ck, in partial, false, inout ops);
-    collect_ops(inout ck, in overflow, true, inout ops);
-    if ops.len() == 0 {
+    collect_ops(in ck, in partial, false, inout ops);
+    collect_ops(in ck, in overflow, true, inout ops);
+    if ops.is_empty() {
         return;
     }
     // Each operation's rank is how many come before it (a function has few
     // failing operations, so the quadratic count is fine; equal operations
     // keep their order).
     let fail_name = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
-    let mut ranks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ranks: ChunkSeq[u64] = take_vector[u64](inout ck.work.words);
     for i in 0..ops.len() {
         let mut rank: u64 = 0;
         for j in 0..ops.len() {
             if i == j {
                 continue;
             }
-            if op_before(in ops, j, i) {
-                rank = wrapping_add(rank, 1);
+            if op_before(in ops.as_slice(), j, i) {
+                rank = rank +% 1;
             }
         }
         ranks.push(rank);
@@ -736,11 +730,12 @@ pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkS
             }
         }
     }
+    return_vector[u64](inout ck.work.words, sink ranks);
 }
 
 // Whether the operation `j` is reported before the operation `i`; equal
 // operations by index.
-fn op_before(in ops: ChunkSeq[FailingOp], j: u64, i: u64) -> bool {
+fn op_before(in ops: Slice[FailingOp], j: u64, i: u64) -> bool {
     let a = match ops.try_get(j) {
         Option::Some(o) => o,
         Option::None => return false,

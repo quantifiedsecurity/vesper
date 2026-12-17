@@ -9,7 +9,7 @@ pub copy struct Sp {
 }
 
 pub fn sp(a: u64, b: u64) -> Sp {
-    Sp { a: a, b: b }
+    Sp { a, b }
 }
 
 pub fn sp_len(s: Sp) -> u64 {
@@ -265,12 +265,13 @@ pub fn digits_value(in s: Slice[u8], radix: u64, inout value: u64) -> bool {
 
 // Words of 128-bit values are four 32-bit limbs, least significant first.
 const LIMB: u64 = 4294967296;
-const LIMBS: u64 = 4;
-// The limbs of the low and high 64-bit words.
-const LIMB_LO_LOW: u64 = 0;
-const LIMB_LO_HIGH: u64 = 1;
-const LIMB_HI_LOW: u64 = 2;
-const LIMB_HI_HIGH: u64 = 3;
+
+// Multiply one two-limb word and propagate its carry to the next word.
+fn mul_add(word: u64, radix: u64, carry: u64) -> (u64, u64) {
+    let low = rem_nz(word, LIMB) *% radix +% carry;
+    let high = div_nz(word, LIMB) *% radix +% div_nz(low, LIMB);
+    (high *% LIMB +% rem_nz(low, LIMB), div_nz(high, LIMB))
+}
 
 fn digit_of(c: u8) -> u64 {
     if is_digit(c) {
@@ -287,34 +288,36 @@ fn digit_of(c: u8) -> u64 {
 
 const U64_NOT_A_DIGIT: u64 = 18446744073709551615;
 
-// `u128::from_str_radix` on digits only (no sign): the value as `hi` and `lo`
-// words, false on junk or overflow.
+// Parse a Rust integer magnitude, ignoring its underscore separators.
 pub fn digits_value128(in s: Slice[u8], radix: u64, inout hi: u64, inout lo: u64) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let mut limbs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    limbs.resize(LIMBS, 0);
-    for i in 0..s.len() {
-        let d = digit_of(byte_at(in s, i));
+    let mut low: u64 = 0;
+    let mut high: u64 = 0;
+    let mut saw_digit = false;
+    for byte in s {
+        if byte == BYTE_UNDERSCORE {
+            continue;
+        }
+        saw_digit = true;
+        let d = digit_of(byte);
+
         if d >= radix {
             return false;
         }
-        let mut carry = d;
-        for k in 0..LIMBS {
-            let cur = ((limbs.try_get(k).unwrap_or(0) *% radix) +% carry);
-            let q = div_nz(cur, LIMB);
-            limbs.try_set(k, (cur -% (q *% LIMB)));
-            carry = q;
-        }
+        let (next_low, mid) = mul_add(low, radix, d);
+        let (next_high, carry) = mul_add(high, radix, mid);
+        low = next_low;
+        high = next_high;
+
         if carry != 0 {
             return false;
         }
     }
-    lo = ((limbs.try_get(LIMB_LO_HIGH).unwrap_or(0) *% LIMB)
-        +% limbs.try_get(LIMB_LO_LOW).unwrap_or(0));
-    hi = ((limbs.try_get(LIMB_HI_HIGH).unwrap_or(0) *% LIMB)
-        +% limbs.try_get(LIMB_HI_LOW).unwrap_or(0));
+    if !saw_digit {
+        return false;
+    }
+    lo = low;
+    hi = high;
+
     true
 }
 
@@ -324,37 +327,16 @@ pub fn put_signed128(inout o: ChunkSeq[u8], negative: bool, hi: u64, lo: u64) {
         put_signed(inout o, negative, lo);
         return;
     }
-    let mut limbs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    limbs.push((lo -% (div_nz(lo, LIMB) *% LIMB)));
-    limbs.push(div_nz(lo, LIMB));
-    limbs.push((hi -% (div_nz(hi, LIMB) *% LIMB)));
-    limbs.push(div_nz(hi, LIMB));
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut nonzero = true;
-    while nonzero {
-        let mut rem: u64 = 0;
-        nonzero = false;
-        let mut k = LIMBS;
-        while k > 0 {
-            k = (k -% 1);
-            let cur = ((rem *% LIMB) +% limbs.try_get(k).unwrap_or(0));
-            let q = div_nz(cur, DECIMAL_BASE);
-            rem = (cur -% (q *% DECIMAL_BASE));
-            limbs.try_set(k, q);
-            if q != 0 {
-                nonzero = true;
-            }
-        }
-        digits.push(wrapping_u8((widen_u64(BYTE_ZERO) +% rem)));
-    }
     if negative {
         o.push(BYTE_MINUS);
     }
-    let mut j = digits.len();
-    while j > 0 {
-        j = (j -% 1);
-        o.push(digits.try_get(j).unwrap_or(BYTE_ZERO));
-    }
+    // Long division emits the quotient first. The remainder is a single digit.
+    let high = div_nz(hi, DECIMAL_BASE);
+    let middle = rem_nz(hi, DECIMAL_BASE) *% LIMB +% div_nz(lo, LIMB);
+    let lower = rem_nz(middle, DECIMAL_BASE) *% LIMB +% rem_nz(lo, LIMB);
+    let low = div_nz(middle, DECIMAL_BASE) *% LIMB +% div_nz(lower, DECIMAL_BASE);
+    put_signed128(inout o, false, high, low);
+    o.push(wrapping_u8(widen_u64(BYTE_ZERO) +% rem_nz(lower, DECIMAL_BASE)));
 }
 
 // A buffer of `n` zero bytes, for the out parameters of the kernels.

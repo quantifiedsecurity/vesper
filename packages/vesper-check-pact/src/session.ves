@@ -81,6 +81,7 @@ struct Scope {
     pub pos: u8,
     pub status: u8,
     pub err: ChunkSeq[u8],
+    pub stack: ChunkSeq[u32],
 }
 
 fn scope_new(pos: u8) -> Scope {
@@ -93,20 +94,27 @@ fn scope_new(pos: u8) -> Scope {
         infer_names: ChunkSeq::new[u32](),
         infer_used: ChunkSeq::new[bool](),
         next_brand: 0,
-        pos: pos,
+        pos,
         status: FAIL_OK,
         err: ChunkSeq::new[u8](),
+        stack: ChunkSeq::new[u32](),
     }
 }
 
-fn fail_invalid(inout scope: Scope, in msg: Str) {
+fn fail_invalid(inout scope.{err, status}: Scope, in msg: Str) {
     if scope.status == FAIL_OK {
         scope.status = FAIL_INVALID;
         put_str(inout scope.err, in msg);
     }
 }
 
-fn scope_push(inout scope: Scope, name: u32, kind: u8, var: u64, bound: u8) {
+fn scope_push(
+    inout scope.{bounds, kinds, names, vars}: Scope,
+    name: u32,
+    kind: u8,
+    var: u64,
+    bound: u8
+) {
     scope.names.push(name);
     scope.kinds.push(kind);
     scope.vars.push(var);
@@ -122,7 +130,7 @@ fn scope_find(in scope: Scope, name: u32) -> u64 {
     NONE64
 }
 
-fn mark_var_used(inout scope: Scope, var: u64) {
+fn mark_var_used(inout scope.{infer_used}: Scope, var: u64) {
     if vkind(var) == 2 {
         let idx = vidx(var);
         if idx < scope.infer_used.len() {
@@ -150,7 +158,10 @@ fn join_mode_opt(a: u8, b: u8) -> u8 {
     if a > b { a } else { b }
 }
 
-fn alloc_implicit_brand(inout scope: Scope, inout names: Names) -> u64 {
+fn alloc_implicit_brand(
+    inout scope.{infer_kinds, infer_names, infer_used, next_brand}: Scope,
+    inout names: Names
+) -> u64 {
     let infer_idx = scope.infer_kinds.len();
     let brand_index = scope.next_brand;
     scope.next_brand = inc(brand_index);
@@ -169,7 +180,7 @@ fn find_unique_assoc_trait(
     in decls: Decls,
     in tables: Tables,
     assoc: u32,
-    inout scope: Scope
+    inout scope.{err, status}: Scope
 ) -> u64 {
     let mut found = NONE64;
     let mut count: u64 = 0;
@@ -213,7 +224,7 @@ fn kind_name(kind: u64) -> Str {
 }
 
 fn emit_bounds_err(
-    inout scope: Scope,
+    inout scope.{err, status, pos}: Scope,
     in ctx: Ctx,
     in tables: Tables,
     param_name: u32,
@@ -424,6 +435,7 @@ fn lower_ty(
         }
         let ctor_param_start = w(u32_at(in tables.ty_param_start, ctor_id));
         let mut arg_modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ctor_arity);
+        arg_modes.resize(ctor_arity, 0);
         r#out.push(t_ctor());
         r#out.push(ctor_id);
         r#out.push(ctor_arity);
@@ -440,7 +452,7 @@ fn lower_ty(
                     arg_ty,
                     inout r#out
                 );
-                arg_modes.push(UNKNOWN_MODE);
+                let _ = arg_modes.try_set(j, UNKNOWN_MODE);
             } else {
                 let arg_mode = lower_ty(
                     inout ctx,
@@ -451,7 +463,7 @@ fn lower_ty(
                     arg_ty,
                     inout r#out
                 );
-                arg_modes.push(arg_mode);
+                let _ = arg_modes.try_set(j, arg_mode);
             }
             if scope.status != FAIL_OK {
                 return UNKNOWN_MODE;
@@ -606,7 +618,9 @@ fn lower_row(
 
     // Resolve each label's EffectId and verify capability labels & arities before sorting.
     let mut label_eff: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](label_count);
+    label_eff.resize(label_count, 0);
     let mut label_idx: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](label_count);
+    label_idx.resize(label_count, 0);
     for i in 0..label_count {
         let row_effect = ctx.types.effect_at(add(w(row.a), i));
         let eff_id = resolve_effect_id(in tables, tables.local_pkg, row_effect.name);
@@ -621,7 +635,7 @@ fn lower_row(
         let mut evidence_id = eff_id;
         // A capability label `<label>|<source>` selects evidence on its source
         // label (`restore_slot_labels`); its identity only keys instances.
-        let mut label_sym = wrapping_sub(row_effect.label, 1);
+        let mut label_sym = row_effect.label -% 1;
         let mut labelled = row_effect.label != 0;
         if labelled {
             let separator = label_separator(in ctx.names, label_sym);
@@ -639,7 +653,7 @@ fn lower_row(
             }
         }
         if labelled {
-            if label_separator(in ctx.names, wrapping_sub(row_effect.label, 1)) == NONE64
+            if label_separator(in ctx.names, row_effect.label -% 1) == NONE64
                 && ctx.names.size(label_sym) > 0
                 && ctx.names.byte(label_sym, 0) == 36
             {
@@ -668,8 +682,8 @@ fn lower_row(
                 return;
             }
         }
-        label_eff.push(evidence_id);
-        label_idx.push(i);
+        let _ = label_eff.try_set(i, evidence_id);
+        let _ = label_idx.try_set(i, i);
     }
 
     // Sort labels by `EffectId` ascending (matching Pact `LabelKey`).
@@ -679,7 +693,7 @@ fn lower_row(
             if j == 0 {
                 break;
             }
-            let prev = wrapping_sub(j, 1);
+            let prev = j -% 1;
             if u64_at(in label_eff, prev) <= u64_at(in label_eff, j) {
                 break;
             }
@@ -696,7 +710,7 @@ fn lower_row(
     }
     for i in 1..label_count {
         let eff_id = u64_at(in label_eff, i);
-        if u64_at(in label_eff, wrapping_sub(i, 1)) == eff_id {
+        if u64_at(in label_eff, i -% 1) == eff_id {
             scope.status = FAIL_UNSUP;
             put_str(inout scope.err, "effect row repeats ");
             put_def_path(
@@ -714,7 +728,7 @@ fn lower_row(
 
     let mut tail_word = none();
     if row.tail != 0 {
-        let tail_sym = wrapping_sub(row.tail, 1);
+        let tail_sym = row.tail -% 1;
         let param_idx = scope_find(in scope, tail_sym);
         if param_idx == NONE64 {
             scope.status = FAIL_INVALID;
@@ -745,7 +759,7 @@ fn lower_row(
         let eff_id = if evidence_id < tables.source_effect_count {
             evidence_id
         } else {
-            u64_at(in tables.slot_effects, wrapping_sub(evidence_id, tables.source_effect_count))
+            u64_at(in tables.slot_effects, evidence_id -% tables.source_effect_count)
         };
         let eff_arity = w(u32_at(in tables.ef_param_count, eff_id));
         if w(row_effect.n) != eff_arity {
@@ -767,6 +781,7 @@ fn lower_row(
         }
         let eff_param_start = w(u32_at(in tables.ef_param_start, eff_id));
         let mut arg_modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](eff_arity);
+        arg_modes.resize(eff_arity, 0);
         r#out.push(l_eff());
         r#out.push(evidence_id);
         r#out.push(eff_arity);
@@ -783,7 +798,7 @@ fn lower_row(
                     arg_ty,
                     inout r#out
                 );
-                arg_modes.push(UNKNOWN_MODE);
+                let _ = arg_modes.try_set(j, UNKNOWN_MODE);
             } else {
                 let arg_mode = lower_ty(
                     inout ctx,
@@ -794,7 +809,7 @@ fn lower_row(
                     arg_ty,
                     inout r#out
                 );
-                arg_modes.push(arg_mode);
+                let _ = arg_modes.try_set(j, arg_mode);
             }
             if scope.status != FAIL_OK {
                 return;
@@ -895,14 +910,14 @@ fn lower_conformance(
     r#out.push(tables.local_pkg);
     let gen_count = w(conf.gen_count);
     r#out.push(gen_count);
-    let mut mode_bounds: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut mode_count: u64 = 0;
     for i in 0..gen_count {
         let generic = decls.gen(add(w(conf.gen_start), i));
         let param_kind = if generic.row { kd_row() } else { kd_type() };
         r#out.push(param_kind);
         scope_push(inout scope, generic.name, wrapping_u8(param_kind), vbound(i), generic.bound);
         if !generic.row && generic.bound < 2 {
-            mode_bounds.push(n32(i));
+            mode_count = inc(mode_count);
         }
     }
     let conf_tref = decls.tref(w(conf.tref));
@@ -920,11 +935,13 @@ fn lower_conformance(
         return;
     }
 
-    let where_count = add(mode_bounds.len(), w(conf.where_count));
+    let where_count = add(mode_count, w(conf.where_count));
     r#out.push(where_count);
-    for i in 0..mode_bounds.len() {
-        let param_pos = w(u32_at(in mode_bounds, i));
+    for param_pos in 0..gen_count {
         let generic = decls.gen(add(w(conf.gen_start), param_pos));
+        if generic.row || generic.bound >= 2 {
+            continue;
+        }
         r#out.push(g_mode());
         r#out.push(t_var());
         r#out.push(vbound(param_pos));
@@ -957,6 +974,7 @@ fn lower_conformance(
     r#out.push(assoc_count);
     let mut own_vars = vars_new();
     own_vars.set(syms.self_ty, conf.self_ty);
+
     for a_i in 0..assoc_count {
         let assoc_decl = decls.assoc(add(w(trait_row.assoc_start), a_i));
         let mut found_ty = NONE32;
@@ -974,7 +992,7 @@ fn lower_conformance(
             scope.err.push(96);
             return;
         }
-        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        scope.stack.clear();
         let conformed_ty = conform_type(
             inout ctx.types,
             in decls,
@@ -983,7 +1001,7 @@ fn lower_conformance(
             conf,
             found_ty,
             in own_vars,
-            inout stack
+            inout scope.stack
         );
         let _ = lower_ty(
             inout ctx,
@@ -1008,7 +1026,7 @@ fn push_scope_fail(
     span_end: u64,
     kind: u8,
     name: u32,
-    inout r#sink: DiagSink
+    inout r#sink.{invalid, unsupported}: DiagSink
 ) {
     if scope.status == FAIL_INVALID {
         emit_line(
@@ -1134,14 +1152,16 @@ fn format_pact_diags(
     base: u64,
     in tables: Tables,
     in names: Names,
+    inout msg: ChunkSeq[u8],
     inout r#out: ChunkSeq[u8]
 ) {
     let diag_count = solver.dg_code.len();
+
     for i in base..diag_count {
         let msg_off = word_at(in solver.dg_off, i);
         let msg_len = word_at(in solver.dg_len, i);
         let raw_slice = solver.txt[msg_off..add(msg_off, msg_len)];
-        let mut msg: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](msg_len);
+        msg.clear();
         rename_ids(in raw_slice, in tables, in names, inout msg);
         let subject_tag = word_at(in solver.dg_sv, i);
         let subject_idx = word_at(in solver.dg_sa, i);
@@ -1246,33 +1266,31 @@ fn compute_revision(
     sha256_hex(in buf.as_slice())
 }
 
-fn empty_s() -> S {
-    let mut init_words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](9);
-    init_words.push(0);
-    init_words.push(1);
-    for _ in 0..7 {
-        init_words.push(0);
-    }
-    solver_new(in init_words.as_slice(), 0, 0, 0)
-}
+const EMPTY_PROGRAM_WORDS: u64 = 9;
 
 fn failed_session(
     sink ctx: Ctx,
     sink decls: Decls,
     syms: Sy,
+    inout words: ChunkSeq[u64],
     sink r#out: ChunkSeq[u8]
 ) -> PactSession {
+    // Retain the empty program's version header. Reuse the encoding buffer
+    // on failures after validation or coherence checking.
+    words.clear();
+    words.resize(EMPTY_PROGRAM_WORDS, 0);
+    let _ = words.try_set(1, 1);
     PactSession {
         ok: false,
-        ctx: ctx,
-        decls: decls,
-        syms: syms,
+        ctx,
+        decls,
+        syms,
         tables: empty_tables(),
         im_conf_idx: ChunkSeq::new[u32](),
         mo_conf_idx: ChunkSeq::new[u32](),
         r#out: r#out,
         revision: ChunkSeq::new[u8](),
-        solver: empty_s(),
+        solver: solver_new(in words.as_slice(), 0, 0, 0),
     }
 }
 
@@ -1299,29 +1317,30 @@ pub fn session_open_reader(inout reader: Reader, in bytes: Slice[u8]) -> PactSes
     let meta = read_session_meta(inout reader, in bytes, in ctx.nmap);
     let syms = sy_new(inout ctx.names);
     let mut r#out = ChunkSeq::new[u8]();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
 
     if !validate_identity_or_err(in ctx, in meta, inout r#out) {
-        return failed_session(sink ctx, sink decls, syms, sink r#out);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#out);
     }
 
     let mut fe = fe_new(syms);
     declaration_pass(inout ctx, in decls, inout fe, inout r#out);
     if r#out.len() > 0 {
-        return failed_session(sink ctx, sink decls, syms, sink r#out);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#out);
     }
 
     if ctx.names.spells(meta.pkg_name, in "@vesper/builtin".as_bytes()) {
         put_str(inout r#out, "E0601 0 0 BRIDGE0001: package name @vesper/builtin is reserved\n");
-        return failed_session(sink ctx, sink decls, syms, sink r#out);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#out);
     }
 
     let mut r#sink = diag_sink_new();
     let tables = build_tables(inout ctx, in decls, in fe, in meta, inout r#sink);
     if r#sink.invalid.len() > 0 {
-        return failed_session(sink ctx, sink decls, syms, sink r#sink.invalid);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#sink.invalid);
     }
     if r#sink.unsupported.len() > 0 {
-        return failed_session(sink ctx, sink decls, syms, sink r#sink.unsupported);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#sink.unsupported);
     }
 
     let mut im_conf_idx: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](tables.im_acc_idx.len());
@@ -1336,7 +1355,7 @@ pub fn session_open_reader(inout reader: Reader, in bytes: Slice[u8]) -> PactSes
     }
 
     // Lower whole program into `rd_program` words.
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+
     words.push(0);
     words.push(1);
     words.push(2);
@@ -1441,38 +1460,52 @@ pub fn session_open_reader(inout reader: Reader, in bytes: Slice[u8]) -> PactSes
     }
 
     if r#sink.invalid.len() > 0 {
-        return failed_session(sink ctx, sink decls, syms, sink r#sink.invalid);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#sink.invalid);
     }
     if r#sink.unsupported.len() > 0 {
-        return failed_session(sink ctx, sink decls, syms, sink r#sink.unsupported);
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#sink.unsupported);
     }
 
     let word_slice = words.as_slice();
     let mut program_out = program_check(in word_slice);
     if program_out.dg_code.len() > 0 {
-        format_pact_diags(in program_out, 0, in tables, in ctx.names, inout r#out);
-        return failed_session(sink ctx, sink decls, syms, sink r#out);
+        format_pact_diags(
+            in program_out,
+            0,
+            in tables,
+            in ctx.names,
+            inout r#sink.message,
+            inout r#out
+        );
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#out);
     }
     let mut coherence_out = coherence(in word_slice);
     if coherence_out.dg_code.len() > 0 {
         sort_diags(inout coherence_out, 0);
-        format_pact_diags(in coherence_out, 0, in tables, in ctx.names, inout r#out);
-        return failed_session(sink ctx, sink decls, syms, sink r#out);
+        format_pact_diags(
+            in coherence_out,
+            0,
+            in tables,
+            in ctx.names,
+            inout r#sink.message,
+            inout r#out
+        );
+        return failed_session(sink ctx, sink decls, syms, inout words, sink r#out);
     }
 
     let revision = compute_revision(in tables, in ctx.names, in words, meta.fingerprint);
     let solver = solver_new(in word_slice, meta.max_depth, meta.max_steps, meta.max_fix);
     PactSession {
         ok: true,
-        ctx: ctx,
-        decls: decls,
-        syms: syms,
-        tables: tables,
-        im_conf_idx: im_conf_idx,
-        mo_conf_idx: mo_conf_idx,
+        ctx,
+        decls,
+        syms,
+        tables,
+        im_conf_idx,
+        mo_conf_idx,
         r#out: r#out,
-        revision: revision,
-        solver: solver,
+        revision,
+        solver,
     }
 }
 
@@ -1480,7 +1513,7 @@ pub fn session_open_reader(inout reader: Reader, in bytes: Slice[u8]) -> PactSes
 // Query solving and `well_formed_goal` re-verification
 
 fn lower_q_goal(
-    inout sess: PactSession,
+    inout sess.{ctx, decls, syms, tables}: PactSession,
     inout scope: Scope,
     goal: QGoal,
     in spec: QuerySpec,
@@ -1592,7 +1625,7 @@ fn lower_q_goal(
     }
 
     if goal.brand_opt != 0 {
-        let model_sym = wrapping_sub(goal.brand_opt, 1);
+        let model_sym = goal.brand_opt -% 1;
         let model_id = resolve_model_id(in sess.tables, model_sym);
         if model_id == NONE64 {
             scope.status = FAIL_INVALID;
@@ -1835,22 +1868,23 @@ fn wf_subst_node(
 }
 
 fn render_from_s_txt(
-    inout sess: PactSession,
+    inout sess.{solver.txt, ctx.names, tables}: PactSession,
     from_txt: u64,
-    in ph_names: ChunkSeq[u32]
+    in ph_names: ChunkSeq[u32],
+    inout renamed: ChunkSeq[u8]
 ) -> ChunkSeq[u8] {
     let mut rendered: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let end = sess.solver.txt.len();
-    let mut copied: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_sub(end, from_txt));
-    copied.extend(in sess.solver.txt[from_txt..end]);
-    sess.solver.txt.truncate(from_txt);
+
     render_query_text(
-        in copied.as_slice(),
+        in sess.solver.txt[from_txt..end],
         in sess.tables,
         in sess.ctx.names,
         in ph_names,
+        inout renamed,
         inout rendered
     );
+    sess.solver.txt.truncate(from_txt);
     rendered
 }
 
@@ -1872,13 +1906,14 @@ pub struct SolveOutcome {
 fn outcome_str(status: u8, val: u64, in text: Str) -> SolveOutcome {
     let mut msg = ChunkSeq::new[u8]();
     put_str(inout msg, in text);
-    SolveOutcome { status: status, val: val, msg: msg }
+    SolveOutcome { status, val, msg }
 }
 
 fn query_lowering_error(
     in scope: Scope,
     in sess: PactSession,
-    in ph_names: ChunkSeq[u32]
+    in ph_names: ChunkSeq[u32],
+    inout renamed: ChunkSeq[u8]
 ) -> SolveOutcome {
     let mut msg = ChunkSeq::new[u8]();
     if scope.status == FAIL_UNSUP {
@@ -1891,9 +1926,16 @@ fn query_lowering_error(
         in sess.tables,
         in sess.ctx.names,
         in ph_names,
+        inout renamed,
         inout msg
     );
-    SolveOutcome { status: 1, val: 0, msg: msg }
+    SolveOutcome { status: 1, val: 0, msg }
+}
+
+struct QueryEncoding {
+    renamed: ChunkSeq[u8],
+    words: ChunkSeq[u64],
+    goal: ChunkSeq[u64]
 }
 
 pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
@@ -1902,13 +1944,19 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
     }
 
     let mut ph_names: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](spec.env_params.len());
+    ph_names.resize(spec.env_params.len(), 0);
     let mut ph_bounds: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](spec.env_params.len());
+    ph_bounds.resize(spec.env_params.len(), 0);
     let mut scope = scope_new(POS_ENV);
 
-    // Encode `env` into `q_words`.
-    let mut env_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Lower the goal separately to learn which binders must precede it.
+    let mut encoding = QueryEncoding {
+        renamed: ChunkSeq::new[u8](),
+        words: ChunkSeq::new[u64](),
+        goal: ChunkSeq::new[u64]()
+    };
     let param_count = spec.env_params.len();
-    env_words.push(param_count);
+    encoding.words.push(param_count);
     for i in 0..param_count {
         let generic = match spec.env_params.try_get(i) {
             Option::Some(v) => v,
@@ -1916,10 +1964,10 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
         };
         let param_kind = if generic.row { kd_row() } else { kd_type() };
         scope_push(inout scope, generic.name, wrapping_u8(param_kind), vph(i), generic.bound);
-        ph_names.push(generic.name);
-        ph_bounds.push(generic.bound);
-        env_words.push(param_kind);
-        env_words.push(
+        let _ = ph_names.try_set(i, generic.name);
+        let _ = ph_bounds.try_set(i, generic.bound);
+        encoding.words.push(param_kind);
+        encoding.words.push(
             if generic.row {
                 none()
             } else {
@@ -1929,25 +1977,25 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
     }
 
     let assumption_count = spec.assumptions.len();
-    env_words.push(assumption_count);
+    encoding.words.push(assumption_count);
     for i in 0..assumption_count {
         let assumption = match spec.assumptions.try_get(i) {
             Option::Some(v) => v,
             Option::None =>
                 QGoal { self_ty: 0, trait_name: 0, brand_opt: 0, arg_start: 0, arg_count: 0 },
         };
-        lower_q_goal(inout sess, inout scope, assumption, in spec, inout env_words);
+        lower_q_goal(inout sess, inout scope, assumption, in spec, inout encoding.words);
         if scope.status != FAIL_OK {
-            return query_lowering_error(in scope, in sess, in ph_names);
+            return query_lowering_error(in scope, in sess, in ph_names, inout encoding.renamed);
         }
     }
 
     let scope_count = spec.scope_at.len();
-    env_words.push(scope_count);
+    encoding.words.push(scope_count);
     for i in 0..scope_count {
         let models_start = w(u32_at(in spec.scope_at, i));
         let models_len = w(u32_at(in spec.scope_len, i));
-        env_words.push(models_len);
+        encoding.words.push(models_len);
         for j in 0..models_len {
             let model_sym = u32_at(in spec.scope_models, add(models_start, j));
             let model_id = resolve_model_id(in sess.tables, model_sym);
@@ -1957,9 +2005,9 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
                 put_sym(inout msg, in sess.ctx.names, model_sym);
                 put_str(inout msg, "` in ");
                 put_sym(inout msg, in sess.ctx.names, sess.tables.pkg_str(sess.tables.local_pkg));
-                return SolveOutcome { status: 1, val: 0, msg: msg };
+                return SolveOutcome { status: 1, val: 0, msg };
             }
-            env_words.push(model_id);
+            encoding.words.push(model_id);
         }
     }
 
@@ -1975,10 +2023,10 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
     }
 
     scope.pos = POS_GOAL;
-    let mut goal_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    lower_q_goal(inout sess, inout scope, spec.goal, in spec, inout goal_words);
+
+    lower_q_goal(inout sess, inout scope, spec.goal, in spec, inout encoding.goal);
     if scope.status != FAIL_OK {
-        return query_lowering_error(in scope, in sess, in ph_names);
+        return query_lowering_error(in scope, in sess, in ph_names, inout encoding.renamed);
     }
 
     for i in 0..scope.infer_used.len() {
@@ -1988,22 +2036,17 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
             put_str(inout msg, "inference variable `");
             put_sym(inout msg, in sess.ctx.names, u32_at(in scope.infer_names, i));
             put_str(inout msg, "` does not occur in the goal");
-            return SolveOutcome { status: 1, val: 0, msg: msg };
+            return SolveOutcome { status: 1, val: 0, msg };
         }
     }
 
-    let mut q_words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](add(
-        env_words.len(),
-        add(inc(scope.infer_kinds.len()), goal_words.len())
-    ));
-    q_words.extend(in env_words.as_slice());
-    q_words.push(scope.infer_kinds.len());
+    encoding.words.push(scope.infer_kinds.len());
     for i in 0..scope.infer_kinds.len() {
-        q_words.push(widen_u64(u8_at(in scope.infer_kinds, i)));
+        encoding.words.push(widen_u64(u8_at(in scope.infer_kinds, i)));
     }
-    q_words.extend(in goal_words.as_slice());
+    encoding.words.extend(in encoding.goal.as_slice());
 
-    let query_slice = q_words.as_slice();
+    let query_slice = encoding.words.as_slice();
     sess.solver.pos = 0;
     let env_node = rd_env(inout sess.solver, in query_slice);
     let binders_node = rd_slist(inout sess.solver, in query_slice);
@@ -2028,11 +2071,12 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
                 in sess.tables,
                 in sess.ctx.names,
                 in ph_names,
+                inout encoding.renamed,
                 inout msg
             );
         }
         sess.solver.txt.truncate(txt_base);
-        return SolveOutcome { status: 1, val: 0, msg: msg };
+        return SolveOutcome { status: 1, val: 0, msg };
     }
 
     let tag = tag_of(in sess.solver, answer);
@@ -2058,7 +2102,7 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
             if num_kids == 0 {
                 break;
             }
-            deriv = kid(in sess.solver, deriv, wrapping_sub(num_kids, 1));
+            deriv = kid(in sess.solver, deriv, num_kids -% 1);
         }
         let step = field_b(in sess.solver, deriv);
         let step_tag = tag_of(in sess.solver, step);
@@ -2089,7 +2133,12 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
                 }
                 sess.solver.txt.push(93);
             }
-            let selection = render_from_s_txt(inout sess, txt_start, in ph_names);
+            let selection = render_from_s_txt(
+                inout sess,
+                txt_start,
+                in ph_names,
+                inout encoding.renamed
+            );
             return SolveOutcome { status: 0, val: conf_idx, msg: selection };
         }
         if step_tag == st_assume() || step_tag == st_passume() {
@@ -2120,15 +2169,15 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
                 "the obligation is discharged by coinductive hypothesis, which needs generic dictionary dispatch"
             );
         }
-        let msg = render_from_s_txt(inout sess, txt_start, in ph_names);
-        return SolveOutcome { status: 1, val: 4, msg: msg };
+        let msg = render_from_s_txt(inout sess, txt_start, in ph_names, inout encoding.renamed);
+        return SolveOutcome { status: 1, val: 4, msg };
     }
 
     if tag == q_nosol() {
         let txt_start = sess.solver.txt.len();
         r_failure(inout sess.solver, field_a(in sess.solver, answer), 0);
-        let msg = render_from_s_txt(inout sess, txt_start, in ph_names);
-        return SolveOutcome { status: 1, val: 1, msg: msg };
+        let msg = render_from_s_txt(inout sess, txt_start, in ph_names, inout encoding.renamed);
+        return SolveOutcome { status: 1, val: 1, msg };
     }
 
     if tag == q_ambig() {
@@ -2165,8 +2214,8 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
             lit(inout sess.solver, "no progress on ");
             r_goal(inout sess.solver, field_a(in sess.solver, ambig));
         }
-        let msg = render_from_s_txt(inout sess, txt_start, in ph_names);
-        return SolveOutcome { status: 1, val: 2, msg: msg };
+        let msg = render_from_s_txt(inout sess, txt_start, in ph_names, inout encoding.renamed);
+        return SolveOutcome { status: 1, val: 2, msg };
     }
 
     if tag == q_over() {
@@ -2192,7 +2241,7 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
             r_id(inout sess.solver, "effect", dup_key);
         } else {
             lit(inout sess.solver, "capability ");
-            r_var(inout sess.solver, wrapping_sub(dup_key, 17179869184));
+            r_var(inout sess.solver, dup_key -% 17179869184);
         }
         lit(inout sess.solver, "; duplicate labels are outside Pact's fragment");
     } else if unsup_tag == un_mixed() {
@@ -2201,8 +2250,8 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
     } else {
         lit(inout sess.solver, "internal solver limitation");
     }
-    let msg = render_from_s_txt(inout sess, txt_start, in ph_names);
-    SolveOutcome { status: 1, val: 0, msg: msg }
+    let msg = render_from_s_txt(inout sess, txt_start, in ph_names, inout encoding.renamed);
+    SolveOutcome { status: 1, val: 0, msg }
 }
 
 pub fn session_solve(inout sess: PactSession, in qbytes: Slice[u8]) -> ChunkSeq[u64] {
@@ -2245,8 +2294,8 @@ pub fn queries_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     for _ in 0..query_count {
         let query_len = reader.word(in bytes);
         let query_start = reader.pos;
-        let padded = wrapping_mul(wrapping_add(query_len, 7) / 8, 8);
-        reader.pos = wrapping_add(query_start, padded);
+        let padded = ((query_len +% 7) / 8) *% 8;
+        reader.pos = query_start +% padded;
         let answer = session_solve(inout sess, in bytes[query_start..add(query_start, query_len)]);
         r#out.extend(in answer.as_slice());
     }

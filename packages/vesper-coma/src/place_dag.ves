@@ -15,13 +15,13 @@ const JUMP_HEADER_WORDS: u64 = 2;
 const BRANCH_YES_OFFSET: u64 = 1;
 const MAX_VALUES: u64 = 4096;
 
-fn at(in values: ChunkSeq[u64], index: u64) -> u64 {
+fn at(in values: Slice[u64], index: u64) -> u64 {
     values.try_get(index).unwrap_or(0)
 }
 
 fn find(in values: ChunkSeq[u64], value: u64) -> u64 {
     for i in 0..values.len() {
-        if at(in values, i) == value {
+        if at(in values.as_slice(), i) == value {
             return i;
         }
     }
@@ -39,13 +39,15 @@ pub fn append(inout formula: Formula, tag: u64, a: u64, b: u64) -> u64 {
 // Canonicalize only syntactically evident Boolean constants. This preserves
 // semantics while keeping repeated literal-producing blocks small.
 fn constant(in formula: Formula, node: u64, truth: u64, falsity: u64) -> u64 {
-    if at(in formula.tags, node) == IMPLIES && at(in formula.a, node) == at(in formula.b, node) {
+    if at(in formula.tags.as_slice(), node) == IMPLIES
+        && at(in formula.a.as_slice(), node) == at(in formula.b.as_slice(), node)
+    {
         return truth;
     }
-    if at(in formula.tags, node) == NOT {
-        let inner = at(in formula.a, node);
-        if at(in formula.tags, inner) == IMPLIES
-            && at(in formula.a, inner) == at(in formula.b, inner)
+    if at(in formula.tags.as_slice(), node) == NOT {
+        let inner = at(in formula.a.as_slice(), node);
+        if at(in formula.tags.as_slice(), inner) == IMPLIES
+            && at(in formula.a.as_slice(), inner) == at(in formula.b.as_slice(), inner)
         {
             return falsity;
         }
@@ -54,8 +56,8 @@ fn constant(in formula: Formula, node: u64, truth: u64, falsity: u64) -> u64 {
 }
 
 fn negate(inout formula: Formula, node: u64) -> u64 {
-    if at(in formula.tags, node) == NOT {
-        at(in formula.a, node)
+    if at(in formula.tags.as_slice(), node) == NOT {
+        at(in formula.a.as_slice(), node)
     } else {
         append(inout formula, NOT, node, 0)
     }
@@ -282,52 +284,49 @@ fn visit_dag(
     let mut all_nodes = ChunkSeq::new[u64]();
     let mut definitions = ChunkSeq::new[u64]();
     for step in 0..graph.order.len() {
-        let block_id = at(in graph.order, step);
-        let block = p.block(wrapping_add(f.b0, block_id));
+        let block_id = at(in graph.order.as_slice(), step);
+        let block = p.block(f.b0 +% block_id);
         let mut reach = falsity;
         if block_id == 0 {
             reach = truth;
         } else {
             let mut first = true;
             for edge in 0..graph.from.len() {
-                if at(in graph.to, edge) == block_id {
+                if at(in graph.to.as_slice(), edge) == block_id {
                     if first {
-                        reach = at(in guards, edge);
+                        reach = at(in guards.as_slice(), edge);
                         first = false;
                     } else {
-                        reach = append(inout work, OR, reach, at(in guards, edge));
+                        reach = append(inout work, OR, reach, at(in guards.as_slice(), edge));
                     }
                 }
             }
         }
-        let incoming = p.op(wrapping_add(block.ha, 1));
-        let suffix = wrapping_add(
-            wrapping_add(block.ha, HEADER_PREFIX),
-            wrapping_mul(incoming, INCOMING_WORDS)
-        );
-        let param_count = p.op(wrapping_add(suffix, 1));
+        let incoming = p.op(block.ha +% 1);
+        let suffix = (block.ha +% HEADER_PREFIX) +% (incoming *% INCOMING_WORDS);
+        let param_count = p.op(suffix +% 1);
         for parameter in 0..param_count {
-            let id = p.op(wrapping_add(wrapping_add(suffix, HEADER_PREFIX), parameter));
+            let id = p.op((suffix +% HEADER_PREFIX) +% parameter);
             if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
                 return Option::None;
             }
             let mut phi = falsity;
             let mut first = true;
             for edge in 0..graph.from.len() {
-                if at(in graph.to, edge) != block_id {
+                if at(in graph.to.as_slice(), edge) != block_id {
                     continue;
                 }
-                let pred_id = at(in graph.from, edge);
-                let pred = p.block(wrapping_add(f.b0, pred_id));
+                let pred_id = at(in graph.from.as_slice(), edge);
+                let pred = p.block(f.b0 +% pred_id);
                 if pred.term != Term::Jump {
                     return Option::None;
                 }
-                let value = p.op(wrapping_add(wrapping_add(pred.ta, JUMP_HEADER_WORDS), parameter));
-                let start = at(in exit_start, pred_id);
-                let end = wrapping_add(start, at(in exit_count, pred_id));
+                let value = p.op((pred.ta +% JUMP_HEADER_WORDS) +% parameter);
+                let start = at(in exit_start.as_slice(), pred_id);
+                let end = start +% at(in exit_count.as_slice(), pred_id);
                 let mut found = exit_values.len();
                 for j in start..end {
-                    if at(in exit_values, j) == value {
+                    if at(in exit_values.as_slice(), j) == value {
                         found = j;
                         break;
                     }
@@ -336,13 +335,13 @@ fn visit_dag(
                     return Option::None;
                 }
                 if first {
-                    phi = at(in exit_nodes, found);
+                    phi = at(in exit_nodes.as_slice(), found);
                     first = false;
                 } else {
                     phi = match select(
                         inout work,
-                        at(in guards, edge),
-                        at(in exit_nodes, found),
+                        at(in guards.as_slice(), edge),
+                        at(in exit_nodes.as_slice(), found),
                         phi,
                         truth,
                         falsity
@@ -359,9 +358,9 @@ fn visit_dag(
         let mut values = ChunkSeq::new[u64]();
         let mut nodes = ChunkSeq::new[u64]();
         for i in 0..all_values.len() {
-            if dominates(in graph, at(in definitions, i), block_id) {
-                values.push(at(in all_values, i));
-                nodes.push(at(in all_nodes, i));
+            if dominates(in graph, at(in definitions.as_slice(), i), block_id) {
+                values.push(at(in all_values.as_slice(), i));
+                nodes.push(at(in all_nodes.as_slice(), i));
             }
         }
         let seed_count = values.len();
@@ -380,16 +379,21 @@ fn visit_dag(
             Option::None => return Option::None,
         };
         for i in 0..evaluated.nodes.len() {
-            let node = constant(in evaluated.formula, at(in evaluated.nodes, i), truth, falsity);
+            let node = constant(
+                in evaluated.formula,
+                at(in evaluated.nodes.as_slice(), i),
+                truth,
+                falsity
+            );
             let ok = evaluated.nodes.try_set(i, node);
         }
         for i in seed_count..evaluated.values.len() {
-            let id = at(in evaluated.values, i);
+            let id = at(in evaluated.values.as_slice(), i);
             if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
                 return Option::None;
             }
             all_values.push(id);
-            all_nodes.push(at(in evaluated.nodes, i));
+            all_nodes.push(at(in evaluated.nodes.as_slice(), i));
             definitions.push(block_id);
         }
         let start = exit_values.len();
@@ -403,7 +407,7 @@ fn visit_dag(
             if index == evaluated.values.len() {
                 return Option::None;
             }
-            let actual = at(in evaluated.nodes, index);
+            let actual = at(in evaluated.nodes.as_slice(), index);
             let equal = if actual == expected {
                 truth
             } else {
@@ -421,7 +425,7 @@ fn visit_dag(
             } else {
                 append(inout work, AND, goals, obligation)
             };
-            returns = wrapping_add(returns, 1);
+            returns = returns +% 1;
         }
         let mut condition: u64 = 0;
         if block.term == Term::Branch {
@@ -432,16 +436,16 @@ fn visit_dag(
             condition = if relaxed_branch == Option::Some(block_id) {
                 append(inout work, ATOM, 0, 0)
             } else {
-                at(in evaluated.nodes, index)
+                at(in evaluated.nodes.as_slice(), index)
             };
         }
         for edge in 0..graph.from.len() {
-            if at(in graph.from, edge) != block_id {
+            if at(in graph.from.as_slice(), edge) != block_id {
                 continue;
             }
             let guard = if block.term == Term::Branch {
-                let branch_condition = if at(in graph.to, edge)
-                    == p.op(wrapping_add(block.ta, BRANCH_YES_OFFSET))
+                let branch_condition = if at(in graph.to.as_slice(), edge)
+                    == p.op(block.ta +% BRANCH_YES_OFFSET)
                 {
                     condition
                 } else {

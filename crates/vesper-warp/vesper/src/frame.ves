@@ -126,10 +126,10 @@ fn rd_vi(in buf: Slice[u8], at: u64) -> Option[(u64, u64)] {
         return Option::None;
     }
     let len = vi_prefix_len(wrapping_u8(b8(in buf, at)));
-    if wrapping_sub(buf.len(), at) < len {
+    if (buf.len() -% at) < len {
         return Option::None;
     }
-    Option::Some((vi_value_at(in buf, at, len), wrapping_add(at, len)))
+    Option::Some((vi_value_at(in buf, at, len), at +% len))
 }
 
 // A varint field of a frame of type `ty`.
@@ -145,27 +145,27 @@ fn vi(in buf: Slice[u8], at: u64, ty: u64) -> (u64, u64) eff [Fail[FrameErr]] {
 
 // `len` bytes at `at` of a frame of type `ty`.
 fn take(in buf: Slice[u8], at: u64, len: u64, ty: u64) -> Sp eff [Fail[FrameErr]] {
-    let end = wrapping_add(at, len);
+    let end = at +% len;
     if end < at || end > buf.len() {
         truncated(ty);
     }
-    Sp { start: at, len: len }
+    Sp { start: at, len }
 }
 
 // `check_end`: `offset + len` stays a varint.
 fn end_ok(offset: u64, len: u64) -> bool {
-    let end = wrapping_add(offset, len);
+    let end = offset +% len;
     end >= offset && end <= vi_max()
 }
 
 // Parses the frame at `buf[at..]`; spans are positions in `buf`.
 pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail[FrameErr]] {
     let (ty, p0) = vi(in buf, at, 0);
-    if wrapping_sub(p0, at) != vi_len_or_zero(ty) {
-        Fail::raise(FrameErr::NonMinimalType { ty: ty });
+    if (p0 -% at) != vi_len_or_zero(ty) {
+        Fail::raise(FrameErr::NonMinimalType { ty });
     }
     if ty > T_HANDSHAKE_DONE {
-        Fail::raise(FrameErr::UnknownType { ty: ty });
+        Fail::raise(FrameErr::UnknownType { ty });
     }
     if !fr_allowed(ty, pt) {
         Fail::raise(FrameErr::NotAllowed { frame_type: ty, packet_type: pt });
@@ -176,9 +176,9 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
             if p >= buf.len() || b8(in buf, p) != 0 {
                 break;
             }
-            p = wrapping_add(p, 1);
+            p = p +% 1;
         }
-        return FrameAt { f: FrameW::Padding { len: wrapping_add(wrapping_sub(p, p0), 1) }, end: p };
+        return FrameAt { f: FrameW::Padding { len: (p -% p0) +% 1 }, end: p };
     }
     if ty == T_PING {
         return FrameAt { f: FrameW::Ping, end: p0 };
@@ -193,10 +193,7 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
         if !end_ok(offset, len) {
             Fail::raise(FrameErr::OffsetOverflow { frame_type: ty });
         }
-        return FrameAt {
-            f: FrameW::Crypto { offset: offset, data: data },
-            end: wrapping_add(p2, len)
-        };
+        return FrameAt { f: FrameW::Crypto { offset, data }, end: p2 +% len };
     }
     if ty >= T_STREAM && ty <= T_STREAM_MAX {
         let (stream_id, p1) = vi(in buf, p0, ty);
@@ -214,7 +211,7 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
             len = l;
             p = p3;
         } else {
-            len = wrapping_sub(buf.len(), p);
+            len = buf.len() -% p;
         }
         let data = take(in buf, p, len, ty);
         if !end_ok(offset, len) {
@@ -222,44 +219,34 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
         }
         return FrameAt {
             f: FrameW::Stream {
-                stream_id: stream_id,
-                offset: offset,
-                data: data,
+                stream_id,
+                offset,
+                data,
                 fin: (ty & stream_fin()) != 0,
-                has_length: has_length
+                has_length
             },
-            end: wrapping_add(p, len)
+            end: p +% len
         };
     }
     if ty == T_MAX_DATA {
         let (max, p1) = vi(in buf, p0, ty);
-        return FrameAt { f: FrameW::MaxData { max: max }, end: p1 };
+        return FrameAt { f: FrameW::MaxData { max }, end: p1 };
     }
     if ty == T_MAX_STREAM_DATA {
         let (stream_id, p1) = vi(in buf, p0, ty);
         let (max, p2) = vi(in buf, p1, ty);
-        return FrameAt { f: FrameW::MaxStreamData { stream_id: stream_id, max: max }, end: p2 };
+        return FrameAt { f: FrameW::MaxStreamData { stream_id, max }, end: p2 };
     }
     if ty == T_RESET_STREAM {
         let (stream_id, p1) = vi(in buf, p0, ty);
         let (error_code, p2) = vi(in buf, p1, ty);
         let (final_size, p3) = vi(in buf, p2, ty);
-        return FrameAt {
-            f: FrameW::ResetStream {
-                stream_id: stream_id,
-                error_code: error_code,
-                final_size: final_size
-            },
-            end: p3
-        };
+        return FrameAt { f: FrameW::ResetStream { stream_id, error_code, final_size }, end: p3 };
     }
     if ty == T_STOP_SENDING {
         let (stream_id, p1) = vi(in buf, p0, ty);
         let (error_code, p2) = vi(in buf, p1, ty);
-        return FrameAt {
-            f: FrameW::StopSending { stream_id: stream_id, error_code: error_code },
-            end: p2
-        };
+        return FrameAt { f: FrameW::StopSending { stream_id, error_code }, end: p2 };
     }
     if ty >= T_MAX_STREAMS_BIDI
         && ty <= T_STREAMS_BLOCKED_UNI
@@ -272,21 +259,18 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
         }
         let uni = (ty & 1) == 1;
         if ty <= T_MAX_STREAMS_UNI {
-            return FrameAt { f: FrameW::MaxStreams { uni: uni, max: n }, end: p1 };
+            return FrameAt { f: FrameW::MaxStreams { uni, max: n }, end: p1 };
         }
-        return FrameAt { f: FrameW::StreamsBlocked { uni: uni, limit: n }, end: p1 };
+        return FrameAt { f: FrameW::StreamsBlocked { uni, limit: n }, end: p1 };
     }
     if ty == T_DATA_BLOCKED {
         let (limit, p1) = vi(in buf, p0, ty);
-        return FrameAt { f: FrameW::DataBlocked { limit: limit }, end: p1 };
+        return FrameAt { f: FrameW::DataBlocked { limit }, end: p1 };
     }
     if ty == T_STREAM_DATA_BLOCKED {
         let (stream_id, p1) = vi(in buf, p0, ty);
         let (limit, p2) = vi(in buf, p1, ty);
-        return FrameAt {
-            f: FrameW::StreamDataBlocked { stream_id: stream_id, limit: limit },
-            end: p2
-        };
+        return FrameAt { f: FrameW::StreamDataBlocked { stream_id, limit }, end: p2 };
     }
     if ty == T_CONNECTION_CLOSE || ty == T_CONNECTION_CLOSE_APP {
         let (error_code, p1) = vi(in buf, p0, ty);
@@ -301,12 +285,12 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
         let reason = take(in buf, p3, len, ty);
         return FrameAt {
             f: FrameW::ConnectionClose {
-                error_code: error_code,
+                error_code,
                 has_frame_type: ty == T_CONNECTION_CLOSE,
-                frame_type: frame_type,
-                reason: reason
+                frame_type,
+                reason
             },
-            end: wrapping_add(p3, len)
+            end: p3 +% len
         };
     }
     if ty == T_HANDSHAKE_DONE {
@@ -318,7 +302,7 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
             malformed(ty);
         }
         let token = take(in buf, p1, len, ty);
-        return FrameAt { f: FrameW::NewToken { token: token }, end: wrapping_add(p1, len) };
+        return FrameAt { f: FrameW::NewToken { token }, end: p1 +% len };
     }
     if ty == T_NEW_CONNECTION_ID {
         let (seq, p1) = vi(in buf, p0, ty);
@@ -330,37 +314,26 @@ pub fn fr_parse_at(in buf: Slice[u8], at: u64, pt: PktType) -> FrameAt eff [Fail
         if len == 0 || len > MAX_CID_LEN || retire_prior_to > seq {
             malformed(ty);
         }
-        let p3 = wrapping_add(p2, 1);
+        let p3 = p2 +% 1;
         let cid = take(in buf, p3, len, ty);
-        let p4 = wrapping_add(p3, len);
+        let p4 = p3 +% len;
         let token = take(in buf, p4, reset_token_len(), ty);
         return FrameAt {
-            f: FrameW::NewConnectionId {
-                seq: seq,
-                retire_prior_to: retire_prior_to,
-                cid: cid,
-                reset_token: token.start
-            },
-            end: wrapping_add(p4, reset_token_len())
+            f: FrameW::NewConnectionId { seq, retire_prior_to, cid, reset_token: token.start },
+            end: p4 +% reset_token_len()
         };
     }
     if ty == T_RETIRE_CONNECTION_ID {
         let (seq, p1) = vi(in buf, p0, ty);
-        return FrameAt { f: FrameW::RetireConnectionId { seq: seq }, end: p1 };
+        return FrameAt { f: FrameW::RetireConnectionId { seq }, end: p1 };
     }
     // PATH_CHALLENGE (26) and PATH_RESPONSE (27).
     let _d = take(in buf, p0, PATH_DATA_LEN, ty);
-    let data = match buf.try_read_u64_be(p0) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
+    let data = buf.try_read_u64_be(p0).unwrap_or(0);
     if ty == T_PATH_CHALLENGE {
-        return FrameAt {
-            f: FrameW::PathChallenge { data: data },
-            end: wrapping_add(p0, PATH_DATA_LEN)
-        };
+        return FrameAt { f: FrameW::PathChallenge { data }, end: p0 +% PATH_DATA_LEN };
     }
-    FrameAt { f: FrameW::PathResponse { data: data }, end: wrapping_add(p0, PATH_DATA_LEN) }
+    FrameAt { f: FrameW::PathResponse { data }, end: p0 +% PATH_DATA_LEN }
 }
 
 fn parse_ack(in buf: Slice[u8], p0: u64, ty: u64) -> FrameAt eff [Fail[FrameErr]] {
@@ -371,7 +344,7 @@ fn parse_ack(in buf: Slice[u8], p0: u64, ty: u64) -> FrameAt eff [Fail[FrameErr]
     if first_range > largest {
         malformed(ty);
     }
-    let mut smallest = wrapping_sub(largest, first_range);
+    let mut smallest = largest -% first_range;
     let mut p = p4;
     let mut i: u64 = 0;
     loop {
@@ -380,18 +353,18 @@ fn parse_ack(in buf: Slice[u8], p0: u64, ty: u64) -> FrameAt eff [Fail[FrameErr]
         }
         let (gap, q1) = vi(in buf, p, ty);
         let (len, q2) = vi(in buf, q1, ty);
-        if gap > smallest || wrapping_sub(smallest, gap) < 2 {
+        if gap > smallest || (smallest -% gap) < 2 {
             malformed(ty);
         }
-        let next_largest = wrapping_sub(wrapping_sub(smallest, gap), 2);
+        let next_largest = (smallest -% gap) -% 2;
         if len > next_largest {
             malformed(ty);
         }
-        smallest = wrapping_sub(next_largest, len);
+        smallest = next_largest -% len;
         p = q2;
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
-    let pairs = Sp { start: p4, len: wrapping_sub(p, p4) };
+    let pairs = Sp { start: p4, len: p -% p4 };
     let mut has_ecn = false;
     let mut ect0: u64 = 0;
     let mut ect1: u64 = 0;
@@ -408,16 +381,16 @@ fn parse_ack(in buf: Slice[u8], p0: u64, ty: u64) -> FrameAt eff [Fail[FrameErr]
     }
     FrameAt {
         f: FrameW::Ack {
-            largest: largest,
-            ack_delay: ack_delay,
-            has_ecn: has_ecn,
-            ect0: ect0,
-            ect1: ect1,
-            ce: ce,
+            largest,
+            ack_delay,
+            has_ecn,
+            ect0,
+            ect1,
+            ce,
             decoded: false,
-            first_range: first_range,
-            count: count,
-            pairs: pairs
+            first_range,
+            count,
+            pairs
         },
         end: p
     }
@@ -431,18 +404,14 @@ pub fn fr_wire_next(in pairs: Slice[u8], at: u64, prev_smallest: u64) -> Option[
         Option::Some((gap, q1)) => match rd_vi(in pairs, q1) {
             Option::None => Option::None,
             Option::Some((len, q2)) => {
-                if gap > prev_smallest || wrapping_sub(prev_smallest, gap) < 2 {
+                if gap > prev_smallest || (prev_smallest -% gap) < 2 {
                     return Option::None;
                 }
-                let largest = wrapping_sub(wrapping_sub(prev_smallest, gap), 2);
+                let largest = (prev_smallest -% gap) -% 2;
                 if len > largest {
                     return Option::None;
                 }
-                Option::Some(WireStep {
-                    smallest: wrapping_sub(largest, len),
-                    largest: largest,
-                    next: q2
-                })
+                Option::Some(WireStep { smallest: largest -% len, largest, next: q2 })
             },
         },
     }
@@ -450,7 +419,7 @@ pub fn fr_wire_next(in pairs: Slice[u8], at: u64, prev_smallest: u64) -> Option[
 
 // `AckFrame::from_ranges`' checks: descending, disjoint, non-adjacent.
 pub fn fr_check_ranges(in ranges: Slice[AckRange], ack_delay: u64) eff [Fail[FrameErr]] {
-    if ranges.len() == 0 {
+    if ranges.is_empty() {
         malformed(T_ACK);
     }
     let mut prev_smallest: u64 = 0;
@@ -462,9 +431,7 @@ pub fn fr_check_ranges(in ranges: Slice[AckRange], ack_delay: u64) eff [Fail[Fra
         if r.smallest > r.largest || r.largest > vi_max() {
             malformed(T_ACK);
         }
-        if i > 0
-            && (r.largest > wrapping_sub(U64_MAX, 2) || wrapping_add(r.largest, 2) > prev_smallest)
-        {
+        if i > 0 && (r.largest > (U64_MAX -% 2) || (r.largest +% 2) > prev_smallest) {
             malformed(T_ACK);
         }
         prev_smallest = r.smallest;
@@ -511,7 +478,7 @@ pub fn fr_kind_type(kind: u64, bits: u64) -> u64 {
     } else if kind == K_STREAMS_BLOCKED {
         T_STREAMS_BLOCKED_BIDI | bits & 1
     } else if kind == K_CONNECTION_CLOSE {
-        wrapping_sub(T_CONNECTION_CLOSE_APP, bits & 1)
+        T_CONNECTION_CLOSE_APP -% (bits & 1)
     } else if kind == K_HANDSHAKE_DONE {
         T_HANDSHAKE_DONE
     } else if kind == K_NEW_TOKEN {
@@ -601,15 +568,15 @@ fn enc() eff [Fail[FrameErr]] {
 // `Writer::varint`, any error being `FrameError::Encode`.
 fn w_vi(inout r#out: Slice[u8], at: u64, value: u64) -> u64 eff [Fail[FrameErr]] {
     let len = vi_len_or_zero(value);
-    if len == 0 || wrapping_add(at, len) > r#out.len() {
+    if len == 0 || (at +% len) > r#out.len() {
         enc();
     }
     vi_put(value, len, inout r#out, at);
-    wrapping_add(at, len)
+    (at +% len)
 }
 
 fn w_bytes(inout r#out: Slice[u8], at: u64, in bytes: Slice[u8]) -> u64 eff [Fail[FrameErr]] {
-    let end = wrapping_add(at, bytes.len());
+    let end = at +% bytes.len();
     if end > r#out.len() {
         enc();
     }
@@ -618,11 +585,11 @@ fn w_bytes(inout r#out: Slice[u8], at: u64, in bytes: Slice[u8]) -> u64 eff [Fai
 }
 
 fn w_u64(inout r#out: Slice[u8], at: u64, v: u64) -> u64 eff [Fail[FrameErr]] {
-    if wrapping_add(at, 8) > r#out.len() {
+    if (at +% 8) > r#out.len() {
         enc();
     }
     let _w = r#out.try_write_u64_be(at, v);
-    wrapping_add(at, 8)
+    (at +% 8)
 }
 
 fn range_at(in ranges: Slice[AckRange], i: u64) -> AckRange {
@@ -676,13 +643,13 @@ pub fn fr_encode(
                 let first = range_at(in ranges, 0);
                 at = w_vi(inout r#out, at, largest);
                 at = w_vi(inout r#out, at, ack_delay);
-                at = w_vi(inout r#out, at, wrapping_sub(n, 1));
-                at = w_vi(inout r#out, at, wrapping_sub(first.largest, first.smallest));
+                at = w_vi(inout r#out, at, n -% 1);
+                at = w_vi(inout r#out, at, first.largest -% first.smallest);
                 let mut prev = first.smallest;
                 for i in 1..n {
                     let r = range_at(in ranges, i);
-                    at = w_vi(inout r#out, at, wrapping_sub(wrapping_sub(prev, r.largest), 2));
-                    at = w_vi(inout r#out, at, wrapping_sub(r.largest, r.smallest));
+                    at = w_vi(inout r#out, at, (prev -% r.largest) -% 2);
+                    at = w_vi(inout r#out, at, r.largest -% r.smallest);
                     prev = r.smallest;
                 }
             } else {
@@ -694,7 +661,7 @@ pub fn fr_encode(
                 at = w_vi(inout r#out, at, count);
                 at = w_vi(inout r#out, at, first_range);
                 {
-                    let mut prev = wrapping_sub(largest, first_range);
+                    let mut prev = largest -% first_range;
                     let mut p: u64 = 0;
                     let mut i: u64 = 0;
                     loop {
@@ -706,17 +673,13 @@ pub fn fr_encode(
                                 break;
                             },
                             Option::Some(s) => {
-                                at = w_vi(
-                                    inout r#out,
-                                    at,
-                                    wrapping_sub(wrapping_sub(prev, s.largest), 2)
-                                );
-                                at = w_vi(inout r#out, at, wrapping_sub(s.largest, s.smallest));
+                                at = w_vi(inout r#out, at, (prev -% s.largest) -% 2);
+                                at = w_vi(inout r#out, at, s.largest -% s.smallest);
                                 prev = s.smallest;
                                 p = s.next;
                             },
                         }
-                        i = wrapping_add(i, 1);
+                        i = i +% 1;
                     }
                 }
             }
@@ -791,14 +754,14 @@ pub fn fr_encode(
             at = w_bytes(inout r#out, at, in a);
         },
         FrameW::NewToken { token } => {
-            if a.len() == 0 {
+            if a.is_empty() {
                 enc();
             }
             at = w_vi(inout r#out, at, a.len());
             at = w_bytes(inout r#out, at, in a);
         },
         FrameW::NewConnectionId { seq, retire_prior_to, cid, reset_token } => {
-            if retire_prior_to > seq || a.len() == 0 || a.len() > MAX_CID_LEN {
+            if retire_prior_to > seq || a.is_empty() || a.len() > MAX_CID_LEN {
                 enc();
             }
             at = w_vi(inout r#out, at, seq);
@@ -807,7 +770,7 @@ pub fn fr_encode(
                 enc();
             }
             r#out.try_set(at, wrapping_u8(a.len()));
-            at = wrapping_add(at, 1);
+            at = at +% 1;
             at = w_bytes(inout r#out, at, in a);
             at = w_bytes(inout r#out, at, in b);
         },
@@ -871,9 +834,9 @@ fn vl(v: u64) -> u64 {
 
 pub fn fr_stream_header_len(stream_id: u64, offset: u64, len: u64) -> u64 {
     let off = if offset != 0 { vl(offset) } else { 0 };
-    wrapping_add(wrapping_add(wrapping_add(1, vl(stream_id)), off), vl(len))
+    (((1 +% vl(stream_id)) +% off) +% vl(len))
 }
 
 pub fn fr_crypto_header_len(offset: u64, len: u64) -> u64 {
-    wrapping_add(wrapping_add(1, vl(offset)), vl(len))
+    (1 +% vl(offset)) +% vl(len)
 }

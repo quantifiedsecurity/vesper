@@ -13,27 +13,31 @@
 use @vesper/ast::{Ast, Lit, expr_at, list_at, list_len, lit_at, none, type_at};
 use @vesper/ast::{TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, LIT_INT};
 use @vesper/check-collect::{name_text};
-use @vesper/ast::merge::{ast_merge};
+use @vesper/ast::merge::{append_items};
 use @vesper/check-collect::widths::{reserved_width_name};
+use @vesper/check-core-typing::vectors::{is_vector_operation};
 use @vesper/check-data::names::{
     Names, REGION_OPERATIONS, function_region_lookup, region_identity_lookup, region_operation
 };
 use @vesper/check-data::types::{TyKind, TyMode, Types};
 use @vesper/check-data::util::{bytes_at, n32, stable_name_order, text_less, w};
 use @vesper/check-data::world::{
-    BASELINE_BITS, BITS_PER_BYTE, RVV_PROFILE, SVE_PROFILE, Bounds, bounds_new, mode_of,
-    profile_bits, scalable_profile
+    SpanRow, BASELINE_BITS, BITS_PER_BYTE, RVV_PROFILE, SVE_PROFILE, Bounds, bounds_new, read_mode,
+    profile_bits, profile_vector, scalable_profile
 };
+use @vesper/place-ir::codes::{Tag};
 use @vesper/place-ir::{FnRow, Op, Pat, Program};
+use @vesper/place-ir-lower::ast::{X_CALL as IR_CALL, X_FIELD as IR_FIELD};
+use @vesper/check-collect::prelude::{PARALLEL_FOR};
 use @vesper/place-ir::vector::{Scalable, elem_width, lane_op, slice_op};
-use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, nested_name};
+use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, nested_spelling};
 use self::consts::{is_const_function};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
-    SURFACE_ADMITTED, SURFACE_UNKNOWN, generator_frame_impl, lint_bytes_eq, lint_effect_decl_node,
-    lint_effect_node, lint_effects_node, lint_engine_structure_ok, lint_engine_surface,
-    lint_fn_node, lint_structure_ok, lint_impl_node, lint_impl_type_name, lint_param_node,
-    lint_surface_ok
+    X_NAME, X_IF, X_CALL, SURFACE_ADMITTED, SURFACE_UNKNOWN, generator_frame_impl, lint_bytes_eq,
+    lint_effect_decl_node, lint_effect_node, lint_effects_node, lint_engine_structure_ok,
+    lint_engine_surface, lint_fn_node, lint_structure_ok, lint_impl_node, lint_impl_type_name,
+    lint_param_node, lint_surface_ok
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{FnNode, ItemNode, ParamNode};
@@ -89,6 +93,7 @@ const READ_COUNT: u64 = 3;
 const READ_PROJECTIONS: u64 = 4;
 const CALL_ARGS: u64 = 1;
 const ARG_WORDS: u64 = 4;
+const ARG_VALUE: u64 = 1;
 const WRITE_VALUE: u64 = 2;
 const DATA_COUNT: u64 = 1;
 const DATA_FIELDS: u64 = 2;
@@ -143,6 +148,10 @@ pub fn lint_opaque_text(code: u8) -> Str {
 // A lowered world and the call instantiations core typing recorded.
 pub struct LintWorld {
     l: L,
+    rows: ChunkSeq[u64],
+    lifted: ChunkSeq[u64],
+    modules: u64,
+    types_valid: bool,
     private_effects: ChunkSeq[u32],
     calls: ChunkSeq[u64],
     call_vars: ChunkSeq[u32]
@@ -152,6 +161,8 @@ pub struct LintWorld {
 // order (a blob range), and the text code of each `Opaque` action in
 // action order.
 pub struct LintFacts {
+    // Entries before this boundary belong to the source, not the Option prelude.
+    source_functions: u64,
     words: ChunkSeq[u64],
     blob: ChunkSeq[u8],
     declined: u64,
@@ -178,6 +189,7 @@ fn declined(code: u64) -> LintFacts {
 
 fn empty_facts() -> LintFacts {
     LintFacts {
+        source_functions: 0,
         words: ChunkSeq::new[u64](),
         blob: ChunkSeq::new[u8](),
         declined: 0,
@@ -210,25 +222,25 @@ fn lookup_range(in names: Names, in b: Slice[u8], from: u64, to: u64) -> u32 {
     names.lookup(in b[from..to])
 }
 
-fn put_text(inout o: Out, in text: Slice[u8]) {
+fn put_text(inout o.{blob, words}: Out, in text: Slice[u8]) {
     o.words.push(o.blob.len());
     o.words.push(text.len());
     o.blob.extend(in text);
 }
 
-fn put_parse_name(inout o: Out, in a: Ast, id: u32) {
+fn put_parse_name(inout o.{blob, words}: Out, in a: Ast, id: u32) {
     let t = name_text(in a, id);
     put_text(inout o, in t.as_bytes());
 }
 
-fn put_ctx_name(inout o: Out, in names: Names, sym: u32) {
+fn put_ctx_name(inout o.{blob, words}: Out, in names: Names, sym: u32) {
     let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
     names.write(sym, inout t);
     put_text(inout o, in t.as_slice());
 }
 
 // An optional parse name: 0, or 1 and the name.
-fn put_parse_opt_name(inout o: Out, in a: Ast, id: u32) {
+fn put_parse_opt_name(inout o.{blob, words}: Out, in a: Ast, id: u32) {
     if id == none() {
         o.words.push(0);
     } else {
@@ -238,12 +250,12 @@ fn put_parse_opt_name(inout o: Out, in a: Ast, id: u32) {
 }
 
 // An optional context symbol as a row label or tail: symbol + 1, or 0.
-fn put_ctx_opt_name(inout o: Out, in names: Names, plus_one: u32) {
+fn put_ctx_opt_name(inout o.{blob, words}: Out, in names: Names, plus_one: u32) {
     if plus_one == 0 {
         o.words.push(0);
     } else {
         o.words.push(1);
-        put_ctx_name(inout o, in names, wrapping_sub(plus_one, 1));
+        put_ctx_name(inout o, in names, plus_one -% 1);
     }
 }
 
@@ -271,7 +283,7 @@ fn put_parse_effects(inout o: Out, in a: Ast, row: u32, depth: u64) -> bool {
         put_parse_name(inout o, in a, e.name);
         o.words.push(list_len(in a, e.args));
         for j in 0..list_len(in a, e.args) {
-            if !put_parse_type(inout o, in a, list_at(in a, e.args, j), wrapping_add(depth, 1)) {
+            if !put_parse_type(inout o, in a, list_at(in a, e.args, j), depth +% 1) {
                 return false;
             }
         }
@@ -293,7 +305,7 @@ fn put_parse_type(inout o: Out, in a: Ast, t: u32, depth: u64) -> bool {
         put_parse_name(inout o, in a, n.a);
         o.words.push(list_len(in a, n.b));
         for i in 0..list_len(in a, n.b) {
-            if !put_parse_type(inout o, in a, list_at(in a, n.b, i), wrapping_add(depth, 1)) {
+            if !put_parse_type(inout o, in a, list_at(in a, n.b, i), depth +% 1) {
                 return false;
             }
         }
@@ -301,7 +313,7 @@ fn put_parse_type(inout o: Out, in a: Ast, t: u32, depth: u64) -> bool {
         o.words.push(WIRE_TUPLE);
         o.words.push(list_len(in a, n.a));
         for i in 0..list_len(in a, n.a) {
-            if !put_parse_type(inout o, in a, list_at(in a, n.a, i), wrapping_add(depth, 1)) {
+            if !put_parse_type(inout o, in a, list_at(in a, n.a, i), depth +% 1) {
                 return false;
             }
         }
@@ -313,13 +325,13 @@ fn put_parse_type(inout o: Out, in a: Ast, t: u32, depth: u64) -> bool {
         let count = list_len(in a, n.a) / PAIR_WORDS;
         o.words.push(count);
         for i in 0..count {
-            o.words.push(widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR_WORDS))));
-            let at = list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            if !put_parse_type(inout o, in a, at, wrapping_add(depth, 1)) {
+            o.words.push(widen_u64(list_at(in a, n.a, i *% PAIR_WORDS)));
+            let at = list_at(in a, n.a, (i *% PAIR_WORDS) +% PAIR_SECOND);
+            if !put_parse_type(inout o, in a, at, depth +% 1) {
                 return false;
             }
         }
-        if !put_parse_type(inout o, in a, n.b, wrapping_add(depth, 1)) {
+        if !put_parse_type(inout o, in a, n.b, depth +% 1) {
             return false;
         }
         if !put_parse_effects(inout o, in a, n.c, depth) {
@@ -345,9 +357,9 @@ fn put_parse_type(inout o: Out, in a: Ast, t: u32, depth: u64) -> bool {
 }
 
 // The two words of an `i128` literal of magnitude `bits` (below 2^63).
-fn put_literal(inout o: Out, neg: bool, bits: u64) {
+fn put_literal(inout o.{words}: Out, neg: bool, bits: u64) {
     if neg && bits != 0 {
-        o.words.push(wrapping_sub(0, bits));
+        o.words.push(0 -% bits);
         o.words.push(NONE64);
     } else {
         o.words.push(bits);
@@ -357,50 +369,48 @@ fn put_literal(inout o: Out, neg: bool, bits: u64) {
 
 // ---------------------------------------------------------------- checked types
 
-copy struct TypeVisit {
-    ty: u32,
-    depth: u64,
-}
-
 // A checked type may be shared by many signatures and instantiations.
 // Revisit it only when a deeper path leaves less depth for its children.
 pub fn lint_types_within_depth(in types: Types) -> bool {
     let count = types.nodes.len();
     let mut seen = ChunkSeq::with_capacity[u8](count);
     seen.resize(count, 0);
-    let mut stack = ChunkSeq::new[TypeVisit]();
-    // Interned parents generally follow their children in the arena.
     for root in 0..count {
-        let ty = n32(wrapping_sub(wrapping_sub(count, 1), root));
-        stack.push(TypeVisit { ty, depth: 0 });
-        while let Option::Some(visit) = stack.pop() {
-            let index = w(visit.ty);
-            if index >= count || widen_u64(seen.try_get(index).unwrap_or(0)) > visit.depth {
-                continue;
-            }
-            if visit.depth > MAX_LINT_TYPE_DEPTH {
-                return false;
-            }
-            let child_depth = wrapping_add(visit.depth, 1);
-            let _ = seen.try_set(index, wrapping_u8(child_depth));
-            for i in 0..types.arity(visit.ty) {
-                stack.push(TypeVisit { ty: types.arg(visit.ty, i), depth: child_depth });
-            }
-            let node = types.node(visit.ty);
-            if node.kind == TyKind::Fn {
-                stack.push(TypeVisit { ty: node.r, depth: child_depth });
-            }
-            if node.kind == TyKind::Fn || node.kind == TyKind::Row {
-                let row = types.row(node.r2);
-                for i in 0..w(row.n) {
-                    let effect = types.effect_at(wrapping_add(w(row.a), i));
-                    for j in 0..w(effect.n) {
-                        let arg = types
-                            .items
-                            .try_get(wrapping_add(w(effect.a), j))
-                            .unwrap_or(NONE32);
-                        stack.push(TypeVisit { ty: arg, depth: child_depth });
-                    }
+        if !within_depth(in types, n32((count -% 1) -% root), 0, inout seen) {
+            return false;
+        }
+    }
+    true
+}
+
+// The depth check bounds recursion even for cyclic types.
+fn within_depth(in types: Types, ty: u32, depth: u64, inout seen: ChunkSeq[u8]) -> bool {
+    let index = w(ty);
+    if index >= seen.len() || widen_u64(seen.try_get(index).unwrap_or(0)) > depth {
+        return true;
+    }
+    if depth > MAX_LINT_TYPE_DEPTH {
+        return false;
+    }
+    let child = depth +% 1;
+    let _ = seen.try_set(index, wrapping_u8(child));
+    for i in 0..types.arity(ty) {
+        if !within_depth(in types, types.arg(ty, i), child, inout seen) {
+            return false;
+        }
+    }
+    let node = types.node(ty);
+    if node.kind == TyKind::Fn && !within_depth(in types, node.r, child, inout seen) {
+        return false;
+    }
+    if node.kind == TyKind::Fn || node.kind == TyKind::Row {
+        let row = types.row(node.r2);
+        for i in 0..w(row.n) {
+            let effect = types.effect_at(w(row.a) +% i);
+            for j in 0..w(effect.n) {
+                let arg = types.items.try_get(w(effect.a) +% j).unwrap_or(NONE32);
+                if !within_depth(in types, arg, child, inout seen) {
+                    return false;
                 }
             }
         }
@@ -412,13 +422,13 @@ fn put_ctx_effects(inout o: Out, in names: Names, in types: Types, row: u32, dep
     let r = types.row(row);
     o.words.push(widen_u64(r.n));
     for i in 0..widen_u64(r.n) {
-        let e = types.effect_at(wrapping_add(widen_u64(r.a), i));
+        let e = types.effect_at(widen_u64(r.a) +% i);
         put_ctx_opt_name(inout o, in names, e.label);
         put_ctx_name(inout o, in names, e.name);
         o.words.push(widen_u64(e.n));
         for j in 0..widen_u64(e.n) {
-            let arg = types.items.try_get(wrapping_add(widen_u64(e.a), j)).unwrap_or(NONE32);
-            if !put_ctx_type(inout o, in names, in types, arg, wrapping_add(depth, 1)) {
+            let arg = types.items.try_get(widen_u64(e.a) +% j).unwrap_or(NONE32);
+            if !put_ctx_type(inout o, in names, in types, arg, depth +% 1) {
                 return false;
             }
         }
@@ -438,7 +448,7 @@ fn put_ctx_type(inout o: Out, in names: Names, in types: Types, t: u32, depth: u
         put_ctx_name(inout o, in names, n.name);
         o.words.push(widen_u64(n.n));
         for i in 0..widen_u64(n.n) {
-            if !put_ctx_type(inout o, in names, in types, types.arg(t, i), wrapping_add(depth, 1)) {
+            if !put_ctx_type(inout o, in names, in types, types.arg(t, i), depth +% 1) {
                 return false;
             }
         }
@@ -446,7 +456,7 @@ fn put_ctx_type(inout o: Out, in names: Names, in types: Types, t: u32, depth: u
         o.words.push(WIRE_TUPLE);
         o.words.push(widen_u64(n.n));
         for i in 0..widen_u64(n.n) {
-            if !put_ctx_type(inout o, in names, in types, types.arg(t, i), wrapping_add(depth, 1)) {
+            if !put_ctx_type(inout o, in names, in types, types.arg(t, i), depth +% 1) {
                 return false;
             }
         }
@@ -455,11 +465,11 @@ fn put_ctx_type(inout o: Out, in names: Names, in types: Types, t: u32, depth: u
         o.words.push(widen_u64(n.n));
         for i in 0..widen_u64(n.n) {
             o.words.push(widen_u64(types.param_pass(t, i)));
-            if !put_ctx_type(inout o, in names, in types, types.arg(t, i), wrapping_add(depth, 1)) {
+            if !put_ctx_type(inout o, in names, in types, types.arg(t, i), depth +% 1) {
                 return false;
             }
         }
-        if !put_ctx_type(inout o, in names, in types, n.r, wrapping_add(depth, 1)) {
+        if !put_ctx_type(inout o, in names, in types, n.r, depth +% 1) {
             return false;
         }
         if !put_ctx_effects(inout o, in names, in types, n.r2, depth) {
@@ -501,20 +511,18 @@ fn ctx_text(in names: Names, sym: u32) -> ChunkSeq[u8] {
 fn split_qualified(in text: Slice[u8]) -> u64 {
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= text.len() {
+        if (i +% 1) >= text.len() {
             break NONE64;
         }
-        if text.try_get(i).unwrap_or(0) == 58
-            && text.try_get(wrapping_add(i, 1)).unwrap_or(0) == 58
-        {
+        if text.try_get(i).unwrap_or(0) == 58 && text.try_get(i +% 1).unwrap_or(0) == 58 {
             break i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
 fn has_prefix_dollar(in text: Slice[u8]) -> bool {
-    text.len() != 0 && text.try_get(0).unwrap_or(0) == 36
+    !text.is_empty() && text.try_get(0).unwrap_or(0) == 36
 }
 
 // ---------------------------------------------------------------- the module
@@ -618,11 +626,11 @@ fn sorted_entries(in a: Ast, tool_facts: bool) -> ChunkSeq[u64] {
     }
     offsets.push(names.len());
     let order = stable_name_order(in names.as_slice(), in offsets.as_slice(), ids.len());
-    let mut sorted = ChunkSeq::with_capacity[u64](ids.len());
+    offsets.clear();
     for index in order.as_slice() {
-        sorted.push(ids.try_get(index).unwrap_or(0));
+        offsets.push(ids.try_get(index).unwrap_or(0));
     }
-    sorted
+    offsets
 }
 
 fn pack_entry(id: u32, owner: u32) -> u64 {
@@ -640,17 +648,53 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
 }
 
 // The IR function row named `text`, or NONE64.
-fn ir_function(in l: L, in text: Slice[u8]) -> u64 {
-    let sym = l.ctx.names.lookup(in text);
-    if sym == NONE32 {
-        return NONE64;
-    }
-    for i in 0..l.program.fn_count() {
-        if l.program.function(i).name == sym {
-            return i;
+fn ir_function(in world: LintWorld, in text: Slice[u8]) -> u64 {
+    let sym = world.l.ctx.names.lookup(in text);
+    world.rows.try_get(w(sym)).unwrap_or(NONE64)
+}
+
+pub fn indexed_world(
+    sink lowered: L,
+    modules: u64,
+    sink calls: ChunkSeq[u64],
+    sink call_vars: ChunkSeq[u32]
+) -> LintWorld {
+    let mut l = lowered;
+    // Nested functions are appended after the lowerer's declaration index
+    // is built. Restore their source body lookups for all lint consumers.
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        if f.has_body
+            && l.ctx.names.has_prefix(f.name, in "$".as_bytes())
+            && l.ast.fn_index(f.name) == NONE64
+        {
+            @vesper/check-data::world::set_by_symbol(inout l.ast.fn_by_key, f.name, n32(i +% 1));
         }
     }
-    NONE64
+    let mut rows = ChunkSeq::new[u64]();
+    let mut lifted = ChunkSeq::new[u64]();
+    rows.resize(l.ctx.names.len(), NONE64);
+    for i in 0..l.program.fn_count() {
+        let sym = l.program.function(i).name;
+        let _ = rows.try_set(w(sym), i);
+        if l.ctx.names.has_prefix(sym, in "$".as_bytes()) {
+            let owner = l.ast.fn_index(sym);
+            if owner != NONE64 && l.ast.function(owner).has_body {
+                lifted.push(i);
+            }
+        }
+    }
+    let types_valid = lint_types_within_depth(in l.ctx.types);
+    LintWorld {
+        l,
+        rows,
+        lifted,
+        modules,
+        types_valid,
+        private_effects: ChunkSeq::new[u32](),
+        calls,
+        call_vars
+    }
 }
 
 // The effect declaration of `text` in the module: its `EffectDeclNode`
@@ -705,7 +749,7 @@ pub fn lint_checked_parameter_type(
     in function_name: Slice[u8],
     parameter: u64
 ) -> u32 {
-    let fi = ir_function(in world.l, in function_name);
+    let fi = ir_function(in world, in function_name);
     if fi == NONE64 {
         return NONE32;
     }
@@ -713,14 +757,14 @@ pub fn lint_checked_parameter_type(
     if parameter >= world.l.program.op(f.ha) {
         return NONE32;
     }
-    let mut at = wrapping_add(f.ha, 1);
-    for i in 0..wrapping_add(parameter, 1) {
-        let paths = world.l.program.op(wrapping_add(at, wrapping_sub(PARAM_HEAD, 1)));
-        let ty = wrapping_add(at, wrapping_add(PARAM_HEAD, paths));
+    let mut at = f.ha +% 1;
+    for i in 0..(parameter +% 1) {
+        let paths = world.l.program.op(at +% (PARAM_HEAD -% 1));
+        let ty = at +% (PARAM_HEAD +% paths);
         if i == parameter {
             return n32(world.l.program.op(ty));
         }
-        at = wrapping_add(ty, PARAM_TAIL);
+        at = ty +% PARAM_TAIL;
     }
     NONE32
 }
@@ -728,70 +772,68 @@ pub fn lint_checked_parameter_type(
 fn header_of(in p: Program, f: FnRow) -> Header {
     let mut at = f.ha;
     let np = p.op(at);
-    at = wrapping_add(at, 1);
+    at = at +% 1;
     for i in 0..np {
-        let k = p.op(wrapping_add(at, 2));
-        at = wrapping_add(at, wrapping_add(wrapping_add(PARAM_HEAD, PARAM_TAIL), k));
+        let k = p.op(at +% 2);
+        at = at +% ((PARAM_HEAD +% PARAM_TAIL) +% k);
     }
-    let effects_type = n32(p.op(wrapping_add(at, 1)));
-    at = wrapping_add(at, HEADER_RESULT_EFFECTS);
+    let effects_type = n32(p.op(at +% 1));
+    at = at +% HEADER_RESULT_EFFECTS;
     let nb = p.op(at);
-    at = wrapping_add(wrapping_add(at, 1), wrapping_mul(nb, 2));
+    at = (at +% 1) +% (nb *% 2);
     let nc = p.op(at);
-    let captures = wrapping_add(at, 1);
-    at = wrapping_add(captures, nc);
+    let captures = at +% 1;
+    at = captures +% nc;
     let nv = p.op(at);
-    at = wrapping_add(at, 1);
+    at = at +% 1;
     let mut next: u64 = 0;
     let v0 = at;
     for i in 0..nv {
         let v = p.op(at);
-        if wrapping_add(v, 1) > next {
-            next = wrapping_add(v, 1);
+        if (v +% 1) > next {
+            next = v +% 1;
         }
-        at = wrapping_add(at, 2);
+        at = at +% 2;
     }
     let mut vty: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](next);
     vty.resize(next, NONE32);
     let mut k = v0;
     for i in 0..nv {
-        let _ = vty.try_set(p.op(k), n32(p.op(wrapping_add(k, 1))));
-        k = wrapping_add(k, 2);
+        let _ = vty.try_set(p.op(k), n32(p.op(k +% 1)));
+        k = k +% 2;
     }
     let nl = p.op(at);
-    at = wrapping_add(at, 1);
-    let mut bindings = ChunkSeq::with_capacity[u32](wrapping_add(nl, nc));
+    at = at +% 1;
+    let mut bindings = ChunkSeq::with_capacity[u32](nl +% nc);
     for i in 0..nc {
-        bindings.push(n32(p.op(wrapping_add(captures, i))));
+        bindings.push(n32(p.op(captures +% i)));
     }
     for i in 0..nl {
         bindings.push(n32(p.op(at)));
-        at = wrapping_add(at, 2);
+        at = at +% 2;
     }
-    Header { value_types: vty, bindings: bindings, effects: effects_type }
+    Header { value_types: vty, bindings, effects: effects_type }
 }
 
 // ---------------------------------------------------------------- calls
 
 // The call rows of core typing in (start, end) order with the first
 // variable word of each row.
-struct CallTable {
+pub struct CallTable {
     order: ChunkSeq[u64],
     firsts: ChunkSeq[u64]
 }
 
-fn call_table(in calls: ChunkSeq[u64]) -> CallTable {
+pub fn call_table(in calls: ChunkSeq[u64]) -> CallTable {
     let n = calls.len() / CALL_ROW_WIDTH;
     let mut firsts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut at: u64 = 0;
     for i in 0..n {
         firsts.push(at);
-        let count = calls
-            .try_get(wrapping_add(wrapping_mul(i, CALL_ROW_WIDTH), CALL_ROW_VAR_COUNT))
-            .unwrap_or(0);
-        at = wrapping_add(at, wrapping_mul(count, CALL_VAR_WIDTH));
+        let count = calls.try_get((i *% CALL_ROW_WIDTH) +% CALL_ROW_VAR_COUNT).unwrap_or(0);
+        at = at +% (count *% CALL_VAR_WIDTH);
     }
-    CallTable { order: sorted_calls(in calls), firsts: firsts }
+    CallTable { order: sorted_calls(in calls), firsts }
 }
 
 fn span_key(start: u64, end: u64) -> u64 {
@@ -808,10 +850,10 @@ fn call_row(in calls: ChunkSeq[u64], in t: CallTable, key: u64) -> u64 {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         let row = t.order.try_get(mid).unwrap_or(0);
         if call_key(in calls, row) <= key {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -819,7 +861,7 @@ fn call_row(in calls: ChunkSeq[u64], in t: CallTable, key: u64) -> u64 {
     if lo == 0 {
         return NONE64;
     }
-    let row = t.order.try_get(wrapping_sub(lo, 1)).unwrap_or(0);
+    let row = t.order.try_get(lo -% 1).unwrap_or(0);
     if call_key(in calls, row) == key {
         row
     } else {
@@ -836,12 +878,17 @@ copy struct HandlerScope {
 }
 
 struct Facts {
+    call_order: ChunkSeq[u64],
+    write_path: ChunkSeq[u32],
     // The tool-facts JSON reader accepts only Perform, Call, Access and
     // Opaque. Handler scopes and barriers are internal to the lint solver.
     tool_facts: bool,
+    compiler: bool,
+    modules: u64,
     owner: u32,
     declared: u32,
     scopes: ChunkSeq[HandlerScope],
+    guards: ChunkSeq[IsaGuard],
     acts: Out,
     opaque: ChunkSeq[u8],
     path_at: ChunkSeq[u64],
@@ -851,7 +898,10 @@ struct Facts {
 }
 
 // `Perform(Fail[<named>])` with a named, argument-free error type.
-fn put_perform_fail_named(inout f: Facts, in named: Str) {
+fn put_perform_fail_named(
+    inout f.{actions, acts.blob, acts.words, opaque, path_at, path_count}: Facts,
+    in named: Str
+) {
     f.acts.words.push(ACTION_PERFORM);
     f.acts.words.push(0);
     put_text(inout f.acts, in "Fail".as_bytes());
@@ -862,34 +912,34 @@ fn put_perform_fail_named(inout f: Facts, in named: Str) {
     count_action(inout f);
 }
 
-fn put_access_barrier(inout f: Facts) {
+fn put_access_barrier(inout f.{actions, acts.words, opaque, path_at, path_count}: Facts) {
     f.acts.words.push(ACTION_ACCESS_BARRIER);
     count_action(inout f);
 }
 
-fn put_opaque(inout f: Facts, code: u8) {
+fn put_opaque(inout f.{actions, acts.words, opaque, path_at, path_count}: Facts, code: u8) {
     f.acts.words.push(ACTION_OPAQUE);
     f.opaque.push(code);
     f.path_at.push(NONE64);
     f.path_count.push(NONE64);
-    f.actions = wrapping_add(f.actions, 1);
+    f.actions = f.actions +% 1;
 }
 
 // An action that is not `Opaque`: its slot in `opaque` holds `NOT_OPAQUE`,
 // so a skip reason (the index of the action, counting all of them) finds its
 // text.
-fn count_action(inout f: Facts) {
+fn count_action(inout f.{actions, opaque, path_at, path_count}: Facts) {
     f.opaque.push(NOT_OPAQUE);
     f.path_at.push(NONE64);
     f.path_count.push(NONE64);
-    f.actions = wrapping_add(f.actions, 1);
+    f.actions = f.actions +% 1;
 }
 
 fn put_access(
-    inout f: Facts,
+    inout f.{actions, acts.blob, acts.words, opaque, path_at, path_count, paths}: Facts,
     in names: Names,
     root: u32,
-    in path: ChunkSeq[u32],
+    in path: Slice[u32],
     pass: u64,
     moves: bool
 ) {
@@ -903,7 +953,7 @@ fn put_access(
     f.acts.words.push(flag(moves));
     count_action(inout f);
     // The path's segments, for the findings that name them.
-    let slot = wrapping_sub(f.path_at.len(), 1);
+    let slot = f.path_at.len() -% 1;
     let _ = f.path_at.try_set(slot, f.paths.len());
     let _ = f.path_count.try_set(slot, path.len());
     for i in 0..path.len() {
@@ -930,22 +980,42 @@ const RESULT_ERROR_ARG: u64 = 1;
 
 // The capability label after the call's arguments and types, then the
 // effect name. The caller appends the declaration's type arguments.
-fn put_perform_head(inout f: Facts, in l: L, at: u64, in effect: Slice[u8]) {
-    let nargs = l.program.op(wrapping_add(at, CALL_ARGS));
-    let types_at = wrapping_add(
-        wrapping_add(at, CALL_ARGS),
-        wrapping_add(1, wrapping_mul(nargs, ARG_WORDS))
-    );
+fn put_perform_head(
+    inout f.{acts.blob, acts.words}: Facts,
+    in l: L,
+    at: u64,
+    in effect: Slice[u8]
+) {
+    let nargs = l.program.op(at +% CALL_ARGS);
+    let types_at = (at +% CALL_ARGS) +% (1 +% (nargs *% ARG_WORDS));
     let ntypes = l.program.op(types_at);
-    let cap = l.program.op(wrapping_add(wrapping_add(types_at, 1), ntypes));
+    let cap = l.program.op((types_at +% 1) +% ntypes);
     f.acts.words.push(ACTION_PERFORM);
     if cap == 0 {
         f.acts.words.push(0);
     } else {
         f.acts.words.push(1);
-        put_ctx_name(inout f.acts, in l.ctx.names, n32(wrapping_sub(cap, 1)));
+        put_ctx_name(inout f.acts, in l.ctx.names, n32(cap -% 1));
     }
-    put_ctx_name(inout f.acts, in l.ctx.names, l.ctx.names.lookup(in effect));
+    put_text(inout f.acts, in effect);
+}
+
+// Stage 2 turns each imported library into a distinct internal
+// effect. The retained module still spells that row as Ffi[Library].
+const FOREIGN_PREFIX: Str = "Ffi$";
+const FOREIGN_EFFECT: Str = "Ffi";
+
+fn put_foreign_argument(
+    inout f.{actions, acts.blob, acts.words, opaque, path_at, path_count}: Facts,
+    in name: Slice[u8]
+) {
+    f.acts.words.push(1);
+    f.acts.words.push(WIRE_NAMED);
+    let start = FOREIGN_PREFIX.as_bytes().len();
+    let end = name.len();
+    put_text(inout f.acts, in name[start..end]);
+    f.acts.words.push(0);
+    count_action(inout f);
 }
 
 // Whether `operation` is one of the built-in `Region` effect's (the region
@@ -960,50 +1030,59 @@ fn is_region_operation(in operation: Slice[u8]) -> bool {
 }
 
 fn put_fail_raise(
-    inout f: Facts,
+    inout f.{actions, acts, opaque, path_at, path_count, tool_facts}: Facts,
     in l: L,
     at: u64,
     in effect: Slice[u8],
     in operation: Slice[u8],
     row: u64,
-    in calls: ChunkSeq[u64],
-    in call_vars: ChunkSeq[u32],
+    in calls: Slice[u64],
+    in call_vars: Slice[u32],
     in table: CallTable
 ) -> bool {
     if !lint_bytes_eq(in effect, in FAIL_NAME.as_bytes())
         || !lint_bytes_eq(in operation, in RAISE_NAME.as_bytes())
-        || row == NONE64
     {
         return false;
     }
-    let n = calls
-        .try_get(wrapping_add(wrapping_mul(row, CALL_ROW_WIDTH), CALL_ROW_VAR_COUNT))
-        .unwrap_or(0);
+    let n = if row == NONE64 {
+        0
+    } else {
+        calls.try_get((row *% CALL_ROW_WIDTH) +% CALL_ROW_VAR_COUNT).unwrap_or(0)
+    };
     let first_var = table.firsts.try_get(row).unwrap_or(0);
     let mut arg = NONE32;
     for v in 0..n {
-        let base = wrapping_add(first_var, wrapping_mul(v, CALL_VAR_WIDTH));
+        let base = first_var +% (v *% CALL_VAR_WIDTH);
         let name = ctx_text(in l.ctx.names, call_vars.try_get(base).unwrap_or(0));
         if lint_bytes_eq(in name.as_slice(), in FAIL_GENERIC.as_bytes()) {
-            arg = call_vars.try_get(wrapping_add(base, 1)).unwrap_or(NONE32);
+            arg = call_vars.try_get(base +% 1).unwrap_or(NONE32);
         }
+    }
+    let nargs = l.program.op(at +% CALL_ARGS);
+    let types_at = (at +% CALL_ARGS) +% (1 +% (nargs *% ARG_WORDS));
+    let ntypes = l.program.op(types_at);
+    // Lowering a Result propagation emits a synthetic Fail::raise.
+    // It has no source call substitution, but lower_try records its
+    // error type as the single checked type operand.
+    if arg == NONE32
+        && !f.tool_facts
+        && nargs == 1
+        && ntypes == 1
+        && l.program.tags.try_get(types_at +% 1) == Option::Some(Tag::Type)
+    {
+        arg = n32(l.program.op(types_at +% 1));
     }
     if arg == NONE32 {
         return false;
     }
-    let nargs = l.program.op(wrapping_add(at, CALL_ARGS));
-    let types_at = wrapping_add(
-        wrapping_add(at, CALL_ARGS),
-        wrapping_add(1, wrapping_mul(nargs, ARG_WORDS))
-    );
-    let ntypes = l.program.op(types_at);
-    let cap = l.program.op(wrapping_add(wrapping_add(types_at, 1), ntypes));
+    let cap = l.program.op((types_at +% 1) +% ntypes);
     f.acts.words.push(ACTION_PERFORM);
     if cap == 0 {
         f.acts.words.push(0);
     } else {
         f.acts.words.push(1);
-        put_ctx_name(inout f.acts, in l.ctx.names, n32(wrapping_sub(cap, 1)));
+        put_ctx_name(inout f.acts, in l.ctx.names, n32(cap -% 1));
     }
     put_text(inout f.acts, in FAIL_NAME.as_bytes());
     f.acts.words.push(1);
@@ -1015,6 +1094,8 @@ fn put_fail_raise(
 }
 
 const FAIL_NAME: Str = "Fail";
+const EMIT_EFFECT: Str = "Emit";
+const EMIT_OPERATION: Str = "emit";
 const TRACE_NAME: Str = "Trace";
 const REGION_NAME: Str = "Region";
 // The operations of the built-in `Region` effect
@@ -1027,13 +1108,13 @@ const FAIL_GENERIC: Str = "E";
 // declaration order. An absent binding is an inferred type, never an
 // omitted argument or a substitution from another call.
 fn put_effect_arguments(
-    inout f: Facts,
+    inout f.{acts}: Facts,
     in l: L,
     in a: Ast,
     decl: u32,
     row: u64,
-    in calls: ChunkSeq[u64],
-    in call_vars: ChunkSeq[u32],
+    in calls: Slice[u64],
+    in call_vars: Slice[u32],
     in table: CallTable
 ) -> bool {
     let params = lint_effect_decl_node(in a, decl).generics;
@@ -1048,15 +1129,13 @@ fn put_effect_arguments(
         let key = name_text(in a, param.name);
         let mut arg = NONE32;
         if row != NONE64 {
-            let n = calls
-                .try_get(wrapping_add(wrapping_mul(row, CALL_ROW_WIDTH), CALL_ROW_VAR_COUNT))
-                .unwrap_or(0);
+            let n = calls.try_get((row *% CALL_ROW_WIDTH) +% CALL_ROW_VAR_COUNT).unwrap_or(0);
             let first = table.firsts.try_get(row).unwrap_or(0);
             for v in 0..n {
-                let base = wrapping_add(first, wrapping_mul(v, CALL_VAR_WIDTH));
+                let base = first +% (v *% CALL_VAR_WIDTH);
                 let name = ctx_text(in l.ctx.names, call_vars.try_get(base).unwrap_or(NONE32));
                 if lint_bytes_eq(in name.as_slice(), in key.as_bytes()) {
-                    arg = call_vars.try_get(wrapping_add(base, 1)).unwrap_or(NONE32);
+                    arg = call_vars.try_get(base +% 1).unwrap_or(NONE32);
                 }
             }
         }
@@ -1070,10 +1149,93 @@ fn put_effect_arguments(
 }
 
 const ISA_CAPABILITY: Str = "Isa";
+const ISA_SUPPORTED: Str = "Isa::supported";
+
+copy struct IsaGuard {
+    start: u64,
+    end: u64,
+    profile: u32
+}
+
+// Mirror the checker's dispatch rule. Only the then-arm of a direct
+// Isa::supported[P]() test provides a local Isa[P] capability.
+fn isa_guards(in a: Ast) -> ChunkSeq[IsaGuard] {
+    let mut guards = ChunkSeq::new[IsaGuard]();
+    for i in 0..a.exprs.len() {
+        let branch = expr_at(in a, n32(i));
+        if branch.kind != X_IF {
+            continue;
+        }
+        let test = expr_at(in a, branch.a);
+        if test.kind != X_CALL || list_len(in a, test.b) != 1 {
+            continue;
+        }
+        let callee = expr_at(in a, test.a);
+        let profile = type_at(in a, list_at(in a, test.b, 0));
+        if callee.kind == X_NAME
+            && profile.kind == TYPE_NAMED
+            && name_text(in a, callee.a).as_bytes().eq(in ISA_SUPPORTED.as_bytes())
+        {
+            let arm = expr_at(in a, branch.b);
+            guards.push(IsaGuard { start: w(arm.start), end: w(arm.end), profile: profile.a });
+        }
+    }
+    guards
+}
+
+fn begin_call_guards(
+    inout f.{
+        actions,
+        acts.blob,
+        acts.words,
+        opaque,
+        path_at,
+        path_count,
+        guards,
+        tool_facts
+    }: Facts,
+    in a: Ast,
+    start: u64,
+    end: u64
+) -> u64 {
+    let mut count: u64 = 0;
+    if !f.tool_facts && start < end {
+        for i in 0..f.guards.len() {
+            if let Option::Some(guard) = f.guards.try_get(i) {
+                if guard.start <= start && end <= guard.end {
+                    f.acts.words.push(ACTION_HANDLE_BEGIN);
+                    f.acts.words.push(0);
+                    put_text(inout f.acts, in ISA_CAPABILITY.as_bytes());
+                    f.acts.words.push(1);
+                    f.acts.words.push(WIRE_NAMED);
+                    put_parse_name(inout f.acts, in a, guard.profile);
+                    f.acts.words.push(0);
+                    count_action(inout f);
+                    count = count +% 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn end_call_guards(inout f.{actions, acts.words, opaque, path_at, path_count}: Facts, count: u64) {
+    for _ in 0..count {
+        f.acts.words.push(ACTION_HANDLE_END);
+        count_action(inout f);
+    }
+}
 
 // Prefer the narrowest declared profile satisfying the operation.
 // An ISA probe does not consume a capability.
-fn vector_action(inout f: Facts, in l: L, in a: Ast, effects: u32, at: u64, seq: bool) -> bool {
+fn vector_action(
+    inout f.{actions, acts, opaque, path_at, path_count}: Facts,
+    in l: L,
+    in a: Ast,
+    effects: u32,
+    at: u64,
+    seq: bool
+) -> bool {
     if effects == none() {
         return true;
     }
@@ -1081,12 +1243,12 @@ fn vector_action(inout f: Facts, in l: L, in a: Ast, effects: u32, at: u64, seq:
     let text = ctx_text(in l.ctx.names, label);
     let (bytes, profile): (u64, u8) = if seq {
         match slice_op(in text) {
-            Option::Some(io) => (wrapping_mul(io.lanes, elem_width(io.elem)), io.scalable),
+            Option::Some(io) => (io.lanes *% elem_width(io.elem), io.scalable),
             Option::None => return true,
         }
     } else {
         match lane_op(in text) {
-            Option::Some(op) => (wrapping_mul(op.lanes, elem_width(op.elem)), op.scalable),
+            Option::Some(op) => (op.lanes *% elem_width(op.elem), op.scalable),
             Option::None => return true,
         }
     };
@@ -1152,7 +1314,7 @@ fn checked_request_label(in f: Facts, in l: L, label: u32, name: u32) -> u32 {
     if label == 0 {
         return 0;
     }
-    let sym = wrapping_sub(label, 1);
+    let sym = label -% 1;
     // An invoked closure may refer to the handler's internal capability.
     // Only a currently active protected body binds that identity.
     for scope in f.scopes.as_slice() {
@@ -1163,7 +1325,7 @@ fn checked_request_label(in f: Facts, in l: L, label: u32, name: u32) -> u32 {
     if l.ctx.names.has_prefix(sym, in LINT_FUNCTION_CAP_PREFIX.as_bytes()) {
         let row = l.ctx.types.row(l.ctx.types.node(f.declared).r2);
         for i in 0..w(row.n) {
-            let instance = l.ctx.types.effect_at(wrapping_add(w(row.a), i));
+            let instance = l.ctx.types.effect_at(w(row.a) +% i);
             if instance.name == name && function_region_lookup(in l.ctx.names, f.owner, i) == sym {
                 return instance.label;
             }
@@ -1179,7 +1341,7 @@ fn checked_request_label(in f: Facts, in l: L, label: u32, name: u32) -> u32 {
         for i in prefix.len()..text.len() {
             if text.try_get(i).unwrap_or(0) == LABEL_SEPARATOR {
                 if start == NONE64 {
-                    start = wrapping_add(i, 1);
+                    start = i +% 1;
                     continue;
                 }
                 if i == start {
@@ -1189,7 +1351,7 @@ fn checked_request_label(in f: Facts, in l: L, label: u32, name: u32) -> u32 {
                 return if source == NONE32 {
                     NONE32
                 } else {
-                    wrapping_add(source, 1)
+                    source +% 1
                 };
             }
         }
@@ -1207,10 +1369,19 @@ fn put_checked_effect(inout f: Facts, in l: L, index: u64) -> bool {
     }
     f.acts.words.push(ACTION_PERFORM);
     put_ctx_opt_name(inout f.acts, in l.ctx.names, label);
+    if f.compiler
+        && effect.n == 0
+        && l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes())
+    {
+        let name = ctx_text(in l.ctx.names, effect.name);
+        put_text(inout f.acts, in FOREIGN_EFFECT.as_bytes());
+        put_foreign_argument(inout f, in name.as_slice());
+        return true;
+    }
     put_ctx_name(inout f.acts, in l.ctx.names, effect.name);
     f.acts.words.push(w(effect.n));
     for i in 0..w(effect.n) {
-        let ty = l.ctx.types.items.try_get(wrapping_add(w(effect.a), i)).unwrap_or(NONE32);
+        let ty = l.ctx.types.items.try_get(w(effect.a) +% i).unwrap_or(NONE32);
         if ty == NONE32 || !put_ctx_type(inout f.acts, in l.ctx.names, in l.ctx.types, ty, 0) {
             return false;
         }
@@ -1236,7 +1407,7 @@ fn put_call_effects(inout f: Facts, in l: L, row_id: u32, caller_effects_type: u
         }
     }
     for i in 0..w(row.n) {
-        if !put_checked_effect(inout f, in l, wrapping_add(w(row.a), i)) {
+        if !put_checked_effect(inout f, in l, w(row.a) +% i) {
             return false;
         }
     }
@@ -1253,7 +1424,7 @@ fn put_vector_isa(inout f: Facts, in l: L, effects_type: u32) -> bool {
     }
     let row = l.ctx.types.row(l.ctx.types.node(effects_type).r2);
     for i in 0..widen_u64(row.n) {
-        let index = wrapping_add(w(row.a), i);
+        let index = w(row.a) +% i;
         let effect = l.ctx.types.effect_at(index);
         if !l.ctx.names.spells(effect.name, in "Isa".as_bytes()) {
             continue;
@@ -1265,23 +1436,146 @@ fn put_vector_isa(inout f: Facts, in l: L, effects_type: u32) -> bool {
     true
 }
 
-fn isa_probe(in l: L, at: u64) -> bool {
-    let sym = l.program.pool_row(l.program.op(at)).label;
-    let spelling = ctx_text(in l.ctx.names, sym);
-    let prefix = "IsaSupported(".as_bytes();
-    spelling.len() > prefix.len() && bytes_at(in spelling.as_slice(), 0, in prefix)
+const SCHEDULE_ARITY: u64 = 3;
+const SCHEDULE_WORKER: u64 = 2;
+const WORKER_ARITY: u64 = 2;
+const OPTION_UNWRAP: Str = "Option::unwrap_or";
+const PROFILE_ACTIVE_MASK: Str = "active_mask";
+const PROFILE_LANES: Str = "lanes";
+
+// The workers prelude forwards exactly its final argument's effects.
+// If inference retained a symbolic tail, use the checked named worker.
+// An argument slot, capture or local cannot prove this identity.
+fn worker_effects(in l: L, row: FnRow, in header: Header, at: u64, target: u64, tail: u32) -> u32 {
+    let schedule = l.ast.function(target);
+    if !l.ctx.names.spells(schedule.name, in PARALLEL_FOR.as_bytes())
+        || schedule.param_count != SCHEDULE_ARITY
+        || l.program.op(at +% CALL_ARGS) != SCHEDULE_ARITY
+    {
+        return NONE32;
+    }
+    let callback = l.ast.param(schedule.param_start +% SCHEDULE_WORKER);
+    let task = l.ctx.types.node(callback.ty);
+    if task.kind != TyKind::Fn || l.ctx.types.row(task.r2).tail != tail {
+        return NONE32;
+    }
+    let value = l.program.op(at +% CALL_ARGS +% 1 +% (ARG_WORDS *% SCHEDULE_WORKER) +% ARG_VALUE);
+    let slot = read_slot_of(in l, row, value);
+    if slot == NONE64 {
+        return NONE32;
+    }
+    let name = n32(slot);
+    for local in header.bindings.as_slice() {
+        if local == name {
+            return NONE32;
+        }
+    }
+    let caller = l.ast.function(l.ast.fn_index(row.name));
+    for i in 0..caller.param_count {
+        if l.ast.param(caller.param_start +% i).name == name {
+            return NONE32;
+        }
+    }
+    let index = l.ast.fn_index(name);
+    if index == NONE64 {
+        return NONE32;
+    }
+    let worker = l.ast.function(index);
+    if !worker.has_body || worker.param_count != WORKER_ARITY || worker.generic_count != 0 {
+        return NONE32;
+    }
+    declared_row(in l, index)
+}
+
+// A profile parameter has the operations of a fixed ISA only within
+// the scope of its checked Isa[P] capability.
+fn profile_operation(in l: L, effects: u32, profile: u32, in method: Slice[u8]) -> bool {
+    if profile == NONE32
+        || (!method.eq(in PROFILE_ACTIVE_MASK.as_bytes())
+            && !method.eq(in PROFILE_LANES.as_bytes()))
+    {
+        return false;
+    }
+    let row = l.ctx.types.row(l.ctx.types.node(effects).r2);
+    for i in 0..w(row.n) {
+        let e = l.ctx.types.effect_at(w(row.a) +% i);
+        if e.n == 1 && l.ctx.names.spells(e.name, in ISA_CAPABILITY.as_bytes()) {
+            let arg = l.ctx.types.items.try_get(w(e.a)).unwrap_or(NONE32);
+            if l.ctx.types.name(arg) == profile {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+enum MethodEffect: _ {
+    Unresolved = 0,
+    Pure = 1,
+    Vector = 2,
+}
+
+// Before target specialization, some checked method calls still have
+// an indirect instruction. Use the original receiver's checked type at
+// the exact call span. Never assume that a field of function type is pure.
+fn checked_method(in l: L, modules: u64, start: u64, end: u64) -> u8 {
+    for call in l.ast.exs.as_slice() {
+        if call.kind != IR_CALL
+            || lint_offset(call.s0, modules) != start
+            || lint_offset(call.s1, modules) != end
+        {
+            continue;
+        }
+        let callee = l.ast.ex(call.a);
+        if callee.kind != IR_FIELD {
+            return MethodEffect::Unresolved;
+        }
+        let base = l.ast.ex(callee.a);
+        let ty = l.ctx.world.expr_type(base.s0, base.s1);
+        if l.ctx.types.kind(ty) != TyKind::Named {
+            return MethodEffect::Unresolved;
+        }
+        let owner = l.ctx.types.name(ty);
+        let mut name = ctx_text(in l.ctx.names, owner);
+        name.extend(in "::".as_bytes());
+        l.ctx.names.write(n32(callee.b), inout name);
+        if l.ast.fn_index(l.ctx.names.lookup(in name.as_slice())) != NONE64 {
+            return MethodEffect::Unresolved;
+        }
+        if name.as_slice().eq(in OPTION_UNWRAP.as_bytes()) && call.n == 1 {
+            return MethodEffect::Pure;
+        }
+        // A symbolic lane count is sufficient for the type checker but
+        // has no concrete vector opcode. Resolve the exact method against
+        // the checked receiver using the same table as Place IR lowering.
+        let known = l.ctx.world.k;
+        if owner == known.vec || owner == known.mask {
+            let path = @vesper/place-ir-lower::ops::vector_method(
+                in l.ctx.names,
+                owner == known.mask,
+                n32(callee.b)
+            );
+            if !path.as_bytes().is_empty() {
+                return MethodEffect::Vector;
+            }
+        }
+        if profile_vector(in l.ctx.names, owner) && is_vector_operation(in name) {
+            return MethodEffect::Vector;
+        }
+    }
+    MethodEffect::Unresolved
 }
 
 fn put_actions(
     inout f: Facts,
-    inout l: L,
+    in l: L,
     in a: Ast,
     fi: u64,
     effects: u32,
     in calls: ChunkSeq[u64],
     in call_vars: ChunkSeq[u32],
     in table: CallTable,
-    in user_names: ChunkSeq[u8],
+    in user_names: ChunkSeq[bool],
     in bounds: Bounds,
     resume: u32,
     depth: u64
@@ -1297,9 +1591,9 @@ fn put_actions(
     let first = f.actions;
     let mut vector_isa = false;
     for b in 0..row.bc {
-        let bk = l.program.block(wrapping_add(row.b0, b));
+        let bk = l.program.block(row.b0 +% b);
         for k in 0..bk.ic {
-            let inst = l.program.inst(wrapping_add(bk.i0, k));
+            let inst = l.program.inst(bk.i0 +% k);
             if l.ctx.world.may_overflow(inst.s0, inst.s1) {
                 put_perform_fail_named(inout f, in OVERFLOW_NAME);
             }
@@ -1307,6 +1601,15 @@ fn put_actions(
                 put_perform_fail_named(inout f, in RUNTIME_NAME);
             }
             let at = inst.a;
+            // Sequence operations borrow or move a branded owner via Read.
+            // Replay its checked capability row even for non-growing reads.
+            if inst.op == Op::Read && l.ctx.types.name(inst.ty) == l.ctx.world.k.region_seq {
+                let cap = l.ctx.types.arg(inst.ty, 0);
+                let row = l.ctx.types.row(l.ctx.types.node(cap).r2);
+                if row.n != 1 || !put_checked_effect(inout f, in l, w(row.a)) {
+                    return false;
+                }
+            }
             if inst.op == Op::Vector || inst.op == Op::Seq {
                 if !vector_action(inout f, in l, in a, effects, at, inst.op == Op::Seq) {
                     return false;
@@ -1314,47 +1617,42 @@ fn put_actions(
             } else if inst.op == Op::Call {
                 let callee = n32(l.program.op(at));
                 let text = ctx_text(in l.ctx.names, callee);
-                if lists_name(in user_names.as_slice(), in text.as_slice()) {
+                if user_names.try_get(w(callee)).unwrap_or(false) {
+                    let guards = begin_call_guards(inout f, in a, inst.s0, inst.s1);
                     f.acts.words.push(ACTION_CALL);
                     put_ctx_name(inout f.acts, in l.ctx.names, callee);
                     let r = call_row(in calls, in table, span_key(inst.s0, inst.s1));
                     if r == NONE64 {
                         f.acts.words.push(0);
                     } else {
-                        let base = wrapping_mul(r, CALL_ROW_WIDTH);
-                        let n = calls.try_get(wrapping_add(base, CALL_ROW_VAR_COUNT)).unwrap_or(0);
+                        let base = r *% CALL_ROW_WIDTH;
+                        let n = calls.try_get(base +% CALL_ROW_VAR_COUNT).unwrap_or(0);
                         let first_var = table.firsts.try_get(r).unwrap_or(0);
                         // The variables in name order.
-                        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        f.call_order.clear();
                         for v in 0..n {
-                            order.push(v);
+                            f.call_order.push(v);
                         }
-                        for x in 1..order.len() {
+                        for x in 1..f.call_order.len() {
                             let mut y = x;
                             loop {
                                 if y == 0 {
                                     break;
                                 }
-                                let here = order.try_get(y).unwrap_or(0);
-                                let before = order.try_get(wrapping_sub(y, 1)).unwrap_or(0);
+                                let here = f.call_order.try_get(y).unwrap_or(0);
+                                let before = f.call_order.try_get(y -% 1).unwrap_or(0);
                                 let here_name = call_vars
-                                    .try_get(wrapping_add(
-                                        first_var,
-                                        wrapping_mul(here, CALL_VAR_WIDTH)
-                                    ))
+                                    .try_get(first_var +% (here *% CALL_VAR_WIDTH))
                                     .unwrap_or(0);
                                 let before_name = call_vars
-                                    .try_get(wrapping_add(
-                                        first_var,
-                                        wrapping_mul(before, CALL_VAR_WIDTH)
-                                    ))
+                                    .try_get(first_var +% (before *% CALL_VAR_WIDTH))
                                     .unwrap_or(0);
                                 let ht = ctx_text(in l.ctx.names, here_name);
                                 let bt = ctx_text(in l.ctx.names, before_name);
                                 if text_less(in ht.as_slice(), in bt.as_slice()) {
-                                    let _ = order.try_set(y, before);
-                                    let _ = order.try_set(wrapping_sub(y, 1), here);
-                                    y = wrapping_sub(y, 1);
+                                    let _ = f.call_order.try_set(y, before);
+                                    let _ = f.call_order.try_set(y -% 1, here);
+                                    y = y -% 1;
                                 } else {
                                     break;
                                 }
@@ -1362,15 +1660,12 @@ fn put_actions(
                         }
                         f.acts.words.push(n);
                         for x in 0..n {
-                            let v = order.try_get(x).unwrap_or(0);
+                            let v = f.call_order.try_get(x).unwrap_or(0);
                             let name = call_vars
-                                .try_get(wrapping_add(first_var, wrapping_mul(v, CALL_VAR_WIDTH)))
+                                .try_get(first_var +% (v *% CALL_VAR_WIDTH))
                                 .unwrap_or(0);
                             let ty = call_vars
-                                .try_get(wrapping_add(
-                                    wrapping_add(first_var, wrapping_mul(v, CALL_VAR_WIDTH)),
-                                    1
-                                ))
+                                .try_get((first_var +% (v *% CALL_VAR_WIDTH)) +% 1)
                                 .unwrap_or(0);
                             put_ctx_name(inout f.acts, in l.ctx.names, name);
                             if !put_ctx_type(inout f.acts, in l.ctx.names, in l.ctx.types, ty, 0) {
@@ -1383,10 +1678,15 @@ fn put_actions(
                     // polymorphic tail belongs to this particular call site.
                     let target = l.ast.fn_index(callee);
                     if !f.tool_facts && target != NONE64 {
-                        let signature = l.ast.function(target);
-                        let row = l.ctx.types.row(l.ctx.types.node(signature.effects).r2);
+                        let row = l.ctx.types.row(declared_row(in l, target));
                         if row.tail != 0 {
-                            let bound = call_tail(in calls, in call_vars, in table, r, row.tail);
+                            let bound = call_tail(
+                                in calls.as_slice(),
+                                in call_vars.as_slice(),
+                                in table,
+                                r,
+                                row.tail
+                            );
                             if bound == NONE32 || l.ctx.types.kind(bound) != TyKind::Row {
                                 put_opaque(inout f, OPAQUE_INDIRECT);
                             } else if !put_call_effects(
@@ -1399,10 +1699,67 @@ fn put_actions(
                             }
                         }
                     }
+                    end_call_guards(inout f, guards);
                 } else {
                     if !f.tool_facts && injected_pure_prelude(in l, callee, in text.as_slice()) {
                         // These prelude calls only borrow, copy or take no arguments. Their
                         // argument reads are already present in the caller.
+                        continue;
+                    }
+                    // Calls out of a module are pinned to their checked
+                    // interface, just like a body outside the source map.
+                    let mut target = l.ast.fn_index(callee);
+                    if !f.tool_facts && target == NONE64 && l.program.op(at +% CALL_ARGS) == 0 {
+                        target = table_initializer(in l, in text.as_slice());
+                    }
+                    if !f.tool_facts && target != NONE64 {
+                        let guards = begin_call_guards(inout f, in a, inst.s0, inst.s1);
+                        let row_id = declared_row(in l, target);
+                        let signature = l.ctx.types.row(row_id);
+                        let r = call_row(in calls, in table, span_key(inst.s0, inst.s1));
+                        let bound = if signature.tail == 0 {
+                            NONE32
+                        } else {
+                            call_tail(
+                                in calls.as_slice(),
+                                in call_vars.as_slice(),
+                                in table,
+                                r,
+                                signature.tail
+                            )
+                        };
+                        let substituted = bound != NONE32 && l.ctx.types.kind(bound) == TyKind::Row;
+                        let worker = if signature.tail != 0
+                            && signature.n == 0
+                            && (!substituted
+                                || l.ctx.types.row(l.ctx.types.node(bound).r2).tail != 0)
+                        {
+                            worker_effects(in l, row, in header, at, target, signature.tail)
+                        } else {
+                            NONE32
+                        };
+                        if worker != NONE32 {
+                            if !put_call_effects(inout f, in l, worker, header.effects) {
+                                return false;
+                            }
+                        } else if substituted {
+                            for i in 0..w(signature.n) {
+                                if !put_checked_effect(inout f, in l, w(signature.a) +% i) {
+                                    return false;
+                                }
+                            }
+                            if !put_call_effects(
+                                inout f,
+                                in l,
+                                l.ctx.types.node(bound).r2,
+                                header.effects
+                            ) {
+                                return false;
+                            }
+                        } else if !put_call_effects(inout f, in l, row_id, header.effects) {
+                            return false;
+                        }
+                        end_call_guards(inout f, guards);
                         continue;
                     }
                     let split = split_qualified(in text.as_slice());
@@ -1410,17 +1767,34 @@ fn put_actions(
                         put_opaque(inout f, OPAQUE_DIRECT);
                     } else {
                         let left = sub_bytes(in text.as_slice(), 0, split);
-                        let right = sub_bytes(
-                            in text.as_slice(),
-                            wrapping_add(split, 2),
-                            text.len()
-                        );
+                        let right = sub_bytes(in text.as_slice(), split +% 2, text.len());
                         let left_sym = l.ctx.names.lookup(in left.as_slice());
                         let in_world = left_sym != NONE32
                             && l.ctx.world.effect_index(left_sym) != NONE32;
-                        if !in_world {
+                        if !in_world
+                            && !f.tool_facts
+                            && (is_vector_operation(in text)
+                                || profile_operation(
+                                    in l,
+                                    header.effects,
+                                    left_sym,
+                                    in right.as_slice()
+                                ))
+                        {
+                            if !vector_isa && !put_vector_isa(inout f, in l, header.effects) {
+                                return false;
+                            }
+                            vector_isa = true;
+                        } else if !in_world {
                             put_opaque(inout f, OPAQUE_QUALIFIED);
                         } else {
+                            if f.compiler
+                                && l.ctx.names.has_prefix(left_sym, in FOREIGN_PREFIX.as_bytes())
+                            {
+                                put_perform_head(inout f, in l, at, in FOREIGN_EFFECT.as_bytes());
+                                put_foreign_argument(inout f, in left.as_slice());
+                                continue;
+                            }
                             let decl = effect_decl(in a, in left.as_slice());
                             if !f.tool_facts
                                 && decl == none()
@@ -1447,6 +1821,33 @@ fn put_actions(
                             }
                             if !f.tool_facts
                                 && decl == none()
+                                && left.as_slice().eq(in EMIT_EFFECT.as_bytes())
+                                && right.as_slice().eq(in EMIT_OPERATION.as_bytes())
+                                && l.program.op(at +% CALL_ARGS) == 1
+                            {
+                                // The streaming prelude defines Emit[T]::emit(sink item: T).
+                                let value = l.program.op(at +% CALL_ARGS +% 1 +% ARG_VALUE);
+                                let arg = header.value_types.try_get(value).unwrap_or(NONE32);
+                                if arg == NONE32 {
+                                    put_opaque(inout f, OPAQUE_OPERATION);
+                                } else {
+                                    put_perform_head(inout f, in l, at, in left.as_slice());
+                                    f.acts.words.push(1);
+                                    if !put_ctx_type(
+                                        inout f.acts,
+                                        in l.ctx.names,
+                                        in l.ctx.types,
+                                        arg,
+                                        0
+                                    ) {
+                                        return false;
+                                    }
+                                    count_action(inout f);
+                                }
+                                continue;
+                            }
+                            if !f.tool_facts
+                                && decl == none()
                                 && !lint_bytes_eq(in left.as_slice(), in FAIL_NAME.as_bytes())
                             {
                                 // Tensor and other injected operations can
@@ -1465,22 +1866,17 @@ fn put_actions(
                                     in left.as_slice(),
                                     in right.as_slice(),
                                     r,
-                                    in calls,
-                                    in call_vars,
+                                    in calls.as_slice(),
+                                    in call_vars.as_slice(),
                                     in table
                                 ) {
                                     return false;
                                 }
                                 continue;
                             }
-                            let declaration = lint_effect_decl_node(in a, decl);
-                            if !f.tool_facts
-                                && declaration.generics != none()
-                                && list_len(in a, declaration.generics) != 0
-                            {
-                                put_opaque(inout f, OPAQUE_OPERATION);
-                                continue;
-                            }
+                            // The effect's own parameters have checked call
+                            // substitutions in put_effect_arguments. Only
+                            // operation-local parameters remain opaque.
                             let op_id = effect_op(in a, decl, in right.as_slice());
                             if op_id == none() {
                                 put_opaque(inout f, OPAQUE_OPERATION_MISSING);
@@ -1508,8 +1904,8 @@ fn put_actions(
                                         in a,
                                         decl,
                                         row,
-                                        in calls,
-                                        in call_vars,
+                                        in calls.as_slice(),
+                                        in call_vars.as_slice(),
                                         in table
                                     ) {
                                         return false;
@@ -1520,44 +1916,37 @@ fn put_actions(
                         }
                     }
                 }
-            } else if inst.op == Op::Vector {
-                if !f.tool_facts && !vector_isa && !isa_probe(in l, at) {
-                    if !put_vector_isa(inout f, in l, header.effects) {
-                        return false;
-                    }
-                    vector_isa = true;
-                }
             } else if depth == 0 && inst.op == Op::Read {
                 let root = n32(l.program.op(at));
-                let path = l.program.op(wrapping_add(at, READ_PATH));
-                let pass = l.program.op(wrapping_add(at, READ_PASS));
-                let nproj = l.program.op(wrapping_add(at, READ_COUNT));
+                let path = l.program.op(at +% READ_PATH);
+                let pass = l.program.op(at +% READ_PASS);
+                let nproj = l.program.op(at +% READ_COUNT);
                 let moves = pass == PASS_SINK
-                    && mode_of(
-                        inout l.ctx.types,
-                        in l.ctx.names,
-                        in l.ctx.world,
-                        inst.ty,
-                        in bounds
-                    )
+                    && read_mode(in l.ctx.types, in l.ctx.names, in l.ctx.world, inst.ty, in bounds)
                         != TyMode::Copy;
                 if nproj == 0 {
                     put_access(
                         inout f,
                         in l.ctx.names,
                         root,
-                        in path_names(in l.program, path),
+                        in path_names(in l.program, path).as_slice(),
                         pass,
                         moves
                     );
                 } else {
                     for k2 in 0..nproj {
-                        let projection = l.program
-                            .op(wrapping_add(wrapping_add(at, READ_PROJECTIONS), k2));
+                        let projection = l.program.op((at +% READ_PROJECTIONS) +% k2);
                         let mut selected = path_names(in l.program, path);
                         let extra = path_names(in l.program, projection);
                         selected.extend(in extra.as_slice());
-                        put_access(inout f, in l.ctx.names, root, in selected, pass, moves);
+                        put_access(
+                            inout f,
+                            in l.ctx.names,
+                            root,
+                            in selected.as_slice(),
+                            pass,
+                            moves
+                        );
                     }
                 }
             } else if depth == 0 && inst.op == Op::Write {
@@ -1567,15 +1956,15 @@ fn put_actions(
                     put_opaque(inout f, OPAQUE_PLACE);
                 } else {
                     let root = lookup_range(in l.ctx.names, in place.as_slice(), 0, dot);
-                    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                    let mut start = wrapping_add(dot, 1);
+                    f.write_path.clear();
+                    let mut start = dot +% 1;
                     let mut more = dot < place.len();
                     loop {
                         if !more {
                             break;
                         }
                         let piece_end = next_dot(in place.as_slice(), start);
-                        path.push(lookup_range(
+                        f.write_path.push(lookup_range(
                             in l.ctx.names,
                             in place.as_slice(),
                             start,
@@ -1584,18 +1973,25 @@ fn put_actions(
                         if piece_end >= place.len() {
                             more = false;
                         } else {
-                            start = wrapping_add(piece_end, 1);
+                            start = piece_end +% 1;
                         }
                     }
                     if root == NONE32 {
                         return false;
                     }
-                    for q in 0..path.len() {
-                        if path.try_get(q).unwrap_or(NONE32) == NONE32 {
+                    for q in 0..f.write_path.len() {
+                        if f.write_path.try_get(q).unwrap_or(NONE32) == NONE32 {
                             return false;
                         }
                     }
-                    put_access(inout f, in l.ctx.names, root, in path, PASS_INOUT, false);
+                    put_access(
+                        inout f,
+                        in l.ctx.names,
+                        root,
+                        in f.write_path.as_slice(),
+                        PASS_INOUT,
+                        false
+                    );
                 }
             } else if inst.op == Op::Try {
                 let value = l.program.op(at);
@@ -1628,7 +2024,15 @@ fn put_actions(
                 let ty = header.value_types.try_get(value).unwrap_or(NONE32);
                 let callable = l.ctx.types.node(ty);
                 if callable.kind != TyKind::Fn {
-                    put_opaque(inout f, OPAQUE_INDIRECT);
+                    let method = checked_method(in l, f.modules, inst.s0, inst.s1);
+                    if method == MethodEffect::Vector {
+                        if !vector_isa && !put_vector_isa(inout f, in l, header.effects) {
+                            return false;
+                        }
+                        vector_isa = true;
+                    } else if method == MethodEffect::Unresolved {
+                        put_opaque(inout f, OPAQUE_INDIRECT);
+                    }
                 } else if resume != NONE32 && handler_continuation(in l, row, value, resume) {
                     // Resumption re-enters this same body. Its inferred row
                     // must not reintroduce the previous call graph solution.
@@ -1650,10 +2054,10 @@ fn put_actions(
                     continue;
                 }
                 put_access_barrier(inout f);
-                let pool = l.program.op(wrapping_add(at, HANDLE_POOL));
+                let pool = l.program.op(at +% HANDLE_POOL);
                 if !put_handler_effects(
                     inout f,
-                    inout l,
+                    in l,
                     in a,
                     pool,
                     inst.s0,
@@ -1671,7 +2075,7 @@ fn put_actions(
         }
     }
     if depth == 0 {
-        let _ = f.acts.words.try_set(count_at, wrapping_sub(f.actions, first));
+        let _ = f.acts.words.try_set(count_at, f.actions -% first);
     }
     true
 }
@@ -1689,13 +2093,11 @@ const BIND_SLOT: u64 = 4;
 // aliases. Shadowing gets a distinct slot in Place IR.
 fn read_slot_of(in l: L, row: FnRow, value: u64) -> u64 {
     for b in 0..row.bc {
-        let block = l.program.block(wrapping_add(row.b0, b));
+        let block = l.program.block(row.b0 +% b);
         for k in 0..block.ic {
-            let inst = l.program.inst(wrapping_add(block.i0, k));
+            let inst = l.program.inst(block.i0 +% k);
             if w(inst.dest) == value {
-                if inst.op == Op::Read
-                    && l.program.path(l.program.op(wrapping_add(inst.a, READ_PATH))).n == 0
-                {
+                if inst.op == Op::Read && l.program.path(l.program.op(inst.a +% READ_PATH)).n == 0 {
                     return l.program.op(inst.a);
                 }
                 return NONE64;
@@ -1714,21 +2116,20 @@ pub fn handler_continuation(in l: L, row: FnRow, value: u64, resume: u32) -> boo
         }
         let mut bound = NONE64;
         for b in 0..row.bc {
-            let block = l.program.block(wrapping_add(row.b0, b));
+            let block = l.program.block(row.b0 +% b);
             for k in 0..block.ic {
-                let inst = l.program.inst(wrapping_add(block.i0, k));
+                let inst = l.program.inst(block.i0 +% k);
                 if inst.op == Op::Bind
                     && inst.n > BIND_SLOT
-                    && l.program.op(wrapping_add(inst.a, BIND_KIND)) == Pat::Bind
-                    && l.program.op(wrapping_add(inst.a, BIND_SLOT)) == slot
+                    && l.program.op(inst.a +% BIND_KIND) == Pat::Bind
+                    && l.program.op(inst.a +% BIND_SLOT) == slot
                 {
                     if bound != NONE64 {
                         return false;
                     }
                     bound = l.program.op(inst.a);
                 } else if (inst.op == Op::Write
-                    || (inst.op == Op::Read
-                        && l.program.op(wrapping_add(inst.a, READ_PASS)) == PASS_INOUT))
+                    || (inst.op == Op::Read && l.program.op(inst.a +% READ_PASS) == PASS_INOUT))
                     && l.program.op(inst.a) == slot
                 {
                     return false;
@@ -1745,7 +2146,7 @@ pub fn handler_continuation(in l: L, row: FnRow, value: u64, resume: u32) -> boo
 
 fn put_handler_effects(
     inout f: Facts,
-    inout l: L,
+    in l: L,
     in a: Ast,
     pool: u64,
     start: u64,
@@ -1753,7 +2154,7 @@ fn put_handler_effects(
     in calls: ChunkSeq[u64],
     in call_vars: ChunkSeq[u32],
     in table: CallTable,
-    in user_names: ChunkSeq[u8],
+    in user_names: ChunkSeq[bool],
     in bounds: Bounds,
     depth: u64
 ) -> bool {
@@ -1786,27 +2187,24 @@ fn put_handler_effects(
         put_ctx_name(inout f.acts, in l.ctx.names, handler.eff_name);
         f.acts.words.push(handler.arg_ty_count);
         for k in 0..handler.arg_ty_count {
-            let arg = n32(l.ast.x(wrapping_add(handler.arg_ty_start, k)));
+            let arg = n32(l.ast.x(handler.arg_ty_start +% k));
             if !put_ctx_type(inout f.acts, in l.ctx.names, in l.ctx.types, arg, 0) {
                 return false;
             }
         }
         count_action(inout f);
         let mut complete = depth < MAX_HANDLER_DEPTH;
-        let clauses = wrapping_add(1, handler.op_count);
-        for j in 0..wrapping_add(1, clauses) {
+        let clauses = 1 +% handler.op_count;
+        for j in 0..(1 +% clauses) {
             let mut resume = NONE32;
             let body = if j == 0 {
                 handler.body
             } else {
-                let clause = l.ast.clause(wrapping_add(handler.return_clause, wrapping_sub(j, 1)));
+                let clause = l.ast.clause(handler.return_clause +% (j -% 1));
                 // Only operation clauses have a continuation. It follows
                 // all operation arguments and any handler state pattern.
                 if j > 1 && clause.pattern_count != 0 {
-                    let last = wrapping_add(
-                        clause.pattern_start,
-                        wrapping_sub(clause.pattern_count, 1)
-                    );
+                    let last = clause.pattern_start +% (clause.pattern_count -% 1);
                     let pattern = l.ast.pt(l.ast.x(last));
                     if pattern.kind == Pat::Bind {
                         resume = n32(pattern.a);
@@ -1816,7 +2214,8 @@ fn put_handler_effects(
             };
             let ex = l.ast.ex(body);
             let kind = if j == 0 { NK_BODY } else { NK_CLAUSE };
-            let name = nested_name(inout l, kind, ex.s0, ex.s1);
+            let spelling = nested_spelling(kind, ex.s0, ex.s1);
+            let name = l.ctx.names.lookup(in spelling.as_slice());
             let mut fi = NONE64;
             for k in 0..l.program.fn_count() {
                 if l.program.function(k).name == name {
@@ -1838,7 +2237,7 @@ fn put_handler_effects(
             }
             complete = put_actions(
                 inout f,
-                inout l,
+                in l,
                 in a,
                 fi,
                 effects,
@@ -1848,7 +2247,7 @@ fn put_handler_effects(
                 in user_names,
                 in bounds,
                 resume,
-                wrapping_add(depth, 1)
+                depth +% 1
             );
             f.scopes.truncate(scope);
             if !complete {
@@ -1890,15 +2289,15 @@ fn lists_name(in list: Slice[u8], in name: Slice[u8]) -> bool {
             if lint_bytes_eq(in list[start..i], in name) {
                 return true;
             }
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
     false
 }
 
 fn call_tail(
-    in calls: ChunkSeq[u64],
-    in vars: ChunkSeq[u32],
+    in calls: Slice[u64],
+    in vars: Slice[u32],
     in table: CallTable,
     r: u64,
     tail: u32
@@ -1906,13 +2305,13 @@ fn call_tail(
     if r == NONE64 {
         return NONE32;
     }
-    let base = wrapping_mul(r, CALL_ROW_WIDTH);
-    let n = calls.try_get(wrapping_add(base, CALL_ROW_VAR_COUNT)).unwrap_or(0);
+    let base = r *% CALL_ROW_WIDTH;
+    let n = calls.try_get(base +% CALL_ROW_VAR_COUNT).unwrap_or(0);
     let first = table.firsts.try_get(r).unwrap_or(0);
     for i in 0..n {
-        let pair = wrapping_add(first, wrapping_mul(i, CALL_VAR_WIDTH));
-        if vars.try_get(pair).unwrap_or(NONE32) == wrapping_sub(tail, 1) {
-            return vars.try_get(wrapping_add(pair, 1)).unwrap_or(NONE32);
+        let pair = first +% (i *% CALL_VAR_WIDTH);
+        if vars.try_get(pair).unwrap_or(NONE32) == (tail -% 1) {
+            return vars.try_get(pair +% 1).unwrap_or(NONE32);
         }
     }
     NONE32
@@ -1927,27 +2326,48 @@ fn next_dot(in text: Slice[u8], from: u64) -> u64 {
         if text.try_get(i).unwrap_or(0) == 46 {
             break i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
 // The facts of the parsed module `a` over its lowered world, or why there
 // are none.
-pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
+pub fn lint_facts(in a: Ast, in w: LintWorld) -> LintFacts {
     let surface = lint_engine_surface(in a);
     if (surface != SURFACE_UNKNOWN && surface != SURFACE_ADMITTED)
         || !lint_engine_structure_ok(in a)
     {
         return declined(LINT_DECLINED_SURFACE);
     }
-    checked_lint_facts(in a, inout w, false, false)
+    checked_lint_facts(in a, in w, false, false)
 }
 
-pub fn lint_facts_in_graph(in a: Ast, inout w: LintWorld) -> LintFacts {
+pub fn lint_facts_in_graph(in a: Ast, in w: LintWorld) -> LintFacts {
     if !lint_engine_structure_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
-    checked_lint_facts(in a, inout w, false, true)
+    checked_lint_facts(in a, in w, false, true)
+}
+
+const TABLE_PREFIX: Str = "$table$";
+
+// Stage 2 replaces aggregate constant reads by a zero-argument
+// $table$NAME call. Resolve the exact constant in the checked world,
+// keeping its checked signature even when it has no emitted IR body.
+fn table_initializer(in l: L, in text: Slice[u8]) -> u64 {
+    let prefix = TABLE_PREFIX.as_bytes();
+    if text.len() <= prefix.len() || !bytes_at(in text, 0, in prefix) {
+        return NONE64;
+    }
+    let name = l.ctx.names.lookup(in text[prefix.len()..text.len()]);
+    let target = l.ast.fn_index(name);
+    if target != NONE64 {
+        let f = l.ast.function(target);
+        if f.constant && f.has_body && f.param_count == 0 {
+            return target;
+        }
+    }
+    NONE64
 }
 
 // The checker injects the four Option methods together. Exclude these
@@ -1976,7 +2396,7 @@ fn injected_pure_prelude(in l: L, sym: u32, in text: Slice[u8]) -> bool {
     }
     let i = l.ast.fn_index(sym);
     if i == NONE64 {
-        return false;
+        return width;
     }
     let method = l.ast.function(i);
     let ty = l.ctx.types.node(method.effects);
@@ -1998,30 +2418,30 @@ fn string_prelude_name(in text: Slice[u8]) -> bool {
 }
 
 // `lint_facts` for `vesper tool-facts lint`, which applies no input budget.
-pub fn lint_facts_unbudgeted(in a: Ast, inout w: LintWorld) -> LintFacts {
+pub fn lint_facts_unbudgeted(in a: Ast, in w: LintWorld) -> LintFacts {
     if !lint_structure_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
-    checked_lint_facts(in a, inout w, true, false)
+    checked_lint_facts(in a, in w, true, false)
 }
 
 fn checked_lint_facts(
     in a: Ast,
-    inout w: LintWorld,
+    in w: LintWorld,
     tool_facts: bool,
     package_graph: bool
 ) -> LintFacts {
     let builtins = ChunkSeq::new[u8]();
-    encode_module(in a, inout w, in builtins, tool_facts, package_graph)
+    encode_module(in a, in w, in builtins, tool_facts, package_graph)
 }
 
 // Include methods from the checker's actual Option prelude as non-source
 // functions. Check the unmerged module first so prelude support never admits
 // generic implementations written in source. Shadowed prelude methods fail
 // the inventory check below.
-pub fn facts_with_prelude(sink a: Ast, sink option: Ast, inout w: LintWorld) -> (Ast, LintFacts) {
-    if option.m_items.len() == 0 || !lint_surface_ok(in a) {
-        let facts = lint_facts(in a, inout w);
+pub fn facts_with_prelude(sink a: Ast, in option: Ast, in w: LintWorld) -> (Ast, LintFacts) {
+    if option.m_items.is_empty() || !lint_surface_ok(in a) {
+        let facts = lint_facts(in a, in w);
         return (a, facts);
     }
     let ids = sorted_entries(in option, false);
@@ -2031,31 +2451,161 @@ pub fn facts_with_prelude(sink a: Ast, sink option: Ast, inout w: LintWorld) -> 
         builtins.extend(in name.as_slice());
         builtins.push(0);
     }
-    let mut modules = ChunkSeq::new[Ast]();
-    modules.push(sink a);
-    modules.push(sink option);
-    let combined = ast_merge(in modules);
-    let facts = encode_module(in combined, inout w, in builtins, false, false);
+    let source_functions = a.fns.len();
+    let mut combined = a;
+    append_items(inout combined, in option);
+    let mut facts = encode_module(in combined, in w, in builtins, false, false);
+    facts.source_functions = source_functions;
     (combined, facts)
 }
 
 fn encode_module(
     in a: Ast,
-    inout w: LintWorld,
+    in w: LintWorld,
     in builtins: ChunkSeq[u8],
     tool_facts: bool,
     package_graph: bool
 ) -> LintFacts {
-    if !lint_types_within_depth(in w.l.ctx.types) {
+    let table = call_table(in w.calls);
+    encode_indexed(in a, in w, in builtins, tool_facts, package_graph, in table)
+}
+
+// Stage 2 places the assembly slot in the upper word. Renamed ASTs
+// already use the virtual concatenation in the lower word. Keep synthetic
+// specializations outside the authored address space.
+pub fn lint_offset(offset: u64, modules: u64) -> u64 {
+    if (offset >> SPAN_HALF_BITS) < modules {
+        w(n32(offset))
+    } else {
+        offset
+    }
+}
+
+fn normalize_spans(inout rows: ChunkSeq[SpanRow], modules: u64) {
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get_mut(i) {
+            row.start = lint_offset(row.start, modules);
+            row.end = lint_offset(row.end, modules);
+        }
+    }
+    // The high word sorts by assembly slot. The low word sorts by
+    // authored file offset, which can visit the modules in another order.
+    // Restore the order required by World.find_span after renumbering.
+    @vesper/check-data::world::sort_span_rows(inout rows);
+}
+
+pub fn compiler_lint_world(
+    sink low: L,
+    modules: u64,
+    sink calls: ChunkSeq[u64],
+    sink call_vars: ChunkSeq[u32]
+) -> LintWorld {
+    let mut l = low;
+    normalize_spans(inout l.ctx.world.partial_ops, modules);
+    normalize_spans(inout l.ctx.world.overflow_ops, modules);
+    for i in 0..l.program.insts.len() {
+        if let Option::Some(inst) = l.program.insts.try_get_mut(i) {
+            inst.s0 = lint_offset(inst.s0, modules);
+            inst.s1 = lint_offset(inst.s1, modules);
+        }
+    }
+    for i in 0..l.ast.pms.len() {
+        if let Option::Some(p) = l.ast.pms.try_get_mut(i) {
+            p.s0 = lint_offset(p.s0, modules);
+            p.s1 = lint_offset(p.s1, modules);
+        }
+    }
+    for i in 0..l.program.tags.len() {
+        if l.program.tags.try_get(i) == Option::Some(Tag::SourceOffset) {
+            let span = l.program.op(i);
+            let _ = l.program.ops.try_set(i, lint_offset(span, modules));
+        }
+    }
+    // Original native functions store a row id in the header. Lifted
+    // functions and wire programs already store the Row type id.
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        let target = l.ast.fn_index(f.name);
+        if target < l.native_effect_row_limit {
+            let mut at = f.ha +% 1;
+            for _ in 0..l.program.op(f.ha) {
+                at = at +% ((PARAM_HEAD +% PARAM_TAIL) +% l.program.op(at +% 2));
+            }
+            let row = l.ast.function(target).effects;
+            let ty = l.ctx.types.row_type(row);
+            let _ = l.program.ops.try_set(at +% 1, w(ty));
+        }
+    }
+    for i in 0..l.native_effect_row_limit {
+        if let Option::Some(f) = l.ast.fns.try_get_mut(i) {
+            f.effects = l.ctx.types.row_type(f.effects);
+        }
+    }
+    l.native_effect_row_limit = 0;
+    indexed_world(sink l, modules, sink calls, sink call_vars)
+}
+
+fn declared_row(in l: L, target: u64) -> u32 {
+    let effects = l.ast.function(target).effects;
+    if target < l.native_effect_row_limit {
+        return effects;
+    }
+    let ty = l.ctx.types.node(effects);
+    if ty.kind == TyKind::Row {
+        ty.r2
+    } else {
+        NONE32
+    }
+}
+
+// The compiler already checked each module in its package. Retain
+// module-local edges and use checked signatures at module boundaries.
+// An unused bounded method has no entry in the specialized program.
+// Its source name is present in the checked generic program.
+pub fn missing_generic_body(in a: Ast, in low: L) -> bool {
+    for entry in module_entries(in a, false).as_slice() {
+        let owner = entry_owner(entry);
+        let node = lint_fn_node(in a, entry_id(entry));
+        if node.body == none() {
+            continue;
+        }
+        if node.generics != none()
+            || (owner != none() && lint_impl_node(in a, owner).generics != none())
+        {
+            let name = entry_name(in a, entry);
+            let symbol = low.ctx.names.lookup(in name.as_slice());
+            if symbol == NONE32 || low.ast.fn_index(symbol) == NONE64 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn lint_compiler_facts(in a: Ast, in world: LintWorld, in table: CallTable) -> LintFacts {
+    let builtins = ChunkSeq::new[u8]();
+    encode_indexed(in a, in world, in builtins, false, true, in table)
+}
+
+fn encode_indexed(
+    in a: Ast,
+    in w: LintWorld,
+    in builtins: ChunkSeq[u8],
+    tool_facts: bool,
+    package_graph: bool,
+    in table: CallTable
+) -> LintFacts {
+    if !w.types_valid {
         return declined(LINT_DECLINED_TYPE_COMPLEXITY);
     }
     let ids = sorted_entries(in a, tool_facts);
     // Separate authored functions from lifts and injected methods.
-    let mut user_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut user_names = ChunkSeq::new[bool]();
+    user_names.resize(w.l.ctx.names.len(), false);
     for i in 0..ids.len() {
         let t = entry_name(in a, ids.try_get(i).unwrap_or(0));
-        user_names.extend(in t.as_slice());
-        user_names.push(0);
+        let sym = w.l.ctx.names.lookup(in t.as_slice());
+        let _ = user_names.try_set(widen_u64(sym), true);
     }
     if package_graph {
         // Resolve every authored name to a distinct lowered row. The IR
@@ -2066,6 +2616,18 @@ fn encode_module(
             let text = entry_name(in a, id);
             let symbol = w.l.ctx.names.lookup(in text.as_slice());
             let row = w.l.ast.fn_index(symbol);
+            // Trait elaboration can replace a generic declaration by
+            // specialized bodies. Keep the remaining module checkable
+            // and record the missing source body explicitly below.
+            if w.modules != 0 && row == NONE64 && symbol != previous {
+                let node = lint_fn_node(in a, entry_id(id));
+                if list_len(in a, node.generics) != 0
+                    && ir_function(in w, in text.as_slice()) == NONE64
+                {
+                    previous = symbol;
+                    continue;
+                }
+            }
             if symbol == NONE32
                 || symbol == previous
                 || row == NONE64
@@ -2085,21 +2647,25 @@ fn encode_module(
                 && !(!tool_facts
                     && (injected_pure_prelude(in w.l, f.name, in t.as_slice())
                         || string_prelude_name(in t.as_slice()))
-                    && !lists_name(in user_names.as_slice(), in t.as_slice()))
+                    && !user_names.try_get(widen_u64(f.name)).unwrap_or(false))
             {
-                named = wrapping_add(named, 1);
+                named = named +% 1;
             }
         }
         if named != ids.len() {
             return declined(LINT_DECLINED_FUNCTIONS);
         }
     }
-    let table = call_table(in w.calls);
     let mut f = Facts {
+        call_order: ChunkSeq::new[u64](),
+        write_path: ChunkSeq::new[u32](),
         tool_facts,
+        compiler: w.modules != 0,
+        modules: w.modules,
         owner: NONE32,
         declared: NONE32,
         scopes: ChunkSeq::new[HandlerScope](),
+        guards: isa_guards(in a),
         acts: Out { words: ChunkSeq::new[u64](), blob: ChunkSeq::new[u8](), too_deep: false },
         opaque: ChunkSeq::new[u8](),
         path_at: ChunkSeq::new[u64](),
@@ -2118,7 +2684,7 @@ fn encode_module(
         let full_name = entry_name(in a, ids.try_get(i).unwrap_or(0));
         put_text(inout f.acts, in full_name.as_slice());
         starts.push(name_start);
-        lens.push(wrapping_sub(f.acts.blob.len(), name_start));
+        lens.push(f.acts.blob.len() -% name_start);
         bases.push(f.actions);
         f.acts.words.push(flag(!lists_name(in builtins.as_slice(), in full_name.as_slice())));
         body_words.push(f.acts.words.len());
@@ -2141,12 +2707,12 @@ fn encode_module(
         } else {
             list_len(in a, outer)
         };
-        f.acts.words.push(wrapping_add(no, ng));
-        for g in 0..wrapping_add(no, ng) {
+        f.acts.words.push(no +% ng);
+        for g in 0..(no +% ng) {
             let id = if g < no {
                 list_at(in a, outer, g)
             } else {
-                list_at(in a, node.generics, wrapping_sub(g, no))
+                list_at(in a, node.generics, g -% no)
             };
             let gn = generic_node(in a, id);
             put_parse_name(inout f.acts, in a, gn.name);
@@ -2166,7 +2732,7 @@ fn encode_module(
         if !put_parse_effects(inout f.acts, in a, node.effects, 0) {
             return declined(LINT_DECLINED_TYPE);
         }
-        let fi = ir_function(in w.l, in full_name.as_slice());
+        let fi = ir_function(in w, in full_name.as_slice());
         if fi == NONE64 && tool_facts {
             return declined(LINT_DECLINED_BODY);
         }
@@ -2192,7 +2758,7 @@ fn encode_module(
             put_opaque(inout f, OPAQUE_SPECIALIZED);
         } else if !put_actions(
             inout f,
-            inout w.l,
+            in w.l,
             in a,
             fi,
             node.effects,
@@ -2216,12 +2782,13 @@ fn encode_module(
         }
     }
     LintFacts {
+        source_functions: a.fns.len(),
         words: f.acts.words,
         blob: f.acts.blob,
         declined: 0,
         name_starts: starts,
         name_lens: lens,
-        body_words: body_words,
+        body_words,
         opaque: f.opaque,
         path_at: f.path_at,
         path_count: f.path_count,
@@ -2279,10 +2846,12 @@ fn put_parse_param(inout o: Out, in a: Ast, id: u32, self_ty: u32) -> bool {
 
 // The field names of the structure a parameter's type names
 // (`ParameterFacts::struct_fields`).
-fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
+fn put_struct_fields(inout o.{blob, words}: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
     let p = lint_param_node(in a, id);
     let n = type_at(in a, param_type(in a, p, self_ty));
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let count_at = o.words.len();
+    o.words.push(0);
+    let mut count: u64 = 0;
     if n.kind == TYPE_NAMED {
         let text = name_text(in a, n.a);
         let sym = l.ctx.names.lookup(in text.as_bytes());
@@ -2292,23 +2861,27 @@ fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
                 let adt = l.ctx.world.adt(at);
                 if !adt.is_enum {
                     for v in 0..widen_u64(adt.vn) {
-                        let variant = l.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+                        let variant = l.ctx.world.variant(widen_u64(adt.va) +% v);
                         for k in 0..widen_u64(variant.fc) {
-                            let field = l.ctx.world.field(wrapping_add(widen_u64(variant.fa), k));
-                            names.push(field.name);
+                            let field = l.ctx.world.field(widen_u64(variant.fa) +% k);
+                            put_ctx_name(inout o, in l.ctx.names, field.name);
+                            count = count +% 1;
                         }
                     }
                 }
             }
         }
     }
-    o.words.push(names.len());
-    for i in 0..names.len() {
-        put_ctx_name(inout o, in l.ctx.names, names.try_get(i).unwrap_or(0));
-    }
+    let _ = o.words.try_set(count_at, count);
 }
 
 // ---------------------------------------------------------------- shorthand
+
+copy struct ReadSpan {
+    value: u32,
+    start: u64,
+    end: u64
+}
 
 // The candidates of the field shorthand lint (`field_shorthand` of
 // src/tooling/lint.rs before its token check): for each `Data`
@@ -2317,55 +2890,27 @@ fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
 // each and the span: `function start, length, field start, length, start,
 // end`. A lifted row leaves the function name empty so the caller can
 // resolve the candidate against an enclosing authored function span.
-pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -> ChunkSeq[u64] {
-    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..w.l.program.fn_count() {
-        order.push(i);
-    }
-    for x in 1..order.len() {
-        let mut y = x;
-        loop {
-            if y == 0 {
-                break;
-            }
-            let here = ctx_text(
-                in w.l.ctx.names,
-                w.l.program.function(order.try_get(y).unwrap_or(0)).name
-            );
-            let before = ctx_text(
-                in w.l.ctx.names,
-                w.l.program.function(order.try_get(wrapping_sub(y, 1)).unwrap_or(0)).name
-            );
-            if text_less(in here.as_slice(), in before.as_slice()) {
-                let hv = order.try_get(y).unwrap_or(0);
-                let _ = order.try_set(y, order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
-                let _ = order.try_set(wrapping_sub(y, 1), hv);
-                y = wrapping_sub(y, 1);
-            } else {
-                break;
-            }
-        }
-    }
-    for o in 0..order.len() {
-        let fi = order.try_get(o).unwrap_or(0);
+pub fn lint_shorthand_candidates(in w: LintWorld, inout blob: ChunkSeq[u8]) -> ChunkSeq[u64] {
+    let mut reads = ChunkSeq::new[ReadSpan]();
+    // The consumer orders the mapped findings by source span. Sorting all
+    // dependency functions by name first incurred quadratic scratch space.
+    let mut rows = ChunkSeq::new[u64]();
+    for fi in 0..w.l.program.fn_count() {
         let row = w.l.program.function(fi);
         let header = header_of(in w.l.program, row);
         let fname = ctx_text(in w.l.ctx.names, row.name);
         let lifted = has_prefix_dollar(in fname.as_slice());
         // Plain sink reads of local bindings or captures: value id -> span.
-        let mut read_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut read_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut read_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        reads.clear();
         for b in 0..row.bc {
-            let bk = w.l.program.block(wrapping_add(row.b0, b));
+            let bk = w.l.program.block(row.b0 +% b);
             for k in 0..bk.ic {
-                let inst = w.l.program.inst(wrapping_add(bk.i0, k));
+                let inst = w.l.program.inst(bk.i0 +% k);
                 if inst.op == Op::Read {
                     let root = n32(w.l.program.op(inst.a));
-                    let pass = w.l.program.op(wrapping_add(inst.a, READ_PASS));
-                    let path = w.l.program.op(wrapping_add(inst.a, READ_PATH));
-                    let nproj = w.l.program.op(wrapping_add(inst.a, READ_COUNT));
+                    let pass = w.l.program.op(inst.a +% READ_PASS);
+                    let path = w.l.program.op(inst.a +% READ_PATH);
+                    let nproj = w.l.program.op(inst.a +% READ_COUNT);
                     let mut bound = false;
                     for q in 0..header.bindings.len() {
                         if header.bindings.try_get(q).unwrap_or(NONE32) == root {
@@ -2374,30 +2919,25 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
                         }
                     }
                     if pass == PASS_SINK && nproj == 0 && w.l.program.path(path).n == 0 && bound {
-                        read_values.push(inst.dest);
-                        read_starts.push(inst.s0);
-                        read_ends.push(inst.s1);
+                        reads.push(ReadSpan { value: inst.dest, start: inst.s0, end: inst.s1 });
                     }
                 }
             }
         }
         for b in 0..row.bc {
-            let bk = w.l.program.block(wrapping_add(row.b0, b));
+            let bk = w.l.program.block(row.b0 +% b);
             for k in 0..bk.ic {
-                let inst = w.l.program.inst(wrapping_add(bk.i0, k));
+                let inst = w.l.program.inst(bk.i0 +% k);
                 if inst.op != Op::Data {
                     continue;
                 }
-                let n = w.l.program.op(wrapping_add(inst.a, DATA_COUNT));
+                let n = w.l.program.op(inst.a +% DATA_COUNT);
                 for q in 0..n {
-                    let field_at = wrapping_add(
-                        wrapping_add(inst.a, DATA_FIELDS),
-                        wrapping_mul(q, PAIR_WORDS)
-                    );
+                    let field_at = (inst.a +% DATA_FIELDS) +% (q *% PAIR_WORDS);
                     let field = n32(w.l.program.op(field_at));
-                    let value = n32(w.l.program.op(wrapping_add(field_at, PAIR_SECOND)));
-                    for r in 0..read_values.len() {
-                        if read_values.try_get(r).unwrap_or(NONE32) == value {
+                    let value = n32(w.l.program.op(field_at +% PAIR_SECOND));
+                    for read in reads.as_slice() {
+                        if read.value == value {
                             rows.push(blob.len());
                             if lifted {
                                 rows.push(0);
@@ -2409,8 +2949,8 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
                             rows.push(blob.len());
                             rows.push(ftext.len());
                             blob.extend(in ftext.as_slice());
-                            rows.push(read_starts.try_get(r).unwrap_or(0));
-                            rows.push(read_ends.try_get(r).unwrap_or(0));
+                            rows.push(read.start);
+                            rows.push(read.end);
                         }
                     }
                 }
@@ -2506,17 +3046,11 @@ fn json_types(inout o: ChunkSeq[u8], in a: Ast, list: u32, indent: u64, depth: u
     }
     o.push(91);
     for i in 0..n {
-        json_newline(inout o, wrapping_add(indent, JSON_INDENT));
-        if !json_type(
-            inout o,
-            in a,
-            list_at(in a, list, i),
-            wrapping_add(indent, JSON_INDENT),
-            wrapping_add(depth, 1)
-        ) {
+        json_newline(inout o, indent +% JSON_INDENT);
+        if !json_type(inout o, in a, list_at(in a, list, i), indent +% JSON_INDENT, depth +% 1) {
             return false;
         }
-        if wrapping_add(i, 1) < n {
+        if (i +% 1) < n {
             o.push(44);
         }
     }
@@ -2531,16 +3065,16 @@ fn json_type(inout o: ChunkSeq[u8], in a: Ast, t: u32, indent: u64, depth: u64) 
         return false;
     }
     let n = type_at(in a, t);
-    let inner = wrapping_add(indent, JSON_INDENT);
+    let inner = indent +% JSON_INDENT;
     if n.kind == TYPE_NAMED {
         json_text(inout o, in "{");
         json_newline(inout o, inner);
         json_text(inout o, in "\"Named\": [");
-        json_newline(inout o, wrapping_add(inner, JSON_INDENT));
+        json_newline(inout o, inner +% JSON_INDENT);
         json_name(inout o, in a, n.a);
         o.push(44);
-        json_newline(inout o, wrapping_add(inner, JSON_INDENT));
-        if !json_types(inout o, in a, n.b, wrapping_add(inner, JSON_INDENT), depth) {
+        json_newline(inout o, inner +% JSON_INDENT);
+        if !json_types(inout o, in a, n.b, inner +% JSON_INDENT, depth) {
             return false;
         }
         json_newline(inout o, inner);
@@ -2576,7 +3110,7 @@ pub fn lint_effect_json(in a: Ast, node: FnNode, index: u64, indent: u64) -> Chu
         return o;
     }
     let e = lint_effect_node(in a, list_at(in a, row.instances, index));
-    let inner = wrapping_add(indent, JSON_INDENT);
+    let inner = indent +% JSON_INDENT;
     json_text(inout o, in "{");
     json_newline(inout o, inner);
     json_text(inout o, in "\"label\": ");
