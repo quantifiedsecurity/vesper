@@ -394,10 +394,18 @@ More values give the boundary something to reach through.
   cell in a field: a call that receives the box contends the payload. Assigning
   a box rebuilds the product, and every earlier snapshot keeps the old payload,
   which is the strong update of the payload at the owner's place. Unpacking a
-  box whose payload holds a cell that no worker can reach yet is not modelled:
-  the name would bind a copy, and a store through the copy would not reach the
-  box. That program is undecided, and the box is unpacked freely once a
-  boundary has contended the cell.
+  box whose payload holds a cell that no worker can reach yet depends on who
+  owns the box. A box a `let` introduced is owned, so `Box(x)` moves the
+  payload out: `x` is its only owner and nothing is written back. A box
+  behind a parameter, or a field of one, is borrowed: `x` is an `in` borrow
+  of the payload and the place is frozen while the arm runs (writing it is
+  `E0301`, as the manuscript's borrowed matching says), so a store through
+  `x` is a store to the box's cell, and the payload `x` ends with becomes the
+  payload of the place at the end of the arm. Inside that arm the box is not
+  unpacked again and is not passed to a call, since either could write the
+  payload that `x` stands for; those programs are undecided. A box whose owner is not known
+  (a name a pattern bound, a place with a computed index) leaves the program
+  undecided. A cell that a boundary has contended is unpacked freely.
 
 - A user enum with two to eight variants is a product: one selector for each
   variant but the last, then one slot for each field of each variant, in

@@ -12,7 +12,7 @@ use std::{fs, path::PathBuf};
 const FIXTURE_DIR: &str = "tests/accept/contend_strip";
 
 /// The number of programs in it. A lost file fails the count.
-const FIXTURE_COUNT: usize = 35;
+const FIXTURE_COUNT: usize = 38;
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = support::repo_root().join(FIXTURE_DIR);
@@ -58,7 +58,7 @@ fn facts_that_follow_without_the_cells_survive_a_sharing_boundary() {
 const DECLINE_DIR: &str = "tests/decline/contend_strip";
 
 /// How many programs the decline directory holds.
-const DECLINE_COUNT: usize = 16;
+const DECLINE_COUNT: usize = 18;
 
 /// The reason `vesper check` gives when the contract pass declines.
 const DECLINE_REASON: &str = "source-contracts";

@@ -256,6 +256,13 @@ copy struct Post {
     pred: Pred
 }
 
+// A local that a `let` introduced, at its place in the frame: the box it holds is owned, so an
+// unpack moves the payload out. A parameter is borrowed, and every other name is unknown.
+copy struct OwnedLocal {
+    name: u32,
+    index: u64
+}
+
 struct Prover {
     ctx: Context,
     wires: ChunkSeq[u64],
@@ -280,6 +287,9 @@ struct Prover {
     result_ty: u32,
     result_pred: Pred,
     posts: ChunkSeq[Post],
+    owned: ChunkSeq[OwnedLocal],
+    // The roots of the boxes a borrowed unpack is running an arm for.
+    unpacking: ChunkSeq[u32],
     // Which functions are the injected builtins (flagged by node index): the
     // prelude's `parallel_for` has a model, a program's own is an ordinary
     // function whatever its name and generics.
@@ -1139,6 +1149,7 @@ fn enum_bind(
         if (!typed(shape_of(item)) && item.kind != V_PRODUCT) || has_exclusive_cell(in p, item, 0) {
             return false;
         }
+        disown(inout p, child.a);
         fr.locals.push(Local { name: child.a, val: item });
     }
     true
@@ -1996,9 +2007,87 @@ fn present_value(
     option_pack(inout p, tag, item)
 }
 
-// `match b { Box(x) => body }`: the arm binds the heap block's payload. A
-// payload that holds an exclusive cell is not bound: the name would be a
-// copy, and a store through it would never reach the box.
+const UNPACK_MOVED: u64 = 0;
+const UNPACK_BORROWED: u64 = 1;
+const UNPACK_UNKNOWN: u64 = 2;
+
+// The place of the innermost local named `name`, or the frame's length when there is none.
+fn local_at(in fr: Frame, name: u32) -> u64 {
+    let mut at = fr.locals.len();
+    let mut i = at;
+    while i != 0 {
+        i = i -% 1;
+        if let Option::Some(l) = fr.locals.try_get(i) {
+            if l.name == name {
+                at = i;
+                break;
+            }
+        }
+    }
+    at
+}
+
+// How the box a name holds is unpacked: a parameter's box is borrowed, a `let` local's is owned.
+fn unpack_site(in p: Prover, in fr: Frame, in entry: ChunkSeq[Local], name: u32) -> u64 {
+    let at = local_at(in fr, name);
+    if at < entry.len() {
+        return UNPACK_BORROWED;
+    }
+    if let_owned(in p, name, at) {
+        return UNPACK_MOVED;
+    }
+    UNPACK_UNKNOWN
+}
+
+// The name no longer stands for a `let` local: a pattern binds it now.
+fn disown(inout p: Prover, name: u32) {
+    let mut kept = 0u64;
+    for i in 0..p.owned.len() {
+        if let Option::Some(o) = p.owned.try_get(i) {
+            if o.name != name {
+                let _ = p.owned.try_set(kept, o);
+                kept = kept +% 1;
+            }
+        }
+    }
+    p.owned.truncate(kept);
+}
+
+// Whether an arm of a borrowed unpack of the box at `root` is running.
+fn is_unpacking(in p: Prover, root: u32) -> bool {
+    for i in 0..p.unpacking.len() {
+        if p.unpacking.try_get(i) == Option::Some(root) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the place `id` is rooted at a box whose borrowed arm is running.
+fn reaches_unpacking(in a: Ast, in p: Prover, id: u32) -> bool {
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, id, inout steps);
+    root != none() && is_unpacking(in p, root)
+}
+
+// Whether the local at `index` is one a `let` introduced.
+fn let_owned(in p: Prover, name: u32, index: u64) -> bool {
+    for i in 0..p.owned.len() {
+        if let Option::Some(o) = p.owned.try_get(i) {
+            if o.name == name && o.index == index {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `match b { Box(x) => body }`: the arm binds the heap block's payload. An owned box moves its
+// payload out. A box behind a parameter is borrowed: `x` is an `in` borrow of the payload, the
+// place is frozen while the arm runs (writing it is E0301), and a store through `x` reaches the
+// cell the box holds, so the payload `x` ends with goes back to the place. Any other box that
+// holds an exclusive cell (a name a pattern bound, a place with a computed index) is not unpacked:
+// whose cell the name would be is not known.
 fn box_match(
     in a: Ast,
     inout p: Prover,
@@ -2028,16 +2117,87 @@ fn box_match(
         return unknown();
     }
     let item = kid(in p, scrutinee, 0);
-    if item.kind == V_UNKNOWN || has_exclusive_cell(in p, item, 0) {
+    if item.kind == V_UNKNOWN {
         return unknown();
+    }
+    // A borrowed unpack remembers the place the payload goes back to.
+    let mut borrowed_root = none();
+    let mut borrowed_steps = ChunkSeq::new[Step]();
+    if has_exclusive_cell(in p, item, 0) {
+        let root = place_root(in a, e.a, inout borrowed_steps);
+        if root == none() {
+            // A call's result is a temporary that nothing else owns.
+            if expr_at(in a, e.a).kind != EX_CALL {
+                return unknown();
+            }
+        } else {
+            let site = unpack_site(in p, in fr, in entry, root);
+            if site == UNPACK_BORROWED {
+                // The place is shared with the running arm, whose name holds the payload: a
+                // second unpack of it would read the payload as the first one left it.
+                if is_unpacking(in p, root) {
+                    return unknown();
+                }
+                borrowed_root = root;
+            } else if site != UNPACK_MOVED {
+                return unknown();
+            }
+        }
     }
     let before = fr.locals.len();
     if child.kind == PAT_BIND {
+        disown(inout p, child.a);
         fr.locals.push(Local { name: child.a, val: item });
     }
+    let running = p.unpacking.len();
+    if borrowed_root != none() {
+        p.unpacking.push(borrowed_root);
+    }
     let body = evaluate(in a, inout p, inout fr, in entry, list_at(in a, e.b, 1), want, depth);
+    p.unpacking.truncate(running);
+    let held = fr.locals.try_get(before).unwrap_or(Local { name: none(), val: unknown() });
     fr.locals.truncate(before);
+    if p.declined || body.kind == V_NEVER || child.kind != PAT_BIND {
+        return body;
+    }
+    if borrowed_root != none()
+        && !write_back(inout p, inout fr, borrowed_root, in borrowed_steps, held.val)
+    {
+        return unknown();
+    }
     body
+}
+
+// The payload a borrowed arm ends with goes back into the box at `steps` of the local `root`.
+fn write_back(
+    inout p: Prover,
+    inout fr: Frame,
+    root: u32,
+    in steps: ChunkSeq[Step],
+    payload: Val
+) -> bool {
+    if payload.kind == V_UNKNOWN {
+        return false;
+    }
+    let index = local_at(in fr, root);
+    let local = match fr.locals.try_get(index) {
+        Option::Some(l) => l,
+        Option::None => return false,
+    };
+    // The box is rebuilt around the payload the arm ended with.
+    let rebuilt = cell_of(inout p, payload, BOX_LABEL);
+    if rebuilt.kind == V_UNKNOWN {
+        return false;
+    }
+    let renewed = update(inout p, local.val, in steps, 0, rebuilt);
+    let stored = Local { name: local.name, val: renewed };
+    if renewed.kind == V_UNKNOWN || !fr.locals.try_set(index, stored) {
+        return false;
+    }
+    if post_slot(in p, index) {
+        p.dirty = true;
+    }
+    true
 }
 
 // `Ok(e)` or `Err(e)`: the side not built holds the placeholder.
@@ -2228,6 +2388,7 @@ fn match_value(
         Option::None => return unknown(),
     };
     if yes_arm.bound != none() {
+        disown(inout p, yes_arm.bound);
         fr.locals.push(Local { name: yes_arm.bound, val: item });
     }
     let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
@@ -2240,6 +2401,7 @@ fn match_value(
         Option::None => return unknown(),
     };
     if no_arm.bound != none() {
+        disown(inout p, no_arm.bound);
         fr.locals.push(Local { name: no_arm.bound, val: failure });
     }
     let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
@@ -4442,6 +4604,8 @@ fn block_value(
                 return unknown();
             }
         }
+        disown(inout p, pat.a);
+        p.owned.push(OwnedLocal { name: pat.a, index: fr.locals.len() });
         fr.locals.push(Local { name: pat.a, val: value });
     }
     // A `ghost ..` tail is the ghost result of a runtime function (#8176): it
@@ -4720,6 +4884,7 @@ fn run_iteration(
     depth: u64
 ) -> u64 {
     let saved = fr.locals.len();
+    disown(inout p, site.var);
     fr.locals.push(Local { name: site.var, val: k });
     fr.reach = site.outer;
     let _ = evaluate(in a, inout p, inout fr, in entry, site.body, unknown_shape(), depth);
@@ -4832,6 +4997,7 @@ fn for_value(
         p.quiet = was_quiet;
         return unknown();
     }
+    disown(inout p, pat.a);
     fr.locals.push(Local { name: pat.a, val: probe_k });
     let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
     fr.locals.truncate(saved);
@@ -5108,6 +5274,12 @@ fn call_modelled(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
+        // The callee may write the box through this argument while its
+        // payload is bound in the arm, and the write-back would then
+        // overwrite that write with the arm's stale view.
+        if reaches_unpacking(in a, in p, arg.expr) {
+            return unknown();
+        }
         // A ghost parameter has no runtime value to prove anything about.
         if erased(in a, pm.ty) {
             let site = expr_at(in a, arg.expr);
@@ -6165,6 +6337,8 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         result_ty: f.result,
         result_pred: no_pred,
         posts: ChunkSeq::new[Post](),
+        owned: ChunkSeq::new[OwnedLocal](),
+        unpacking: ChunkSeq::new[u32](),
         builtins: builtin_flags(in a, builtin_from, user_end),
         start: f.start,
         end: f.end
