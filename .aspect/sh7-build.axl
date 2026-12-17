@@ -1,7 +1,8 @@
 """Stage the compiler's Vesper sources and build the candidates from them."""
 
 load("./lib/loom-build-files.axl", "staged_loom_inputs")
-load("./lib/process.axl", "capture", "check")
+load("./lib/process.axl", "capture", "check", "root_path")
+load("./lib/stage2_exe_builder.axl", "build_object", "host_target", "link_executable")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
 _OUT = "target/sh7"
@@ -45,17 +46,20 @@ def _stage(ctx, root, out):
 def _native(ctx, root, out):
     # Run the production phased shipping path. Its scratch directory is
     # isolated from both the compiler-under-test and the reference.
-    builder = ctx.std.env.var("VESPER_EXE_BUILDER") or out + "/vesper-exe-builder.wasm"
+    builder = root_path(root, ctx.std.env.var("VESPER_EXE_BUILDER") or out + "/vesper-exe-builder.wasm")
     if not ctx.std.fs.exists(builder):
         ctx.std.process.exit(1, "build the SH7 executable builder first: " + builder)
     runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which-host"], root).strip()
     exe = out + "/vesper"
-    if ctx.std.fs.exists(exe):
-        ctx.std.fs.remove_file(exe)
-    check(ctx, "cargo", [
-        "run", "--locked", "-p", "vesper-port-harness", "--bin", "vesper-port-build", "--",
-        "--stage2-exe", runtime, builder, "packages/vesper-cli", exe, out + "/sources.tsv",
-    ], root, {"VESPER_STAGE2_BACKEND": "sh7"})
+    object = exe + ".o"
+    plan = exe + ".plan"
+    for stale in [exe, object]:
+        if ctx.std.fs.exists(stale):
+            ctx.std.fs.remove_file(stale)
+    # `out` holds the staged sources as real files, which the builder's WASI
+    # preopen needs, and the plan's objects are found under it.
+    ctx.std.fs.write(plan, build_object(ctx, runtime, builder, out, "packages/vesper-cli", host_target(ctx), object))
+    link_executable(ctx, root, out, object, plan, exe)
     check(ctx, exe, ["--version"], root)
 
 def _compile(ctx, root, out, runtime, compiler, package, name, heap):

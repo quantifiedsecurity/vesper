@@ -6,7 +6,7 @@ param(
 )
 
 # Link the Windows x64 COFF object that the Stage 2 exe builder wrote for
-# packages/vesper-cli (vesper-port-build --stage2-object) into vesper.exe, the
+# packages/vesper-cli (`aspect ci build-stage2-cli-object`) into vesper.exe, the
 # way the Vesper CLI links a program: the object, the package objects named
 # by its link plan, the plan's libraries and the static CRT. Use the SH7
 # inputs bundled with the object. The checkout has different host sources.

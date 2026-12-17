@@ -29,7 +29,8 @@ Stage 2 build of `packages/vesper-cli`: an object for another target needs
 no machine of that kind, so `Stage 2 vesper object (Linux for macOS)` and
 `(Linux for Windows)` build the arm64 Mach-O and x64 COFF objects on
 `ubuntu-latest` with the Stage 2 exe builder
-(`.github/actions/stage2-cli-object`, also used by `macos-vesper-cli.yml`
+(`.github/actions/stage2-cli-object`, which runs the Aspect task
+`aspect ci build-stage2-cli-object`; also used by `macos-vesper-cli.yml`
 and `windows-vesper-cli.yml`, which upload the linked binaries as the
 `macos-vesper-cli` and `windows-vesper-cli` artifacts). Each native job
 downloads its object, builds the Cranelift C-ABI static library and links

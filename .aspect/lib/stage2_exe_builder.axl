@@ -1,0 +1,311 @@
+"""Run @vesper/exe-builder's phases to make a package's native object, then link it.
+
+The exe builder (`//:vesper-exe-builder.wasm`, the SH7 build) runs under the
+pinned Wasmtime CLI, one run per phase: the object of a compiler-sized
+program does not fit the 4 GiB memory of one run (#2931). Each run reads the
+files the runs before it parked beside the object. This is what
+`vesper-port-build --stage2-object` and `--stage2-exe` did in Rust (#7783);
+the one piece of binary logic they had, merging the generic specialization
+batches, now lives in the exe builder's `generics` phase.
+
+The input is a real tree of files (`root`, holding `packages/...`): a WASI
+preopen refuses the symlinks a Bazel sandbox makes, so this is for CI and
+developer checkouts, not Bazel actions.
+"""
+
+load("./process.axl", "capture", "check", "command", "exit_code")
+
+# One line of the exe builder's link plan: `lib <name> <s|d>` or `obj <path>`.
+PLAN_LIBRARY = "lib "
+PLAN_OBJECT = "obj "
+PLAN_STATIC = "s"
+PLAN_DYNAMIC = "d"
+PLAN_MODES = [PLAN_STATIC, PLAN_DYNAMIC]
+# An SH7 build never depends on the Cranelift shim, in its builder or its output.
+FORBIDDEN_BACKEND = "cranelift"
+
+# The exe builder sees the tree as /w and its own scratch directory as /o.
+_GUEST_ROOT = "/w"
+_GUEST_OUT = "/o"
+_STATUS_FILE = "vesper_exe.status"
+_STATUS_TAG = "object "
+_SCRATCH_SUFFIX = ".stage2"
+_LINK_SUFFIX = ".link"
+
+# `OBJECT_*` of @vesper/exe-builder.
+_OBJECT_BUILT = 0
+_OBJECT_TRAPPED = 4
+_OBJECT_PARKED = 7
+
+# The first run parks the request; the phases after it follow in this order.
+_REQUEST = "request"
+_PHASES = ["walk", "inline-input", "inline", "inline-apply", "hoist", "facts", "main", "object"]
+_MAIN = "main"
+_OBJECT = "object"
+# Files a phase has consumed, which can be hundreds of MiB, by the phase.
+_CONSUMED = {"inline": ".inline", "inline-apply": ".words", "main": ".facts"}
+# Every file the phases park beside the object.
+_SIDECARS = [".walk", ".inline", ".words", ".facts", ".main", ".instance-cursor", ".instances"]
+_CURSOR = ".instance-cursor"
+_INSTANCES = ".instances"
+_GENERICS = "generics"
+_OBJECT_BATCHED = "object-batched"
+# What the `main` phase answers when the object needs the generics phase, and
+# what each `generics` run answers (`BATCHES_MORE` and `BATCHES_DONE`).
+_BATCH_PROTOCOL = "generic-batches-v1"
+_BATCHES_MORE = "generic-batches-more"
+_BATCHES_DONE = "generic-batches-done"
+# Far more batches than any program has: a stuck cursor must not loop forever.
+_MAX_BATCH_RUNS = 1000000
+
+# The raw executable builder has a private 35-bit heap; reserve its address
+# space so growing it never moves it (two copies would be resident).
+_RESERVATION_BYTES = 1 << 35
+_SERIAL_ENV = "VESPER_STAGE2_SERIAL"
+_SERIAL_VERSION = "vesper-stage2-serial 0.1.0"
+_PROFILE_ENV = "VESPER_STAGE2_MEMORY_PROFILE"
+_PROFILE_ON = "1"
+
+_LINKER = "cc"
+_PREBUILT_OBJECT = ".o"
+_C_SOURCE = ".c"
+_MACOS = "macos"
+_ARM64_MACHINES = ["arm64", "aarch64"]
+_ADHOC_CODESIGN = "-Wl,-adhoc_codesign"
+_SEARCH_PATH_ENV = "LIBRARY_PATH"
+_SEARCH_PATH_SEPARATOR = ":"
+
+def host_target(ctx: TaskContext) -> str:
+    """The Rust-style triple of this host, for the exe builder."""
+    suffix = {"linux": "unknown-linux-gnu", "macos": "apple-darwin"}.get(ctx.std.env.os())
+    if not suffix:
+        fail("no Unix target for " + ctx.std.env.os() + ": Windows links with scripts/windows/link-vesper-exe.ps1")
+    return ctx.std.env.arch() + "-" + suffix
+
+def _remove(ctx: TaskContext, path: str):
+    if ctx.std.fs.exists(path):
+        ctx.std.fs.remove_file(path)
+
+def _parse_status(text: str):
+    """The exe builder's status file: `object <reason>`, then the error text."""
+    line, _, error = text.partition("\n")
+    if not line.startswith(_STATUS_TAG):
+        return None
+    reason = line[len(_STATUS_TAG):]
+    if not reason or reason.strip("0123456789") != "":
+        return None
+    return {"reason": int(reason), "error": error}
+
+def _run(ctx: TaskContext, job: dict, phase):
+    """One run of the exe builder: `phase`, or the request when None."""
+    status_path = job["scratch"] + "/" + _STATUS_FILE
+    _remove(ctx, status_path)
+    if phase == None or phase == _REQUEST:
+        # Keep the parked request and plan only between phases.
+        _remove(ctx, job["object"] + _LINK_SUFFIX)
+        _remove(ctx, job["object"])
+    argv = ["run"] + job["options"]
+    if ctx.std.env.var(_PROFILE_ENV) == _PROFILE_ON:
+        argv += ["--env", _PROFILE_ENV + "=" + _PROFILE_ON]
+    argv += [
+        "--dir", job["root"] + "::" + _GUEST_ROOT,
+        "--dir", job["scratch"] + "::" + _GUEST_OUT,
+        "--argv0", "exe-builder",
+        job["builder"],
+        _GUEST_ROOT + "/" + job["package"],
+        job["target"],
+        _GUEST_OUT + "/" + job["name"],
+        _GUEST_OUT + "/" + _STATUS_FILE,
+    ]
+    if phase != None:
+        argv.append(phase)
+    ran = command(ctx, job["runtime"], argv, job["root"]).status()
+    text = ctx.std.fs.try_read_to_string(status_path)
+    outcome = _parse_status(text) if text != None else None
+    if ran.success:
+        if outcome == None:
+            fail("%s: no usable status after phase %s" % (status_path, phase or "whole"))
+        return outcome
+    # A run that trapped in native-lib (Stage 2's memory ran out) leaves a
+    # status naming that; anything else is a failure to run at all.
+    if outcome != None and outcome["reason"] == _OBJECT_TRAPPED:
+        outcome["error"] = "%s failed (exit %d)" % (job["runtime"], exit_code(ran))
+        return outcome
+    fail("%s failed (exit %d) in phase %s" % (job["runtime"], exit_code(ran), phase or "whole"))
+
+def _generics(ctx: TaskContext, job: dict):
+    """The `generics` phase until the last batch is merged, then the object."""
+    for sidecar in [_CURSOR, _INSTANCES]:
+        # A cursor left by an earlier build would resume the middle of this one.
+        _remove(ctx, job["object"] + sidecar)
+    for _ in range(_MAX_BATCH_RUNS):
+        outcome = _run(ctx, job, _GENERICS)
+        if outcome["reason"] != _OBJECT_PARKED:
+            return outcome
+        answer = outcome["error"].strip()
+        if answer == _BATCHES_DONE:
+            return _run(ctx, job, _OBJECT_BATCHED)
+        if answer != _BATCHES_MORE:
+            fail("the generics phase answered %r" % answer)
+    fail("the generics phase did not finish in %d runs" % _MAX_BATCH_RUNS)
+
+def _phases(ctx: TaskContext, job: dict, outcome: dict):
+    """The phases after the request (`finish_exe_phases`)."""
+    batches = False
+    for phase in _PHASES:
+        if phase == _OBJECT and batches:
+            outcome = _generics(ctx, job)
+            break
+        outcome = _run(ctx, job, phase)
+        if outcome["reason"] != _OBJECT_PARKED:
+            break
+        if phase in _CONSUMED:
+            _remove(ctx, job["object"] + _CONSUMED[phase])
+        if phase == _MAIN:
+            batches = outcome["error"].strip() == _BATCH_PROTOCOL
+    if outcome["reason"] == _OBJECT_PARKED:
+        fail("the last phase parked its result")
+    return outcome
+
+def plan_from_guest(text: str) -> str:
+    """The link plan the exe builder parked, with object paths relative to the tree.
+
+    The builder names objects as it saw them, under `/w`, the preopened tree.
+    """
+    plan = ""
+    for line in text.splitlines():
+        if FORBIDDEN_BACKEND in line.lower():
+            fail("SH7 link plan depends on Cranelift: " + line)
+        if line.startswith(PLAN_LIBRARY):
+            name, _, mode = line[len(PLAN_LIBRARY):].rpartition(" ")
+            if not name or mode not in PLAN_MODES:
+                fail("Malformed link plan line: " + line)
+            plan += line + "\n"
+        elif line.startswith(PLAN_OBJECT):
+            path = line[len(PLAN_OBJECT):]
+            if not path.startswith(_GUEST_ROOT + "/"):
+                fail("link plan object %s is not under %s" % (path, _GUEST_ROOT))
+            relative = path[len(_GUEST_ROOT) + 1:]
+            if ".." in relative.split("/"):
+                fail("link plan object escapes the tree: " + path)
+            plan += PLAN_OBJECT + relative + "\n"
+        else:
+            fail("Malformed link plan line: " + line)
+    return plan
+
+def build_object(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, object: str) -> str:
+    """Build `package`'s object for `target` at `object`; return its link plan.
+
+    `root` is a tree of regular files holding `package` (relative to it) and
+    its dependencies, all absolute paths as are the others. The plan is `lib
+    <name> <s|d>` and `obj <path>` lines, with paths relative to `root`, so
+    another machine with the same tree can link the object. Fails with the
+    exe builder's own text when it declines the package.
+    """
+    serial = ctx.std.env.var(_SERIAL_ENV)
+    options = ["-O", "memory-reservation=" + str(_RESERVATION_BYTES)]
+    if serial != None:
+        # The explicit serial interpreter takes no Wasmtime options and must
+        # be the host that runs the builder.
+        if serial != runtime:
+            fail("%s=%s, but the builder would run on %s" % (_SERIAL_ENV, serial, runtime))
+        version = capture(ctx, runtime, ["--version"], root).strip()
+        if version != _SERIAL_VERSION:
+            fail("Expected %s, got: %s" % (_SERIAL_VERSION, version))
+        options = []
+    name = object.rpartition("/")[2]
+    scratch = object + _SCRATCH_SUFFIX
+    if ctx.std.fs.exists(scratch):
+        ctx.std.fs.remove_dir_all(scratch)
+    ctx.std.fs.create_dir_all(scratch)
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(scratch))
+    job = {
+        "runtime": runtime,
+        "options": options,
+        "builder": builder,
+        "root": root,
+        "package": package,
+        "target": target,
+        "scratch": scratch,
+        "name": name,
+        "object": scratch + "/" + name,
+    }
+    # Resetting the guest heap does not return its committed pages to
+    # Wasmtime, so the front end and each native phase get a process each.
+    outcome = _run(ctx, job, _REQUEST)
+    if outcome["reason"] == _OBJECT_PARKED:
+        outcome = _phases(ctx, job, outcome)
+    if outcome["reason"] != _OBJECT_BUILT:
+        fail("the exe builder declined %s (object reason %d): %s" % (package, outcome["reason"], outcome["error"]))
+    built = ctx.std.fs.try_metadata(job["object"])
+    if built == None or not built.size:
+        fail("the exe builder did not produce a nonempty object at " + job["object"])
+    # A missing plan file is valid: the program has no foreign operations.
+    plan = plan_from_guest(ctx.std.fs.try_read_to_string(job["object"] + _LINK_SUFFIX) or "")
+    _remove(ctx, object)
+    ctx.std.fs.rename(job["object"], object)
+    return plan
+
+def _plan_inputs(ctx: TaskContext, plan_path: str, workspace: str):
+    """The libraries and package objects of a link plan.
+
+    Object paths are relative to the workspace the package was staged in.
+    """
+    libraries = []
+    objects = []
+    for line in ctx.std.fs.read_to_string(plan_path).splitlines():
+        if FORBIDDEN_BACKEND in line.lower():
+            fail("SH7 link plan depends on Cranelift: " + line)
+        if line.startswith(PLAN_LIBRARY):
+            name, _, mode = line[len(PLAN_LIBRARY):].rpartition(" ")
+            if not name or mode not in PLAN_MODES:
+                fail("Malformed CLI link plan line: " + line)
+            libraries.append((name, mode == PLAN_STATIC))
+        elif line.startswith(PLAN_OBJECT):
+            objects.append(workspace + "/" + line[len(PLAN_OBJECT):])
+        else:
+            fail("Malformed CLI link plan line: " + line)
+    return libraries, objects
+
+def link_executable(ctx: TaskContext, cwd: str, workspace: str, object: str, plan: str, exe: str):
+    """Link an object and its plan with the host `cc`, as `vesper build` does.
+
+    Package C sources and assembly are compiled first, then linked with the
+    plan's libraries; static libraries are found in the directories of
+    `LIBRARY_PATH`.
+    """
+    macos = ctx.std.env.os() == _MACOS
+    libraries, sources = _plan_inputs(ctx, plan, workspace)
+    scratch = ctx.std.fs.mkdtemp(prefix = "vesper-link-")
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(scratch))
+    objects = []
+    for index, source in enumerate(sources):
+        if source.endswith(_PREBUILT_OBJECT):
+            objects.append(source)
+            continue
+        compiled = scratch + "/package-object-%d.o" % index
+        if source.endswith(_C_SOURCE):
+            # Included C files use __FILE__ in assertions: compile from the
+            # source's directory so no temporary path is embedded.
+            directory, _, name = source.rpartition("/")
+            check(ctx, _LINKER, ["-O2", "-c", "./" + name, "-o", compiled], directory)
+        else:
+            check(ctx, _LINKER, ["-c", source, "-o", compiled], cwd)
+        objects.append(compiled)
+    search = [path for path in (ctx.std.env.var(_SEARCH_PATH_ENV) or "").split(_SEARCH_PATH_SEPARATOR) if path]
+    arguments = [object] + objects + ["-o", exe]
+    if macos and capture(ctx, "uname", ["-m"], cwd).strip() in _ARM64_MACHINES:
+        arguments.append(_ADHOC_CODESIGN)
+    for directory in search:
+        arguments += ["-L", directory]
+    for name, statically in libraries:
+        archives = [directory + "/lib" + name + ".a" for directory in search if ctx.std.fs.exists(directory + "/lib" + name + ".a")]
+        if statically and archives:
+            arguments.append(archives[0])
+        elif statically and not macos:
+            arguments += ["-Wl,-Bstatic", "-l" + name, "-Wl,-Bdynamic"]
+        else:
+            arguments.append("-l" + name)
+    if libraries and not macos:
+        arguments += ["-lpthread", "-ldl"]
+    check(ctx, _LINKER, arguments + ["-lm"], cwd)

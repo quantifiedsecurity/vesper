@@ -1,13 +1,21 @@
-"""Carry the SH7 CLI's package objects across hosts with its link plan."""
+"""Build the SH7 CLI's object for another host and carry it with its link plan."""
 
-load("./lib/process.axl", "capture", "check", "root_path")
+load("./lib/process.axl", "check", "root_path")
+load(
+    "./lib/stage2_exe_builder.axl",
+    "FORBIDDEN_BACKEND",
+    "PLAN_LIBRARY",
+    "PLAN_MODES",
+    "PLAN_OBJECT",
+    "build_object",
+    "link_executable",
+)
 
 _CLI = "packages/vesper-cli"
-_OBJECT = "obj "
-_LIBRARY = "lib "
-_STATIC_LIBRARY = "s"
-_LIBRARY_MODES = [_STATIC_LIBRARY, "d"]
-_FORBIDDEN_BACKEND = "cranelift"
+_OBJECT = PLAN_OBJECT
+_LIBRARY = PLAN_LIBRARY
+_LIBRARY_MODES = PLAN_MODES
+_FORBIDDEN_BACKEND = FORBIDDEN_BACKEND
 _OBJECT_SUFFIXES = [".c", ".s", ".S", ".asm", ".obj", ".o"]
 # BLAKE3's C wrappers include other .c files as well as headers.
 _INCLUDE_SUFFIXES = [".c", ".h"]
@@ -57,82 +65,41 @@ bundle_stage2_cli = task(
     args = {"tool_args": args.trailing_var_args(description = "The stage2-cli-object build directory.")},
 )
 
-_PREBUILT_OBJECT = ".o"
-_C_SOURCE = ".c"
-_LINKER = "cc"
-_MACOS = "macos"
-_ARM64_MACHINES = ["arm64", "aarch64"]
-_ADHOC_CODESIGN = "-Wl,-adhoc_codesign"
-_SEARCH_PATH_ENV = "LIBRARY_PATH"
-_SEARCH_PATH_SEPARATOR = ":"
+_BUILD_USAGE = "usage: aspect ci build-stage2-cli-object -- WASMTIME BUILDER ROOT PACKAGE TARGET OBJECT PLAN"
+
+def _build(ctx: TaskContext) -> int:
+    """Build PACKAGE's object for TARGET with the exe builder, and write its link plan.
+
+    ROOT is the staged tree (real files, `packages/...` below it) and PACKAGE
+    is relative to it. The plan's object paths are relative to ROOT, so the
+    native job that links the object finds them in its own copy of the tree.
+    """
+    if len(ctx.args.tool_args) != 7:
+        ctx.std.process.exit(2, _BUILD_USAGE)
+    cwd = ctx.std.env.current_dir()
+    wasmtime, builder, root, package, target, object, plan = ctx.args.tool_args
+    wasmtime, builder, root, object, plan = [root_path(cwd, path) for path in [wasmtime, builder, root, object, plan]]
+    text = build_object(ctx, wasmtime, builder, root, package, target, object)
+    ctx.std.fs.write(plan, text)
+    return 0
+
+build_stage2_cli_object = task(
+    kind = "build-stage2-cli-object",
+    group = ["ci"],
+    summary = "Build a Stage 2 CLI object for another target with the SH7 exe builder",
+    implementation = _build,
+    args = {"tool_args": args.trailing_var_args(description = "WASMTIME BUILDER ROOT PACKAGE TARGET OBJECT PLAN.")},
+)
+
 _LINK_USAGE = "usage: aspect ci link-stage2-cli -- WORKSPACE OBJECT PLAN EXECUTABLE"
 
-def _plan_inputs(ctx: TaskContext, plan_path: str, workspace: str):
-    """The libraries and package objects of an `--stage2-object` link plan.
-
-    Object paths are relative to the workspace the package was staged in.
-    """
-    libraries = []
-    objects = []
-    for line in ctx.std.fs.read_to_string(plan_path).splitlines():
-        if _FORBIDDEN_BACKEND in line.lower():
-            fail("SH7 link plan depends on Cranelift: " + line)
-        if line.startswith(_LIBRARY):
-            name, _, mode = line[len(_LIBRARY):].rpartition(" ")
-            if not name or mode not in _LIBRARY_MODES:
-                fail("Malformed CLI link plan line: " + line)
-            libraries.append((name, mode == _STATIC_LIBRARY))
-        elif line.startswith(_OBJECT):
-            objects.append(workspace + "/" + line[len(_OBJECT):])
-        else:
-            fail("Malformed CLI link plan line: " + line)
-    return libraries, objects
-
 def _link(ctx: TaskContext) -> int:
-    """Link the object of `--stage2-object` and its plan with the host `cc`.
-
-    The same link `vesper build` makes on a Unix host: package C sources and
-    assembly are compiled first, then linked with the plan's libraries.
-    """
+    """Link the object of `build-stage2-cli-object` and its plan with the host `cc`."""
     if len(ctx.args.tool_args) != 4:
         ctx.std.process.exit(2, _LINK_USAGE)
     cwd = ctx.std.env.current_dir()
     workspace, object, plan, exe = [root_path(cwd, path) for path in ctx.args.tool_args]
-    macos = ctx.std.env.os() == _MACOS
-    libraries, sources = _plan_inputs(ctx, plan, workspace)
-    scratch = ctx.std.fs.mkdtemp(prefix = "vesper-link-")
-    ctx.defer(lambda: ctx.std.fs.remove_dir_all(scratch))
-    objects = []
-    for index, source in enumerate(sources):
-        if source.endswith(_PREBUILT_OBJECT):
-            objects.append(source)
-            continue
-        compiled = scratch + "/package-object-%d.o" % index
-        if source.endswith(_C_SOURCE):
-            # Included C files use __FILE__ in assertions: compile from the
-            # source's directory so no temporary path is embedded.
-            directory, _, name = source.rpartition("/")
-            check(ctx, _LINKER, ["-O2", "-c", "./" + name, "-o", compiled], directory)
-        else:
-            check(ctx, _LINKER, ["-c", source, "-o", compiled], cwd)
-        objects.append(compiled)
-    search = [path for path in (ctx.std.env.var(_SEARCH_PATH_ENV) or "").split(_SEARCH_PATH_SEPARATOR) if path]
-    command = [object] + objects + ["-o", exe]
-    if macos and capture(ctx, "uname", ["-m"], cwd).strip() in _ARM64_MACHINES:
-        command.append(_ADHOC_CODESIGN)
-    for directory in search:
-        command += ["-L", directory]
-    for name, statically in libraries:
-        archives = [directory + "/lib" + name + ".a" for directory in search if ctx.std.fs.exists(directory + "/lib" + name + ".a")]
-        if statically and archives:
-            command.append(archives[0])
-        elif statically and not macos:
-            command += ["-Wl,-Bstatic", "-l" + name, "-Wl,-Bdynamic"]
-        else:
-            command.append("-l" + name)
-    if libraries and not macos:
-        command += ["-lpthread", "-ldl"]
-    check(ctx, _LINKER, command + ["-lm"], cwd)
+    link_executable(ctx, cwd, workspace, object, plan, exe)
     return 0
 
 link_stage2_cli = task(
