@@ -358,8 +358,8 @@ pub struct Tc {
     passing_mode_fault: Option[(Ex, u8)],
     projected_args_remaining: u64,
     callable_fault: Option[Ex],
-    // A sequence or slice passed where a `Str` is expected.
-    text_fault: Option[(Ex, u32)],
+    // Text of the wrong shape passed as an argument (`TextFault`).
+    text_fault: Option[(Ex, u32, TextFault)],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     sequence_match_subject: u64,
@@ -3586,13 +3586,27 @@ const NEWLINE_BYTE: u8 = 10;
 
 // The message of a sequence or slice passed where a `Str` is expected.
 const TEXT_ARGUMENT_FAULT: Str = "E0200 a sequence or slice cannot be passed where a Str is expected at ";
+// The message of a `Str` passed where a `String` is expected.
+const STR_ARGUMENT_FAULT: Str = "E0200 a Str cannot be passed where a String is expected at ";
+
+// The argument shapes `check_text_argument` refuses.
+copy enum TextFault {
+    // A sequence or slice passed to a `Str` parameter.
+    SequenceForStr,
+    // A `Str` (a constant, `as_str`, `s[a..b]` or a `Str` parameter) passed
+    // to a `String` parameter.
+    StrForString,
+}
 
 // A `Str` parameter takes text. A sequence or slice (`names[a..b]`) has a
 // different layout, so native code would read its header as the text. The
 // checker rejects it (`expected Str, found Slice[u8]`); this keeps Stage 2
 // from compiling it where no checker ran (the compiler's own packages).
+// A `String` parameter does not take a `Str` either (§13 only passes a
+// `String` as a `Str`): a view is not a buffer, so the callee would read
+// the view's packed words as a string header and see the wrong bytes.
 fn check_text_argument(
-    inout tc.{text_fault, types, world.k}: Tc,
+    inout tc.{str_ty, text_fault, types, world.k}: Tc,
     callee: u32,
     expected: u32,
     actual: u32,
@@ -3602,15 +3616,15 @@ fn check_text_argument(
         return;
     }
     let k = tc.world.k;
-    if tc.types.kind(expected) != TyKind::Named
-        || tc.types.name(expected) != k.str_
-        || tc.types.kind(actual) != TyKind::Named
-    {
+    if tc.types.kind(expected) != TyKind::Named || tc.types.kind(actual) != TyKind::Named {
         return;
     }
+    let goal = tc.types.name(expected);
     let name = tc.types.name(actual);
-    if name == k.slice || name == k.chunk_seq {
-        tc.text_fault = Option::Some((site, callee));
+    if goal == k.str_ && (name == k.slice || name == k.chunk_seq) {
+        tc.text_fault = Option::Some((site, callee, TextFault::SequenceForStr));
+    } else if goal == k.string && tc.types.arity(expected) == 0 && actual == tc.str_ty {
+        tc.text_fault = Option::Some((site, callee, TextFault::StrForString));
     }
 }
 
@@ -8992,8 +9006,12 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.s1);
         region_errors.push(10);
     }
-    if let Option::Some((fault, callee)) = tc.text_fault {
-        region_errors.extend(in TEXT_ARGUMENT_FAULT.as_bytes());
+    if let Option::Some((fault, callee, kind)) = tc.text_fault {
+        let message = match kind {
+            TextFault::SequenceForStr => TEXT_ARGUMENT_FAULT,
+            TextFault::StrForString => STR_ARGUMENT_FAULT,
+        };
+        region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.s0);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.s1);
@@ -9244,13 +9262,29 @@ test {
         }
         check_text_argument(inout tc, 0, text, view, site);
         match tc.text_fault {
-            Option::Some((fault, _)) if fault.s0 == 3 => (),
+            Option::Some((fault, _, TextFault::SequenceForStr)) if fault.s0 == 3 => (),
             _ => return false,
         }
         tc.text_fault = Option::None;
         let owned = named1(inout tc, known.chunk_seq, word);
         check_text_argument(inout tc, 0, text, owned, site);
-        tc.text_fault.is_some()
+        if tc.text_fault.is_none() {
+            return false;
+        }
+        // A `Str` passes as a `Str`, a `String` as either, but a `Str` is
+        // not a `String`.
+        tc.text_fault = Option::None;
+        let string = tc.types.named0(known.string);
+        check_text_argument(inout tc, 0, text, string, site);
+        check_text_argument(inout tc, 0, string, string, site);
+        if tc.text_fault.is_some() {
+            return false;
+        }
+        check_text_argument(inout tc, 0, string, text, site);
+        match tc.text_fault {
+            Option::Some((_, _, TextFault::StrForString)) => true,
+            _ => false,
+        }
     }
 
     fn finish(inout value: u64) {
