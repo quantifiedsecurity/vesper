@@ -399,13 +399,20 @@ More values give the boundary something to reach through.
   box. That program is undecided, and the box is unpacked freely once a
   boundary has contended the cell.
 
-- A user enum with two variants, each a unit or holding one unrefined scalar,
-  is a product of its tag and one slot for each variant that has a payload.
-  The variant not held keeps a placeholder a written type settles to a fresh
-  value. `Variant(e)` and a unit variant build one, and a `match` with one arm
-  for each variant runs the arm whose tag holds, binding the payload. A third
-  variant, a generic enum, a named-field variant and an enum payload that is
-  itself an enum are not modelled and the program is undecided.
+- A user enum with two to eight variants is a product: one selector for each
+  variant but the last, then one slot for each field of each variant, in
+  order. The value is the first variant whose selector holds, or the last when
+  none does, so every assignment of the selectors is exactly one variant. The
+  variants not held keep placeholders that a written type settles to fresh
+  values. A variant may be a unit, hold several fields, or name its fields;
+  the enum may be generic over types; a field may be a scalar or a value the
+  prover already models as a product (an option, a result, another enum, a
+  struct). `Variant(e, ..)`, `Variant { f: e, .. }` and a unit variant build
+  one. A `match` names each variant once and may end with `_`; the arm of a
+  variant runs where the value holds it and binds its fields, by position or
+  by name, and the places the arms change join by those conditions. A field
+  that is a cell or a box, an enum that contains itself, a row generic or more
+  than eight variants or sixteen fields leave the program undecided.
 
 Not covered: pointer fields, linear payloads, a refinement under a `Box`, an
 enum payload or a struct field's `Result`, and `into_inner`.
