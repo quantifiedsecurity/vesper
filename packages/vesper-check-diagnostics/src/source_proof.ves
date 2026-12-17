@@ -18,7 +18,7 @@ use @vesper/ast::generators::{
     EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, EX_FOR, EX_RANGE, INFERRED_TYPE, PAT_BIND,
     PAT_TUPLE, PAT_WILD, STMT_LET, EX_CLOSURE, EX_TRY
 };
-use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR};
+use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR, MATCH_INOUT};
 use @vesper/ast::contracts::{qualified_symbol};
 use @vesper/check-collect::{word32};
 use @vesper/check-collect::codes::{I_FN};
@@ -420,8 +420,10 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         return unknown_shape();
     }
     if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
+        // Entered from an option, a box or a sum element, the walk goes on at this depth, so a
+        // type that contains itself through one runs out of depth instead of starting over.
         let mut budget = MAX_STORE;
-        if product_type(in a, plain, 0, inout budget) {
+        if product_type(in a, plain, depth, inout budget) {
             return shape(V_PRODUCT, 0);
         }
         return unknown_shape();
@@ -466,12 +468,20 @@ fn cell_type(in a: Ast, ty: u32) -> bool {
 // `Box[T]`: an owned heap block whose payload the proof tracks as a product. A payload
 // with a predicate (spelled or through an alias) is not tracked: neither the
 // constructor nor an update would check it.
+// The payload type of a `Box[T]`, none for any other type.
+pub fn box_payload(in a: Ast, ty: u32) -> u32 {
+    let plain = base(in a, resolve(in a, ty));
+    if box_type(in a, plain) {
+        return list_at(in a, type_at(in a, plain).b, 0);
+    }
+    none()
+}
+
 fn box_type(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
     node.kind == TYPE_NAMED
         && list_len(in a, node.b) == BOX_ARGS
         && named(in a, node.a, in BOX_TYPE)
-        && !refined_type(in a, list_at(in a, node.b, 0))
 }
 
 fn find_struct(in a: Ast, name: u32) -> Option[AdtNode] {
@@ -586,16 +596,27 @@ fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
         if refined_type(in a, s) && !product_struct(in a, ty) {
             return false;
         }
+        // A struct literal and an assignment to a struct field owe the payload's predicate of
+        // an option, a result or a box; a tuple or an array element would not be checked.
+        if refined_option(in a, s) && !product_struct(in a, ty) {
+            return false;
+        }
         let plain = base(in a, resolve(in a, s));
         if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
             if !product_type(in a, plain, wrapping_add(depth, 1), inout budget) {
                 return false;
             }
-        } else if !typed(spelled_shape(in a, type_name(in a, plain))) {
+        } else if !is_sum_element(in a, plain, depth) {
             return false;
         }
     }
     true
+}
+
+// An option, a result, an enum or a box is a product of its own in the element.
+fn is_sum_element(in a: Ast, plain: u32, depth: u32) -> bool {
+    typed(spelled_shape(in a, type_name(in a, plain)))
+        || type_shape_at(in a, plain, depth +% 1).kind == V_PRODUCT
 }
 
 fn is_product_type(in a: Ast, plain: u32) -> bool {
@@ -825,12 +846,15 @@ fn enum_field_ok(in a: Ast, adt: AdtNode, info: EnumInfo, ty: u32, depth: u64) -
         return false;
     }
     let plain = base(in a, resolve(in a, held));
-    if refined_type(in a, held)
-        || refined_option(in a, held)
-        || cell_type(in a, plain)
-        || box_type(in a, plain)
-    {
+    if refined_option(in a, held) || cell_type(in a, plain) || box_type(in a, plain) {
         return false;
+    }
+    if refined_type(in a, held) {
+        // A predicate on a scalar field is proved where the variant is built and assumed
+        // where a value comes from outside; one reached through a type argument is not read.
+        return held == ty
+            && typed(spelled_shape(in a, type_name(in a, plain)))
+            && pred_of(in a, held).state == PRED_OK;
     }
     if typed(spelled_shape(in a, type_name(in a, plain))) {
         return true;
@@ -1356,11 +1380,15 @@ fn result_pack(inout p: Prover, tag: Val, ok: Val, err: Val) -> Val {
     make_product(inout p, in kids, in labels)
 }
 
-// An `Option` or `Result` whose payload carries a predicate the proof must keep.
+// An `Option`, `Result` or `Box` whose payload carries a predicate the proof must keep.
 fn refined_option(in a: Ast, ty: u32) -> bool {
     let payload = option_payload(in a, ty);
     if payload != none() {
         return refined_type(in a, payload);
+    }
+    let plain = base(in a, resolve(in a, ty));
+    if box_type(in a, plain) {
+        return refined_type(in a, list_at(in a, type_at(in a, plain).b, 0));
     }
     result_type(in a, ty)
         && (refined_type(in a, result_arg(in a, ty, RESULT_OK_ARG))
@@ -1781,9 +1809,11 @@ fn enum_value(in a: Ast, inout p: Prover, e: ExprNode, c: Ctor) -> Val {
 fn enum_item(
     in a: Ast,
     inout p: Prover,
+    reach: u64,
     c: Ctor,
     ty: u32,
     raw: Val,
+    site: ExprNode
 ) -> Val {
     let held = enum_field_ty(in a, c.info, ty);
     if held == none() {
@@ -1792,7 +1822,22 @@ fn enum_item(
         }
         return unknown();
     }
-    settle(in a, inout p, raw, held, 0)
+    let item = settle(in a, inout p, raw, held, 0);
+    if item.kind == V_UNKNOWN {
+        return item;
+    }
+    // The field's predicate is the variant's invariant: prove it here.
+    let pred = pred_of(in a, held);
+    if pred.state == PRED_BAD {
+        return unknown();
+    }
+    if pred.state == PRED_OK {
+        let no_names = ChunkSeq::new[Local]();
+        if !check(in a, inout p, reach, in pred, item, in no_names, site.start, site.end) {
+            return unknown();
+        }
+    }
+    item
 }
 
 // `Variant(e, ..)` of a modelled enum: each argument has its field's type.
@@ -1843,7 +1888,7 @@ fn enum_call(
         if p.declined {
             return unknown();
         }
-        let item = enum_item(in a, inout p, c, field.ty, raw);
+        let item = enum_item(in a, inout p, fr.reach, c, field.ty, raw, expr_at(in a, arg.expr));
         if item.kind == V_UNKNOWN {
             return unknown();
         }
@@ -1910,7 +1955,7 @@ fn enum_struct(
         if p.declined {
             return unknown();
         }
-        let item = enum_item(in a, inout p, c, field.ty, raw);
+        let item = enum_item(in a, inout p, fr.reach, c, field.ty, raw, expr_at(in a, init));
         if item.kind == V_UNKNOWN {
             return unknown();
         }
@@ -2110,6 +2155,10 @@ fn match_value(
     want: Shape,
     depth: u64
 ) -> Val {
+    // `match inout e { .. }` binds names that write through the scrutinee: not modelled.
+    if e.c == MATCH_INOUT {
+        return unknown();
+    }
     if list_len(in a, e.b) == MATCH_ARM_WORDS {
         return box_match(in a, inout p, inout fr, in entry, e, want, depth);
     }
@@ -2413,6 +2462,22 @@ fn struct_value(
                 fr.reach,
                 in pred,
                 settled,
+                in no_names,
+                site.start,
+                site.end
+            ) {
+                return unknown();
+            }
+        }
+        if refined_option(in a, f.ty) {
+            let site = expr_at(in a, init);
+            let no_names = ChunkSeq::new[Local]();
+            if !check_option(
+                in a,
+                inout p,
+                fr.reach,
+                settled,
+                f.ty,
                 in no_names,
                 site.start,
                 site.end
@@ -2874,7 +2939,7 @@ fn field_decl(in a: Ast, label: u32) -> FieldDecl {
             if f.name == label {
                 count = wrapping_add(count, 1);
                 declared = f.ty;
-                if refined_type(in a, f.ty) {
+                if refined_type(in a, f.ty) || refined_option(in a, f.ty) {
                     refined = wrapping_add(refined, 1);
                 }
             }
@@ -2925,6 +2990,10 @@ fn keeps_field_invariant(
         FieldDecl::FieldAmbiguous => return false,
         FieldDecl::FieldDeclared(ty) => ty,
     };
+    if refined_option(in a, ty) {
+        let no_names = ChunkSeq::new[Local]();
+        return check_option(in a, inout p, reach, value, ty, in no_names, e.start, e.end);
+    }
     let pred = pred_of(in a, ty);
     if pred.state == PRED_BAD {
         return false;
@@ -3661,6 +3730,61 @@ fn assume_pred(
     true
 }
 
+// The predicate of a box's payload.
+fn check_box(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local],
+    start: u32,
+    end: u32
+) -> bool {
+    let plain = base(in a, resolve(in a, written));
+    let pred = pred_of(in a, list_at(in a, type_at(in a, plain).b, 0));
+    if pred.state == PRED_NONE {
+        return true;
+    }
+    if v.kind != V_PRODUCT || v.width != BOX_ARGS || pred.state != PRED_OK {
+        p.declined = true;
+        return false;
+    }
+    check(in a, inout p, reach, in pred, kid(in p, v, 0), in old, start, end)
+}
+
+// The same predicate as a fact about a box that came from outside.
+fn assume_box(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local]
+) -> bool {
+    let plain = base(in a, resolve(in a, written));
+    let payload = list_at(in a, type_at(in a, plain).b, 0);
+    // A struct payload carries its fields' predicates.
+    if refined_fields(in a, payload, 0) {
+        if v.kind != V_PRODUCT || v.width != BOX_ARGS {
+            p.declined = true;
+            return false;
+        }
+        if !assume_fields(in a, inout p, reach, kid(in p, v, 0), payload, 0) {
+            return false;
+        }
+    }
+    let pred = pred_of(in a, payload);
+    if pred.state == PRED_NONE {
+        return true;
+    }
+    if v.kind != V_PRODUCT || v.width != BOX_ARGS || pred.state != PRED_OK {
+        p.declined = true;
+        return false;
+    }
+    assume_pred(in a, inout p, reach, in pred, kid(in p, v, 0), in old)
+}
+
 // The predicate of each side of a `Result`, proved on the paths where that side is held.
 fn check_result(
     in a: Ast,
@@ -3719,6 +3843,9 @@ fn check_option(
     if result_type(in a, written) {
         return check_result(in a, inout p, reach, v, written, in old, start, end);
     }
+    if box_type(in a, base(in a, resolve(in a, written))) {
+        return check_box(in a, inout p, reach, v, written, in old, start, end);
+    }
     let payload = option_payload(in a, written);
     if payload == none() {
         return true;
@@ -3748,12 +3875,21 @@ fn check_option(
 // struct.
 fn refined_fields(in a: Ast, written: u32, depth: u64) -> bool {
     let ty = base(in a, resolve(in a, written));
-    if depth >= PRODUCT_DEPTH || !product_struct(in a, ty) {
+    if depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    if let Option::Some(info) = enum_of_type_at(in a, ty, depth) {
+        return enum_refines_fields(in a, info);
+    }
+    if !product_struct(in a, ty) {
         return false;
     }
     for i in 0..element_count(in a, ty) {
         let field = element_type(in a, ty, i);
-        if refined_type(in a, field) || refined_fields(in a, field, depth +% 1) {
+        if refined_type(in a, field)
+            || refined_option(in a, field)
+            || refined_fields(in a, field, depth +% 1)
+        {
             return true;
         }
     }
@@ -3771,11 +3907,112 @@ fn struct_refines_fields(in a: Ast, name: u32) -> bool {
         Option::None => return false,
     };
     for i in 0..list_len(in a, variant.fields) {
-        if refined_type(in a, field_at(in a, variant, i).ty) {
+        let field = field_at(in a, variant, i).ty;
+        if refined_type(in a, field) || refined_option(in a, field) {
             return true;
         }
     }
     false
+}
+
+// Whether an enum has a field with a predicate.
+fn enum_refines_fields(in a: Ast, info: EnumInfo) -> bool {
+    let adt = match enum_adt(in a, info) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for v in 0..list_len(in a, adt.variants) {
+        for f in 0..enum_arity(in a, adt, v) {
+            if let Option::Some(field) = enum_field(in a, adt, v, f) {
+                if refined_type(in a, field.ty) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a name is a variant of an enum with a field that has a predicate.
+fn refined_enum_variant(in a: Ast, sym: u32) -> bool {
+    match enum_constructor(in a, sym) {
+        Option::Some(c) => enum_refines_fields(in a, c.info),
+        Option::None => false,
+    }
+}
+
+// Whether some enum declares a field with a predicate.
+fn declares_refined_enum(in a: Ast) -> bool {
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            let info = EnumInfo { at: i, name: adt.name, args: none() };
+            if adt.is_enum && enum_refines_fields(in a, info) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The predicates of an enum value that came from outside, each as a fact where the value holds
+// the variant that has the field.
+fn assume_enum(in a: Ast, inout p: Prover, reach: u64, v: Val, info: EnumInfo) -> bool {
+    let adt = match enum_adt(in a, info) {
+        Option::Some(x) => x,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    if v.kind != V_PRODUCT || v.width != enum_kids(in a, adt) {
+        p.declined = true;
+        return false;
+    }
+    let count = list_len(in a, adt.variants);
+    let no_names = ChunkSeq::new[Local]();
+    for k in 0..count {
+        let is = match enum_is(in a, inout p, v, count, k) {
+            Option::Some(x) => x,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        let present = match lit_and(inout p.ctx, reach, is) {
+            Option::Some(x) => x,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        for f in 0..enum_arity(in a, adt, k) {
+            let field = match enum_field(in a, adt, k, f) {
+                Option::Some(x) => x,
+                Option::None => {
+                    p.declined = true;
+                    return false;
+                },
+            };
+            let pred = pred_of(in a, field.ty);
+            if pred.state == PRED_BAD {
+                p.declined = true;
+                return false;
+            }
+            if pred.state == PRED_OK
+                && !assume_pred(
+                    in a,
+                    inout p,
+                    present,
+                    in pred,
+                    kid(in p, v, enum_slot(in a, adt, k, f)),
+                    in no_names
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // The field predicates of a struct value that came from outside (a parameter,
@@ -3786,6 +4023,9 @@ fn assume_fields(in a: Ast, inout p: Prover, reach: u64, v: Val, written: u32, d
         return true;
     }
     let ty = base(in a, resolve(in a, written));
+    if let Option::Some(info) = enum_of_type_at(in a, ty, depth) {
+        return assume_enum(in a, inout p, reach, v, info);
+    }
     if v.kind != V_PRODUCT || v.width != element_count(in a, ty) {
         p.declined = true;
         return false;
@@ -3800,6 +4040,11 @@ fn assume_fields(in a: Ast, inout p: Prover, reach: u64, v: Val, written: u32, d
             return false;
         }
         if pred.state == PRED_OK && !assume_pred(in a, inout p, reach, in pred, item, in no_names) {
+            return false;
+        }
+        if refined_option(in a, field)
+            && !assume_option(in a, inout p, reach, item, field, in no_names)
+        {
             return false;
         }
         if !assume_fields(in a, inout p, reach, item, field, depth +% 1) {
@@ -3862,6 +4107,9 @@ fn assume_option(
 ) -> bool {
     if result_type(in a, written) {
         return assume_result(in a, inout p, reach, v, written, in old);
+    }
+    if box_type(in a, base(in a, resolve(in a, written))) {
+        return assume_box(in a, inout p, reach, v, written, in old);
     }
     if !assume_fields(in a, inout p, reach, v, written, 0) {
         return false;
@@ -5693,7 +5941,7 @@ fn within(f: FnNode, start: u32, end: u32) -> bool {
 fn module_refines_fields(in a: Ast) -> bool {
     for i in 0..a.fields.len() {
         if let Option::Some(f) = a.fields.at(i) {
-            if refined_type(in a, f.ty) {
+            if refined_type(in a, f.ty) || refined_option(in a, f.ty) {
                 return true;
             }
         }
@@ -5714,7 +5962,8 @@ fn declares_refined_fields(in a: Ast, name: u32) -> bool {
                     .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, j)))
                 {
                     for k in 0..list_len(in a, variant.fields) {
-                        if refined_type(in a, field_at(in a, variant, k).ty) {
+                        let field = field_at(in a, variant, k).ty;
+                        if refined_type(in a, field) || refined_option(in a, field) {
                             return true;
                         }
                     }
@@ -5730,7 +5979,7 @@ fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
     let mut labels = ChunkSeq::new[u32]();
     for i in 0..a.fields.len() {
         if let Option::Some(f) = a.fields.at(i) {
-            if refined_type(in a, f.ty) {
+            if refined_type(in a, f.ty) || refined_option(in a, f.ty) {
                 labels.push(f.name);
             }
         }
@@ -5820,9 +6069,17 @@ fn relevant(in a: Ast, f: FnNode, injected: bool) -> bool {
     if refined_signature(in a, f) || (!injected && writes_refined_field(in a, f)) {
         return true;
     }
+    let refined_enums = declares_refined_enum(in a);
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
         if e.kind == EX_STRUCT && within(f, e.start, e.end) && declares_refined_fields(in a, e.a) {
+            return true;
+        }
+        if refined_enums
+            && (e.kind == EX_STRUCT || e.kind == EX_NAME)
+            && within(f, e.start, e.end)
+            && refined_enum_variant(in a, e.a)
+        {
             return true;
         }
         if e.kind != EX_CALL || !within(f, e.start, e.end) {
@@ -6066,6 +6323,9 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
         mark_placed(inout placed, list_at(in a, plain.b, RESULT_OK_ARG));
         mark_placed(inout placed, list_at(in a, plain.b, RESULT_ERR_ARG));
     }
+    if box_type(in a, base(in a, node)) {
+        mark_placed(inout placed, list_at(in a, plain.b, 0));
+    }
 }
 
 // Whether every refined type of the module sits where a proof reads it: a
@@ -6114,6 +6374,18 @@ pub fn refinements_placed(in a: Ast) -> bool {
     for i in 0..a.adts.len() {
         if let Option::Some(adt) = a.adts.at(i) {
             if adt.is_enum {
+                // A predicate on a field of an enum the prover models is proved where the
+                // variant is built and assumed where a value comes from outside.
+                let info = EnumInfo { at: i, name: adt.name, args: none() };
+                if enum_valid(in a, adt, info, 0) {
+                    for k in 0..list_len(in a, adt.variants) {
+                        for f in 0..enum_arity(in a, adt, k) {
+                            if let Option::Some(field) = enum_field(in a, adt, k, f) {
+                                mark_placed(inout placed, field.ty);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             for j in 0..list_len(in a, adt.variants) {
@@ -6137,7 +6409,7 @@ pub fn refinements_placed(in a: Ast) -> bool {
                     {
                         return false;
                     }
-                    mark_placed(inout placed, field);
+                    mark_read(in a, inout placed, field);
                 }
             }
         }

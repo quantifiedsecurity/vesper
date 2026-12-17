@@ -410,12 +410,26 @@ More values give the boundary something to reach through.
   struct). `Variant(e, ..)`, `Variant { f: e, .. }` and a unit variant build
   one. A `match` names each variant once and may end with `_`; the arm of a
   variant runs where the value holds it and binds its fields, by position or
-  by name, and the places the arms change join by those conditions. A field
-  that is a cell or a box, an enum that contains itself, a row generic or more
-  than eight variants or sixteen fields leave the program undecided.
+  by name, and the places the arms change join by those conditions. A guarded
+  arm (`V if c => ..`) leaves the match undecided, because a failing guard
+  falls through to the later arms; so does a payload that holds a cell the
+  program still owns, since the binding would be a copy. An enum nests in
+  enums to three levels. A field that is a cell or a box, an enum that
+  contains itself, a row generic or more than eight variants or sixteen fields
+  leave the program undecided. Matching an enum `inout` is undecided too.
+- A refinement under one of these values is proved where the value is built
+  and assumed where it comes from outside, exactly as for `Result`. A field
+  of an enum variant may be a scalar with a predicate: the construction owes
+  it, and a value from outside is assumed to satisfy it under that variant's
+  selector alone, so the other variants say nothing about it. The payload of
+  a `Box` may carry a predicate in the same way, and so may a struct field of
+  type `Option`, `Result` or `Box`: a struct literal and an assignment to the
+  field owe the predicate, and a parameter or a call result is assumed to
+  hold it. A struct may hold such a sum as a field.
 
-Not covered: pointer fields, linear payloads, a refinement under a `Box`, an
-enum payload or a struct field's `Result`, and `into_inner`.
+Not covered: pointer fields, linear payloads, a refined `Option` or `Result`
+as the field of an enum variant, a predicate that an enum reaches only through
+its generic argument, a refined sum under `inout`, and `into_inner`.
 
 ## Self-hosted diagnostics
 
