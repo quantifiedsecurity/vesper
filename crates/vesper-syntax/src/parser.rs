@@ -49,6 +49,8 @@ pub const GHOST_INDEX_BINDER: SyntaxKind = SyntaxKind(251);
 pub const GHOST_INDEX_ARGUMENT: SyntaxKind = SyntaxKind(252);
 pub const QUOTIENT_METHOD_ATTRIBUTE: SyntaxKind = SyntaxKind(253);
 const PROOF_ATTRIBUTE: &str = "proof";
+/// The attribute of a trusted axiom (manuscript §4.5).
+const TRUSTED_ATTRIBUTE: &str = "trusted";
 const LATER_TYPE_SPELLING: &str = "Later";
 const MODE_USAGE_MASK: i128 = MODE_COPY | MODE_AFFINE | MODE_LINEAR;
 mod effect_aliases;
@@ -1549,6 +1551,16 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    /// Consumes a trusted axiom's `@trusted` attribute.
+    fn trusted_attr(&mut self) -> bool {
+        if self.at(K::At) && self.at_word(1, TRUSTED_ATTRIBUTE) {
+            self.bump_token();
+            self.bump_token();
+            true
+        } else {
+            false
+        }
+    }
     /// Consumes a balanced parenthesized attribute argument list.
     fn attr_paren_args(&mut self) {
         self.expect(K::LParen);
@@ -1843,12 +1855,17 @@ impl<'a> Parser<'a> {
             self.builder.finish_node();
         }
         let mut fip = false;
+        let mut trusted = false;
         let mut has_test_attr = false;
         let mut derive_requests = vec![];
         let mut public = false;
         loop {
             if self.fip_attr() {
                 fip = true;
+                continue;
+            }
+            if self.trusted_attr() {
+                trusted = true;
                 continue;
             }
             if self.test_attr() {
@@ -1888,6 +1905,9 @@ impl<'a> Parser<'a> {
         }
         if fip && !self.at(K::Fn) {
             self.error("@fip may only annotate a fn declaration");
+        }
+        if trusted && !self.at(K::Fn) {
+            self.error("@trusted may only annotate a fn declaration");
         }
         if has_test_attr && !self.at(K::Fn) {
             self.error("@test, @test_case and @case may only annotate a fn declaration");

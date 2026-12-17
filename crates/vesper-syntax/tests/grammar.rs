@@ -115,3 +115,19 @@ fn ch2_patterns_and_control(opt: Option[u8]) -> u8 {
     let parsed = vesper_syntax::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 }
+
+#[test]
+fn trusted_attribute_annotates_only_functions() {
+    let axiom = "@trusted\npub fn ne_swap_axiom[T: copy + Eq](a: T, b: T)\n    where a != b\n    ensures b != a\n{}\n";
+    let parsed = vesper_syntax::parser::parse(axiom);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let misplaced = vesper_syntax::parser::parse("@trusted\nstruct S {\n    x: u8,\n}\n");
+    assert!(
+        misplaced
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "@trusted may only annotate a fn declaration"),
+        "{:?}",
+        misplaced.diagnostics
+    );
+}
