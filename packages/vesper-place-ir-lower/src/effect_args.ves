@@ -8,7 +8,7 @@
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, default_type};
 use @vesper/check-data::util::{n32, w};
-use self::ast::{Ast, Ef, Ex, X_CALL, X_NAME};
+use self::ast::{Ast, Ef, Ex, Hd, X_CALL, X_NAME};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -159,6 +159,57 @@ fn mentions_generic(in types: Types, in generics: ChunkSeq[u32], ty: u32) -> boo
     false
 }
 
+// The handler of `ef` whose body most closely encloses the span s0..s1.
+fn enclosing_handler(in a: Ast, ef: Ef, s0: u64, s1: u64) -> Option[Hd] {
+    let mut best: Option[Hd] = Option::None;
+    let mut width = NONE64;
+    for i in 0..a.hds.len() {
+        let h = a.handler(i);
+        if h.eff_name != ef.name {
+            continue;
+        }
+        let body: Ex = match a.exs.try_get(h.body) {
+            Option::Some(body) => body,
+            Option::None => continue,
+        };
+        if body.s0 <= s0 && s1 <= body.s1 && body.s1 -% body.s0 < width {
+            width = body.s1 -% body.s0;
+            best = Option::Some(h);
+        }
+    }
+    best
+}
+
+// Whether `h` handles the instance with type arguments `tys`.
+fn handles_instance(in a: Ast, h: Hd, in tys: ChunkSeq[u32]) -> bool {
+    if h.arg_ty_count != tys.len() {
+        return false;
+    }
+    for k in 0..tys.len() {
+        if a.x(h.arg_ty_start +% k) != w(tys.try_get(k).unwrap_or(NONE32)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether looking the operation up by name, as the native backend does,
+// reaches the handler of the instance `tys`: the innermost handler whose
+// body encloses the call handles it, or, outside every handler of the
+// effect, every handler of the effect does.
+fn routes_by_name(in a: Ast, ef: Ef, e: Ex, in tys: ChunkSeq[u32]) -> bool {
+    if let Option::Some(h) = enclosing_handler(in a, ef, e.s0, e.s1) {
+        return handles_instance(in a, h, in tys);
+    }
+    for i in 0..a.hds.len() {
+        let h = a.handler(i);
+        if h.eff_name == ef.name && !handles_instance(in a, h, in tys) {
+            return false;
+        }
+    }
+    true
+}
+
 // Gives each effect operation call without type arguments the closed
 // ones `calls` (`calls_words`) records for its span. A call whose
 // arguments are open or name a function's type parameter keeps the
@@ -168,6 +219,30 @@ pub fn record_effect_arguments(
     in names: Names,
     inout types: Types,
     in calls: ChunkSeq[u64]
+) {
+    record_arguments(inout a, in names, inout types, in calls, false);
+}
+
+// `record_effect_arguments` for the native backend, which routes an
+// operation to the innermost handler of its effect by name and cannot
+// route a call by type arguments it was not written with. A call whose
+// lookup by name already reaches its own instance keeps none; the
+// backend declines the rest.
+pub fn record_native_effect_arguments(
+    inout a: Ast,
+    in names: Names,
+    inout types: Types,
+    in calls: ChunkSeq[u64]
+) {
+    record_arguments(inout a, in names, inout types, in calls, true);
+}
+
+fn record_arguments(
+    inout a: Ast,
+    in names: Names,
+    inout types: Types,
+    in calls: ChunkSeq[u64],
+    native: bool
 ) {
     let starts = call_row_starts(in calls);
     let mut generics = ChunkSeq::new[u32]();
@@ -215,7 +290,7 @@ pub fn record_effect_arguments(
             }
             tys.push(resolved);
         }
-        if tys.len() != ef.generic_count {
+        if tys.len() != ef.generic_count || (native && routes_by_name(in a, ef, e, in tys)) {
             continue;
         }
         let start = a.xs.len();
