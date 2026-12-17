@@ -235,6 +235,12 @@ still checks every archive against the hash its module pins. Pass targets
 (`-- //crates/vesper-core/...`) to check only their downloads; the default is
 `//...`, about two minutes on a fresh session.
 
+Every configuration also reads `tools/bazel/downloader.cfg`. The hermetic LLVM
+module fetches musl from one URL on musl.libc.org, which is slow and has timed
+out Bazel's load phase in CI (#8284). The config tries mirror.bazel.build's
+byte-identical copy first and falls back to the origin, and `.bazelrc` scales
+the HTTP timeouts by 3 and allows 8 download retries.
+
 `--config=cloud` gives local actions 4 CPUs and 11,264 MiB and leaves the rest
 to the Bazel server (about 1.6 GiB), the session itself and the tags'
 underestimates: at 12,288 MiB, two `test/self_host_swap_inputs` shards
