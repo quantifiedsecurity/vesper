@@ -395,6 +395,7 @@ pub struct Em {
     generics: ChunkSeq[u32],
     vars: Vars,
     heap_mark: u32,
+    inline_heap: u64,
     // The local holding the cell stack pointer from before the current
     // call's cells (NONE32: none pushed), and whether this call keeps its
     // cells in the heap instead (a tail call never pops them).
@@ -470,6 +471,7 @@ fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
         generics: ChunkSeq::new[u32](),
         vars: vars_new(),
         heap_mark: NONE32,
+        inline_heap: NONE64,
         cell_saved: NONE32,
         cells_in_heap: false,
         lent_captures: ChunkSeq::new[LentCapture](),
@@ -781,6 +783,16 @@ fn lo_mask(n: u64) -> u64 {
 // reuse and build it inside the box. Never move a store past another
 // instruction, and never overwrite a value that feeds a second use.
 const JUMP_VALUES: u64 = 2;
+// Blocks up to this size bump the heap inline (`alloc_block`).
+const INLINE_ALLOC_MAX: u64 = 64;
+// `alloc` rounds every block up to a multiple of 8 bytes.
+const ALLOC_ALIGN_MASK: u64 = 7;
+const ALLOC_ALIGN_SHIFT: u64 = 3;
+// A wasm page is 64 KiB.
+const PAGE_SHIFT: i64 = 16;
+// `Em::inline_heap` is NONE64 (call `alloc`), or the heap global with this
+// bit set when the memory is 64-bit.
+const INLINE_HEAP_WIDE: u64 = 4294967296;
 const BOX_VALUE: u64 = 3;
 const VARIANT_TAG_WORDS: u64 = 1;
 
@@ -2039,6 +2051,18 @@ impl L {
             self.cur_fn = em_new(inst, info, self.heap_wide());
         }
         self.cur_fn.code.configure_heap(self.heap_wide(), self.ctx.facts.builder_heap);
+        // The profiler, shared memories and the builder's heap each need
+        // `alloc` itself to run.
+        self.cur_fn.inline_heap = if self.prof_site != NONE32
+            || self.ctx.facts.threads != 0
+            || self.ctx.facts.builder_heap
+        {
+            NONE64
+        } else if self.heap_wide() {
+            widen_u64(self.heap) | INLINE_HEAP_WIDE
+        } else {
+            widen_u64(self.heap)
+        };
         let vars = self.plan.vars(inst);
         self.cur_fn.vars = vars.vars();
         let sig_ref = self.ctx.fn_sig(inst.base);
@@ -2295,13 +2319,52 @@ impl L {
     }
 
     pub fn alloc_block(
-        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count, alloc},
+        inout self.{
+            cur_fn.code.bytes,
+            cur_fn.code.count,
+            cur_fn.locals,
+            cur_fn.param_count,
+            cur_fn.inline_heap,
+            alloc
+        },
         bytes: u64
     ) -> u32 {
         let block = self.local();
+        if self.cur_fn.inline_heap == NONE64 || bytes > INLINE_ALLOC_MAX {
+            self.cur_fn.code.u64_const(bytes);
+            self.cur_fn.code.call(self.alloc);
+            self.cur_fn.code.set(block);
+            return block;
+        }
+        // Inline the bump when the block fits in the memory already there:
+        // the cursor is the block, and `alloc` (which also grows the
+        // memory) runs only when it does not fit.
+        let heap = wrapping_u32(self.cur_fn.inline_heap & LOW32);
+        let next = self.local();
+        self.cur_fn.code.global_get(heap);
+        self.cur_fn.code.set(block);
+        self.cur_fn.code.get(block);
+        self.cur_fn.code.u64_const(wrapping_shl_u64(
+            wrapping_shr_u64(add(bytes, ALLOC_ALIGN_MASK), ALLOC_ALIGN_SHIFT),
+            ALLOC_ALIGN_SHIFT
+        ));
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.tee(next);
+        self.cur_fn.code.memory_size();
+        if self.cur_fn.inline_heap < INLINE_HEAP_WIDE {
+            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+        }
+        self.cur_fn.code.i64_const(PAGE_SHIFT);
+        self.cur_fn.code.op(OP_I64_SHL);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.u64_const(bytes);
         self.cur_fn.code.call(self.alloc);
         self.cur_fn.code.set(block);
+        self.cur_fn.code.op(OP_ELSE);
+        self.cur_fn.code.get(next);
+        self.cur_fn.code.global_set(heap);
+        self.cur_fn.code.op(OP_END);
         block
     }
 
@@ -2379,7 +2442,7 @@ impl L {
     }
 
     fn shallow_aggregate_copy(
-        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count, cur_fn.inline_heap},
         base: u32,
         slots: u64
     ) -> u32 {
@@ -4843,7 +4906,14 @@ impl L {
 
     // `callable`: a callable block for table `slot`.
     fn callable(
-        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count, env_globals},
+        inout self.{
+            alloc,
+            cur_fn.code,
+            cur_fn.locals,
+            cur_fn.param_count,
+            env_globals,
+            cur_fn.inline_heap
+        },
         slot: u32,
         snapshot: bool,
         has_caps: bool,
@@ -7321,7 +7391,7 @@ impl L {
     // An `Option[T]` (type `ty`) into `dst`: `Some(v)`, or `None` when `value`
     // is NONE32.
     fn option_into(
-        inout self.{alloc, ctx, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        inout self.{alloc, ctx, cur_fn.code, cur_fn.locals, cur_fn.param_count, cur_fn.inline_heap},
         dst: u32,
         ty: u32,
         value: u32
@@ -7539,13 +7609,7 @@ impl L {
     }
 
     fn unit_into(
-        inout self.{
-            cur_fn.code.bytes,
-            cur_fn.code.count,
-            cur_fn.locals,
-            cur_fn.param_count,
-            cur_fn.values
-        },
+        inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count, cur_fn.values},
         dest_val: u64
     ) {
         let dest = self.dest(dest_val);
