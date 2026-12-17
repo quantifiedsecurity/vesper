@@ -37,7 +37,8 @@ const SLOT_TABLE: u64 = 56;
 const SLOT_BYTES: u64 = 64;
 const ENTRY_BYTES: u64 = 8;
 const LENGTH_OFFSET: u64 = 0;
-const ENTRY_START: u64 = ENTRY_BYTES;
+const TABLE_ENTRIES_OFFSET: u64 = ENTRY_BYTES;
+const TABLE_HEADER_BYTES: u64 = 16;
 // The generation starts above every address the selected heap may hold.
 fn region_address_mask(builder_heap: bool) -> u64 {
     if builder_heap {
@@ -57,6 +58,7 @@ const KEY_OP: Str = "key";
 const LOOKUP_OP: Str = "lookup";
 const REMOVE_OP: Str = "remove";
 const INSERT_OP: Str = "insert";
+const SUBSLICE_OP: Str = "subslice";
 const AT_OP: Str = "at";
 const MOVED: u64 = 0;
 const BOX: u64 = 1;
@@ -386,10 +388,12 @@ impl L {
         let mode = mode_of(in self.ctx.types, in self.ctx.names, in self.ctx.world, ty, in bounds);
         let unique = args.len() > 1 && mode != TyMode::Copy;
         let entries = if unique { 1 } else { args.len() };
-        let size = ENTRY_START +% (ENTRY_BYTES *% entries);
-        let table = self.alloc_block(size);
+        let entries_size = ENTRY_BYTES *% entries;
+        let entries_buf = self.alloc_block(entries_size);
+        let table = self.alloc_block(TABLE_HEADER_BYTES);
         let length = self.region_word(args.len());
         self.store(table, LENGTH_OFFSET, length);
+        self.store(table, TABLE_ENTRIES_OFFSET, entries_buf);
         for i in 0..entries {
             let value = if unique {
                 let product = self.alloc_block(ENTRY_BYTES *% args.len());
@@ -402,9 +406,9 @@ impl L {
             };
             let item = self.make_region_box(state, value, ty, op);
             self.store(item, SLOT_TABLE, table);
-            self.store(table, ENTRY_START +% (ENTRY_BYTES *% i), item);
+            self.store(entries_buf, ENTRY_BYTES *% i, item);
         }
-        let bytes = self.charge_region(state, size);
+        let bytes = self.charge_region(state, TABLE_HEADER_BYTES +% entries_size);
         self.region_slot(state, BOX, table, bytes)
     }
 
@@ -436,13 +440,13 @@ impl L {
         self.cur_fn.code.op(OP_I64_GE_U);
         self.trap_if();
         let entry = self.local();
-        self.cur_fn.code.get(table);
+        self.load(table, TABLE_ENTRIES_OFFSET);
         self.cur_fn.code.get(index);
         self.cur_fn.code.u64_const(ENTRY_BYTES);
         self.cur_fn.code.op(OP_I64_MUL);
         self.cur_fn.code.op(OP_I64_ADD);
         self.cur_fn.code.set(entry);
-        self.region_field(entry, ENTRY_START)
+        self.region_field(entry, 0)
     }
 
     fn require_slot_kind(inout self.{cur_fn.code}, slot: u32, kind: u64) {
@@ -976,6 +980,34 @@ impl L {
             if self.ctx.names.spells(op, in LEN_OP.as_bytes()) {
                 return Option::Some(self.region_field(table, LENGTH_OFFSET));
             }
+            if self.ctx.names.spells(op, in SUBSLICE_OP.as_bytes()) {
+                let start = u32_at(in args, 1);
+                let sub_len = u32_at(in args, INSERT_VALUE_INDEX);
+                let end = self.local();
+                self.cur_fn.code.get(start);
+                self.cur_fn.code.get(sub_len);
+                self.cur_fn.code.op(OP_I64_ADD);
+                self.cur_fn.code.tee(end);
+                self.cur_fn.code.get(start);
+                self.cur_fn.code.op(OP_I64_LT_U);
+                self.trap_if();
+                self.cur_fn.code.get(end);
+                self.load(table, LENGTH_OFFSET);
+                self.cur_fn.code.op(OP_I64_GT_U);
+                self.trap_if();
+                let sub_entries = self.local();
+                self.load(table, TABLE_ENTRIES_OFFSET);
+                self.cur_fn.code.get(start);
+                self.cur_fn.code.u64_const(ENTRY_BYTES);
+                self.cur_fn.code.op(OP_I64_MUL);
+                self.cur_fn.code.op(OP_I64_ADD);
+                self.cur_fn.code.set(sub_entries);
+                let view = self.alloc_block(TABLE_HEADER_BYTES);
+                self.store(view, LENGTH_OFFSET, sub_len);
+                self.store(view, TABLE_ENTRIES_OFFSET, sub_entries);
+                let bytes = self.charge_region(state, TABLE_HEADER_BYTES);
+                return Option::Some(self.region_slot(state, BOX, view, bytes));
+            }
             let lookup = self.ctx.names.spells(op, in LOOKUP_OP.as_bytes());
             let remove = self.ctx.names.spells(op, in REMOVE_OP.as_bytes());
             let insert = self.ctx.names.spells(op, in INSERT_OP.as_bytes());
@@ -1023,7 +1055,8 @@ impl L {
                 let moved = self.region_word(MOVED);
                 self.store(slot, SLOT_KIND, moved);
             }
-            slot = self.region_field(table, ENTRY_START);
+            let entries_ptr = self.region_field(table, TABLE_ENTRIES_OFFSET);
+            slot = self.region_field(entries_ptr, 0);
             self.check_region_slot(state, slot);
             kind = self.region_field(slot, SLOT_KIND);
         }

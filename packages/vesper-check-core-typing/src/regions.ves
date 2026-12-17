@@ -57,6 +57,7 @@ const OP_KEY: Str = "key";
 const OP_LOOKUP: Str = "lookup";
 const OP_REMOVE: Str = "remove";
 const OP_INSERT: Str = "insert";
+const OP_SUBSLICE: Str = "subslice";
 
 // Operand counts of the region operations.
 const NULLARY: u64 = 0;
@@ -325,7 +326,7 @@ fn region_arity(in ck: Ck, op: u32, count: u64) -> u64 {
         || is_op(in ck, op, OP_REMOVE)
     {
         BINARY
-    } else if is_op(in ck, op, OP_INSERT) {
+    } else if is_op(in ck, op, OP_INSERT) || is_op(in ck, op, OP_SUBSLICE) {
         TERNARY
     } else {
         UNKNOWN_ARITY
@@ -472,6 +473,7 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
     let key = is_op(in ck, op, OP_KEY);
     let lookup = is_op(in ck, op, OP_LOOKUP);
     let remove = is_op(in ck, op, OP_REMOVE);
+    let subslice = is_op(in ck, op, OP_SUBSLICE);
     let slot_op = key || lookup || remove || insert;
     if is_op(in ck, op, REGION_SEQ_OP) {
         if ex.m != 1 {
@@ -586,6 +588,7 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         || is_op(in ck, op, OP_TAKE)
         || length
         || at
+        || subslice
         || slot_op
     {
         let arg = actual_arg(in ck, ex, 0);
@@ -610,6 +613,9 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         let payload = box_payload(in ck, boxed);
         if (at || length) && !known.region_collection(ck.ctx.types.name(boxed)) {
             error(inout ck, "E0798 expected a RegionSlice or SlotArena", arg_ex.start, arg_ex.end);
+        }
+        if subslice && ck.ctx.types.name(boxed) != known.region_slice {
+            error(inout ck, "E0798 expected a RegionSlice", arg_ex.start, arg_ex.end);
         }
         if slot_op && ck.ctx.types.name(boxed) != known.slot_arena {
             error(inout ck, "E0798 expected a SlotArena", arg_ex.start, arg_ex.end);
@@ -642,6 +648,17 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         }
         if length {
             result = named(inout ck, known.u64_);
+        } else if subslice {
+            let u64_ty = named(inout ck, known.u64_);
+            let start = actual_arg(in ck, ex, 1);
+            let start_site = ck.ex(start.expr);
+            let start_ty = expr_expected(inout ck, start.expr, u64_ty);
+            expect_type(inout ck, u64_ty, start_ty, start_site.start, start_site.end);
+            let len_arg = actual_arg(in ck, ex, BINARY);
+            let len_site = ck.ex(len_arg.expr);
+            let len_ty = expr_expected(inout ck, len_arg.expr, u64_ty);
+            expect_type(inout ck, u64_ty, len_ty, len_site.start, len_site.end);
+            result = storage_type(inout ck, known.region_slice, cap, payload);
         } else if at || slot_op {
             let index = actual_arg(in ck, ex, 1);
             let site = ck.ex(index.expr);
