@@ -173,24 +173,91 @@ impl String {
         }
     }
 
+    // One pass over the bytes with the continuation count and the range the
+    // next continuation byte must fall in (the same table `utf8_width`
+    // reads), so no byte is read through an `Option` and none twice. The
+    // prelude has no `const` items to share, so the table is named here.
     fn from_utf8(in bytes: Slice[u8]) -> Option[String] {
-        let n = bytes.len();
-        let mut r#out = String::with_capacity(n);
-        let mut i: u64 = 0;
+        let ascii_end: u32 = 128;
+        let first_two_byte_lead: u32 = 194;
+        let first_three_byte_lead: u32 = 224;
+        let first_four_byte_lead: u32 = 240;
+        let first_invalid_lead: u32 = 245;
+        let three_byte_surrogate_lead: u32 = 237;
+        let four_byte_max_lead: u32 = 244;
+        let continuation_min: u32 = 128;
+        let continuation_max: u32 = 191;
+        let continuation_mask: u32 = 63;
+        let continuation_scale: u32 = 64;
+        let three_byte_lead_min_second: u32 = 160;
+        let surrogate_max_second: u32 = 159;
+        let four_byte_lead_min_second: u32 = 144;
+        let four_byte_max_second: u32 = 143;
+        let two_byte_payload_mask: u32 = 31;
+        let three_byte_payload_mask: u32 = 15;
+        let four_byte_payload_mask: u32 = 7;
+        let mut r#out = String::with_capacity(bytes.len());
+        let mut pending: u32 = 0;
+        let mut low = continuation_min;
+        let mut high = continuation_max;
+        let mut point: u32 = 0;
         let mut valid = true;
-        loop {
-            if i >= n {
-                break;
+        for byte in bytes {
+            let c = widen_u32(byte);
+            if pending == 0 {
+                if c < ascii_end {
+                    r#out.push_char(c);
+                } else if c < first_two_byte_lead {
+                    valid = false;
+                    break;
+                } else if c < first_three_byte_lead {
+                    pending = 1;
+                    point = c & two_byte_payload_mask;
+                } else if c < first_four_byte_lead {
+                    pending = 2;
+                    point = c & three_byte_payload_mask;
+                    low = if c == first_three_byte_lead {
+                        three_byte_lead_min_second
+                    } else {
+                        continuation_min
+                    };
+                    high = if c == three_byte_surrogate_lead {
+                        surrogate_max_second
+                    } else {
+                        continuation_max
+                    };
+                } else if c < first_invalid_lead {
+                    pending = 3;
+                    point = c & four_byte_payload_mask;
+                    low = if c == first_four_byte_lead {
+                        four_byte_lead_min_second
+                    } else {
+                        continuation_min
+                    };
+                    high = if c == four_byte_max_lead {
+                        four_byte_max_second
+                    } else {
+                        continuation_max
+                    };
+                } else {
+                    valid = false;
+                    break;
+                }
+            } else {
+                if c < low || c > high {
+                    valid = false;
+                    break;
+                }
+                point = wrapping_mul(point, continuation_scale) | (c & continuation_mask);
+                pending = wrapping_sub(pending, 1);
+                low = continuation_min;
+                high = continuation_max;
+                if pending == 0 {
+                    r#out.push_char(point);
+                }
             }
-            let w = String::utf8_width(in bytes, i);
-            if w == 0 || w > wrapping_sub(n, i) {
-                valid = false;
-                break;
-            }
-            r#out.push_char(String::utf8_decode(in bytes, i, w));
-            i = wrapping_add(i, w);
         }
-        if valid {
+        if valid && pending == 0 {
             Option::Some(r#out)
         } else {
             // Only the success branch moves the reserved buffer. Release it

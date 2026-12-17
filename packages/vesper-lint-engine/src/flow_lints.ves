@@ -15,7 +15,7 @@ use @vesper/front::kinds::{
     k_comma, k_eof, k_false, k_fn, k_handle, k_int, k_suffixed_int, k_eq_eq, k_l_brace, k_l_paren,
     k_lower, k_match, k_minus, k_r_paren, k_semi, k_string, k_true
 };
-use @vesper/front::lex::{token_end, trivia_kind};
+use @vesper/front::lex::{max_source_bytes, token_end, trivia_kind};
 use @vesper/front::parse::{MUST_INSPECT, integer_word, precedence};
 use @vesper/front::util::{integer_suffix_start};
 use @vesper/front::kinds::{
@@ -29,6 +29,7 @@ use self::perf_lints::{LARGE_COPY, STACK_ARRAY, integer_operator};
 pub use self::idioms::{IGNORED_VALUE};
 pub const LOOP_PROGRESS: u64 = 604;
 const MISSING_FUNCTION: u64 = 18446744073709551615;
+const BLANK_BYTE: u8 = 32;
 pub const MANUAL_COMBINATOR: u64 = 622;
 pub const VACUOUS_TEST: u64 = 631;
 pub const MANUAL_ENDIAN: u64 = 632;
@@ -2632,34 +2633,82 @@ fn next_test_block(in tokens: Tokens, in bytes: Slice[u8], inout at: u64) -> Opt
     Option::None
 }
 
+// A test block outside `lo..=hi` of the checked text cannot produce a
+// finding the caller keeps (the caller maps every finding back to its
+// authored file and drops those that do not map), so only the blocks in view
+// are parsed again: the text around them is blanked, which keeps every offset.
+fn blank_outside_blocks(in bytes: Slice[u8], in blocks: Slice[u64]) -> ChunkSeq[u8] {
+    let mut blanked = ChunkSeq::new[u8]();
+    blanked.resize(bytes.len(), BLANK_BYTE);
+    let mut i: u64 = 0;
+    while i < blocks.len() {
+        let first = blocks.try_get(i).unwrap_or(0);
+        let last = blocks.try_get(i +% 1).unwrap_or(0);
+        let end = if last < bytes.len() {
+            last +% 1
+        } else {
+            bytes.len()
+        };
+        if first < end {
+            let _ = blanked.try_copy_from(first, in bytes[first..end]);
+        }
+        i = i +% 2;
+    }
+    blanked
+}
+
 fn scan_test_blocks(
     in world: LintWorld,
     in tokens: Tokens,
-    in bytes: Slice[u8],
+    in text: Str,
+    lo: u64,
+    hi: u64,
     inout found: ChunkSeq[IdiomFinding]
 ) {
-    let mut at: u64 = 0;
-    let mut current = next_test_block(in tokens, in bytes, inout at);
-    if !current.is_some() {
+    let bytes = text.as_bytes();
+    // `lower_source_tests` refuses a text past the lexer's budget, so no test
+    // block of such a text is ever scanned.
+    if bytes.len() > max_source_bytes() {
         return;
     }
-    let source = match String::from_utf8(in bytes) {
+    let mut at: u64 = 0;
+    let mut blocks = ChunkSeq::new[u64]();
+    while let Option::Some((first, last)) = next_test_block(in tokens, in bytes, inout at) {
+        if last >= lo && first <= hi {
+            blocks.push(first);
+            blocks.push(last);
+        }
+    }
+    if blocks.is_empty() {
+        return;
+    }
+    let masked = blank_outside_blocks(in bytes, in blocks.as_slice());
+    let blanked = match String::from_utf8(in masked.as_slice()) {
         Option::Some(s) => s,
         Option::None => return,
     };
-    let lower = lower_source_tests(in source.as_str(), true);
+    let mut lower = lower_source_tests(in blanked.as_str(), true);
     if lower.p.halted || !lower.p.d.code.is_empty() {
-        return;
+        // Blanking a production declaration can change how the retained test
+        // blocks parse (a contextual name such as `for` bound by an item), so
+        // fall back to lowering the whole text before giving up.
+        lower = lower_source_tests(in text, true);
+        if lower.p.halted || !lower.p.d.code.is_empty() {
+            return;
+        }
     }
+    let mut cursor: u64 = 0;
     for i in 0..lower.ast.fns.len() {
         let f = lint_fn_node(in lower.ast, wrapping_u32(i));
         let mut inside = false;
-        while let Option::Some((first, last)) = current {
+        while cursor < blocks.len() {
+            let first = blocks.try_get(cursor).unwrap_or(0);
+            let last = blocks.try_get(cursor +% 1).unwrap_or(0);
             if last > widen_u64(f.start) {
                 inside = first < widen_u64(f.start);
                 break;
             }
-            current = next_test_block(in tokens, in bytes, inout at);
+            cursor = cursor +% 2;
         }
         if inside && f.body != none() {
             scan_test_attributes(
@@ -3062,10 +3111,13 @@ pub fn flow_findings(
     in ast: Ast,
     in world: LintWorld,
     in tokens: Tokens,
-    in bytes: Slice[u8],
+    in text: Str,
+    lo: u64,
+    hi: u64,
     in sorted: ChunkSeq[u32],
     in facts: LintFacts
 ) -> ChunkSeq[IdiomFinding] {
+    let bytes = text.as_bytes();
     let mut found = ChunkSeq::new[IdiomFinding]();
     let mut walk = expression_walk(in ast, true);
     let required = required_inspections(
@@ -3076,7 +3128,7 @@ pub fn flow_findings(
         in sorted.as_slice(),
         in facts
     );
-    scan_test_blocks(in world, in tokens, in bytes, inout found);
+    scan_test_blocks(in world, in tokens, in text, lo, hi, inout found);
     let mut reads = ScalarReads { collect: true, ids: ChunkSeq::new[u32]() };
     let mut skip_endian = ChunkSeq::new[bool]();
     skip_endian.resize(ast.exprs.len(), false);
@@ -3191,7 +3243,9 @@ test {
             in lowered.ast,
             in world,
             in tokens,
-            in source.as_bytes(),
+            in source,
+            0,
+            MISSING_FUNCTION,
             in sorted,
             in facts
         )

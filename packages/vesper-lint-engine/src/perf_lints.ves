@@ -906,8 +906,22 @@ fn let_start(in tokens: Tokens, before: u64) -> Option[u64] {
     }
 }
 
+// Token starts never decrease, so the scan begins at the first token that
+// can lie in `lo..hi` instead of at the first token of the file.
 fn has_comments(in tokens: Tokens, lo: u64, hi: u64) -> bool {
-    for i in 0..tokens.kind.len() {
+    let count = tokens.kind.len();
+    let mut first: u64 = 0;
+    let mut end = count;
+    while first < end {
+        let middle = first +% ((end -% first) / 2);
+        let at = widen_u64(tokens.start.try_get(middle).unwrap_or(none()));
+        if at < lo {
+            first = middle +% 1;
+        } else {
+            end = middle;
+        }
+    }
+    for i in first..count {
         let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
         if at >= hi {
             break;
@@ -3454,23 +3468,52 @@ pub fn compiler_operator_repair(
 // Index authored calls and comments once per module. A binary instruction
 // can now find its matching call without scanning the AST or token prefix.
 struct OperatorLookup {
+    first: u64,
     calls: ChunkSeq[u32],
     comments: ChunkSeq[u32]
 }
 
+// An authored operator call starts a two-argument call at its callee name.
+fn operator_call_start(in ast: Ast, i: u64) -> u64 {
+    let call = expr_at(in ast, wrapping_u32(i));
+    if call.kind == EX_CALL && list_len(in ast, call.c) == 2 {
+        let callee = expr_at(in ast, call.a);
+        if callee.kind == EX_NAME && callee.start == call.start {
+            return widen_u64(call.start);
+        }
+    }
+    none()
+}
+
+// The table spans only the byte range holding authored calls, not the whole
+// joined package text, so a module's table no longer grows with the graph.
 fn operator_lookup(in ast: Ast, in t: Tokens, size: u64) -> OperatorLookup {
-    let mut calls = ChunkSeq::new[u32]();
-    calls.resize(size, none());
+    let mut first: u64 = none();
+    let mut last: u64 = 0;
     for i in 0..ast.exprs.len() {
-        let call = expr_at(in ast, wrapping_u32(i));
-        if call.kind == EX_CALL && list_len(in ast, call.c) == 2 {
-            let callee = expr_at(in ast, call.a);
-            if callee.kind == EX_NAME && callee.start == call.start {
-                let _ = calls.try_set(widen_u64(call.start), wrapping_u32(i));
+        let start = operator_call_start(in ast, i);
+        if start != none() && start < size {
+            if start < first {
+                first = start;
+            }
+            if start > last {
+                last = start;
             }
         }
     }
-    OperatorLookup { calls, comments: operator_comments(in t) }
+    let mut calls = ChunkSeq::new[u32]();
+    if first == none() {
+        first = 0;
+    } else {
+        calls.resize(last - first + 1, none());
+        for i in 0..ast.exprs.len() {
+            let start = operator_call_start(in ast, i);
+            if start != none() && start >= first && start <= last {
+                let _ = calls.try_set(start - first, wrapping_u32(i));
+            }
+        }
+    }
+    OperatorLookup { first, calls, comments: operator_comments(in t) }
 }
 
 // Only a resolved scalar intrinsic lowers to Binary with the named opcode.
@@ -3490,7 +3533,10 @@ fn operator_preference(
     if inst.op != Op::Binary || inst.s0 >= inst.s1 || inst.s1 > bytes.len() {
         return;
     }
-    let id = lookup.calls.try_get(inst.s0).unwrap_or(none());
+    if inst.s0 < lookup.first {
+        return;
+    }
+    let id = lookup.calls.try_get(inst.s0 - lookup.first).unwrap_or(none());
     if id == none() {
         return;
     }

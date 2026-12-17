@@ -2629,7 +2629,9 @@ fn package_catalog(
         in ast,
         in world,
         in tokens,
-        in joined.as_bytes(),
+        in joined,
+        base,
+        end,
         in sorted,
         in index
     );
@@ -3611,6 +3613,32 @@ fn include_position(in mappings: Slice[u64], offset: u64) -> Option[u64] {
     Option::Some(authored +% (offset -% after))
 }
 
+// The stretch of checked text that `map_span` can send back to the authored
+// file; a finding outside it is dropped. The whole text when the mappings
+// are empty or describe includes.
+fn mapped_window(in mappings: Slice[u64]) -> (u64, u64) {
+    if mappings.is_empty() || mappings.try_get(MAP_COPIED) == Option::Some(MAP_INCLUDES) {
+        return (0, NONE);
+    }
+    let mut lo = NONE;
+    let mut hi: u64 = 0;
+    for r in 0..(mappings.len() / MAP_WORDS) {
+        let base = r *% MAP_WORDS;
+        if mappings.try_get(base +% MAP_COPIED).unwrap_or(0) == 0 {
+            continue;
+        }
+        let es = mappings.try_get(base +% MAP_EXP_START).unwrap_or(0);
+        let ee = mappings.try_get(base +% MAP_EXP_END).unwrap_or(0);
+        if es < lo {
+            lo = es;
+        }
+        if ee > hi {
+            hi = ee;
+        }
+    }
+    (lo, hi)
+}
+
 fn map_span(in mappings: Slice[u64], start: u64, end: u64) -> Option[(u64, u64)] {
     if mappings.is_empty() {
         return Option::Some((start, end));
@@ -3762,12 +3790,15 @@ fn catalog_findings(
     in ast: Ast,
     in world: LintWorld,
     in tokens: Tokens,
-    in bytes: Slice[u8],
+    in text: Str,
+    lo: u64,
+    hi: u64,
     in sorted: ChunkSeq[u32],
     in facts: LintFacts
 ) -> ChunkSeq[IdiomFinding] {
+    let bytes = text.as_bytes();
     let mut idioms = idiom_findings(in ast, in world, in tokens, in bytes, in sorted, in facts);
-    let flow = flow_findings(in ast, in world, in tokens, in bytes, in sorted, in facts);
+    let flow = flow_findings(in ast, in world, in tokens, in text, lo, hi, in sorted, in facts);
     idioms.extend(in flow.as_slice());
     let substructural = substructural_findings(
         in ast,
@@ -4761,7 +4792,17 @@ fn analyze_checked_pass(
         in sorted,
         in facts
     );
-    let flow = flow_findings(in module, in world, in tokens, in checked_bytes, in sorted, in facts);
+    let (window_lo, window_hi) = mapped_window(in mappings);
+    let flow = flow_findings(
+        in module,
+        in world,
+        in tokens,
+        in checked_text,
+        window_lo,
+        window_hi,
+        in sorted,
+        in facts
+    );
     idioms.extend(in flow.as_slice());
     append_inout_modes(in module, in modes, in sorted, checked_bytes.len(), inout idioms);
     append_structural(
