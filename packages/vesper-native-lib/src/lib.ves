@@ -168,6 +168,7 @@ const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
+const CALLED_FROM: Str = ", called from ";
 // Names the definition whose Cranelift definition failed.
 const DEFINE_FAILED_IN: Str = " in definition ";
 
@@ -337,6 +338,14 @@ fn define_one(
         push_instance_name(inout err, in d, index);
         err.extend(in WHY_SEPARATOR.as_bytes());
         push_why(at64(in plans.why, index), inout err);
+        // Name a direct caller: a definition planned on its own is often
+        // one a caller reached by a call no inlining or instance covered.
+        let caller = first_caller(in calls, index);
+        if caller != NO_PLAN {
+            err.extend(in CALLED_FROM.as_bytes());
+            push_dec(inout err, caller);
+            push_instance_name(inout err, in d, caller);
+        }
         return err;
     }
     let parked = (at & PARKED_PLAN) != 0;
@@ -1122,6 +1131,29 @@ test {
         let with_table: u64 = 1 | (1 << VTABLE_WORDS_SHIFT);
         call_count(with_table) == 2 && call_count(with_table | (3 << NESTED_CALLS_SHIFT)) == 5
     }
+}
+
+// The first definition whose own call words call definition `index`
+// directly, or NO_PLAN.
+fn first_caller(in calls: CallWords, index: u64) -> u64 {
+    for caller in 0..calls.at.len() {
+        let call_at = at64(in calls.at, caller);
+        if call_at == NO_PLAN {
+            continue;
+        }
+        let nc = at64(in calls.words, call_at);
+        for j in 0..call_count(nc) {
+            let c = at64(in calls.words, ((call_at +% 1) +% j));
+            if c != NO_CALLEE
+                && (c & VTABLE_SITE) == 0
+                && (c & DYN_CALL) == 0
+                && (c & CALLEE_INDEX_MASK) == index
+            {
+                return caller;
+            }
+        }
+    }
+    NO_PLAN
 }
 
 // @vesper/native-walk's call words of the walk's program, each instance's
