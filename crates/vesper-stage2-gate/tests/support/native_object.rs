@@ -1030,7 +1030,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
              }\n\
          }\n\
          pub fn region_sequence_indexed() -> u64 {\n\
-             region r(cap = 90) {\n\
+             region r(cap = 106) {\n\
                  let mut a = r.seq[u8]();\n\
                  a.push(5u8);\n\
                  let items = r.slice(1u64, 2u64);\n\
@@ -2240,7 +2240,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
              if (region_sequence_record_limit() != 1048576) return 65;\n\
              if (region_sequence_early() != 4) return 65;\n\
              if (region_sequence_recursive() != 48) return 102;\n\
-             if (region_sequence_indexed() != 135) return 101;\n\
+             if (region_sequence_indexed() != 151) return 101;\n\
              if (region_sequence_marks() != 16) return 65;\n\
              if (region_sequence_default() != 8210) return 65;\n\
              if (region_sequence_large() != 4194304) return 65;\n\
@@ -2493,7 +2493,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
             (
                 repo().join("tests/regions/repeated.ves"),
                 REGION_FAULT_STATUS,
-                Some(("region r(104)", "region r(103)")),
+                Some(("region r(120)", "region r(119)")),
             ),
             (
                 repo().join("tests/regions/loop_bound.ves"),
@@ -2603,7 +2603,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     // Replaying a loop requires both a sufficient peak bound and the
     // original allocation stack on the back edge. A commit keeps xs.
     let balanced = std::fs::read_to_string(repo().join("tests/regions/balanced.ves")).unwrap();
-    let short = balanced.replace("region r(48)", "region r(47)");
+    let short = balanced.replace("region r(64)", "region r(55)");
     assert_ne!(short, balanced);
     std::fs::write(package.join("src/lib.ves"), short).unwrap();
     assert_ne!(
@@ -2611,7 +2611,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         0,
         "overcommitted the loop's temporary slice"
     );
-    let roomy = balanced.replace("region r(48)", "region r(512)");
+    let roomy = balanced.replace("region r(64)", "region r(512)");
     let retained = roomy.replace("r.rewind(sink mark)", "r.commit(sink mark)");
     assert_ne!(retained, roomy);
     std::fs::write(package.join("src/lib.ves"), retained).unwrap();
