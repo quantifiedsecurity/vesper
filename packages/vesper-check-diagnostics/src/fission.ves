@@ -18,7 +18,7 @@ use @vesper/sundance::terms::{
     Op, KIND_UNSIGNED, MAX_TERM_WIDTH, PROVED, binary, constant, context, prove
 };
 use @vesper/ast::{ItemNode};
-use @vesper/check-data::types::{RESULT_NAME, TyPass};
+use @vesper/check-data::types::{RESULT_ARITY, RESULT_ERROR_ARG, RESULT_NAME, TyPass};
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
@@ -38,6 +38,9 @@ const SELF_NAME: Str = "self";
 const QUALIFY: Str = "::";
 const FAIL_EFFECT: Str = "Fail";
 const RAISE_OP: Str = "raise";
+// `Fail[E]` takes one type argument, its error type.
+const FAIL_ARITY: u64 = 1;
+const FAIL_ERROR_ARG: u64 = 0;
 const PAYLOAD_FIELD: Str = "0";
 const INTERVAL: Str = "..";
 const SLICE: Str = "Slice";
@@ -80,6 +83,10 @@ copy struct Ticket {
     name: u32,
     owner: u32,
     call: u32,
+    // The parameters of the function the call resolved to, or `none()`,
+    // and whether its first parameter is the receiver of a method call.
+    params: u32,
+    receiver: bool,
     bytes: u64,
     active: bool,
     moved: u32
@@ -139,13 +146,13 @@ fn named(in a: Ast, name: u32) -> Option[FnNode] {
     a.fns.at(widen_u64(node))
 }
 
-// Method `name` of the inherent impl on `head`. With no known head, the
-// one method of that name in any impl; a name two impls share is unknown.
+// Method `name` of the inherent impl on `head`; a name two of its impls
+// share is unknown.
 fn method(in a: Ast, head: u32, name: u32) -> Option[FnNode] {
     let mut found = none();
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
-            if head != none() && type_name(in a, imp.ty) != head {
+            if type_name(in a, imp.ty) != head {
                 continue;
             }
             for j in 0..list_len(in a, imp.methods) {
@@ -203,12 +210,13 @@ fn callee_of(in a: Ast, in p: Proof, f: FnNode, x: ExprNode) -> Option[(FnNode, 
     if callee.kind != EX_FIELD {
         return Option::None;
     }
+    // A receiver whose type is not known here stays unresolved: a method
+    // picked by its name alone could be an unrelated type's.
     let head = receiver_type(in a, in p, f, callee.a);
-    let g = if head == none() {
-        method(in a, none(), callee.b)?
-    } else {
-        method(in a, head, callee.b)?
-    };
+    if head == none() {
+        return Option::None;
+    }
+    let g = method(in a, head, callee.b)?;
     // A method call needs a receiver parameter; an associated function
     // reached through a field is some other call.
     if list_len(in a, g.params) == 0
@@ -243,7 +251,53 @@ fn reaper(in a: Ast, owner: u32) -> u32 {
     let mut s = String::new();
     s.push_str(in REAPER);
     s.push_str(in name_text(in a, owner).as_str());
-    symbol(in a, in s.as_str())
+    let found = symbol(in a, in s.as_str());
+    if found != none() {
+        return found;
+    }
+    module_reaper(in a, owner)
+}
+
+// The reaper of a type declared in a package module: both names carry the
+// module's mangled prefix, so it is found by its receiver instead, as the
+// `$reap$` function whose first parameter has type `owner`.
+fn module_reaper(in a: Ast, owner: u32) -> u32 {
+    for i in 0..a.fns.len() {
+        if let Option::Some(g) = a.fns.at(i) {
+            if list_len(in a, g.params) == 0
+                || type_name(in a, param(in a, g.params, 0).ty) != owner
+            {
+                continue;
+            }
+            if names_reaper(in a, g.name) {
+                return g.name;
+            }
+        }
+    }
+    none()
+}
+
+// Whether the name `sym` contains the reaper marker `$reap$`.
+fn names_reaper(in a: Ast, sym: u32) -> bool {
+    let text = name_text(in a, sym);
+    let name = text.as_bytes();
+    let mark = REAPER.as_bytes();
+    if name.len() < mark.len() {
+        return false;
+    }
+    for start in 0..(name.len() -% mark.len()) +% 1 {
+        let mut same = true;
+        for k in 0..mark.len() {
+            if name.try_get(start +% k) != mark.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
 }
 
 fn linear_struct(in a: Ast, owner: u32) -> bool {
@@ -604,24 +658,18 @@ fn same_loan_type(in a: Ast, left: u32, right: u32) -> bool {
     true
 }
 
-fn loan_matches(in a: Ast, call: u32, index: u64, ty: u32) -> bool {
-    let x = expr_at(in a, call);
-    if x.kind == EX_CALL {
-        let callee = expr_at(in a, x.a);
-        // A method's escrow parameters follow its receiver.
-        let (target, offset) = if callee.kind == EX_FIELD {
-            (method(in a, none(), callee.b), 1)
-        } else {
-            (named(in a, callee.a), 0)
-        };
-        if let Option::Some(f) = target {
-            let i = escrow_index(in a, call, index) +% offset;
-            if i < list_len(in a, f.params) {
-                return same_loan_type(in a, param(in a, f.params, i).ty, ty);
-            }
-        }
+// Whether loan `index` of the call that made `t` has type `ty` in the
+// function the call resolved to when the ticket was made.
+fn loan_matches(in a: Ast, t: Ticket, index: u64, ty: u32) -> bool {
+    if t.params == none() || expr_at(in a, t.call).kind != EX_CALL {
+        return false;
     }
-    false
+    // A method's escrow parameters follow its receiver.
+    let mut i = escrow_index(in a, t.call, index);
+    if t.receiver {
+        i = i +% 1;
+    }
+    i < list_len(in a, t.params) && same_loan_type(in a, param(in a, t.params, i).ty, ty)
 }
 
 fn add_grade(inout p.{invalid}: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
@@ -769,7 +817,9 @@ fn bind_ticket(
     id: u32,
     binding: u32,
     owner: u32,
-    bytes: u64
+    bytes: u64,
+    params: u32,
+    receiver: bool
 ) {
     if binding == none() || !linear_struct(in a, owner) {
         if bytes != 0 {
@@ -784,7 +834,16 @@ fn bind_ticket(
             }
         }
     }
-    p.live.push(Ticket { name: binding, owner, call: id, bytes, active: true, moved: none() });
+    p.live.push(Ticket {
+        name: binding,
+        owner,
+        call: id,
+        params,
+        receiver,
+        bytes,
+        active: true,
+        moved: none()
+    });
 }
 
 fn parameter_pass(in a: Ast, f: FnNode, name: u32) -> u8 {
@@ -946,7 +1005,8 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 fail(inout p, x, GateReason::EscrowCustody);
             }
         }
-        bind_ticket(in a, inout p, id, binding, owner, bytes);
+        let callee = if target.is_some() { params } else { none() };
+        bind_ticket(in a, inout p, id, binding, owner, bytes, callee, receiver);
     }
 }
 
@@ -1792,6 +1852,70 @@ fn handles_fail(in a: Ast, h: ExprNode) -> bool {
     false
 }
 
+// The error type of the `Result` that `?` expression `x` unwraps: the
+// declared result of the function its operand calls, or `none()` when the
+// check cannot see it.
+fn try_error(in a: Ast, in p: Proof, f: FnNode, x: ExprNode) -> u32 {
+    let operand = expr_at(in a, x.a);
+    if operand.kind != EX_CALL {
+        return none();
+    }
+    if let Option::Some((g, _)) = callee_of(in a, in p, f, operand) {
+        let ty = type_at(in a, g.result);
+        if ty.kind == TYPE_NAMED
+            && name_is(in a, type_name(in a, g.result), in RESULT_NAME)
+            && list_len(in a, ty.b) == RESULT_ARITY
+        {
+            return list_at(in a, ty.b, RESULT_ERROR_ARG);
+        }
+    }
+    none()
+}
+
+// Whether handler `h` catches the `Fail` that a `?` with error type `error`
+// performs. A `?` performs `Fail` only at its own error type (TryExpr), so a
+// `Fail` handler at a type the check can tell apart from `error` lets it
+// return `Err` instead. A type the check cannot compare counts as caught.
+fn catches_try(in a: Ast, h: ExprNode, error: u32) -> bool {
+    if !handles_fail(in a, h) {
+        return false;
+    }
+    if error == none() {
+        return true;
+    }
+    if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
+        if list_len(in a, e.args) != FAIL_ARITY {
+            return true;
+        }
+        let handled = list_at(in a, e.args, FAIL_ERROR_ARG);
+        let comparable = type_at(in a, handled).kind == TYPE_NAMED
+            && type_at(in a, error).kind == TYPE_NAMED;
+        return !comparable || same_loan_type(in a, handled, error);
+    }
+    true
+}
+
+// Whether `?` expression `x` in the body of `h` performs `Fail` or leaves
+// a closure instead of returning `Err` from the function: `h` handles
+// `Fail` at its error type, or it sits inside a closure or another handled
+// block that does.
+fn fail_in_scope(in a: Ast, in p: Proof, f: FnNode, h: ExprNode, x: ExprNode) -> bool {
+    let error = try_error(in a, in p, f, x);
+    if catches_try(in a, h, error) {
+        return true;
+    }
+    for i in 0..a.exprs.len() {
+        let y = expr_at(in a, n32(i));
+        let around = y.start <= h.start && h.end <= y.end && (y.start != h.start || y.end != h.end);
+        if around
+            && (y.kind == EX_CLOSURE || (y.kind == EX_HANDLE && catches_try(in a, y, error)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn catches_raise(in a: Ast, h: ExprNode, op: ClauseNode) -> bool {
     if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
         let mut selected = String::new();
@@ -1921,7 +2045,7 @@ fn check_slice_with_buffers(
                     let q = param(in a, r.params, j);
                     let name = if q.pass == TyPass::Escrow {
                         let place = escrow_at(in a, t.call, loan);
-                        if !loan_matches(in a, t.call, loan, q.ty) {
+                        if !loan_matches(in a, t, loan, q.ty) {
                             valid = false;
                         }
                         loan = loan +% 1;
@@ -2348,12 +2472,12 @@ fn lower_segment_with_buffers(
             p.live.truncate(floor);
             return;
         }
-        // [T-Let-Fission] inside a lowered handler body: a `?` that the
-        // handler does not catch returns `Err` from `f` past it, so it reaps
+        // [T-Let-Fission] inside a lowered handler body: a `?` that no
+        // enclosing handler catches returns `Err` from `f` past it, so it reaps
         // the live tickets as `early_reap` does. The statements after it are
         // lowered into its `Ok` arm, so a later operation still cuts there.
         // A body with no later cut stays a handler, where `?` is left alone.
-        if x.kind == EX_TRY && !handles_fail(in a, h) && p.live.len() > floor {
+        if x.kind == EX_TRY && p.live.len() > floor && !fail_in_scope(in a, in p, f, h, x) {
             let resumed = start != 0;
             if resumed || later_operation(in a, h, op, body, index +% 1) {
                 visit_stmt(in a, inout p, f, stmt);
@@ -2660,7 +2784,9 @@ fn early_reap(
 ) -> u32 {
     let stmt = statement(in a, body, i);
     let x = expr_at(in a, stmt.value);
-    if enclosed(in a, x) {
+    // Only a `?` qualifies; checking that first keeps the arena scan of
+    // `enclosed` off every other statement.
+    if x.kind != EX_TRY || enclosed(in a, x) {
         return none();
     }
     let mut reaped = ChunkSeq::new[Ticket]();
@@ -2875,7 +3001,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 walk(in a, inout p, f, list_at(in a, x.b, i), none());
                 i = i +% PAIR;
             }
-            bind_ticket(in a, inout p, id, binding, x.a, 0);
+            bind_ticket(in a, inout p, id, binding, x.a, 0, none(), false);
         },
         EX_MATCH => {
             walk(in a, inout p, f, x.a, none());

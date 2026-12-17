@@ -1,0 +1,67 @@
+// [T-Let-Fission] for a `?` inside a handled body that an enclosing
+// `handle Fail[u32]` surrounds (manuscript §6.3, §6.6). A `?` performs
+// `Fail` only at its own error type (`TryExpr`), so this `u64` error
+// returns `Err` from `step` past both handlers and first reaps the live
+// ticket, as if no `Fail` handler were there.
+effect Checkpoint {
+    fn poll() -> u64;
+}
+
+linear struct Tx {
+    id: u64,
+    reap(sink self, inout count: u64) {
+        let Tx { id } = self;
+        count = count +% id;
+    }
+}
+
+fn done(sink tx: Tx) -> u64 {
+    let Tx { id } = tx;
+    id
+}
+
+fn attempt(fail: bool) -> Result[u64, u64] {
+    if fail {
+        Result::Err(8u64)
+    } else {
+        Result::Ok(5u64)
+    }
+}
+
+fn step(before: bool, inout count: u64) -> Result[u64, u64] {
+    handle Fail[u32] in {
+        handle Checkpoint in {
+            let first = Tx { id: 10 };
+            let a = attempt(before)?;
+            let b = Checkpoint::poll();
+            Result::Ok(done(sink first) +% a +% b)
+        } with {
+            return value => value,
+            poll(k) => k.resume(9u64),
+        }
+    } with {
+        return value => value,
+        raise(e, k) => Result::Ok(100u64),
+    }
+}
+
+fn value(r: Result[u64, u64]) -> u64 {
+    match r {
+        Result::Ok(v) => v,
+        Result::Err(e) => e,
+    }
+}
+
+fn main() -> u64 {
+    let mut count = 0u64;
+    let early = value(step(true, inout count));
+    let whole = value(step(false, inout count));
+    early +% whole +% count
+}
+
+test {
+    @test
+    fn try_skips_other_fail() -> bool {
+        main() == 42
+    }
+}

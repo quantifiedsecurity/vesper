@@ -26,7 +26,7 @@ use @vesper/ast::generators::{
 };
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
-    FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
+    EffNode, FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
 };
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
@@ -2833,31 +2833,61 @@ fn abortable_effect(in c: Ctx, effect: u32) -> bool {
     decl != NONE32 && !c.world.effect_row(decl).linear
 }
 
-// The first binding an abort of `effect` (or `label`) unwinds: the floor of
-// the innermost handled body that catches it, or 0 when none in this
-// function does.
-fn abort_floor(in lc: Lc, effect: u32, label: u32) -> u64 {
+// Whether handler `h` is instantiated at exactly the type arguments of
+// request `effect`.
+fn same_effect_args(in c: Ctx, in a: Ast, h: Hd, effect: EffNode) -> bool {
+    if h.arg_ty_count != w(effect.n) {
+        return false;
+    }
+    for j in 0..h.arg_ty_count {
+        if n32(a.x(add(h.arg_ty_start, j))) != u32_at(in c.types.items, add(w(effect.a), j)) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first binding an abort of request `effect` unwinds: the floor of the
+// handled body whose handler receives it, or 0 when none in this function
+// does. The handler is picked as `active_cap` dispatches the request: a
+// labelled request reaches the handler with its label; an unlabelled one
+// reaches the innermost handler of its effect, preferring the innermost one
+// at its own type arguments when it has any.
+fn abort_floor(in c: Ctx, in lc: Lc, in a: Ast, effect: EffNode) -> u64 {
+    let mut first = NONE64;
     let mut i = lc.catches.len();
     while i > 0 {
         i = i -% 1;
         if let Option::Some(frame) = lc.catches.try_get(i) {
-            if frame.handler.label == label && (label != 0 || frame.handler.eff_name == effect) {
+            if effect.label != 0 {
+                if frame.handler.label == effect.label {
+                    return frame.floor;
+                }
+                continue;
+            }
+            if frame.handler.eff_name != effect.name {
+                continue;
+            }
+            if effect.n == 0 || same_effect_args(in c, in a, frame.handler, effect) {
                 return frame.floor;
+            }
+            if first == NONE64 {
+                first = frame.floor;
             }
         }
     }
-    0
+    if first == NONE64 { 0 } else { first }
 }
 
 // The first binding the abortable effects of `row` unwind, or NONE64 when
 // the row has none.
-fn row_abort_floor(in c: Ctx, in lc: Lc, row: u32) -> u64 {
+fn row_abort_floor(in c: Ctx, in lc: Lc, in a: Ast, row: u32) -> u64 {
     let row = c.types.row(row);
     let mut floor = NONE64;
     for i in 0..w(row.n) {
         let effect = c.types.effect_at(add(w(row.a), i));
         if abortable_effect(in c, effect.name) {
-            let reached = abort_floor(in lc, effect.name, effect.label);
+            let reached = abort_floor(in c, in lc, in a, effect);
             if reached < floor {
                 floor = reached;
             }
@@ -2881,7 +2911,7 @@ fn check_call_abort(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex, name:
     };
     let mut floor = NONE64;
     if function != NONE64 {
-        floor = row_abort_floor(in c, in lc, a.function(function).effects);
+        floor = row_abort_floor(in c, in lc, in a, a.function(function).effects);
     } else {
         let mut operation = false;
         if name != NONE32 {
@@ -2889,14 +2919,15 @@ fn check_call_abort(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex, name:
             if effect != NONE32 && a.effect_index(effect) != NONE64 {
                 operation = true;
                 if abortable_effect(in c, effect) {
-                    floor = abort_floor(in lc, effect, 0);
+                    let request = EffNode { label: 0, name: effect, a: 0, n: 0 };
+                    floor = abort_floor(in c, in lc, in a, request);
                 }
             }
         }
         if !operation {
             let ty = c.world.expr_type(callee.s0, callee.s1);
             if ty != NONE32 && c.types.kind(ty) == TyKind::Fn {
-                floor = row_abort_floor(in c, in lc, c.types.node(ty).r2);
+                floor = row_abort_floor(in c, in lc, in a, c.types.node(ty).r2);
             }
         }
     }
