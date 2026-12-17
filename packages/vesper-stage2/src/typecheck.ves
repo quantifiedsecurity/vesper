@@ -355,7 +355,7 @@ pub struct Tc {
     unary_fault: Option[UnaryFault],
     never_binding_fault: Option[Ex],
     or_pattern_fault: Option[OrPatternFault],
-    passing_mode_fault: Option[(Ex, u8)],
+    passing_mode_fault: Option[(Ex, u8, u32)],
     projected_args_remaining: u64,
     callable_fault: Option[Ex],
     // Text of the wrong shape passed as an argument (`TextFault`).
@@ -3666,7 +3666,7 @@ fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: 
             || (tc.types.name(actual) == tc.world.k.region_seq
                 && tc.types.name(expected) == tc.world.k.chunk_seq))
     {
-        tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument));
+        tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument, NONE32));
     }
     if pm.pass == TyPass::Inout
         && pm.proj_count == 0
@@ -3677,7 +3677,7 @@ fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: 
         && tc.types.name(expected) == tc.types.name(actual)
         && conflicting_arguments(in tc, expected, actual)
     {
-        tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument));
+        tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument, NONE32));
     }
 }
 
@@ -4051,9 +4051,10 @@ fn check_fn_call_with_buffers(
         if receiver != NONE64 && f.param_count != 0 {
             check_receiver_mode(inout tc, ce, a.param(f.param_start).pass);
         } else if tc.passing_mode_fault.is_none() {
-            tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver));
+            tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver, NONE32));
         }
     }
+    check_argument_count(inout tc, f, receiver_ty, e);
     check_region_call_row(inout tc, f.effects, e);
     check_sugar_call_access(
         inout tc,
@@ -4301,9 +4302,24 @@ fn check_fn_call_with_buffers(
     rty
 }
 
+// The start of the error for a call whose argument count is not its callee's
+// parameter count; the callee's name follows.
+const ARGUMENT_COUNT_FAULT: Str = "E0207 wrong number of arguments in a call of ";
+
+// A call passes one argument per parameter, a method's receiver standing for
+// the first. Lowering would read past the arguments or drop the extra ones and
+// miscompile the call, so a package that still uses a changed signature fails
+// its build here (#8272).
+fn check_argument_count(inout tc.{passing_mode_fault}: Tc, f: FnR, receiver_ty: u32, e: Ex) {
+    let receiver: u64 = if receiver_ty != NONE32 { 1 } else { 0 };
+    if e.n +% receiver != f.param_count && tc.passing_mode_fault.is_none() {
+        tc.passing_mode_fault = Option::Some((e, PassingFault::ArgumentCount, f.name));
+    }
+}
+
 fn check_receiver_mode(inout tc.{passing_mode_fault}: Tc, ce: Ex, expected: u8) {
     if !receiver_mode_matches(ce, expected) && tc.passing_mode_fault.is_none() {
-        tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver));
+        tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver, NONE32));
     }
 }
 
@@ -4387,7 +4403,7 @@ fn check_argument_projection(
         }
         if tc.passing_mode_fault.is_none() && !argument_projection_matches(in a, range, pm) {
             let site = a.ex(call_arg_expr(in a, call, ai));
-            tc.passing_mode_fault = Option::Some((site, PassingFault::Projection));
+            tc.passing_mode_fault = Option::Some((site, PassingFault::Projection, NONE32));
         }
     }
 }
@@ -4401,17 +4417,17 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
     let site = a.ex(value);
     if call_arg_mode_explicit(written) {
         if wrapping_u8(written) != pass {
-            tc.passing_mode_fault = Option::Some((site, PassingFault::Argument));
+            tc.passing_mode_fault = Option::Some((site, PassingFault::Argument, NONE32));
         }
     } else if pass == TyPass::Inout {
-        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingInout));
+        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingInout, NONE32));
     } else if pass == TyPass::Sink
         && ty != NONE32
         && tc.types.kind(ty) != TyKind::Infer
         && call_argument_is_place(in tc, in a, value)
         && projected_argument_pass(in tc, in a, pass, ty) == TyPass::Sink
     {
-        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink));
+        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink, NONE32));
     }
 }
 
@@ -5772,7 +5788,7 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.projected_args_remaining = projected;
         let ty = check_expr_value(inout tc, in a, eid, e, expected);
         if tc.projected_args_remaining != 0 && tc.passing_mode_fault.is_none() {
-            tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection));
+            tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection, NONE32));
         }
         tc.projected_args_remaining = saved;
         ty
@@ -5996,7 +6012,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         constructed
     } else if e.kind == X_FIELD {
         if e.c != 0 && tc.passing_mode_fault.is_none() {
-            tc.passing_mode_fault = Option::Some((e, PassingFault::Receiver));
+            tc.passing_mode_fault = Option::Some((e, PassingFault::Receiver, NONE32));
         }
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         if tc.projection_fault.is_none() {
@@ -7515,7 +7531,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             ))
                                     {
                                         tc.passing_mode_fault = Option::Some(
-                                            (a.ex(av), PassingFault::InvariantArgument)
+                                            (a.ex(av), PassingFault::InvariantArgument, NONE32)
                                         );
                                     }
                                 }
@@ -9076,8 +9092,18 @@ pub fn typecheck_ast_traits(
         context.names.write(callee, inout region_errors);
         region_errors.push(NEWLINE_BYTE);
     }
-    if let Option::Some((site, kind)) = tc.passing_mode_fault {
-        write_passing_mode_fault(site, kind, inout region_errors);
+    if let Option::Some((site, kind, callee)) = tc.passing_mode_fault {
+        if kind == PassingFault::ArgumentCount {
+            region_errors.extend(in ARGUMENT_COUNT_FAULT.as_bytes());
+            context.names.write(callee, inout region_errors);
+            region_errors.extend(in " at ".as_bytes());
+            push_decimal(inout region_errors, site.s0);
+            region_errors.extend(in "..".as_bytes());
+            push_decimal(inout region_errors, site.s1);
+            region_errors.push(NEWLINE_BYTE);
+        } else {
+            write_passing_mode_fault(site, kind, inout region_errors);
+        }
     } else {
         check_primitive_receiver_modes(inout context, in a, inout region_errors);
     }
