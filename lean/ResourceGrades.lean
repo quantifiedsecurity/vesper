@@ -171,7 +171,8 @@ theorem countdown_stack_bound_sound (n frameBytes : Nat) (stepWork base : Progra
           ≤ frameBytes + ((k + 1) * frameBytes + max (stackBound stepWork) (stackBound base)) :=
             Nat.add_le_add_left hrec frameBytes
         _ = (k + 1 + 1) * frameBytes + max (stackBound stepWork) (stackBound base) := by
-            rw [Nat.succ_mul, Nat.add_comm ((k + 1) * frameBytes) frameBytes, Nat.add_assoc]
+            rw [Nat.succ_mul (k + 1) frameBytes, Nat.add_comm ((k + 1) * frameBytes) frameBytes,
+              Nat.add_assoc]
 
 theorem countdown_exact_time (n frameBytes stepCost baseCost : Nat) (stepWork base : Program)
     (hstep : exactTime stepWork = some stepCost) (hbase : exactTime base = some baseCost) :
@@ -180,8 +181,8 @@ theorem countdown_exact_time (n frameBytes stepCost baseCost : Nat) (stepWork ba
   induction n with
   | zero => simp [countdownProgram, exactTime, hbase]
   | succ k ih =>
-      simp [countdownProgram, exactTime, hstep, ih, Nat.succ_mul, Nat.add_assoc,
-        Nat.add_comm stepCost (k * stepCost)]
+      simp [countdownProgram, exactTime, hstep, ih, Nat.succ_mul]
+      omega
 
 theorem countdown_exact_noninterference (n frameBytes stepCost baseCost : Nat)
     (stepWork base : Program) (hstep : exactTime stepWork = some stepCost)
