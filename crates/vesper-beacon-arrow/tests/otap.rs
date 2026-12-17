@@ -1,7 +1,7 @@
 //! OTAP encode/decode, dictionary deltas, schema reset, transport and PII
 //! redaction acceptance tests.
 
-use arrow_ipc::{MessageHeader, root_as_message};
+use arrow_ipc::{root_as_message, MessageHeader};
 use core::num::NonZeroU64;
 use std::net::{TcpListener, TcpStream};
 use vesper_beacon::*;
@@ -869,7 +869,7 @@ fn protobuf_garbage_is_a_typed_error() {
 /// dictionaries and says so with a typed error on the second payload.
 #[test]
 fn arrow2_reads_the_first_payload_and_rejects_deltas_it_lacks() {
-    use arrow2::io::ipc::read::{StreamReader, StreamState, read_stream_metadata};
+    use arrow2::io::ipc::read::{read_stream_metadata, StreamReader, StreamState};
     let records = records();
     let mut encoder = TraceEncoder::new(EncoderConfig::default());
     let first = encoder

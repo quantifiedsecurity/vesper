@@ -208,8 +208,9 @@ def _vesper_port_object_impl(ctx):
             # A deliberately divergent port: the whole closure copied with its
             # relative layout (path dependencies are relative paths), and
             # the replacements applied to `edit_src`.
-            if ctx.file.edit_src == None or ctx.file.edit_src not in inputs:
-                fail("edits on a package need edit_src, one file of the package or its dependencies")
+            edited = ([ctx.file.edit_src] if ctx.file.edit_src != None else []) + ctx.files.edit_srcs
+            if not edited or [f for f in edited if f not in inputs]:
+                fail("edits on a package need edit_src or edit_srcs, files of the package or its dependencies")
             root = ctx.label.name + "_tree/"
             copies = []
             for f in inputs:
@@ -217,7 +218,7 @@ def _vesper_port_object_impl(ctx):
                 ctx.actions.expand_template(
                     template = f,
                     output = copy,
-                    substitutions = ctx.attr.edits if f == ctx.file.edit_src else {},
+                    substitutions = ctx.attr.edits if f in edited else {},
                 )
                 copies.append(copy)
             input_path = ctx.label.package + "/" + root + _package_dir(info.manifest)
@@ -300,6 +301,10 @@ vesper_port_object = rule(
         "edit_src": attr.label(
             allow_single_file = [".ves"],
             doc = "With `package` and `edits`: the file of the package closure the edits apply to.",
+        ),
+        "edit_srcs": attr.label_list(
+            allow_files = [".ves"],
+            doc = "With `package` and `edits`: the files of the package closure the edits apply to, when they span more than one (as the Cargo harness applies them across the package).",
         ),
         "edits": attr.string_dict(doc = "Exact text replacements applied to the source first."),
         "heavy": attr.bool(

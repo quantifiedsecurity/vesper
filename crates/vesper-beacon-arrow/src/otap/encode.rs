@@ -29,22 +29,22 @@ use super::model::{
     ResourceGroup, Scope, ScopeGroup, SpanEvent, SpanKind, SpanLink, TraceState,
 };
 use super::proto::{ArrowPayload, ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES, value_type};
+use super::schema::{self, value_type, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES};
 use arrow_array::{
+    builder::{Float64Builder, ListBuilder, UInt64Builder},
+    types::{UInt16Type, UInt8Type},
     ArrayRef, BinaryArray, BooleanArray, DictionaryArray, DurationNanosecondArray,
     FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-    builder::{Float64Builder, ListBuilder, UInt64Builder},
-    types::{UInt8Type, UInt16Type},
+    StructArray, TimestampNanosecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_ipc::MetadataVersion;
 use arrow_ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
+use arrow_ipc::MetadataVersion;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use vesper_beacon::{
-    ErrorCode, FastLogHistogram, HISTOGRAM_BINS, PrimaryAttribute, SpanRecord, SpanSchema,
-    SpanStatus,
+    ErrorCode, FastLogHistogram, PrimaryAttribute, SpanRecord, SpanSchema, SpanStatus,
+    HISTOGRAM_BINS,
 };
 
 /// Hard ceiling on the rows of any one payload: main-record ids are `u16`,

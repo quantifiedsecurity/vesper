@@ -23,14 +23,14 @@ use super::encode::EXP_SCALE_RANGE;
 use super::ipc::IpcReader;
 use super::model::{ExpBuckets, NumberValue};
 use super::proto::{ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, SPAN_ID_BYTES, TRACE_ID_BYTES, value_type};
+use super::schema::{self, value_type, SPAN_ID_BYTES, TRACE_ID_BYTES};
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, StructArray,
     cast::AsArray,
     types::{
         DurationNanosecondType, Float64Type, Int32Type, Int64Type, TimestampNanosecondType,
-        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        UInt16Type, UInt32Type, UInt64Type, UInt8Type,
     },
+    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, TimeUnit};
 use std::cell::Cell;

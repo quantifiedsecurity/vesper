@@ -472,7 +472,10 @@ def vesper_crate(
     test_roots = [t["src"] for t in tests]
     if integration_compile_data == None and compile_data == None:
         integration_files = native.glob(["**"], exclude = _NEVER + test_roots) + extra_compile_data
-    test_srcs = native.glob(["tests/**/*.rs"], exclude = test_roots, allow_empty = True)
+    # Rust files under a fixtures directory are test inputs, some deliberately
+    # malformed (vesper-tools' migrate cases), not modules of the test crate;
+    # as srcs the rustfmt aspect would parse them.
+    test_srcs = native.glob(["tests/**/*.rs"], exclude = test_roots + ["tests/**/fixtures/**"], allow_empty = True)
     for t in tests:
         if not _enabled(t, crate_data):
             continue
