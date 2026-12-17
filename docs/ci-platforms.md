@@ -431,3 +431,24 @@ A changed BUILD file, or a deleted file, starts the query from every rule of
 its package. A test that reads a file outside its Bazel inputs is invisible
 to the query. Declare the file in `data`, or put `[ci full]` in the commit
 message.
+
+## Narrow integration and Anvil container lanes
+
+Anvil (`@vesper/anvil`, manuscript Chapter 26) runs black-box wire-compatibility
+suites against real third-party protocol containers (such as Apache Kafka KRaft,
+PostgreSQL 17, NATS JetStream, and Lavapipe/Vulkan software ICDs) only in the
+dedicated narrow integration workflows rather than in default pull-request unit
+shards:
+
+- Container images must be pinned by immutable OCI `sha256` manifest digest in
+  `Loom.toml` (`[[test.anvil.service]]`); mutable floating tags (`:latest`) are
+  rejected before container startup.
+- On rootless Linux runners (`ubuntu-24.04` with Podman or Docker Engine), each
+  Anvil fixture group allocates an isolated bridge namespace or distinct host
+  ephemeral loopback ports (`ServiceGroup::endpoint`) and waits on the declared
+  readiness probe (`tcp_Banner` or HTTP health endpoint) before test workers
+  start.
+- Bazel sandboxes disable outbound network fetches during test execution; CI
+  workflows pre-load or mirror pinned OCI tarballs into the runner's local image
+  store before invoking `vesper test --anvil`, and `Cargo.toml`/`Cargo.lock`-only
+  pull requests skip these lanes until merge to `main`.

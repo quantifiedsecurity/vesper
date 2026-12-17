@@ -3,7 +3,7 @@
 //! Opaque-box CLI suite exercising `vesper check`, `vesper run`, `vesper build`,
 //! and `vesper emit` across four tiers:
 //! - Tier 1: Isolated positive conformance (6 tests across §3.1–§3.4, incl. M1 `Capsule::seal` `copy` policy)
-//! - Tier 2: Negative conformance with exact diagnostic codes (`E0105`, `E1596`, `E0306`, `E1597`, `E0302`, `E0303`)
+//! - Tier 2: Negative conformance with exact diagnostic codes (`E0105`, `E1596`, `E0315`, `E1597`, `E0302`, `E0303`)
 //! - Tier 3: Multi-backend native/Wasm compilation, CLIF erasure, and Lean 4 witness retention
 //! - Tier 4: Realistic multi-feature end-user Chapter 3 Vesper programs (5 scenarios)
 
@@ -15,7 +15,7 @@ use conformance::*;
 
 const DIAG_FIELD_MODE: &str = "E0105";
 const DIAG_MODE_OR_CAPSULE: &str = "E1596";
-const DIAG_LIFO_ORDER: &str = "E0306";
+const DIAG_LIFO_ORDER: &str = "E0315";
 const DIAG_GHOST_VIOLATION: &str = "E1597";
 const DIAG_UNCONSUMED_LINEAR: &str = "E0302";
 const DIAG_REUSED_LINEAR: &str = "E0303";

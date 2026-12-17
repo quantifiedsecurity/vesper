@@ -9,9 +9,9 @@
 #set document(
   title: "Vesper: Language Design and Formal Specification",
   author: "Vesper",
-  description: "An under-review Vesper language and self-hosted platform design: Parts I–VIII (Chapters 1–44), selected Lean 4 models, and the official brand specification.",
+  description: "An under-review Vesper language and self-hosted platform design: Parts I–VIII (Chapters 1–44) and Appendix A Lean 4 metatheory models.",
   keywords: ("Vesper", "systems programming", "linear types", "lexical effects", "refinement types", "self-hosting", "Lean 4"),
-  date: datetime(year: 2026, month: 12, day: 12),
+  date: datetime(year: 2026, month: 12, day: 17),
 )
 #set text(font: "Libertinus Serif", size: 10.5pt, fill: ink, lang: "en", hyphenate: true)
 #set par(justify: true, leading: 0.58em, spacing: 0.7em)
@@ -61,9 +61,9 @@
 #v(10mm)
 #line(length: 100%, stroke: 0.6pt + rule)
 #v(7mm)
-#text(size: 12pt)[Parts I–VIII · Chapters 1–44 · Appendices A and B]
+#text(size: 12pt)[Parts I–VIII · Chapters 1–44 · Appendix A]
 #v(1fr)
-#text(size: 10.5pt, fill: muted)[Manuscript edition\ 12 December 2026]
+#text(size: 10.5pt, fill: muted)[Manuscript edition\ 17 December 2026]
 #v(8mm)
 #link("https://vesper-lang.org")[vesper-lang.org]
 
@@ -76,9 +76,9 @@ This manuscript describes the Vesper programming language and its self-hosted pl
 
 The text mixes design proposals, illustrative listings, implemented components, and Lean 4 models. Each model proves properties of its stated fragment. Because the manuscript is still under technical review, it is neither a conformance standard nor an end-to-end soundness or security proof. Check runtime isolation, cancellation, snapshots, and distributed-memory behavior against the implementation before relying on them.
 
-This edition reflects the self-hosting and Rust-exit plan. The compiler, developer tools, runtime substrates, and domain libraries are written in Vesper and boot from a committed WebAssembly seed with no Rust compiler in the build chain. OS and C libraries are reached directly through `.vsys` bindings. Rust remains only for two narrow classes: thin C-ABI shims over vetted Rust-only libraries with no C equivalent (`vesper-cranelift-sys` until the native Vesper backend reaches parity, `vesper-crypto-sys` and `vesper-warp-tls` unless replaced by C libraries, and an optional shader shim if SPIR-V cannot be precompiled) and intentionally diverse verification and test code (`vesper-codegen-verified` for diverse double-compiling and `crates/vesper-oracles` for differential test oracles). Transitional Rust reference layouts retained from the bootstrap workspace are marked as such where they appear.
+This edition reflects the self-hosting and Rust-exit architecture. The compiler, developer tools, runtime substrates, and domain libraries are written in Vesper and boot from the committed WASI 0.2 WebAssembly seed (`bootstrap/stage2-seed/stage2.wasm`) with no Rust compiler in the Stage 2 self-build chain (`@vesper/cranelift-native` and `@vesper/native-backend` emit native `x86_64` and `aarch64` objects directly). OS and C libraries are reached through `.vsys` bindings. Rust remains in two bounded roles: thin C-ABI shims over vetted Rust libraries where C replacements are not used (`vesper-cranelift-sys` for the shipped optimizing Cranelift backend, `vesper-crypto-sys`, plus `vesper-warp-tls` while its full Vesper TLS port completes) and intentionally diverse verification and differential-testing crates (`vesper-codegen-verified`, `vesper-native-machine`, and `crates/vesper-oracles`).
 
-The eight parts move from core language theory to platform libraries. Part I covers ownership, borrowing, refinements, effects, traits, and macros. Part II covers the self-hosted compiler pipeline, proof extraction, WebAssembly-seed bootstrap, packages, and interface compatibility. Part III introduces memory regions, vectors, fibers, foreign interfaces, and WebAssembly plugins. Part IV covers developer tools and testing. Parts V through VII describe kernel and security subsystems, data and networking libraries, and interfaces, graphics, simulation, audio, and tensor compute. Part VIII holds the Lean model overview in Appendix A and the visual identity specification in Appendix B.
+The eight parts move from core language theory to platform libraries. Part I covers ownership, borrowing, refinements, effects, traits, and macros. Part II covers the self-hosted compiler pipeline, proof extraction, WebAssembly-seed bootstrap, packages, and interface compatibility. Part III introduces memory regions, vectors, fibers, foreign interfaces, and WebAssembly plugins. Part IV covers developer tools and testing. Parts V through VII describe kernel and security subsystems, data and networking libraries, and interfaces, graphics, simulation, audio, and tensor compute. Part VIII holds the Lean 4 mechanized metatheory overview and model matrix in Appendix A; the project's visual identity specification lives separately in `website/brand/BRAND.md`.
 
 Begin with the Specification Overview for a map of the platform. Read Chapters 1–5 for the core calculus before the proposed continuation-fission extension in Chapter 6. For proof boundaries, read Appendix A alongside Chapters 9 and 10. Open technical findings live in `docs/manuscript/REVIEW-STATUS.md`; publication checks and earlier validation runs are recorded in `VALIDATION.md`.
 
@@ -87,7 +87,6 @@ Begin with the Specification Overview for a map of the platform. Read Chapters 1
 
 + #link("https://docs.google.com/document/d/1zO7boUVwNTHRA-1ZNL4bDYi68OjQZBCimLWkETH6bso/edit")[Language design and formal specification], retrieved 14 November 2026.
 + #link("https://drive.google.com/file/d/1td8Tw2W9pU8alI9QtQG6m3dMdzkQsHSU/view")[Unified refinement, modal, destination, and graded type theory].
-+ #link("https://drive.google.com/file/d/1QGefoudw60U8k-4xUjNnrRE1L8yplqWp/view")[Official brand identity and geometric specification].
 
 #v(5mm)
 #text(weight: "bold")[Typography and navigation]

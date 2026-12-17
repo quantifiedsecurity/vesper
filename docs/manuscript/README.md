@@ -6,7 +6,7 @@ under-review design draft with unresolved correctness and security issues; see
 generated artifact. External documents in `source-manifest.json` record provenance,
 not an alternative specification to maintain.
 
-The published manuscript is [vesper-lang.org/vesper-specification.pdf](https://vesper-lang.org/vesper-specification.pdf). It presents the proposed Vesper language and platform design organized into Parts I–VIII (Chapters 1–44 and Appendices A and B). The website's three **Read the design** actions open this PDF.
+The published manuscript is [vesper-lang.org/vesper-specification.pdf](https://vesper-lang.org/vesper-specification.pdf). It presents the Vesper language and platform design organized into Parts I–VIII (Chapters 1–44 and Appendix A). Visual brand geometry and OKLCH palette assets are documented separately in [`website/brand/BRAND.md`](../../website/brand/BRAND.md). The website's three **Read the design** actions open this PDF.
 
 ## Editable sources
 
@@ -33,7 +33,7 @@ GitHub Pages runs the same typesetting command with the same pinned compiler bef
 
 The publication uses PDF 1.7, embedded Libertinus Serif, DejaVu Sans Mono, and New Computer Modern Math fonts, searchable text, a linked contents page, and PDF bookmarks. The bundled-font flag keeps layout independent of installed fonts.
 
-The current manuscript edition is 29 November 2026. Chapter 2 records the numeric literal syntax and the proposed surface revision for owner review. Chapter 11 includes the proposed schema code-generation design. Chapters 25 and 26 cover Tempest and Anvil. [VALIDATION.md](VALIDATION.md) records publication checks separately from compiler and model validation.
+The current manuscript edition is 17 December 2026. Chapter 2 records the EBNF surface grammar and numeric literal syntax. Chapter 11 covers Loom package management, schema code generation, and the terminal build visualizer (§11.4). Chapters 25 and 26 cover Tempest and Anvil. [VALIDATION.md](VALIDATION.md) records publication checks separately from compiler and model validation.
 
 ## Verify
 
@@ -50,4 +50,4 @@ Verification compares the rendered Lean blocks with the source fences. It checks
 
 In Appendix A.1 each table entry generates both the displayed names and the qualified theorem references for replay. The check establishes that the referenced theorems exist and pass the audit. Reviewers still need to compare the stated claims and their assumptions with the proofs.
 
-The task also checks document structure (Parts I–VIII, Chapters 1–44, and Appendices A–B), source-code preservation, font embedding, and page geometry. Implementation workflows are documented in [the documentation index](../README.md).
+The task also checks document structure (Parts I–VIII, Chapters 1–44, and Appendix A), source-code preservation, font embedding, and page geometry. Implementation workflows are documented in [the documentation index](../README.md).

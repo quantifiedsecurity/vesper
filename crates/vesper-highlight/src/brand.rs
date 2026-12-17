@@ -1,13 +1,13 @@
-//! Deterministic Disjoint Field-Tree Prism brand asset emitter (Appendix B).
+//! Deterministic Disjoint Field-Tree Prism brand asset emitter (`website/brand/BRAND.md`).
 //!
-//! Synthesizes the canonical `256x256` mark, `16x16` pixel-snapped `.vsp`
+//! Synthesizes the canonical `256x256` mark, `16x16` `.ves`
 //! favicon, and `520x140` horizontal wordmark lockup directly from
 //! [`ChromaPalette`] tokens without external asset files.
 
 use crate::ChromaPalette;
 use core::fmt::Write;
 
-/// Color rendering mode for the Disjoint Field-Tree Prism mark (Appendix B.3).
+/// Color rendering mode for the Disjoint Field-Tree Prism mark (`website/brand/BRAND.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrandColorMode {
     TriPillarOklch,
@@ -16,7 +16,7 @@ pub enum BrandColorMode {
 }
 
 /// Parametric proportions `Theta = (g_chan, w_center, w_root, g_split)` on the
-/// canonical `256x256` grid (Appendix B.2, B.6).
+/// canonical `256x256` grid (`website/brand/BRAND.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrismProportions {
     pub channel_gap_px: u16,
@@ -259,7 +259,7 @@ pub fn emit_prism_mark_svg(
     Ok(svg)
 }
 
-/// Emits the pixel-snapped `16x16` micro icon for `.vsp` IDE file trees and browser favicons.
+/// Emits the `16x16` micro icon for `.ves` IDE file trees and browser favicons.
 pub fn emit_favicon_16_svg(palette: &ChromaPalette) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"none\">\n\
@@ -275,7 +275,7 @@ pub fn emit_favicon_16_svg(palette: &ChromaPalette) -> String {
     )
 }
 
-/// Emits the `520x140` horizontal wordmark lockup (`Appendix B.4`) from [`ChromaPalette`].
+/// Emits the `520x140` horizontal wordmark lockup (`website/brand/BRAND.md`) from [`ChromaPalette`].
 pub fn emit_wordmark_svg(
     palette: &ChromaPalette,
     mode: BrandColorMode,
