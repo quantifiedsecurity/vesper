@@ -49,14 +49,14 @@ Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_
    `stage2_reads_aggregate_constants_from_static_data`, which also looks for the constants' words in the core module's bytes.
    Two checks did not move: `stage2_region_seq_dependency_body_change` also asserted that restoring the dependency gives
    the same component bytes, and `stage2_preserves_region_runtime_across_reclamation_and_copy_reads` asserted that one diagnostic names `E0796:` exactly once (the probe checks that it appears).
-3b. **`compiler_packages` `T` tests** (4 of 5): done. `tests/wasm-probes/compiler-packages/` holds 75 file probes (64 compiler
+3b. **`compiler_packages` `T` tests** (4 of 5): done. `tests/wasm-probes/compiler-packages/` holds 76 file probes (64 compiler
    packages with the answer of their table row, `nonzero` for the `NonZero` rows, plus the lowering, left-literal, float
    and `for` smokes, the unresolved-call refusal, the four build-support probes and the symbolic-source-contracts
    program) and the pinned-buffer package probe. Two probe headers show why the Rust tests were red on main:
    `stage2-werr-syms` is now refused by the type checker (`E0201`) before the wasm backend names a symbol, and
    `symbolic-source-contracts` called one-argument forms of `prove_module` and `verify_contracts` that gained bounds
-   (the probe calls `verify_whole_module`); its case 11 (a five-parameter function must decline) now answers 11, recorded
-   as a `gap`. New headers: `expect: nonzero`, repeated `refused:` lines (all must appear) and `package: PATH` (build a repository
+   (the probe calls `verify_whole_module`); its case 11 (a five-parameter function must decline) now answers 11, recorded in `five-parameter-decline` as a `gap` probe of its own, so the other ten cases still must pass
+   New headers: `expect: nonzero`, repeated `refused:` lines (all must appear) and `package: PATH` (build a repository
    package, here `packages/vesper-tool-proof`, instead of the probe's own). `stage2_fixed_point_lists_every_package` stays:
    it checks the package tables, which a probe cannot replace (slice 6 decides how `packages/` coverage is checked).
 4. **`cli_test_engine`, `cli_front`, `compiler_packages` CLI cases**: an "answers v1" reader in Vesper, then replay over the shipped `vesper`. Waits on a trustworthy shipped Stage 2 `vesper` (#8319, #8299).
