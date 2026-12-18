@@ -820,9 +820,10 @@ const STEP_OPERATOR: u8 = 1;
 const STEP_POSTFIX: u8 = 2;
 const STEP_OPERAND: u8 = 3;
 const MAX_NESTING: u64 = 24;
-// The widest receiver that keeps its first `.step` on its line (`a.b()`, as
-// rustfmt's tab width).
-const CHAIN_ROOT_WIDTH: u64 = 4;
+// The widest receiver that keeps its first `.step` on its line (`self.rows
+// .push(..)`: rustfmt keeps a root up to its tab width, this keeps one up to
+// two).
+const CHAIN_ROOT_WIDTH: u64 = 8;
 
 fn tok_kind(in t: Tokens, i: u64) -> u8 {
     match t.kind.try_get(i) {
@@ -2039,6 +2040,126 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
     }
 }
 
+// The widest `fn` or `struct` item that stays on one line: a function with
+// no parameters and one expression for a body (`fn zero() -> u64 { 0 }`), or
+// a struct with one field (`struct Id { value: u64 }`).
+const SHORT_ITEM_WIDTH: u64 = 50;
+// A struct field's name, colon and type.
+const SHORT_STRUCT_FIELD_TOKENS: u64 = 3;
+const SHORT_ITEM_WHERE: Str = "where";
+const SHORT_ITEM_ENSURES: Str = "ensures";
+
+// Where a short item starting at `start` (its `fn` or `struct`) ends: the
+// index of its closing `}` (NONE: it is not short), when its one-line width
+// is at most SHORT_ITEM_WIDTH, it has no comment, statement, nested block,
+// separator, `where` or effect clause, and it is the whole of its line.
+fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
+    let n = at.kind.len();
+    let function = akind(in at, start) == K_FN;
+    let mut i = start +% 1;
+    // The name, and a function's empty parameter list.
+    if i >= n || akind(in at, i) != (if function { K_LOWER } else { K_UPPER }) {
+        return NONE;
+    }
+    i = i +% 1;
+    if function {
+        if akind(in at, i) != K_L_PAREN || akind(in at, i +% 1) != K_R_PAREN {
+            return NONE;
+        }
+        i = i +% 2;
+    }
+    // The header's width as the formatter writes it, not the source's.
+    let mut width: u64 = 0;
+    for j in start..i {
+        if j > start && spaced(akind(in at, j -% 1), akind(in at, j), false) {
+            width = width +% 1;
+        }
+        width = width
+            +% chars(in src, w32(in at.start.as_slice(), j), w32(in at.end.as_slice(), j));
+    }
+    let mut prev = akind(in at, i -% 1);
+    let mut unary = false;
+    let mut depth: u64 = 0;
+    let mut body = false;
+    let mut tokens: u64 = 0;
+    loop {
+        if i >= n {
+            return NONE;
+        }
+        let kind = akind(in at, i);
+        let sugar = match at.sgap.try_get(i) {
+            Option::Some(g) => g,
+            Option::None => SGAP_NONE,
+        };
+        if kind == K_COMMENT
+            || kind == K_BLOCK_COMMENT
+            || kind == K_SEMI
+            || kind == K_LET
+            || kind == K_EFF
+            || sugar != SGAP_NONE
+            || kind == K_COMMA && depth == (if body { 1 } else { 0 })
+            || depth == 0
+                && !body
+                && kind == K_LOWER
+                && (text_is(
+                    in src,
+                    w32(in at.start.as_slice(), i),
+                    w32(in at.end.as_slice(), i),
+                    in SHORT_ITEM_WHERE.as_bytes(),
+                )
+                    || text_is(
+                        in src,
+                        w32(in at.start.as_slice(), i),
+                        w32(in at.end.as_slice(), i),
+                        in SHORT_ITEM_ENSURES.as_bytes(),
+                    ))
+        {
+            return NONE;
+        }
+        if spaced(prev, kind, unary) {
+            width = width +% 1;
+        }
+        width = width
+            +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
+        if width > SHORT_ITEM_WIDTH {
+            return NONE;
+        }
+        unary = (kind == K_MINUS || kind == K_BANG || kind == K_TILDE)
+            && !(prev != K_EOF && ends_operand(prev));
+        if kind == K_L_BRACE {
+            if body || depth != 0 {
+                return NONE;
+            }
+            body = true;
+            depth = 1;
+            tokens = 0;
+        } else if kind == K_R_BRACE {
+            if !body || depth != 1 || tokens == 0 {
+                return NONE;
+            }
+            break;
+        } else if kind == K_L_PAREN || kind == K_L_BRACKET {
+            depth = depth +% 1;
+            tokens = tokens +% 1;
+        } else if kind == K_R_PAREN || kind == K_R_BRACKET {
+            if depth <= (if body { 1 } else { 0 }) {
+                return NONE;
+            }
+            depth = depth -% 1;
+            tokens = tokens +% 1;
+        } else {
+            tokens = tokens +% 1;
+        }
+        prev = kind;
+        i = i +% 1;
+    }
+    // A struct's one field has a name and a type.
+    if !function && tokens < SHORT_STRUCT_FIELD_TOKENS {
+        return NONE;
+    }
+    i
+}
+
 // Whether a space separates two tokens on one line, for the width estimates
 // of `short_if_else` and `overflow_argument`.
 fn spaced(prev: u8, kind: u8, unary: bool) -> bool {
@@ -3108,7 +3229,11 @@ fn sequence(
                 || prev == K_SEMI
                 || prev == K_COMMENT
                 || prev == K_BLOCK_COMMENT);
-        let short_if_close = if starts_short_if {
+        // An item that stays on one line (`fn zero() -> u64 { 0 }`).
+        let starts_short_item = short_close == NONE && items && (c == K_FN || c == K_STRUCT);
+        let short_if_close = if starts_short_item {
+            short_item(in at, pos, in src)
+        } else if starts_short_if {
             let close = short_if_else(in at, pos, end, in src);
             let next = close +% 1;
             if close == NONE
@@ -7369,6 +7494,31 @@ test {
         formats_with_proof_comments(
             in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result==0\n    0\n}\n",
             in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result == 0\n    0\n}\n",
+        )
+    }
+
+    fn test_a_short_item_stays_on_one_line() -> bool {
+        formats_verbatim(
+            in "fn zero() -> u64 {\n    0\n}\nstruct Guard {\n    id: u64\n}\n",
+            in "fn zero() -> u64 { 0 }\nstruct Guard { id: u64 }\n",
+        )
+            && formats_verbatim(
+                in "fn name(x: u64) -> u64 { x }\nstruct Pair { a: u64, b: u64 }\nstruct Trail { a: u64, }\nfn stmt() -> u64 { let a = 1; a }\n",
+                in "fn name(x: u64) -> u64 {\n    x\n}\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\n\nstruct Trail {\n    a: u64,\n}\n\nfn stmt() -> u64 {\n    let a = 1;\n    a\n}\n",
+            )
+    }
+
+    fn test_extra_whitespace_in_a_short_header_is_not_counted() -> bool {
+        formats_short(
+            in "fn                                                  zero()   ->   u64   {   0   }\n",
+            in "fn zero() -> u64 { 0 }\n",
+        )
+    }
+
+    fn test_a_chain_keeps_a_receiver_of_eight_columns_on_its_line() -> bool {
+        formats_verbatim(
+            in "fn f() -> u64 {\n    q.plan.push(Node { kind: 2, a: b.kind, b: plan, c: rhs, d: on, e: 0, f: none(), g: none(), h: 1 });\n    0\n}\n",
+            in "fn f() -> u64 {\n    q.plan.push(Node {\n        kind: 2,\n        a: b.kind,\n        b: plan,\n        c: rhs,\n        d: on,\n        e: 0,\n        f: none(),\n        g: none(),\n        h: 1\n    });\n    0\n}\n",
         )
     }
 

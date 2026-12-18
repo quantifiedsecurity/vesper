@@ -1,0 +1,62 @@
+// Moved from crates/vesper-stage2-gate/tests/seed_runner.rs (`stage2_compacts_clif_between_passes`).
+// This graph has only one reachable block. The first pass records one edit per dead block. Later
+// passes cross the compaction interval repeatedly, so the entire edit stream must survive reuse of
+// its original storage. The Rust test returned the retained bytes and asserted a bound; the
+// program answers 42 when the edit stream is intact and the retained heap is under the bound.
+// deps: @vesper/native-clif-opt
+// deps: @vesper/clif
+// deps: @vesper/check-data
+// fuel: 250000000000
+// expect: 42
+use @vesper/native-clif-opt::{run_steps, STEP_REMOVE_UNREACHABLE};
+use @vesper/clif::codes::{E_REMOVE_BLOCK, E_END};
+use @vesper/check-data::util::{stage2_heap_mark};
+const BLOCKS: u64 = 600000;
+// A 600,000-block graph with 480 passes retained 135,612,736 bytes on Wasm64 after
+// compaction, versus 203,103,168 with two reserved arenas. Allow layout variation
+// while detecting a return to the old footprint.
+const MAX_RETAINED_BYTES: u64 = 167772160;
+const PASSED: u64 = 42;
+// Each pass allocates a fresh visited bitmap. Allocate over two 128 MiB
+// intervals after the initial edit stream so its storage is reused.
+const STEP_COUNT: u64 = 480;
+const WORD_BYTES: u64 = 8;
+const WORDS_PER_BLOCK: u64 = 4;
+const HEADER_WORDS: u64 = 9;
+const BLOCK_COUNT_WORD: u64 = 4;
+const LAYOUT_COUNT_WORD: u64 = 8;
+const EDIT_WORDS: u64 = 2;
+fn word(inout bytes: ChunkSeq[u8], n: u64) {
+    let offset = bytes.len();
+    bytes.resize(offset +% WORD_BYTES, 0);
+    let _ = bytes.try_write_u64_le(offset, n);
+}
+pub fn main() -> u64 {
+    let mut input = ChunkSeq::with_capacity[u8]((HEADER_WORDS +% (BLOCKS *% WORDS_PER_BLOCK)) *% WORD_BYTES);
+    for i in 0..HEADER_WORDS {
+        word(inout input, if i == BLOCK_COUNT_WORD || i == LAYOUT_COUNT_WORD { BLOCKS } else { 0 });
+    }
+    for i in 0..BLOCKS {
+        word(inout input, i);
+        word(inout input, 0);
+        word(inout input, 0);
+        word(inout input, 0);
+    }
+    let mut steps = ChunkSeq::new[u64]();
+    steps.resize(STEP_COUNT, STEP_REMOVE_UNREACHABLE);
+    let start = stage2_heap_mark();
+    let script = run_steps(in input.as_slice(), in steps.as_slice());
+    let retained = stage2_heap_mark() -% start;
+    let mut cursor: u64 = 0;
+    for i in 1..BLOCKS {
+        if script.try_get(cursor) != Option::Some(E_REMOVE_BLOCK)
+           || script.try_get(cursor +% 1) != Option::Some(i) {
+            return 0;
+        }
+        cursor = cursor +% EDIT_WORDS;
+    }
+    if script.try_get(cursor) != Option::Some(E_END) || script.len() != cursor +% 1 {
+        return 0;
+    }
+    if retained != 0 && retained <= MAX_RETAINED_BYTES { PASSED } else { 0 }
+}

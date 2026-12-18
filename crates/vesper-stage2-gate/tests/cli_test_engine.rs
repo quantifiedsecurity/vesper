@@ -164,6 +164,43 @@ test {
 "#,
         "tuple_bytes.ves:11:5: PASS test_pair (ok) [evaluator]\ntuple_bytes.ves:16:5: PASS test_pair_differs (ok) [evaluator]\ntuple_bytes.ves:21:5: PASS test_annotated (ok) [evaluator]\ntuple_bytes.ves:27:5: PASS test_suffixed (ok) [evaluator]\ntuple_bytes.ves:32:5: PASS test_destructured (ok) [evaluator]\ntuple_bytes.ves:38:5: PASS test_left_literal (ok) [evaluator]\ntuple_bytes.ves:43:5: PASS test_wide_tuple (ok) [evaluator]\ntests: 7 passed, 0 failed (0 file error(s))\n",
     ),
+    // A method whose receiver is lent through projections: the checker kept
+    // no type for the receiver, so lowering called a field of it.
+    (
+        "projected_receiver.ves",
+        r#"
+struct Pair {
+    left: u64,
+    right: u64,
+}
+
+impl Pair {
+    fn bump(inout self.{left}) {
+        self.left = self.left +% 1;
+    }
+
+    fn total(in self.{left, right}) -> u64 {
+        self.left +% self.right
+    }
+
+    fn bump_twice(inout self) {
+        self.bump();
+        self.bump();
+    }
+}
+
+test {
+    @test
+    fn test_projected_receiver() -> bool {
+        let mut p = Pair { left: 1, right: 10 };
+        p.bump();
+        p.bump_twice();
+        p.total() == 14
+    }
+}
+"#,
+        "projected_receiver.ves:23:5: PASS test_projected_receiver (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
+    ),
 ];
 
 /// A package-free source and its name.
@@ -314,6 +351,23 @@ const PACKAGE_FILES: &[(&str, &str)] = &[
         "pub fn triple(n: i64) -> i64 {\n    wrapping_add(n, wrapping_add(n, n))\n}\n\ntest {\n    @test\n    fn test_triple() -> bool {\n        triple(2) == 6\n    }\n}\n",
     ),
 ];
+/// A package whose root and `util` modules hold `@case` rows beside plain
+/// tests, and whose root imports `util` with a local sugar import.
+const CASE_PACKAGE_FILES: &[(&str, &str)] = &[
+    (
+        "casepkg/Loom.toml",
+        "[package]\nname = \"@gate/casepkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    (
+        "casepkg/src/lib.ves",
+        "use self::util::{triple};\n\nfn double(n: i64) -> i64 {\n    wrapping_add(n, n)\n}\n\ntest {\n    // @case two(2, 4)\n    // @case three(3, 6)\n    fn test_double(n: i64, want: i64) -> bool {\n        double(n) == want\n    }\n\n    @test\n    fn test_plain() -> bool {\n        triple(1) == 3\n    }\n}\n",
+    ),
+    (
+        "casepkg/src/util.ves",
+        "pub fn triple(n: i64) -> i64 {\n    wrapping_add(n, wrapping_add(n, n))\n}\n\ntest {\n    // @case one(1, 3)\n    // @case wrong(2, 7)\n    fn test_triple(n: i64, want: i64) -> bool {\n        triple(n) == want\n    }\n}\n",
+    ),
+];
+
 const PACKAGE_TARGETS: &[&str] = &[
     "pkg/src/lib.ves",
     "pkg/src/util.ves",
@@ -637,6 +691,50 @@ test {
                 "vesper test budget_gate.ves --json answered:\n{}",
                 show(&json_ans)
             );
+        }
+        if only.is_none() || only.as_deref() == Some("case_package") {
+            for (name, text) in CASE_PACKAGE_FILES {
+                let path = work.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            // A case's wrapper joins the module of its function, so the
+            // program the tests run in holds it: in the root module and in
+            // a module below it, whole package or one file.
+            let expected_whole = concat!(
+                "src/lib.ves:8:5: PASS test_double::two (ok) [evaluator]\n",
+                "src/lib.ves:9:5: PASS test_double::three (ok) [evaluator]\n",
+                "src/lib.ves:14:5: PASS test_plain (ok) [evaluator]\n",
+                "src/util.ves:6:5: PASS test_triple::one (ok) [evaluator]\n",
+                "src/util.ves:7:5: FAIL test_triple::wrong (assertion failed: test returned false) [evaluator]\n",
+                "tests: 4 passed, 1 failed (0 file error(s))\n",
+            );
+            let expected_util = concat!(
+                "src/util.ves:6:5: PASS test_triple::one (ok) [evaluator]\n",
+                "src/util.ves:7:5: FAIL test_triple::wrong (assertion failed: test returned false) [evaluator]\n",
+                "tests: 1 passed, 1 failed (0 file error(s))\n",
+            );
+            for (args, expected) in [
+                (&["test", "casepkg", "--no-cache"][..], expected_whole),
+                (
+                    &["test", "casepkg/src/util.ves", "--no-cache"][..],
+                    expected_util,
+                ),
+            ] {
+                let mut argv = vec!["vesper".to_string()];
+                argv.extend(args.iter().map(|a| a.to_string()));
+                let ours = cli
+                    .prepared
+                    .answer(&argv, &work)
+                    .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+                assert!(
+                    ours.code == 1
+                        && ours.stdout == expected.as_bytes()
+                        && ours.stderr == b"vesper: 1 test(s) failed (0 file error(s))\n",
+                    "vesper {args:?} answered:\n{}\nexpected stdout:\n{expected}",
+                    show(&ours)
+                );
+            }
         }
         if only.is_none() || only.as_deref() == Some("property") {
             let prop_source = r#"

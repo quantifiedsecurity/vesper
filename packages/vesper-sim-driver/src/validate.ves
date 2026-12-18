@@ -1,7 +1,9 @@
 // `scenario::validate` of crates/vesper-sim-session/src/scenario.rs for a
-// version 1 scenario, against the checked world the host reported: every
+// version 1 or 2 scenario, against the checked world the host reported: every
 // binding against its effect operation's checked signature, then every task
-// against its entry function and the bindings it installs. A scenario's
+// (the processes' restart tasks last) against its entry function and the
+// bindings it installs. A version 2 scenario's model was checked by
+// model.ves before. A scenario's
 // errors are the Rust ones, word for word and in the same order.
 //
 // Host values (a task's arguments, a script entry's arguments, response and
@@ -95,6 +97,13 @@ const MEMBER_ARGUMENTS: Str = "arguments";
 const MEMBER_SCRIPT: Str = "script";
 const MEMBER_CANCEL: Str = "cancel";
 const MEMBER_PROCESS: Str = "process";
+const MEMBER_MODEL: Str = "model";
+const MEMBER_PROCESSES: Str = "processes";
+const MEMBER_ENDPOINTS: Str = "endpoints";
+const MEMBER_RESTART: Str = "restart";
+const MEMBER_LOGS: Str = "logs";
+const MEMBER_NETWORKS: Str = "networks";
+const MEMBER_WARP: Str = "warp";
 const MEMBER_AFTER: Str = "after_submissions";
 const MEMBER_RESPONSE: Str = "response";
 const MEMBER_WRITES: Str = "writes";
@@ -352,6 +361,17 @@ fn is_warp_action(id: u64) -> bool {
 // `CancelSpec`, `ScriptEntry` and `ArgumentWrite` in declaration order.
 const POS_SCENARIO_BINDINGS: u64 = 5;
 const POS_SCENARIO_TASKS: u64 = 6;
+const POS_SCENARIO_MODEL: u64 = 7;
+const POS_MODEL_PROCESSES: u64 = 1;
+const POS_MODEL_LOGS: u64 = 2;
+const POS_MODEL_NETWORKS: u64 = 3;
+const POS_MODEL_WARP: u64 = 6;
+const POS_PROCESS_NAME: u64 = 0;
+const POS_PROCESS_ENDPOINTS: u64 = 1;
+const POS_PROCESS_RESTART: u64 = 2;
+const POS_LOG_NAME: u64 = 0;
+const POS_LOG_PROCESS: u64 = 1;
+const POS_NETWORK_NAME: u64 = 0;
 const POS_BINDING_EFFECT: u64 = 0;
 const POS_BINDING_OPERATION: u64 = 1;
 const POS_BINDING_PARAMS: u64 = 2;
@@ -395,6 +415,21 @@ fn payload_field(in s: Doc, payload: u64, in name: Str) -> u64 {
     member(in s, payload, in name.as_bytes())
 }
 
+// Whether `text` is JSON whose `model` holds a non-null `warp` member (in
+// either struct form). A document that is not JSON has no such section.
+pub fn warp_section_present(in text: Slice[u8]) -> bool {
+    let s = parse(in text);
+    if failed(in s) {
+        return false;
+    }
+    let model = sfield(in s, root(in s), in MEMBER_MODEL, POS_SCENARIO_MODEL);
+    if model == NONE || kind(in s, model) == NULL {
+        return false;
+    }
+    let warp = sfield(in s, model, in MEMBER_WARP, POS_MODEL_WARP);
+    warp != NONE && kind(in s, warp) != NULL
+}
+
 // The bindings seen so far: each one's effect and operation (ranges of
 // `text`), action and parameter count.
 const BIND_WORDS: u64 = 8;
@@ -413,14 +448,24 @@ const KID_WORDS: u64 = 2;
 const KID_PASS: u64 = 0;
 const KID_TYPE: u64 = 1;
 
+// `sigs` and `targets` hold, per binding, its signature text and the log or
+// network a model action names (empty for any other action).
 struct Bindings {
     text: ChunkSeq[u8],
     cols: ChunkSeq[u64],
     kids: ChunkSeq[u64],
+    sigs: ChunkSeq[ChunkSeq[u8]],
+    targets: ChunkSeq[ChunkSeq[u8]],
 }
 
 fn bindings_new() -> Bindings {
-    Bindings { text: ChunkSeq::new[u8](), cols: ChunkSeq::new[u64](), kids: ChunkSeq::new[u64]() }
+    Bindings {
+        text: ChunkSeq::new[u8](),
+        cols: ChunkSeq::new[u64](),
+        kids: ChunkSeq::new[u64](),
+        sigs: ChunkSeq::new[ChunkSeq[u8]](),
+        targets: ChunkSeq::new[ChunkSeq[u8]](),
+    }
 }
 
 fn col(in b: Bindings, at: u64) -> u64 {
@@ -459,7 +504,15 @@ fn bindings_add(
     in passes: Slice[u64],
     in params: Slice[u64],
     result: u64,
+    in signature: Slice[u8],
+    in target: Slice[u8],
 ) {
+    let mut kept_signature: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept_signature.extend(in signature);
+    b.sigs.push(sink kept_signature);
+    let mut kept_target: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept_target.extend(in target);
+    b.targets.push(sink kept_target);
     let from = b.text.len();
     b.text.extend(in effect);
     let middle = b.text.len();
@@ -631,49 +684,124 @@ fn by_value(pass: u64) -> bool {
     pass != PASS_INOUT
 }
 
-// `model_payload` is `Some`: whether a model action's signature is the one
-// its operation needs (the payload types only matter with a model).
-fn model_signature_ok(
+// `model_payload`: the type a model action carries (the one its operation
+// moves), NO_PAYLOAD for an action that carries none, or INCOMPATIBLE when the
+// operation's signature is not the one the action needs.
+// The first byte of a payload key: a network or a log.
+const KEY_NETWORK: u8 = 78;
+const KEY_LOG: u8 = 76;
+const NO_PAYLOAD: u64 = 18446744073709551614;
+const INCOMPATIBLE: u64 = 18446744073709551613;
+
+fn model_payload_type(
     id: u64,
     in passes: Slice[u64],
     in params: Slice[u64],
     in t: Types,
     result: u64,
-) -> bool {
+) -> u64 {
     let count = params.len();
     let first = params.try_get(0).unwrap_or(0);
     let first_pass = passes.try_get(0).unwrap_or(PASS_IN);
     let status = type_name_is(in t, result, in TYPE_STATUS);
     if id == ACT_WAL_RECOVER {
-        return count == 0 && type_name_is(in t, result, in TYPE_U64);
+        if count == 0 && type_name_is(in t, result, in TYPE_U64) {
+            return NO_PAYLOAD;
+        }
+        return INCOMPATIBLE;
     }
     if id == ACT_WAL_FLUSH {
-        return count == 0 && status;
+        if count == 0 && status {
+            return NO_PAYLOAD;
+        }
+        return INCOMPATIBLE;
     }
     if id == ACT_WAL_APPEND {
-        return count == 1 && by_value(first_pass) && status;
+        if count == 1 && by_value(first_pass) && status {
+            return first;
+        }
+        return INCOMPATIBLE;
     }
     if id == ACT_WAL_READ {
-        return count == 1
+        if count == 1
             && by_value(first_pass)
             && type_name_is(in t, first, in TYPE_U64)
             && named_is(in t, result, in TYPE_OPTION)
-            && arity(in t, result) == 1;
+            && arity(in t, result) == 1
+        {
+            return arg(in t, result, 0);
+        }
+        return INCOMPATIBLE;
     }
     if id == ACT_NET_SEND {
         let second_pass = passes.try_get(1).unwrap_or(PASS_IN);
-        return count == 2
+        if count == 2
             && by_value(first_pass)
             && type_name_is(in t, first, in TYPE_U64)
             && by_value(second_pass)
-            && status;
+            && status
+        {
+            return params.try_get(1).unwrap_or(0);
+        }
+        return INCOMPATIBLE;
     }
-    count == 1
+    if count == 1
         && by_value(first_pass)
         && type_name_is(in t, first, in TYPE_U64)
         && named_is(in t, result, in TYPE_RESULT)
         && arity(in t, result) == 2
         && type_name_is(in t, arg(in t, result, 1), in TYPE_U32)
+    {
+        return arg(in t, result, 0);
+    }
+    INCOMPATIBLE
+}
+
+// Whether the model at `model` has a log (or, for `network`, a network)
+// called `name`.
+fn model_has_target(in s: Doc, model: u64, network: bool, in name: Slice[u8]) -> bool {
+    let mut list = sfield(in s, model, in MEMBER_LOGS, POS_MODEL_LOGS);
+    let mut position = POS_LOG_NAME;
+    if network {
+        list = sfield(in s, model, in MEMBER_NETWORKS, POS_MODEL_NETWORKS);
+        position = POS_NETWORK_NAME;
+    }
+    for i in 0..items(in s, list) {
+        if str_is(in s, sfield(in s, item(in s, list, i), in MEMBER_NAME, position), in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_network_action(id: u64) -> bool {
+    id == ACT_NET_SEND || id == ACT_NET_RECV
+}
+
+// The payload types the model actions fixed so far, per target: the key is
+// the target's name, led by a byte that tells a network from a log.
+struct Payloads {
+    keys: ChunkSeq[ChunkSeq[u8]],
+    types: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn payloads_new() -> Payloads {
+    Payloads { keys: ChunkSeq::new[ChunkSeq[u8]](), types: ChunkSeq::new[ChunkSeq[u8]]() }
+}
+
+// The index of `key` in the payloads, or NONE.
+fn payloads_find(in p: Payloads, in key: Slice[u8]) -> u64 {
+    for i in 0..p.keys.len() {
+        match p.keys.try_get(i) {
+            Option::Some(k) => {
+                if same(in k.as_slice(), in key) {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE
 }
 
 // `{action:?}`: the derived `Debug` of the binding's action.
@@ -708,8 +836,10 @@ fn check_binding(
     adts: u64,
     in s: Doc,
     node: u64,
+    model: u64,
     inout t: Types,
     inout bound: Bindings,
+    inout payloads: Payloads,
     inout message: ChunkSeq[u8],
 ) -> bool {
     let effect = text_of(in s, sfield(in s, node, in MEMBER_EFFECT, POS_BINDING_EFFECT));
@@ -861,16 +991,63 @@ fn check_binding(
         put_text(inout message, in " (warp needs version 3)");
         return false;
     } else if is_model_action(id) {
-        if model_signature_ok(id, in passes.as_slice(), in params.as_slice(), in t, result) {
-            message.extend(in signature.as_slice());
-            put_text(inout message, in ": model actions need scenario version 2");
-        } else {
+        let payload = model_payload_type(
+            id,
+            in passes.as_slice(),
+            in params.as_slice(),
+            in t,
+            result,
+        );
+        if payload == INCOMPATIBLE {
             put_text(inout message, in "action ");
             put_action_debug(inout message, id, in s, value, in value_text.as_slice());
             put_text(inout message, in " is incompatible with ");
             message.extend(in signature.as_slice());
+            return false;
         }
-        return false;
+        if model == NONE {
+            message.extend(in signature.as_slice());
+            put_text(inout message, in ": model actions need scenario version 2");
+            return false;
+        }
+        let network = is_network_action(id);
+        if !model_has_target(in s, model, network, in value_text.as_slice()) {
+            message.extend(in signature.as_slice());
+            put_text(inout message, in ": unknown model target ");
+            message.extend(in value_text.as_slice());
+            return false;
+        }
+        if payload != NO_PAYLOAD {
+            let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if network {
+                key.push(KEY_NETWORK);
+            } else {
+                key.push(KEY_LOG);
+            }
+            key.extend(in value_text.as_slice());
+            let carried = type_name_text(in t, payload);
+            let seen = payloads_find(in payloads, in key.as_slice());
+            if seen == NONE {
+                payloads.keys.push(sink key);
+                payloads.types.push(sink carried);
+            } else {
+                let mut fixed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                match payloads.types.try_get(seen) {
+                    Option::Some(kept) => fixed.extend(in kept.as_slice()),
+                    Option::None => {},
+                }
+                if !same(in fixed.as_slice(), in carried.as_slice()) {
+                    message.extend(in signature.as_slice());
+                    put_text(inout message, in ": ");
+                    message.extend(in value_text.as_slice());
+                    put_text(inout message, in " carries ");
+                    message.extend(in fixed.as_slice());
+                    put_text(inout message, in ", not ");
+                    message.extend(in carried.as_slice());
+                    return false;
+                }
+            }
+        }
     }
     if !ok {
         put_text(inout message, in "action ");
@@ -892,6 +1069,8 @@ fn check_binding(
         in passes.as_slice(),
         in params.as_slice(),
         result,
+        in signature.as_slice(),
+        in value_text.as_slice(),
     );
     true
 }
@@ -1047,8 +1226,7 @@ fn check_entry(
             push_decimal(inout message, argument);
             return REJECTED;
         }
-        let pass = bound
-            .kids
+        let pass = bound.kids
             .try_get(((first +% argument) *% KID_WORDS) +% KID_PASS)
             .unwrap_or(PASS_IN);
         let mut repeated = false;
@@ -1086,6 +1264,48 @@ fn check_entry(
     CHECKED
 }
 
+// Process `index` of the model at `model`.
+fn process_node(in s: Doc, model: u64, index: u64) -> u64 {
+    item(in s, sfield(in s, model, in MEMBER_PROCESSES, POS_MODEL_PROCESSES), index)
+}
+
+// The index of the process called `name`, or NONE.
+fn find_process(in s: Doc, model: u64, in name: Slice[u8]) -> u64 {
+    let processes = sfield(in s, model, in MEMBER_PROCESSES, POS_MODEL_PROCESSES);
+    for i in 0..items(in s, processes) {
+        let at = sfield(in s, item(in s, processes, i), in MEMBER_NAME, POS_PROCESS_NAME);
+        if str_is(in s, at, in name) {
+            return i;
+        }
+    }
+    NONE
+}
+
+// Whether process `index` owns the network (an endpoint on it) or the log
+// called `target`.
+fn process_owns(in s: Doc, model: u64, index: u64, network: bool, in target: Slice[u8]) -> bool {
+    let process = process_node(in s, model, index);
+    if network {
+        let endpoints = sfield(in s, process, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS);
+        return member(in s, endpoints, in target) != NONE;
+    }
+    let name = text_of(in s, sfield(in s, process, in MEMBER_NAME, POS_PROCESS_NAME));
+    let logs = sfield(in s, model, in MEMBER_LOGS, POS_MODEL_LOGS);
+    for i in 0..items(in s, logs) {
+        let log = item(in s, logs, i);
+        if str_is(in s, sfield(in s, log, in MEMBER_NAME, POS_LOG_NAME), in target)
+            && str_is(
+                in s,
+                sfield(in s, log, in MEMBER_PROCESS, POS_LOG_PROCESS),
+                in name.as_slice(),
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // The task at `node`: its status, with the error in `message`.
 fn check_task(
     in f: Doc,
@@ -1095,16 +1315,13 @@ fn check_task(
     in s: Doc,
     node: u64,
     in bound: Bindings,
+    model: u64,
+    process: u64,
     inout names: ChunkSeq[ChunkSeq[u8]],
     inout t: Types,
     inout message: ChunkSeq[u8],
 ) -> u64 {
     let name = text_of(in s, sfield(in s, node, in MEMBER_NAME, POS_TASK_NAME));
-    if kind(in s, sfield(in s, node, in MEMBER_PROCESS, POS_TASK_PROCESS)) == STRING {
-        put_task(inout message, in name.as_slice());
-        put_text(inout message, in "processes need scenario version 2");
-        return REJECTED;
-    }
     if !task_name_ok(in name.as_slice()) || names_has(in names.as_slice(), in name.as_slice()) {
         put_text(inout message, in "task names must be unique, non-empty and free of '@': ");
         put_debug_str(inout message, in name.as_slice(), 0, name.len());
@@ -1139,13 +1356,62 @@ fn check_task(
         let ops = field(in f, declaration, in MEMBER_OPS);
         for n in 0..items(in f, ops) {
             let op_name = text_of(in f, field(in f, item(in f, ops, n), in MEMBER_NAME));
-            if bindings_find(in bound, in instance_name.as_slice(), in op_name.as_slice()) == NONE {
+            let bound_at = bindings_find(
+                in bound,
+                in instance_name.as_slice(),
+                in op_name.as_slice(),
+            );
+            if bound_at == NONE {
                 put_task(inout message, in name.as_slice());
                 put_text(inout message, in "no binding for ");
                 put_path(inout message, in instance_name.as_slice(), in op_name.as_slice());
                 put_text(inout message, in " installed by ");
                 message.extend(in entry.as_slice());
                 return REJECTED;
+            }
+            if is_model_action(col(in bound, bound_at *% BIND_WORDS +% BIND_ACTION)) {
+                let mut signature: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                match bound.sigs.try_get(bound_at) {
+                    Option::Some(kept) => signature.extend(in kept.as_slice()),
+                    Option::None => {},
+                }
+                let mut target: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                match bound.targets.try_get(bound_at) {
+                    Option::Some(kept) => target.extend(in kept.as_slice()),
+                    Option::None => {},
+                }
+                let action = col(in bound, bound_at *% BIND_WORDS +% BIND_ACTION);
+                if process == NONE {
+                    put_task(inout message, in name.as_slice());
+                    message.extend(in signature.as_slice());
+                    put_text(inout message, in " uses a model action but the task has no process");
+                    return REJECTED;
+                }
+                if !process_owns(
+                    in s,
+                    model,
+                    process,
+                    is_network_action(action),
+                    in target.as_slice(),
+                ) {
+                    put_task(inout message, in name.as_slice());
+                    message.extend(in signature.as_slice());
+                    put_text(inout message, in " uses ");
+                    message.extend(in target.as_slice());
+                    put_text(inout message, in ", which process ");
+                    put_str_of(
+                        inout message,
+                        in s,
+                        sfield(
+                            in s,
+                            process_node(in s, model, process),
+                            in MEMBER_NAME,
+                            POS_PROCESS_NAME,
+                        ),
+                    );
+                    put_text(inout message, in " does not own");
+                    return REJECTED;
+                }
             }
         }
     }
@@ -1245,8 +1511,14 @@ pub fn validate(in reply: Slice[u8], in scenario: Slice[u8], inout message: Chun
     let adts = field(in f, world, in MEMBER_ADTS);
     let effects = field(in f, world, in MEMBER_EFFECTS);
     let functions = field(in f, world, in MEMBER_FUNCTIONS);
+    // The model of a version 2 scenario, or NONE.
+    let mut model = sfield(in s, root(in s), in MEMBER_MODEL, POS_SCENARIO_MODEL);
+    if kind(in s, model) != OBJECT && kind(in s, model) != ARRAY {
+        model = NONE;
+    }
     let mut t = types_new();
     let mut bound = bindings_new();
+    let mut payloads = payloads_new();
     let declared = sfield(in s, root(in s), in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
     for i in 0..items(in s, declared) {
         if !check_binding(
@@ -1255,8 +1527,10 @@ pub fn validate(in reply: Slice[u8], in scenario: Slice[u8], inout message: Chun
             adts,
             in s,
             item(in s, declared, i),
+            model,
             inout t,
             inout bound,
+            inout payloads,
             inout message,
         ) {
             return REJECTED;
@@ -1265,20 +1539,73 @@ pub fn validate(in reply: Slice[u8], in scenario: Slice[u8], inout message: Chun
     let tasks = sfield(in s, root(in s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
     let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     for i in 0..items(in s, tasks) {
+        let task = item(in s, tasks, i);
+        let mut process = NONE;
+        let process_name = sfield(in s, task, in MEMBER_PROCESS, POS_TASK_PROCESS);
+        if kind(in s, process_name) == STRING {
+            let name = text_of(in s, sfield(in s, task, in MEMBER_NAME, POS_TASK_NAME));
+            if model == NONE {
+                put_task(inout message, in name.as_slice());
+                put_text(inout message, in "processes need scenario version 2");
+                return REJECTED;
+            }
+            let wanted = text_of(in s, process_name);
+            process = find_process(in s, model, in wanted.as_slice());
+            if process == NONE {
+                put_text(inout message, in "task ");
+                message.extend(in name.as_slice());
+                put_text(inout message, in " names unknown process ");
+                message.extend(in wanted.as_slice());
+                return REJECTED;
+            }
+        }
         let status = check_task(
             in f,
             effects,
             functions,
             adts,
             in s,
-            item(in s, tasks, i),
+            task,
             in bound,
+            model,
+            process,
             inout names,
             inout t,
             inout message,
         );
         if status != CHECKED {
             return status;
+        }
+    }
+    // The restart tasks of every process, in process order.
+    if model != NONE {
+        let processes = sfield(in s, model, in MEMBER_PROCESSES, POS_MODEL_PROCESSES);
+        for p in 0..items(in s, processes) {
+            let restart = sfield(
+                in s,
+                item(in s, processes, p),
+                in MEMBER_RESTART,
+                POS_PROCESS_RESTART,
+            );
+            for i in 0..items(in s, restart) {
+                let status = check_task(
+                    in f,
+                    effects,
+                    functions,
+                    adts,
+                    in s,
+                    item(in s, restart, i),
+                    in bound,
+                    model,
+                    p,
+                    inout names,
+                    inout t,
+                    inout message,
+                );
+                if status != CHECKED {
+                    return status;
+                }
+            }
         }
     }
     CHECKED

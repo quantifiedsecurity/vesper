@@ -4,9 +4,9 @@
 // structs of the Rust file as an @vesper/serde-typed schema), the format,
 // the header and the counts.
 //
-// The `model` section of versions 2 and 3 is read as any JSON value for now:
-// its typed decode (processes, logs, networks, Warp) is a later slice of
-// #8268, and a scenario that has one is declined by the caller.
+// The `model` section of version 2 is typed in model.ves, which also checks
+// it (`model::validate`). A Warp section (version 3) is read as any JSON
+// value and the scenario that has one is declined by the caller.
 use @vesper/serde-typed::{
     FLAG_DEFAULT,
     FLAG_OPTION,
@@ -34,6 +34,8 @@ use @vesper/serde-typed::{
 };
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/tool-kit::push_decimal;
+use self::model::{Ids, has_warp, model_schema, restart_totals, validate_model};
+use self::validate::warp_section_present;
 
 pub const SCENARIO_FORMAT: Str = "vesper-sim-scenario";
 // Scenario versions: no model, a model, a model with Warp.
@@ -51,19 +53,25 @@ const MAX_DISPATCHES: u64 = 1000000;
 // What `check_scenario` found.
 pub const STATUS_VALID: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
-// A `model` section: the caller declines it until it is typed.
-pub const STATUS_MODEL: u64 = 2;
+// A scenario with a Warp section, or one that may have one: the port cannot
+// decide it and the caller declines it.
+pub const STATUS_WARP: u64 = 2;
 
 // The words of a decoded `Scenario` before its `bindings`: `format` (a pool
 // range), `version`, `seed`, the three limits, `fuel` and `optimize`.
 const WORD_VERSION: u64 = 2;
 const WORD_OPERATIONS: u64 = 4;
+const WORD_MAX_VIRTUAL_NS: u64 = 5;
 const WORD_DISPATCHES: u64 = 6;
 const WORD_FUEL: u64 = 7;
 const WORD_BINDINGS: u64 = 9;
 // The words of a `TaskSpec` before its `script`: `name`, `entry` (pool
 // ranges), then `arguments`.
 const TASK_ARGUMENTS: u64 = 4;
+// The count word that opens a vector on the tape, and the flag word of an
+// `Option` field.
+const COUNT_WORDS: u64 = 1;
+const OPTION_FLAG_WORDS: u64 = 1;
 
 // The first struct of `Action` and `Outcome` variants named by their Rust
 // path, as serde words them (`struct variant Action::Sleep`).
@@ -76,6 +84,7 @@ struct Table {
     root: u64,
     binding: u64,
     task: u64,
+    ids: Ids,
 }
 
 // The `Action` variants that name one log, one network or one NIC, with the
@@ -152,6 +161,7 @@ fn scenario_table() -> Table {
     schema_field(inout s, in "script", ty_vec(entry), FLAG_DEFAULT);
     schema_field(inout s, in "cancel", ty_struct(cancel), FLAG_OPTION | FLAG_DEFAULT);
     schema_field(inout s, in "process", TY_STRING, FLAG_OPTION | FLAG_DEFAULT);
+    let ids = model_schema(inout s, task, entry, cancel);
     let binding = schema_struct(inout s, in "Binding");
     schema_field(inout s, in "effect", TY_STRING, 0);
     schema_field(inout s, in "operation", TY_STRING, 0);
@@ -166,8 +176,8 @@ fn scenario_table() -> Table {
     schema_field(inout s, in "runtime", ty_struct(runtime), 0);
     schema_field(inout s, in "bindings", ty_vec(binding), 0);
     schema_field(inout s, in "tasks", ty_vec(task), 0);
-    schema_field(inout s, in "model", TY_ANY, FLAG_OPTION | FLAG_DEFAULT);
-    Table { schema: s, root, binding, task }
+    schema_field(inout s, in "model", ty_struct(ids.spec), FLAG_OPTION | FLAG_DEFAULT);
+    Table { schema: s, root, binding, task, ids }
 }
 
 fn put_text(inout message: ChunkSeq[u8], in text: Str) {
@@ -180,13 +190,18 @@ fn range_message(inout message: ChunkSeq[u8], in what: Str, in tail: Str, max: u
     push_decimal(inout message, max);
 }
 
-// `Scenario::from_json`, then the format, `validate_header_and_limits` and
-// the entry count of `validate`: the status, and in `message` the error
-// text without its `invalid scenario: ` prefix.
+// `Scenario::from_json`, then the format, `validate_header_and_limits`, the
+// counts and `model::validate` of `validate`: the status, and in `message`
+// the error text without its `invalid scenario: ` prefix.
 pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
     let table = scenario_table();
     let parsed = parse_typed(in text, in table.schema, table.root);
     if !parsed.ok {
+        // A Warp section is read as any value: an error after it may not be
+        // the one Rust finds first, so the port does not name one.
+        if warp_section_present(in text) {
+            return STATUS_WARP;
+        }
         message.extend(in parsed.error.as_slice());
         return STATUS_INVALID;
     }
@@ -208,25 +223,23 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
     let task_count = word(in words, tasks_at);
     let model_at = tape_end(in words, in table.schema, ty_vec(table.task), 0, tasks_at);
     let has_model = word(in words, model_at) != 0;
+    let spec = model_at +% OPTION_FLAG_WORDS;
+    if has_model && has_warp(in parsed, in table.schema, in table.ids, spec) {
+        return STATUS_WARP;
+    }
     if version == SCENARIO_VERSION && has_model {
         put_text(inout message, in "scenario version 1 has no model section; use version 2");
         return STATUS_INVALID;
     }
-    if version == MODEL_SCENARIO_VERSION {
-        if !has_model {
-            put_text(inout message, in "scenario version 2 requires a model section");
-            return STATUS_INVALID;
-        }
-        return STATUS_MODEL;
+    if version == MODEL_SCENARIO_VERSION && !has_model {
+        put_text(inout message, in "scenario version 2 requires a model section");
+        return STATUS_INVALID;
     }
     if version == WARP_SCENARIO_VERSION {
-        if !has_model {
-            put_text(inout message, in "scenario version 3 requires a model with a warp section");
-            return STATUS_INVALID;
-        }
-        return STATUS_MODEL;
+        put_text(inout message, in "scenario version 3 requires a model with a warp section");
+        return STATUS_INVALID;
     }
-    if version != SCENARIO_VERSION {
+    if version != SCENARIO_VERSION && version != MODEL_SCENARIO_VERSION {
         put_text(inout message, in "unsupported scenario version ");
         push_decimal(inout message, version);
         return STATUS_INVALID;
@@ -260,18 +273,51 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
         put_text(inout message, in " bindings are allowed");
         return STATUS_INVALID;
     }
-    // The script entries of every task.
+    // The script entries of every task, the restart tasks of the model's
+    // processes included.
     let mut entries: u64 = 0;
-    let mut at = tasks_at +% 1;
+    let mut restarts: u64 = 0;
+    let mut at = tasks_at +% COUNT_WORDS;
     for t in 0..task_count {
         let script = tape_end(in words, in table.schema, ty_seq(TY_ANY), 0, at +% TASK_ARGUMENTS);
         entries = entries +% word(in words, script);
         at = tape_end(in words, in table.schema, ty_struct(table.task), 0, at);
     }
+    if has_model {
+        restart_totals(
+            in parsed,
+            in table.schema,
+            in table.ids,
+            spec,
+            inout restarts,
+            inout entries,
+        );
+    }
     if entries > MAX_SCRIPT_ENTRIES {
         put_text(inout message, in "at most ");
         push_decimal(inout message, MAX_SCRIPT_ENTRIES);
         put_text(inout message, in " script entries are allowed");
+        return STATUS_INVALID;
+    }
+    if restarts > (MAX_TASKS -% task_count) {
+        put_text(inout message, in "at most ");
+        push_decimal(inout message, MAX_TASKS);
+        put_text(inout message, in " task specifications (initial plus restart) are allowed");
+        return STATUS_INVALID;
+    }
+    if !has_model {
+        return STATUS_VALID;
+    }
+    let max_virtual_ns = word(in words, WORD_MAX_VIRTUAL_NS);
+    if !validate_model(
+        in parsed,
+        in table.schema,
+        in table.ids,
+        spec,
+        task_count,
+        max_virtual_ns,
+        inout message,
+    ) {
         return STATUS_INVALID;
     }
     STATUS_VALID

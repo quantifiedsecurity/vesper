@@ -51,7 +51,7 @@ use @vesper/driver-front::host::{
     dh_vsys_libraries,
     host_session_new,
 };
-use @vesper/driver-front::load::{GraphRead, package_display, read_graph};
+use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read_graph_overlays};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
 use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases};
@@ -145,6 +145,8 @@ const SEMANTIC: Str = "semantic";
 const SYNTAX: Str = "syntax";
 const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
 const WORD_BYTES: u64 = 8;
+// What a `// @case` row of a test function starts with.
+const CASE_MARKER: Str = "@case";
 
 fn declined_run() -> Run {
     Run { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
@@ -483,10 +485,7 @@ fn file_step(
     let mut cases_text = String::new();
     let mut case_rows = ChunkSeq::new[u64]();
     let mut case_names = ChunkSeq::new[u8]();
-    if contains(in source, in "@case".as_bytes()) {
-        if packaged {
-            return FileStep::StepDeclined;
-        }
+    if contains(in source, in CASE_MARKER.as_bytes()) {
         match expand_cases(in source, in initial) {
             Expanded::CasesDone(cases) => {
                 cases_text = match String::from_utf8(in cases.text.as_slice()) {
@@ -890,14 +889,34 @@ fn file_step(
 // its test blocks.
 fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follows: bool) -> Run
     eff [Ffi[StdFs], Ffi[RunHost]] {
-    let mut session = host_session_new();
-    if !load_quietly(inout session, in root) {
+    let mut plain = host_session_new();
+    if !load_quietly(inout plain, in root, ChunkSeq::new[SourceOverlay]()) {
         return declined_run();
     }
-    let listing = dh_root_files(in session);
+    let listing = dh_root_files(in plain);
     let shown = package_display(in root);
     let name = manifest_name(in root);
     let wanted = display_in(in root, in o.path.as_slice());
+    // The `@case` wrappers of the files under test join their modules, so
+    // the program the tests run in holds them: the package is loaded again
+    // with the wrapped text of each such file.
+    let (overlays, wrapped) = case_overlays(
+        in plain,
+        in root,
+        in shown.as_slice(),
+        in listing.as_slice(),
+        whole,
+        in wanted.as_slice(),
+    );
+    let session = if overlays.is_empty() {
+        plain
+    } else {
+        let mut reloaded = host_session_new();
+        if !load_quietly(inout reloaded, in root, sink overlays) {
+            return declined_run();
+        }
+        reloaded
+    };
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
     let mut discovered: u64 = 0;
     let mut matched = false;
@@ -925,10 +944,14 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
             Source::SourceNotUtf8 => return declined_run(),
         };
         // The loader expanded the file's local sugar; the file parses on
-        // its own only in that form.
-        let text = match dh_file_text(in session, in full) {
-            Option::Some(expanded) => expanded,
-            Option::None => disk,
+        // its own only in that form. A file with `@case` rows is read from
+        // the load that came before its wrappers.
+        let text = match wrapped_text(in wrapped, in display) {
+            Option::Some(t) => t,
+            Option::None => match dh_file_text(in session, in full) {
+                Option::Some(expanded) => expanded,
+                Option::None => disk,
+            },
         };
         let prefix = entry_prefix(in name.as_slice(), in display);
         match file_step(
@@ -1086,11 +1109,99 @@ fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
     prefix
 }
 
+// A source module of a package that holds `@case` rows: its text before
+// their wrappers.
+struct WrappedFile {
+    display: ChunkSeq[u8],
+    text: String,
+}
+
+fn wrapped_text(in wrapped: ChunkSeq[WrappedFile], in display: Slice[u8]) -> Option[String] {
+    for i in 0..wrapped.len() {
+        if let Option::Some(file) = wrapped.try_get(i) {
+            if same_bytes(in file.display.as_slice(), in display) {
+                return String::from_utf8(in file.text.as_str().as_bytes());
+            }
+        }
+    }
+    Option::None
+}
+
+// The source overlays that give the package modules under test their `@case`
+// wrappers, and those modules' text before the wrappers. A file whose rows
+// the standalone expansion refuses or declines gets no overlay: its test
+// step answers that.
+fn case_overlays(
+    in session: HostSession,
+    in root: Slice[u8],
+    in shown: Slice[u8],
+    in listing: Slice[u8],
+    whole: bool,
+    in wanted: Slice[u8],
+) -> (ChunkSeq[SourceOverlay], ChunkSeq[WrappedFile]) eff [Ffi[StdFs]] {
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    let mut wrapped = ChunkSeq::new[WrappedFile]();
+    let count = listing.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let len = listing.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES;
+        let full = listing[at..(at +% len)];
+        at = at +% len;
+        let offset = match below_root(in shown, in full) {
+            Option::Some(offset) => offset,
+            Option::None => continue,
+        };
+        let display = full[offset..full.len()];
+        if !whole && !same_bytes(in display, in wanted) {
+            continue;
+        }
+        // The loader keeps the text of a file only where it expanded its
+        // local sugar; any other file is as it is on disk.
+        let text = match dh_file_text(in session, in full) {
+            Option::Some(t) => t,
+            Option::None => match read_source(in join(in root, in display, false).as_slice()) {
+                Source::SourceText(t) => t,
+                Source::SourceFailed(_) => continue,
+                Source::SourceNotUtf8 => continue,
+            },
+        };
+        if !contains(in text.as_bytes(), in CASE_MARKER.as_bytes()) {
+            continue;
+        }
+        let ast = parse_tests(in text.as_str());
+        if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in ast) {
+            if !cases.rows.is_empty() {
+                overlays.push(SourceOverlay {
+                    path: join(in root, in display, false),
+                    text: cases.text,
+                });
+                let mut shown_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                shown_name.extend(in display);
+                wrapped.push(WrappedFile { display: shown_name, text });
+            }
+        }
+    }
+    (overlays, wrapped)
+}
+
 // Loads the package at `root` with its test blocks and no diagnostics
 // printed: false when the load does not end clean (a package with errors,
 // a `.vsys` library or a graph this host does not read is left to Rust).
-fn load_quietly(inout session: HostSession, in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    match read_graph(inout session, in root, false, in "".as_bytes(), false, true) {
+fn load_quietly(
+    inout session: HostSession,
+    in root: Slice[u8],
+    sink overlays: ChunkSeq[SourceOverlay],
+) -> bool eff [Ffi[StdFs]] {
+    match read_graph_overlays(
+        inout session,
+        in root,
+        false,
+        in "".as_bytes(),
+        false,
+        true,
+        sink overlays,
+    ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
@@ -1259,7 +1370,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]
         Source::SourceNotUtf8 => return declined_run(),
         Source::SourceText(t) => t,
     };
-    if o.mutate && contains(in text.as_str().as_bytes(), in "@case".as_bytes()) {
+    if o.mutate && contains(in text.as_str().as_bytes(), in CASE_MARKER.as_bytes()) {
         return declined_run();
     }
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();

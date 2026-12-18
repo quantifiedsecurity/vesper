@@ -164,6 +164,114 @@ fn scenario_decode_answers_like_serde_json() {
     assert!(cases >= MIN_DECODE_CASES, "{cases}");
 }
 
+/// Version 2 scenarios with what the decode, the header, the counts,
+/// `model::validate` and `scenario::validate` said of each against the world
+/// of `DECODE_PROGRAM` (`null`: the bindings and the tasks pass up to the
+/// first host value this port cannot answer for yet). Recorded from
+/// serde_json 1.0 and the code of `scenario::validate`, `model::validate`
+/// and `task_plan` over the Rust `Scenario` and `ModelSpec` types for random
+/// mutations of a base scenario (a Warp section excluded: the port declines
+/// it): wrong types and unknown fields at every level, the bounds, unknown
+/// and repeated names, endpoints, links, partitions, failures, crash and
+/// restart orders and the instance budget.
+const MODEL_CASES: &str = include_str!("../../../tests/fixtures/sim/model.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 208).
+const MIN_MODEL_CASES: usize = 200;
+
+#[test]
+fn model_answers_like_the_rust_session() {
+    let f = Fixture::new();
+    f.write("ok.ves", DECODE_PROGRAM);
+    let mut cases = 0;
+    for line in MODEL_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "ok.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_MODEL_CASES, "{cases}");
+}
+
+/// The program `MODEL_WORLD_CASES` run against: `VALIDATE_PROGRAM` and a
+/// `Store` effect whose operations carry other payload types than the
+/// `Disk` and `Net` ones.
+const MODEL_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/model.ves");
+
+/// Version 2 scenarios with what `scenario::validate` said of each against
+/// the world of `model.ves`: model actions (unknown targets, payload types,
+/// the process that owns a log or an endpoint), tasks of unknown and absent
+/// processes and the processes' restart tasks, as the Rust code answers for
+/// random bindings, tasks and models (`null`: valid up to the first host
+/// value this port cannot answer for yet).
+const MODEL_WORLD_CASES: &str = include_str!("../../../tests/fixtures/sim/model_validate.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 123).
+const MIN_MODEL_WORLD_CASES: usize = 100;
+
+#[test]
+fn model_scenarios_validate_like_the_rust_session() {
+    let f = Fixture::new();
+    f.write("model.ves", MODEL_PROGRAM);
+    let mut cases = 0;
+    for line in MODEL_WORLD_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "model.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_MODEL_WORLD_CASES, "{cases}");
+}
+
+/// What the command prints for a scenario with a Warp section.
+const WARP_NOT_PORTED: &str =
+    "vesper-sim: a scenario with a warp section is not ported to Vesper yet (#8268)\n";
+
+#[test]
+fn a_warp_section_is_declined() {
+    let f = Fixture::new();
+    f.write("model.ves", MODEL_PROGRAM);
+    // A valid model scenario given a Warp section, and the same with a
+    // syntax error after it: the port names no error it cannot be sure of.
+    let line = MODEL_WORLD_CASES
+        .lines()
+        .find(|l| l.ends_with("\"expected\":null}"))
+        .unwrap();
+    let case: serde_json::Value = serde_json::from_str(line).unwrap();
+    let mut scenario: serde_json::Value =
+        serde_json::from_str(case["input"].as_str().unwrap()).unwrap();
+    scenario["model"]["warp"] = serde_json::json!({ "nics": [] });
+    let text = scenario.to_string();
+    f.write("scenario.json", &text);
+    assert_eq!(
+        failed(&f.sim(&["record", "model.ves", "scenario.json"])),
+        WARP_NOT_PORTED
+    );
+    f.write("scenario.json", &format!("{text} {{"));
+    assert_eq!(
+        failed(&f.sim(&["record", "model.ves", "scenario.json"])),
+        WARP_NOT_PORTED
+    );
+}
+
 /// The program `scenario::validate` checks `VALIDATE_CASES` against.
 const VALIDATE_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/validate.ves");
 

@@ -1,0 +1,801 @@
+// The `model` section of a version 2 scenario: its typed decode (the
+// `deny_unknown_fields` structs of crates/vesper-sim-session/src/model/mod.rs
+// as an @vesper/serde-typed schema) and `model::validate`, the checks that
+// need no checked program: bounds, names, endpoints, logs, networks, faults
+// and failures. The checks walk the tape `parse_typed` left, in the order of
+// the Rust function, so the first problem it names is the one Rust names.
+//
+// The Warp section is read as any JSON value: `warp::validate` is a later
+// slice of #8268 and the caller declines a scenario that has one.
+use @vesper/serde-typed::{
+    FLAG_DEFAULT,
+    FLAG_OPTION,
+    KEY_EQUAL,
+    KEY_GREATER,
+    Parsed,
+    Schema,
+    TY_ANY,
+    TY_STRING,
+    TY_U32,
+    TY_U64,
+    key_order,
+    schema_enum,
+    schema_field,
+    schema_struct,
+    schema_variant,
+    schema_variant_struct,
+    tape_end,
+    ty_enum,
+    ty_map,
+    ty_seq,
+    ty_struct,
+    ty_vec,
+    word,
+};
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/tool-kit::push_decimal;
+
+// The hard bounds of src/model/mod.rs.
+const MAX_EVENTS: u64 = 1000000;
+const MAX_EPOCHS: u64 = 64;
+const MAX_INSTANCES: u64 = 256;
+const MAX_PROCESSES: u64 = 16;
+const MAX_LOGS: u64 = 16;
+const MAX_NETWORKS: u64 = 8;
+const MAX_FAULTS: u64 = 256;
+const MAX_FAILURES: u64 = 256;
+const MAX_LOG_BYTES: u64 = 1048576;
+const MAX_LOG_RECORDS: u64 = 65536;
+const MAX_QUEUE: u64 = 4096;
+const MAX_MESSAGE_BYTES: u64 = 65536;
+const I32_MAX: u64 = 2147483647;
+const ASCII_AT: u8 = 64;
+
+// The tape of a `ModelSpec`: `limits` (three words), then the sections in
+// declaration order, each a count and its elements.
+const LIMITS_WORDS: u64 = 3;
+const LIMIT_EVENTS: u64 = 0;
+const LIMIT_EPOCHS: u64 = 1;
+const LIMIT_INSTANCES: u64 = 2;
+// A string on the tape: its two pool offsets.
+const TEXT_FROM: u64 = 0;
+const TEXT_TO: u64 = 1;
+const TEXT_WORDS: u64 = 2;
+// A `ProcessSpec`: `name`, then `endpoints` (a count and, per entry, the
+// network's pool range and the address), then `restart`.
+const PROCESS_ENDPOINTS: u64 = 2;
+const ENDPOINT_ADDRESS: u64 = 2;
+const ENDPOINT_WORDS: u64 = 3;
+// A `LogSpec`: `name`, `process`, `flush_delay_ns` and the three limits.
+const LOG_NAME: u64 = 0;
+const LOG_PROCESS: u64 = 2;
+const LOG_MAX_RECORDS: u64 = 5;
+const LOG_MAX_BYTES: u64 = 6;
+const LOG_MAX_RECORD_BYTES: u64 = 7;
+const LOG_WORDS: u64 = 8;
+// A `NetworkSpec`: `name`, `delay_ns`, the `links`, then five numbers.
+const NETWORK_NAME: u64 = 0;
+const NETWORK_LINKS: u64 = 3;
+const NETWORK_MAX_IN_FLIGHT: u64 = 0;
+const NETWORK_MAX_INBOX: u64 = 1;
+const NETWORK_MAX_MESSAGE_BYTES: u64 = 2;
+const NETWORK_TIMEOUT_CODE: u64 = 3;
+const NETWORK_UNREACHABLE_CODE: u64 = 4;
+// A `LinkSpec`: `from`, `to`, `delay_ns`.
+const LINK_FROM: u64 = 0;
+const LINK_TO: u64 = 1;
+const LINK_WORDS: u64 = 3;
+// A `TimedFault`: `at_ns`, the variant of the `Fault` and its fields.
+const FAULT_AT: u64 = 0;
+const FAULT_VARIANT: u64 = 1;
+const FAULT_PAYLOAD: u64 = 2;
+const FAULT_CRASH: u64 = 0;
+const FAULT_RESTART: u64 = 1;
+const FAULT_PARTITION: u64 = 2;
+const FAULT_HEAL: u64 = 3;
+// A crash's `in_flight` entry: the log's pool range, then the `CrashChoice`.
+const IN_FLIGHT_WORDS: u64 = 4;
+// A partition or heal: the network's pool range, then `a` and `b`.
+const PARTITION_A: u64 = 2;
+const PARTITION_B: u64 = 3;
+// A `FailureSpec`: `target`, the operation's variant, `occurrence`, `code`.
+const FAILURE_TARGET: u64 = 0;
+const FAILURE_OPERATION: u64 = 2;
+const FAILURE_OCCURRENCE: u64 = 3;
+const FAILURE_CODE: u64 = 4;
+const FAILURE_WORDS: u64 = 5;
+const OP_APPEND: u64 = 0;
+const OP_FLUSH: u64 = 1;
+const OP_SEND: u64 = 2;
+// The words of one entry of a process timeline: the time and 1 for a crash
+// or 0 for a restart.
+const EVENT_WORDS: u64 = 2;
+const EVENT_AT: u64 = 0;
+const EVENT_CRASH: u64 = 1;
+// The tape of a `TaskSpec` after `name` and `entry`: `arguments`.
+const TASK_ARGUMENTS: u64 = 4;
+// A `TaskSpec`'s `process` is its last field: an option flag, then the pool
+// range when it is present.
+// The count word that opens a vector, a map and a sequence on the tape.
+const COUNT_WORDS: u64 = 1;
+// An address on the list `address_known` reads: the network text, the address.
+const ADDRESS_WORDS: u64 = 2;
+const ADDRESS_NETWORK: u64 = 0;
+const ADDRESS_VALUE: u64 = 1;
+// A timeline entry: the process, the time and the crash flag.
+const TIMELINE_WORDS: u64 = 3;
+const TIMELINE_PROCESS: u64 = 0;
+const TIMELINE_AT: u64 = 1;
+const TIMELINE_CRASH: u64 = 2;
+// The crash flag of an event: a crash is 1 and a restart 0.
+const CRASH_FLAG: u64 = 1;
+const RESTART_FLAG: u64 = 0;
+
+// The struct ids of the sections, for walking a tape.
+pub struct Ids {
+    pub spec: u64,
+    pub process: u64,
+    pub log: u64,
+    pub network: u64,
+    pub fault: u64,
+    pub failure: u64,
+    pub task: u64,
+    pub entry: u64,
+    pub cancel: u64,
+}
+
+// Where the sections of the `ModelSpec` at `spec` start on the tape.
+struct Layout {
+    processes: u64,
+    logs: u64,
+    networks: u64,
+    faults: u64,
+    failures: u64,
+    warp: u64,
+}
+
+// The `ModelSpec` struct and what it holds; `task` is the `TaskSpec` of the
+// restart lists, `entry` and `cancel` the structs it holds.
+pub fn model_schema(inout s: Schema, task: u64, entry: u64, cancel: u64) -> Ids {
+    let wal = schema_struct(inout s, in "WalLimits");
+    schema_field(inout s, in "max_records", TY_U64, 0);
+    schema_field(inout s, in "max_bytes", TY_U64, 0);
+    schema_field(inout s, in "max_record_bytes", TY_U64, 0);
+    let limits = schema_struct(inout s, in "ModelLimits");
+    schema_field(inout s, in "max_events", TY_U64, 0);
+    schema_field(inout s, in "max_epochs", TY_U32, 0);
+    schema_field(inout s, in "max_instances", TY_U64, 0);
+    let process = schema_struct(inout s, in "ProcessSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "endpoints", ty_map(TY_U64), FLAG_DEFAULT);
+    schema_field(inout s, in "restart", ty_vec(task), FLAG_DEFAULT);
+    let log = schema_struct(inout s, in "LogSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "process", TY_STRING, 0);
+    schema_field(inout s, in "flush_delay_ns", TY_U64, 0);
+    schema_field(inout s, in "limits", ty_struct(wal), 0);
+    let link = schema_struct(inout s, in "LinkSpec");
+    schema_field(inout s, in "from", TY_U64, 0);
+    schema_field(inout s, in "to", TY_U64, 0);
+    schema_field(inout s, in "delay_ns", TY_U64, 0);
+    let network = schema_struct(inout s, in "NetworkSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "delay_ns", TY_U64, 0);
+    schema_field(inout s, in "links", ty_vec(link), FLAG_DEFAULT);
+    schema_field(inout s, in "max_in_flight", TY_U64, 0);
+    schema_field(inout s, in "max_inbox", TY_U64, 0);
+    schema_field(inout s, in "max_message_bytes", TY_U64, 0);
+    schema_field(inout s, in "timeout_code", TY_U32, 0);
+    schema_field(inout s, in "unreachable_code", TY_U32, 0);
+    let choice = schema_struct(inout s, in "CrashChoice");
+    schema_field(inout s, in "persisted_records", TY_U64, 0);
+    schema_field(inout s, in "torn_bytes", TY_U64, 0);
+    let crash = schema_struct(inout s, in "variant Fault::Crash");
+    schema_field(inout s, in "process", TY_STRING, 0);
+    schema_field(inout s, in "in_flight", ty_map(ty_struct(choice)), FLAG_DEFAULT);
+    let restart = schema_struct(inout s, in "variant Fault::Restart");
+    schema_field(inout s, in "process", TY_STRING, 0);
+    let partition = schema_struct(inout s, in "variant Fault::Partition");
+    schema_field(inout s, in "network", TY_STRING, 0);
+    schema_field(inout s, in "a", TY_U64, 0);
+    schema_field(inout s, in "b", TY_U64, 0);
+    let heal = schema_struct(inout s, in "variant Fault::Heal");
+    schema_field(inout s, in "network", TY_STRING, 0);
+    schema_field(inout s, in "a", TY_U64, 0);
+    schema_field(inout s, in "b", TY_U64, 0);
+    let fault_enum = schema_enum(inout s);
+    schema_variant_struct(inout s, in "crash", crash);
+    schema_variant_struct(inout s, in "restart", restart);
+    schema_variant_struct(inout s, in "partition", partition);
+    schema_variant_struct(inout s, in "heal", heal);
+    let timed = schema_struct(inout s, in "TimedFault");
+    schema_field(inout s, in "at_ns", TY_U64, 0);
+    schema_field(inout s, in "fault", ty_enum(fault_enum), 0);
+    let operation = schema_enum(inout s);
+    schema_variant(inout s, in "append");
+    schema_variant(inout s, in "flush");
+    schema_variant(inout s, in "send");
+    let failure = schema_struct(inout s, in "FailureSpec");
+    schema_field(inout s, in "target", TY_STRING, 0);
+    schema_field(inout s, in "operation", ty_enum(operation), 0);
+    schema_field(inout s, in "occurrence", TY_U64, 0);
+    schema_field(inout s, in "code", TY_U32, 0);
+    let spec = schema_struct(inout s, in "ModelSpec");
+    schema_field(inout s, in "limits", ty_struct(limits), 0);
+    schema_field(inout s, in "processes", ty_vec(process), FLAG_DEFAULT);
+    schema_field(inout s, in "logs", ty_vec(log), FLAG_DEFAULT);
+    schema_field(inout s, in "networks", ty_vec(network), FLAG_DEFAULT);
+    schema_field(inout s, in "faults", ty_vec(timed), FLAG_DEFAULT);
+    schema_field(inout s, in "failures", ty_vec(failure), FLAG_DEFAULT);
+    schema_field(inout s, in "warp", TY_ANY, FLAG_OPTION | FLAG_DEFAULT);
+    Ids { spec, process, log, network, fault: timed, failure, task, entry, cancel }
+}
+
+fn layout(in p: Parsed, in s: Schema, in ids: Ids, spec: u64) -> Layout {
+    let processes = spec +% LIMITS_WORDS;
+    let logs = tape_end(in p.words, in s, ty_vec(ids.process), 0, processes);
+    let networks = tape_end(in p.words, in s, ty_vec(ids.log), 0, logs);
+    let faults = tape_end(in p.words, in s, ty_vec(ids.network), 0, networks);
+    let failures = tape_end(in p.words, in s, ty_vec(ids.fault), 0, faults);
+    let warp = tape_end(in p.words, in s, ty_vec(ids.failure), 0, failures);
+    Layout { processes, logs, networks, faults, failures, warp }
+}
+
+// Whether the section after `failures` holds a Warp section.
+pub fn has_warp(in p: Parsed, in s: Schema, in ids: Ids, spec: u64) -> bool {
+    let lay = layout(in p, in s, in ids, spec);
+    word(in p.words, lay.warp) != 0
+}
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+// `pool[from..to]` appended to `message`.
+fn extend_pool(inout message: ChunkSeq[u8], in pool: Slice[u8], from: u64, to: u64) {
+    message.extend(in pool[from..to]);
+}
+
+// The pool text of the range at words `at` and `at + 1`, as `{}` shows it.
+fn put_plain(inout message: ChunkSeq[u8], in p: Parsed, at: u64) {
+    let from = word(in p.words, at +% TEXT_FROM);
+    let to = word(in p.words, at +% TEXT_TO);
+    extend_pool(inout message, in p.pool.as_slice(), from, to);
+}
+
+// The pool text of the range at words `at`, as `{:?}` shows it.
+fn put_quoted(inout message: ChunkSeq[u8], in p: Parsed, at: u64) {
+    let from = word(in p.words, at +% TEXT_FROM);
+    let to = word(in p.words, at +% TEXT_TO);
+    put_debug_str(inout message, in p.pool.as_slice(), from, to);
+}
+
+// How the strings at words `a` and `b` order.
+fn text_order(in p: Parsed, a: u64, b: u64) -> u64 {
+    key_order(
+        in p.pool.as_slice(),
+        word(in p.words, a +% TEXT_FROM),
+        word(in p.words, a +% TEXT_TO),
+        word(in p.words, b +% TEXT_FROM),
+        word(in p.words, b +% TEXT_TO),
+    )
+}
+
+fn same_text(in p: Parsed, a: u64, b: u64) -> bool {
+    text_order(in p, a, b) == KEY_EQUAL
+}
+
+// `sim_valid_task_name`: non-empty and free of `@`.
+fn task_name_ok(in p: Parsed, at: u64) -> bool {
+    let from = word(in p.words, at +% TEXT_FROM);
+    let to = word(in p.words, at +% TEXT_TO);
+    if to == from {
+        return false;
+    }
+    for i in from..to {
+        if p.pool.try_get(i).unwrap_or(0) == ASCII_AT {
+            return false;
+        }
+    }
+    true
+}
+
+// The tape index of each element of the vector at `at`.
+fn starts(in p: Parsed, in s: Schema, element: u64, at: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let count = word(in p.words, at);
+    let mut cursor = at +% COUNT_WORDS;
+    for i in 0..count {
+        r#out.push(cursor);
+        cursor = tape_end(in p.words, in s, ty_struct(element), 0, cursor);
+    }
+    r#out
+}
+
+// Where the `process` option of the task at `at` starts.
+fn task_process(in p: Parsed, in s: Schema, in ids: Ids, at: u64) -> u64 {
+    let after_arguments = tape_end(in p.words, in s, ty_seq(TY_ANY), 0, at +% TASK_ARGUMENTS);
+    let after_script = tape_end(in p.words, in s, ty_vec(ids.entry), 0, after_arguments);
+    tape_end(in p.words, in s, ty_struct(ids.cancel), FLAG_OPTION, after_script)
+}
+
+// The restart tasks and their script entries of every process: the numbers
+// `validate` counts against its bounds.
+pub fn restart_totals(
+    in p: Parsed,
+    in s: Schema,
+    in ids: Ids,
+    spec: u64,
+    inout tasks: u64,
+    inout entries: u64,
+) {
+    let lay = layout(in p, in s, in ids, spec);
+    let procs = starts(in p, in s, ids.process, lay.processes);
+    for i in 0..procs.len() {
+        let at = procs.try_get(i).unwrap_or(0);
+        let restart = tape_end(in p.words, in s, ty_map(TY_U64), 0, at +% PROCESS_ENDPOINTS);
+        let count = word(in p.words, restart);
+        let mut cursor = restart +% COUNT_WORDS;
+        for t in 0..count {
+            tasks = tasks +% 1;
+            let script = tape_end(in p.words, in s, ty_seq(TY_ANY), 0, cursor +% TASK_ARGUMENTS);
+            entries = entries +% word(in p.words, script);
+            cursor = tape_end(in p.words, in s, ty_struct(ids.task), 0, cursor);
+        }
+    }
+}
+
+// The index in `names` (tape indices of strings) of the one equal to the
+// string at `at`, or the count.
+fn find_text(in p: Parsed, in names: Slice[u64], at: u64) -> u64 {
+    for i in 0..names.len() {
+        if same_text(in p, names.try_get(i).unwrap_or(0), at) {
+            return i;
+        }
+    }
+    names.len()
+}
+
+// Whether the network named at `network` has the address `address`: the
+// addresses are (network text, address) pairs.
+fn address_known(in p: Parsed, in addresses: Slice[u64], network: u64, address: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < addresses.len() {
+        if addresses.try_get(i +% ADDRESS_VALUE).unwrap_or(0) == address
+            && same_text(in p, addresses.try_get(i +% ADDRESS_NETWORK).unwrap_or(0), network)
+        {
+            return true;
+        }
+        i = i +% ADDRESS_WORDS;
+    }
+    false
+}
+
+// `sim_validate_process_timeline`: the events (time, crash flag) sorted by
+// time and then crash flag alternate crash, restart, from a crash, at
+// distinct times.
+fn timeline_ok(in events: Slice[u64]) -> bool {
+    let n = events.len() / EVENT_WORDS;
+    let mut times: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut crashes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        times.push(events.try_get((i *% EVENT_WORDS) +% EVENT_AT).unwrap_or(0));
+        crashes.push(events.try_get((i *% EVENT_WORDS) +% EVENT_CRASH).unwrap_or(0));
+    }
+    // Insertion sort by (time, crash).
+    for k in 1..n {
+        let kt = times.try_get(k).unwrap_or(0);
+        let kc = crashes.try_get(k).unwrap_or(0);
+        let mut j = k;
+        while j > 0 {
+            let pt = times.try_get(j -% 1).unwrap_or(0);
+            let pc = crashes.try_get(j -% 1).unwrap_or(0);
+            if pt < kt || (pt == kt && pc <= kc) {
+                break;
+            }
+            times.try_set(j, pt);
+            crashes.try_set(j, pc);
+            j = j -% 1;
+        }
+        times.try_set(j, kt);
+        crashes.try_set(j, kc);
+    }
+    let mut expect_crash = CRASH_FLAG;
+    let mut last: u64 = 0;
+    for m in 0..n {
+        let at = times.try_get(m).unwrap_or(0);
+        let crash = crashes.try_get(m).unwrap_or(0);
+        if (m > 0 && last == at) || crash != expect_crash {
+            return false;
+        }
+        expect_crash = if expect_crash == CRASH_FLAG {
+            RESTART_FLAG
+        } else {
+            CRASH_FLAG
+        };
+        last = at;
+    }
+    true
+}
+
+fn put_number(inout message: ChunkSeq[u8], value: u64) {
+    push_decimal(inout message, value);
+}
+
+// `model::validate` of src/model/mod.rs for the `ModelSpec` at tape index
+// `spec`, short of the Warp section: whether it is valid, with the error in
+// `message`. `initial_tasks` is the scenario's task count.
+pub fn validate_model(
+    in p: Parsed,
+    in s: Schema,
+    in ids: Ids,
+    spec: u64,
+    initial_tasks: u64,
+    max_virtual_ns: u64,
+    inout message: ChunkSeq[u8],
+) -> bool {
+    let lay = layout(in p, in s, in ids, spec);
+    let max_events = word(in p.words, spec +% LIMIT_EVENTS);
+    let max_epochs = word(in p.words, spec +% LIMIT_EPOCHS);
+    let max_instances = word(in p.words, spec +% LIMIT_INSTANCES);
+    if max_events == 0 || max_events > MAX_EVENTS {
+        put_text(inout message, in "model max_events must be in 1..=");
+        put_number(inout message, MAX_EVENTS);
+        return false;
+    }
+    if max_epochs > MAX_EPOCHS {
+        put_text(inout message, in "model max_epochs must be at most ");
+        put_number(inout message, MAX_EPOCHS);
+        return false;
+    }
+    if max_instances == 0 || max_instances > MAX_INSTANCES {
+        put_text(inout message, in "model max_instances must be in 1..=");
+        put_number(inout message, MAX_INSTANCES);
+        return false;
+    }
+    if word(in p.words, lay.processes) > MAX_PROCESSES
+        || word(in p.words, lay.logs) > MAX_LOGS
+        || word(in p.words, lay.networks) > MAX_NETWORKS
+        || word(in p.words, lay.faults) > MAX_FAULTS
+        || word(in p.words, lay.failures) > MAX_FAILURES
+    {
+        put_text(
+            inout message,
+            in "model exceeds its process/log/network/fault/failure count bounds",
+        );
+        return false;
+    }
+    let procs = starts(in p, in s, ids.process, lay.processes);
+    let logs = starts(in p, in s, ids.log, lay.logs);
+    let nets = starts(in p, in s, ids.network, lay.networks);
+    // The text of each name sits at the start of its element.
+    for i in 0..nets.len() {
+        for j in 0..i {
+            if same_text(in p, nets.try_get(i).unwrap_or(0), nets.try_get(j).unwrap_or(0)) {
+                put_text(inout message, in "network names must be unique");
+                return false;
+            }
+        }
+    }
+    let mut addresses: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut restart_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..procs.len() {
+        let at = procs.try_get(i).unwrap_or(0);
+        let mut duplicate = false;
+        for j in 0..i {
+            if same_text(in p, procs.try_get(j).unwrap_or(0), at) {
+                duplicate = true;
+            }
+        }
+        if !task_name_ok(in p, at) || duplicate {
+            put_text(inout message, in "process names must be unique, non-empty and free of '@': ");
+            put_quoted(inout message, in p, at);
+            return false;
+        }
+        let endpoints = at +% PROCESS_ENDPOINTS;
+        let count = word(in p.words, endpoints);
+        for e in 0..count {
+            let entry = endpoints +% COUNT_WORDS +% (e *% ENDPOINT_WORDS);
+            let address = word(in p.words, entry +% ENDPOINT_ADDRESS);
+            if find_text(in p, in nets.as_slice(), entry) == nets.len() {
+                put_text(inout message, in "process ");
+                put_plain(inout message, in p, at);
+                put_text(inout message, in " names unknown network ");
+                put_plain(inout message, in p, entry);
+                return false;
+            }
+            if address_known(in p, in addresses.as_slice(), entry, address) {
+                put_text(inout message, in "endpoint ");
+                put_number(inout message, address);
+                put_text(inout message, in " is reused on ");
+                put_plain(inout message, in p, entry);
+                return false;
+            }
+            addresses.push(entry);
+            addresses.push(address);
+        }
+        let restart = tape_end(in p.words, in s, ty_map(TY_U64), 0, endpoints);
+        let tasks = word(in p.words, restart);
+        restart_lens.push(tasks);
+        let mut cursor = restart +% COUNT_WORDS;
+        for t in 0..tasks {
+            let option = task_process(in p, in s, in ids, cursor);
+            if word(in p.words, option) != 0 && !same_text(in p, option +% COUNT_WORDS, at) {
+                put_text(inout message, in "restart task ");
+                put_plain(inout message, in p, cursor);
+                put_text(inout message, in " names another process");
+                return false;
+            }
+            cursor = tape_end(in p.words, in s, ty_struct(ids.task), 0, cursor);
+        }
+    }
+    let mut log_process: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..logs.len() {
+        let at = logs.try_get(i).unwrap_or(0);
+        let mut duplicate = false;
+        for j in 0..i {
+            if same_text(in p, logs.try_get(j).unwrap_or(0), at) {
+                duplicate = true;
+            }
+        }
+        if word(in p.words, at +% TEXT_FROM) == word(in p.words, at +% TEXT_TO) || duplicate {
+            put_text(inout message, in "log names must be unique: ");
+            put_quoted(inout message, in p, at);
+            return false;
+        }
+        let owner = find_text(in p, in procs.as_slice(), at +% LOG_PROCESS);
+        if owner == procs.len() {
+            put_text(inout message, in "log ");
+            put_plain(inout message, in p, at);
+            put_text(inout message, in " names unknown process ");
+            put_plain(inout message, in p, at +% LOG_PROCESS);
+            return false;
+        }
+        log_process.push(owner);
+        let records = word(in p.words, at +% LOG_MAX_RECORDS);
+        let bytes = word(in p.words, at +% LOG_MAX_BYTES);
+        let record_bytes = word(in p.words, at +% LOG_MAX_RECORD_BYTES);
+        let ok = records > 0
+            && records <= MAX_LOG_RECORDS
+            && bytes > 0
+            && bytes <= MAX_LOG_BYTES
+            && record_bytes > 0
+            && record_bytes <= bytes;
+        if !ok {
+            put_text(inout message, in "log ");
+            put_plain(inout message, in p, at);
+            put_text(inout message, in " limits must be positive, records <= ");
+            put_number(inout message, MAX_LOG_RECORDS);
+            put_text(inout message, in ", bytes <= ");
+            put_number(inout message, MAX_LOG_BYTES);
+            put_text(inout message, in ", record bytes <= bytes");
+            return false;
+        }
+    }
+    for i in 0..nets.len() {
+        let at = nets.try_get(i).unwrap_or(0);
+        let links = at +% NETWORK_LINKS;
+        let link_count = word(in p.words, links);
+        let numbers = links +% COUNT_WORDS +% (link_count *% LINK_WORDS);
+        let in_flight = word(in p.words, numbers +% NETWORK_MAX_IN_FLIGHT);
+        let inbox = word(in p.words, numbers +% NETWORK_MAX_INBOX);
+        let message_bytes = word(in p.words, numbers +% NETWORK_MAX_MESSAGE_BYTES);
+        let timeout = word(in p.words, numbers +% NETWORK_TIMEOUT_CODE);
+        let unreachable = word(in p.words, numbers +% NETWORK_UNREACHABLE_CODE);
+        if in_flight == 0
+            || in_flight > MAX_QUEUE
+            || inbox == 0
+            || inbox > MAX_QUEUE
+            || message_bytes == 0
+            || message_bytes > MAX_MESSAGE_BYTES
+        {
+            put_text(inout message, in "network ");
+            put_plain(inout message, in p, at +% NETWORK_NAME);
+            put_text(inout message, in " bounds must be positive, queues <= ");
+            put_number(inout message, MAX_QUEUE);
+            put_text(inout message, in ", messages <= ");
+            put_number(inout message, MAX_MESSAGE_BYTES);
+            put_text(inout message, in " bytes");
+            return false;
+        }
+        if timeout > I32_MAX || unreachable > I32_MAX {
+            put_text(inout message, in "network ");
+            put_plain(inout message, in p, at +% NETWORK_NAME);
+            put_text(inout message, in " error codes exceed i32");
+            return false;
+        }
+        for l in 0..link_count {
+            let link = links +% COUNT_WORDS +% (l *% LINK_WORDS);
+            let from = word(in p.words, link +% LINK_FROM);
+            let to = word(in p.words, link +% LINK_TO);
+            if !address_known(in p, in addresses.as_slice(), at +% NETWORK_NAME, from)
+                || !address_known(in p, in addresses.as_slice(), at +% NETWORK_NAME, to)
+            {
+                put_text(inout message, in "network ");
+                put_plain(inout message, in p, at +% NETWORK_NAME);
+                put_text(inout message, in " link ");
+                put_number(inout message, from);
+                put_text(inout message, in "->");
+                put_number(inout message, to);
+                put_text(inout message, in " names an unknown endpoint");
+                return false;
+            }
+        }
+    }
+    // Faults: known targets, bounded times, per-process crash and restart
+    // order. The timeline holds (process, time, crash) triples.
+    let faults = starts(in p, in s, ids.fault, lay.faults);
+    let mut timeline: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut crashes: u64 = 0;
+    for i in 0..faults.len() {
+        let at = faults.try_get(i).unwrap_or(0);
+        let time = word(in p.words, at +% FAULT_AT);
+        if time > max_virtual_ns {
+            put_text(inout message, in "fault at ");
+            put_number(inout message, time);
+            put_text(inout message, in " ns exceeds max_virtual_ns");
+            return false;
+        }
+        let variant = word(in p.words, at +% FAULT_VARIANT);
+        let payload = at +% FAULT_PAYLOAD;
+        if variant == FAULT_CRASH || variant == FAULT_RESTART {
+            let owner = find_text(in p, in procs.as_slice(), payload);
+            if owner == procs.len() {
+                if variant == FAULT_CRASH {
+                    put_text(inout message, in "crash names unknown process ");
+                } else {
+                    put_text(inout message, in "restart names unknown process ");
+                }
+                put_plain(inout message, in p, payload);
+                return false;
+            }
+            if variant == FAULT_CRASH {
+                let in_flight = payload +% TEXT_WORDS;
+                let chosen = word(in p.words, in_flight);
+                for c in 0..chosen {
+                    let entry = in_flight +% COUNT_WORDS +% (c *% IN_FLIGHT_WORDS);
+                    let mut owned = false;
+                    for l in 0..logs.len() {
+                        if same_text(in p, logs.try_get(l).unwrap_or(0), entry)
+                            && log_process.try_get(l).unwrap_or(0) == owner
+                        {
+                            owned = true;
+                        }
+                    }
+                    if !owned {
+                        put_text(inout message, in "crash choice names log ");
+                        put_plain(inout message, in p, entry);
+                        put_text(inout message, in ", which ");
+                        put_plain(inout message, in p, payload);
+                        put_text(inout message, in " does not own");
+                        return false;
+                    }
+                }
+                crashes = crashes +% 1;
+            }
+            timeline.push(owner);
+            timeline.push(time);
+            if variant == FAULT_CRASH {
+                timeline.push(CRASH_FLAG);
+            } else {
+                timeline.push(RESTART_FLAG);
+            }
+        } else {
+            let a = word(in p.words, payload +% PARTITION_A);
+            let b = word(in p.words, payload +% PARTITION_B);
+            if !address_known(in p, in addresses.as_slice(), payload, a)
+                || !address_known(in p, in addresses.as_slice(), payload, b)
+                || a == b
+            {
+                put_text(inout message, in "partition ");
+                put_number(inout message, a);
+                put_text(inout message, in "<->");
+                put_number(inout message, b);
+                put_text(inout message, in " names an unknown network or endpoint");
+                return false;
+            }
+        }
+    }
+    if crashes > max_epochs {
+        put_number(inout message, crashes);
+        put_text(inout message, in " crashes exceed model max_epochs ");
+        put_number(inout message, max_epochs);
+        return false;
+    }
+    // The processes in name order, as the Rust `BTreeMap` visits them.
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..procs.len() {
+        order.push(i);
+        let mut k = i;
+        while k > 0 {
+            let before = order.try_get(k -% 1).unwrap_or(0);
+            let here = order.try_get(k).unwrap_or(0);
+            let ordering = text_order(
+                in p,
+                procs.try_get(before).unwrap_or(0),
+                procs.try_get(here).unwrap_or(0),
+            );
+            if ordering != KEY_GREATER {
+                break;
+            }
+            order.try_set(k, before);
+            order.try_set(k -% 1, here);
+            k = k -% 1;
+        }
+    }
+    let mut instances = initial_tasks;
+    for o in 0..order.len() {
+        let owner = order.try_get(o).unwrap_or(0);
+        let mut events: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut restarts: u64 = 0;
+        let mut t: u64 = 0;
+        while t < timeline.len() {
+            if timeline.try_get(t +% TIMELINE_PROCESS).unwrap_or(0) == owner {
+                events.push(timeline.try_get(t +% TIMELINE_AT).unwrap_or(0));
+                let crash = timeline.try_get(t +% TIMELINE_CRASH).unwrap_or(0);
+                events.push(crash);
+                if crash == RESTART_FLAG {
+                    restarts = restarts +% 1;
+                }
+            }
+            t = t +% TIMELINE_WORDS;
+        }
+        if events.is_empty() {
+            continue;
+        }
+        if !timeline_ok(in events.as_slice()) {
+            put_text(inout message, in "process ");
+            put_plain(inout message, in p, procs.try_get(owner).unwrap_or(0));
+            put_text(inout message, in " faults must alternate crash, restart at distinct times");
+            return false;
+        }
+        instances = instances +% (restarts *% restart_lens.try_get(owner).unwrap_or(0));
+    }
+    if instances > max_instances {
+        put_number(inout message, instances);
+        put_text(inout message, in " task instances exceed model max_instances ");
+        put_number(inout message, max_instances);
+        return false;
+    }
+    let failures = starts(in p, in s, ids.failure, lay.failures);
+    for i in 0..failures.len() {
+        let at = failures.try_get(i).unwrap_or(0);
+        let operation = word(in p.words, at +% FAILURE_OPERATION);
+        let occurrence = word(in p.words, at +% FAILURE_OCCURRENCE);
+        let code = word(in p.words, at +% FAILURE_CODE);
+        let known = if operation == OP_SEND {
+            find_text(in p, in nets.as_slice(), at +% FAILURE_TARGET) != nets.len()
+        } else {
+            find_text(in p, in logs.as_slice(), at +% FAILURE_TARGET) != logs.len()
+        };
+        if !known {
+            put_text(inout message, in "failure names unknown ");
+            if operation == OP_APPEND {
+                put_text(inout message, in "Append");
+            } else if operation == OP_FLUSH {
+                put_text(inout message, in "Flush");
+            } else {
+                put_text(inout message, in "Send");
+            }
+            put_text(inout message, in " target ");
+            put_plain(inout message, in p, at +% FAILURE_TARGET);
+            return false;
+        }
+        if occurrence == 0 || code > I32_MAX {
+            put_text(inout message, in "failure occurrences start at 1 and codes fit i32");
+            return false;
+        }
+        for j in 0..i {
+            let other = failures.try_get(j).unwrap_or(0);
+            if same_text(in p, other +% FAILURE_TARGET, at +% FAILURE_TARGET)
+                && word(in p.words, other +% FAILURE_OPERATION) == operation
+                && word(in p.words, other +% FAILURE_OCCURRENCE) == occurrence
+            {
+                put_text(inout message, in "duplicate failure for ");
+                put_plain(inout message, in p, at +% FAILURE_TARGET);
+                return false;
+            }
+        }
+    }
+    true
+}

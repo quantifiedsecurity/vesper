@@ -16,6 +16,7 @@ Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by 
   - `// refused: TEXT` is refused by the build with a diagnostic that holds TEXT.
   - `// gap: #N` marks a known Stage 2 gap. The probe must still not give its expected result,
     and fails once it does (then remove the line).
+  - `// heap: PAGES` builds with a Stage 2 heap of PAGES wasm pages (262144 gives the wide, memory64 layout).
   - `// fuel: N` runs `main` with N units of Wasmtime fuel instead of 200 million.
   - `// deps: @vesper/NAME` makes `packages/vesper-NAME` a dependency, `@vesper-std/NAME` makes
     `packages/vesper-std/NAME` one, and `PACKAGE=PATH` names the directory of a package that is not

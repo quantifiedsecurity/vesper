@@ -98,6 +98,7 @@ const ITEM_IMPL: u8 = 4;
 
 // `ExprNode::kind`.
 const EX_NAME: u8 = 2;
+const EX_BLOCK: u8 = 5;
 const EX_STRUCT: u8 = 4;
 const EX_CALL: u8 = 6;
 const EX_FIELD: u8 = 7;
@@ -141,6 +142,8 @@ const UPPER_A: u8 = 65;
 const UPPER_Z: u8 = 90;
 // How many nested field accesses a receiver path follows.
 const FIELD_PATH_LIMIT: u64 = 8;
+// The bindings of one name `local_head` tries, innermost block first.
+const SHADOW_LIMIT: u64 = 16;
 const WORD_BYTES: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const BYTE_BITS: u32 = 8;
@@ -713,6 +716,8 @@ fn declared_head(
         }
     }
     let mut head = ChunkSeq::new[u8]();
+    // The declared type of the head, whose arguments name a generic field's type.
+    let mut head_ty = none();
     if base.kind != EX_NAME {
         return head;
     }
@@ -730,6 +735,7 @@ fn declared_head(
                 let param = param_at(in a, list_at(in a, params, k));
                 if name_text(in a, param.name) == name {
                     head.extend(name_text(in a, type_name(in a, param.ty)).as_bytes());
+                    head_ty = param.ty;
                     break;
                 }
             }
@@ -743,9 +749,38 @@ fn declared_head(
             break;
         }
         let field = path.try_get(path.len() -% 1 -% j).unwrap_or(none());
-        head = field_head(in a, in head.as_slice(), field);
+        let step = field_step(in a, in head.as_slice(), field);
+        head = ChunkSeq::new[u8]();
+        if step.ty == none() {
+            break;
+        }
+        if step.generic == NONE64 {
+            head.extend(name_text(in a, type_name(in a, step.ty)).as_bytes());
+            // A declared type with arguments names the struct's own parameters.
+            head_ty = if list_len(in a, type_at(in a, step.ty).b) == 0 {
+                step.ty
+            } else {
+                none()
+            };
+            continue;
+        }
+        // The field's type is a parameter of the struct: the head's own argument.
+        if head_ty == none() || list_len(in a, type_at(in a, head_ty).b) <= step.generic {
+            break;
+        }
+        let argument = list_at(in a, type_at(in a, head_ty).b, step.generic);
+        head.extend(name_text(in a, type_name(in a, argument)).as_bytes());
+        head_ty = argument;
     }
     head
+}
+
+// A step of a field path: the declared type of the field (`none()` when the
+// module declares no such struct or field) and, when that type is a parameter
+// of the struct, the parameter's position.
+copy struct FieldStep {
+    ty: u32,
+    generic: u64,
 }
 
 // The head type name of the local `name` the function binds by a `let` before
@@ -754,8 +789,9 @@ fn declared_head(
 // when the initializer names no type.
 fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u64) -> ChunkSeq[u8] {
     let mut head = ChunkSeq::new[u8]();
-    let mut found = NONE32;
-    let mut found_at: u64 = 0;
+    // The bindings of `name` before the use, in the function.
+    let mut candidates = ChunkSeq::new[u32]();
+    let mut starts = ChunkSeq::new[u64]();
     for i in 0..a.stmts.len() {
         let stmt = stmt_at(in a, n32(i));
         if stmt.kind != STMT_LET {
@@ -769,10 +805,29 @@ fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u6
         {
             continue;
         }
-        if found == NONE32 || w(pat.start) >= found_at {
-            found = n32(i);
-            found_at = w(pat.start);
+        candidates.push(n32(i));
+        starts.push(w(pat.start));
+    }
+    // The latest one whose block still holds the use: a binding of a block that
+    // has ended is not the receiver.
+    let mut found = NONE32;
+    for round in 0..SHADOW_LIMIT {
+        let mut best = NONE64;
+        for k in 0..starts.len() {
+            if u64_at(in starts, k) != NONE64
+                && (best == NONE64 || u64_at(in starts, k) >= u64_at(in starts, best))
+            {
+                best = k;
+            }
         }
+        if best == NONE64 {
+            break;
+        }
+        if block_holds(in a, u64_at(in starts, best), before) {
+            found = u32_at(in candidates, best);
+            break;
+        }
+        let _ = starts.try_set(best, NONE64);
     }
     if found == NONE32 {
         return head;
@@ -825,29 +880,51 @@ fn local_head(in a: Ast, in fns: PlanFunctions, name: Str, from: u64, before: u6
     head
 }
 
-// The head type name of field `field` of the struct named `adt` (empty when
-// the module declares no such struct or field).
-fn field_head(in a: Ast, in adt: Slice[u8], field: u32) -> ChunkSeq[u8] {
-    let mut head = ChunkSeq::new[u8]();
+// Whether the innermost block holding the offset `bound` also holds `at`.
+fn block_holds(in a: Ast, bound: u64, at: u64) -> bool {
+    let mut end = NONE64;
+    let mut width = NONE64;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_BLOCK
+            && w(e.start) <= bound
+            && bound < w(e.end)
+            && w(e.end) -% w(e.start) < width
+        {
+            end = w(e.end);
+            width = w(e.end) -% w(e.start);
+        }
+    }
+    end == NONE64 || at < end
+}
+
+// The declared type of field `field` of the struct named `adt`.
+fn field_step(in a: Ast, in adt: Slice[u8], field: u32) -> FieldStep {
+    let missing = FieldStep { ty: none(), generic: NONE64 };
     for i in 0..a.adts.len() {
         let node = adt_at(in a, n32(i));
         if node.is_enum || !name_text(in a, node.name).as_bytes().eq(in adt) {
             continue;
         }
         if list_len(in a, node.variants) != 1 {
-            return head;
+            return missing;
         }
         let variant = variant_at(in a, list_at(in a, node.variants, 0));
         for k in 0..list_len(in a, variant.fields) {
             let candidate = field_at(in a, list_at(in a, variant.fields, k));
             if candidate.name == field {
-                head.extend(name_text(in a, type_name(in a, candidate.ty)).as_bytes());
-                return head;
+                let field_type = type_name(in a, candidate.ty);
+                for g in 0..list_len(in a, node.generics) {
+                    if generic_at(in a, list_at(in a, node.generics, g)).name == field_type {
+                        return FieldStep { ty: candidate.ty, generic: g };
+                    }
+                }
+                return FieldStep { ty: candidate.ty, generic: NONE64 };
             }
         }
-        return head;
+        return missing;
     }
-    head
+    missing
 }
 
 // The method of an inherent impl a call `receiver.method(..)` applies:
@@ -1287,8 +1364,7 @@ fn plan_input(
         Option::None => return Option::None,
     };
     for i in 0..tb_rows.len() {
-        let row = tb_rows
-            .try_get(i)
+        let row = tb_rows.try_get(i)
             .unwrap_or(TypeBoundRow { adt: NONE32, param_index: 0, trait_ref: none() });
         if !contains_u32(in tb_adts, row.adt) {
             tb_adts.push(row.adt);
@@ -1314,8 +1390,7 @@ fn plan_input(
         body.push(name_word);
         let mut entries = 0;
         for k in 0..tb_rows.len() {
-            let row = tb_rows
-                .try_get(k)
+            let row = tb_rows.try_get(k)
                 .unwrap_or(TypeBoundRow { adt: NONE32, param_index: 0, trait_ref: none() });
             if row.adt == adt_index {
                 entries = add(entries, 1);
@@ -1323,8 +1398,7 @@ fn plan_input(
         }
         body.push(entries);
         for k in 0..tb_rows.len() {
-            let row = tb_rows
-                .try_get(k)
+            let row = tb_rows.try_get(k)
                 .unwrap_or(TypeBoundRow { adt: NONE32, param_index: 0, trait_ref: none() });
             if row.adt != adt_index {
                 continue;

@@ -1170,6 +1170,9 @@ const TY_ENUM: u64 = 262144;
 const TY_VEC: u64 = 1048576;
 // A `Vec` of scalars from `TY_SEQ` (`ty_seq`).
 const TY_SEQ: u64 = 2097152;
+// A `BTreeMap<String, T>` from `TY_MAP` (`ty_map`): `T` is a scalar or a
+// struct.
+const TY_MAP: u64 = 4194304;
 
 // A field's flags.
 // `Option<T>`: `null` or an absent field is `None`.
@@ -1193,6 +1196,7 @@ const EXPECT_USIZE: Str = "usize";
 const EXPECT_STRING: Str = "a string";
 const EXPECT_BOOL: Str = "a boolean";
 const EXPECT_SEQUENCE: Str = "a sequence";
+const EXPECT_MAP: Str = "a map";
 const EXPECT_STRUCT: Str = "struct ";
 const NO_NAME: Str = "";
 
@@ -1214,6 +1218,21 @@ const FIELD_TYPE: u64 = 2;
 const FIELD_FLAGS: u64 = 3;
 // The most field names `unknown field` lists in the short forms.
 const ONE_FIELD: u64 = 1;
+// A map entry's key words on the tape: its pool start and end.
+const MAP_KEY_WORDS: u64 = 2;
+// A map entry on the scratch list: key start, key end, value start, value
+// end.
+// A merge pass doubles the length of the sorted runs.
+const MERGE_RUN_FACTOR: u64 = 2;
+const ENTRY_WORDS: u64 = 4;
+const ENTRY_KEY_START: u64 = 0;
+const ENTRY_KEY_END: u64 = 1;
+const ENTRY_VALUE_START: u64 = 2;
+const ENTRY_VALUE_END: u64 = 3;
+// How `key_order` ranks two keys.
+pub const KEY_LESS: u64 = 0;
+pub const KEY_EQUAL: u64 = 1;
+pub const KEY_GREATER: u64 = 2;
 const TWO_FIELDS: u64 = 2;
 
 pub fn ty_struct(id: u64) -> u64 {
@@ -1231,6 +1250,14 @@ pub fn ty_enum(id: u64) -> u64 {
 // A `Vec` of the scalar `ty` (`Vec<u64>`, `Vec<String>`).
 pub fn ty_seq(ty: u64) -> u64 {
     TY_SEQ +% ty
+}
+
+// A `BTreeMap<String, T>` whose values are of type `ty`: the tape holds the
+// entry count, then per entry the key's two pool offsets and the value's
+// words, in the sorted key order of the map with the last of equal keys
+// kept.
+pub fn ty_map(ty: u64) -> u64 {
+    TY_MAP +% ty
 }
 
 // The structs a document is read as, and their fields in declaration
@@ -1517,6 +1544,9 @@ fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool
             return true;
         }
         j.words.push(1);
+    }
+    if ty >= TY_MAP {
+        return map_value(inout j, in t, in s, ty -% TY_MAP);
     }
     if ty >= TY_SEQ {
         return scalar_seq_value(inout j, in t, in s, ty -% TY_SEQ);
@@ -2040,6 +2070,176 @@ fn struct_seq_value(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     true
 }
 
+// How the pool text of keys `a` and `b` (start and end offsets) order, as
+// a `String`'s `Ord` does: byte by byte, then by length.
+pub fn key_order(in st: Slice[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let la = a1 -% a0;
+    let lb = b1 -% b0;
+    let common = min64(la, lb);
+    for x in 0..common {
+        let ca = at(in st, a0 +% x);
+        let cb = at(in st, b0 +% x);
+        if ca < cb {
+            return KEY_LESS;
+        }
+        if ca > cb {
+            return KEY_GREATER;
+        }
+    }
+    if la < lb {
+        return KEY_LESS;
+    }
+    if la > lb {
+        return KEY_GREATER;
+    }
+    KEY_EQUAL
+}
+
+// How scratch entries `x` and `y` order by key.
+fn entries_order(in st: Slice[u8], in entries: ChunkSeq[u64], x: u64, y: u64) -> u64 {
+    let bx = x *% ENTRY_WORDS;
+    let by = y *% ENTRY_WORDS;
+    key_order(
+        in st,
+        qw(in entries, bx +% ENTRY_KEY_START),
+        qw(in entries, bx +% ENTRY_KEY_END),
+        qw(in entries, by +% ENTRY_KEY_START),
+        qw(in entries, by +% ENTRY_KEY_END),
+    )
+}
+
+// Where the run of `width` entries starting at `at` ends.
+fn run_end(at: u64, width: u64, count: u64) -> u64 {
+    let end = at +% width;
+    if end < count {
+        return end;
+    }
+    count
+}
+
+// Each run of `width` entry numbers of `from` merged with the next into
+// `into` (cleared first); of equal keys the earlier entry stays first.
+fn merge_pass(
+    in st: Slice[u8],
+    in entries: ChunkSeq[u64],
+    in from: ChunkSeq[u64],
+    inout into: ChunkSeq[u64],
+    count: u64,
+    width: u64,
+) {
+    into.truncate(0);
+    let mut start: u64 = 0;
+    while start < count {
+        let middle = run_end(start, width, count);
+        let end = run_end(middle, width, count);
+        let mut left = start;
+        let mut right = middle;
+        while left < middle || right < end {
+            if left < middle
+                && (right >= end
+                    || entries_order(in st, in entries, qw(in from, left), qw(in from, right))
+                        != KEY_GREATER)
+            {
+                into.push(qw(in from, left));
+                left = left +% 1;
+            } else {
+                into.push(qw(in from, right));
+                right = right +% 1;
+            }
+        }
+        start = end;
+    }
+}
+
+// A `BTreeMap<String, T>` of values of type `ty`: the count, then each
+// entry's key range and the value's words. Entries are in key order; of
+// equal keys the last one stays (`BTreeMap::insert` replaces the value).
+fn map_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool {
+    if !open(inout j, in t, Ch::LBrace, EXPECT_MAP) {
+        return false;
+    }
+    let mark = j.words.len();
+    // Per entry: key start and end, then where its value words start and
+    // end on the tape.
+    let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    let mut first = true;
+    loop {
+        let r = next_key(inout j, in t, inout first);
+        if r == Next::Failed {
+            return map_failed(inout j, in t);
+        }
+        if r == Next::Done {
+            break;
+        }
+        eat(inout j);
+        let (ok, a, b) = parse_str(inout j, in t);
+        if !ok {
+            return map_failed(inout j, in t);
+        }
+        if !colon(inout j, in t) {
+            return map_failed(inout j, in t);
+        }
+        let start = j.words.len();
+        if !value(inout j, in t, in s, ty, 0) {
+            return map_failed(inout j, in t);
+        }
+        entries.push(a);
+        entries.push(b);
+        entries.push(start);
+        entries.push(j.words.len());
+        count = count +% 1;
+    }
+    eat(inout j);
+    leave(inout j);
+    // A stable bottom-up merge sort of the entry numbers by key: O(n log n)
+    // however many entries an unbounded object holds.
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut spare: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for e in 0..count {
+        order.push(e);
+    }
+    let mut width: u64 = 1;
+    let mut in_spare = false;
+    while width < count {
+        if in_spare {
+            merge_pass(in j.st.as_slice(), in entries, in spare, inout order, count, width);
+        } else {
+            merge_pass(in j.st.as_slice(), in entries, in order, inout spare, count, width);
+        }
+        in_spare = !in_spare;
+        width = width *% MERGE_RUN_FACTOR;
+    }
+    if in_spare {
+        order.truncate(0);
+        order.extend(in spare.as_slice());
+    }
+    let mut kept: u64 = 0;
+    let mut out_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for p in 0..count {
+        let e = qw(in order, p);
+        if (p +% 1) < count {
+            let next = qw(in order, p +% 1);
+            if entries_order(in j.st.as_slice(), in entries, e, next) == KEY_EQUAL {
+                continue;
+            }
+        }
+        let base = e *% ENTRY_WORDS;
+        out_words.push(qw(in entries, base +% ENTRY_KEY_START));
+        out_words.push(qw(in entries, base +% ENTRY_KEY_END));
+        out_words.extend(
+            in j.words[
+                qw(in entries, base +% ENTRY_VALUE_START)..qw(in entries, base +% ENTRY_VALUE_END)
+            ]
+        );
+        kept = kept +% 1;
+    }
+    j.words.truncate(mark);
+    j.words.push(kept);
+    j.words.extend(in out_words.as_slice());
+    true
+}
+
 fn struct_value(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     let c = ws(inout j, in t);
     if c == EOF {
@@ -2334,6 +2534,14 @@ pub fn tape_end(in words: ChunkSeq[u64], in s: Schema, ty: u64, flags: u64, at: 
         if some == 0 {
             return p;
         }
+    }
+    if ty >= TY_MAP {
+        let n = qw(in words, p);
+        p = p +% 1;
+        for i in 0..n {
+            p = tape_end(in words, in s, ty -% TY_MAP, 0, p +% MAP_KEY_WORDS);
+        }
+        return p;
     }
     if ty >= TY_SEQ {
         let n = qw(in words, p);

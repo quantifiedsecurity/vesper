@@ -39,7 +39,17 @@ Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_
    `stage2_compiles_package_under_seed_runner` runs the seed's C runner.
    The probe header gained `fuel: N` (two tail-arena probes need 1.5 to 1.6 billion units) and `deps:` for
    `@vesper-std/NAME` and `PACKAGE=PATH` (`@vesper/native-walk` lives in `packages/vesper-codegen-walk`).
-3. **`seed_runner` probes** (42 of 47) and **`compiler_packages`** `T` tests.
+3. **`seed_runner` probes** (43 of 47): done. `tests/wasm-probes/seed-runner/<test>/` holds 443 single-file
+   probes and 18 package probes (extra modules, or a dependency package beside `wrap/`), recorded from a passing
+   Rust run like slice 2; 21 programs that the Rust test only built got stage A's answer today (the header says so).
+   New probe headers: `heap: PAGES` (the wide, memory64 heap: `stage2_region_seq_limits` builds each program twice, so
+   five `-wide` probes) and `stage2_compacts_clif_between_passes`, whose program now answers 42 when the retained heap is
+   under the bound instead of returning the byte count. Left in Rust: the three `H` tests (`vwasm_matches_wasmtime_on_the_corpus`,
+   `stage1_front_end_runs_under_vwasm`, `wasi_arguments_survive_guest_memory_growth`) and
+   `stage2_reads_aggregate_constants_from_static_data`, which also looks for the constants' words in the core module's bytes.
+   Two checks did not move: `stage2_region_seq_dependency_body_change` also asserted that restoring the dependency gives
+   the same component bytes, and `stage2_preserves_region_runtime_across_reclamation_and_copy_reads` asserted that one diagnostic names `E0796:` exactly once (the probe checks that it appears).
+   **`compiler_packages`** `T` tests: next.
 4. **`cli_test_engine`, `cli_front`, `compiler_packages` CLI cases**: an "answers v1" reader in Vesper, then replay over the shipped `vesper`. Waits on a trustworthy shipped Stage 2 `vesper` (#8319, #8299).
 5. **`H` tests**: delete the vwasm differentials; keep their probe-shaped checks; move `tour` to `vesper run` when it hosts wasm.
 6. **Delete the crate**: `goldens.rs`, the recorders, `support/`, the Cargo and Bazel entries, the `stage2_gate` and `stage2_runner` tags.
@@ -94,50 +104,50 @@ and no memory-digest option for `vesper run`.
 | goldens | `record_refuses_a_duplicate_case` | 8 | D | self-test of the Rust answers kit; goes with the kit |
 | goldens | `rows_render_sorted_and_parse_back` | 19 | D | self-test of the Rust answers kit; goes with the kit |
 | seed_runner | `stage1_front_end_runs_under_vwasm` | 54 | H | runs the frozen C runner vwasm next to wasmtime and compares traps, results, stdout and a memory digest |
-| seed_runner | `stage2_accepts_slice_arguments_split_at_a_shared_bound` | 34 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_byte_strings_are_read_only` | 70 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_calls_an_indexed_callable` | 46 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_checks_explicit_argument_modes` | 171 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_checks_explicit_method_receiver_modes` | 66 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_checks_implicit_sequence_view_loans` | 83 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_checks_independent_projection_modes` | 145 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_checks_linear_handler_resumptions_on_each_path` | 118 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_checks_named_pattern_rests` | 103 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_compacts_clif_between_passes` | 162 | H | measures retained wasm memory of a 600k-block program (host memory accounting) |
-| seed_runner | `stage2_dereferences_region_boxes` | 81 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_distinguishes_negation_and_integer_complement` | 38 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_executes_wide_integer_surface_operators` | 41 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_expands_hygienic_call_sugar_with_lazy_syntax` | 79 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_expands_transparent_type_aliases` | 46 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_falls_through_failed_match_guards` | 82 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_folds_constant_dependencies_across_modules` | 138 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_keeps_projected_loans_while_evaluating_arguments` | 88 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_matches_inclusive_integer_ranges` | 75 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_option_try_returns_to_its_owner` | 192 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_preserves_region_runtime_across_reclamation_and_copy_reads` | 208 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_accepts_slice_arguments_split_at_a_shared_bound` | 34 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_byte_strings_are_read_only` | 70 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_calls_an_indexed_callable` | 46 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_checks_explicit_argument_modes` | 171 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_checks_explicit_method_receiver_modes` | 66 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_checks_implicit_sequence_view_loans` | 83 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_checks_independent_projection_modes` | 145 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_checks_linear_handler_resumptions_on_each_path` | 118 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_checks_named_pattern_rests` | 103 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_compacts_clif_between_passes` | 162 | H | measures retained wasm memory of a 600k-block program (host memory accounting) |
+| seed_runner (done) | `stage2_dereferences_region_boxes` | 81 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_distinguishes_negation_and_integer_complement` | 38 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_executes_wide_integer_surface_operators` | 41 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_expands_hygienic_call_sugar_with_lazy_syntax` | 79 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_expands_transparent_type_aliases` | 46 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_falls_through_failed_match_guards` | 82 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_folds_constant_dependencies_across_modules` | 138 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_keeps_projected_loans_while_evaluating_arguments` | 88 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_matches_inclusive_integer_ranges` | 75 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_option_try_returns_to_its_owner` | 192 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_preserves_region_runtime_across_reclamation_and_copy_reads` | 208 | P | stage A builds a probe; asserts an answer or a refusal text |
 | seed_runner | `stage2_reads_aggregate_constants_from_static_data` | 144 | H | runs the frozen C runner vwasm next to wasmtime and compares traps, results, stdout and a memory digest |
-| seed_runner | `stage2_refuses_overlapping_slice_arguments_with_constant_bounds` | 22 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_refuses_str_arguments_to_string_parameters` | 70 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_region_seq_action_traces` | 77 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_region_seq_dependency_body_change` | 41 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_region_seq_limits` | 128 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_region_seq_rejections` | 363 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_region_seq_storage` | 71 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_rejects_calls_to_undeclared_functions` | 29 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_requires_named_trait_evidence_at_cross_module_calls` | 114 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_reserves_lent_closure_capture_loans` | 44 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_resolves_escaped_lower_names` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_resolves_named_array_type_lengths` | 89 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_resolves_trait_and_model_names_in_their_modules` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_result_propagation_prefers_the_local_fail_handler` | 59 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_routes_multi_effect_handler_clauses` | 59 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_runs_imported_catalog` | 758 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_shares_nested_or_pattern_arms` | 67 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_tracks_indexed_loans_while_evaluating_arguments` | 109 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_updates_structs_in_source_order` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_validates_constant_initializers` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_wasm_resolves_scoped_models_and_derives` | 26 | P | stage A builds a probe; asserts an answer or a refusal text |
-| seed_runner | `stage2_wasm_uses_the_projected_integer_width` | 35 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_refuses_overlapping_slice_arguments_with_constant_bounds` | 22 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_refuses_str_arguments_to_string_parameters` | 70 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_region_seq_action_traces` | 77 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_region_seq_dependency_body_change` | 41 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_region_seq_limits` | 128 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_region_seq_rejections` | 363 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_region_seq_storage` | 71 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_rejects_calls_to_undeclared_functions` | 29 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_requires_named_trait_evidence_at_cross_module_calls` | 114 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_reserves_lent_closure_capture_loans` | 44 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_resolves_escaped_lower_names` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_resolves_named_array_type_lengths` | 89 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_resolves_trait_and_model_names_in_their_modules` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_result_propagation_prefers_the_local_fail_handler` | 59 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_routes_multi_effect_handler_clauses` | 59 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_runs_imported_catalog` | 758 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_shares_nested_or_pattern_arms` | 67 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_tracks_indexed_loans_while_evaluating_arguments` | 109 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_updates_structs_in_source_order` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_validates_constant_initializers` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_wasm_resolves_scoped_models_and_derives` | 26 | P | stage A builds a probe; asserts an answer or a refusal text |
+| seed_runner (done) | `stage2_wasm_uses_the_projected_integer_width` | 35 | P | stage A builds a probe; asserts an answer or a refusal text |
 | seed_runner | `vwasm_matches_wasmtime_on_the_corpus` | 354 | H | runs the frozen C runner vwasm next to wasmtime and compares traps, results, stdout and a memory digest |
 | seed_runner | `wasi_arguments_survive_guest_memory_growth` | 125 | H | runs the frozen C runner vwasm next to wasmtime and compares traps, results, stdout and a memory digest |
 | tour | `tour_core_module_answers_requests` | 19 | H | core module driven through guest memory (request/response); needs a host with memory access |
