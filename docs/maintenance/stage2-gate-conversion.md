@@ -28,7 +28,17 @@ Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_
    Stage A is built from the seed once (about 70 s) and precompiled; a probe then takes about 0.4 s.
    One probe differs from the Rust test: `place_ir_package` answers 94, where the test asserted 91
    (a stale constant; the test was already red on main at 0c8d7d2b).
-2. **`wasm_seed_package_io`** (131 of 140): generator and linear-ownership probes, std I/O with preopens.
+2. **`wasm_seed_package_io`** (120 of 140): done. `tests/wasm-probes/package-io/<test>/` holds 541 single-file
+   probes and 9 package probes (the tests that write extra modules beside `lib.ves`). Sources and answers
+   were dumped from a passing Rust run of the 140 tests, not retyped. A test that asserted a refusal text
+   keeps it (`refused: E0302`); a test that only asserted a refusal records the diagnostic code it got
+   today. Twenty tests stay in Rust for the slices
+   that follow: 12 need preopened directories, arguments or environment (`--dir`, `--env`, argv in the
+   probe header), 6 are `H` tests (vwasm or the seed runner), `stage2_ghost_evidence_leaves_identical_executable_bytes`
+   compares two builds byte for byte (a probe that builds twice and compares), and
+   `stage2_compiles_package_under_seed_runner` runs the seed's C runner.
+   The probe header gained `fuel: N` (two tail-arena probes need 1.5 to 1.6 billion units) and `deps:` for
+   `@vesper-std/NAME` and `PACKAGE=PATH` (`@vesper/native-walk` lives in `packages/vesper-codegen-walk`).
 3. **`seed_runner` probes** (42 of 47) and **`compiler_packages`** `T` tests.
 4. **`cli_test_engine`, `cli_front`, `compiler_packages` CLI cases**: an "answers v1" reader in Vesper, then replay over the shipped `vesper`. Waits on a trustworthy shipped Stage 2 `vesper` (#8319, #8299).
 5. **`H` tests**: delete the vwasm differentials; keep their probe-shaped checks; move `tour` to `vesper run` when it hosts wasm.
@@ -150,142 +160,142 @@ and no memory-digest option for `vesper run`.
 | wasm_seed_breadth (done) | `u128_runs_like_the_evaluator` | 21 | P | stage A builds probes; asserts main's answer (evaluator-recorded) |
 | wasm_seed_breadth (done) | `unused_wide_literal_does_not_block_wasm_build` | 16 | P | stage A builds probes; asserts main's answer (evaluator-recorded) |
 | wasm_seed_package_io | `arguments_and_environment_come_from_wasi` | 71 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `boxes_and_recursive_enums_run_like_the_evaluator` | 10 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `caught_failures_agree_on_the_remaining_linear_fields` | 68 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `chapter_one_wal_exits_preserve_ownership` | 25 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `closure_creation_transfers_linear_ownership_once` | 56 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `dynamic_slice_order_stays_in_the_proving_branch` | 228 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `empty_views_at_heap_end_reject_writes` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `boxes_and_recursive_enums_run_like_the_evaluator` | 10 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `caught_failures_agree_on_the_remaining_linear_fields` | 68 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `chapter_one_wal_exits_preserve_ownership` | 25 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `closure_creation_transfers_linear_ownership_once` | 56 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `dynamic_slice_order_stays_in_the_proving_branch` | 228 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `empty_views_at_heap_end_reject_writes` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `env_package_selects_wasi_arguments` | 78 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `fail_effect_calls_preserve_the_enclosing_obligations` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `fail_effect_calls_preserve_the_enclosing_obligations` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `file_system_runs_like_the_native_host` | 31 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `front_end_parses_under_wasmtime_and_vwasm` | 144 | H | needs vwasm, a process, wasmtime API or goldens kit |
-| wasm_seed_package_io | `linear_field_floor_requires_consuming_the_aggregate` | 33 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `linear_field_moves_account_for_the_remaining_places` | 105 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `linear_temporaries_must_be_consumed` | 40 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_call_owners_preserve_the_first_enclosing_graph` | 61 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_projections_through_an_inferred_callback` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_slice_loans_check_prefixes_at_each_stored_offset` | 66 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_slice_loans_hold_the_match_receiver_until_exit` | 77 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_slice_loans_keep_field_and_element_order` | 64 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_slice_loans_respect_call_boundaries_and_shared_reads` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_slice_loans_use_the_parent_coordinates` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `nested_slice_loans_write_back_current_element_fields` | 113 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `linear_field_floor_requires_consuming_the_aggregate` | 33 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `linear_field_moves_account_for_the_remaining_places` | 105 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `linear_temporaries_must_be_consumed` | 40 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_call_owners_preserve_the_first_enclosing_graph` | 61 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_projections_through_an_inferred_callback` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_slice_loans_check_prefixes_at_each_stored_offset` | 66 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_slice_loans_hold_the_match_receiver_until_exit` | 77 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_slice_loans_keep_field_and_element_order` | 64 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_slice_loans_respect_call_boundaries_and_shared_reads` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_slice_loans_use_the_parent_coordinates` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `nested_slice_loans_write_back_current_element_fields` | 113 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `preopen_name_overflow_fails_every_path` | 138 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `relative_paths_use_the_dot_preopen` | 47 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `remove_dir_all_deletes_nested_tree_under_wasi` | 82 | H | needs vwasm, a process, wasmtime API or goldens kit |
-| wasm_seed_package_io | `result_propagation_stops_at_the_matching_handler` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `scope_checks_both_children_across_return_boundaries` | 30 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `scoped_slice_access_preserves_sibling_and_frame_bytes` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `result_propagation_stops_at_the_matching_handler` | 37 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `scope_checks_both_children_across_return_boundaries` | 30 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `scoped_slice_access_preserves_sibling_and_frame_bytes` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `seed_runner_grants_only_the_named_files_and_modes` | 66 | H | needs vwasm, a process, wasmtime API or goldens kit |
-| wasm_seed_package_io | `stage2_binds_pattern_names_across_generator_suspension` | 38 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_borrows_push_generator_sources_through_consumers` | 64 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_bracket_predictions_match_lowering` | 24 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_checks_effect_rows_of_owned_stream_loops` | 112 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_checks_ghost_obligations_before_erasure` | 86 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_binds_pattern_names_across_generator_suspension` | 38 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_borrows_push_generator_sources_through_consumers` | 64 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_bracket_predictions_match_lowering` | 24 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_checks_effect_rows_of_owned_stream_loops` | 112 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_checks_ghost_obligations_before_erasure` | 86 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `stage2_collects_package_under_wasi` | 40 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `stage2_compiles_package_to_runnable_wasm` | 77 | H | needs vwasm, a process, wasmtime API or goldens kit |
 | wasm_seed_package_io | `stage2_compiles_package_under_seed_runner` | 69 | H | needs vwasm, a process, wasmtime API or goldens kit |
-| wasm_seed_package_io | `stage2_consumes_linear_streams_only_on_exhaustion` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_delegates_generic_constructors` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_delegates_to_fresh_and_local_generators` | 70 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_delegation_moves_affine_items_and_fuses_on_failure` | 58 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_derives_canonical_generator_stream_conformances` | 109 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_drives_owned_streams_through_static_pacts` | 111 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_drives_owned_streams_with_inherent_next` | 56 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_editor_guard_counts_effect_grade_terms` | 40 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_editor_reset_reindexes_and_restores_scopes` | 48 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_exhausts_owned_linear_delegates` | 86 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_field_floors_survive_aliases_and_combined_qualifiers` | 48 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_first_class_handler_corpus` | 73 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_fuses_linear_generator_after_consuming_its_capture_on_failure` | 100 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_generators_hold_owned_sequences_in_their_frames` | 112 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_generators_hold_owned_strings_in_their_frames` | 47 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_generators_transfer_noncopy_locals_between_polls` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_consumes_linear_streams_only_on_exhaustion` | 62 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_delegates_generic_constructors` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_delegates_to_fresh_and_local_generators` | 70 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_delegation_moves_affine_items_and_fuses_on_failure` | 58 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_derives_canonical_generator_stream_conformances` | 109 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_drives_owned_streams_through_static_pacts` | 111 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_drives_owned_streams_with_inherent_next` | 56 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_editor_guard_counts_effect_grade_terms` | 40 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_editor_reset_reindexes_and_restores_scopes` | 48 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_exhausts_owned_linear_delegates` | 86 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_field_floors_survive_aliases_and_combined_qualifiers` | 48 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_first_class_handler_corpus` | 73 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_fuses_linear_generator_after_consuming_its_capture_on_failure` | 100 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_generators_hold_owned_sequences_in_their_frames` | 112 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_generators_hold_owned_strings_in_their_frames` | 47 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_generators_transfer_noncopy_locals_between_polls` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `stage2_ghost_evidence_leaves_identical_executable_bytes` | 27 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_ghost_projection_uses_resolved_package_declarations` | 34 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_handles_a_linear_generators_complete_effect_row` | 48 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_handles_implicit_emit_with_state_and_captures` | 237 | H | needs vwasm, a process, wasmtime API or goldens kit |
-| wasm_seed_package_io | `stage2_infers_generator_items_and_resumes_composite_operands` | 29 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_infix_grouping_matches_lowering` | 90 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_inlines_borrowed_generators_into_other_modules` | 38 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_inlines_delegating_generators_over_borrowed_fields` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_inlines_generators_with_borrowed_parameters` | 35 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_keeps_linear_resumptions_across_owned_sequence_loops` | 49 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_lexer_entry_profiles_and_preflight` | 158 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_lexer_limit_exits_preserve_columns` | 64 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_lowers_generators_with_types_from_the_checker` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_lowers_linear_generators_that_destructure_over_ordinary_effects` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_lowers_owned_loops_over_rows_in_any_order` | 89 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_macro_parameters_skip_out_and_escrow` | 32 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows` | 76 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_modal_generic_results_preserve_all_sources` | 69 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_modal_graph_transfer_uses_source_declarations` | 134 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_modal_lexical_and_signature_crossings` | 42 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_modal_package_crossings_follow_free_functions` | 47 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_moves_a_named_affine_stream_before_stepping` | 80 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_moves_affine_sources_owned_by_handler_bodies` | 78 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_moves_linear_generator_captures_along_selected_edges` | 55 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_package_fields_follow_renamed_owner_bounds` | 23 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_parser_restores_depth_across_expression_entries` | 117 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_polls_borrowed_and_boxed_dynamic_streams` | 142 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_preserves_copy_match_bindings_across_generator_resumes` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_preserves_generator_comparison_operand_widths` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_preserves_open_tails_when_inferring_effect_row_remainders` | 74 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_preserves_scoped_generator_dictionaries` | 216 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_pure_copy_linear_generator_drains_remaining_items` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_push_style_consumers_may_break` | 76 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_push_style_consumers_may_continue_and_return` | 55 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_ranged_tokens_preserve_dispatch_rows` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_recovery_events_stop_before_eof` | 93 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_generator_loops_over_fresh_owned_sources` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_generator_loops_over_named_sequences` | 129 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_generator_operands_in_evaluation_order` | 36 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_generator_ranges_at_the_latch` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_generators_inside_branches_and_loops` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_inherent_generator_methods` | 51 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_inline_generators_with_copy_captures` | 132 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_inline_generators_with_enclosing_generics` | 22 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_linear_generator_effects_with_a_live_capture` | 75 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_owned_inline_captures_and_dynamic_stream_loops` | 77 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_straight_line_generator_and_fuses_after_exhaustion` | 88 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_through_marker_effect_calls` | 35 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_resumes_typed_copy_initializers` | 36 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_retains_sink_owned_linear_generator_captures` | 78 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_runs_effect_polymorphic_generators_over_copy_callbacks` | 30 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_runs_generators_over_labeled_rows` | 21 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_semver_export_compatibility` | 24 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_source_contracts` | 410 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_generic_pact_stream_receivers` | 130 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_linear_generator_captures_and_exhaustion` | 47 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_adapters_only_when_nested_poll_effects_are_available` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_adapters_with_effect_row_remainders` | 118 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_adapters_with_multiple_and_effectful_bounds` | 131 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_adapters_with_polymorphic_effect_rows` | 110 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_adapters_with_recursive_pact_evidence` | 177 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_loops_with_exact_stream_arguments` | 90 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_loops_with_explicit_pact_evidence` | 113 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_specializes_owned_loops_with_symbolic_stream_arguments` | 93 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_suspends_inside_inclusive_range_for_loops` | 59 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_suspends_inside_range_for_loops` | 36 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_suspends_inside_try_operands` | 21 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_transfers_linear_capture_owners_in_yield_order` | 25 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_transfers_linear_generator_items_through_owned_iteration` | 80 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_transfers_nested_linear_generator_items` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `stage2_types_suspending_matches_in_copy_bounded_generic_generators` | 54 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_ghost_projection_uses_resolved_package_declarations` | 34 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_handles_a_linear_generators_complete_effect_row` | 48 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_handles_implicit_emit_with_state_and_captures` | 237 | H | needs vwasm, a process, wasmtime API or goldens kit |
+| wasm_seed_package_io (done) | `stage2_infers_generator_items_and_resumes_composite_operands` | 29 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_infix_grouping_matches_lowering` | 90 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_inlines_borrowed_generators_into_other_modules` | 38 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_inlines_delegating_generators_over_borrowed_fields` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_inlines_generators_with_borrowed_parameters` | 35 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_keeps_linear_resumptions_across_owned_sequence_loops` | 49 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_lexer_entry_profiles_and_preflight` | 158 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_lexer_limit_exits_preserve_columns` | 64 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_lowers_generators_with_types_from_the_checker` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_lowers_linear_generators_that_destructure_over_ordinary_effects` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_lowers_owned_loops_over_rows_in_any_order` | 89 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_macro_parameters_skip_out_and_escrow` | 32 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows` | 76 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_modal_generic_results_preserve_all_sources` | 69 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_modal_graph_transfer_uses_source_declarations` | 134 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_modal_lexical_and_signature_crossings` | 42 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_modal_package_crossings_follow_free_functions` | 47 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_moves_a_named_affine_stream_before_stepping` | 80 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_moves_affine_sources_owned_by_handler_bodies` | 78 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_moves_linear_generator_captures_along_selected_edges` | 55 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_package_fields_follow_renamed_owner_bounds` | 23 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_parser_restores_depth_across_expression_entries` | 117 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_polls_borrowed_and_boxed_dynamic_streams` | 142 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_preserves_copy_match_bindings_across_generator_resumes` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_preserves_generator_comparison_operand_widths` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_preserves_open_tails_when_inferring_effect_row_remainders` | 74 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_preserves_scoped_generator_dictionaries` | 216 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_pure_copy_linear_generator_drains_remaining_items` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_push_style_consumers_may_break` | 76 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_push_style_consumers_may_continue_and_return` | 55 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_ranged_tokens_preserve_dispatch_rows` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_recovery_events_stop_before_eof` | 93 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_generator_loops_over_fresh_owned_sources` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_generator_loops_over_named_sequences` | 129 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_generator_operands_in_evaluation_order` | 36 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_generator_ranges_at_the_latch` | 53 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_generators_inside_branches_and_loops` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_inherent_generator_methods` | 51 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_inline_generators_with_copy_captures` | 132 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_inline_generators_with_enclosing_generics` | 22 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_linear_generator_effects_with_a_live_capture` | 75 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_owned_inline_captures_and_dynamic_stream_loops` | 77 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_straight_line_generator_and_fuses_after_exhaustion` | 88 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_through_marker_effect_calls` | 35 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_resumes_typed_copy_initializers` | 36 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_retains_sink_owned_linear_generator_captures` | 78 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_runs_effect_polymorphic_generators_over_copy_callbacks` | 30 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_runs_generators_over_labeled_rows` | 21 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_semver_export_compatibility` | 24 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_source_contracts` | 410 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_generic_pact_stream_receivers` | 130 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_linear_generator_captures_and_exhaustion` | 47 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_adapters_only_when_nested_poll_effects_are_available` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_adapters_with_effect_row_remainders` | 118 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_adapters_with_multiple_and_effectful_bounds` | 131 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_adapters_with_polymorphic_effect_rows` | 110 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_adapters_with_recursive_pact_evidence` | 177 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_loops_with_exact_stream_arguments` | 90 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_loops_with_explicit_pact_evidence` | 113 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_specializes_owned_loops_with_symbolic_stream_arguments` | 93 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_suspends_inside_inclusive_range_for_loops` | 59 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_suspends_inside_range_for_loops` | 36 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_suspends_inside_try_operands` | 21 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_transfers_linear_capture_owners_in_yield_order` | 25 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_transfers_linear_generator_items_through_owned_iteration` | 80 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_transfers_nested_linear_generator_items` | 65 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `stage2_types_suspending_matches_in_copy_bounded_generic_generators` | 54 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `std_env_high_level_ops_work_under_wasi` | 103 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `std_fs_bounded_source_read_refuses_final_symlinks_under_wasi` | 86 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `std_fs_high_level_ops_work_under_wasi` | 26 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `std_fs_list_dir_and_walk_work_under_wasi` | 89 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `swap_loop_exchanges_pre_update_values_and_rejects_invalid_places` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `swap_loop_exchanges_pre_update_values_and_rejects_invalid_places` | 43 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `sync_dir_invokes_descriptor_sync_and_propagates_errors` | 133 | H | needs vwasm, a process, wasmtime API or goldens kit |
-| wasm_seed_package_io | `tail_arena_checked_source_specialization_preserves_both_observables` | 295 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `tail_arena_checker_window_checks_bounds_before_allocating` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `tail_arena_reads_only_parser_generated_word_literals` | 197 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries` | 42 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `tail_arena_type_rows_refuse_narrowing_and_conflicts` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
-| wasm_seed_package_io | `tail_arena_witness_checks_the_extracted_bump` | 443 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
+| wasm_seed_package_io (done) | `tail_arena_checked_source_specialization_preserves_both_observables` | 295 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `tail_arena_checker_window_checks_bounds_before_allocating` | 39 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `tail_arena_reads_only_parser_generated_word_literals` | 197 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries` | 42 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `tail_arena_type_rows_refuse_narrowing_and_conflicts` | 63 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `tail_arena_witness_checks_the_extracted_bump` | 443 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
 | wasm_seed_package_io | `too_many_preopens_fail_every_path` | 37 | P+ | probe with preopened directories, arguments or environment (wasmtime --dir/--env/argv) |
-| wasm_seed_package_io | `tracked_containers_and_overwrites_preserve_obligations` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
+| wasm_seed_package_io (done) | `tracked_containers_and_overwrites_preserve_obligations` | 60 | P | stage A builds a probe; asserts an answer or a refusal text |
 | wasm_seed_package_io | `wasm_backend_emits_runnable_core_under_seed_runner` | 81 | H | needs vwasm, a process, wasmtime API or goldens kit |
 | wasm_seed_package_io | `write_stdout_and_write_stderr_emit_to_wasi_streams` | 65 | H | needs vwasm, a process, wasmtime API or goldens kit |

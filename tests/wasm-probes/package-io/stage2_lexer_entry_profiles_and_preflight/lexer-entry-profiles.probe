@@ -1,0 +1,150 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`stage2_lexer_entry_profiles_and_preflight`).
+// deps: @vesper/front
+// expect: 42
+
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_word, token_start, token_end};
+use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_shebang, k_coalesce, k_require_some, k_question, k_bang};
+
+fn contextual_growth() -> bool {
+    let full = "u8 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 r#u8".as_bytes();
+    let more = "u8 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 r#u8 u8".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in full, inout d);
+    let u = lex(in more, inout d);
+    let fragment_words: u64 = 64;
+    let half: u64 = 16;
+    let doubled: u64 = 2;
+    let final_plain = u.kind.len() -% 2;
+    let final_raw = final_plain -% 2;
+    d.code.len() == 0 && t.sym_start.len() == half && t.slots.len() == fragment_words
+        && u.sym_start.len() == half +% 1 && u.slots.len() == fragment_words *% doubled
+        && t.slot_shift == u.slot_shift +% 1
+        && token_sym(in u, 0) == token_sym(in u, final_raw)
+        && token_sym(in u, 0) == token_sym(in u, final_plain)
+        && token_word(in u, 0) == token_word(in u, final_plain)
+        && token_word(in u, final_raw) == 0
+}
+
+fn contextual_boundaries() -> bool {
+    // The long names share the entire packed prefix. Only one is a contextual word.
+    let src = "u8xxxxxx u8xxxxxxx from_bit from_bits from_bitx from_bits from_bitx".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let from_bits_word: u8 = 45;
+    d.code.len() == 0 && token_word(in t, 0) == 0 && token_word(in t, 2) == 0
+        && token_word(in t, 4) == 0 && token_word(in t, 6) == from_bits_word
+        && token_word(in t, 8) == 0 && token_word(in t, 10) == from_bits_word
+        && token_word(in t, 12) == 0 && token_sym(in t, 6) != token_sym(in t, 8)
+        && token_sym(in t, 6) == token_sym(in t, 10) && token_sym(in t, 8) == token_sym(in t, 12)
+}
+
+fn contextual_tags() -> bool {
+    // Intern the escaped spelling first and repeat both forms across slot growth.
+    let src = "r#u8 u8 a b c d e f g h i j k l m n o p q r u8 r#u8".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let raw = lex_raw(in src, inout d);
+    let u8_word: u8 = 30;
+    let id = token_sym(in t, 0);
+    let final_raw = t.kind.len() -% 2;
+    let final_plain = final_raw -% 2;
+    d.code.len() == 0 && id != 0 && token_sym(in t, 2) == id
+        && token_sym(in t, final_plain) == id && token_sym(in t, final_raw) == id
+        && token_word(in t, 0) == 0 && token_word(in t, final_raw) == 0
+        && token_word(in t, 2) == u8_word && token_word(in t, final_plain) == u8_word
+        && raw.sym.len() == 0 && token_word(in raw, 2) == 0
+}
+
+fn shebang_lines() -> bool {
+    let mut d = diags_new();
+    let mut src = ChunkSeq::new[u8]();
+    src.push(239);
+    src.push(187);
+    src.push(191);
+    src.push(35);
+    src.push(33);
+    src.push(120);
+    src.push(13);
+    src.push(10);
+    let marked = lex(in src.as_slice(), inout d);
+    let short = "#!".as_bytes();
+    let bare = lex_raw(in short, inout d);
+    let line = "#!??\n!".as_bytes();
+    let skipped = lex(in line, inout d);
+    let late = "!#!".as_bytes();
+    let mut e = diags_new();
+    let ordinary = lex(in late, inout e);
+    d.code.len() == 0 && token_kind(in marked, 0) == k_bom()
+        && token_kind(in marked, 1) == k_shebang()
+        && token_start(in marked, 1) == 3 && token_end(in marked, 1) == 6
+        && token_kind(in bare, 0) == k_shebang() && token_end(in bare, 0) == 2
+        && token_kind(in bare, 1) == k_eof() && token_kind(in skipped, 0) == k_shebang()
+        && token_end(in skipped, 0) == 4 && token_kind(in ordinary, 1) != k_shebang()
+}
+
+fn fixed_tokens() -> bool {
+    let mut d = diags_new();
+    let mut src = ChunkSeq::new[u8]();
+    src.push(239);
+    src.push(187);
+    src.push(191);
+    src.push(63);
+    src.push(63);
+    let marked = lex(in src.as_slice(), inout d);
+    let pairs = "!?!".as_bytes();
+    let mixed = lex_raw(in pairs, inout d);
+    let lone = "?".as_bytes();
+    let short = lex(in lone, inout d);
+    d.code.len() == 0 && token_kind(in marked, 0) == k_bom()
+        && token_end(in marked, 0) == 3 && token_kind(in marked, 1) == k_coalesce()
+        && token_start(in marked, 1) == 3 && token_end(in marked, 1) == 5
+        && token_kind(in marked, 2) == k_eof()
+        && token_kind(in mixed, 0) == k_require_some() && token_end(in mixed, 0) == 2
+        && token_kind(in mixed, 1) == k_bang() && token_start(in mixed, 1) == 2
+        && token_kind(in mixed, 2) == k_eof() && token_kind(in short, 0) == k_question()
+        && token_end(in short, 0) == 1 && token_kind(in short, 1) == k_eof()
+}
+
+fn rejects(bytes: u64, rows: u64, errors: u64) -> bool {
+    let src = "a".as_bytes();
+    let mut d = diags_new();
+    let t = lex_with_limits(in src, inout d, bytes, rows, errors);
+    t.rejected && !t.limited && t.kind.len() == 0 && t.start.len() == 0
+        && t.sym.len() == 0 && d.code.len() == 1 && d.text.len() > 0
+}
+
+pub fn main() -> u64 {
+    let bytes = hard_source_bytes();
+    let rows = hard_tokens();
+    let errors = hard_diagnostics();
+    if !contextual_growth() || !contextual_tags() || !contextual_boundaries() ||
+        !shebang_lines() || !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
+        || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
+        || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
+        return 0;
+    }
+    let src = "a".as_bytes();
+    let mut d = diags_new();
+    let accepted = lex_with_limits(in src, inout d, bytes, rows, errors);
+    let plain = lex(in src, inout d);
+    let raw = lex_raw(in src, inout d);
+    if accepted.rejected || accepted.limited || token_sym(in accepted, 0) == 0
+        || token_kind(in accepted, 1) != k_eof() || d.code.len() != 0
+        || token_sym(in plain, 0) != token_sym(in accepted, 0)
+        || raw.sym.len() != 0 || token_kind(in raw, 0) != token_kind(in plain, 0) {
+        return 0;
+    }
+    let hash = "#".as_bytes();
+    let tick = "`".as_bytes();
+    let spec = lex_spec_with_limits(in hash, inout d, 1, 1, 1);
+    let sugar = lex_sugar_with_limits(in tick, inout d, 1, 1, 1);
+    let sugar_raw = lex_sugar_raw_with_limits(in tick, inout d, 1, 1, 1);
+    let mut e = diags_new();
+    let core = lex_with_limits(in tick, inout e, 1, 1, 1);
+    if d.code.len() == 0 && token_kind(in spec, 0) == k_spec_hash()
+        && token_kind(in sugar, 0) == k_backtick() && sugar.sym.len() == 2
+        && token_kind(in sugar_raw, 0) == k_backtick() && sugar_raw.sym.len() == 0
+        && token_kind(in core, 0) == k_error() && e.code.len() == 1
+    { 42 } else { 0 }
+}

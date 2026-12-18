@@ -189,7 +189,9 @@ Measured:
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 | `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
-| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 12,650 (of 3.7 million), nearly all in sessions; 4,700 come from `tests/record_depth.rs` | 1 test, about 110 s on the tag's compiler, passes | 6 of 6 caught |
+| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 7,320 (of 3.7 million), nearly all in sessions, kept under the 400M test fuel; the explorer and fuzzer sessions come from `tests/record_depth.rs` | 1 test, 85 s on the tag's compiler, passes | 5 of 5 caught (an unbounded-DPOR mutant no recorded call can see was dropped) |
+| `vesper-alloc` | 25 | 25 | 2,643 session rows (of 17 million), 47 `config_check` rows trimmed to 12 | 1 test, 44 s on the tag's compiler, passes | 5 of 5 caught |
+| `vesper-ebpf` | 136 | 135 (`verifier_refine_jmp` returns a pair) | 3,345 rows (of 5 million) from the corpus tests, the small hand-written test files and `tests/record_depth.rs` | 1 test, 87 s on the tag's compiler, passes | 13 of 13 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -298,7 +300,7 @@ the tag's copy first, so those tests ran against the Rust compiler and recorded 
 | Package | Rows | Recorded on | Replayed on Stage 2 |
 |---|--:|---|---|
 | `tests/cli/check-conformance` | 332 + 21 expected declines | the Rust `vesper` at the tag | 332 match, 21 differ (check, run and one `emit --emit lean`) |
-| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build`, `emit` other than lean; the declines are standalone `--target wasm32-wasip2` and `--target bpf`, refused by `declined_target`) | the Rust `vesper` at the tag | not verified: a replay on the Stage 2 `cli_wasm` declines every `build` |
+| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build` and `emit` other than lean; the declines are a `define_function` decline, a different `emit` output and a body-hook refusal) | the Rust `vesper` at the tag | 55 match, 3 differ on the native shipped compiler |
 | `tests/cli/check-conformance-stage2` | 244 | the Stage 2 `cli_wasm` (rows of tests that passed there) | all match |
 
 `check-conformance-stage2` covers what the tag does not have (`chapter3_conformance`,
@@ -309,9 +311,11 @@ those files fail on the Stage 2 CLI, so they leave no rows. Rows with a reposito
 `/tmp` path inside a recorded file, and rows over 17,000 bytes, are dropped. A package's sources
 and its goldens together stay under 1 MiB (`include_str`).
 
-A box with 15 GB cannot build `//:vesper_shipped_stage2` (the exe builder's `inline` phase is
-killed at about 14 GB), so these were replayed with `//:cli_wasm` run by Wasmtime as `$VESPER` and
-the replay executable built by the exe builder (`vesper-port-build --stage2-exe`).
+All three packages pass on the native shipped compiler (`bazel build //:vesper_shipped_stage2`, which
+needs a 24 GB swapfile on a 15 GB box and takes about 100 minutes there: the exe builder's `inline`
+phase passes 14 GB). The `cli_wasm` build (2 minutes, run by Wasmtime as `$VESPER`) declines every
+`build`, so it replays only the packages without native rows; the replay executable is built by the
+exe builder (`vesper-port-build --stage2-exe`).
 
 Part 2 of the cli tests (build, native, verify, ffi, vsys, wasm; #8344) was recorded this way
 from main's versions of 53 files (205 tests), run at the tag with `--include-ignored` (the recorder
@@ -436,3 +440,22 @@ returned, so they pin behaviour rather than prove it.
 - The Stage 2 `vesper test` has not run these replays (the box that built them had only
   the tag's compiler): `aspect acceptance test-goldens` in the acceptance job is their
   first Stage 2 run.
+
+## Mutant checks must tell fuel from a mismatch
+
+`vesper test` prints `FAIL ... (execution fuel exhausted)` when a mutant makes the replay slower,
+which looks like a catch. The replay itself must fit the 400M test fuel of `.aspect/goldens.axl`
+with room to spare (the crucible replay at 130 s did not), and a mutant counts as caught only when the
+failure is a mismatch (`assertion failed`), not fuel.
+
+## Depth for a golden, learned on `vesper-ebpf`
+
+- A sample of millions of corpus calls rarely holds the edge values a mutant flips. Record the small
+  hand-written test files on their own (`cargo test --test a --test b`), trim them with a high cap, and
+  merge them with the trimmed corpus; add a `tests/record_depth.rs` that calls the exports at the edges.
+- `vesper-glue merge` keeps one copy of a session id and of a plain row that an earlier input holds.
+- A result or handle with private fields records nothing the replay can read: make the fields `pub`
+  in the library (as `Outcome` is) when the replay must check them. The binding names a type with its
+  module path (`vesper__ebpf__verifier__Pools`), the sources without it.
+- A mutant that only changes a private result (`RunResult`) cannot be caught from outside; the
+  `byte-before-data-readable` mutant was dropped for that reason.

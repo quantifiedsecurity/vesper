@@ -312,6 +312,7 @@ const ENTRY_INDENT_SHIFT: u64 = 33;
 // The ASCII bytes the layout reads or writes.
 const LF: u8 = 10;
 const CR: u8 = 13;
+const HORIZONTAL_TAB: u8 = 9;
 const SPACE: u8 = 32;
 const SLASH: u8 = 47;
 const MAX_DOC_DEPTH: u64 = 256;
@@ -2988,6 +2989,19 @@ fn delimited(
     (node, params, grouping)
 }
 
+// A line comment on the line of a block's last expression, which has no `;` or
+// `,` after it: the comment ends the line and the block closes right after.
+fn last_arm_comment(in at: Atoms, pos: u64, has_prev: bool, prev: u8) -> bool {
+    akind(in at, pos) == K_COMMENT
+        && (aflags(in at, pos) & ATOM_SAME_LINE) != 0
+        && has_prev
+        && prev != K_SEMI
+        && prev != K_COMMA
+        && prev != K_L_BRACE
+        && prev != K_COMMENT
+        && akind(in at, pos +% 1) == K_R_BRACE
+}
+
 fn sequence(
     in at: Atoms,
     inout pos: u64,
@@ -3282,9 +3296,12 @@ fn sequence(
                 inout d,
                 if own_line { D_HARD } else { D_SOFT_SPACE },
             )));
-        } else if trailing_comment && block && prev == K_COMMA {
-            // The comment after a match arm's comma is outside the arm, so it
-            // cannot make the arm break after its `=>`.
+        } else if block
+            && (trailing_comment && prev == K_COMMA || last_arm_comment(in at, pos, has_prev, prev))
+        {
+            // The comment after a match arm's comma, or after the last arm
+            // that has none, is outside the arm, so it cannot make the arm
+            // break after its `=>`.
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
             line_start = indent;
@@ -4788,6 +4805,92 @@ fn wrapped(
     output.extend(in flat[start..flat.len()]);
 }
 
+// Whether only blanks lie between the start of `pos`'s line and `pos`.
+fn starts_source_line(in src: Slice[u8], pos: u64) -> bool {
+    let mut k = pos;
+    loop {
+        if k == 0 {
+            return true;
+        }
+        let b = src.try_get(k -% 1).unwrap_or(LF);
+        if b == LF {
+            return true;
+        }
+        if b != SPACE && b != CR && b != HORIZONTAL_TAB {
+            return false;
+        }
+        k = k -% 1;
+    }
+}
+
+// The byte ranges `// fmt: off` ... `// fmt: on` leaves as written, as
+// (start, end) pairs: from the marker's end to the matching `// fmt: on`, the
+// closer of the delimiter it sits in, or the end of the source.
+fn fmt_off_ranges(in src: Slice[u8], in t: Tokens) -> ChunkSeq[u64] {
+    let mut ranges = ChunkSeq::new[u64]();
+    let n = t.kind.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let s = tok_start(in t, i);
+        if tok_kind(in t, i) == K_COMMENT
+            && starts_source_line(in src, s)
+            && text_is(in src, s, tok_end(in t, i), in FMT_OFF.as_bytes())
+        {
+            let mut depth: u64 = 0;
+            let mut j = i +% 1;
+            let mut stop = src.len();
+            loop {
+                if j >= n {
+                    break;
+                }
+                let k = tok_kind(in t, j);
+                if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
+                    depth = depth +% 1;
+                } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
+                    if depth == 0 {
+                        stop = tok_start(in t, j);
+                        break;
+                    }
+                    depth = depth -% 1;
+                } else if depth == 0
+                    && k == K_COMMENT
+                    && starts_source_line(in src, tok_start(in t, j))
+                    && text_is(in src, tok_start(in t, j), tok_end(in t, j), in FMT_ON.as_bytes())
+                {
+                    stop = tok_start(in t, j);
+                    break;
+                }
+                j = j +% 1;
+            }
+            ranges.push(tok_end(in t, i));
+            ranges.push(stop);
+            i = j;
+            continue;
+        }
+        i = i +% 1;
+    }
+    ranges
+}
+
+// Whether `pos` lies inside one of `ranges`.
+fn in_fmt_off(in ranges: ChunkSeq[u64], pos: u64) -> bool {
+    let mut r: u64 = 0;
+    loop {
+        if r >= ranges.len() {
+            return false;
+        }
+        let lo = ranges.try_get(r).unwrap_or(0);
+        let hi = ranges.try_get(r +% 1).unwrap_or(0);
+        if pos >= lo && pos < hi {
+            return true;
+        }
+        r = r +% 2;
+    }
+}
+
 pub fn format_comments(
     in source: Str,
     max_input: u64,
@@ -4822,11 +4925,12 @@ pub fn format_comments(
                 }),
         }
     };
+    let off = fmt_off_ranges(in src, in t);
     let mut output = ChunkSeq::new[u8]();
     let mut copied = 0u64;
     for i in 0..t.kind.len() {
         let marker = tok_start(in t, i);
-        if marker < copied || tok_kind(in t, i) != K_COMMENT {
+        if marker < copied || tok_kind(in t, i) != K_COMMENT || in_fmt_off(in off, marker) {
             continue;
         }
         let c = match clause(in src, marker) {
@@ -5000,6 +5104,39 @@ fn next_token(in t: Tokens, i: u64) -> u64 {
             return j;
         }
         j = j +% 1;
+    }
+}
+
+// `format_with_proof_comments`: `format`, then the standalone `// @verify`
+// comments of its output wrapped to the same ribbon, in one call. Text the
+// comment pass cannot lex keeps the layout `format` gave it.
+pub fn format_with_proof_comments(
+    in source: Str,
+    max_input_bytes: u64,
+    max_output_bytes: u64,
+    max_tokens: u64,
+    max_doc_nodes: u64,
+    max_depth: u64,
+    max_work: u64,
+) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+    let formatted = format(
+        in source,
+        max_input_bytes,
+        max_output_bytes,
+        max_tokens,
+        max_doc_nodes,
+        max_depth,
+        max_work,
+    );
+    let text = match String::from_utf8(in formatted.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return formatted,
+    };
+    handle Fail[FmtFail] in {
+        format_comments(in text.as_str(), max_input_bytes, max_output_bytes)
+    } with {
+        return v => v,
+        raise(_e, _) => formatted,
     }
 }
 
@@ -7118,6 +7255,13 @@ test {
         }
     }
 
+    fn test_a_comment_after_the_last_match_arm_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2 // other\n    }\n}\n",
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2 // other\n    }\n}\n",
+        )
+    }
+
     // `source` formatted with the test limits, exactly `expected`.
     fn formats_to(in source: Str, in expected: Str) -> bool {
         handle Fail[FmtFail] in {
@@ -7210,6 +7354,39 @@ test {
             },
             Option::None => false,
         }
+    }
+
+    fn formats_with_proof_comments(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format_with_proof_comments(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_proof_comments_are_wrapped_with_the_rest_of_the_file() -> bool {
+        formats_with_proof_comments(
+            in "fn f(x:u64)->u64 {\n    x\n}\n// @verify ensures result ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS\n// @verify     || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)\n",
+            in "fn f(x: u64) -> u64 {\n    x\n}\n// @verify ensures result\n// @verify     ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS\n// @verify         || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)\n",
+        )
+    }
+
+    fn test_proof_comments_in_a_fmt_off_region_stay_as_written() -> bool {
+        formats_with_proof_comments(
+            in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result==0\n    0\n}\n",
+            in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result == 0\n    0\n}\n",
+        )
     }
 
     fn test_ch3_four_axis_struct_decls() -> bool {

@@ -1,0 +1,190 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`tail_arena_reads_only_parser_generated_word_literals`).
+// Exercise the real parser and interner. The supplied type always says
+// u64 so a source cast, another suffix or a wide magnitude has to fail
+// the optimizer's independent marker and literal checks.
+// deps: @vesper/ast
+// deps: @vesper/egraph
+// deps: @vesper/optimize
+// expect: 0
+
+use @vesper/ast::{
+    ExprNode, Lit, ListRef, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
+};
+use @vesper/ast::lower::{lower_source, fold_integer_suffix_kind};
+use @vesper/egraph::arena::{
+    ArenaRequest, ArenaBump, ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
+};
+use @vesper/optimize::input::{TypeRow};
+use @vesper/optimize::arena_storage::{node_at, value_at, install, eligible_body, next_eligible};
+
+const EX_HANDLE: u8 = 16;
+const U64_CODE: u8 = 3;
+const MAX_WORD: u64 = 18446744073709551615;
+
+fn installation(token: u64, code: u8, absent: u32, work: u64, in marker: Str, expected: bool) -> bool {
+    let mut nodes = ChunkSeq::new[ExprNode]();
+    let mut values = ChunkSeq::new[Lit]();
+    let mut lists = ChunkSeq::new[ListRef]();
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let mut offsets = ChunkSeq::new[u64]();
+    let root = ExprNode { kind: EX_HANDLE, start: 0, end: 10, a: 0, b: 7, c: 1, d: 3, e: 0 };
+    nodes.push(root);
+    nodes.push(ExprNode { kind: EX_UNARY, start: 1, end: 2, a: 0, b: 2, c: 0, d: 0, e: 0 });
+    nodes.push(ExprNode { kind: EX_LITERAL, start: 1, end: 1, a: 0, b: 0, c: 0, d: 0, e: 0 });
+    nodes.push(ExprNode { kind: EX_BLOCK, start: 3, end: 9, a: 0, b: 4, c: 0, d: absent, e: 0 });
+    nodes.push(ExprNode { kind: EX_CALL, start: 4, end: 8, a: 0, b: 0, c: 0, d: 0, e: 0 });
+    values.push(Lit { kind: LIT_INT, neg: false, bits: 5, hi: 0 });
+    lists.push(ListRef { first: 0, len: 0 });
+    rows.push(TypeRow { start: 1, end: 2, code: U64_CODE });
+    rows.push(TypeRow { start: 4, end: 8, code });
+    offsets.push(0);
+    offsets.push(9);
+    let tags = ArenaSyntax {
+        absent, block_kind: EX_BLOCK, call_kind: EX_CALL, field_kind: EX_FIELD,
+        word_type: U64_CODE, integer_kind: LIT_INT
+    };
+    let request = ArenaRequest { handler: 0, token, cursor: 5, limit: 8, alignment: 1, bytes: 3 };
+    let bump = ArenaBump { handler: 0, token, address: 5, next: 8, work };
+    let installed = install(
+        inout nodes, inout values, in rows, in lists, in tags, in offsets, in marker.as_bytes(),
+        1, 0, EX_UNARY, EX_LITERAL, in request, in bump
+    );
+    let h = node_at(in nodes, 0);
+    if installed != expected || h.b != 7 || value_at(in values, 0).bits != 5 {
+        return false;
+    }
+    if !expected {
+        return nodes.len() == 5 && values.len() == 1 && h.c == 1 && h.d == 3;
+    }
+    nodes.len() == 10 && values.len() == 3 && h.c == 6 && h.d == 9
+        && node_at(in nodes, 9).b == 8 && node_at(in nodes, 8).start == 4
+        && value_at(in values, 1).bits == 8 && value_at(in values, 2).bits == 5
+}
+
+fn installs() -> bool {
+    installation(7, U64_CODE, 10, 3, "widen_u64", true)
+        && installation(7, U64_CODE, 9, 3, "widen_u64", false)
+        && installation(8, U64_CODE, 10, 3, "widen_u64", false)
+        && installation(7, 0, 10, 3, "widen_u64", false)
+        && installation(7, U64_CODE, 10, 3, "widen_i64", false)
+        && installation(7, U64_CODE, 10, 2, "widen_u64", false)
+        && installation(7, U64_CODE, 10, MAX_WORD, "widen_u64", false)
+}
+
+const FUNCTION_KIND: u8 = 2;
+
+fn eligible(in source: Str, index: u64, kind: u8) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    let body = eligible_body(
+        in a.m_items, in a.items.items, in a.fns.items, in a.effects.items,
+        in a.lists.items, kind, none(), index
+    );
+    match body {
+        Some(id) => id != none() && id == fn_node_at(in a, item_at(in a, index).node).body,
+        None => false,
+    }
+}
+
+fn scan_matches(in source: Str, start: u64, limit: u64, expected: u64) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    let (next, body) = next_eligible(
+        in a.m_items, in a.items.items, in a.fns.items, in a.effects.items,
+        in a.lists.items, FUNCTION_KIND, none(), start, limit
+    );
+    match body {
+        Some(id) => expected != MAX_WORD && next == expected +% 1
+            && id == fn_node_at(in a, item_at(in a, expected).node).body,
+        None => expected == MAX_WORD && next == limit,
+    }
+}
+
+fn traversal() -> bool {
+    let source = "fn p(x: u64) -> u64 { x } fn f() -> u64 { 1u64 } fn g[T]() -> u64 { 0u64 } fn h() -> u64 { 2u64 }";
+    scan_matches(in source, 0, 4, 1)
+        && scan_matches(in source, 2, 4, 3)
+        && scan_matches(in source, 0, 1, MAX_WORD)
+        && scan_matches(in source, 0, 0, MAX_WORD)
+        && scan_matches(in source, 1, 1, MAX_WORD)
+        && scan_matches(in source, 4, 1, MAX_WORD)
+        && scan_matches(in source, MAX_WORD -% 1, MAX_WORD, MAX_WORD)
+        && scan_matches(in source, MAX_WORD, MAX_WORD, MAX_WORD)
+}
+
+fn eligibility() -> bool {
+    let local = "fn f() -> u64 { 1u64 }";
+    eligible(in local, 0, FUNCTION_KIND)
+        && !eligible(in local, 1, FUNCTION_KIND)
+        && !eligible(in local, MAX_WORD, FUNCTION_KIND)
+        && !eligible(in local, 0, 0)
+        && !eligible("fn f(x: u64) -> u64 { x }", 0, FUNCTION_KIND)
+        && !eligible("fn f[T]() -> u64 { 0u64 }", 0, FUNCTION_KIND)
+        && !eligible("fn f() -> u64 eff [Clock] { 1u64 }", 0, FUNCTION_KIND)
+}
+
+fn projections() -> bool {
+    let mut nodes = ChunkSeq::new[ExprNode]();
+    nodes.push(ExprNode { kind: 1, start: 2, end: 3, a: 4, b: 5, c: 6, d: 7, e: 8 });
+    let mut values = ChunkSeq::new[Lit]();
+    values.push(Lit { kind: 9, neg: true, bits: MAX_WORD, hi: 10 });
+    let n = node_at(in nodes, 0);
+    let v = value_at(in values, 0);
+    n.kind == 1 && n.start == 2 && n.end == 3 && n.a == 4 && n.b == 5
+        && n.c == 6 && n.d == 7 && n.e == 8
+        && v.kind == 9 && v.neg && v.bits == MAX_WORD && v.hi == 10
+        && node_at(in nodes, 1).kind == 0 && value_at(in values, 1).bits == 0
+}
+
+fn test_value(in source: Str, expected: bool, bits: u64) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    if node_at(in a.exprs.items, none()).kind != 0 || value_at(in a.lits.items, none()).kind != 0 {
+        return false;
+    }
+    if arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), none()) {
+        return false;
+    }
+    let f = fn_node_at(in a, item_at(in a, 0).node);
+    let id = expr_at(in a, f.body).b;
+    let suffix = arena_suffix(
+        in |i| node_at(in a.exprs.items, i), in a.names.starts,
+        in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
+    );
+    let parsed_suffix = match fold_integer_suffix_kind(in a, id) {
+        Some(kind) => arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), kind),
+        None => false,
+    };
+    let tags = ArenaSyntax {
+        absent: none(), block_kind: EX_BLOCK, call_kind: EX_CALL, field_kind: EX_FIELD,
+        word_type: U64_CODE, integer_kind: LIT_INT
+    };
+    let read = arena_checked_word(
+        in |i| node_at(in a.exprs.items, i),
+        in |i| value_at(in a.lits.items, i),
+        in |lo, hi| U64_CODE,
+        in tags,
+        in a.names.starts, in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
+    );
+    if parsed_suffix != suffix { return false; }
+    match read {
+        Some(v) => expected && bits == v,
+        None => !expected,
+    }
+}
+
+pub fn main() -> u64 {
+    if !test_value("fn f() -> u64 { 0u64 }", true, 0) { return 1; }
+    if !test_value("fn f() -> u64 { 18446744073709551615u64 }", true, MAX_WORD) { return 2; }
+    if !test_value("fn f() -> u64 { 18446744073709551616u64 }", false, 0) { return 3; }
+    if !test_value("fn f() -> u64 { 42 }", false, 0) { return 4; }
+    if !test_value("fn f() -> u64 { widen_u64(42) }", false, 0) { return 5; }
+    if !test_value("fn f() -> u64 { 42u32 }", false, 0) { return 6; }
+    if !test_value("fn f() -> u64 { -42i64 }", false, 0) { return 7; }
+    if !test_value("fn f() -> u64 { 0x2Au64 }", true, 42) { return 8; }
+    if !projections() { return 9; }
+    if !installs() { return 10; }
+    if !eligibility() { return 11; }
+    if !traversal() { return 12; }
+    0
+}

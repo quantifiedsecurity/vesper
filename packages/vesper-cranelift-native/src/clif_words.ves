@@ -8,6 +8,7 @@
 // clif_words.rs for the layout. `words.ves` is a different thing: the
 // tables themselves, for the builder differential.
 
+use @vesper/clif::{Blk, Dst, Func as ClifFunc, Ins, Slot, Val};
 use @vesper/clif::codes::{H_SIMD, S_EXPLICIT, V_ALIAS, V_PARAM, V_RESULT, V_UNION};
 use self::builder::{UN_FVDEMOTE, UN_FVPROMOTE_LOW};
 use self::clif_codes::{
@@ -299,6 +300,165 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
     r#out
 }
 
+// The function as `@vesper/clif` tables: what `read_func` makes of
+// `clif_function_words(f, flags, ptr_ty)`, built without the words. Rows
+// and pools fill in the order `read_func` fills them.
+pub fn clif_tables(in f: Func, flags: u32, ptr_ty: u32) -> ClifFunc {
+    let nv = f.nvalues();
+    let ni = f.ninsts();
+    let nb = f.nblocks();
+    let mut returns = ChunkSeq::with_capacity[u64](w(f.sig.rn));
+    for k in 0..w(f.sig.rn) {
+        returns.push(clif_type(f.return_abi(n32(k)).ty));
+    }
+    let mut slots = ChunkSeq::with_capacity[Slot](f.slots.len());
+    for k in 0..f.slots.len() {
+        let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
+        slots.push(Slot { kind: S_EXPLICIT, size: w(s.size), align_shift: w(s.align_shift) });
+    }
+    let mut vals = ChunkSeq::with_capacity[Val](nv);
+    for v in 0..nv {
+        let x = f.val(n32(v));
+        let ty = wrapping_shl_u64(clif_type(x.ty), TYPE_SHIFT);
+        let r = f.resolve(n32(v));
+        let mut word = V_UNION | ty;
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        if r != n32(v) {
+            word = V_ALIAS | ty;
+            a = w(r);
+        } else if x.kind == ValKind::Result {
+            word = ty;
+            a = w(x.a);
+            b = w(x.b);
+        } else if x.kind == ValKind::Param {
+            word = V_PARAM | ty;
+            a = w(x.a);
+            b = w(x.b);
+        }
+        vals.push(Val {
+            kind: word & BYTE_MASK,
+            a: n32(a),
+            b: n32(b),
+            ty: wrapping_shr_u64(word, TYPE_SHIFT),
+        });
+    }
+    let mut blks = ChunkSeq::with_capacity[Blk](nb);
+    for k in 0..nb {
+        blks.push(Blk {
+            p0: 0,
+            pn: 0,
+            first: NONE,
+            last: NONE,
+            prev: NONE,
+            next: NONE,
+            placed: false,
+            cold: false,
+        });
+    }
+    let mut params = ChunkSeq::with_capacity[u32](f.params.len());
+    let mut lfirst = NONE;
+    let mut llast = NONE;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let row = f.blk(b);
+        let p0 = n32(params.len());
+        for k in 0..w(row.pn) {
+            params.push(f.param(b, n32(k)));
+        }
+        if lfirst == NONE {
+            lfirst = b;
+        }
+        blks[? w(b)] = Blk {
+            p0,
+            pn: row.pn,
+            first: row.first,
+            last: f.last_inst(b),
+            prev: llast,
+            next: f.next_block(b),
+            placed: true,
+            cold: row.cold,
+        };
+        llast = b;
+        b = f.next_block(b);
+    }
+    let mut insts = ChunkSeq::with_capacity[Ins](ni);
+    let mut args = ChunkSeq::with_capacity[u32](f.args.len());
+    let mut results = ChunkSeq::with_capacity[u32](f.results.len());
+    let mut dests = ChunkSeq::with_capacity[Dst](f.dests.len());
+    for i in 0..ni {
+        let row = f.inst(n32(i));
+        let x = fields(row);
+        let block = f.inst_block(n32(i));
+        let placed = block != NONE;
+        let a0 = n32(args.len());
+        for k in 0..w(row.an) {
+            args.push(u32_at(in f.args, w(row.a0) +% k));
+        }
+        let r0 = n32(results.len());
+        for k in 0..w(row.rn) {
+            results.push(u32_at(in f.results, w(row.r0) +% k));
+        }
+        let d0 = n32(dests.len());
+        let nd = f.ndests(n32(i));
+        for k in 0..w(nd) {
+            let d = f.dest(f.dest_id(n32(i), n32(k)));
+            let da0 = n32(args.len());
+            for j in 0..w(d.an) {
+                args.push(u32_at(in f.args, w(d.a0) +% j));
+            }
+            dests.push(Dst { block: d.block, a0: da0, an: d.an });
+        }
+        insts.push(Ins {
+            op: opcode_code(row.cat, row.op),
+            eff: effects(row.cat, row.op),
+            cond: x.cond,
+            imm: x.imm,
+            off: x.offset,
+            mem: x.mem,
+            a0,
+            an: row.an,
+            r0,
+            rn: row.rn,
+            d0,
+            dn: n32(nd),
+            block,
+            prev: if placed { row.prev } else { NONE },
+            next: if placed { row.next } else { NONE },
+        });
+    }
+    let shapes = if (flags & WORDS_SHAPES) != 0 {
+        shape_ids(in f)
+    } else {
+        ChunkSeq::new[u64]()
+    };
+    ClifFunc {
+        simd: (flags & WORDS_SIMD) != 0,
+        no_outline: false,
+        ptr_ty: if ptr_ty == NO_POINTER_TYPE {
+            0
+        } else {
+            clif_type(ptr_ty)
+        },
+        returns,
+        slots,
+        vals,
+        blks,
+        insts,
+        params,
+        args,
+        results,
+        dests,
+        lfirst,
+        llast,
+        r#out: ChunkSeq::new[u64](),
+        shapes,
+    }
+}
+
 // ----- shapes --------------------------------------------------------------
 
 // How `display_inst` writes the controlling type (`.i64`) of an
@@ -583,8 +743,18 @@ copy struct ShapeSlot {
 // shape number, numbered by first appearance (`NO_SHAPE` for one out of
 // the layout).
 fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
+    let ids = shape_ids(in f);
+    put(inout r#out, f.ninsts());
+    for i in 0..ids.len() {
+        put(inout r#out, ids.try_get(i).unwrap_or(NO_SHAPE));
+    }
+}
+
+// The shape number of each instruction (`push_shapes`' words, without the
+// count).
+fn shape_ids(in f: Func) -> ChunkSeq[u64] {
     let n = f.ninsts();
-    put(inout r#out, n);
+    let mut ids = ChunkSeq::with_capacity[u64](n);
     let size = table_size(n);
     let mask = size -% 1;
     let empty = ShapeSlot { id: NO_SHAPE, representative: NONE, hash: 0 };
@@ -593,7 +763,7 @@ fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
     let mut distinct = 0;
     for i in 0..n {
         if f.inst_block(n32(i)) == NONE {
-            put(inout r#out, NO_SHAPE);
+            ids.push(NO_SHAPE);
             continue;
         }
         let key = shape_key(in f, n32(i));
@@ -618,8 +788,9 @@ fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
             distinct = distinct +% 1;
             slots[? at] = ShapeSlot { id: found, representative: n32(i), hash: h };
         }
-        put(inout r#out, found);
+        ids.push(found);
     }
+    ids
 }
 
 fn is_memory_cat(cat: u32) -> bool {

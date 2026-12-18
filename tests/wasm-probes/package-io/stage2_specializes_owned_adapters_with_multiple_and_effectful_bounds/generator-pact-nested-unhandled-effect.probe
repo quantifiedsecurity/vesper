@@ -1,0 +1,58 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`stage2_specializes_owned_adapters_with_multiple_and_effectful_bounds`).
+// refused: E0200
+
+affine struct Relay[S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+affine struct Plain { pending: Option[u64] }
+affine struct Joined[L: mod affine, R: mod affine] { left: L, right: R }
+
+fn poll[S: mod affine + EffStream[u64, eff [Emit[u64]]]](inout cursor: S)
+    -> Option[u64] eff [Emit[u64]] {
+    cursor.next()
+}
+
+impl Stream[u64] for Plain {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+
+impl EffStream[u64, eff [Emit[u64]]] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        let item = replace(inout self.pending, sink Option::None);
+        if item.is_some() { Emit::emit(20u64); }
+        item
+    }
+}
+
+impl [S: mod affine + EffStream[u64, eff [Emit[u64]]]]
+    EffStream[u64, eff [Emit[u64]]] for Relay[S] {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] { poll[S](inout self.source) }
+}
+
+impl [L: mod affine + Stream[u64], R: mod affine + EffStream[u64, eff [Emit[u64]]]]
+    EffStream[u64, eff [Emit[u64]]] for Joined[L, R] {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        match self.left.next() {
+            Option::Some(item) => Option::Some(item),
+            Option::None => self.right.next(),
+        }
+    }
+}
+
+fn drive[S: mod affine + EffStream[u64, eff [Emit[u64]]]](sink source: S) -> u64  {
+    let mut value: u64 = 0;
+    for item in source { value = wrapping_add(value, item); }
+    value
+}
+
+pub fn main() -> u64 {
+    let source: Joined[Plain, Relay[Cursor]] = Joined {
+        left: Plain { pending: Option::Some(5) },
+        right: Relay { source: Cursor { pending: Option::Some(17) } },
+    };
+    handle Emit[u64] state total = 0u64 in {
+        drive[Joined[Plain, Relay[Cursor]]](sink source)
+    } with {
+        return (item, total) => wrapping_add(item, total),
+        emit(item, total, resume) => resume((), wrapping_add(total, item)),
+    }
+}

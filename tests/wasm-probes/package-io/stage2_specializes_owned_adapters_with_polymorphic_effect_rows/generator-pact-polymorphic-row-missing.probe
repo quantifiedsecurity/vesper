@@ -1,0 +1,52 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`stage2_specializes_owned_adapters_with_polymorphic_effect_rows`).
+// refused: E0200
+
+affine struct Relay[r: eff, S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+
+impl EffStream[u64, eff [Emit[u32]]] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        let item = replace(inout self.pending, sink Option::None);
+        if item.is_some() { Emit::emit(20); }
+        item
+    }
+}
+
+impl EffStream[u64, eff []] for Cursor {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.pending, sink Option::None) {
+            Option::Some(item) => Option::Some(wrapping_mul(item, 2)),
+            Option::None => Option::None,
+        }
+    }
+}
+
+fn poll[r: eff, S: mod affine + EffStream[u64, eff r]](inout cursor: S)
+    -> Option[u64] eff [r] {
+    cursor.next()
+}
+
+impl [r: eff, S: mod affine + EffStream[u64, eff r]]
+    EffStream[u64, eff r] for Relay[eff r, S] {
+    fn next(inout self) -> Option[u64] eff [r] { poll[eff r, S](inout self.source) }
+}
+
+fn drive[r: eff, S: mod affine + EffStream[u64, eff r]](sink source: S) -> u64 eff [r] {
+    let mut total: u64 = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}
+
+pub fn main() -> u64 {
+    let quiet: Relay[eff [], Cursor] = Relay { source: Cursor { pending: Option::Some(5) } };
+    let signal: Relay[eff [Emit[u64]], Relay[eff [Emit[u64]], Cursor]] =
+        Relay { source: Relay { source: Cursor { pending: Option::Some(12) } } };
+    let quiet_total = drive[eff [], Relay[eff [], Cursor]](sink quiet);
+    let signal_total = handle Emit[u64] state total = 0u64 in {
+        drive[eff [Emit[u64]], Relay[eff [Emit[u64]], Relay[eff [Emit[u64]], Cursor]]](sink signal)
+    } with {
+        return (item, total) => wrapping_add(item, total),
+        emit(item, total, resume) => resume((), wrapping_add(total, item)),
+    };
+    wrapping_add(quiet_total, signal_total)
+}

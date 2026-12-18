@@ -1,0 +1,164 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`stage2_infix_grouping_matches_lowering`).
+// deps: @vesper-std/intern
+// deps: @vesper/ast
+// deps: @vesper/front
+// expect: 42
+
+use @vesper/ast::{EX_BINARY, EX_UNARY, expr_at, none};
+use @vesper/ast::lower::{lower_source, n32};
+use @vesper/front::parse::{precedence, wrapping_place_at};
+use @vesper/front::util::{u8_at, w32};
+use @vesper/front::kinds::{k_eq, k_wrap_add_eq, k_wrap_mul_eq};
+use @vesper-std/intern::{symbol_from_id};
+fn nested_operator(in source: Str, in outer: Str, in inner: Str, left: bool) -> bool {
+        let l = lower_source(in source);
+        if !l.p.d.code.is_empty() || l.desync != 0 {
+            return false;
+        }
+        let mut i = l.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_BINARY {
+                let child = expr_at(in l.ast, if left { node.b } else { node.c });
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in outer)
+                    && child.kind == EX_BINARY
+                    && l.ast.names.symbol_eq(symbol_from_id(child.a), in inner);
+            }
+        }
+        false
+    }
+
+    fn test_binary_grouping() -> bool {
+        nested_operator(in "fn f() { x +% y /* café */ <= z }", in "<=", in "+%", true)
+            && nested_operator(in "fn f() { x <= y +% z }", in "<=", in "+%", false)
+            && nested_operator(in "fn f() { x +% y +% z }", in "+%", in "+%", true)
+            && nested_operator(in "fn f() { x +% (y +% z) }", in "+%", in "+%", false)
+            && !nested_operator(in "fn f() { x +%= y }", in "+%", in "+%", true)
+    }
+
+    fn cast_spelling(in source: Str, in spelling: Str, valid: bool) -> bool {
+        let l = lower_source(in source);
+        if l.p.d.code.is_empty() != valid || l.desync != 0 {
+            return false;
+        }
+        for i in 0..l.ast.exprs.len() {
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_UNARY {
+                let child = expr_at(in l.ast, node.b);
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in spelling)
+                    && node.start == child.start
+                    && node.end > child.end
+                    && node.c == none();
+            }
+        }
+        false
+    }
+
+    fn test_cast_operand() -> bool {
+        cast_spelling(in "fn f() { x :> u64 +% y }", in "widen_u64", true)
+            && cast_spelling(in "fn f() { x as% u8 }", in "wrapping_u8", true)
+            && cast_spelling(in "fn f() { x as? i32 }", in "narrow_i32", true)
+            && cast_spelling(in "fn f() { x as| u16 }", in "saturating$u16", true)
+            && cast_spelling(in "fn f() { x as% bad }", in "wrapping_i64", false)
+    }
+
+    fn test_binary_children() -> bool {
+        let source = "fn f() { x +% y /* café */ <= z +% w +% u }";
+        let l = lower_source(in source);
+        if !l.p.d.code.is_empty() || l.desync != 0 {
+            return false;
+        }
+        let mut i = l.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_BINARY {
+                let lhs = expr_at(in l.ast, node.b);
+                let rhs = expr_at(in l.ast, node.c);
+                let inner = expr_at(in l.ast, rhs.b);
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in "<=")
+                    && l.ast.names.symbol_eq(symbol_from_id(lhs.a), in "+%")
+                    && lhs.kind == EX_BINARY
+                    && rhs.kind == EX_BINARY
+                    && inner.kind == EX_BINARY
+                    && lhs.a == rhs.a
+                    && inner.a == rhs.a
+                    && node.b < rhs.b
+                    && rhs.b < node.c
+                    && node.c < n32(i)
+                    && node.start == lhs.start
+                    && node.end == rhs.end
+                    && rhs.start == inner.start
+                    && node.d == none()
+                    && node.e == none();
+            }
+        }
+        false
+    }
+
+    
+
+fn infix_acceptance(in source: Str, valid: bool) -> bool {
+    let l = lower_source(in source);
+    l.p.d.code.is_empty() == valid && (!valid || l.desync == 0)
+}
+
+fn place_probe(in src: Str, valid: bool) -> bool {
+    let l = lower_source(in src);
+    let start: u64 = "fn f() { ".as_bytes().len();
+    for op in 0..l.p.ntok {
+        if u8_at(in l.p.t.kind, op) == k_wrap_add_eq() {
+            let end = w32(in l.p.t.start, op);
+            return wrapping_place_at(in l.p, op, start) == valid
+                && !wrapping_place_at(in l.p, op, end)
+                && !wrapping_place_at(in l.p, 0, start);
+        }
+    }
+    false
+}
+
+pub fn main() -> u64 {
+    let table_size: u64 = 128;
+    let kind_count: u64 = 256;
+    let assign: u64 = 1;
+    if precedence(k_eq()) != assign || precedence(k_wrap_mul_eq()) != assign
+        || precedence(wrapping_u8(table_size -% 1)) != 0 {
+        return 0;
+    }
+    for raw in table_size..kind_count {
+        if precedence(wrapping_u8(raw)) != 0 { return 0; }
+    }
+    if infix_acceptance(in "fn f() { x +% }", false)
+        && infix_acceptance(in "fn f() { x +%= y +% z }", true)
+        && infix_acceptance(in "fn f() { value.count *%= x /* gap */ +% y }", true)
+        && infix_acceptance(in "fn f() { f() +%= x }", false)
+        && infix_acceptance(in "fn f() { x = y = z }", true)
+        && infix_acceptance(in "fn f() { x ?? y ?? z }", true)
+        && infix_acceptance(in "fn f() { x !? y ?? z }", true)
+        && infix_acceptance(in "fn f() { x ?? }", false)
+        && infix_acceptance(in "fn f() { x as| i128 as? usize as% u8 }", true)
+        && infix_acceptance(in "fn f() { x as? f64 }", false)
+        && infix_acceptance(in "fn f() { x as| }", false)
+        && infix_acceptance(in "fn f() { x as % i32 }", false)
+        && infix_acceptance(in "fn f() { x as? /* target */ i8 + y as| u128 }", true)
+        && infix_acceptance(in "fn f() { x as% Bad +% y }", false)
+        && infix_acceptance(in "fn f() { x as% }", false)
+        && infix_acceptance(in "fn f() { x :> u64 as% u8 +% y }", true)
+        && infix_acceptance(in "fn f() { -1 +% -x +% ~y +% *z }", true)
+        && infix_acceptance(in "fn f() { !x == !y }", true)
+        && infix_acceptance(in "fn f() { x +% ~ }", false)
+        && place_probe(in "fn f() { x +%= y }", true)
+        && place_probe(in "fn f() { self.value /* gap */ .count +%= y }", true)
+        && place_probe(in "fn f() { state.linear +%= y }", true)
+        && place_probe(in "fn f() { value.self +%= y }", false)
+        && place_probe(in "fn f() { f() +%= y }", false)
+        && place_probe(in "fn f() { x[0] +%= y }", false)
+        && place_probe(in "fn f() { value. +%= y }", false)
+        && place_probe(in "fn f() { X +%= y }", false)
+        && test_binary_grouping() && test_cast_operand()
+        && test_binary_children()
+        && nested_operator(in "fn f() { x +% y * z }", in "+%", in "*", false)
+        && nested_operator(in "fn f() { x * y +% z }", in "+%", in "*", true)
+    { 42 } else { 0 }
+}

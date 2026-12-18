@@ -1,0 +1,129 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`stage2_modal_graph_transfer_uses_source_declarations`).
+// deps: @vesper/ast
+// deps: @vesper/check-diagnostics
+// deps: @vesper/front
+// expect: 0
+
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::modal_graph::{graph_of};
+use @vesper/check-diagnostics::modal_types::{defaults, conflict, mentions};
+use @vesper/check-diagnostics::index_binders::{generic_name};
+use @vesper/check-diagnostics::unknown_types::{fn_node};
+use @vesper/ast::{none};
+use @vesper/check-diagnostics::modes_4axis::{EXTERNAL, OWNED};
+use @vesper/check-diagnostics::gate_diagnostic::{GateDiagnostic, gate_code};
+use @vesper/front::parse::{
+    MODE_PINNED_BIT, MODE_CONTENDED_BIT, MODE_COPY_BIT, MODE_LINEAR_BIT, MODE_UNORDERED_BIT
+};
+const FIELD_ERROR: Str = "E0105";
+
+fn exposed(in src: Str, expected: bool) -> bool {
+    let a = lower_source(in src).ast;
+    let f = fn_node(in a, 0);
+    let key = generic_name(in a, f.generics, 0);
+    key != none() && f.result != none() && mentions(in a, f.result, key) == expected
+}
+
+fn rejected(in src: Str) -> bool {
+    let a = lower_source(in src).ast;
+    let mut err: Option[GateDiagnostic] = None;
+    let _ = graph_of(in a, inout err);
+    match err {
+        Some(d) => gate_code(d.reason) == FIELD_ERROR,
+        _ => false,
+    }
+}
+
+fn bits(in src: Str, i: u64, expected: u64) -> bool {
+    let a = lower_source(in src).ast;
+    let mut err: Option[GateDiagnostic] = None;
+    let g = graph_of(in a, inout err);
+    match err {
+        Some(_) => false,
+        None => g.try_get(i).unwrap_or(0) == expected && i < g.len(),
+    }
+}
+
+pub fn main() -> u64 {
+    if !bits("copy + pinned struct Leaf {}", 0, MODE_PINNED_BIT | EXTERNAL) {
+        return 1;
+    }
+    if !bits("copy + pinned struct Leaf { n: u64 }", 0, MODE_PINNED_BIT) {
+        return 2;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } copy + contended struct H { n: u64 } copy enum Both { Empty, A(G), B(H) }",
+        2,
+        MODE_PINNED_BIT | MODE_CONTENDED_BIT
+    ) {
+        return 3;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } type A = B; type B = G; copy struct W { item: A }",
+        1,
+        MODE_PINNED_BIT | EXTERNAL
+    ) {
+        return 4;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } type A[G] = Option[G]; copy struct W { item: A[u64] }",
+        1,
+        EXTERNAL
+    ) {
+        return 5;
+    }
+    if !bits("copy + pinned struct G { n: u64 } copy struct W { item: Capsule[G] }", 1, OWNED) {
+        return 6;
+    }
+    if !rejected(
+        "copy + pinned struct G { n: u64 } copy struct Catch { item: Option[G @ portable] }"
+    ) {
+        return 7;
+    }
+    if !rejected(
+        "linear + lifo struct G { n: u64 } type A = B; type B = G; linear struct W { item: A }"
+    ) {
+        return 8;
+    }
+    if !rejected(
+        "copy + contended struct G { n: u64 } type A = B; type B = G; copy + uncontended struct W { item: A }"
+    ) {
+        return 9;
+    }
+    if conflict(MODE_PINNED_BIT, defaults(MODE_PINNED_BIT))
+        || !conflict(MODE_CONTENDED_BIT, defaults(MODE_PINNED_BIT))
+    {
+        return 10;
+    }
+    if defaults(MODE_PINNED_BIT | MODE_CONTENDED_BIT) != MODE_UNORDERED_BIT {
+        return 11;
+    }
+    if !bits("type A = B; type B = A;", 0, EXTERNAL) {
+        return 12;
+    }
+    if !bits("copy struct W { item: RegionRef[u64] }", 0, EXTERNAL | MODE_PINNED_BIT) {
+        return 13;
+    }
+    if !conflict(0, MODE_COPY_BIT | MODE_LINEAR_BIT) {
+        return 14;
+    }
+    if !exposed("fn f[T](x: T) -> T { x }", true) {
+        return 15;
+    }
+    if !exposed("fn f[T](x: T) -> (u64, Option[T], T) { x }", true) {
+        return 16;
+    }
+    if !exposed("fn f[T](x: T) -> (Option[u64], Capsule[T]) { x }", false) {
+        return 17;
+    }
+    if !exposed("fn f[T](x: T) -> fn(T) -> T { x }", false) {
+        return 18;
+    }
+    if !exposed("fn f[T](x: T) -> Option[(u64, Option[T @ portable])] { x }", true) {
+        return 19;
+    }
+    if !exposed("fn f[T](x: T) -> u64 { x }", false) {
+        return 20;
+    }
+    0
+}

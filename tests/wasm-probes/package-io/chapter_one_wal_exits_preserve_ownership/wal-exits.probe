@@ -1,0 +1,215 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`chapter_one_wal_exits_preserve_ownership`).
+// expect: 0
+// A single-slot WAL with an injectable, definite flush failure.
+const RADIX: u64 = 2;
+const CRC_POLYNOMIAL: u64 = 7;
+const HIGH_BIT: u64 = 128;
+const BYTE_MASK: u64 = 255;
+
+copy struct Broker {
+    index: u64,
+    metrics: u64,
+    config: u64
+}
+
+copy struct Reservation {
+    active: bool,
+    slot: u64,
+    released_page: u64,
+    pinned: bool
+}
+
+copy struct Storage {
+    binding: Reservation,
+    recycled_payload: u64,
+    flushed: bool,
+    recycled: bool,
+    fail_flush: bool
+}
+
+affine struct RecordBatch {
+    payload: u8,
+    crc: u8
+}
+
+linear struct BufferPoolSlice {
+    page: u64
+}
+
+linear struct WriteTxn {
+    wal_slot: u64,
+    dirty_pages: BufferPoolSlice
+}
+
+copy enum IoError {
+    BadCrc,
+    Overflow,
+    Flush
+}
+
+fn max_count() -> u64 {
+    18446744073709551615
+}
+
+fn crc_step(value: u64) -> u64 {
+    let shifted = (value *% RADIX) & BYTE_MASK;
+    if value >= HIGH_BIT {
+        shifted ^ CRC_POLYNOMIAL
+    } else {
+        shifted
+    }
+}
+
+fn crc_nibble(value: u64) -> u64 {
+    crc_step(crc_step(crc_step(crc_step(value))))
+}
+
+fn validate_crc(in batch: RecordBatch) -> bool {
+    crc_nibble(crc_nibble(widen_u64(batch.payload))) == widen_u64(batch.crc)
+}
+
+fn begin_txn(
+    inout store.{binding.active, binding.pinned, binding.slot}: Storage,
+    slot: u64
+) -> WriteTxn {
+    store.binding.active = true;
+    store.binding.slot = slot;
+    store.binding.pinned = true;
+    WriteTxn { wal_slot: slot, dirty_pages: BufferPoolSlice { page: slot } }
+}
+
+fn release_slice(inout store.{pinned, released_page}: Reservation, sink pages: BufferPoolSlice) {
+    let BufferPoolSlice { page } = pages;
+    store.released_page = page;
+    store.pinned = false;
+}
+
+impl WriteTxn {
+    fn abort(sink self, inout store: Reservation) {
+        let WriteTxn { wal_slot, dirty_pages } = self;
+        store.active = store.slot != wal_slot;
+        release_slice(inout store, sink dirty_pages);
+    }
+
+    fn commit(
+        sink self,
+        inout binding: Reservation,
+        inout flushed: bool,
+        fail_flush: bool
+    ) -> Result[u64, IoError] {
+        if fail_flush {
+            self.abort(inout binding);
+            Err(IoError::Flush)
+        } else {
+            let WriteTxn { wal_slot, dirty_pages } = self;
+            flushed = true;
+            binding.active = false;
+            release_slice(inout binding, sink dirty_pages);
+            Ok(wal_slot)
+        }
+    }
+}
+
+fn recycle_batch(inout store.{recycled, recycled_payload}: Storage, sink batch: RecordBatch) {
+    store.recycled_payload = widen_u64(batch.payload);
+    store.recycled = true;
+}
+
+fn append_batch(
+    inout broker.{index, metrics}: Broker,
+    in config: u64,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> Result[u64, IoError] {
+    let tx = begin_txn(inout store, config);
+    if !validate_crc(in batch) {
+        recycle_batch(inout store, sink batch);
+        tx.abort(inout store.binding);
+        Err(IoError::BadCrc)
+    } else if broker.metrics == max_count() {
+        recycle_batch(inout store, sink batch);
+        tx.abort(inout store.binding);
+        Err(IoError::Overflow)
+    } else {
+        match tx.commit(inout store.binding, inout store.flushed, in store.fail_flush) {
+            Err(err) => {
+                recycle_batch(inout store, sink batch);
+                Err(err)
+            },
+            Ok(slot) => {
+                broker.index = widen_u64(batch.payload);
+                broker.metrics = broker.metrics +% 1;
+                Ok(slot)
+            },
+        }
+    }
+}
+
+fn append_or_fail(
+    inout broker: Broker,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> u64 eff [Fail[IoError]] {
+    append_batch(inout broker, in broker.config, inout store, sink batch)?
+}
+
+fn exercise(count: u64, crc: u8, fail_flush: bool, expected: u64) -> bool {
+    let mut broker = Broker { index: 9, metrics: count, config: 42 };
+    let mut store = Storage {
+        binding: Reservation { active: false, slot: 0, released_page: 0, pinned: false },
+        recycled_payload: 0,
+        flushed: false,
+        recycled: false,
+        fail_flush
+    };
+    let batch = RecordBatch { payload: 1, crc };
+    let result: Result[u64, IoError] = handle Fail[IoError] in {
+        append_or_fail(inout broker, inout store, sink batch)
+    } with {
+        return value => Ok(value),
+        raise(err, _) => Err(err),
+    };
+    let clean = !store.binding.active
+        && !store.binding.pinned
+        && broker.config == 42
+        && store.binding.released_page == 42;
+    match result {
+        Ok(slot) =>
+            clean
+                && expected == 0
+                && slot == 42
+                && store.flushed
+                && !store.recycled
+                && broker.index == 1
+                && broker.metrics == count +% 1,
+        Err(err) => {
+            let code: u64 = match err {
+                IoError::BadCrc => 1,
+                IoError::Overflow => 2,
+                IoError::Flush => 3,
+            };
+            clean
+                && expected == code
+                && !store.flushed
+                && store.recycled
+                && store.recycled_payload == 1
+                && broker.index == 9
+                && broker.metrics == count
+        },
+    }
+}
+
+pub fn main() -> u64 {
+    if exercise(0, 7, false, 0)
+        && exercise(0, 0, false, 1)
+        && exercise(max_count(), 7, false, 2)
+        && exercise(0, 7, true, 3)
+        && exercise(max_count(), 0, true, 1)
+        && exercise(max_count(), 7, true, 2)
+        && exercise(max_count() -% 1, 7, false, 0)
+    {
+        0
+    } else {
+        1
+    }
+}

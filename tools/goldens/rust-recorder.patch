@@ -85,6 +85,248 @@ index 000000000..8a2750d5d
 +        assert!(report.counterexample.is_none());
 +    }
 +}
+diff --git a/crates/vesper-crucible/vesper/src/lib.ves b/crates/vesper-crucible/vesper/src/lib.ves
+index cc1847585..b13ec7149 100644
+--- a/crates/vesper-crucible/vesper/src/lib.ves
++++ b/crates/vesper-crucible/vesper/src/lib.ves
+@@ -291,8 +291,8 @@ pub fn source_draw(
+ // the wrapper records flag, byte, flag, ...; `code` is `Overrun` when a draw
+ // failed, and the draws before it stay realized.
+ pub struct Drawn {
+-    code: u64,
+-    values: ChunkSeq[u64]
++    pub code: u64,
++    pub values: ChunkSeq[u64]
+ }
+ 
+ pub fn source_draw_bytes(
+diff --git a/crates/vesper-ebpf/tests/record_depth.rs b/crates/vesper-ebpf/tests/record_depth.rs
+new file mode 100644
+index 000000000..65e92a867
+--- /dev/null
++++ b/crates/vesper-ebpf/tests/record_depth.rs
+@@ -0,0 +1,202 @@
++//! Calls the recorded exports at the values their branches turn on (shifts past the width, the
++//! sign bit, every helper of every program type, kinds past the last BTF kind, every threshold
++//! side of the mitigator's decision, column bits of line info). Not an assertion about the
++//! answers: a recording at the tag runs it so that a golden carries these rows, which a sample of
++//! the corpus tests' millions of calls does not reliably hold.
++
++mod common;
++
++use vesper_ebpf::btf::Btf;
++use vesper_ebpf::btf_ext::{build, parse_ext};
++use vesper_ebpf::helpers::{self, SUPPORTED};
++use vesper_ebpf::insn::AluOp;
++use vesper_ebpf::interp::alu_concrete;
++use vesper_ebpf::mitigator::reference_decision;
++use vesper_ebpf::program::{LineInfo, ProgramType};
++use vesper_ebpf::insn::{JmpOp, Reg, Size};
++use vesper_ebpf::interp::{Env, run_xdp};
++use vesper_ebpf::{Asm, VerifierPolicy, verify};
++use vesper_ebpf::wire::{WireFrame, ETH_P_IPV4, EthIpv4TcpWire, IPPROTO_TCP, TCP_FLAG_ACK, TCP_FLAG_SYN};
++
++#[test]
++fn alu_at_the_edges_of_every_width() {
++    let ops = [
++        AluOp::Add,
++        AluOp::Sub,
++        AluOp::Mul,
++        AluOp::Div,
++        AluOp::SDiv,
++        AluOp::Or,
++        AluOp::And,
++        AluOp::Lsh,
++        AluOp::Rsh,
++        AluOp::Neg,
++        AluOp::Mod,
++        AluOp::SMod,
++        AluOp::Xor,
++        AluOp::Mov,
++        AluOp::MovSx(8),
++        AluOp::MovSx(16),
++        AluOp::MovSx(32),
++        AluOp::Arsh,
++    ];
++    let values = [5u64, 0x8000_0000, 1 << 63, u64::MAX];
++    let amounts = [1u64, 32, 63, 64];
++    for op in ops {
++        for wide in [false, true] {
++            for a in values {
++                for b in amounts {
++                    let _ = alu_concrete(op, wide, a, b);
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn every_helper_of_every_program_type() {
++    for t in ProgramType::ALL {
++        for (id, _) in SUPPORTED {
++            let _ = helpers::allowed(t, *id);
++        }
++        for id in [-1, 0, 1000] {
++            let _ = helpers::allowed(t, id);
++        }
++    }
++}
++
++fn packet(flags: u16, ether_type: u16) -> Vec<u8> {
++    EthIpv4TcpWire {
++        dst_mac: [2, 0, 0, 0, 0, 1],
++        src_mac: [2, 0, 0, 0, 0, 2],
++        ether_type,
++        ver_ihl: 0x45,
++        total_len: 40,
++        ttl: 64,
++        proto: IPPROTO_TCP,
++        src_ipv4: 0xc0a8_0001,
++        dst_ipv4: 0x0a00_0001,
++        src_port: 40000,
++        dst_port: 80,
++        seq_num: 1,
++        data_offset_flags: (5 << 12) | flags,
++        window_size: 1024,
++        ..Default::default()
++    }
++    .encode()
++}
++
++#[test]
++fn the_mitigator_decision_on_each_side_of_every_threshold() {
++    let packets = [
++        packet(TCP_FLAG_SYN, ETH_P_IPV4),
++        packet(TCP_FLAG_ACK, ETH_P_IPV4),
++        packet(TCP_FLAG_SYN | TCP_FLAG_ACK, ETH_P_IPV4),
++        packet(TCP_FLAG_SYN, 0x86dd),
++        packet(TCP_FLAG_SYN, ETH_P_IPV4)[..30].to_vec(),
++    ];
++    for p in &packets {
++        for threshold in [0u64, 1, 3, 5, 100] {
++            let _ = reference_decision(p, None, threshold);
++            for prior in 0..=6u64 {
++                let _ = reference_decision(p, Some(prior), threshold);
++            }
++            let _ = reference_decision(p, Some(threshold.saturating_sub(1)), threshold);
++            let _ = reference_decision(p, Some(threshold), threshold);
++            let _ = reference_decision(p, Some(threshold + 1), threshold);
++        }
++    }
++}
++
++/// A BTF blob of one type of `kind` (and the bytes that kind carries after its header).
++fn blob(kind: u32) -> Vec<u8> {
++    let extra = match kind {
++        1 | 14 | 17 => 4,
++        3 => 12,
++        _ => 0,
++    };
++    let mut types = Vec::new();
++    types.extend(0u32.to_le_bytes());
++    types.extend((kind << 24).to_le_bytes());
++    types.extend(4u32.to_le_bytes());
++    types.extend(std::iter::repeat(0u8).take(extra));
++    let mut b = Vec::new();
++    b.extend(0xeb9fu16.to_le_bytes());
++    b.extend([1u8, 0]);
++    b.extend(24u32.to_le_bytes());
++    b.extend(0u32.to_le_bytes());
++    b.extend((types.len() as u32).to_le_bytes());
++    b.extend((types.len() as u32).to_le_bytes());
++    b.extend(1u32.to_le_bytes());
++    b.extend(types);
++    b.push(0);
++    b
++}
++
++#[test]
++fn btf_kinds_past_the_last() {
++    for kind in 0..32 {
++        let _ = Btf::parse(&blob(kind));
++    }
++}
++
++#[test]
++fn line_info_columns_and_lines() {
++    let case = common::corpus::corpus().into_iter().next().unwrap();
++    for col in [0u32, 1, 255, 256, 511, 512, 513, 1023, 1024, 4000] {
++        for line in [0u32, 1, 4095, 4096, 1 << 20, (1 << 22) - 1, 1 << 22] {
++            let mut prog = case.prog.clone();
++            prog.lines.push(LineInfo {
++                slot: 0,
++                file: "a.ves".to_owned(),
++                text: String::new(),
++                line,
++                col,
++            });
++            if let Ok(obj) = build(&prog, "xdp") {
++                if let Ok(btf) = Btf::parse(&obj.btf) {
++                    let _ = parse_ext(&btf, &obj.ext, "xdp");
++                }
++            }
++        }
++    }
++}
++
++/// `r2 = data; r3 = data_end; if r2 + range > r3 goto out; r0 = *(size *)(r2 + off)`.
++fn packet_read(range: i32, size: Size, off: i16) -> vesper_ebpf::Program {
++    let mut a = Asm::new();
++    let out = a.label();
++    a.ldx(Size::W, Reg::R2, Reg::R1, 0);
++    a.ldx(Size::W, Reg::R3, Reg::R1, 4);
++    a.mov64(Reg::R4, Reg::R2);
++    a.add64(Reg::R4, range);
++    a.jmp(JmpOp::Gt, Reg::R4, Reg::R3, out);
++    a.ldx(size, Reg::R0, Reg::R2, off);
++    a.bind(out).unwrap();
++    a.mov64(Reg::R0, 2);
++    a.exit();
++    a.finish("depth", vesper_ebpf::ProgramType::Xdp).unwrap()
++}
++
++#[test]
++fn packet_reads_on_each_side_of_the_checked_range() {
++    for (size, width) in [(Size::B, 1i16), (Size::W, 4), (Size::DW, 8)] {
++        for off in [-1i16, 0, 4 - width, 5 - width, 6 - width] {
++            let _ = verify(&packet_read(4, size, off), &VerifierPolicy::default());
++        }
++    }
++}
++
++#[test]
++fn packet_reads_around_data_when_run() {
++    let packet = [7u8; 16];
++    for off in [-2i16, -1, 0, 15, 16] {
++        let mut a = Asm::new();
++        a.ldx(Size::W, Reg::R2, Reg::R1, 0);
++        a.ldx(Size::B, Reg::R0, Reg::R2, off);
++        a.exit();
++        let prog = a.finish("depth", vesper_ebpf::ProgramType::Xdp).unwrap();
++        let mut env = Env::new(&prog);
++        let _ = run_xdp(&prog, &mut env, &packet);
++    }
++}
+diff --git a/crates/vesper-ebpf/vesper/src/verifier.ves b/crates/vesper-ebpf/vesper/src/verifier.ves
+index 9b9d2cea7..5e790ff8a 100644
+--- a/crates/vesper-ebpf/vesper/src/verifier.ves
++++ b/crates/vesper-ebpf/vesper/src/verifier.ves
+@@ -4198,10 +4198,10 @@ pub struct Outcome {
+     // `msg`; [2, variant, a, b] on a decode error (0 TruncatedProgram
+     // len, 1 BadRegister pc reg, 2 InvalidOpcode pc code,
+     // 3 ReservedFieldSet pc field, 4 BrokenLdImm64 pc).
+-    words: ChunkSeq[u64],
+-    rule: ChunkSeq[u8],
+-    msg: ChunkSeq[u8],
+-    widenings: u64
++    pub words: ChunkSeq[u64],
++    pub rule: ChunkSeq[u8],
++    pub msg: ChunkSeq[u8],
++    pub widenings: u64
+ }
+ 
+ // A decode error as one word: variant | b << 4 | a << 12.
 diff --git a/crates/vesper-port-abi/Cargo.toml b/crates/vesper-port-abi/Cargo.toml
 index 90af8a2fe..f74261f47 100644
 --- a/crates/vesper-port-abi/Cargo.toml
@@ -112,10 +354,10 @@ index 0a2b3d3ec..4cd0899f3 100644
  mod mirror;
 diff --git a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
 new file mode 100644
-index 000000000..b67970444
+index 000000000..b72346643
 --- /dev/null
 +++ b/crates/vesper-port-abi/src/record.rs
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,464 @@
 +//! Records the calls a generated binding makes into the Vesper library, as the
 +//! "calls v1" golden (feature `record`; used only while recording at the
 +//! `rust-compiler-final` tag). `vesper-port-harness` rewrites the binding so
@@ -234,6 +476,8 @@ index 000000000..b67970444
 +    let mut out = String::from(WORDS_PREFIX);
 +    let mut buf = std::vec![0u64; T::WORDS];
 +    for (i, item) in items.iter().enumerate() {
++        // A variant that writes fewer words than the type has must leave zeros, not the last item's words.
++        buf.fill(0);
 +        item.put(&mut buf);
 +        for (j, w) in buf.iter().enumerate() {
 +            if i + j > 0 {
@@ -580,10 +824,10 @@ index 000000000..b67970444
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 000000000..7831af628
+index 000000000..fcbe036b8
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1699 @@
+@@ -0,0 +1,1831 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -618,6 +862,8 @@ index 000000000..7831af628
 +const DEFAULT_MAX_ROW_BYTES: usize = 6000;
 +/// Prefix of the rows of a session (see `vesper_port_abi::record::SESSION_MARK`).
 +const SESSION_MARK: char = '~';
++/// Stands in for a session's rows while `merge` collects the longest copy of each.
++const SESSION_PLACEHOLDER: &str = "\u{0}session:";
 +/// The token of a session row that names its function: the first is the session id and step.
 +const SESSION_FUNCTION_TOKEN: usize = 1;
 +/// What a failing row has between its call and its error token, with and without the space after.
@@ -671,6 +917,7 @@ index 000000000..7831af628
 +    U64,
 +    Usize,
 +    Bool,
++    I16,
 +    I32,
 +    I64,
 +    F32,
@@ -686,6 +933,7 @@ index 000000000..7831af628
 +            "u64" => Sc::U64,
 +            "usize" => Sc::Usize,
 +            "bool" => Sc::Bool,
++            "i16" => Sc::I16,
 +            "i32" => Sc::I32,
 +            "i64" => Sc::I64,
 +            "f32" => Sc::F32,
@@ -701,6 +949,7 @@ index 000000000..7831af628
 +            Sc::U64 => "u64",
 +            Sc::Usize => "usize",
 +            Sc::Bool => "bool",
++            Sc::I16 => "i16",
 +            Sc::I32 => "i32",
 +            Sc::I64 => "i64",
 +            Sc::F32 => "f32",
@@ -712,7 +961,7 @@ index 000000000..7831af628
 +        match self {
 +            Sc::U64 => v.to_string(),
 +            Sc::Bool => format!("if {v} {{ 1 }} else {{ 0 }}"),
-+            Sc::I32 => format!("wrapping_u64(widen_i64({v}))"),
++            Sc::I16 | Sc::I32 => format!("wrapping_u64(widen_i64({v}))"),
 +            Sc::I64 => format!("wrapping_u64({v})"),
 +            Sc::F64 => format!("to_bits_f64({v})"),
 +            Sc::F32 => format!("widen_u64(to_bits_f32({v}))"),
@@ -725,6 +974,7 @@ index 000000000..7831af628
 +            Sc::U64 => e.to_string(),
 +            Sc::Usize => format!("size_of_word({e})"),
 +            Sc::Bool => format!("{e} != 0"),
++            Sc::I16 => format!("wrapping_i16(wrapping_u16({e}))"),
 +            Sc::I32 => format!("wrapping_i32(wrapping_u32({e}))"),
 +            Sc::I64 => format!("wrapping_i64({e})"),
 +            Sc::U32 => format!("wrapping_u32({e})"),
@@ -787,6 +1037,8 @@ index 000000000..7831af628
 +    params: Vec<Param>,
 +    ret: Ty,
 +    fail: Option<Ty>,
++    /// The function returns a `Result[ret, fail]` value instead of raising `Fail`.
++    result: bool,
 +}
 +
 +#[derive(Default)]
@@ -1084,8 +1336,16 @@ index 000000000..7831af628
 +        },
 +    };
 +    let ret_text = ret_text.trim().trim_start_matches("->").trim();
-+    let ret = parse_ty(ret_text, known)?;
 +    let mut fail = None;
++    let mut result = false;
++    let ret = match ret_text.strip_prefix("Result[").and_then(|r| r.strip_suffix(']')).map(split_top) {
++        Some(parts) if parts.len() == 2 => {
++            fail = Some(parse_ty(parts[1].trim(), known)?);
++            result = true;
++            parse_ty(parts[0].trim(), known)?
++        }
++        _ => parse_ty(ret_text, known)?,
++    };
 +    if let Some(eff) = eff_text {
 +        let inner = eff.trim().trim_start_matches('[').trim_end_matches(']');
 +        for e in split_top(inner) {
@@ -1096,7 +1356,7 @@ index 000000000..7831af628
 +            }
 +        }
 +    }
-+    Ok(Func { name, params, ret, fail })
++    Ok(Func { name, params, ret, fail, result })
 +}
 +
 +fn snake(name: &str) -> String {
@@ -1135,7 +1395,7 @@ index 000000000..7831af628
 +fn key(t: &Ty) -> String {
 +    match t {
 +        Ty::Scalar(Sc::U64) => "word".into(),
-+        Ty::Scalar(Sc::Usize) => "size".into(),
++        Ty::Scalar(Sc::Usize) => "usize".into(),
 +        Ty::Scalar(s) => s.text().into(),
 +        Ty::Named(n) => snake(n),
 +        _ => unreachable!("no key"),
@@ -1154,6 +1414,19 @@ index 000000000..7831af628
 +                _ => 0,
 +            },
 +            _ => 0,
++        }
++    }
++
++    /// Whether a value of the type is a fixed run of words: scalars, and structs and enums of those.
++    fn is_words(&self, t: &Ty) -> bool {
++        match t {
++            Ty::Scalar(_) => true,
++            Ty::Named(n) => match self.decls.get(n) {
++                Some(Decl::Struct(fs)) => fs.iter().all(|f| self.is_words(&f.ty)),
++                Some(Decl::Enum(vs)) => vs.iter().all(|v| v.fields.iter().all(|f| self.is_words(&f.ty))),
++                _ => false,
++            },
++            _ => false,
 +        }
 +    }
 +
@@ -1204,7 +1477,9 @@ index 000000000..7831af628
 +    lines
 +        .windows(2)
 +        .filter(|w| w[1].trim_start().starts_with("words: [u64;"))
-+        .filter_map(|w| w[0].trim().strip_prefix("pub struct ").map(|r| r.trim_end_matches('{').trim().to_string()))
++        .filter_map(|w| w[0].trim().strip_prefix("pub struct ").map(|r| r.trim_end_matches('{').trim()))
++        // The binding spells a type with its module path (`vesper__ebpf__verifier__Pools`); the sources name it `Pools`.
++        .map(|r| r.rsplit("__").next().unwrap_or(r).to_string())
 +        .collect()
 +}
 +
@@ -1257,7 +1532,7 @@ index 000000000..7831af628
 +                format!("next_{}", key(t))
 +            }
 +            Ty::Named(n) => format!("next_{}", snake(n)),
-+            _ => unreachable!(),
++            _ => panic!("no word reader for {}", ty_text(t)),
 +        }
 +    }
 +}
@@ -1282,9 +1557,15 @@ index 000000000..7831af628
 +                return Err(format!("`inout` parameter of type `{n}`"));
 +            }
 +        }
++        if let Ty::Named(n) = &p.ty {
++            if !sessions.contains(n) && !model.is_words(&p.ty) {
++                return Err(format!("parameter of type `{n}`, which has fields that are not words"));
++            }
++        }
 +        match &p.ty {
 +            Ty::Str | Ty::Scalar(_) | Ty::Named(_) | Ty::Slice(_) => {}
 +            Ty::Seq(_) if p.mode == "sink" => {}
++            Ty::Option(e) if matches!(**e, Ty::Scalar(_)) && p.mode != "inout" => {}
 +            other => return Err(format!("parameter of type `{}`", ty_text(other))),
 +        }
 +        model.reach(&p.ty, used)?;
@@ -1524,7 +1805,16 @@ index 000000000..7831af628
 +    let mut header: Vec<String> = Vec::new();
 +    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
 +    let mut rows: Vec<String> = Vec::new();
++    // A session id is a digest of its rows, so the same id in a later input is the same session
++    // (replaying both would make two handles where the recording had one), and a plain row seen
++    // before adds nothing.
++    let mut seen_rows: BTreeSet<String> = BTreeSet::new();
++    // A trimmed copy of a session keeps its id, so inputs may hold different prefixes of one
++    // session: keep the longest, in the place its first copy took.
++    let mut sessions: BTreeMap<String, Vec<String>> = BTreeMap::new();
 +    for (n, input) in inputs.iter().enumerate() {
++        let mut here: BTreeMap<String, Vec<String>> = BTreeMap::new();
++        let mut rows_here: BTreeSet<String> = BTreeSet::new();
 +        for line in fs::read_to_string(input).unwrap().lines() {
 +            if line.starts_with('#') {
 +                if n == 0 {
@@ -1533,10 +1823,41 @@ index 000000000..7831af628
 +            } else if let Some(rest) = line.strip_prefix('@') {
 +                blobs.insert(rest.split_once(' ').unwrap().0.to_string(), line.to_string());
 +            } else if !line.is_empty() {
-+                rows.push(line.to_string());
++                if line.starts_with(SESSION_MARK) {
++                    let id = line.split('.').next().unwrap_or("").to_string();
++                    here.entry(id).or_default().push(line.to_string());
++                } else {
++                    if seen_rows.contains(line) {
++                        continue;
++                    }
++                    rows_here.insert(line.to_string());
++                    rows.push(line.to_string());
++                }
 +            }
 +        }
++        for (id, lines) in here {
++            match sessions.get_mut(&id) {
++                Some(kept) => {
++                    if lines.len() > kept.len() {
++                        *kept = lines;
++                    }
++                }
++                None => {
++                    // The marker row stands where the session first appeared.
++                    rows.push(format!("{SESSION_PLACEHOLDER}{id}"));
++                    sessions.insert(id, lines);
++                }
++            }
++        }
++        seen_rows.extend(rows_here);
 +    }
++    let rows: Vec<String> = rows
++        .into_iter()
++        .flat_map(|row| match row.strip_prefix(SESSION_PLACEHOLDER) {
++            Some(id) => sessions[id].clone(),
++            None => vec![row],
++        })
++        .collect();
 +    let mut out = String::new();
 +    for line in header.iter().chain(blobs.values()).chain(rows.iter()) {
 +        out.push_str(line);
@@ -1591,8 +1912,25 @@ index 000000000..7831af628
 +        .filter(|p| p.extension().map(|e| e == "ves").unwrap_or(false))
 +        .collect();
 +    files.sort();
++    // The module of each type: the library root re-exports only functions, so a type is imported from its file's module.
++    let mut type_module: BTreeMap<String, String> = BTreeMap::new();
 +    for f in files {
-+        sources.push_str(&fs::read_to_string(f).unwrap());
++        let text = fs::read_to_string(&f).unwrap();
++        let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
++        if stem != "lib" {
++            for (header, _) in items(&strip_comments(&text)) {
++                let words: Vec<&str> = header.split_whitespace().collect();
++                if words.first() != Some(&"pub") {
++                    continue;
++                }
++                if let Some(i) = words.iter().position(|w| *w == "struct" || *w == "enum") {
++                    if let Some(name) = words.get(i + 1) {
++                        type_module.insert(name.to_string(), stem.clone());
++                    }
++                }
++            }
++        }
++        sources.push_str(&text);
 +        sources.push('\n');
 +    }
 +    let loom = fs::read_to_string(lib_dir.join("Loom.toml")).unwrap();
@@ -1728,11 +2066,15 @@ index 000000000..7831af628
 +        if let (Some(e), false) = (&f.fail, plain_failure) {
 +            let r = ty_text(&f.ret);
 +            let et = ty_text(e);
-+            let _ = writeln!(
-+                tries,
-+                "fn try_{fname}({}) -> Result[{r}, {et}] {{\n    handle Fail[{et}] in {{\n        Result::Ok[{r}, {et}]({call})\n    }} with {{\n        return v => v,\n        raise(e, _) => Result::Err[{r}, {et}](e),\n    }}\n}}\n",
-+                header_params.join(", ")
-+            );
++            if f.result {
++                let _ = writeln!(tries, "fn try_{fname}({}) -> Result[{r}, {et}] {{\n    {call}\n}}\n", header_params.join(", "));
++            } else {
++                let _ = writeln!(
++                    tries,
++                    "fn try_{fname}({}) -> Result[{r}, {et}] {{\n    handle Fail[{et}] in {{\n        Result::Ok[{r}, {et}]({call})\n    }} with {{\n        return v => v,\n        raise(e, _) => Result::Err[{r}, {et}](e),\n    }}\n}}\n",
++                    header_params.join(", ")
++                );
++            }
 +        }
 +        if session {
 +            let _ = writeln!(checks, "fn step_{fname}(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {{");
@@ -1808,6 +2150,23 @@ index 000000000..7831af628
 +                            format!("items_{}(in text, in ix, c, at)", key(e))
 +                        }
 +                    }
++                }
++                Ty::Option(e) => {
++                    // An `Option` of a scalar is two words: whether it is there, then the value.
++                    let Ty::Scalar(sc) = &**e else { unreachable!() };
++                    need.words = true;
++                    need.word = true;
++                    if *sc == Sc::Usize {
++                        need.size = true;
++                    }
++                    pass.push(format!("a{i}"));
++                    let value = sc.from_word(&format!("word_at(in ow{i}.as_slice(), OPTION_VALUE_AT)"));
++                    let _ = write!(
++                        checks,
++                        "    let ow{i} = arg_words(in text, in ix, c, at);\n    let mut o{i}: Option[{}] = Option::None;\n    if word_at(in ow{i}.as_slice(), OPTION_TAG_AT) != OPTION_NONE {{\n        o{i} = Option::Some({value});\n    }}\n",
++                        sc.text()
++                    );
++                    format!("o{i}")
 +                }
 +                Ty::Scalar(sc) => {
 +                    need.word = true;
@@ -2132,12 +2491,17 @@ index 000000000..7831af628
 +    }
 +
 +
-+    // Sessions: the handles a replay holds, by the number the recording gave them.
++    // Sessions: the handles a replay holds, by the number the recording gave them. A handle type no
++    // replayed function takes or returns (its functions were not recorded) has no table.
++    let table_types: BTreeSet<&String> = session_types
++        .iter()
++        .filter(|n| funcs.iter().any(|f| matches!(&f.ret, Ty::Named(r) if r == *n) || f.params.iter().any(|p| matches!(&p.ty, Ty::Named(r) if r == *n))))
++        .collect();
 +    let mut tables = String::new();
-+    if !session_types.is_empty() {
++    if !table_types.is_empty() {
 +        let mut fields = String::from("    next: u64,\n");
 +        let mut init = String::from("next: 0");
-+        for n in &session_types {
++        for n in &table_types {
 +            let s = snake(n);
 +            let _ = writeln!(fields, "    {s}_table: ChunkSeq[{n}],\n    {s}_at: ChunkSeq[u64],");
 +            let _ = write!(init, ", {s}_table: ChunkSeq::new[{n}](), {s}_at: ChunkSeq::new[u64]()");
@@ -2161,9 +2525,17 @@ index 000000000..7831af628
 +    for s in &skipped {
 +        let _ = writeln!(out, "// Not replayed: {s}.");
 +    }
-+    let mut imports: Vec<String> = used.iter().cloned().collect();
++    let mut imports: Vec<String> = used.iter().filter(|n| !type_module.contains_key(*n)).cloned().collect();
 +    imports.extend(funcs.iter().map(|f| f.name.clone()));
 +    imports.sort();
++    let mut by_module: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
++    for n in used.iter().filter(|n| type_module.contains_key(*n)) {
++        by_module.entry(&type_module[n]).or_default().push(n);
++    }
++    for (module, names) in &by_module {
++        let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
++        let _ = writeln!(out, "use {package}::{module}::{{{}}};", names.join(", "));
++    }
 +    let _ = writeln!(out, "use {package}::{{{}}};", imports.join(", "));
 +    let mut g = vec!["Call", "Index", "arg", "call", "call_count", "index", "matches", "name", "push_word", "push_words", "push_bytes"];
 +    if need.word {
@@ -2186,8 +2558,12 @@ index 000000000..7831af628
 +    let _ = writeln!(out, "\nfn golden() -> Str {{\n    include_str(\"data/{data_name}\")\n}}\n");
 +    out.push_str("fn word_at(in w: Slice[u64], i: u64) -> u64 {\n    match w.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => 0,\n    }\n}\n\n");
 +    out.push_str("fn next_word(in w: Slice[u64], inout at: u64) -> u64 {\n    let v = word_at(in w, at);\n    at = wrapping_add(at, 1);\n    v\n}\n\n");
-+    if funcs.iter().any(|f| matches!(f.ret, Ty::Option(_))) {
++    let option_param = funcs.iter().any(|f| f.params.iter().any(|p| matches!(p.ty, Ty::Option(_))));
++    if option_param || funcs.iter().any(|f| matches!(f.ret, Ty::Option(_))) {
 +        out.push_str("// The tags of `Option`.\nconst OPTION_NONE: u64 = 0;\nconst OPTION_SOME: u64 = 1;\n\n");
++    }
++    if option_param {
++        out.push_str("// Where an `Option` argument keeps its tag and its value among the argument's words.\nconst OPTION_TAG_AT: u64 = 0;\nconst OPTION_VALUE_AT: u64 = 1;\n\n");
 +    }
 +    if need.arg_first_plain {
 +        out.push_str("// The position of a plain row's first argument: its name is the row's own first token.\nconst ARG_FIRST_PLAIN: u64 = 0;\n\n");
@@ -2315,10 +2691,10 @@ index 74878a0b8..c5908a188 100644
                      "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",
 diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
 new file mode 100644
-index 000000000..63eef9801
+index 000000000..12e9a9f20
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/record.rs
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,415 @@
 +//! Golden recording (used only at the `rust-compiler-final` tag): rewrites a
 +//! generated binding so that each `pub fn` reports its call to
 +//! `vesper_port_abi::record`. Handles the flat export ABI: scalars and
@@ -2423,6 +2799,8 @@ index 000000000..63eef9801
 +            "[u8]" => Kind::MutBytes,
 +            _ if inner.starts_with('[') && inner.ends_with(']') => Kind::MutSlice,
 +            _ if handles.iter().any(|h| h == inner) => return None,
++            // An output vector the callee grows: not a flat value.
++            _ if inner.starts_with("Vec<") => return None,
 +            _ if inner.contains('\'') || inner.contains("dyn ") || inner.contains("impl ") => return None,
 +            _ => Kind::MutAbi,
 +        });
@@ -2506,7 +2884,9 @@ index 000000000..63eef9801
 +    let mut tokens = Vec::new();
 +    for (name, ty) in accessors(binding, handle) {
 +        // The Vesper struct's `pub` fields only: the rest is scratch state.
-+        if public.get(handle).is_some_and(|fields| !fields.contains(&name)) {
++        // The binding spells the type with its module path (`vesper__ebpf__verifier__Pools`), the sources without.
++        let source_name = handle.rsplit("__").next().unwrap_or(handle);
++        if public.get(source_name).is_some_and(|fields| !fields.contains(&name)) {
 +            continue;
 +        }
 +        tokens.push(field_token(value, &name, &ty)?);
@@ -2780,6 +3160,1905 @@ index 000000000..84546c93b
 +        assert_eq!(text.parse::<f64>().unwrap().to_bits(), bits, "{text}");
 +    }
 +}
+diff --git a/crates/vesper-silicon/port/binding.rs b/crates/vesper-silicon/port/binding.rs
+index 69cee6494..34d4661e6 100644
+--- a/crates/vesper-silicon/port/binding.rs
++++ b/crates/vesper-silicon/port/binding.rs
+@@ -517,6 +517,7 @@ impl Aplic {
+ 
+ impl Drop for Aplic {
+     fn drop(&mut self) {
++        vesper_port_abi::record::forget("Aplic", &self.words);
+         // SAFETY: the handle owns its words and is dropped once.
+         unsafe { vesper_silicon_Aplic_drop(self.words.as_mut_ptr()) };
+     }
+@@ -614,6 +615,7 @@ impl Fabric {
+ 
+ impl Drop for Fabric {
+     fn drop(&mut self) {
++        vesper_port_abi::record::forget("Fabric", &self.words);
+         // SAFETY: the handle owns its words and is dropped once.
+         unsafe { vesper_silicon_Fabric_drop(self.words.as_mut_ptr()) };
+     }
+@@ -876,6 +878,7 @@ impl Imsic {
+ 
+ impl Drop for Imsic {
+     fn drop(&mut self) {
++        vesper_port_abi::record::forget("Imsic", &self.words);
+         // SAFETY: the handle owns its words and is dropped once.
+         unsafe { vesper_silicon_Imsic_drop(self.words.as_mut_ptr()) };
+     }
+@@ -1810,6 +1813,16 @@ pub fn live_allocations() -> i64 {
+ 
+ /// Calls `aplic_claimi` of the Vesper library `silicon` (`vesper_silicon_aplic_claimi`).
+ pub fn aplic_claimi(a: &mut Aplic, idc: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_claimi");
++    __rec.handle("Aplic", &a.words, true);
++    __rec.abi(&idc);
++    let __out = aplic_claimi_recorded(a, idc);
++    __rec.after_handle(&a.words, vec![]);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_claimi_recorded(a: &mut Aplic, idc: u64) -> u64 {
+     // SAFETY: `vesper_silicon_aplic_claimi` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1819,6 +1832,14 @@ pub fn aplic_claimi(a: &mut Aplic, idc: u64) -> u64 {
+ 
+ /// Calls `aplic_clone` of the Vesper library `silicon` (`vesper_silicon_aplic_clone`).
+ pub fn aplic_clone(a: &Aplic) -> Aplic {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_clone");
++    __rec.handle("Aplic", &a.words, false);
++    let __out = aplic_clone_recorded(a);
++    __rec.ok_new_handle("Aplic", &__out.words, vec![]);
++    __out
++}
++
++fn aplic_clone_recorded(a: &Aplic) -> Aplic {
+     let mut result = [0u64; 12];
+     // SAFETY: `vesper_silicon_aplic_clone` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -1829,6 +1850,15 @@ pub fn aplic_clone(a: &Aplic) -> Aplic {
+ 
+ /// Calls `aplic_contains` of the Vesper library `silicon` (`vesper_silicon_aplic_contains`).
+ pub fn aplic_contains(a: &Aplic, addr: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_contains");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&addr);
++    let __out = aplic_contains_recorded(a, addr);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_contains_recorded(a: &Aplic, addr: u64) -> bool {
+     // SAFETY: `vesper_silicon_aplic_contains` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1838,6 +1868,15 @@ pub fn aplic_contains(a: &Aplic, addr: u64) -> bool {
+ 
+ /// Calls `aplic_delegated_to` of the Vesper library `silicon` (`vesper_silicon_aplic_delegated_to`).
+ pub fn aplic_delegated_to(a: &Aplic, src: u64) -> Option<u64> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_delegated_to");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&src);
++    let __out = aplic_delegated_to_recorded(a, src);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_delegated_to_recorded(a: &Aplic, src: u64) -> Option<u64> {
+     let mut result = [0u64; 2];
+     // SAFETY: `vesper_silicon_aplic_delegated_to` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -1848,6 +1887,14 @@ pub fn aplic_delegated_to(a: &Aplic, src: u64) -> Option<u64> {
+ 
+ /// Calls `aplic_header` of the Vesper library `silicon` (`vesper_silicon_aplic_header`).
+ pub fn aplic_header(a: &Aplic) -> repr::AplicHdr {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_header");
++    __rec.handle("Aplic", &a.words, false);
++    let __out = aplic_header_recorded(a);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn aplic_header_recorded(a: &Aplic) -> repr::AplicHdr {
+     let mut result = [0u64; 20];
+     // SAFETY: `vesper_silicon_aplic_header` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -1858,6 +1905,15 @@ pub fn aplic_header(a: &Aplic) -> repr::AplicHdr {
+ 
+ /// Calls `aplic_idc_asserted` of the Vesper library `silicon` (`vesper_silicon_aplic_idc_asserted`).
+ pub fn aplic_idc_asserted(a: &Aplic, idc: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_idc_asserted");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&idc);
++    let __out = aplic_idc_asserted_recorded(a, idc);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_idc_asserted_recorded(a: &Aplic, idc: u64) -> bool {
+     // SAFETY: `vesper_silicon_aplic_idc_asserted` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1867,6 +1923,15 @@ pub fn aplic_idc_asserted(a: &Aplic, idc: u64) -> bool {
+ 
+ /// Calls `aplic_is_delegated_here` of the Vesper library `silicon` (`vesper_silicon_aplic_is_delegated_here`).
+ pub fn aplic_is_delegated_here(a: &Aplic, src: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_is_delegated_here");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&src);
++    let __out = aplic_is_delegated_here_recorded(a, src);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_is_delegated_here_recorded(a: &Aplic, src: u64) -> bool {
+     // SAFETY: `vesper_silicon_aplic_is_delegated_here` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1876,6 +1941,15 @@ pub fn aplic_is_delegated_here(a: &Aplic, src: u64) -> bool {
+ 
+ /// Calls `aplic_is_pending` of the Vesper library `silicon` (`vesper_silicon_aplic_is_pending`).
+ pub fn aplic_is_pending(a: &Aplic, src: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_is_pending");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&src);
++    let __out = aplic_is_pending_recorded(a, src);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_is_pending_recorded(a: &Aplic, src: u64) -> bool {
+     // SAFETY: `vesper_silicon_aplic_is_pending` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1885,6 +1959,15 @@ pub fn aplic_is_pending(a: &Aplic, src: u64) -> bool {
+ 
+ /// Calls `aplic_mode` of the Vesper library `silicon` (`vesper_silicon_aplic_mode`).
+ pub fn aplic_mode(a: &Aplic, src: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_mode");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&src);
++    let __out = aplic_mode_recorded(a, src);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_mode_recorded(a: &Aplic, src: u64) -> u64 {
+     // SAFETY: `vesper_silicon_aplic_mode` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1894,6 +1977,24 @@ pub fn aplic_mode(a: &Aplic, src: u64) -> u64 {
+ 
+ /// Calls `aplic_new` of the Vesper library `silicon` (`vesper_silicon_aplic_new`).
+ pub fn aplic_new(base: u64, size: u64, sources: u64, idcs: u64, msi_capable: bool, root: bool, supervisor: bool, children: u64) -> Result<Aplic, AiaFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_new");
++    __rec.abi(&base);
++    __rec.abi(&size);
++    __rec.abi(&sources);
++    __rec.abi(&idcs);
++    __rec.abi(&msi_capable);
++    __rec.abi(&root);
++    __rec.abi(&supervisor);
++    __rec.abi(&children);
++    let __out = aplic_new_recorded(base, size, sources, idcs, msi_capable, root, supervisor, children);
++    match &__out {
++        Ok(__v) => { __rec.ok_new_handle("Aplic", &(*__v).words, vec![]) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn aplic_new_recorded(base: u64, size: u64, sources: u64, idcs: u64, msi_capable: bool, root: bool, supervisor: bool, children: u64) -> Result<Aplic, AiaFault> {
+     let mut result = [0u64; 12];
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_aplic_new` has exactly this signature in the export ABI; every
+@@ -1909,6 +2010,19 @@ pub fn aplic_new(base: u64, size: u64, sources: u64, idcs: u64, msi_capable: boo
+ 
+ /// Calls `aplic_read32` of the Vesper library `silicon` (`vesper_silicon_aplic_read32`).
+ pub fn aplic_read32(a: &mut Aplic, addr: u64) -> Result<u64, AiaFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_read32");
++    __rec.handle("Aplic", &a.words, true);
++    __rec.abi(&addr);
++    let __out = aplic_read32_recorded(a, addr);
++    __rec.after_handle(&a.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn aplic_read32_recorded(a: &mut Aplic, addr: u64) -> Result<u64, AiaFault> {
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_aplic_read32` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -1923,6 +2037,15 @@ pub fn aplic_read32(a: &mut Aplic, addr: u64) -> Result<u64, AiaFault> {
+ 
+ /// Calls `aplic_rectified` of the Vesper library `silicon` (`vesper_silicon_aplic_rectified`).
+ pub fn aplic_rectified(a: &Aplic, src: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_rectified");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&src);
++    let __out = aplic_rectified_recorded(a, src);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_rectified_recorded(a: &Aplic, src: u64) -> bool {
+     // SAFETY: `vesper_silicon_aplic_rectified` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1932,6 +2055,17 @@ pub fn aplic_rectified(a: &Aplic, src: u64) -> bool {
+ 
+ /// Calls `aplic_set_active_here` of the Vesper library `silicon` (`vesper_silicon_aplic_set_active_here`).
+ pub fn aplic_set_active_here(a: &mut Aplic, src: u64, active: bool) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_set_active_here");
++    __rec.handle("Aplic", &a.words, true);
++    __rec.abi(&src);
++    __rec.abi(&active);
++    let __out = aplic_set_active_here_recorded(a, src, active);
++    __rec.after_handle(&a.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn aplic_set_active_here_recorded(a: &mut Aplic, src: u64, active: bool) -> () {
+     // SAFETY: `vesper_silicon_aplic_set_active_here` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1941,6 +2075,16 @@ pub fn aplic_set_active_here(a: &mut Aplic, src: u64, active: bool) -> () {
+ 
+ /// Calls `aplic_set_msi_cfg` of the Vesper library `silicon` (`vesper_silicon_aplic_set_msi_cfg`).
+ pub fn aplic_set_msi_cfg(a: &mut Aplic, c: &repr::MsiCfg) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_set_msi_cfg");
++    __rec.handle("Aplic", &a.words, true);
++    __rec.abi(&c.to_value());
++    let __out = aplic_set_msi_cfg_recorded(a, c);
++    __rec.after_handle(&a.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn aplic_set_msi_cfg_recorded(a: &mut Aplic, c: &repr::MsiCfg) -> () {
+     // SAFETY: `vesper_silicon_aplic_set_msi_cfg` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1950,6 +2094,17 @@ pub fn aplic_set_msi_cfg(a: &mut Aplic, c: &repr::MsiCfg) -> () {
+ 
+ /// Calls `aplic_set_wire` of the Vesper library `silicon` (`vesper_silicon_aplic_set_wire`).
+ pub fn aplic_set_wire(a: &mut Aplic, src: u64, high: bool) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_set_wire");
++    __rec.handle("Aplic", &a.words, true);
++    __rec.abi(&src);
++    __rec.abi(&high);
++    let __out = aplic_set_wire_recorded(a, src, high);
++    __rec.after_handle(&a.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn aplic_set_wire_recorded(a: &mut Aplic, src: u64, high: bool) -> () {
+     // SAFETY: `vesper_silicon_aplic_set_wire` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1959,6 +2114,15 @@ pub fn aplic_set_wire(a: &mut Aplic, src: u64, high: bool) -> () {
+ 
+ /// Calls `aplic_take_msis` of the Vesper library `silicon` (`vesper_silicon_aplic_take_msis`).
+ pub fn aplic_take_msis(a: &mut Aplic) -> Vec<Msi> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_take_msis");
++    __rec.handle("Aplic", &a.words, true);
++    let __out = aplic_take_msis_recorded(a);
++    __rec.after_handle(&a.words, vec![]);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn aplic_take_msis_recorded(a: &mut Aplic) -> Vec<Msi> {
+     // SAFETY: `vesper_silicon_aplic_take_msis` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1968,6 +2132,15 @@ pub fn aplic_take_msis(a: &mut Aplic) -> Vec<Msi> {
+ 
+ /// Calls `aplic_topi` of the Vesper library `silicon` (`vesper_silicon_aplic_topi`).
+ pub fn aplic_topi(a: &Aplic, idc: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_topi");
++    __rec.handle("Aplic", &a.words, false);
++    __rec.abi(&idc);
++    let __out = aplic_topi_recorded(a, idc);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn aplic_topi_recorded(a: &Aplic, idc: u64) -> u64 {
+     // SAFETY: `vesper_silicon_aplic_topi` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -1977,6 +2150,20 @@ pub fn aplic_topi(a: &Aplic, idc: u64) -> u64 {
+ 
+ /// Calls `aplic_write32` of the Vesper library `silicon` (`vesper_silicon_aplic_write32`).
+ pub fn aplic_write32(a: &mut Aplic, addr: u64, v: u64) -> Result<(), AiaFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "aplic_write32");
++    __rec.handle("Aplic", &a.words, true);
++    __rec.abi(&addr);
++    __rec.abi(&v);
++    let __out = aplic_write32_recorded(a, addr, v);
++    __rec.after_handle(&a.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn aplic_write32_recorded(a: &mut Aplic, addr: u64, v: u64) -> Result<(), AiaFault> {
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_aplic_write32` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -1991,6 +2178,18 @@ pub fn aplic_write32(a: &mut Aplic, addr: u64, v: u64) -> Result<(), AiaFault> {
+ 
+ /// Calls `dma_barriers` of the Vesper library `silicon` (`vesper_silicon_dma_barriers`).
+ pub fn dma_barriers(arch: u64, phase: u64, phys: u64, len: u64, line: u64) -> Vec<u64> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "dma_barriers");
++    __rec.abi(&arch);
++    __rec.abi(&phase);
++    __rec.abi(&phys);
++    __rec.abi(&len);
++    __rec.abi(&line);
++    let __out = dma_barriers_recorded(arch, phase, phys, len, line);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn dma_barriers_recorded(arch: u64, phase: u64, phys: u64, len: u64, line: u64) -> Vec<u64> {
+     // SAFETY: `vesper_silicon_dma_barriers` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2000,6 +2199,17 @@ pub fn dma_barriers(arch: u64, phase: u64, phys: u64, len: u64, line: u64) -> Ve
+ 
+ /// Calls `dma_ccache_barriers` of the Vesper library `silicon` (`vesper_silicon_dma_ccache_barriers`).
+ pub fn dma_ccache_barriers(phase: u64, phys: u64, len: u64, line: u64) -> Vec<u64> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "dma_ccache_barriers");
++    __rec.abi(&phase);
++    __rec.abi(&phys);
++    __rec.abi(&len);
++    __rec.abi(&line);
++    let __out = dma_ccache_barriers_recorded(phase, phys, len, line);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn dma_ccache_barriers_recorded(phase: u64, phys: u64, len: u64, line: u64) -> Vec<u64> {
+     // SAFETY: `vesper_silicon_dma_ccache_barriers` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2009,6 +2219,17 @@ pub fn dma_ccache_barriers(phase: u64, phys: u64, len: u64, line: u64) -> Vec<u6
+ 
+ /// Calls `dma_zicbom_barriers` of the Vesper library `silicon` (`vesper_silicon_dma_zicbom_barriers`).
+ pub fn dma_zicbom_barriers(phase: u64, phys: u64, len: u64, block: u64) -> Vec<u64> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "dma_zicbom_barriers");
++    __rec.abi(&phase);
++    __rec.abi(&phys);
++    __rec.abi(&len);
++    __rec.abi(&block);
++    let __out = dma_zicbom_barriers_recorded(phase, phys, len, block);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn dma_zicbom_barriers_recorded(phase: u64, phys: u64, len: u64, block: u64) -> Vec<u64> {
+     // SAFETY: `vesper_silicon_dma_zicbom_barriers` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2018,6 +2239,17 @@ pub fn dma_zicbom_barriers(phase: u64, phys: u64, len: u64, block: u64) -> Vec<u
+ 
+ /// Calls `dtb_parse` of the Vesper library `silicon` (`vesper_silicon_dtb_parse`).
+ pub fn dtb_parse(blob: &[u8]) -> Result<Fdt, DtbFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "dtb_parse");
++    __rec.bytes(blob);
++    let __out = dtb_parse_recorded(blob);
++    match &__out {
++        Ok(__v) => { __rec.ok_fields(vec![vesper_port_abi::record::token_abi(&(*__v).as_ref().version()), vesper_port_abi::record::token_abi(&(*__v).as_ref().boot_cpuid()), vesper_port_abi::record::token_words(&(*__v).as_ref().rsv().to_vec()), vesper_port_abi::record::token_words(&(*__v).as_ref().nodes().to_vec()), vesper_port_abi::record::token_words(&(*__v).as_ref().props().to_vec()), vesper_port_abi::record::token_words(&(*__v).as_ref().phandles().to_vec()), vesper_port_abi::record::token_abi(&(*__v).as_ref().ph_fault()), vesper_port_abi::record::token_abi(&(*__v).as_ref().ph_a()), vesper_port_abi::record::token_abi(&(*__v).as_ref().ph_b()), vesper_port_abi::record::token_abi(&(*__v).as_ref().ph_c())]) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn dtb_parse_recorded(blob: &[u8]) -> Result<Fdt, DtbFault> {
+     let mut result = [0u64; 10];
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_dtb_parse` has exactly this signature in the export ABI; every
+@@ -2033,6 +2265,26 @@ pub fn dtb_parse(blob: &[u8]) -> Result<Fdt, DtbFault> {
+ 
+ /// Calls `fabric_add_aplic` of the Vesper library `silicon` (`vesper_silicon_fabric_add_aplic`).
+ pub fn fabric_add_aplic(f: &mut Fabric, base: u64, size: u64, sources: u64, idcs: &[u64], msi_capable: bool, root: bool, supervisor: bool, children: u64) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_add_aplic");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&base);
++    __rec.abi(&size);
++    __rec.abi(&sources);
++    __rec.slice(idcs);
++    __rec.abi(&msi_capable);
++    __rec.abi(&root);
++    __rec.abi(&supervisor);
++    __rec.abi(&children);
++    let __out = fabric_add_aplic_recorded(f, base, size, sources, idcs, msi_capable, root, supervisor, children);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_add_aplic_recorded(f: &mut Fabric, base: u64, size: u64, sources: u64, idcs: &[u64], msi_capable: bool, root: bool, supervisor: bool, children: u64) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_add_aplic` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2047,6 +2299,19 @@ pub fn fabric_add_aplic(f: &mut Fabric, base: u64, size: u64, sources: u64, idcs
+ 
+ /// Calls `fabric_add_clint` of the Vesper library `silicon` (`vesper_silicon_fabric_add_clint`).
+ pub fn fabric_add_clint(f: &mut Fabric, kind: u64, bases: &[u64], sizes: &[u64], targets: &[u64]) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_add_clint");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&kind);
++    __rec.slice(bases);
++    __rec.slice(sizes);
++    __rec.slice(targets);
++    let __out = fabric_add_clint_recorded(f, kind, bases, sizes, targets);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_add_clint_recorded(f: &mut Fabric, kind: u64, bases: &[u64], sizes: &[u64], targets: &[u64]) -> () {
+     // SAFETY: `vesper_silicon_fabric_add_clint` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2056,6 +2321,23 @@ pub fn fabric_add_clint(f: &mut Fabric, kind: u64, bases: &[u64], sizes: &[u64],
+ 
+ /// Calls `fabric_add_imsic` of the Vesper library `silicon` (`vesper_silicon_fabric_add_imsic`).
+ pub fn fabric_add_imsic(f: &mut Fabric, gib: u64, ids: u64, targets: &[u64], addrs: &[u64], wired: &[bool]) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_add_imsic");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&gib);
++    __rec.abi(&ids);
++    __rec.slice(targets);
++    __rec.slice(addrs);
++    __rec.slice(wired);
++    let __out = fabric_add_imsic_recorded(f, gib, ids, targets, addrs, wired);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_add_imsic_recorded(f: &mut Fabric, gib: u64, ids: u64, targets: &[u64], addrs: &[u64], wired: &[bool]) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_add_imsic` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2070,6 +2352,22 @@ pub fn fabric_add_imsic(f: &mut Fabric, gib: u64, ids: u64, targets: &[u64], add
+ 
+ /// Calls `fabric_add_plic` of the Vesper library `silicon` (`vesper_silicon_fabric_add_plic`).
+ pub fn fabric_add_plic(f: &mut Fabric, base: u64, size: u64, ndev: u64, ctx: &[u64]) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_add_plic");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&base);
++    __rec.abi(&size);
++    __rec.abi(&ndev);
++    __rec.slice(ctx);
++    let __out = fabric_add_plic_recorded(f, base, size, ndev, ctx);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_add_plic_recorded(f: &mut Fabric, base: u64, size: u64, ndev: u64, ctx: &[u64]) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_add_plic` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2084,6 +2382,16 @@ pub fn fabric_add_plic(f: &mut Fabric, base: u64, size: u64, ndev: u64, ctx: &[u
+ 
+ /// Calls `fabric_advance_mtime` of the Vesper library `silicon` (`vesper_silicon_fabric_advance_mtime`).
+ pub fn fabric_advance_mtime(f: &mut Fabric, ticks: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_advance_mtime");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&ticks);
++    let __out = fabric_advance_mtime_recorded(f, ticks);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_advance_mtime_recorded(f: &mut Fabric, ticks: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_advance_mtime` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2093,6 +2401,14 @@ pub fn fabric_advance_mtime(f: &mut Fabric, ticks: u64) -> () {
+ 
+ /// Calls `fabric_aplic_count` of the Vesper library `silicon` (`vesper_silicon_fabric_aplic_count`).
+ pub fn fabric_aplic_count(f: &Fabric) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_aplic_count");
++    __rec.handle("Fabric", &f.words, false);
++    let __out = fabric_aplic_count_recorded(f);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_aplic_count_recorded(f: &Fabric) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_aplic_count` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2102,6 +2418,15 @@ pub fn fabric_aplic_count(f: &Fabric) -> u64 {
+ 
+ /// Calls `fabric_aplic_header` of the Vesper library `silicon` (`vesper_silicon_fabric_aplic_header`).
+ pub fn fabric_aplic_header(f: &Fabric, d: u64) -> repr::AplicHdr {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_aplic_header");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&d);
++    let __out = fabric_aplic_header_recorded(f, d);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn fabric_aplic_header_recorded(f: &Fabric, d: u64) -> repr::AplicHdr {
+     let mut result = [0u64; 20];
+     // SAFETY: `vesper_silicon_fabric_aplic_header` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2112,6 +2437,16 @@ pub fn fabric_aplic_header(f: &Fabric, d: u64) -> repr::AplicHdr {
+ 
+ /// Calls `fabric_aplic_is_delegated_here` of the Vesper library `silicon` (`vesper_silicon_fabric_aplic_is_delegated_here`).
+ pub fn fabric_aplic_is_delegated_here(f: &Fabric, d: u64, src: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_aplic_is_delegated_here");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&d);
++    __rec.abi(&src);
++    let __out = fabric_aplic_is_delegated_here_recorded(f, d, src);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_aplic_is_delegated_here_recorded(f: &Fabric, d: u64, src: u64) -> bool {
+     // SAFETY: `vesper_silicon_fabric_aplic_is_delegated_here` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2121,6 +2456,21 @@ pub fn fabric_aplic_is_delegated_here(f: &Fabric, d: u64, src: u64) -> bool {
+ 
+ /// Calls `fabric_aplic_write32` of the Vesper library `silicon` (`vesper_silicon_fabric_aplic_write32`).
+ pub fn fabric_aplic_write32(f: &mut Fabric, d: u64, addr: u64, v: u64) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_aplic_write32");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&d);
++    __rec.abi(&addr);
++    __rec.abi(&v);
++    let __out = fabric_aplic_write32_recorded(f, d, addr, v);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_aplic_write32_recorded(f: &mut Fabric, d: u64, addr: u64, v: u64) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_aplic_write32` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2135,6 +2485,17 @@ pub fn fabric_aplic_write32(f: &mut Fabric, d: u64, addr: u64, v: u64) -> Result
+ 
+ /// Calls `fabric_claim_external` of the Vesper library `silicon` (`vesper_silicon_fabric_claim_external`).
+ pub fn fabric_claim_external(f: &mut Fabric, hart: u64, cause: u64) -> repr::Claim {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_claim_external");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    __rec.abi(&cause);
++    let __out = fabric_claim_external_recorded(f, hart, cause);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn fabric_claim_external_recorded(f: &mut Fabric, hart: u64, cause: u64) -> repr::Claim {
+     let mut result = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_claim_external` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2145,6 +2506,19 @@ pub fn fabric_claim_external(f: &mut Fabric, hart: u64, cause: u64) -> repr::Cla
+ 
+ /// Calls `fabric_claim_vstopei` of the Vesper library `silicon` (`vesper_silicon_fabric_claim_vstopei`).
+ pub fn fabric_claim_vstopei(f: &mut Fabric, hart: u64) -> Result<u64, IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_claim_vstopei");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    let __out = fabric_claim_vstopei_recorded(f, hart);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_claim_vstopei_recorded(f: &mut Fabric, hart: u64) -> Result<u64, IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_claim_vstopei` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2159,6 +2533,16 @@ pub fn fabric_claim_vstopei(f: &mut Fabric, hart: u64) -> Result<u64, IntcFault>
+ 
+ /// Calls `fabric_clear_ssip` of the Vesper library `silicon` (`vesper_silicon_fabric_clear_ssip`).
+ pub fn fabric_clear_ssip(f: &mut Fabric, hart: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_clear_ssip");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    let __out = fabric_clear_ssip_recorded(f, hart);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_clear_ssip_recorded(f: &mut Fabric, hart: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_clear_ssip` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2168,6 +2552,16 @@ pub fn fabric_clear_ssip(f: &mut Fabric, hart: u64) -> () {
+ 
+ /// Calls `fabric_clip_hgeie` of the Vesper library `silicon` (`vesper_silicon_fabric_clip_hgeie`).
+ pub fn fabric_clip_hgeie(f: &mut Fabric, hart: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_clip_hgeie");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    let __out = fabric_clip_hgeie_recorded(f, hart);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_clip_hgeie_recorded(f: &mut Fabric, hart: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_clip_hgeie` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2177,6 +2571,22 @@ pub fn fabric_clip_hgeie(f: &mut Fabric, hart: u64) -> () {
+ 
+ /// Calls `fabric_complete_external` of the Vesper library `silicon` (`vesper_silicon_fabric_complete_external`).
+ pub fn fabric_complete_external(f: &mut Fabric, hart: u64, cause: u64, kind: u64, a: u64, number: u64, fwd_d: u64, fwd_s: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_complete_external");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    __rec.abi(&cause);
++    __rec.abi(&kind);
++    __rec.abi(&a);
++    __rec.abi(&number);
++    __rec.abi(&fwd_d);
++    __rec.abi(&fwd_s);
++    let __out = fabric_complete_external_recorded(f, hart, cause, kind, a, number, fwd_d, fwd_s);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_complete_external_recorded(f: &mut Fabric, hart: u64, cause: u64, kind: u64, a: u64, number: u64, fwd_d: u64, fwd_s: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_complete_external` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2186,6 +2596,20 @@ pub fn fabric_complete_external(f: &mut Fabric, hart: u64, cause: u64, kind: u64
+ 
+ /// Calls `fabric_deliver_msi` of the Vesper library `silicon` (`vesper_silicon_fabric_deliver_msi`).
+ pub fn fabric_deliver_msi(f: &mut Fabric, addr: u64, data: u64) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_deliver_msi");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&addr);
++    __rec.abi(&data);
++    let __out = fabric_deliver_msi_recorded(f, addr, data);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_deliver_msi_recorded(f: &mut Fabric, addr: u64, data: u64) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_deliver_msi` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2200,6 +2624,18 @@ pub fn fabric_deliver_msi(f: &mut Fabric, addr: u64, data: u64) -> Result<(), In
+ 
+ /// Calls `fabric_file_claim` of the Vesper library `silicon` (`vesper_silicon_fabric_file_claim`).
+ pub fn fabric_file_claim(f: &mut Fabric, b: u64, k: u64, g: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_claim");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    __rec.abi(&g);
++    let __out = fabric_file_claim_recorded(f, b, k, g);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_file_claim_recorded(f: &mut Fabric, b: u64, k: u64, g: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_file_claim` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2209,6 +2645,21 @@ pub fn fabric_file_claim(f: &mut Fabric, b: u64, k: u64, g: u64) -> u64 {
+ 
+ /// Calls `fabric_file_csr_read` of the Vesper library `silicon` (`vesper_silicon_fabric_file_csr_read`).
+ pub fn fabric_file_csr_read(f: &Fabric, b: u64, k: u64, g: u64, isel: u64) -> Result<u64, IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_csr_read");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    __rec.abi(&g);
++    __rec.abi(&isel);
++    let __out = fabric_file_csr_read_recorded(f, b, k, g, isel);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_file_csr_read_recorded(f: &Fabric, b: u64, k: u64, g: u64, isel: u64) -> Result<u64, IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_file_csr_read` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2223,6 +2674,23 @@ pub fn fabric_file_csr_read(f: &Fabric, b: u64, k: u64, g: u64, isel: u64) -> Re
+ 
+ /// Calls `fabric_file_csr_write` of the Vesper library `silicon` (`vesper_silicon_fabric_file_csr_write`).
+ pub fn fabric_file_csr_write(f: &mut Fabric, b: u64, k: u64, g: u64, isel: u64, v: u64) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_csr_write");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    __rec.abi(&g);
++    __rec.abi(&isel);
++    __rec.abi(&v);
++    let __out = fabric_file_csr_write_recorded(f, b, k, g, isel, v);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_file_csr_write_recorded(f: &mut Fabric, b: u64, k: u64, g: u64, isel: u64, v: u64) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_file_csr_write` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2237,6 +2705,16 @@ pub fn fabric_file_csr_write(f: &mut Fabric, b: u64, k: u64, g: u64, isel: u64,
+ 
+ /// Calls `fabric_file_eidelivery` of the Vesper library `silicon` (`vesper_silicon_fabric_file_eidelivery`).
+ pub fn fabric_file_eidelivery(f: &Fabric, b: u64, k: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_eidelivery");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    let __out = fabric_file_eidelivery_recorded(f, b, k);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_file_eidelivery_recorded(f: &Fabric, b: u64, k: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_file_eidelivery` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2246,6 +2724,16 @@ pub fn fabric_file_eidelivery(f: &Fabric, b: u64, k: u64) -> u64 {
+ 
+ /// Calls `fabric_file_external` of the Vesper library `silicon` (`vesper_silicon_fabric_file_external`).
+ pub fn fabric_file_external(f: &Fabric, b: u64, k: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_external");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    let __out = fabric_file_external_recorded(f, b, k);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_file_external_recorded(f: &Fabric, b: u64, k: u64) -> bool {
+     // SAFETY: `vesper_silicon_fabric_file_external` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2255,6 +2743,18 @@ pub fn fabric_file_external(f: &Fabric, b: u64, k: u64) -> bool {
+ 
+ /// Calls `fabric_file_is_pending` of the Vesper library `silicon` (`vesper_silicon_fabric_file_is_pending`).
+ pub fn fabric_file_is_pending(f: &Fabric, b: u64, k: u64, g: u64, id: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_is_pending");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    __rec.abi(&g);
++    __rec.abi(&id);
++    let __out = fabric_file_is_pending_recorded(f, b, k, g, id);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_file_is_pending_recorded(f: &Fabric, b: u64, k: u64, g: u64, id: u64) -> bool {
+     // SAFETY: `vesper_silicon_fabric_file_is_pending` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2264,6 +2764,17 @@ pub fn fabric_file_is_pending(f: &Fabric, b: u64, k: u64, g: u64, id: u64) -> bo
+ 
+ /// Calls `fabric_file_topei` of the Vesper library `silicon` (`vesper_silicon_fabric_file_topei`).
+ pub fn fabric_file_topei(f: &Fabric, b: u64, k: u64, g: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_file_topei");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    __rec.abi(&g);
++    let __out = fabric_file_topei_recorded(f, b, k, g);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_file_topei_recorded(f: &Fabric, b: u64, k: u64, g: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_file_topei` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2273,6 +2784,16 @@ pub fn fabric_file_topei(f: &Fabric, b: u64, k: u64, g: u64) -> u64 {
+ 
+ /// Calls `fabric_files_len` of the Vesper library `silicon` (`vesper_silicon_fabric_files_len`).
+ pub fn fabric_files_len(f: &Fabric, b: u64, k: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_files_len");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    let __out = fabric_files_len_recorded(f, b, k);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_files_len_recorded(f: &Fabric, b: u64, k: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_files_len` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2282,6 +2803,15 @@ pub fn fabric_files_len(f: &Fabric, b: u64, k: u64) -> u64 {
+ 
+ /// Calls `fabric_geilen` of the Vesper library `silicon` (`vesper_silicon_fabric_geilen`).
+ pub fn fabric_geilen(f: &Fabric, hart: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_geilen");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_geilen_recorded(f, hart);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_geilen_recorded(f: &Fabric, hart: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_geilen` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2291,6 +2821,15 @@ pub fn fabric_geilen(f: &Fabric, hart: u64) -> u64 {
+ 
+ /// Calls `fabric_guest_files` of the Vesper library `silicon` (`vesper_silicon_fabric_guest_files`).
+ pub fn fabric_guest_files(f: &Fabric, hart: u64) -> repr::Located {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_guest_files");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_guest_files_recorded(f, hart);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn fabric_guest_files_recorded(f: &Fabric, hart: u64) -> repr::Located {
+     let mut result = [0u64; 3];
+     // SAFETY: `vesper_silicon_fabric_guest_files` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2301,6 +2840,15 @@ pub fn fabric_guest_files(f: &Fabric, hart: u64) -> repr::Located {
+ 
+ /// Calls `fabric_hart_mtime` of the Vesper library `silicon` (`vesper_silicon_fabric_hart_mtime`).
+ pub fn fabric_hart_mtime(f: &Fabric, hart: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_hart_mtime");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_hart_mtime_recorded(f, hart);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_hart_mtime_recorded(f: &Fabric, hart: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_hart_mtime` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2310,6 +2858,15 @@ pub fn fabric_hart_mtime(f: &Fabric, hart: u64) -> u64 {
+ 
+ /// Calls `fabric_hgeie` of the Vesper library `silicon` (`vesper_silicon_fabric_hgeie`).
+ pub fn fabric_hgeie(f: &Fabric, hart: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_hgeie");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_hgeie_recorded(f, hart);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_hgeie_recorded(f: &Fabric, hart: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_hgeie` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2319,6 +2876,15 @@ pub fn fabric_hgeie(f: &Fabric, hart: u64) -> u64 {
+ 
+ /// Calls `fabric_hgeip` of the Vesper library `silicon` (`vesper_silicon_fabric_hgeip`).
+ pub fn fabric_hgeip(f: &Fabric, hart: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_hgeip");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_hgeip_recorded(f, hart);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_hgeip_recorded(f: &Fabric, hart: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_hgeip` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2328,6 +2894,14 @@ pub fn fabric_hgeip(f: &Fabric, hart: u64) -> u64 {
+ 
+ /// Calls `fabric_hyp_harts` of the Vesper library `silicon` (`vesper_silicon_fabric_hyp_harts`).
+ pub fn fabric_hyp_harts(f: &Fabric) -> Vec<u64> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_hyp_harts");
++    __rec.handle("Fabric", &f.words, false);
++    let __out = fabric_hyp_harts_recorded(f);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn fabric_hyp_harts_recorded(f: &Fabric) -> Vec<u64> {
+     // SAFETY: `vesper_silicon_fabric_hyp_harts` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2337,6 +2911,15 @@ pub fn fabric_hyp_harts(f: &Fabric) -> Vec<u64> {
+ 
+ /// Calls `fabric_imsic_file` of the Vesper library `silicon` (`vesper_silicon_fabric_imsic_file`).
+ pub fn fabric_imsic_file(f: &Fabric, want: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_imsic_file");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&want);
++    let __out = fabric_imsic_file_recorded(f, want);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_imsic_file_recorded(f: &Fabric, want: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_imsic_file` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2346,6 +2929,16 @@ pub fn fabric_imsic_file(f: &Fabric, want: u64) -> u64 {
+ 
+ /// Calls `fabric_level` of the Vesper library `silicon` (`vesper_silicon_fabric_level`).
+ pub fn fabric_level(f: &Fabric, hart: u64, cause: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_level");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    __rec.abi(&cause);
++    let __out = fabric_level_recorded(f, hart, cause);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_level_recorded(f: &Fabric, hart: u64, cause: u64) -> bool {
+     // SAFETY: `vesper_silicon_fabric_level` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2355,6 +2948,18 @@ pub fn fabric_level(f: &Fabric, hart: u64, cause: u64) -> bool {
+ 
+ /// Calls `fabric_link_aplic` of the Vesper library `silicon` (`vesper_silicon_fabric_link_aplic`).
+ pub fn fabric_link_aplic(f: &mut Fabric, d: u64, parent: u64, children: &[u64]) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_link_aplic");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&d);
++    __rec.abi(&parent);
++    __rec.slice(children);
++    let __out = fabric_link_aplic_recorded(f, d, parent, children);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_link_aplic_recorded(f: &mut Fabric, d: u64, parent: u64, children: &[u64]) -> () {
+     // SAFETY: `vesper_silicon_fabric_link_aplic` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2364,6 +2969,15 @@ pub fn fabric_link_aplic(f: &mut Fabric, d: u64, parent: u64, children: &[u64])
+ 
+ /// Calls `fabric_locate_file` of the Vesper library `silicon` (`vesper_silicon_fabric_locate_file`).
+ pub fn fabric_locate_file(f: &Fabric, addr: u64) -> repr::Located {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_locate_file");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&addr);
++    let __out = fabric_locate_file_recorded(f, addr);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn fabric_locate_file_recorded(f: &Fabric, addr: u64) -> repr::Located {
+     let mut result = [0u64; 3];
+     // SAFETY: `vesper_silicon_fabric_locate_file` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2374,6 +2988,14 @@ pub fn fabric_locate_file(f: &Fabric, addr: u64) -> repr::Located {
+ 
+ /// Calls `fabric_lost_msis` of the Vesper library `silicon` (`vesper_silicon_fabric_lost_msis`).
+ pub fn fabric_lost_msis(f: &Fabric) -> Vec<Msi> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_lost_msis");
++    __rec.handle("Fabric", &f.words, false);
++    let __out = fabric_lost_msis_recorded(f);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn fabric_lost_msis_recorded(f: &Fabric) -> Vec<Msi> {
+     // SAFETY: `vesper_silicon_fabric_lost_msis` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2383,6 +3005,13 @@ pub fn fabric_lost_msis(f: &Fabric) -> Vec<Msi> {
+ 
+ /// Calls `fabric_new` of the Vesper library `silicon` (`vesper_silicon_fabric_new`).
+ pub fn fabric_new() -> Fabric {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_new");
++    let __out = fabric_new_recorded();
++    __rec.ok_new_handle("Fabric", &__out.words, vec![]);
++    __out
++}
++
++fn fabric_new_recorded() -> Fabric {
+     let mut result = [0u64; 44];
+     // SAFETY: `vesper_silicon_fabric_new` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2393,6 +3022,15 @@ pub fn fabric_new() -> Fabric {
+ 
+ /// Calls `fabric_plic_base` of the Vesper library `silicon` (`vesper_silicon_fabric_plic_base`).
+ pub fn fabric_plic_base(f: &Fabric, p: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_plic_base");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&p);
++    let __out = fabric_plic_base_recorded(f, p);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_plic_base_recorded(f: &Fabric, p: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_plic_base` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2402,6 +3040,16 @@ pub fn fabric_plic_base(f: &Fabric, p: u64) -> u64 {
+ 
+ /// Calls `fabric_plic_context` of the Vesper library `silicon` (`vesper_silicon_fabric_plic_context`).
+ pub fn fabric_plic_context(f: &Fabric, p: u64, want: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_plic_context");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&p);
++    __rec.abi(&want);
++    let __out = fabric_plic_context_recorded(f, p, want);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_plic_context_recorded(f: &Fabric, p: u64, want: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_plic_context` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2411,6 +3059,14 @@ pub fn fabric_plic_context(f: &Fabric, p: u64, want: u64) -> u64 {
+ 
+ /// Calls `fabric_plic_count` of the Vesper library `silicon` (`vesper_silicon_fabric_plic_count`).
+ pub fn fabric_plic_count(f: &Fabric) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_plic_count");
++    __rec.handle("Fabric", &f.words, false);
++    let __out = fabric_plic_count_recorded(f);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_plic_count_recorded(f: &Fabric) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_plic_count` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2420,6 +3076,21 @@ pub fn fabric_plic_count(f: &Fabric) -> u64 {
+ 
+ /// Calls `fabric_plic_set_edge` of the Vesper library `silicon` (`vesper_silicon_fabric_plic_set_edge`).
+ pub fn fabric_plic_set_edge(f: &mut Fabric, p: u64, src: u64, edge: bool) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_plic_set_edge");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&p);
++    __rec.abi(&src);
++    __rec.abi(&edge);
++    let __out = fabric_plic_set_edge_recorded(f, p, src, edge);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_plic_set_edge_recorded(f: &mut Fabric, p: u64, src: u64, edge: bool) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_plic_set_edge` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2434,6 +3105,16 @@ pub fn fabric_plic_set_edge(f: &mut Fabric, p: u64, src: u64, edge: bool) -> Res
+ 
+ /// Calls `fabric_push_lost_msi` of the Vesper library `silicon` (`vesper_silicon_fabric_push_lost_msi`).
+ pub fn fabric_push_lost_msi(f: &mut Fabric, m: &repr::Msi) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_push_lost_msi");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&m.to_value());
++    let __out = fabric_push_lost_msi_recorded(f, m);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_push_lost_msi_recorded(f: &mut Fabric, m: &repr::Msi) -> () {
+     // SAFETY: `vesper_silicon_fabric_push_lost_msi` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2443,6 +3124,19 @@ pub fn fabric_push_lost_msi(f: &mut Fabric, m: &repr::Msi) -> () {
+ 
+ /// Calls `fabric_read32` of the Vesper library `silicon` (`vesper_silicon_fabric_read32`).
+ pub fn fabric_read32(f: &mut Fabric, addr: u64) -> Result<u64, IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_read32");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&addr);
++    let __out = fabric_read32_recorded(f, addr);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_read32_recorded(f: &mut Fabric, addr: u64) -> Result<u64, IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_read32` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2457,6 +3151,15 @@ pub fn fabric_read32(f: &mut Fabric, addr: u64) -> Result<u64, IntcFault> {
+ 
+ /// Calls `fabric_root_of` of the Vesper library `silicon` (`vesper_silicon_fabric_root_of`).
+ pub fn fabric_root_of(f: &Fabric, d: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_root_of");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&d);
++    let __out = fabric_root_of_recorded(f, d);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_root_of_recorded(f: &Fabric, d: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_root_of` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2466,6 +3169,17 @@ pub fn fabric_root_of(f: &Fabric, d: u64) -> u64 {
+ 
+ /// Calls `fabric_set_hgeie` of the Vesper library `silicon` (`vesper_silicon_fabric_set_hgeie`).
+ pub fn fabric_set_hgeie(f: &mut Fabric, hart: u64, v: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_set_hgeie");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    __rec.abi(&v);
++    let __out = fabric_set_hgeie_recorded(f, hart, v);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_set_hgeie_recorded(f: &mut Fabric, hart: u64, v: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_set_hgeie` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2475,6 +3189,17 @@ pub fn fabric_set_hgeie(f: &mut Fabric, hart: u64, v: u64) -> () {
+ 
+ /// Calls `fabric_set_vgein` of the Vesper library `silicon` (`vesper_silicon_fabric_set_vgein`).
+ pub fn fabric_set_vgein(f: &mut Fabric, hart: u64, v: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_set_vgein");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    __rec.abi(&v);
++    let __out = fabric_set_vgein_recorded(f, hart, v);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_set_vgein_recorded(f: &mut Fabric, hart: u64, v: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_set_vgein` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2484,6 +3209,22 @@ pub fn fabric_set_vgein(f: &mut Fabric, hart: u64, v: u64) -> () {
+ 
+ /// Calls `fabric_set_wire` of the Vesper library `silicon` (`vesper_silicon_fabric_set_wire`).
+ pub fn fabric_set_wire(f: &mut Fabric, kind: u64, a: u64, src: u64, high: bool) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_set_wire");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&kind);
++    __rec.abi(&a);
++    __rec.abi(&src);
++    __rec.abi(&high);
++    let __out = fabric_set_wire_recorded(f, kind, a, src, high);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_set_wire_recorded(f: &mut Fabric, kind: u64, a: u64, src: u64, high: bool) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_set_wire` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2498,6 +3239,15 @@ pub fn fabric_set_wire(f: &mut Fabric, kind: u64, a: u64, src: u64, high: bool)
+ 
+ /// Calls `fabric_settle` of the Vesper library `silicon` (`vesper_silicon_fabric_settle`).
+ pub fn fabric_settle(f: &mut Fabric) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_settle");
++    __rec.handle("Fabric", &f.words, true);
++    let __out = fabric_settle_recorded(f);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_settle_recorded(f: &mut Fabric) -> () {
+     // SAFETY: `vesper_silicon_fabric_settle` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2507,6 +3257,18 @@ pub fn fabric_settle(f: &mut Fabric) -> () {
+ 
+ /// Calls `fabric_truncate_files` of the Vesper library `silicon` (`vesper_silicon_fabric_truncate_files`).
+ pub fn fabric_truncate_files(f: &mut Fabric, b: u64, k: u64, keep: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_truncate_files");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&b);
++    __rec.abi(&k);
++    __rec.abi(&keep);
++    let __out = fabric_truncate_files_recorded(f, b, k, keep);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn fabric_truncate_files_recorded(f: &mut Fabric, b: u64, k: u64, keep: u64) -> () {
+     // SAFETY: `vesper_silicon_fabric_truncate_files` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2516,6 +3278,15 @@ pub fn fabric_truncate_files(f: &mut Fabric, b: u64, k: u64, keep: u64) -> () {
+ 
+ /// Calls `fabric_vgein` of the Vesper library `silicon` (`vesper_silicon_fabric_vgein`).
+ pub fn fabric_vgein(f: &Fabric, hart: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_vgein");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_vgein_recorded(f, hart);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn fabric_vgein_recorded(f: &Fabric, hart: u64) -> u64 {
+     // SAFETY: `vesper_silicon_fabric_vgein` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2525,6 +3296,19 @@ pub fn fabric_vgein(f: &Fabric, hart: u64) -> u64 {
+ 
+ /// Calls `fabric_vs_csr_read` of the Vesper library `silicon` (`vesper_silicon_fabric_vs_csr_read`).
+ pub fn fabric_vs_csr_read(f: &Fabric, hart: u64, isel: u64) -> Result<u64, IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_vs_csr_read");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    __rec.abi(&isel);
++    let __out = fabric_vs_csr_read_recorded(f, hart, isel);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_vs_csr_read_recorded(f: &Fabric, hart: u64, isel: u64) -> Result<u64, IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_vs_csr_read` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2539,6 +3323,21 @@ pub fn fabric_vs_csr_read(f: &Fabric, hart: u64, isel: u64) -> Result<u64, IntcF
+ 
+ /// Calls `fabric_vs_csr_write` of the Vesper library `silicon` (`vesper_silicon_fabric_vs_csr_write`).
+ pub fn fabric_vs_csr_write(f: &mut Fabric, hart: u64, isel: u64, v: u64) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_vs_csr_write");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&hart);
++    __rec.abi(&isel);
++    __rec.abi(&v);
++    let __out = fabric_vs_csr_write_recorded(f, hart, isel, v);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_vs_csr_write_recorded(f: &mut Fabric, hart: u64, isel: u64, v: u64) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_vs_csr_write` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2553,6 +3352,18 @@ pub fn fabric_vs_csr_write(f: &mut Fabric, hart: u64, isel: u64, v: u64) -> Resu
+ 
+ /// Calls `fabric_vstopei` of the Vesper library `silicon` (`vesper_silicon_fabric_vstopei`).
+ pub fn fabric_vstopei(f: &Fabric, hart: u64) -> Result<u64, IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_vstopei");
++    __rec.handle("Fabric", &f.words, false);
++    __rec.abi(&hart);
++    let __out = fabric_vstopei_recorded(f, hart);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_vstopei_recorded(f: &Fabric, hart: u64) -> Result<u64, IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_vstopei` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2567,6 +3378,20 @@ pub fn fabric_vstopei(f: &Fabric, hart: u64) -> Result<u64, IntcFault> {
+ 
+ /// Calls `fabric_write32` of the Vesper library `silicon` (`vesper_silicon_fabric_write32`).
+ pub fn fabric_write32(f: &mut Fabric, addr: u64, v: u64) -> Result<(), IntcFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "fabric_write32");
++    __rec.handle("Fabric", &f.words, true);
++    __rec.abi(&addr);
++    __rec.abi(&v);
++    let __out = fabric_write32_recorded(f, addr, v);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn fabric_write32_recorded(f: &mut Fabric, addr: u64, v: u64) -> Result<(), IntcFault> {
+     let mut fail = [0u64; 5];
+     // SAFETY: `vesper_silicon_fabric_write32` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2581,6 +3406,21 @@ pub fn fabric_write32(f: &mut Fabric, addr: u64, v: u64) -> Result<(), IntcFault
+ 
+ /// Calls `frames_audit` of the Vesper library `silicon` (`vesper_silicon_frames_audit`).
+ pub fn frames_audit(allocated: u64, live_frames: u64, live_shootdowns: u64, leaked_frames: u64, leaked_shootdowns: u64, leaked_transfers: u64, in_dma_frames: u64, mapped_pfns: &[u64]) -> repr::FrameAuditResult {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "frames_audit");
++    __rec.abi(&allocated);
++    __rec.abi(&live_frames);
++    __rec.abi(&live_shootdowns);
++    __rec.abi(&leaked_frames);
++    __rec.abi(&leaked_shootdowns);
++    __rec.abi(&leaked_transfers);
++    __rec.abi(&in_dma_frames);
++    __rec.slice(mapped_pfns);
++    let __out = frames_audit_recorded(allocated, live_frames, live_shootdowns, leaked_frames, leaked_shootdowns, leaked_transfers, in_dma_frames, mapped_pfns);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn frames_audit_recorded(allocated: u64, live_frames: u64, live_shootdowns: u64, leaked_frames: u64, leaked_shootdowns: u64, leaked_transfers: u64, in_dma_frames: u64, mapped_pfns: &[u64]) -> repr::FrameAuditResult {
+     let mut result = [0u64; 4];
+     // SAFETY: `vesper_silicon_frames_audit` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2591,6 +3431,15 @@ pub fn frames_audit(allocated: u64, live_frames: u64, live_shootdowns: u64, leak
+ 
+ /// Calls `frames_tlbi_operand` of the Vesper library `silicon` (`vesper_silicon_frames_tlbi_operand`).
+ pub fn frames_tlbi_operand(vaddr: u64, asid: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "frames_tlbi_operand");
++    __rec.abi(&vaddr);
++    __rec.abi(&asid);
++    let __out = frames_tlbi_operand_recorded(vaddr, asid);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn frames_tlbi_operand_recorded(vaddr: u64, asid: u64) -> u64 {
+     // SAFETY: `vesper_silicon_frames_tlbi_operand` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2600,6 +3449,16 @@ pub fn frames_tlbi_operand(vaddr: u64, asid: u64) -> u64 {
+ 
+ /// Calls `hazard_check` of the Vesper library `silicon` (`vesper_silicon_hazard_check`).
+ pub fn hazard_check(regs: &[u64], fields: &[u64], ops: &[u64]) -> Vec<u64> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "hazard_check");
++    __rec.slice(regs);
++    __rec.slice(fields);
++    __rec.slice(ops);
++    let __out = hazard_check_recorded(regs, fields, ops);
++    __rec.ok_slice(&__out);
++    __out
++}
++
++fn hazard_check_recorded(regs: &[u64], fields: &[u64], ops: &[u64]) -> Vec<u64> {
+     // SAFETY: `vesper_silicon_hazard_check` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2609,6 +3468,14 @@ pub fn hazard_check(regs: &[u64], fields: &[u64], ops: &[u64]) -> Vec<u64> {
+ 
+ /// Calls `imsic_asserted` of the Vesper library `silicon` (`vesper_silicon_imsic_asserted`).
+ pub fn imsic_asserted(f: &Imsic) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_asserted");
++    __rec.handle("Imsic", &f.words, false);
++    let __out = imsic_asserted_recorded(f);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_asserted_recorded(f: &Imsic) -> bool {
+     // SAFETY: `vesper_silicon_imsic_asserted` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2618,6 +3485,15 @@ pub fn imsic_asserted(f: &Imsic) -> bool {
+ 
+ /// Calls `imsic_claim` of the Vesper library `silicon` (`vesper_silicon_imsic_claim`).
+ pub fn imsic_claim(f: &mut Imsic) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_claim");
++    __rec.handle("Imsic", &f.words, true);
++    let __out = imsic_claim_recorded(f);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_claim_recorded(f: &mut Imsic) -> u64 {
+     // SAFETY: `vesper_silicon_imsic_claim` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2627,6 +3503,14 @@ pub fn imsic_claim(f: &mut Imsic) -> u64 {
+ 
+ /// Calls `imsic_clone` of the Vesper library `silicon` (`vesper_silicon_imsic_clone`).
+ pub fn imsic_clone(f: &Imsic) -> Imsic {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_clone");
++    __rec.handle("Imsic", &f.words, false);
++    let __out = imsic_clone_recorded(f);
++    __rec.ok_new_handle("Imsic", &__out.words, vec![]);
++    __out
++}
++
++fn imsic_clone_recorded(f: &Imsic) -> Imsic {
+     let mut result = [0u64; 3];
+     // SAFETY: `vesper_silicon_imsic_clone` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2637,6 +3521,18 @@ pub fn imsic_clone(f: &Imsic) -> Imsic {
+ 
+ /// Calls `imsic_csr_read` of the Vesper library `silicon` (`vesper_silicon_imsic_csr_read`).
+ pub fn imsic_csr_read(f: &Imsic, isel: u64) -> Result<u64, AiaFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_csr_read");
++    __rec.handle("Imsic", &f.words, false);
++    __rec.abi(&isel);
++    let __out = imsic_csr_read_recorded(f, isel);
++    match &__out {
++        Ok(__v) => { __rec.ok_abi(&(*__v)) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn imsic_csr_read_recorded(f: &Imsic, isel: u64) -> Result<u64, AiaFault> {
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_imsic_csr_read` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2651,6 +3547,20 @@ pub fn imsic_csr_read(f: &Imsic, isel: u64) -> Result<u64, AiaFault> {
+ 
+ /// Calls `imsic_csr_write` of the Vesper library `silicon` (`vesper_silicon_imsic_csr_write`).
+ pub fn imsic_csr_write(f: &mut Imsic, isel: u64, v: u64) -> Result<(), AiaFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_csr_write");
++    __rec.handle("Imsic", &f.words, true);
++    __rec.abi(&isel);
++    __rec.abi(&v);
++    let __out = imsic_csr_write_recorded(f, isel, v);
++    __rec.after_handle(&f.words, vec![]);
++    match &__out {
++        Ok(__v) => { __rec.ok_unit() }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn imsic_csr_write_recorded(f: &mut Imsic, isel: u64, v: u64) -> Result<(), AiaFault> {
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_imsic_csr_write` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2665,6 +3575,15 @@ pub fn imsic_csr_write(f: &mut Imsic, isel: u64, v: u64) -> Result<(), AiaFault>
+ 
+ /// Calls `imsic_eq` of the Vesper library `silicon` (`vesper_silicon_imsic_eq`).
+ pub fn imsic_eq(f: &Imsic, g: &Imsic) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_eq");
++    __rec.handle("Imsic", &f.words, false);
++    __rec.handle("Imsic", &g.words, false);
++    let __out = imsic_eq_recorded(f, g);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_eq_recorded(f: &Imsic, g: &Imsic) -> bool {
+     // SAFETY: `vesper_silicon_imsic_eq` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2674,6 +3593,14 @@ pub fn imsic_eq(f: &Imsic, g: &Imsic) -> bool {
+ 
+ /// Calls `imsic_header` of the Vesper library `silicon` (`vesper_silicon_imsic_header`).
+ pub fn imsic_header(f: &Imsic) -> repr::ImsicHdr {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_header");
++    __rec.handle("Imsic", &f.words, false);
++    let __out = imsic_header_recorded(f);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn imsic_header_recorded(f: &Imsic) -> repr::ImsicHdr {
+     let mut result = [0u64; 6];
+     // SAFETY: `vesper_silicon_imsic_header` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2684,6 +3611,15 @@ pub fn imsic_header(f: &Imsic) -> repr::ImsicHdr {
+ 
+ /// Calls `imsic_is_enabled` of the Vesper library `silicon` (`vesper_silicon_imsic_is_enabled`).
+ pub fn imsic_is_enabled(f: &Imsic, id: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_is_enabled");
++    __rec.handle("Imsic", &f.words, false);
++    __rec.abi(&id);
++    let __out = imsic_is_enabled_recorded(f, id);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_is_enabled_recorded(f: &Imsic, id: u64) -> bool {
+     // SAFETY: `vesper_silicon_imsic_is_enabled` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2693,6 +3629,15 @@ pub fn imsic_is_enabled(f: &Imsic, id: u64) -> bool {
+ 
+ /// Calls `imsic_is_pending` of the Vesper library `silicon` (`vesper_silicon_imsic_is_pending`).
+ pub fn imsic_is_pending(f: &Imsic, id: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_is_pending");
++    __rec.handle("Imsic", &f.words, false);
++    __rec.abi(&id);
++    let __out = imsic_is_pending_recorded(f, id);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_is_pending_recorded(f: &Imsic, id: u64) -> bool {
+     // SAFETY: `vesper_silicon_imsic_is_pending` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2702,6 +3647,17 @@ pub fn imsic_is_pending(f: &Imsic, id: u64) -> bool {
+ 
+ /// Calls `imsic_mmio_write32` of the Vesper library `silicon` (`vesper_silicon_imsic_mmio_write32`).
+ pub fn imsic_mmio_write32(f: &mut Imsic, off: u64, v: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_mmio_write32");
++    __rec.handle("Imsic", &f.words, true);
++    __rec.abi(&off);
++    __rec.abi(&v);
++    let __out = imsic_mmio_write32_recorded(f, off, v);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn imsic_mmio_write32_recorded(f: &mut Imsic, off: u64, v: u64) -> () {
+     // SAFETY: `vesper_silicon_imsic_mmio_write32` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2711,6 +3667,18 @@ pub fn imsic_mmio_write32(f: &mut Imsic, off: u64, v: u64) -> () {
+ 
+ /// Calls `imsic_new` of the Vesper library `silicon` (`vesper_silicon_imsic_new`).
+ pub fn imsic_new(ids: u64, external: bool) -> Result<Imsic, AiaFault> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_new");
++    __rec.abi(&ids);
++    __rec.abi(&external);
++    let __out = imsic_new_recorded(ids, external);
++    match &__out {
++        Ok(__v) => { __rec.ok_new_handle("Imsic", &(*__v).words, vec![]) }
++        Err(__e) => __rec.err(__e),
++    }
++    __out
++}
++
++fn imsic_new_recorded(ids: u64, external: bool) -> Result<Imsic, AiaFault> {
+     let mut result = [0u64; 3];
+     let mut fail = [0u64; 4];
+     // SAFETY: `vesper_silicon_imsic_new` has exactly this signature in the export ABI; every
+@@ -2726,6 +3694,16 @@ pub fn imsic_new(ids: u64, external: bool) -> Result<Imsic, AiaFault> {
+ 
+ /// Calls `imsic_seteipnum` of the Vesper library `silicon` (`vesper_silicon_imsic_seteipnum`).
+ pub fn imsic_seteipnum(f: &mut Imsic, id: u64) -> () {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_seteipnum");
++    __rec.handle("Imsic", &f.words, true);
++    __rec.abi(&id);
++    let __out = imsic_seteipnum_recorded(f, id);
++    __rec.after_handle(&f.words, vec![]);
++    __rec.ok_unit();
++    __out
++}
++
++fn imsic_seteipnum_recorded(f: &mut Imsic, id: u64) -> () {
+     // SAFETY: `vesper_silicon_imsic_seteipnum` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2735,6 +3713,14 @@ pub fn imsic_seteipnum(f: &mut Imsic, id: u64) -> () {
+ 
+ /// Calls `imsic_top` of the Vesper library `silicon` (`vesper_silicon_imsic_top`).
+ pub fn imsic_top(f: &Imsic) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_top");
++    __rec.handle("Imsic", &f.words, false);
++    let __out = imsic_top_recorded(f);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_top_recorded(f: &Imsic) -> u64 {
+     // SAFETY: `vesper_silicon_imsic_top` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2744,6 +3730,14 @@ pub fn imsic_top(f: &Imsic) -> u64 {
+ 
+ /// Calls `imsic_topei` of the Vesper library `silicon` (`vesper_silicon_imsic_topei`).
+ pub fn imsic_topei(f: &Imsic) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "imsic_topei");
++    __rec.handle("Imsic", &f.words, false);
++    let __out = imsic_topei_recorded(f);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn imsic_topei_recorded(f: &Imsic) -> u64 {
+     // SAFETY: `vesper_silicon_imsic_topei` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2753,6 +3747,14 @@ pub fn imsic_topei(f: &Imsic) -> u64 {
+ 
+ /// Calls `irq_enable_bit` of the Vesper library `silicon` (`vesper_silicon_irq_enable_bit`).
+ pub fn irq_enable_bit(arch: u64) -> repr::IrqEnableBit {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "irq_enable_bit");
++    __rec.abi(&arch);
++    let __out = irq_enable_bit_recorded(arch);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn irq_enable_bit_recorded(arch: u64) -> repr::IrqEnableBit {
+     let mut result = [0u64; 2];
+     // SAFETY: `vesper_silicon_irq_enable_bit` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2763,6 +3765,15 @@ pub fn irq_enable_bit(arch: u64) -> repr::IrqEnableBit {
+ 
+ /// Calls `irq_interrupts_enabled` of the Vesper library `silicon` (`vesper_silicon_irq_interrupts_enabled`).
+ pub fn irq_interrupts_enabled(arch: u64, psr: u64) -> bool {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "irq_interrupts_enabled");
++    __rec.abi(&arch);
++    __rec.abi(&psr);
++    let __out = irq_interrupts_enabled_recorded(arch, psr);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn irq_interrupts_enabled_recorded(arch: u64, psr: u64) -> bool {
+     // SAFETY: `vesper_silicon_irq_interrupts_enabled` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2772,6 +3783,19 @@ pub fn irq_interrupts_enabled(arch: u64, psr: u64) -> bool {
+ 
+ /// Calls `irq_restore_check` of the Vesper library `silicon` (`vesper_silicon_irq_restore_check`).
+ pub fn irq_restore_check(arch: u64, cpu_id: u64, cur_depth: u64, guard_cpu: u64, guard_depth: u64, saved_psr: u64) -> repr::IrqRestoreResult {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "irq_restore_check");
++    __rec.abi(&arch);
++    __rec.abi(&cpu_id);
++    __rec.abi(&cur_depth);
++    __rec.abi(&guard_cpu);
++    __rec.abi(&guard_depth);
++    __rec.abi(&saved_psr);
++    let __out = irq_restore_check_recorded(arch, cpu_id, cur_depth, guard_cpu, guard_depth, saved_psr);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn irq_restore_check_recorded(arch: u64, cpu_id: u64, cur_depth: u64, guard_cpu: u64, guard_depth: u64, saved_psr: u64) -> repr::IrqRestoreResult {
+     let mut result = [0u64; 4];
+     // SAFETY: `vesper_silicon_irq_restore_check` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2782,6 +3806,16 @@ pub fn irq_restore_check(arch: u64, cpu_id: u64, cur_depth: u64, guard_cpu: u64,
+ 
+ /// Calls `irq_set_enabled` of the Vesper library `silicon` (`vesper_silicon_irq_set_enabled`).
+ pub fn irq_set_enabled(arch: u64, psr: u64, on: bool) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "irq_set_enabled");
++    __rec.abi(&arch);
++    __rec.abi(&psr);
++    __rec.abi(&on);
++    let __out = irq_set_enabled_recorded(arch, psr, on);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn irq_set_enabled_recorded(arch: u64, psr: u64, on: bool) -> u64 {
+     // SAFETY: `vesper_silicon_irq_set_enabled` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2791,6 +3825,15 @@ pub fn irq_set_enabled(arch: u64, psr: u64, on: bool) -> u64 {
+ 
+ /// Calls `mmio_cpu_read` of the Vesper library `silicon` (`vesper_silicon_mmio_cpu_read`).
+ pub fn mmio_cpu_read(cur: u64, fields: &[u64]) -> repr::MmioReadResult {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "mmio_cpu_read");
++    __rec.abi(&cur);
++    __rec.slice(fields);
++    let __out = mmio_cpu_read_recorded(cur, fields);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn mmio_cpu_read_recorded(cur: u64, fields: &[u64]) -> repr::MmioReadResult {
+     let mut result = [0u64; 2];
+     // SAFETY: `vesper_silicon_mmio_cpu_read` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2801,6 +3844,16 @@ pub fn mmio_cpu_read(cur: u64, fields: &[u64]) -> repr::MmioReadResult {
+ 
+ /// Calls `mmio_cpu_write` of the Vesper library `silicon` (`vesper_silicon_mmio_cpu_write`).
+ pub fn mmio_cpu_write(cur: u64, w: u64, fields: &[u64]) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "mmio_cpu_write");
++    __rec.abi(&cur);
++    __rec.abi(&w);
++    __rec.slice(fields);
++    let __out = mmio_cpu_write_recorded(cur, w, fields);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn mmio_cpu_write_recorded(cur: u64, w: u64, fields: &[u64]) -> u64 {
+     // SAFETY: `vesper_silicon_mmio_cpu_write` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2810,6 +3863,17 @@ pub fn mmio_cpu_write(cur: u64, w: u64, fields: &[u64]) -> u64 {
+ 
+ /// Calls `msi_address` of the Vesper library `silicon` (`vesper_silicon_msi_address`).
+ pub fn msi_address(c: &repr::MsiCfg, supervisor: bool, hart: u64, guest: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "msi_address");
++    __rec.abi(&c.to_value());
++    __rec.abi(&supervisor);
++    __rec.abi(&hart);
++    __rec.abi(&guest);
++    let __out = msi_address_recorded(c, supervisor, hart, guest);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn msi_address_recorded(c: &repr::MsiCfg, supervisor: bool, hart: u64, guest: u64) -> u64 {
+     // SAFETY: `vesper_silicon_msi_address` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2819,6 +3883,15 @@ pub fn msi_address(c: &repr::MsiCfg, supervisor: bool, hart: u64, guest: u64) ->
+ 
+ /// Calls `pac_generate_rust` of the Vesper library `silicon` (`vesper_silicon_pac_generate_rust`).
+ pub fn pac_generate_rust(words: &[u64], bytes: &[u8]) -> Vec<u8> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "pac_generate_rust");
++    __rec.slice(words);
++    __rec.bytes(bytes);
++    let __out = pac_generate_rust_recorded(words, bytes);
++    __rec.ok_bytes(&__out);
++    __out
++}
++
++fn pac_generate_rust_recorded(words: &[u64], bytes: &[u8]) -> Vec<u8> {
+     // SAFETY: `vesper_silicon_pac_generate_rust` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2828,6 +3901,15 @@ pub fn pac_generate_rust(words: &[u64], bytes: &[u8]) -> Vec<u8> {
+ 
+ /// Calls `pac_ident` of the Vesper library `silicon` (`vesper_silicon_pac_ident`).
+ pub fn pac_ident(raw: &[u8], upper: bool) -> Vec<u8> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "pac_ident");
++    __rec.bytes(raw);
++    __rec.abi(&upper);
++    let __out = pac_ident_recorded(raw, upper);
++    __rec.ok_bytes(&__out);
++    __out
++}
++
++fn pac_ident_recorded(raw: &[u8], upper: bool) -> Vec<u8> {
+     // SAFETY: `vesper_silicon_pac_ident` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2837,6 +3919,14 @@ pub fn pac_ident(raw: &[u8], upper: bool) -> Vec<u8> {
+ 
+ /// Calls `pac_type_name` of the Vesper library `silicon` (`vesper_silicon_pac_type_name`).
+ pub fn pac_type_name(raw: &[u8]) -> Vec<u8> {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "pac_type_name");
++    __rec.bytes(raw);
++    let __out = pac_type_name_recorded(raw);
++    __rec.ok_bytes(&__out);
++    __out
++}
++
++fn pac_type_name_recorded(raw: &[u8]) -> Vec<u8> {
+     // SAFETY: `vesper_silicon_pac_type_name` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2846,6 +3936,14 @@ pub fn pac_type_name(raw: &[u8]) -> Vec<u8> {
+ 
+ /// Calls `prologue_aarch64` of the Vesper library `silicon` (`vesper_silicon_prologue_aarch64`).
+ pub fn prologue_aarch64(code: &[u8]) -> repr::Prologue {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "prologue_aarch64");
++    __rec.bytes(code);
++    let __out = prologue_aarch64_recorded(code);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn prologue_aarch64_recorded(code: &[u8]) -> repr::Prologue {
+     let mut result = [0u64; 5];
+     // SAFETY: `vesper_silicon_prologue_aarch64` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2856,6 +3954,14 @@ pub fn prologue_aarch64(code: &[u8]) -> repr::Prologue {
+ 
+ /// Calls `prologue_x86_64` of the Vesper library `silicon` (`vesper_silicon_prologue_x86_64`).
+ pub fn prologue_x86_64(code: &[u8]) -> repr::Prologue {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "prologue_x86_64");
++    __rec.bytes(code);
++    let __out = prologue_x86_64_recorded(code);
++    __rec.ok_abi(&__out.to_value());
++    __out
++}
++
++fn prologue_x86_64_recorded(code: &[u8]) -> repr::Prologue {
+     let mut result = [0u64; 5];
+     // SAFETY: `vesper_silicon_prologue_x86_64` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2866,6 +3972,16 @@ pub fn prologue_x86_64(code: &[u8]) -> repr::Prologue {
+ 
+ /// Calls `svd_classify` of the Vesper library `silicon` (`vesper_silicon_svd_classify`).
+ pub fn svd_classify(access: u64, mwv: u64, read_action: u64) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "svd_classify");
++    __rec.abi(&access);
++    __rec.abi(&mwv);
++    __rec.abi(&read_action);
++    let __out = svd_classify_recorded(access, mwv, read_action);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn svd_classify_recorded(access: u64, mwv: u64, read_action: u64) -> u64 {
+     // SAFETY: `vesper_silicon_svd_classify` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
+@@ -2875,6 +3991,14 @@ pub fn svd_classify(access: u64, mwv: u64, read_action: u64) -> u64 {
+ 
+ /// Calls `svd_parse_model` of the Vesper library `silicon` (`vesper_silicon_svd_parse_model`).
+ pub fn svd_parse_model(xml: &[u8]) -> SvdParsed {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "svd_parse_model");
++    __rec.bytes(xml);
++    let __out = svd_parse_model_recorded(xml);
++    __rec.ok_fields(vec![vesper_port_abi::record::token_words(&__out.as_ref().words().to_vec()), vesper_port_abi::record::token_bytes(&__out.as_ref().bytes().to_vec())]);
++    __out
++}
++
++fn svd_parse_model_recorded(xml: &[u8]) -> SvdParsed {
+     let mut result = [0u64; 2];
+     // SAFETY: `vesper_silicon_svd_parse_model` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+@@ -2885,6 +4009,14 @@ pub fn svd_parse_model(xml: &[u8]) -> SvdParsed {
+ 
+ /// Calls `svd_register_class` of the Vesper library `silicon` (`vesper_silicon_svd_register_class`).
+ pub fn svd_register_class(accesses: &[u64]) -> u64 {
++    let mut __rec = vesper_port_abi::record::begin("silicon", "svd_register_class");
++    __rec.slice(accesses);
++    let __out = svd_register_class_recorded(accesses);
++    __rec.ok_abi(&__out);
++    __out
++}
++
++fn svd_register_class_recorded(accesses: &[u64]) -> u64 {
+     // SAFETY: `vesper_silicon_svd_register_class` has exactly this signature in the export ABI; every
+     // pointer is a live, writable buffer of the size the ABI requires, and
+     // every handle passed is owned or borrowed as its mode requires.
 diff --git a/crates/vesper-silicon/vesper/src/lib.ves b/crates/vesper-silicon/vesper/src/lib.ves
 index 69c15d8ed..8532dd6ab 100644
 --- a/crates/vesper-silicon/vesper/src/lib.ves

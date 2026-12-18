@@ -1,0 +1,430 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`tail_arena_witness_checks_the_extracted_bump`).
+// deps: @vesper/egraph
+// fuel: 1500000000
+// expect: 0
+
+use @vesper/egraph::arena::{
+    ArenaRequest, ArenaBump, ArenaPattern, ArenaNode, ArenaLiteral, ArenaSyntax, BYTE_ALIGNMENT,
+    CAPABILITY, STATE, WORK, ADDRESS, BUMP, decode_arena,
+    arena_space, arena_stage, arena_rollback, arena_commit,
+    ArenaList, ArenaArgument, ArenaBinder, arena_length, arena_entry, arena_argument, arena_binding,
+    ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
+    arena_declarations, arena_word, check_arena_bump, check_arena_install, check_arena_pattern
+};
+use @vesper/egraph::tail_arena::{checked_candidate, checked_proposal, fuse_tail_arena, search_arena};
+use @vesper/egraph::graph::{egraph_new};
+
+// Congruence makes new work during rebuilding. Merging two leaves
+// merges equal unary parents and their parents on the same pending stack.
+fn graph_rebuild() -> bool {
+    let mut arity = ChunkSeq::new[u8]();
+    arity.push(0);
+    arity.push(1);
+    arity.push(2);
+    let mut graph = egraph_new(in arity);
+    if graph.rebuild() != 0 || graph.live_count() != 0 { return false; }
+    let left = graph.add(0, -1, 0, 0);
+    let right = graph.add(0, 1, 0, 0);
+    let a = graph.add(1, 0, left, 0);
+    let b = graph.add(1, 0, right, 0);
+    let p = graph.add(2, 0, a, left);
+    let q = graph.add(2, 0, b, right);
+    let other = graph.add(2, 0, left, a);
+    if !graph.union(left, right) || graph.rebuild() != 2 { return false; }
+    if graph.find(a) != graph.find(b) || graph.find(p) != graph.find(q)
+        || graph.find(p) == graph.find(other) || graph.live_count() != 4 {
+        return false;
+    }
+    let edge = graph.class_start(graph.find(p));
+    graph.node_op(edge) == 2 && graph.node_child(edge, 0) == graph.find(a)
+        && graph.node_child(edge, 1) == graph.find(left)
+        && graph.rebuild() == 0
+}
+
+fn matches_handler(kind: u8, binder: u8, present: bool, label: u32, args: u64) -> bool {
+    let selected = arena_handler(
+        in |i| ArenaNode {
+            kind, a: i +% 1, b: i +% 2, c: 0, d: 0, e: 0, start: 0, end: 0
+        },
+        in |i| if i == 9 { binder } else { 0 },
+        in |i| if i == 8 && present {
+            Some(ArenaEffect { name: 4, label, args: 3 })
+        } else { None },
+        in |i| if i == 3 { args } else { 1 },
+        16, 2, 0, 7
+    );
+    match selected {
+        Some(e) => e.name == 4 && e.label == 5,
+        None => false,
+    }
+}
+
+fn resolution(decl: ArenaDecl, seen: bool, operation: u32, input: u32, result: u32) -> bool {
+    let valid = arena_signature(
+        in |i| if i == 2 || i == 3 { 1 } else { 0 },
+        in |list, i| if i == 0 { list +% 10 } else { 0 },
+        in |i| if i == 12 {
+            Some(ArenaOp { name: operation, generics: 0, params: 3, result })
+        } else { None },
+        in |i| if i == 13 { Some(input) } else { None },
+        in |i| i == 6,
+        in decl, 8
+    );
+    match arena_declaration(in |d| valid && d.name == 4, 4, seen, Some(decl)) {
+        Some(next) => next,
+        None => false,
+    }
+}
+
+fn decoded(
+    in r: ArenaRequest, in ops: ChunkSeq[u32], in data: ChunkSeq[i64],
+    in lhs: ChunkSeq[u32], in rhs: ChunkSeq[u32]
+) -> bool {
+    match decode_arena(in r, in ops, in data, in lhs, in rhs) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn plan_probe() -> bool {
+    if !graph_rebuild() { return false; }
+    let mut ops = ChunkSeq::new[u32]();
+    let mut data = ChunkSeq::new[i64]();
+    let mut lhs = ChunkSeq::new[u32]();
+    let mut rhs = ChunkSeq::new[u32]();
+    let r = ArenaRequest {
+        handler: 0, token: 9223372036854775808, cursor: 5, limit: 11, alignment: 4, bytes: 3
+    };
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    if checked_proposal(in r, sink None).is_some() { return false; }
+    let candidate = match checked_candidate(in r) {
+        Some(value) => value,
+        None => return false,
+    };
+    let mut plan = match search_arena(in r, in candidate) {
+        Some(found) => found,
+        None => return false,
+    };
+    plan.expr_child1.clear();
+    if checked_proposal(in r, sink Some(plan)).is_some() { return false; }
+    // Actual extractor postorder. High-bit tokens use signed storage.
+    ops.push(WORK);
+    ops.push(ADDRESS);
+    ops.push(CAPABILITY);
+    ops.push(STATE);
+    ops.push(BUMP);
+    data.push(6);
+    data.push(8);
+    data.push(0);
+    data.push(wrapping_i64(r.token));
+    data.push(11);
+    lhs.push(0);
+    lhs.push(0);
+    lhs.push(0);
+    lhs.push(2);
+    lhs.push(3);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(1);
+    match decode_arena(in r, in ops, in data, in lhs, in rhs) {
+        Some(b) => {
+            if b.token != r.token || b.address != 8 || b.next != 11 || b.work != 6 {
+                return false;
+            }
+        },
+        None => return false,
+    }
+    for i in 0..ops.len() {
+        let old = ops.try_get(i).unwrap_or(0);
+        ops.try_set(i, 99);
+        if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+        ops.try_set(i, old);
+        let word = data.try_get(i).unwrap_or(0);
+        data.try_set(i, 1);
+        if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+        data.try_set(i, word);
+    }
+    // An invalid index must never synthesize a zero-valued capability.
+    lhs.try_set(3, 4294967295);
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    lhs.try_set(3, 2);
+    rhs.try_set(4, 4);
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    rhs.try_set(4, 1);
+    if !decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    rhs.truncate(4);
+    !decoded(in r, in ops, in data, in lhs, in rhs)
+}
+
+fn update_probe() -> bool {
+    let mut nodes = ChunkSeq::new[ArenaNode]();
+    let mut values = ChunkSeq::new[ArenaLiteral]();
+    let head = ArenaNode {
+        kind: 16, a: 1, b: 2, c: 3, d: 4, e: 5, start: 6, end: 7
+    };
+    nodes.push(head);
+    nodes.push(head);
+    let absent: u32 = 4294967295;
+    if !arena_space(4294967290, 4294967293, absent)
+        || arena_space(4294967291, 0, absent)
+        || arena_space(0, 4294967294, absent)
+        || arena_space(18446744073709551615, 0, absent)
+        || arena_space(0, 18446744073709551615, absent)
+    {
+        return false;
+    }
+    let request = ArenaRequest {
+        handler: 0, token: 2, cursor: 10, limit: 13, alignment: 1, bytes: 3
+    };
+    let bump = match fuse_tail_arena(in request) {
+        Some(b) => b,
+        None => return false,
+    };
+    let (state, body) = arena_stage[ArenaNode, ArenaLiteral](
+        inout nodes, inout values, in |e| e, in |lit| lit, head, head, head, head, 1, in bump
+    );
+    let answer: u32 = 5;
+    let wrong_id = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 1, state, body, in request, in bump, 10, 13
+    );
+    let wrong_state = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 0, state, body, in request, in bump, 10, 14
+    );
+    arena_rollback[ArenaNode, ArenaLiteral](inout nodes, inout values, 2, 0);
+    let unchanged = nodes.len() == 2 && nodes.try_get(0).unwrap_or(head).d == 4
+        && values.len() == 0;
+    let (next_state, next_body) = arena_stage[ArenaNode, ArenaLiteral](
+        inout nodes, inout values, in |e| e, in |lit| lit, head, head, head, head, 1, in bump
+    );
+    if next_state != state || next_body != body { return false; }
+    let accepted = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 0, state, body, in request, in bump, 10, 13
+    );
+    let now = nodes.try_get(0).unwrap_or(head);
+    let missing = ArenaLiteral { kind: 0, neg: true, bits: 0, hi: 1 };
+    !wrong_id && !wrong_state && unchanged && accepted
+        && nodes.len() == 7 && values.len() == 2
+        && state == 3 && body == 6
+        && now.c == state && now.d == body && now.b == 2 && now.e == 5
+        && nodes.try_get(1).unwrap_or(head).d == 4
+        && nodes.try_get(2).unwrap_or(head).a == 0
+        && nodes.try_get(3).unwrap_or(head).b == 2
+        && nodes.try_get(4).unwrap_or(head).a == 1
+        && nodes.try_get(5).unwrap_or(head).b == 4
+        && nodes.try_get(6).unwrap_or(head).b == answer
+        && values.try_get(0).unwrap_or(missing).bits == 13
+        && values.try_get(1).unwrap_or(missing).bits == 10
+}
+
+fn list_probe() -> bool {
+    let mut spans = ChunkSeq::new[ArenaList]();
+    spans.push(ArenaList { first: 0, len: 1 });
+    spans.push(ArenaList { first: 1, len: 1 });
+    spans.push(ArenaList { first: 4294967295, len: 2 });
+    let mut pool = ChunkSeq::new[u32]();
+    pool.push(10);
+    pool.push(11);
+    let absent: u32 = 4294967295;
+    let mut args = ChunkSeq::new[ArenaArgument]();
+    args.push(ArenaArgument { explicit: false, projections: 0, expr: 7 });
+    args.push(ArenaArgument { explicit: true, projections: 0, expr: 8 });
+    args.push(ArenaArgument { explicit: false, projections: 1, expr: 9 });
+    let mut names = ChunkSeq::new[ArenaBinder]();
+    names.push(ArenaBinder { kind: 2, name: 19 });
+    arena_length[ArenaList](in spans, in |r| r, 1) == 1
+        && arena_length[ArenaList](in spans, in |r| r, 3) == 0
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 0, 0) == 10
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 0, 1) == absent
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 1, 0) == 11
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 2, 1) == absent
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 1, 18446744073709551615) == absent
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 0) == 7
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 1) == absent
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 2) == absent
+        && arena_binding[ArenaBinder](in names, in |r| r, 2, absent, 0) == 19
+        && arena_binding[ArenaBinder](in names, in |r| r, 3, absent, 0) == absent
+        && arena_binding[ArenaBinder](in names, in |r| r, 2, absent, 1) == absent
+}
+
+fn scan_row(i: u64, hit: u64, extra: u64, invalid: u64, unavailable: u64) -> Option[ArenaDecl] {
+    if i == unavailable {
+        None
+    } else {
+        let name = if i == hit || i == extra { 1u32 } else { 0u32 };
+        Some(ArenaDecl { name, linear: i != invalid, generics: 0, ops: 0 })
+    }
+}
+
+fn declaration_scan(n: u64, hit: u64, extra: u64, invalid: u64, unavailable: u64) -> bool {
+    arena_declarations(
+        in |i| scan_row(i, hit, extra, invalid, unavailable),
+        in |d| d.linear,
+        1,
+        n
+    )
+}
+
+fn scan_probe() -> bool {
+    declaration_scan(1, 0, 1, 1, 1)
+        && !declaration_scan(0, 0, 0, 0, 0)
+        && !declaration_scan(1, 0, 1, 0, 1)
+        && !declaration_scan(3, 1, 2, 3, 3)
+        && !declaration_scan(3, 1, 3, 3, 2)
+        && !declaration_scan(3, 1, 3, 3, 0)
+        && !declaration_scan(3, 3, 3, 3, 3)
+        && declaration_scan(3, 1, 3, 3, 3)
+        && declaration_scan(1000000, 999999, 1000000, 1000000, 1000000)
+}
+
+fn operator_probe() -> bool {
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    offsets.push(2);
+    offsets.push(4);
+    let valid = "<=+%";
+    let wrong = ">=+%";
+    let short = "<=+";
+    let plain = "<=+ ";
+    arena_operators(in offsets, in valid.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in valid.as_bytes(), 1, 0, 1)
+        && !arena_operators(in offsets, in valid.as_bytes(), 2, 1, 0)
+        && !arena_operators(in offsets, in wrong.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in short.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in plain.as_bytes(), 2, 0, 1)
+}
+
+fn handler_probe() -> bool {
+    let decl = ArenaDecl { name: 4, linear: true, generics: 0, ops: 2 };
+    let unrelated = ArenaDecl { name: 1, linear: false, generics: 2, ops: 0 };
+    let mut changed = decl;
+    changed.linear = false;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    changed = decl;
+    changed.generics = 2;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    changed = decl;
+    changed.ops = 3;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    matches_handler(16, 2, true, 5, 0)
+        && !matches_handler(0, 2, true, 5, 0)
+        && !matches_handler(16, 0, true, 5, 0)
+        && !matches_handler(16, 2, false, 5, 0)
+        && !matches_handler(16, 2, true, 0, 0)
+        && !matches_handler(16, 2, true, 5, 1)
+        && resolution(decl, false, 8, 6, 6)
+        && !resolution(decl, true, 8, 6, 6)
+        && !resolution(decl, false, 7, 6, 6)
+        && !resolution(decl, false, 8, 0, 6)
+        && !resolution(decl, false, 8, 6, 0)
+        && resolution(unrelated, true, 8, 6, 6)
+        && !resolution(unrelated, false, 8, 6, 6)
+}
+
+fn word_probe(negative: bool, high: u64, ty: u8, kind: u8) -> bool {
+    let syntax = ArenaSyntax {
+        absent: 0, block_kind: 5, call_kind: 6, field_kind: 7, word_type: 3, integer_kind: 1
+    };
+    let (bits, valid) = arena_word(
+        in |id| ArenaNode {
+            kind: 0, a: id +% 3, b: id +% 1, c: 0, d: 0, e: 0, start: id, end: id +% 2
+        },
+        in |id| ArenaLiteral {
+            kind, neg: negative, bits: widen_u64(id), hi: high
+        },
+        in |start, end| if start == 5 && end == 7 { ty } else { 0 },
+        in syntax,
+        5
+    );
+    valid && bits == 9
+}
+
+fn bindings() -> bool {
+    let base = ArenaPattern {
+        label: 1, receiver: 1, operation: 2, clause: 2,
+        amount: 3, position: 4, continuation: 5, le: 6, add: 7,
+        comparison: 6, guard_op: 7, guard_left: 4, guard_right: 3,
+        callee: 5, answer: 4, update_op: 7, update_left: 4, update_right: 3
+    };
+    if !check_arena_pattern(in base) { return false; }
+    let mut m = base;
+    m.receiver = 2;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.operation = 1;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.amount = 4;
+    m.guard_right = 4;
+    m.update_right = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.continuation = 4;
+    m.callee = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.continuation = 3;
+    m.callee = 3;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.callee = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.comparison = 7;
+    m.le = 7;
+    !check_arena_pattern(in m)
+}
+
+fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, address: u64, next: u64) -> bool {
+    let request = ArenaRequest { handler: 7, token: 9, cursor, limit, alignment, bytes };
+    match fuse_tail_arena(in request) {
+        None => !accept,
+        Some(bump) => {
+            let mut changed = bump;
+            changed.handler = 8;
+            let wrong_handler = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.token = 8;
+            let stale = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.address = bump.address +% 1;
+            let shifted = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.work = bump.work +% 1;
+            let mischarged = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.next = bump.next -% 1;
+            let installed = check_arena_install(in request, in bump, address, next);
+            accept && bump.address == address && bump.next == next
+                && installed == (alignment == BYTE_ALIGNMENT)
+                && !check_arena_install(in request, in bump, address +% 1, next)
+                && !check_arena_install(in request, in bump, address, next +% 1)
+                && !check_arena_install(in request, in changed, address, changed.next)
+                && !mischarged && bump.work == next -% cursor
+                && check_arena_bump(in request, in bump)
+                && !wrong_handler && !stale && !shifted && !check_arena_bump(in request, in changed)
+        },
+    }
+}
+
+pub fn main() -> u64 {
+    let last: u64 = 18446744073709551615;
+    if bindings() && handler_probe() && operator_probe() && list_probe() && scan_probe() && update_probe() && plan_probe()
+        && word_probe(false, 0, 3, 1)
+        && !word_probe(true, 0, 3, 1)
+        && !word_probe(false, 1, 3, 1)
+        && !word_probe(false, 0, 2, 1)
+        && !word_probe(false, 0, 3, 2)
+        && case(5, 11, 4, 3, true, 8, 11)
+        && case(8, 12, 1, 4, true, 8, 12)
+        && case(6, 12, 3, 6, true, 6, 12)
+        && case(last, last, 1, 0, true, last, last)
+        && case(0, last, last, last, true, 0, last)
+        && case(1, last, last, 2, false, 0, 0)
+        && case(5, 10, 4, 3, false, 0, 0)
+        && case(1, 8, 0, 1, false, 0, 0)
+        && case(last, last, 2, 0, false, 0, 0)
+        && case(last, last, 1, 1, false, 0, 0)
+    { 0 } else { 1 }
+}

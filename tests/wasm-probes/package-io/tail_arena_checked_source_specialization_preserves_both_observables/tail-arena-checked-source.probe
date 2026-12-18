@@ -1,0 +1,274 @@
+// Moved from crates/vesper-stage2-gate/tests/wasm_seed_package_io.rs (`tail_arena_checked_source_specialization_preserves_both_observables`).
+// deps: @vesper/optimize
+// deps: @vesper/egraph
+// deps: @vesper/ast
+// deps: @vesper/check-lower-input
+// deps: @vesper/check-data
+// deps: @vesper/place-ir-lower
+// deps: @vesper/run-input
+// deps: @vesper/run
+// fuel: 1625000000
+// expect: 0
+
+use @vesper/ast::{
+    Ast, EX_CALL, EX_UNARY, expr_at, fn_node_at, item_at, lit_at
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{optimizer_types};
+use @vesper/optimize::{optimize_checked};
+use @vesper/optimize::input::{checked_type_rows};
+use @vesper/optimize::arena_match::{ArenaPlans, interner_request, publish_body, rewrite_module};
+use @vesper/optimize::tail_arena::{
+    arena_syntax, arena_tags, arena_operator_ids, match_kinds, specialize_operators,
+    specialize_tail_arenas
+};
+use @vesper/egraph::tail_arena::{fuse_tail_arena};
+use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-lower-input::{run_lowering_of};
+use @vesper/place-ir-lower::ast::{read_ast};
+use @vesper/place-ir-lower::lower::{l_new, lower_all};
+use @vesper/run-input::{run_checked};
+use @vesper/run::{RUN_OK};
+
+const WORD_CODE: u64 = 3;
+const ALIASED_WORD_CODE: u64 = 259;
+const EXPRS_PER_INSTALL: u64 = 5;
+const LITS_PER_INSTALL: u64 = 2;
+const INPUT_PRODUCED: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const TEST_FUEL: u64 = 100000;
+const ENTRY: Str = "check";
+const TRUE: Str = "true";
+
+fn evaluate(in text: Str, in a: Ast) -> bool {
+    let words = run_lowering_of(in text, in a).words;
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 1..words.len() {
+        let mut rest = words.try_get(i).unwrap_or(0);
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(rest));
+            rest = wrapping_shr_u64(rest, BYTE_BITS);
+        }
+    }
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 { return false; }
+    let answer = run_checked(in text, inout l, in ENTRY, TEST_FUEL);
+    if answer.status != RUN_OK || answer.message.len() != TRUE.len() { return false; }
+    for i in 0..TRUE.len() {
+        if answer.message.try_get(i).unwrap_or(0) != TRUE.as_bytes().try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+const ALLOCATOR_ITEM: u64 = 1;
+const BUMP: Str = "k(p, p +% n)";
+const CHECK: Str = "p +% n <= 12u64";
+const REQUEST: Str = "h.allocate(4u64)";
+const INITIAL: Str = "8u64";
+
+fn selected(in a: Ast, expected: bool, address: u64, next: u64) -> bool {
+    let item = item_at(in a, ALLOCATOR_ITEM);
+    let entry = fn_node_at(in a, item.node);
+    let handler = expr_at(in a, expr_at(in a, entry.body).b);
+    let state = expr_at(in a, handler.c);
+    let body = expr_at(in a, expr_at(in a, handler.d).b);
+    if state.kind != EX_UNARY || lit_at(in a, expr_at(in a, state.b).a).bits != next {
+        return false;
+    }
+    if !expected {
+        return body.kind == EX_CALL;
+    }
+    body.kind == EX_UNARY && lit_at(in a, expr_at(in a, body.b).a).bits == address
+}
+
+fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
+    let parsed = lower_source(in text);
+    let mut checked = optimizer_types(in text, sink parsed.ast)?;
+    let (valid, types) = checked_type_rows(in checked.codes);
+    if !valid { return Some(false); }
+    let item = item_at(in checked.ast, ALLOCATOR_ITEM);
+    let body = fn_node_at(in checked.ast, item.node).body;
+    let id = expr_at(in checked.ast, body).b;
+    let syntax = arena_syntax();
+    let kinds = match_kinds(in syntax);
+    let tags = arena_tags(in checked.ast)?;
+    let r = interner_request(in checked.ast, in kinds, in types, in syntax, in tags, id)?;
+    let b = fuse_tail_arena(in r)?;
+    let nodes = checked.ast.exprs.len();
+    let lits = checked.ast.lits.len();
+    let (le, add) = arena_operator_ids(in checked.ast.names)?;
+    if le != tags.le || add != tags.add || le == add { return Some(false); }
+    // A valid prefix followed by an incomplete row must leave both the
+    // original body and the complete rows available to later passes.
+    checked.codes.push(0);
+    let (changed, prefix) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    if changed || prefix.len() != types.len() ||
+        !selected(in checked.ast, false, address, address) { return Some(false); }
+    // A missing or swapped pair must never authorize this valid proposal.
+    if specialize_operators(inout checked.ast, in types, None, in ArenaPlans::Supplied(Some(b))) {
+        return Some(false);
+    }
+    if specialize_operators(inout checked.ast, in types, Some((add, le)), in ArenaPlans::Supplied(Some(b))) {
+        return Some(false);
+    }
+    let mut bad = b;
+    bad.work = b.work +% 1;
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
+        return Some(false);
+    }
+    bad = b;
+    bad.handler = b.handler +% 1;
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
+        return Some(false);
+    }
+    // The traversal itself must reject missing and forged proposals.
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in ArenaPlans::Supplied(None)) { return Some(false); }
+    let forged = bad;
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in ArenaPlans::Supplied(Some(forged))) { return Some(false); }
+    if nodes != checked.ast.exprs.len() || lits != checked.ast.lits.len() ||
+        !selected(in checked.ast, false, address, address) { return Some(false); }
+    if !publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
+        return Some(false);
+    }
+    // No stale replay, including zero-length requests that leave the cursor unchanged.
+    let count = checked.ast.exprs.len();
+    let words = checked.ast.lits.len();
+    if count != nodes +% EXPRS_PER_INSTALL || words != lits +% LITS_PER_INSTALL {
+        return Some(false);
+    }
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
+        return Some(false);
+    }
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in ArenaPlans::Supplied(Some(b))) { return Some(false); }
+    Some(count == checked.ast.exprs.len() && words == checked.ast.lits.len() &&
+        selected(in checked.ast, true, address, next))
+}
+
+fn sample(
+    in state: Str, in call: Str, in guard: Str, in success: Str, in result: Str,
+    expected: bool, address: u64, next: u64
+) -> bool {
+    let mut source = String::new();
+    source.push_str("linear effect Heap { fn allocate(size: u64) -> u64; } ");
+    source.push_str("pub fn main() -> u64 { handle h: Heap state cursor = ");
+    source.push_str(in state);
+    source.push_str(" in { ");
+    source.push_str(in call);
+    source.push_str(" } with { return (x, s) => x +% s, allocate(n, p, k) => if ");
+    source.push_str(in guard);
+    source.push_str(" { ");
+    source.push_str(in success);
+    source.push_str(" } else { k(p, p) }, } } fn check() -> bool { main() == ");
+    source.push_str(in result);
+    source.push_str(" }");
+    if expected {
+        if !publication(source.as_str(), address, next).unwrap_or(false) { return false; }
+        // An untyped parse has the same spelling but supplies no operand evidence.
+        let parsed = lower_source(source.as_str());
+        let absent = ChunkSeq::new[u64]();
+        let (untyped, _) = optimize_checked(sink parsed.ast, in absent, in absent);
+        if !selected(in untyped, false, address, address) { return false; }
+    }
+    if expected && address != next {
+        // Every word operand would still appear to have type u64 after
+        // narrowing an out-of-range code with the same low byte.
+        let parsed = lower_source(source.as_str());
+        let mut forged = match optimizer_types(source.as_str(), sink parsed.ast) {
+            Some(r) => r,
+            None => return false,
+        };
+        let mut changed = false;
+        for i in 0..(forged.codes.len() / CHECKED_ROW_WORDS) {
+            let at = i *% CHECKED_ROW_WORDS +% ROW_PAYLOAD;
+            if forged.codes.try_get(at).unwrap_or(0) == WORD_CODE {
+                if !forged.codes.try_set(at, ALIASED_WORD_CODE) { return false; }
+                changed = true;
+            }
+        }
+        let (discarded, _) = optimize_checked(sink forged.ast, in forged.codes, in forged.inferred);
+        if !changed || !selected(in discarded, false, address, address) { return false; }
+    }
+    let parsed = lower_source(source.as_str());
+    let rows = match optimizer_types(source.as_str(), sink parsed.ast) {
+        Some(r) => r,
+        None => return false,
+    };
+    if !evaluate(source.as_str(), in rows.ast) { return false; }
+    let (a, changed) = optimize_checked(sink rows.ast, in rows.codes, in rows.inferred);
+    (!expected || changed) && selected(in a, expected, address, next) && evaluate(source.as_str(), in a)
+}
+
+fn push_handler(inout source: String, in name: Str, in request: Str) {
+    source.push_str("fn ");
+    source.push_str(in name);
+    source.push_str("() -> u64 { handle h: Heap state cursor = 8u64 in { ");
+    source.push_str(in request);
+    source.push_str(" } with { return (x, s) => x +% s, allocate(n, p, k) => if ");
+    source.push_str(in CHECK);
+    source.push_str(" { k(p, p +% n) } else { k(p, p) }, } } ");
+}
+
+// Two accepted bodies separated by a refusal. Replaying the whole module
+// must not append rows for the rewritten bodies or the rejected middle one.
+fn mixed_visits() -> bool {
+    let mut source = String::new();
+    source.push_str("linear effect Heap { fn allocate(size: u64) -> u64; } ");
+    push_handler(inout source, "first", in REQUEST);
+    push_handler(inout source, "refused", "h.allocate(5u64)");
+    push_handler(inout source, "last", in REQUEST);
+    source.push_str("fn check() -> bool { first() == 20 && refused() == 16 && last() == 20 }");
+    let parsed = lower_source(source.as_str());
+    let mut checked = match optimizer_types(source.as_str(), sink parsed.ast) {
+        Some(r) => r,
+        None => return false,
+    };
+    let nodes = checked.ast.exprs.len();
+    let lits = checked.ast.lits.len();
+    let (changed, _) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    if !changed { return false; }
+    let (again, _) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    !again && checked.ast.exprs.len() == nodes +% 2 *% EXPRS_PER_INSTALL &&
+        checked.ast.lits.len() == lits +% 2 *% LITS_PER_INSTALL && evaluate(source.as_str(), in checked.ast)
+}
+
+pub fn main() -> u64 {
+    if !sample(in INITIAL, in REQUEST, in CHECK, in BUMP, "20", true, 8, 12) { return 1; }
+    if !sample(in INITIAL, "h.allocate(0u64)", in CHECK, in BUMP, "16", true, 8, 8) { return 2; }
+    if !sample(in INITIAL, "h.allocate(5u64)", in CHECK, in BUMP, "16", false, 8, 8) { return 3; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% p)", "24", false, 8, 8) { return 4; }
+    if !sample(in INITIAL, in REQUEST, "p +% n < 12u64", in BUMP, "16", false, 8, 8) { return 5; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(n, p +% n)", "16", false, 8, 8) { return 6; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% n) +% 1u64", "21", false, 8, 8) { return 7; }
+    if !sample(in INITIAL, "h.allocate(18446744073709551615u64)", in CHECK, in BUMP,
+        "15", false, 8, 8) { return 8; }
+    if !sample(in INITIAL, "let n = 4u64; h.allocate(n)", in CHECK, in BUMP,
+        "20", false, 8, 8) { return 9; }
+    if !sample(in INITIAL, in REQUEST, "p -% n <= 12u64", in BUMP, "20", false, 8, 8) { return 10; }
+    if !sample(in INITIAL, in REQUEST, "n +% p <= 12u64", in BUMP, "20", false, 8, 8) { return 11; }
+    if !sample(in INITIAL, in REQUEST, "p +% p <= 12u64", in BUMP, "16", false, 8, 8) { return 12; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p -% n)", "12", false, 8, 8) { return 13; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, n +% n)", "16", false, 8, 8) { return 14; }
+    if !sample("18446744073709551615u64", "h.allocate(0u64)", "p +% n <= 18446744073709551615u64",
+        in BUMP, "18446744073709551614u64", true, 18446744073709551615, 18446744073709551615) { return 15; }
+    if !sample(in INITIAL, in REQUEST, "p +% 4u64 <= 12u64", in BUMP, "20", false, 8, 8) { return 16; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% 4u64)", "20", false, 8, 8) { return 17; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(8u64, p +% n)", "20", false, 8, 8) { return 18; }
+    if !sample(in INITIAL, in REQUEST, "p +% n <= 11u64", in BUMP, "16", false, 8, 8) { return 19; }
+    if !sample("0u64", "h.allocate(0u64)", "p +% n <= 0u64", in BUMP, "0", true, 0, 0) { return 20; }
+    if !mixed_visits() { return 21; }
+    0
+}
