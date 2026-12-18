@@ -170,8 +170,8 @@ fn scenario_decode_answers_like_serde_json() {
 /// first host value this port cannot answer for yet). Recorded from
 /// serde_json 1.0 and the code of `scenario::validate`, `model::validate`
 /// and `task_plan` over the Rust `Scenario` and `ModelSpec` types for random
-/// mutations of a base scenario (a Warp section excluded: the port declines
-/// it): wrong types and unknown fields at every level, the bounds, unknown
+/// mutations of a base scenario (a Warp section excluded, see `WARP_CASES`):
+/// wrong types and unknown fields at every level, the bounds, unknown
 /// and repeated names, endpoints, links, partitions, failures, crash and
 /// restart orders and the instance budget.
 const MODEL_CASES: &str = include_str!("../../../tests/fixtures/sim/model.jsonl");
@@ -241,35 +241,80 @@ fn model_scenarios_validate_like_the_rust_session() {
     assert!(cases >= MIN_MODEL_WORLD_CASES, "{cases}");
 }
 
-/// What the command prints for a scenario with a Warp section.
-const WARP_NOT_PORTED: &str =
-    "vesper-sim: a scenario with a warp section is not ported to Vesper yet (#8268)\n";
+/// The program the version 3 cases run against: the NIC effects of `xdp.ves`
+/// (well-formed and malformed frame, view, lease, header and ACK-summary
+/// types), and the functions that install them, `unit` among them.
+const XDP_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/xdp.ves");
+
+/// Version 3 scenarios (a model with a `warp` section) with what the Rust
+/// `Scenario::from_json`, the header checks and `model::validate` (the Warp
+/// bounds, links, NICs and their UMEM geometry, ACK paths, flows and NAT
+/// events included) said of each: random mutations of a base scenario at
+/// every level (types, missing and unknown fields, positional arrays, the
+/// bounds, names, geometry, packet counts and times) and hand cases for each
+/// message. `null`: the scenario is valid up to the first host value this port
+/// cannot answer for yet.
+const WARP_CASES: &str = include_str!("../../../tests/fixtures/sim/warp.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 179).
+const MIN_WARP_CASES: usize = 150;
 
 #[test]
-fn a_warp_section_is_declined() {
+fn warp_answers_like_the_rust_session() {
     let f = Fixture::new();
-    f.write("model.ves", MODEL_PROGRAM);
-    // A valid model scenario given a Warp section, and the same with a
-    // syntax error after it: the port names no error it cannot be sure of.
-    let line = MODEL_WORLD_CASES
-        .lines()
-        .find(|l| l.ends_with("\"expected\":null}"))
-        .unwrap();
-    let case: serde_json::Value = serde_json::from_str(line).unwrap();
-    let mut scenario: serde_json::Value =
-        serde_json::from_str(case["input"].as_str().unwrap()).unwrap();
-    scenario["model"]["warp"] = serde_json::json!({ "nics": [] });
-    let text = scenario.to_string();
-    f.write("scenario.json", &text);
-    assert_eq!(
-        failed(&f.sim(&["record", "model.ves", "scenario.json"])),
-        WARP_NOT_PORTED
-    );
-    f.write("scenario.json", &format!("{text} {{"));
-    assert_eq!(
-        failed(&f.sim(&["record", "model.ves", "scenario.json"])),
-        WARP_NOT_PORTED
-    );
+    f.write("xdp.ves", XDP_PROGRAM);
+    let mut cases = 0;
+    for line in WARP_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "xdp.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_WARP_CASES, "{cases}");
+}
+
+/// Version 3 scenarios with what `scenario::validate` said of each against
+/// the world of `xdp.ves`: `xdp_*` bindings of each shape (wrong passing,
+/// results, types and field shapes, unknown NICs, the same type serving two
+/// NICs or both directions of one), the NICs' processes and the tasks that
+/// install them, as the Rust code answers for random and hand-written
+/// bindings (`null`: valid up to the first host value this port cannot answer
+/// for yet).
+const XDP_CASES: &str = include_str!("../../../tests/fixtures/sim/xdp.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 255).
+const MIN_XDP_CASES: usize = 220;
+
+#[test]
+fn xdp_bindings_validate_like_the_rust_session() {
+    let f = Fixture::new();
+    f.write("xdp.ves", XDP_PROGRAM);
+    let mut cases = 0;
+    for line in XDP_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "xdp.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_XDP_CASES, "{cases}");
 }
 
 /// The program `scenario::validate` checks `VALIDATE_CASES` against.

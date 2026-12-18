@@ -1,0 +1,871 @@
+// The `xdp_*` bindings of a version 3 scenario: `warp_signature` and its type
+// shapes (`frame_type`, `view_type`, `lease_type`, `header_type`,
+// `ack_summary_type`, `struct_fields`) of crates/vesper-sim-session/src/
+// scenario.rs over the checked world the host reported, and the NIC role
+// table (`warp_roles`) the checks after the bindings read. The error texts are
+// the Rust ones, word for word.
+use self::world::{
+    PASS_IN,
+    PASS_SINK,
+    Types,
+    add_name,
+    arg,
+    arity,
+    import,
+    is_named,
+    is_unit,
+    member,
+    name_range,
+    named_is,
+    put_type_name,
+    range_extend,
+    type_name_is,
+    vars_new,
+    vars_push,
+};
+use @vesper/json-doc::json::{Doc, NONE, field, is_true, item, items, put_str_of, str_is};
+use @vesper/tool-kit::same;
+
+// The members of the host's checked world this reads.
+const MEMBER_MODE: Str = "mode";
+const MEMBER_IS_ENUM: Str = "is_enum";
+const MEMBER_GENERICS: Str = "generics";
+const MEMBER_VARIANTS: Str = "variants";
+const MEMBER_FIELDS: Str = "fields";
+const MEMBER_NAME: Str = "name";
+const MEMBER_TY: Str = "ty";
+const MODE_LINEAR: Str = "linear";
+const MODE_COPY: Str = "copy";
+
+// The type names the shapes compare against.
+const TYPE_U32: Str = "u32";
+const TYPE_U64: Str = "u64";
+const TYPE_OPTION: Str = "Option";
+const TYPE_RESULT: Str = "Result";
+// How many arguments `Option` and `Result` have.
+const OPTION_ARGS: u64 = 1;
+const RESULT_ARGS: u64 = 2;
+// The index of `Result`'s error argument.
+const RESULT_ERROR: u64 = 1;
+
+// The field the lease holds the submitted TX frame in.
+const HELD_FRAME_FIELD: Str = "held_frame";
+
+// A struct's fields sorted by name, `name=type;` each: what a type must read
+// as for the shape (`has_fields`).
+const FRAME_FIELDS: Str = "chunk_idx=u32;data_offset=u32;pkt_len=u32;";
+const VIEW_FIELDS: Str = "chunk_idx=u32;generation=u64;len=u32;offset=u32;";
+const HEADER_FIELDS: Str = "dcid=u64;first_byte=u8;payload_len=u32;peer_addr=u32;peer_port=u32;pkt_num_trunc=u64;";
+const ACK_FIELDS: Str = "largest_acked=u64;retired=u64;";
+const NO_FIELDS: Str = "";
+const LEASE_FIRST: Str = "edt_departure_ns=u64;held_frame=";
+const LEASE_LAST: Str = ";pkt_num_full=u64;";
+const FIELD_EQUALS: Str = "=";
+const FIELD_END: Str = ";";
+
+// The Warp operations, in the order of the `xdp_*` actions.
+pub const OP_HARVEST: u64 = 0;
+pub const OP_VIEW: u64 = 1;
+pub const OP_RECYCLE: u64 = 2;
+pub const OP_TURN_AROUND: u64 = 3;
+pub const OP_SUBMIT: u64 = 4;
+pub const OP_PARK: u64 = 5;
+pub const OP_SPLIT_SHORT_HEADER: u64 = 6;
+pub const OP_WAIT_RX: u64 = 7;
+pub const OP_ON_ACK: u64 = 8;
+// `{op:?}`.
+const NAME_HARVEST: Str = "Harvest";
+const NAME_VIEW: Str = "View";
+const NAME_RECYCLE: Str = "Recycle";
+const NAME_TURN_AROUND: Str = "TurnAround";
+const NAME_SUBMIT: Str = "Submit";
+const NAME_PARK: Str = "Park";
+const NAME_SPLIT_SHORT_HEADER: Str = "SplitShortHeader";
+const NAME_WAIT_RX: Str = "WaitRx";
+const NAME_ON_ACK: Str = "OnAck";
+
+// The NIC roles a binding fixes a source type for, numbered in the order of
+// their names (`ack` < `header` < `lease` < `rx_frame` < `tx_frame` <
+// `view`), which is the order of the `BTreeMap` the Rust checks walk.
+pub const ROLE_ACK: u64 = 0;
+pub const ROLE_HEADER: u64 = 1;
+pub const ROLE_LEASE: u64 = 2;
+pub const ROLE_RX_FRAME: u64 = 3;
+pub const ROLE_TX_FRAME: u64 = 4;
+pub const ROLE_VIEW: u64 = 5;
+const NAME_ACK: Str = "ack";
+const NAME_HEADER: Str = "header";
+const NAME_LEASE: Str = "lease";
+const NAME_RX_FRAME: Str = "rx_frame";
+const NAME_TX_FRAME: Str = "tx_frame";
+const NAME_VIEW_ROLE: Str = "view";
+
+fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+    message.extend(in text.as_bytes());
+}
+
+fn type_text(in t: Types, ty: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_type_name(inout text, in t, ty);
+    text
+}
+
+// The `Display` of a role.
+pub fn put_role(inout message: ChunkSeq[u8], role: u64) {
+    if role == ROLE_ACK {
+        put_text(inout message, in NAME_ACK);
+    } else if role == ROLE_HEADER {
+        put_text(inout message, in NAME_HEADER);
+    } else if role == ROLE_LEASE {
+        put_text(inout message, in NAME_LEASE);
+    } else if role == ROLE_RX_FRAME {
+        put_text(inout message, in NAME_RX_FRAME);
+    } else if role == ROLE_TX_FRAME {
+        put_text(inout message, in NAME_TX_FRAME);
+    } else {
+        put_text(inout message, in NAME_VIEW_ROLE);
+    }
+}
+
+fn put_op(inout message: ChunkSeq[u8], op: u64) {
+    if op == OP_HARVEST {
+        put_text(inout message, in NAME_HARVEST);
+    } else if op == OP_VIEW {
+        put_text(inout message, in NAME_VIEW);
+    } else if op == OP_RECYCLE {
+        put_text(inout message, in NAME_RECYCLE);
+    } else if op == OP_TURN_AROUND {
+        put_text(inout message, in NAME_TURN_AROUND);
+    } else if op == OP_SUBMIT {
+        put_text(inout message, in NAME_SUBMIT);
+    } else if op == OP_PARK {
+        put_text(inout message, in NAME_PARK);
+    } else if op == OP_SPLIT_SHORT_HEADER {
+        put_text(inout message, in NAME_SPLIT_SHORT_HEADER);
+    } else if op == OP_WAIT_RX {
+        put_text(inout message, in NAME_WAIT_RX);
+    } else {
+        put_text(inout message, in NAME_ON_ACK);
+    }
+}
+
+// The fields of a struct type: names, `Display` of the types and the type
+// nodes, in declaration order.
+struct Fields {
+    names: ChunkSeq[ChunkSeq[u8]],
+    texts: ChunkSeq[ChunkSeq[u8]],
+    nodes: ChunkSeq[u64],
+}
+
+fn fields_new() -> Fields {
+    Fields {
+        names: ChunkSeq::new[ChunkSeq[u8]](),
+        texts: ChunkSeq::new[ChunkSeq[u8]](),
+        nodes: ChunkSeq::new[u64](),
+    }
+}
+
+// `struct_fields`: the named fields of the one variant of a struct `ty` of
+// the mode `linear` or copy, whose generics all have arguments.
+fn struct_fields(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    linear: bool,
+    inout fields: Fields,
+) -> bool {
+    if !is_named(in t, ty) {
+        return false;
+    }
+    let mut to: u64 = 0;
+    let from = name_range(in t, ty, inout to);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(inout name, in t.text, from, to);
+    let adt = member(in f, adts, in name.as_slice());
+    if adt == NONE {
+        return false;
+    }
+    let mut mode = MODE_COPY;
+    if linear {
+        mode = MODE_LINEAR;
+    }
+    let generics = field(in f, adt, in MEMBER_GENERICS);
+    let variants = field(in f, adt, in MEMBER_VARIANTS);
+    if !str_is(in f, field(in f, adt, in MEMBER_MODE), in mode.as_bytes())
+        || is_true(in f, field(in f, adt, in MEMBER_IS_ENUM))
+        || items(in f, generics) != arity(in t, ty)
+        || items(in f, variants) != STRUCT_VARIANTS
+    {
+        return false;
+    }
+    let mut vars = vars_new();
+    for g in 0..items(in f, generics) {
+        let mut generic_to: u64 = 0;
+        let generic_from = add_name(inout t, in f, item(in f, generics, g), inout generic_to);
+        vars_push(inout vars, generic_from, generic_to, arg(in t, ty, g));
+    }
+    let declared = field(in f, item(in f, variants, STRUCT_VARIANT), in MEMBER_FIELDS);
+    for n in 0..items(in f, declared) {
+        let one = item(in f, declared, n);
+        let mut field_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout field_name, in f, field(in f, one, in MEMBER_NAME));
+        let node = import(inout t, in f, field(in f, one, in MEMBER_TY), in vars);
+        let shown = type_text(in t, node);
+        fields.names.push(sink field_name);
+        fields.texts.push(sink shown);
+        fields.nodes.push(node);
+    }
+    true
+}
+
+// Whether `a` sorts before `b` as byte strings.
+fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let common = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..common {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn text_at(in seq: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match seq.try_get(i) {
+        Option::Some(kept) => text.extend(in kept.as_slice()),
+        Option::None => {},
+    }
+    text
+}
+
+// The fields sorted by name as `name=type;` each.
+fn canon(in fields: Fields) -> ChunkSeq[u8] {
+    let count = fields.names.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        order.push(i);
+        let mut k = i;
+        while k > 0 {
+            let before = order.try_get(k -% 1).unwrap_or(0);
+            let here = order.try_get(k).unwrap_or(0);
+            let earlier = text_at(in fields.names.as_slice(), before);
+            let later = text_at(in fields.names.as_slice(), here);
+            if !bytes_less(in later.as_slice(), in earlier.as_slice()) {
+                break;
+            }
+            order.try_set(k, before);
+            order.try_set(k -% 1, here);
+            k = k -% 1;
+        }
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for p in 0..count {
+        let i = order.try_get(p).unwrap_or(0);
+        text.extend(in text_at(in fields.names.as_slice(), i).as_slice());
+        put_text(inout text, in FIELD_EQUALS);
+        text.extend(in text_at(in fields.texts.as_slice(), i).as_slice());
+        put_text(inout text, in FIELD_END);
+    }
+    text
+}
+
+// `has_fields(struct_fields(world, ty, linear), expected)`.
+fn fields_match(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    linear: bool,
+    in expected: Slice[u8],
+) -> bool {
+    let mut fields = fields_new();
+    if !struct_fields(in f, adts, inout t, ty, linear, inout fields) {
+        return false;
+    }
+    same(in canon(in fields).as_slice(), in expected)
+}
+
+// `UmemFrame[State]`: a linear struct with one typestate parameter, a copy
+// struct with no fields, and exactly the descriptor fields. On success the
+// type's `Display` is in `shown`, otherwise the error in `error`.
+fn frame_type(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    inout shown: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
+    if is_named(in t, ty)
+        && arity(in t, ty) == FRAME_TYPE_ARGS
+        && fields_match(
+            in f,
+            adts,
+            inout t,
+            arg(in t, ty, TYPE_ARG_FIRST),
+            false,
+            in NO_FIELDS.as_bytes()
+        )
+        && fields_match(in f, adts, inout t, ty, true, in FRAME_FIELDS.as_bytes())
+    {
+        shown.extend(in type_text(in t, ty).as_slice());
+        return true;
+    }
+    put_type_name(inout error, in t, ty);
+    put_text(
+        inout error,
+        in " is not a linear frame struct[State] { chunk_idx: u32, data_offset: u32, pkt_len: u32 } with a field-less copy typestate",
+    );
+    false
+}
+
+fn view_type(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    inout shown: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
+    if fields_match(in f, adts, inout t, ty, false, in VIEW_FIELDS.as_bytes()) {
+        shown.extend(in type_text(in t, ty).as_slice());
+        return true;
+    }
+    put_type_name(inout error, in t, ty);
+    put_text(
+        inout error,
+        in " is not a copy view struct { chunk_idx: u32, generation: u64, offset: u32, len: u32 }",
+    );
+    false
+}
+
+fn header_type(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    inout shown: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
+    if fields_match(in f, adts, inout t, ty, false, in HEADER_FIELDS.as_bytes()) {
+        shown.extend(in type_text(in t, ty).as_slice());
+        return true;
+    }
+    put_type_name(inout error, in t, ty);
+    put_text(
+        inout error,
+        in " is not a copy header struct { first_byte: u8, dcid: u64, pkt_num_trunc: u64, payload_len: u32, peer_addr: u32, peer_port: u32 }",
+    );
+    false
+}
+
+fn ack_summary_type(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    inout shown: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
+    if fields_match(in f, adts, inout t, ty, false, in ACK_FIELDS.as_bytes()) {
+        shown.extend(in type_text(in t, ty).as_slice());
+        return true;
+    }
+    put_type_name(inout error, in t, ty);
+    put_text(
+        inout error,
+        in " is not a copy ACK summary struct { largest_acked: u64, retired: u64 }",
+    );
+    false
+}
+
+// `lease_type`: a linear lease struct holding a TX frame. The lease's
+// `Display` goes to `shown` and the held frame's to `held`.
+fn lease_type(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    ty: u64,
+    inout shown: ChunkSeq[u8],
+    inout held: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
+    let mut fields = fields_new();
+    let mut found = struct_fields(in f, adts, inout t, ty, true, inout fields);
+    let mut held_node: u64 = 0;
+    if found {
+        found = false;
+        for i in 0..fields.names.len() {
+            if same(
+                in text_at(in fields.names.as_slice(), i).as_slice(),
+                in HELD_FRAME_FIELD.as_bytes()
+            ) {
+                found = true;
+                held_node = fields.nodes.try_get(i).unwrap_or(0);
+            }
+        }
+    }
+    if found {
+        let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout expected, in LEASE_FIRST);
+        expected.extend(in type_text(in t, held_node).as_slice());
+        put_text(inout expected, in LEASE_LAST);
+        found = same(in canon(in fields).as_slice(), in expected.as_slice());
+    }
+    if !found {
+        put_type_name(inout error, in t, ty);
+        put_text(
+            inout error,
+            in " is not a linear lease struct { pkt_num_full: u64, edt_departure_ns: u64, held_frame: <TX frame> }",
+        );
+        return false;
+    }
+    let mut frame: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !frame_type(in f, adts, inout t, held_node, inout frame, inout error) {
+        return false;
+    }
+    shown.extend(in type_text(in t, ty).as_slice());
+    held.extend(in frame.as_slice());
+    true
+}
+
+// The roles a binding fixes: each role and the `Display` of its type.
+pub struct Fixed {
+    pub roles: ChunkSeq[u64],
+    pub types: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub fn fixed_new() -> Fixed {
+    Fixed { roles: ChunkSeq::new[u64](), types: ChunkSeq::new[ChunkSeq[u8]]() }
+}
+
+fn fix(inout found: Fixed, role: u64, in shown: ChunkSeq[u8]) {
+    found.roles.push(role);
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in shown.as_slice());
+    found.types.push(sink copy);
+}
+
+// `shape`: the parameter passing and result the operation needs.
+fn shape(ok: bool, op: u64, inout error: ChunkSeq[u8]) -> bool {
+    if ok {
+        return true;
+    }
+    put_op(inout error, op);
+    put_text(inout error, in " has the wrong parameter passing or result shape");
+    false
+}
+
+// `scalar`: an `in` parameter of the type `name`.
+fn scalar(in passes: Slice[u64], in params: Slice[u64], in t: Types, i: u64, in name: Str) -> bool {
+    passes.try_get(i).unwrap_or(PASS_SINK) == PASS_IN
+        && type_name_is(in t, params.try_get(i).unwrap_or(0), in name)
+}
+
+// `Result[<ok>, u32]`: the ok type of `result`, or false.
+fn u32_result(in t: Types, result: u64) -> bool {
+    named_is(in t, result, in TYPE_RESULT)
+        && arity(in t, result) == RESULT_ARGS
+        && type_name_is(in t, arg(in t, result, RESULT_ERROR), in TYPE_U32)
+}
+
+// `warp_signature`: check the `xdp_*` binding of operation `op` against the
+// shape and return the source type it fixes for each NIC role in `found`;
+// the error text goes to `error`.
+// How many parameters each operation takes, and where the ones a check reads
+// sit among them.
+const HARVEST_PARAMS: u64 = 0;
+const VIEW_PARAMS: u64 = 1;
+const RECYCLE_PARAMS: u64 = 1;
+const TURN_AROUND_PARAMS: u64 = 2;
+const SUBMIT_PARAMS: u64 = 3;
+const PARK_PARAMS: u64 = 1;
+const SPLIT_PARAMS: u64 = 1;
+const ON_ACK_PARAMS: u64 = 1;
+const WAIT_RX_PARAMS: u64 = 1;
+const PARAM_FIRST: u64 = 0;
+const TURN_AROUND_LENGTH: u64 = 1;
+const SUBMIT_PACKET_NUMBER: u64 = 1;
+const SUBMIT_DEPARTURE: u64 = 2;
+const WAIT_RX_TIMEOUT: u64 = 0;
+// A struct has one variant; a frame has one type argument, its typestate.
+const STRUCT_VARIANTS: u64 = 1;
+const STRUCT_VARIANT: u64 = 0;
+const FRAME_TYPE_ARGS: u64 = 1;
+// The first type argument of a generic type (`Option[T]`, `Result[T, E]`).
+const TYPE_ARG_FIRST: u64 = 0;
+
+pub fn warp_signature(
+    in f: Doc,
+    adts: u64,
+    inout t: Types,
+    op: u64,
+    in passes: Slice[u64],
+    in params: Slice[u64],
+    result: u64,
+    inout found: Fixed,
+    inout error: ChunkSeq[u8],
+) -> bool {
+    let count = params.len();
+    let first = params.try_get(PARAM_FIRST).unwrap_or(0);
+    let first_pass = passes.try_get(PARAM_FIRST).unwrap_or(PASS_IN);
+    let unit = is_unit(in t, result);
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if op == OP_HARVEST && count == HARVEST_PARAMS {
+        if !(named_is(in t, result, in TYPE_OPTION) && arity(in t, result) == OPTION_ARGS) {
+            put_text(inout error, in "harvest must return Option[<RX frame>]");
+            return false;
+        }
+        if !frame_type(
+            in f,
+            adts,
+            inout t,
+            arg(in t, result, TYPE_ARG_FIRST),
+            inout shown,
+            inout error
+        ) {
+            return false;
+        }
+        fix(inout found, ROLE_RX_FRAME, in shown);
+        return true;
+    }
+    if op == OP_VIEW && count == VIEW_PARAMS {
+        if !shape(first_pass == PASS_IN, op, inout error) {
+            return false;
+        }
+        if !frame_type(in f, adts, inout t, first, inout shown, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_RX_FRAME, in shown);
+        let mut view: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !view_type(in f, adts, inout t, result, inout view, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_VIEW, in view);
+        return true;
+    }
+    if op == OP_RECYCLE && count == RECYCLE_PARAMS {
+        if !shape(first_pass == PASS_SINK && unit, op, inout error) {
+            return false;
+        }
+        if !frame_type(in f, adts, inout t, first, inout shown, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_RX_FRAME, in shown);
+        return true;
+    }
+    if op == OP_TURN_AROUND && count == TURN_AROUND_PARAMS {
+        if !shape(
+            first_pass == PASS_SINK
+                && scalar(in passes, in params, in t, TURN_AROUND_LENGTH, in TYPE_U32),
+            op,
+            inout error,
+        ) {
+            return false;
+        }
+        if !frame_type(in f, adts, inout t, first, inout shown, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_RX_FRAME, in shown);
+        let mut tx: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !frame_type(in f, adts, inout t, result, inout tx, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_TX_FRAME, in tx);
+        return true;
+    }
+    if op == OP_SUBMIT && count == SUBMIT_PARAMS {
+        if !shape(
+            first_pass == PASS_SINK
+                && scalar(in passes, in params, in t, SUBMIT_PACKET_NUMBER, in TYPE_U64)
+                && scalar(in passes, in params, in t, SUBMIT_DEPARTURE, in TYPE_U64),
+            op,
+            inout error,
+        ) {
+            return false;
+        }
+        if !frame_type(in f, adts, inout t, first, inout shown, inout error) {
+            return false;
+        }
+        let mut lease: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut held: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !lease_type(in f, adts, inout t, result, inout lease, inout held, inout error) {
+            return false;
+        }
+        if !same(in held.as_slice(), in shown.as_slice()) {
+            put_text(inout error, in "the lease holds ");
+            error.extend(in held.as_slice());
+            put_text(inout error, in ", not the submitted ");
+            error.extend(in shown.as_slice());
+            return false;
+        }
+        fix(inout found, ROLE_TX_FRAME, in shown);
+        fix(inout found, ROLE_LEASE, in lease);
+        return true;
+    }
+    if op == OP_PARK && count == PARK_PARAMS {
+        if !shape(first_pass == PASS_SINK && unit, op, inout error) {
+            return false;
+        }
+        let mut lease: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut held: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !lease_type(in f, adts, inout t, first, inout lease, inout held, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_LEASE, in lease);
+        fix(inout found, ROLE_TX_FRAME, in held);
+        return true;
+    }
+    if op == OP_SPLIT_SHORT_HEADER && count == SPLIT_PARAMS {
+        if !shape(first_pass == PASS_IN, op, inout error) {
+            return false;
+        }
+        if !u32_result(in t, result) {
+            put_text(inout error, in "split_short_header must return Result[<header>, u32]");
+            return false;
+        }
+        let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !header_type(
+            in f,
+            adts,
+            inout t,
+            arg(in t, result, TYPE_ARG_FIRST),
+            inout header,
+            inout error
+        ) {
+            return false;
+        }
+        if !view_type(in f, adts, inout t, first, inout shown, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_VIEW, in shown);
+        fix(inout found, ROLE_HEADER, in header);
+        return true;
+    }
+    if op == OP_ON_ACK && count == ON_ACK_PARAMS {
+        if !shape(first_pass == PASS_IN, op, inout error) {
+            return false;
+        }
+        if !u32_result(in t, result) {
+            put_text(inout error, in "on_ack must return Result[<ACK summary>, u32]");
+            return false;
+        }
+        let mut summary: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !ack_summary_type(
+            in f,
+            adts,
+            inout t,
+            arg(in t, result, TYPE_ARG_FIRST),
+            inout summary,
+            inout error
+        ) {
+            return false;
+        }
+        if !view_type(in f, adts, inout t, first, inout shown, inout error) {
+            return false;
+        }
+        fix(inout found, ROLE_VIEW, in shown);
+        fix(inout found, ROLE_ACK, in summary);
+        return true;
+    }
+    if op == OP_WAIT_RX && count == WAIT_RX_PARAMS {
+        return shape(
+            scalar(in passes, in params, in t, WAIT_RX_TIMEOUT, in TYPE_U64)
+                && type_name_is(in t, result, in TYPE_U64),
+            op,
+            inout error,
+        );
+    }
+    put_op(inout error, op);
+    put_text(inout error, in " has the wrong number of parameters");
+    false
+}
+
+// The NIC roles bound so far: each row is a NIC (a range of `text`), a role
+// and the type that fills it (a range of `text`).
+pub struct Roles {
+    text: ChunkSeq[u8],
+    rows: ChunkSeq[u64],
+}
+
+const ROW_WORDS: u64 = 5;
+const ROW_NIC_FROM: u64 = 0;
+const ROW_NIC_TO: u64 = 1;
+const ROW_ROLE: u64 = 2;
+const ROW_TYPE_FROM: u64 = 3;
+const ROW_TYPE_TO: u64 = 4;
+// No row.
+const NO_ROW: u64 = 18446744073709551615;
+
+pub fn roles_new() -> Roles {
+    Roles { text: ChunkSeq::new[u8](), rows: ChunkSeq::new[u64]() }
+}
+
+fn row_count(in roles: Roles) -> u64 {
+    roles.rows.len() / ROW_WORDS
+}
+
+fn row_word(in roles: Roles, row: u64, column: u64) -> u64 {
+    roles.rows.try_get((row *% ROW_WORDS) +% column).unwrap_or(0)
+}
+
+fn row_nic(in roles: Roles, row: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(
+        inout text,
+        in roles.text,
+        row_word(in roles, row, ROW_NIC_FROM),
+        row_word(in roles, row, ROW_NIC_TO),
+    );
+    text
+}
+
+fn row_type(in roles: Roles, row: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    range_extend(
+        inout text,
+        in roles.text,
+        row_word(in roles, row, ROW_TYPE_FROM),
+        row_word(in roles, row, ROW_TYPE_TO),
+    );
+    text
+}
+
+// The row of `role` of the NIC `nic`, or NO_ROW.
+fn roles_find(in roles: Roles, in nic: Slice[u8], role: u64) -> u64 {
+    for row in 0..row_count(in roles) {
+        if row_word(in roles, row, ROW_ROLE) == role
+            && same(in row_nic(in roles, row).as_slice(), in nic)
+        {
+            return row;
+        }
+    }
+    NO_ROW
+}
+
+// `warp_roles.entry((nic, role)).or_insert(ty)`: whether the role holds
+// `shown`; when not, `fixed` has the type it was fixed to.
+pub fn roles_bind(
+    inout roles: Roles,
+    in nic: Slice[u8],
+    role: u64,
+    in shown: Slice[u8],
+    inout fixed: ChunkSeq[u8],
+) -> bool {
+    let row = roles_find(in roles, in nic, role);
+    if row != NO_ROW {
+        fixed.extend(in row_type(in roles, row).as_slice());
+        return same(in fixed.as_slice(), in shown);
+    }
+    let nic_from = roles.text.len();
+    roles.text.extend(in nic);
+    let nic_to = roles.text.len();
+    roles.text.extend(in shown);
+    let type_to = roles.text.len();
+    roles.rows.push(nic_from);
+    roles.rows.push(nic_to);
+    roles.rows.push(role);
+    roles.rows.push(nic_to);
+    roles.rows.push(type_to);
+    true
+}
+
+// Whether row `a` sorts before row `b`: by NIC, then role.
+fn row_before(in roles: Roles, a: u64, b: u64) -> bool {
+    let nic_a = row_nic(in roles, a);
+    let nic_b = row_nic(in roles, b);
+    if bytes_less(in nic_a.as_slice(), in nic_b.as_slice()) {
+        return true;
+    }
+    if bytes_less(in nic_b.as_slice(), in nic_a.as_slice()) {
+        return false;
+    }
+    row_word(in roles, a, ROW_ROLE) < row_word(in roles, b, ROW_ROLE)
+}
+
+// The checks after the bindings: no NIC uses one type for its RX and TX
+// frames (`nics` are the model's NIC names in its order), and no type fills
+// a frame, lease or view role of two NICs. The error text goes to `message`.
+pub fn check_roles(
+    in roles: Roles,
+    in nics: ChunkSeq[ChunkSeq[u8]],
+    inout message: ChunkSeq[u8],
+) -> bool {
+    for n in 0..nics.len() {
+        let nic = text_at(in nics.as_slice(), n);
+        let rx = roles_find(in roles, in nic.as_slice(), ROLE_RX_FRAME);
+        let tx = roles_find(in roles, in nic.as_slice(), ROLE_TX_FRAME);
+        if rx != NO_ROW && tx != NO_ROW {
+            let shown = row_type(in roles, rx);
+            if same(in shown.as_slice(), in row_type(in roles, tx).as_slice()) {
+                put_text(inout message, in "NIC ");
+                message.extend(in nic.as_slice());
+                put_text(
+                    inout message,
+                    in ": RX and TX frames need distinct typestates, both are "
+                );
+                message.extend(in shown.as_slice());
+                return false;
+            }
+        }
+    }
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..row_count(in roles) {
+        order.push(i);
+        let mut k = i;
+        while k > 0 {
+            let before = order.try_get(k -% 1).unwrap_or(0);
+            let here = order.try_get(k).unwrap_or(0);
+            if !row_before(in roles, here, before) {
+                break;
+            }
+            order.try_set(k, before);
+            order.try_set(k -% 1, here);
+            k = k -% 1;
+        }
+    }
+    // The row that last took each type, per type: `taken` has the rows that
+    // first took a type, `last` the row that took it most recently.
+    let mut taken: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut last: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for p in 0..order.len() {
+        let row = order.try_get(p).unwrap_or(0);
+        let role = row_word(in roles, row, ROW_ROLE);
+        if role == ROLE_HEADER || role == ROLE_ACK {
+            continue;
+        }
+        let shown = row_type(in roles, row);
+        let mut at = NO_ROW;
+        for o in 0..taken.len() {
+            let owned = row_type(in roles, taken.try_get(o).unwrap_or(0));
+            if same(in owned.as_slice(), in shown.as_slice()) {
+                at = o;
+            }
+        }
+        if at == NO_ROW {
+            taken.push(row);
+            last.push(row);
+            continue;
+        }
+        let other = row_nic(in roles, last.try_get(at).unwrap_or(0));
+        let nic = row_nic(in roles, row);
+        last.try_set(at, row);
+        if !same(in other.as_slice(), in nic.as_slice()) {
+            put_text(inout message, in "NICs ");
+            message.extend(in other.as_slice());
+            put_text(inout message, in " and ");
+            message.extend(in nic.as_slice());
+            put_text(inout message, in " both use ");
+            message.extend(in shown.as_slice());
+            put_text(
+                inout message,
+                in "; each NIC needs its own frame, lease and view types",
+            );
+            return false;
+        }
+    }
+    true
+}

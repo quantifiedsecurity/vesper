@@ -5,8 +5,9 @@
 // the header and the counts.
 //
 // The `model` section of version 2 is typed in model.ves, which also checks
-// it (`model::validate`). A Warp section (version 3) is read as any JSON
-// value and the scenario that has one is declined by the caller.
+// it (`model::validate`), and its Warp section (version 3) in warp.ves
+// (`warp::validate`); the bindings that name its NICs are checked in
+// validate.ves with xdp.ves.
 use @vesper/serde-typed::{
     FLAG_DEFAULT,
     FLAG_OPTION,
@@ -34,8 +35,17 @@ use @vesper/serde-typed::{
 };
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/tool-kit::push_decimal;
-use self::model::{Ids, has_warp, model_schema, restart_totals, validate_model};
-use self::validate::warp_section_present;
+use self::model::{
+    Ids,
+    has_warp,
+    model_schema,
+    process_starts,
+    restart_totals,
+    validate_failures,
+    validate_model,
+    warp_start,
+};
+use self::warp::{WarpIds, validate_warp, warp_schema};
 
 pub const SCENARIO_FORMAT: Str = "vesper-sim-scenario";
 // Scenario versions: no model, a model, a model with Warp.
@@ -53,9 +63,6 @@ const MAX_DISPATCHES: u64 = 1000000;
 // What `check_scenario` found.
 pub const STATUS_VALID: u64 = 0;
 pub const STATUS_INVALID: u64 = 1;
-// A scenario with a Warp section, or one that may have one: the port cannot
-// decide it and the caller declines it.
-pub const STATUS_WARP: u64 = 2;
 
 // The words of a decoded `Scenario` before its `bindings`: `format` (a pool
 // range), `version`, `seed`, the three limits, `fuel` and `optimize`.
@@ -85,6 +92,7 @@ struct Table {
     binding: u64,
     task: u64,
     ids: Ids,
+    warp: WarpIds,
 }
 
 // The `Action` variants that name one log, one network or one NIC, with the
@@ -161,7 +169,8 @@ fn scenario_table() -> Table {
     schema_field(inout s, in "script", ty_vec(entry), FLAG_DEFAULT);
     schema_field(inout s, in "cancel", ty_struct(cancel), FLAG_OPTION | FLAG_DEFAULT);
     schema_field(inout s, in "process", TY_STRING, FLAG_OPTION | FLAG_DEFAULT);
-    let ids = model_schema(inout s, task, entry, cancel);
+    let warp = warp_schema(inout s);
+    let ids = model_schema(inout s, task, entry, cancel, warp.spec);
     let binding = schema_struct(inout s, in "Binding");
     schema_field(inout s, in "effect", TY_STRING, 0);
     schema_field(inout s, in "operation", TY_STRING, 0);
@@ -177,7 +186,7 @@ fn scenario_table() -> Table {
     schema_field(inout s, in "bindings", ty_vec(binding), 0);
     schema_field(inout s, in "tasks", ty_vec(task), 0);
     schema_field(inout s, in "model", ty_struct(ids.spec), FLAG_OPTION | FLAG_DEFAULT);
-    Table { schema: s, root, binding, task, ids }
+    Table { schema: s, root, binding, task, ids, warp }
 }
 
 fn put_text(inout message: ChunkSeq[u8], in text: Str) {
@@ -197,11 +206,6 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
     let table = scenario_table();
     let parsed = parse_typed(in text, in table.schema, table.root);
     if !parsed.ok {
-        // A Warp section is read as any value: an error after it may not be
-        // the one Rust finds first, so the port does not name one.
-        if warp_section_present(in text) {
-            return STATUS_WARP;
-        }
         message.extend(in parsed.error.as_slice());
         return STATUS_INVALID;
     }
@@ -224,9 +228,7 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
     let model_at = tape_end(in words, in table.schema, ty_vec(table.task), 0, tasks_at);
     let has_model = word(in words, model_at) != 0;
     let spec = model_at +% OPTION_FLAG_WORDS;
-    if has_model && has_warp(in parsed, in table.schema, in table.ids, spec) {
-        return STATUS_WARP;
-    }
+    let warp = has_model && has_warp(in parsed, in table.schema, in table.ids, spec);
     if version == SCENARIO_VERSION && has_model {
         put_text(inout message, in "scenario version 1 has no model section; use version 2");
         return STATUS_INVALID;
@@ -235,11 +237,18 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
         put_text(inout message, in "scenario version 2 requires a model section");
         return STATUS_INVALID;
     }
-    if version == WARP_SCENARIO_VERSION {
+    if version == MODEL_SCENARIO_VERSION && warp {
+        put_text(inout message, in "a warp section needs scenario version 3");
+        return STATUS_INVALID;
+    }
+    if version == WARP_SCENARIO_VERSION && !warp {
         put_text(inout message, in "scenario version 3 requires a model with a warp section");
         return STATUS_INVALID;
     }
-    if version != SCENARIO_VERSION && version != MODEL_SCENARIO_VERSION {
+    if version != SCENARIO_VERSION
+        && version != MODEL_SCENARIO_VERSION
+        && version != WARP_SCENARIO_VERSION
+    {
         put_text(inout message, in "unsupported scenario version ");
         push_decimal(inout message, version);
         return STATUS_INVALID;
@@ -309,6 +318,7 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
         return STATUS_VALID;
     }
     let max_virtual_ns = word(in words, WORD_MAX_VIRTUAL_NS);
+    let mut crashing: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if !validate_model(
         in parsed,
         in table.schema,
@@ -316,8 +326,27 @@ pub fn check_scenario(in text: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
         spec,
         task_count,
         max_virtual_ns,
+        inout crashing,
         inout message,
     ) {
+        return STATUS_INVALID;
+    }
+    if warp {
+        let procs = process_starts(in parsed, in table.schema, in table.ids, spec);
+        if !validate_warp(
+            in parsed,
+            in table.schema,
+            in table.warp,
+            warp_start(in parsed, in table.schema, in table.ids, spec),
+            in procs.as_slice(),
+            in crashing.as_slice(),
+            max_virtual_ns,
+            inout message,
+        ) {
+            return STATUS_INVALID;
+        }
+    }
+    if !validate_failures(in parsed, in table.schema, in table.ids, spec, inout message) {
         return STATUS_INVALID;
     }
     STATUS_VALID

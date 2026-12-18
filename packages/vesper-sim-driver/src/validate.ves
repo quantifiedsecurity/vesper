@@ -60,6 +60,7 @@ use @vesper/json-doc::json::{
 };
 use @vesper/tool-kit::{push_decimal, same};
 use self::decode::{DECLINED, DECODED, decode};
+use self::xdp::{Roles, check_roles, fixed_new, put_role, roles_bind, roles_new, warp_signature};
 
 // What `validate` found.
 pub const CHECKED: u64 = 0;
@@ -98,12 +99,13 @@ const MEMBER_SCRIPT: Str = "script";
 const MEMBER_CANCEL: Str = "cancel";
 const MEMBER_PROCESS: Str = "process";
 const MEMBER_MODEL: Str = "model";
+const MEMBER_WARP: Str = "warp";
+const MEMBER_NICS: Str = "nics";
 const MEMBER_PROCESSES: Str = "processes";
 const MEMBER_ENDPOINTS: Str = "endpoints";
 const MEMBER_RESTART: Str = "restart";
 const MEMBER_LOGS: Str = "logs";
 const MEMBER_NETWORKS: Str = "networks";
-const MEMBER_WARP: Str = "warp";
 const MEMBER_AFTER: Str = "after_submissions";
 const MEMBER_RESPONSE: Str = "response";
 const MEMBER_WRITES: Str = "writes";
@@ -129,6 +131,8 @@ const TYPE_RESULT: Str = "Result";
 const FIELD_LOG: Str = "log";
 const FIELD_NETWORK: Str = "network";
 const FIELD_NIC: Str = "nic";
+// What the ownership error says before a NIC name.
+const NIC_PREFIX: Str = "NIC ";
 // The words of the `seen` list: the range of an ADT name in the pool.
 const SEEN_WORDS: u64 = 2;
 const SEEN_FROM: u64 = 0;
@@ -366,6 +370,9 @@ const POS_MODEL_PROCESSES: u64 = 1;
 const POS_MODEL_LOGS: u64 = 2;
 const POS_MODEL_NETWORKS: u64 = 3;
 const POS_MODEL_WARP: u64 = 6;
+const POS_WARP_NICS: u64 = 1;
+const POS_NIC_NAME: u64 = 0;
+const POS_NIC_PROCESS: u64 = 1;
 const POS_PROCESS_NAME: u64 = 0;
 const POS_PROCESS_ENDPOINTS: u64 = 1;
 const POS_PROCESS_RESTART: u64 = 2;
@@ -413,21 +420,6 @@ fn payload_field(in s: Doc, payload: u64, in name: Str) -> u64 {
         return sfield(in s, payload, in name, POS_PAYLOAD);
     }
     member(in s, payload, in name.as_bytes())
-}
-
-// Whether `text` is JSON whose `model` holds a non-null `warp` member (in
-// either struct form). A document that is not JSON has no such section.
-pub fn warp_section_present(in text: Slice[u8]) -> bool {
-    let s = parse(in text);
-    if failed(in s) {
-        return false;
-    }
-    let model = sfield(in s, root(in s), in MEMBER_MODEL, POS_SCENARIO_MODEL);
-    if model == NONE || kind(in s, model) == NULL {
-        return false;
-    }
-    let warp = sfield(in s, model, in MEMBER_WARP, POS_MODEL_WARP);
-    warp != NONE && kind(in s, warp) != NULL
 }
 
 // The bindings seen so far: each one's effect and operation (ranges of
@@ -774,6 +766,46 @@ fn model_has_target(in s: Doc, model: u64, network: bool, in name: Slice[u8]) ->
     false
 }
 
+// The NICs of the model's warp section, or NONE.
+fn warp_nics(in s: Doc, model: u64) -> u64 {
+    if model == NONE {
+        return NONE;
+    }
+    let warp = sfield(in s, model, in MEMBER_WARP, POS_MODEL_WARP);
+    if kind(in s, warp) != OBJECT && kind(in s, warp) != ARRAY {
+        return NONE;
+    }
+    sfield(in s, warp, in MEMBER_NICS, POS_WARP_NICS)
+}
+
+// The NIC called `name` of the warp section at `model`, or NONE.
+fn find_nic(in s: Doc, model: u64, in name: Slice[u8]) -> u64 {
+    let nics = warp_nics(in s, model);
+    if nics == NONE {
+        return NONE;
+    }
+    for i in 0..items(in s, nics) {
+        let nic = item(in s, nics, i);
+        if str_is(in s, sfield(in s, nic, in MEMBER_NAME, POS_NIC_NAME), in name) {
+            return nic;
+        }
+    }
+    NONE
+}
+
+// The model's NIC names in order.
+fn warp_nic_names(in s: Doc, model: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let nics = warp_nics(in s, model);
+    if nics == NONE {
+        return names;
+    }
+    for i in 0..items(in s, nics) {
+        names.push(text_of(in s, sfield(in s, item(in s, nics, i), in MEMBER_NAME, POS_NIC_NAME)));
+    }
+    names
+}
+
 fn is_network_action(id: u64) -> bool {
     id == ACT_NET_SEND || id == ACT_NET_RECV
 }
@@ -840,6 +872,7 @@ fn check_binding(
     inout t: Types,
     inout bound: Bindings,
     inout payloads: Payloads,
+    inout roles: Roles,
     inout message: ChunkSeq[u8],
 ) -> bool {
     let effect = text_of(in s, sfield(in s, node, in MEMBER_EFFECT, POS_BINDING_EFFECT));
@@ -984,12 +1017,58 @@ fn check_binding(
             && by_value(passes.try_get(at).unwrap_or(PASS_INOUT))
             && type_name_is(in t, params.try_get(at).unwrap_or(0), in TYPE_U64);
     } else if is_warp_action(id) {
-        // Without a model there is no NIC to name.
-        message.extend(in signature.as_slice());
-        put_text(inout message, in ": unknown NIC ");
-        message.extend(in value_text.as_slice());
-        put_text(inout message, in " (warp needs version 3)");
-        return false;
+        if find_nic(in s, model, in value_text.as_slice()) == NONE {
+            message.extend(in signature.as_slice());
+            put_text(inout message, in ": unknown NIC ");
+            message.extend(in value_text.as_slice());
+            put_text(inout message, in " (warp needs version 3)");
+            return false;
+        }
+        let mut fixed = fixed_new();
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !warp_signature(
+            in f,
+            adts,
+            inout t,
+            id -% ACT_XDP_FIRST,
+            in passes.as_slice(),
+            in params.as_slice(),
+            result,
+            inout fixed,
+            inout error,
+        ) {
+            message.extend(in signature.as_slice());
+            put_text(inout message, in ": ");
+            message.extend(in error.as_slice());
+            return false;
+        }
+        for r in 0..fixed.roles.len() {
+            let role = fixed.roles.try_get(r).unwrap_or(0);
+            let mut ty: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            match fixed.types.try_get(r) {
+                Option::Some(kept) => ty.extend(in kept.as_slice()),
+                Option::None => {},
+            }
+            let mut held: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !roles_bind(
+                inout roles,
+                in value_text.as_slice(),
+                role,
+                in ty.as_slice(),
+                inout held
+            ) {
+                message.extend(in signature.as_slice());
+                put_text(inout message, in ": NIC ");
+                message.extend(in value_text.as_slice());
+                put_text(inout message, in " uses ");
+                message.extend(in held.as_slice());
+                put_text(inout message, in " as its ");
+                put_role(inout message, role);
+                put_text(inout message, in ", not ");
+                message.extend(in ty.as_slice());
+                return false;
+            }
+        }
     } else if is_model_action(id) {
         let payload = model_payload_type(
             id,
@@ -1226,7 +1305,8 @@ fn check_entry(
             push_decimal(inout message, argument);
             return REJECTED;
         }
-        let pass = bound.kids
+        let pass = bound
+            .kids
             .try_get(((first +% argument) *% KID_WORDS) +% KID_PASS)
             .unwrap_or(PASS_IN);
         let mut repeated = false;
@@ -1283,9 +1363,19 @@ fn find_process(in s: Doc, model: u64, in name: Slice[u8]) -> u64 {
 
 // Whether process `index` owns the network (an endpoint on it) or the log
 // called `target`.
-fn process_owns(in s: Doc, model: u64, index: u64, network: bool, in target: Slice[u8]) -> bool {
+fn process_owns(in s: Doc, model: u64, index: u64, action: u64, in target: Slice[u8]) -> bool {
     let process = process_node(in s, model, index);
-    if network {
+    if is_warp_action(action) {
+        let nic = find_nic(in s, model, in target);
+        return nic != NONE
+            && str_is(
+                in s,
+                sfield(in s, nic, in MEMBER_PROCESS, POS_NIC_PROCESS),
+                in text_of(in s, sfield(in s, process, in MEMBER_NAME, POS_PROCESS_NAME))
+                    .as_slice(),
+            );
+    }
+    if is_network_action(action) {
         let endpoints = sfield(in s, process, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS);
         return member(in s, endpoints, in target) != NONE;
     }
@@ -1391,12 +1481,15 @@ fn check_task(
                     in s,
                     model,
                     process,
-                    is_network_action(action),
+                    action,
                     in target.as_slice(),
                 ) {
                     put_task(inout message, in name.as_slice());
                     message.extend(in signature.as_slice());
                     put_text(inout message, in " uses ");
+                    if is_warp_action(action) {
+                        put_text(inout message, in NIC_PREFIX);
+                    }
                     message.extend(in target.as_slice());
                     put_text(inout message, in ", which process ");
                     put_str_of(
@@ -1519,6 +1612,7 @@ pub fn validate(in reply: Slice[u8], in scenario: Slice[u8], inout message: Chun
     let mut t = types_new();
     let mut bound = bindings_new();
     let mut payloads = payloads_new();
+    let mut roles = roles_new();
     let declared = sfield(in s, root(in s), in MEMBER_BINDINGS, POS_SCENARIO_BINDINGS);
     for i in 0..items(in s, declared) {
         if !check_binding(
@@ -1531,10 +1625,14 @@ pub fn validate(in reply: Slice[u8], in scenario: Slice[u8], inout message: Chun
             inout t,
             inout bound,
             inout payloads,
+            inout roles,
             inout message,
         ) {
             return REJECTED;
         }
+    }
+    if !check_roles(in roles, in warp_nic_names(in s, model), inout message) {
+        return REJECTED;
     }
     let tasks = sfield(in s, root(in s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
     let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();

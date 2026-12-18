@@ -5,8 +5,8 @@
 // and failures. The checks walk the tape `parse_typed` left, in the order of
 // the Rust function, so the first problem it names is the one Rust names.
 //
-// The Warp section is read as any JSON value: `warp::validate` is a later
-// slice of #8268 and the caller declines a scenario that has one.
+// The Warp section is typed in warp.ves; `validate_model` runs the checks
+// before it, `validate_failures` those after it.
 use @vesper/serde-typed::{
     FLAG_DEFAULT,
     FLAG_OPTION,
@@ -118,6 +118,8 @@ const TASK_ARGUMENTS: u64 = 4;
 // range when it is present.
 // The count word that opens a vector, a map and a sequence on the tape.
 const COUNT_WORDS: u64 = 1;
+// The flag word in front of an optional section.
+const OPTION_FLAG_WORDS: u64 = 1;
 // An address on the list `address_known` reads: the network text, the address.
 const ADDRESS_WORDS: u64 = 2;
 const ADDRESS_NETWORK: u64 = 0;
@@ -156,7 +158,7 @@ struct Layout {
 
 // The `ModelSpec` struct and what it holds; `task` is the `TaskSpec` of the
 // restart lists, `entry` and `cancel` the structs it holds.
-pub fn model_schema(inout s: Schema, task: u64, entry: u64, cancel: u64) -> Ids {
+pub fn model_schema(inout s: Schema, task: u64, entry: u64, cancel: u64, warp: u64) -> Ids {
     let wal = schema_struct(inout s, in "WalLimits");
     schema_field(inout s, in "max_records", TY_U64, 0);
     schema_field(inout s, in "max_bytes", TY_U64, 0);
@@ -227,7 +229,7 @@ pub fn model_schema(inout s: Schema, task: u64, entry: u64, cancel: u64) -> Ids 
     schema_field(inout s, in "networks", ty_vec(network), FLAG_DEFAULT);
     schema_field(inout s, in "faults", ty_vec(timed), FLAG_DEFAULT);
     schema_field(inout s, in "failures", ty_vec(failure), FLAG_DEFAULT);
-    schema_field(inout s, in "warp", TY_ANY, FLAG_OPTION | FLAG_DEFAULT);
+    schema_field(inout s, in "warp", ty_struct(warp), FLAG_OPTION | FLAG_DEFAULT);
     Ids { spec, process, log, network, fault: timed, failure, task, entry, cancel }
 }
 
@@ -247,7 +249,17 @@ pub fn has_warp(in p: Parsed, in s: Schema, in ids: Ids, spec: u64) -> bool {
     word(in p.words, lay.warp) != 0
 }
 
-fn put_text(inout message: ChunkSeq[u8], in text: Str) {
+// The tape index of the `WarpSpec` of the model at `spec`, when it has one.
+pub fn warp_start(in p: Parsed, in s: Schema, in ids: Ids, spec: u64) -> u64 {
+    layout(in p, in s, in ids, spec).warp +% OPTION_FLAG_WORDS
+}
+
+// The tape index of each process's name.
+pub fn process_starts(in p: Parsed, in s: Schema, in ids: Ids, spec: u64) -> ChunkSeq[u64] {
+    starts(in p, in s, ids.process, layout(in p, in s, in ids, spec).processes)
+}
+
+pub fn put_text(inout message: ChunkSeq[u8], in text: Str) {
     message.extend(in text.as_bytes());
 }
 
@@ -257,14 +269,14 @@ fn extend_pool(inout message: ChunkSeq[u8], in pool: Slice[u8], from: u64, to: u
 }
 
 // The pool text of the range at words `at` and `at + 1`, as `{}` shows it.
-fn put_plain(inout message: ChunkSeq[u8], in p: Parsed, at: u64) {
+pub fn put_plain(inout message: ChunkSeq[u8], in p: Parsed, at: u64) {
     let from = word(in p.words, at +% TEXT_FROM);
     let to = word(in p.words, at +% TEXT_TO);
     extend_pool(inout message, in p.pool.as_slice(), from, to);
 }
 
 // The pool text of the range at words `at`, as `{:?}` shows it.
-fn put_quoted(inout message: ChunkSeq[u8], in p: Parsed, at: u64) {
+pub fn put_quoted(inout message: ChunkSeq[u8], in p: Parsed, at: u64) {
     let from = word(in p.words, at +% TEXT_FROM);
     let to = word(in p.words, at +% TEXT_TO);
     put_debug_str(inout message, in p.pool.as_slice(), from, to);
@@ -281,7 +293,7 @@ fn text_order(in p: Parsed, a: u64, b: u64) -> u64 {
     )
 }
 
-fn same_text(in p: Parsed, a: u64, b: u64) -> bool {
+pub fn same_text(in p: Parsed, a: u64, b: u64) -> bool {
     text_order(in p, a, b) == KEY_EQUAL
 }
 
@@ -301,7 +313,7 @@ fn task_name_ok(in p: Parsed, at: u64) -> bool {
 }
 
 // The tape index of each element of the vector at `at`.
-fn starts(in p: Parsed, in s: Schema, element: u64, at: u64) -> ChunkSeq[u64] {
+pub fn starts(in p: Parsed, in s: Schema, element: u64, at: u64) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let count = word(in p.words, at);
     let mut cursor = at +% COUNT_WORDS;
@@ -347,7 +359,7 @@ pub fn restart_totals(
 
 // The index in `names` (tape indices of strings) of the one equal to the
 // string at `at`, or the count.
-fn find_text(in p: Parsed, in names: Slice[u64], at: u64) -> u64 {
+pub fn find_text(in p: Parsed, in names: Slice[u64], at: u64) -> u64 {
     for i in 0..names.len() {
         if same_text(in p, names.try_get(i).unwrap_or(0), at) {
             return i;
@@ -418,12 +430,12 @@ fn timeline_ok(in events: Slice[u64]) -> bool {
     true
 }
 
-fn put_number(inout message: ChunkSeq[u8], value: u64) {
+pub fn put_number(inout message: ChunkSeq[u8], value: u64) {
     push_decimal(inout message, value);
 }
 
 // `model::validate` of src/model/mod.rs for the `ModelSpec` at tape index
-// `spec`, short of the Warp section: whether it is valid, with the error in
+// `spec`, up to the Warp section: whether it is valid, with the error in
 // `message`. `initial_tasks` is the scenario's task count.
 pub fn validate_model(
     in p: Parsed,
@@ -432,6 +444,7 @@ pub fn validate_model(
     spec: u64,
     initial_tasks: u64,
     max_virtual_ns: u64,
+    inout crashing: ChunkSeq[u64],
     inout message: ChunkSeq[u8],
 ) -> bool {
     let lay = layout(in p, in s, in ids, spec);
@@ -672,6 +685,7 @@ pub fn validate_model(
                     }
                 }
                 crashes = crashes +% 1;
+                crashing.push(payload);
             }
             timeline.push(owner);
             timeline.push(time);
@@ -757,6 +771,21 @@ pub fn validate_model(
         put_number(inout message, max_instances);
         return false;
     }
+    true
+}
+
+// The failures of the model at `spec`: the last checks of `model::validate`,
+// after the Warp section's.
+pub fn validate_failures(
+    in p: Parsed,
+    in s: Schema,
+    in ids: Ids,
+    spec: u64,
+    inout message: ChunkSeq[u8],
+) -> bool {
+    let lay = layout(in p, in s, in ids, spec);
+    let logs = starts(in p, in s, ids.log, lay.logs);
+    let nets = starts(in p, in s, ids.network, lay.networks);
     let failures = starts(in p, in s, ids.failure, lay.failures);
     for i in 0..failures.len() {
         let at = failures.try_get(i).unwrap_or(0);

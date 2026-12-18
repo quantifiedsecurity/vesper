@@ -1,0 +1,628 @@
+// The `warp` section of a version 3 scenario: its typed decode (the
+// `deny_unknown_fields` structs of crates/vesper-sim-session/src/model/warp.rs
+// and link.rs as an @vesper/serde-typed schema) and `warp::validate`, the
+// checks that need no checked program: bounds, link parameters, NICs and
+// their UMEM geometry, ACK paths, flows and NAT events. The checks walk the
+// tape `parse_typed` left, in the order of the Rust function, so the first
+// problem it names is the one Rust names.
+use @vesper/serde-typed::{
+    FLAG_DEFAULT,
+    FLAG_OPTION,
+    Parsed,
+    Schema,
+    TY_STRING,
+    TY_U32,
+    TY_U64,
+    schema_enum,
+    schema_field,
+    schema_struct,
+    schema_variant_struct,
+    tape_end,
+    ty_enum,
+    ty_struct,
+    ty_vec,
+    word,
+};
+use self::model::{find_text, put_number, put_plain, put_quoted, put_text, same_text, starts};
+
+// The hard bounds of src/model/warp.rs.
+const MAX_NICS: u64 = 4;
+const MAX_LINKS: u64 = 8;
+const MAX_FLOWS: u64 = 16;
+const MAX_WARP_EVENTS: u64 = 256;
+const MAX_FRAMES: u64 = 4096;
+const MAX_IN_FLIGHT: u64 = 65536;
+const MAX_FLOW_PACKETS: u64 = 1048576;
+const MAX_ACK_EVERY: u64 = 1024;
+const MAX_ACK_RANGES: u64 = 64;
+const PPM: u64 = 1000000;
+// QUIC: the short header, and an ACK frame of one range plus 16 bytes for
+// each further range.
+const SHORT_HEADER_BYTES: u64 = 13;
+const ACK_FRAME_FIXED_BYTES: u64 = 29;
+const ACK_RANGE_BYTES: u64 = 16;
+// Packet numbers are below 2^62 (RFC 9000 section 12.3).
+const MAX_PACKET_NUMBER: u64 = 4611686018427387903;
+// The geometry bounds of vesper-warp-umem's `UmemConfig::validate`.
+const MIN_FRAME_SIZE: u64 = 2048;
+const MAX_FRAME_SIZE: u64 = 32768;
+const MIN_FRAME_PAYLOAD: u64 = 64;
+
+// The `InvalidConfig` texts of `UmemConfig::validate`, shown as `{:?}` of
+// `UmemError::InvalidConfig` after `software NIC: `.
+const FRAME_SIZE_MESSAGE: Str = "frame_size must be a power of two in 2048..=32768";
+const HEADROOM_MESSAGE: Str = "headroom leaves fewer than 64 payload bytes";
+const RX_RING_MESSAGE: Str = "the RX ring must be a power of two of at most `frames` entries";
+
+// The tape of a `WarpSpec`: `limits` (two words), then the sections in
+// declaration order, each a count and its elements.
+const LIMIT_IN_FLIGHT: u64 = 0;
+const LIMIT_LEASES: u64 = 1;
+const LIMITS_WORDS: u64 = 2;
+// A string on the tape: its two pool offsets.
+const TEXT_FROM: u64 = 0;
+const TEXT_TO: u64 = 1;
+
+// A `LinkSpec`: `name` (two words), `base_delay_ns`, then the options and
+// the ppm fields; the words after an option's flag are its fields.
+const LINK_NAME: u64 = 0;
+const LINK_GILBERT: u64 = 3;
+// After the Gilbert-Elliott option come `loss_ppm`, `duplicate_ppm` and the
+// `reorder` option, a word each.
+const LINK_DUPLICATE_AFTER_LOSS: u64 = 1;
+const LINK_REORDER_AFTER_DUPLICATE: u64 = 1;
+const GILBERT_GOOD_TO_BAD: u64 = 1;
+const GILBERT_BAD_TO_GOOD: u64 = 2;
+const GILBERT_LOSS_GOOD: u64 = 3;
+const GILBERT_LOSS_BAD: u64 = 4;
+const REORDER_PPM: u64 = 1;
+const BOTTLENECK_BUFFER: u64 = 0;
+const BOTTLENECK_RATE: u64 = 1;
+
+// A `NicSpec`.
+const NIC_NAME: u64 = 0;
+const NIC_PROCESS: u64 = 2;
+const NIC_FRAMES: u64 = 4;
+const NIC_FRAME_BYTES: u64 = 5;
+const NIC_HEADROOM: u64 = 6;
+const NIC_RX_RING: u64 = 7;
+const NIC_INGRESS: u64 = 8;
+const NIC_EGRESS: u64 = 10;
+const NIC_PTO_NS: u64 = 13;
+const NIC_ACK_PATH: u64 = 14;
+const ACK_LINK: u64 = 1;
+const ACK_EVERY: u64 = 3;
+const ACK_MAX_DELAY_NS: u64 = 4;
+const ACK_MAX_RANGES: u64 = 5;
+
+// A `FlowSpec`.
+const FLOW_NAME: u64 = 0;
+const FLOW_NIC: u64 = 2;
+const FLOW_CID: u64 = 4;
+const FLOW_START_NS: u64 = 7;
+const FLOW_BURSTS: u64 = 8;
+const FLOW_BURST_PACKETS: u64 = 9;
+const FLOW_BURST_INTERVAL_NS: u64 = 10;
+const FLOW_PAYLOAD_BYTES: u64 = 11;
+const FLOW_FIRST_PN: u64 = 12;
+const FLOW_MALFORMED_PPM: u64 = 13;
+const FLOW_UNKNOWN_CID_PPM: u64 = 14;
+
+// A `TimedWarpEvent`: `at_ns`, the variant, then the payload (`NatRebind`
+// starts with the flow's name).
+const EVENT_AT: u64 = 0;
+const EVENT_FLOW: u64 = 2;
+
+// What the flow check answers (the codes of `sim_validate_warp_flow`).
+const FLOW_OK: u64 = 0;
+const FLOW_ERR_PPM: u64 = 1;
+const FLOW_ERR_FRAME_OR_BURSTS: u64 = 2;
+const FLOW_ERR_COUNT_OVERFLOW: u64 = 3;
+const FLOW_ERR_LAST_BURST: u64 = 4;
+const FLOW_ERR_PN_RANGE: u64 = 5;
+
+// The struct ids of the Warp section, for walking a tape.
+pub struct WarpIds {
+    pub spec: u64,
+    pub link: u64,
+    pub gilbert: u64,
+    pub reorder: u64,
+    pub nic: u64,
+    pub ack: u64,
+    pub flow: u64,
+    pub event: u64,
+}
+
+// The `WarpSpec` struct and what it holds.
+pub fn warp_schema(inout s: Schema) -> WarpIds {
+    let limits = schema_struct(inout s, in "WarpLimits");
+    schema_field(inout s, in "max_in_flight", TY_U64, 0);
+    schema_field(inout s, in "max_leases", TY_U64, 0);
+    let gilbert = schema_struct(inout s, in "GilbertElliott");
+    schema_field(inout s, in "good_to_bad_ppm", TY_U32, 0);
+    schema_field(inout s, in "bad_to_good_ppm", TY_U32, 0);
+    schema_field(inout s, in "loss_good_ppm", TY_U32, 0);
+    schema_field(inout s, in "loss_bad_ppm", TY_U32, 0);
+    let reorder = schema_struct(inout s, in "Reorder");
+    schema_field(inout s, in "ppm", TY_U32, 0);
+    schema_field(inout s, in "extra_delay_ns", TY_U64, 0);
+    let bottleneck = schema_struct(inout s, in "Bottleneck");
+    schema_field(inout s, in "buffer_packets", TY_U32, 0);
+    schema_field(inout s, in "rate_bytes_per_sec", TY_U64, 0);
+    let link = schema_struct(inout s, in "LinkSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "base_delay_ns", TY_U64, 0);
+    schema_field(inout s, in "gilbert_elliott", ty_struct(gilbert), FLAG_OPTION | FLAG_DEFAULT);
+    schema_field(inout s, in "loss_ppm", TY_U32, FLAG_DEFAULT);
+    schema_field(inout s, in "duplicate_ppm", TY_U32, FLAG_DEFAULT);
+    schema_field(inout s, in "reorder", ty_struct(reorder), FLAG_OPTION | FLAG_DEFAULT);
+    schema_field(inout s, in "bottleneck", ty_struct(bottleneck), 0);
+    let ack = schema_struct(inout s, in "AckPathSpec");
+    schema_field(inout s, in "link", TY_STRING, 0);
+    schema_field(inout s, in "ack_every", TY_U32, 0);
+    schema_field(inout s, in "max_ack_delay_ns", TY_U64, 0);
+    schema_field(inout s, in "max_ranges", TY_U32, 0);
+    let nic = schema_struct(inout s, in "NicSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "process", TY_STRING, 0);
+    schema_field(inout s, in "frames", TY_U32, 0);
+    schema_field(inout s, in "frame_bytes", TY_U32, 0);
+    schema_field(inout s, in "headroom", TY_U32, 0);
+    schema_field(inout s, in "rx_ring", TY_U32, 0);
+    schema_field(inout s, in "ingress", TY_STRING, 0);
+    schema_field(inout s, in "egress", TY_STRING, 0);
+    schema_field(inout s, in "ack_return_ns", TY_U64, 0);
+    schema_field(inout s, in "pto_ns", TY_U64, 0);
+    schema_field(inout s, in "ack_path", ty_struct(ack), FLAG_OPTION | FLAG_DEFAULT);
+    let flow = schema_struct(inout s, in "FlowSpec");
+    schema_field(inout s, in "name", TY_STRING, 0);
+    schema_field(inout s, in "nic", TY_STRING, 0);
+    schema_field(inout s, in "cid", TY_U64, 0);
+    schema_field(inout s, in "src_addr", TY_U32, 0);
+    schema_field(inout s, in "src_port", TY_U32, 0);
+    schema_field(inout s, in "start_ns", TY_U64, 0);
+    schema_field(inout s, in "bursts", TY_U64, 0);
+    schema_field(inout s, in "burst_packets", TY_U32, 0);
+    schema_field(inout s, in "burst_interval_ns", TY_U64, 0);
+    schema_field(inout s, in "payload_bytes", TY_U32, 0);
+    schema_field(inout s, in "first_pn", TY_U64, 0);
+    schema_field(inout s, in "malformed_ppm", TY_U32, FLAG_DEFAULT);
+    schema_field(inout s, in "unknown_cid_ppm", TY_U32, FLAG_DEFAULT);
+    let rebind = schema_struct(inout s, in "variant WarpFault::NatRebind");
+    schema_field(inout s, in "flow", TY_STRING, 0);
+    schema_field(inout s, in "addr", TY_U32, 0);
+    schema_field(inout s, in "port", TY_U32, 0);
+    let fault = schema_enum(inout s);
+    schema_variant_struct(inout s, in "nat_rebind", rebind);
+    let event = schema_struct(inout s, in "TimedWarpEvent");
+    schema_field(inout s, in "at_ns", TY_U64, 0);
+    schema_field(inout s, in "event", ty_enum(fault), 0);
+    let spec = schema_struct(inout s, in "WarpSpec");
+    schema_field(inout s, in "limits", ty_struct(limits), 0);
+    schema_field(inout s, in "nics", ty_vec(nic), 0);
+    schema_field(inout s, in "links", ty_vec(link), 0);
+    schema_field(inout s, in "flows", ty_vec(flow), FLAG_DEFAULT);
+    schema_field(inout s, in "events", ty_vec(event), FLAG_DEFAULT);
+    WarpIds { spec, link, gilbert, reorder, nic, ack, flow, event }
+}
+
+// Where the sections of the `WarpSpec` at `at` start on the tape.
+struct Sections {
+    nics: u64,
+    links: u64,
+    flows: u64,
+    events: u64,
+}
+
+fn sections(in p: Parsed, in s: Schema, in ids: WarpIds, at: u64) -> Sections {
+    let nics = at +% LIMITS_WORDS;
+    let links = tape_end(in p.words, in s, ty_vec(ids.nic), 0, nics);
+    let flows = tape_end(in p.words, in s, ty_vec(ids.link), 0, links);
+    let events = tape_end(in p.words, in s, ty_vec(ids.flow), 0, flows);
+    Sections { nics, links, flows, events }
+}
+
+fn is_power_of_two(n: u64) -> bool {
+    n != 0 && (n & (n -% 1)) == 0
+}
+
+// Bytes of an ACK datagram carrying `ranges` ranges.
+fn ack_datagram_len(ranges: u64) -> u64 {
+    let extra = if ranges > 0 { ranges -% 1 } else { 0 };
+    SHORT_HEADER_BYTES +% ACK_FRAME_FIXED_BYTES +% (ACK_RANGE_BYTES *% extra)
+}
+
+// What `UmemParams::validate` finds wrong with the NIC at `at`.
+const GEOMETRY_OK: u64 = 0;
+const GEOMETRY_RX_RING: u64 = 1;
+const GEOMETRY_FRAME_SIZE: u64 = 2;
+const GEOMETRY_HEADROOM: u64 = 3;
+
+fn geometry_error(in p: Parsed, at: u64) -> u64 {
+    let frames = word(in p.words, at +% NIC_FRAMES);
+    let frame_bytes = word(in p.words, at +% NIC_FRAME_BYTES);
+    let headroom = word(in p.words, at +% NIC_HEADROOM);
+    let rx_ring = word(in p.words, at +% NIC_RX_RING);
+    if !is_power_of_two(rx_ring) || rx_ring > frames {
+        return GEOMETRY_RX_RING;
+    }
+    if !is_power_of_two(frame_bytes)
+        || frame_bytes < MIN_FRAME_SIZE
+        || frame_bytes > MAX_FRAME_SIZE
+    {
+        return GEOMETRY_FRAME_SIZE;
+    }
+    if frame_bytes < headroom || (frame_bytes -% headroom) < MIN_FRAME_PAYLOAD {
+        return GEOMETRY_HEADROOM;
+    }
+    GEOMETRY_OK
+}
+
+// `sim_validate_warp_flow` for the flow at `at` over a frame of `frame_bytes`
+// with `headroom`: the code, and the running packet count in `packets`.
+fn flow_code(
+    in p: Parsed,
+    at: u64,
+    frame_bytes: u64,
+    headroom: u64,
+    max_virtual_ns: u64,
+    inout packets: u64,
+) -> u64 {
+    let malformed = word(in p.words, at +% FLOW_MALFORMED_PPM);
+    let unknown = word(in p.words, at +% FLOW_UNKNOWN_CID_PPM);
+    if malformed > PPM || unknown > PPM {
+        return FLOW_ERR_PPM;
+    }
+    let payload = word(in p.words, at +% FLOW_PAYLOAD_BYTES);
+    let bursts = word(in p.words, at +% FLOW_BURSTS);
+    let burst_packets = word(in p.words, at +% FLOW_BURST_PACKETS);
+    let limit = frame_bytes -% headroom;
+    if (payload +% SHORT_HEADER_BYTES) > limit || bursts == 0 || burst_packets == 0 {
+        return FLOW_ERR_FRAME_OR_BURSTS;
+    }
+    let count = match checked_mul_u64(bursts, burst_packets) {
+        Option::Some(c) => c,
+        Option::None => return FLOW_ERR_COUNT_OVERFLOW,
+    };
+    let next = match checked_add_u64(packets, count) {
+        Option::Some(n) => n,
+        Option::None => return FLOW_ERR_COUNT_OVERFLOW,
+    };
+    let interval = word(in p.words, at +% FLOW_BURST_INTERVAL_NS);
+    let start = word(in p.words, at +% FLOW_START_NS);
+    let mut last_ok = false;
+    match checked_mul_u64(bursts -% 1, interval) {
+        Option::Some(span) => match checked_add_u64(span, start) {
+            Option::Some(t) => {
+                last_ok = t <= max_virtual_ns;
+            },
+            Option::None => {},
+        },
+        Option::None => {},
+    }
+    if !last_ok {
+        return FLOW_ERR_LAST_BURST;
+    }
+    let first = word(in p.words, at +% FLOW_FIRST_PN);
+    let mut pn_ok = false;
+    match checked_add_u64(first, count) {
+        Option::Some(end_pn) => {
+            pn_ok = end_pn <= MAX_PACKET_NUMBER;
+        },
+        Option::None => {},
+    }
+    if !pn_ok {
+        return FLOW_ERR_PN_RANGE;
+    }
+    packets = next;
+    FLOW_OK
+}
+
+// Whether the string at `at` names an element of `names` (tape indices).
+fn known(in p: Parsed, in names: Slice[u64], at: u64) -> bool {
+    find_text(in p, in names, at) != names.len()
+}
+
+// `NIC {name} names unknown link {link}`.
+fn unknown_link(inout message: ChunkSeq[u8], in p: Parsed, nic: u64, link: u64) {
+    put_text(inout message, in "NIC ");
+    put_plain(inout message, in p, nic);
+    put_text(inout message, in " names unknown link ");
+    put_plain(inout message, in p, link);
+}
+
+// Whether the string at `at` is empty.
+fn is_empty_text(in p: Parsed, at: u64) -> bool {
+    word(in p.words, at +% TEXT_FROM) == word(in p.words, at +% TEXT_TO)
+}
+
+// `warp::validate` for the `WarpSpec` at tape index `at`. `procs` are the
+// tape indices of the model's process names and `crashing` those of the
+// processes that crash. The error text goes to `message`.
+pub fn validate_warp(
+    in p: Parsed,
+    in s: Schema,
+    in ids: WarpIds,
+    at: u64,
+    in procs: Slice[u64],
+    in crashing: Slice[u64],
+    max_virtual_ns: u64,
+    inout message: ChunkSeq[u8],
+) -> bool {
+    let sec = sections(in p, in s, in ids, at);
+    let max_in_flight = word(in p.words, at +% LIMIT_IN_FLIGHT);
+    let max_leases = word(in p.words, at +% LIMIT_LEASES);
+    let nic_count = word(in p.words, sec.nics);
+    let link_count = word(in p.words, sec.links);
+    let flow_count = word(in p.words, sec.flows);
+    let event_count = word(in p.words, sec.events);
+    if max_in_flight == 0
+        || max_in_flight > MAX_IN_FLIGHT
+        || max_leases == 0
+        || max_leases > MAX_FRAMES
+    {
+        put_text(inout message, in "warp limits must be positive, in-flight <= ");
+        put_number(inout message, MAX_IN_FLIGHT);
+        put_text(inout message, in ", leases <= ");
+        put_number(inout message, MAX_FRAMES);
+        return false;
+    }
+    if nic_count == 0
+        || nic_count > MAX_NICS
+        || link_count > MAX_LINKS
+        || flow_count > MAX_FLOWS
+        || event_count > MAX_WARP_EVENTS
+    {
+        put_text(
+            inout message,
+            in "warp needs 1..=4 NICs and at most 8 links, 16 flows, 256 events"
+        );
+        return false;
+    }
+    let nics = starts(in p, in s, ids.nic, sec.nics);
+    let links = starts(in p, in s, ids.link, sec.links);
+    let flows = starts(in p, in s, ids.flow, sec.flows);
+    let mut link_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..links.len() {
+        let link = links.try_get(i).unwrap_or(0);
+        let name = link +% LINK_NAME;
+        if is_empty_text(in p, name) || known(in p, in link_names.as_slice(), name) {
+            put_text(inout message, in "link names must be unique: ");
+            put_quoted(inout message, in p, name);
+            return false;
+        }
+        link_names.push(name);
+        let gilbert = link +% LINK_GILBERT;
+        let has_gilbert = word(in p.words, gilbert) != 0;
+        let loss = tape_end(in p.words, in s, ty_struct(ids.gilbert), FLAG_OPTION, gilbert);
+        let duplicate = loss +% LINK_DUPLICATE_AFTER_LOSS;
+        let reorder = duplicate +% LINK_REORDER_AFTER_DUPLICATE;
+        let bottleneck = tape_end(in p.words, in s, ty_struct(ids.reorder), FLAG_OPTION, reorder);
+        let mut probabilities_ok = word(in p.words, loss) <= PPM
+            && word(in p.words, duplicate) <= PPM;
+        if word(in p.words, reorder) != 0 {
+            probabilities_ok = probabilities_ok && word(in p.words, reorder +% REORDER_PPM) <= PPM;
+        }
+        if has_gilbert {
+            probabilities_ok = probabilities_ok
+                && word(in p.words, gilbert +% GILBERT_GOOD_TO_BAD) <= PPM
+                && word(in p.words, gilbert +% GILBERT_BAD_TO_GOOD) <= PPM
+                && word(in p.words, gilbert +% GILBERT_LOSS_GOOD) <= PPM
+                && word(in p.words, gilbert +% GILBERT_LOSS_BAD) <= PPM;
+        }
+        if !probabilities_ok {
+            put_text(inout message, in "link ");
+            put_plain(inout message, in p, name);
+            put_text(inout message, in ": probabilities are ppm <= 10^6");
+            return false;
+        }
+        if word(in p.words, bottleneck +% BOTTLENECK_BUFFER) == 0
+            || word(in p.words, bottleneck +% BOTTLENECK_RATE) == 0
+        {
+            put_text(inout message, in "link ");
+            put_plain(inout message, in p, name);
+            put_text(inout message, in ": the bottleneck needs a positive buffer and rate");
+            return false;
+        }
+    }
+    let mut nic_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..nics.len() {
+        let nic = nics.try_get(i).unwrap_or(0);
+        let name = nic +% NIC_NAME;
+        if is_empty_text(in p, name) || known(in p, in nic_names.as_slice(), name) {
+            put_text(inout message, in "NIC names must be unique: ");
+            put_quoted(inout message, in p, name);
+            return false;
+        }
+        nic_names.push(name);
+        let process = nic +% NIC_PROCESS;
+        if !known(in p, in procs, process) {
+            put_text(inout message, in "NIC ");
+            put_plain(inout message, in p, name);
+            put_text(inout message, in " names unknown process ");
+            put_plain(inout message, in p, process);
+            return false;
+        }
+        if known(in p, in crashing, process) {
+            put_text(
+                inout message,
+                in "umem-softnic-v1 does not model a crash of NIC-owning process "
+            );
+            put_plain(inout message, in p, process);
+            return false;
+        }
+        let frames = word(in p.words, nic +% NIC_FRAMES);
+        if frames == 0 || frames > MAX_FRAMES || word(in p.words, nic +% NIC_PTO_NS) == 0 {
+            put_text(inout message, in "NIC ");
+            put_plain(inout message, in p, name);
+            put_text(inout message, in ": frames 1..=");
+            put_number(inout message, MAX_FRAMES);
+            put_text(inout message, in ", pto > 0");
+            return false;
+        }
+        let geometry = geometry_error(in p, nic);
+        if geometry != GEOMETRY_OK {
+            put_text(inout message, in "NIC ");
+            put_plain(inout message, in p, name);
+            put_text(inout message, in ": ");
+            if geometry == GEOMETRY_RX_RING {
+                put_text(inout message, in RX_RING_MESSAGE);
+            } else {
+                put_text(inout message, in "software NIC: InvalidConfig(\"");
+                if geometry == GEOMETRY_FRAME_SIZE {
+                    put_text(inout message, in FRAME_SIZE_MESSAGE);
+                } else {
+                    put_text(inout message, in HEADROOM_MESSAGE);
+                }
+                put_text(inout message, in "\")");
+            }
+            return false;
+        }
+        if !known(in p, in link_names.as_slice(), nic +% NIC_INGRESS) {
+            unknown_link(inout message, in p, name, nic +% NIC_INGRESS);
+            return false;
+        }
+        if !known(in p, in link_names.as_slice(), nic +% NIC_EGRESS) {
+            unknown_link(inout message, in p, name, nic +% NIC_EGRESS);
+            return false;
+        }
+        let ack = nic +% NIC_ACK_PATH;
+        if word(in p.words, ack) != 0 {
+            if !known(in p, in link_names.as_slice(), ack +% ACK_LINK) {
+                put_text(inout message, in "NIC ");
+                put_plain(inout message, in p, name);
+                put_text(inout message, in " names unknown ACK link ");
+                put_plain(inout message, in p, ack +% ACK_LINK);
+                return false;
+            }
+            let every = word(in p.words, ack +% ACK_EVERY);
+            let delay = word(in p.words, ack +% ACK_MAX_DELAY_NS);
+            let ranges = word(in p.words, ack +% ACK_MAX_RANGES);
+            if every == 0
+                || every > MAX_ACK_EVERY
+                || delay == 0
+                || ranges == 0
+                || ranges > MAX_ACK_RANGES
+            {
+                put_text(inout message, in "NIC ");
+                put_plain(inout message, in p, name);
+                put_text(inout message, in ": ack_every 1..=");
+                put_number(inout message, MAX_ACK_EVERY);
+                put_text(inout message, in ", max_ack_delay_ns > 0, max_ranges 1..=");
+                put_number(inout message, MAX_ACK_RANGES);
+                return false;
+            }
+            let frame_bytes = word(in p.words, nic +% NIC_FRAME_BYTES);
+            let headroom = word(in p.words, nic +% NIC_HEADROOM);
+            if ack_datagram_len(ranges) > (frame_bytes -% headroom) {
+                put_text(inout message, in "NIC ");
+                put_plain(inout message, in p, name);
+                put_text(inout message, in ": an ACK datagram with ");
+                put_number(inout message, ranges);
+                put_text(inout message, in " ranges must fit a frame after the headroom");
+                return false;
+            }
+        }
+    }
+    for i in 0..nics.len() {
+        let nic = nics.try_get(i).unwrap_or(0);
+        if word(in p.words, nic +% NIC_ACK_PATH) == 0 {
+            continue;
+        }
+        let mut cids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for f in 0..flows.len() {
+            let flow = flows.try_get(f).unwrap_or(0);
+            if !same_text(in p, flow +% FLOW_NIC, nic +% NIC_NAME) {
+                continue;
+            }
+            let cid = word(in p.words, flow +% FLOW_CID);
+            for c in 0..cids.len() {
+                if cids.try_get(c).unwrap_or(0) == cid {
+                    put_text(inout message, in "NIC ");
+                    put_plain(inout message, in p, nic +% NIC_NAME);
+                    put_text(
+                        inout message,
+                        in ": flows on a datagram ACK path need distinct connection IDs",
+                    );
+                    return false;
+                }
+            }
+            cids.push(cid);
+        }
+    }
+    let mut flow_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut packets: u64 = 0;
+    for i in 0..flows.len() {
+        let flow = flows.try_get(i).unwrap_or(0);
+        let name = flow +% FLOW_NAME;
+        if is_empty_text(in p, name) || known(in p, in flow_names.as_slice(), name) {
+            put_text(inout message, in "flow names must be unique: ");
+            put_quoted(inout message, in p, name);
+            return false;
+        }
+        flow_names.push(name);
+        let owner = find_text(in p, in nic_names.as_slice(), flow +% FLOW_NIC);
+        if owner == nic_names.len() {
+            put_text(inout message, in "flow ");
+            put_plain(inout message, in p, name);
+            put_text(inout message, in " names unknown NIC ");
+            put_plain(inout message, in p, flow +% FLOW_NIC);
+            return false;
+        }
+        let nic = nics.try_get(owner).unwrap_or(0);
+        let code = flow_code(
+            in p,
+            flow,
+            word(in p.words, nic +% NIC_FRAME_BYTES),
+            word(in p.words, nic +% NIC_HEADROOM),
+            max_virtual_ns,
+            inout packets,
+        );
+        if code == FLOW_OK {
+            continue;
+        }
+        if code == FLOW_ERR_COUNT_OVERFLOW {
+            put_text(inout message, in "flow packet count overflows");
+            return false;
+        }
+        put_text(inout message, in "flow ");
+        put_plain(inout message, in p, name);
+        if code == FLOW_ERR_PPM {
+            put_text(inout message, in ": probabilities are ppm <= 10^6");
+        } else if code == FLOW_ERR_FRAME_OR_BURSTS {
+            put_text(
+                inout message,
+                in ": needs bursts and packets, and datagrams must fit a frame after the headroom",
+            );
+        } else if code == FLOW_ERR_LAST_BURST {
+            put_text(inout message, in ": its last burst exceeds max_virtual_ns");
+        } else {
+            put_text(inout message, in ": packet numbers must stay below 2^62");
+        }
+        return false;
+    }
+    if packets > MAX_FLOW_PACKETS {
+        put_text(inout message, in "flows emit ");
+        put_number(inout message, packets);
+        put_text(inout message, in " datagrams, more than ");
+        put_number(inout message, MAX_FLOW_PACKETS);
+        return false;
+    }
+    let events = starts(in p, in s, ids.event, sec.events);
+    for i in 0..events.len() {
+        let event = events.try_get(i).unwrap_or(0);
+        let when = word(in p.words, event +% EVENT_AT);
+        if when > max_virtual_ns {
+            put_text(inout message, in "warp event at ");
+            put_number(inout message, when);
+            put_text(inout message, in " ns exceeds max_virtual_ns");
+            return false;
+        }
+        if !known(in p, in flow_names.as_slice(), event +% EVENT_FLOW) {
+            put_text(inout message, in "NAT rebinding names unknown flow ");
+            put_plain(inout message, in p, event +% EVENT_FLOW);
+            return false;
+        }
+    }
+    true
+}
