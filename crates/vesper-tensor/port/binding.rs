@@ -116,8 +116,8 @@ unsafe extern "C" {
     fn vesper_tensor_quantize_q4_k_block(x: *mut u64, fail: *mut u64) -> i64;
     fn vesper_tensor_quantize_q8_0(data: *mut u64, cols: i64, fail: *mut u64) -> i64;
     fn vesper_tensor_rms_norm(out: *mut u64, x: *mut u64, weight: *mut u64, epsilon: i64, fail: *mut u64) -> i64;
-    fn vesper_tensor_rng_next_f32(result: *mut u64, seed: i64, fail: *mut u64) -> i64;
-    fn vesper_tensor_rng_next_u32(result: *mut u64, seed: i64, fail: *mut u64) -> i64;
+    fn vesper_tensor_rng_next_f32(result: *mut u64, seed: i64) -> i64;
+    fn vesper_tensor_rng_next_u32(result: *mut u64, seed: i64) -> i64;
     fn vesper_tensor_sample(result: *mut u64, probs: *mut u64, logits: *mut u64, temperature_bits: i64, top_p_bits: i64, rng: i64, scratch: *mut u64, fail: *mut u64) -> i64;
     fn vesper_tensor_sample_mult(probs: *mut u64, coin: i64, fail: *mut u64) -> i64;
     fn vesper_tensor_sample_top_p(probs: *mut u64, top_p: i64, coin: i64, scratch: *mut u64, fail: *mut u64) -> i64;
@@ -1107,33 +1107,23 @@ pub fn rms_norm(out: &mut [u32], x: &[u32], weight: &[u32], epsilon: u32) -> Res
 }
 
 /// Calls `rng_next_f32` of the Vesper library `tensor` (`vesper_tensor_rng_next_f32`).
-pub fn rng_next_f32(seed: u64) -> Result<(u64, u32), vesper_port_abi::ArithOverflow> {
+pub fn rng_next_f32(seed: u64) -> (u64, u32) {
     let mut result = [0u64; 2];
-    let mut fail = [0u64; 2];
     // SAFETY: `vesper_tensor_rng_next_f32` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_tensor_rng_next_f32(result.as_mut_ptr(), seed as i64, fail.as_mut_ptr()) };
-    match fail[0] {
-        0 => Ok(<(u64, u32) as Abi>::get(&result[0..])),
-        1 => Err(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..])),
-        status => panic!("invalid failure status {status} from vesper_tensor_rng_next_f32"),
-    }
+    let raw = unsafe { vesper_tensor_rng_next_f32(result.as_mut_ptr(), seed as i64) };
+    <(u64, u32) as Abi>::get(&result[0..])
 }
 
 /// Calls `rng_next_u32` of the Vesper library `tensor` (`vesper_tensor_rng_next_u32`).
-pub fn rng_next_u32(seed: u64) -> Result<(u64, u32), vesper_port_abi::ArithOverflow> {
+pub fn rng_next_u32(seed: u64) -> (u64, u32) {
     let mut result = [0u64; 2];
-    let mut fail = [0u64; 2];
     // SAFETY: `vesper_tensor_rng_next_u32` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_tensor_rng_next_u32(result.as_mut_ptr(), seed as i64, fail.as_mut_ptr()) };
-    match fail[0] {
-        0 => Ok(<(u64, u32) as Abi>::get(&result[0..])),
-        1 => Err(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..])),
-        status => panic!("invalid failure status {status} from vesper_tensor_rng_next_u32"),
-    }
+    let raw = unsafe { vesper_tensor_rng_next_u32(result.as_mut_ptr(), seed as i64) };
+    <(u64, u32) as Abi>::get(&result[0..])
 }
 
 /// The errors `sample` can raise, in status order.

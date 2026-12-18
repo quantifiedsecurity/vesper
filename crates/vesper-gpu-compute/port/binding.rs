@@ -378,6 +378,7 @@ unsafe extern "C" {
     fn vesper_gpu_wait_idle(d: *mut u64) -> i64;
     fn vesper_gpu_wait_timeout(d: *mut u64, value: i64, timeout_ns: i64, fail: *mut u64) -> i64;
     fn vesper_gpu_wait_value(d: *mut u64, value: i64, fail: *mut u64) -> i64;
+    fn vesper_gpu_RTLD_NOW() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `gpu`.
@@ -1532,6 +1533,15 @@ pub fn wait_value(d: Dev, value: u64) -> Result<(), WaitValueError> {
         3 => Err(WaitValueError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_gpu_wait_value"),
     }
+}
+
+/// Calls `RTLD_NOW` of the Vesper library `gpu` (`vesper_gpu_RTLD_NOW`).
+pub fn RTLD_NOW() -> i32 {
+    // SAFETY: `vesper_gpu_RTLD_NOW` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_gpu_RTLD_NOW() };
+    raw as i32
 }
 
 impl Rec {

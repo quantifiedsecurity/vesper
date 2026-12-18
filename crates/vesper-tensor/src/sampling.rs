@@ -23,12 +23,12 @@ use crate::Error;
 pub struct Rng(pub u64);
 impl Rng {
     pub fn next_u32(&mut self) -> u32 {
-        let (seed, value) = crate::port::must(crate::port::binding::rng_next_u32(self.0));
+        let (seed, value) = crate::port::binding::rng_next_u32(self.0);
         self.0 = seed;
         value
     }
     pub fn next_f32(&mut self) -> f32 {
-        let (seed, value) = crate::port::must(crate::port::binding::rng_next_f32(self.0));
+        let (seed, value) = crate::port::binding::rng_next_f32(self.0);
         self.0 = seed;
         f32::from_bits(value)
     }
