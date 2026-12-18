@@ -383,3 +383,79 @@ fn int_bound_extremes_do_not_overflow_into_unsat() {
     );
     assert!(is_refine_subtype(&[], &contra, &eq_zero));
 }
+
+#[test]
+fn contradictory_mutable_facts_do_not_prove_a_permanent_invariant() {
+    let atom = |value| RefineAtom::IntCmp {
+        var: "x".into(),
+        op: RelOp::Eq,
+        value,
+    };
+    let ty = |clauses| RefineType::new(Type::named("Int"), "x", clauses, affine_uncontended());
+    let inconsistent = ty(vec![
+        RefineClause::mutable(atom(1)),
+        RefineClause::mutable(atom(2)),
+    ]);
+    let permanent = ty(vec![RefineClause::immutable(atom(3))]);
+    let temporary = ty(vec![RefineClause::mutable(atom(3))]);
+    assert!(!is_refine_subtype(&[], &inconsistent, &permanent));
+    assert!(is_refine_subtype(&[], &inconsistent, &temporary));
+    let immutable_contradiction = ty(vec![
+        RefineClause::immutable(atom(1)),
+        RefineClause::immutable(atom(2)),
+    ]);
+    assert!(is_refine_subtype(&[], &immutable_contradiction, &permanent));
+}
+
+#[test]
+fn join_checks_every_edge_and_fails_closed_when_queries_run_out() {
+    use vesper_core::refine_update::{Incoming, InferenceError, infer_join};
+
+    let value = |binder: &str, n| {
+        RefineType::new(
+            Type::named("Int"),
+            binder,
+            vec![RefineClause::immutable(RefineAtom::IntCmp {
+                var: binder.into(),
+                op: RelOp::Eq,
+                value: n,
+            })],
+            affine_uncontended(),
+        )
+    };
+    let left = value("a", 2);
+    let right = value("b", 5);
+    let edges = [
+        Incoming {
+            path: &[],
+            value: &left,
+        },
+        Incoming {
+            path: &[],
+            value: &right,
+        },
+    ];
+    let interval = RefineClause::immutable(RefineAtom::IntRange {
+        var: "v".into(),
+        lo: 2,
+        hi: 5,
+    });
+    let mut candidates = value("v", 2);
+    candidates.clauses.insert(0, interval.clone());
+    let budget = candidates.clauses.len() * edges.len();
+    let inferred = infer_join(&edges, &candidates, budget).unwrap();
+    assert_eq!(inferred.clauses, [interval]);
+    assert!(matches!(
+        infer_join(&edges, &candidates, budget - 1),
+        Err(InferenceError::BudgetExhausted)
+    ));
+    assert!(matches!(
+        infer_join(&[], &candidates, budget),
+        Err(InferenceError::NoPredecessors)
+    ));
+    candidates.base = Type::named("Other");
+    assert!(matches!(
+        infer_join(&edges, &candidates, budget),
+        Err(InferenceError::IncompatibleType)
+    ));
+}

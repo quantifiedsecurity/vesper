@@ -1,0 +1,102 @@
+// A closed byte allocator, selected only in the typed AST. A labelled
+// capability in the sole expression of a parameterless function cannot be
+// shadowed by a receiver binding. Never select on a method's spelling alone.
+use @vesper/ast::{
+    Ast, ABSENT_CHILD, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_NAME, EX_LITERAL, EX_UNARY,
+    LIT_INT, TYPE_NAMED
+};
+use @vesper-std/intern::{Interner};
+use @vesper/egraph::arena::{ArenaSyntax};
+use self::arena_storage::{ArenaTags};
+use self::arena_match::{rewrite_module, ArenaPlans, MatchKinds};
+use self::input::{TypeRow, checked_type_rows};
+
+// Match the actual binders in
+//   alloc(n, p, k) => if p +% n <= limit { k(p, p +% n) } else { ... }
+// The else branch stays intact. The checked bump establishes that the
+// addition does not wrap and the test is true for this particular call.
+const FUNCTION_ITEM: u8 = 2;
+const HANDLE: u8 = 16;
+const BIND: u8 = 2;
+const U64_CODE: u8 = 3;
+
+pub fn arena_syntax() -> ArenaSyntax {
+    ArenaSyntax {
+        absent: ABSENT_CHILD,
+        block_kind: EX_BLOCK,
+        call_kind: EX_CALL,
+        field_kind: EX_FIELD,
+        word_type: U64_CODE,
+        integer_kind: LIT_INT
+    }
+}
+
+pub fn match_kinds(in syntax: ArenaSyntax) -> MatchKinds {
+    MatchKinds { named: TYPE_NAMED, unary: EX_UNARY, integer: EX_LITERAL, absent: syntax.absent }
+}
+
+pub fn tag_operators(ids: Option[(u32, u32)]) -> Option[ArenaTags] {
+    let (le, add) = match ids {
+        None => return None,
+        Some(pair) => pair,
+    };
+    Some(ArenaTags {
+        handle: HANDLE,
+        bind: BIND,
+        branch: EX_IF,
+        binary: EX_BINARY,
+        name: EX_NAME,
+        le,
+        add
+    })
+}
+
+pub fn specialize_operators(
+    inout a: Ast,
+    in types: ChunkSeq[TypeRow],
+    ids: Option[(u32, u32)],
+    in propose: ArenaPlans
+) -> bool {
+    let tags = match tag_operators(ids) {
+        None => return false,
+        Some(found) => found,
+    };
+    let syntax = arena_syntax();
+    let kinds = match_kinds(in syntax);
+    rewrite_module(inout a, in kinds, in types, in syntax, in tags, FUNCTION_ITEM, in propose)
+}
+
+pub fn specialize_checked(
+    inout a: Ast,
+    in codes: ChunkSeq[u64],
+    in propose: ArenaPlans
+) -> (bool, ChunkSeq[TypeRow]) {
+    let (valid, types) = checked_type_rows(in codes);
+    let changed = if valid && a.effect_decls.len() != 0 {
+        let ids = arena_operator_ids(in a.names);
+        specialize_operators(inout a, in types, ids, in propose)
+    } else {
+        false
+    };
+    (changed, types)
+}
+
+pub fn specialize_tail_arenas(inout a: Ast, in codes: ChunkSeq[u64]) -> (bool, ChunkSeq[TypeRow]) {
+    specialize_checked(inout a, in codes, in ArenaPlans::Search)
+}
+
+pub fn arena_tags(in a: Ast) -> Option[ArenaTags] {
+    tag_operators(arena_operator_ids(in a.names))
+}
+
+pub fn arena_operator_ids(in names: Interner) -> Option[(u32, u32)] {
+    let less_equal = "<=";
+    let wrapping_add_op = "+%";
+    match names.lookup_view(in less_equal.as_bytes()) {
+        Some(le) => match names.lookup_view(in wrapping_add_op.as_bytes()) {
+            Some(add) => Some((le.id, add.id)),
+            None => None,
+        },
+        None => None,
+    }
+}

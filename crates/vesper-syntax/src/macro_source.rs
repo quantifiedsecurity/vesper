@@ -716,7 +716,7 @@ impl<'a> SourceParser<'a> {
             if cursor < significant_header.end
                 && matches!(
                     self.tokens[self.significant[cursor]].kind,
-                    K::In | K::Inout | K::Sink
+                    K::In | K::Inout | K::Sink | K::Out | K::Escrow
                 )
             {
                 cursor += 1;

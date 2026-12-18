@@ -1,5 +1,6 @@
 -- Refinement havoc for scalar stores and aliased integer heap fields.
--- This does not model allocation, linear payloads, or production checker refinement.
+-- Graph below adds fresh allocation and pointer fields. Linear ownership
+-- and correspondence with the production checker remain separate.
 namespace Vesper.StrongUpdate
 
 abbrev Store := Nat → Int
@@ -428,3 +429,315 @@ end Vesper.StrongUpdate.Heap
 #print axioms Vesper.StrongUpdate.Heap.forget_mutable_stable
 #print axioms Vesper.StrongUpdate.Heap.forget_mutable_least
 #print axioms Vesper.StrongUpdate.Heap.sharing_preserves_weakened_context
+
+/-! A typed heap with fresh allocation and pointer fields. The edge predicate
+    relates a source payload, its field number and the target payload. Thus
+    changing a payload can invalidate an untouched incoming edge. -/
+namespace Vesper.StrongUpdate.Graph
+
+structure Node where
+  payload : Int
+  field : Nat → Option Nat
+
+abbrev Store := Nat → Option Node
+abbrev Relation := Int → Nat → Int → Prop
+
+def Valid (rel : Relation) (h : Store) : Prop :=
+  ∀ i n, h i = some n → ∀ k j, n.field k = some j →
+    ∃ m, h j = some m ∧ rel n.payload k m.payload
+
+def put (h : Store) (i : Nat) (n : Node) : Store :=
+  fun j => if j = i then some n else h j
+
+def Outgoing (rel : Relation) (h : Store) (i : Nat) (n : Node) : Prop :=
+  ∀ k j, n.field k = some j →
+    ∃ m, put h i n j = some m ∧ rel n.payload k m.payload
+
+def Incoming (rel : Relation) (h : Store) (i : Nat) (n : Node) : Prop :=
+  ∀ j m, j ≠ i → h j = some m → ∀ k, m.field k = some i → rel m.payload k n.payload
+
+variable {rel : Relation} {h : Store} {i : Nat} {n : Node}
+
+/-- Every changed dependency is either sourced at the modified node or
+    points into it. This test is both sufficient and necessary. -/
+theorem update_iff (valid : Valid rel h) :
+    Valid rel (put h i n) ↔ Outgoing rel h i n ∧ Incoming rel h i n := by
+  constructor
+  · intro after
+    refine ⟨after i n (by simp [put]), ?_⟩
+    intro j m ne old k edge
+    obtain ⟨v, found, ok⟩ := after j m (by simp [put, ne, old]) k i edge
+    simp [put] at found
+    subst v
+    exact ok
+  · rintro ⟨outgoing, incoming⟩ j m found k target edge
+    by_cases same : j = i
+    · subst j
+      simp [put] at found
+      subst m
+      exact outgoing k target edge
+    · simp [put, same] at found
+      by_cases hit : target = i
+      · subst target
+        exact ⟨n, by simp [put], incoming j m same found k edge⟩
+      · obtain ⟨v, old, ok⟩ := valid j m found k target edge
+        exact ⟨v, by simp [put, hit, old], ok⟩
+
+/-- Allocation may install a self-reference. No old node could name an
+    unallocated address in a valid graph. -/
+theorem allocate (valid : Valid rel h) (fresh : h i = none)
+    (outgoing : Outgoing rel h i n) :
+    Valid rel (put h i n) ∧ put h i n i = some n ∧ ∀ j, j ≠ i → put h i n j = h j := by
+  refine ⟨(update_iff valid).mpr ⟨outgoing, ?_⟩, by simp [put], ?_⟩
+  · intro j m _ old k edge
+    obtain ⟨v, occupied, _⟩ := valid j m old k i edge
+    simp [fresh] at occupied
+  · intro j ne
+    simp [put, ne]
+
+def redirect (n : Node) (k target : Nat) : Node :=
+  { n with field := fun slot => if slot = k then some target else n.field slot }
+
+/-- Pointer replacement leaves the payload unchanged. All incoming
+    refinements survive, including aliases of the modified object. -/
+theorem redirect_valid (valid : Valid rel h) (old : h i = some n)
+    {target k : Nat} {m : Node} (live : h target = some m)
+    (compatible : rel n.payload k m.payload) :
+    Valid rel (put h i (redirect n k target)) := by
+  have payload (j : Nat) (v : Node) (lookup : h j = some v) :
+      ∃ w, put h i (redirect n k target) j = some w ∧ w.payload = v.payload := by
+    by_cases same : j = i
+    · subst j
+      rw [old] at lookup
+      cases lookup
+      exact ⟨redirect n k target, by simp [put], rfl⟩
+    · exact ⟨v, by simp [put, same, lookup], rfl⟩
+  apply (update_iff valid).mpr
+  constructor
+  · intro slot j edge
+    by_cases changed : slot = k
+    · subst slot
+      simp [redirect] at edge
+      subst j
+      obtain ⟨v, read, eq⟩ := payload target m live
+      exact ⟨v, read, by rw [eq]; exact compatible⟩
+    · simp [redirect, changed] at edge
+      obtain ⟨v, found, ok⟩ := valid i n old slot j edge
+      obtain ⟨w, read, eq⟩ := payload j v found
+      exact ⟨w, read, by rw [eq]; exact ok⟩
+  · intro j v _ found slot edge
+    obtain ⟨w, read, ok⟩ := valid j v found slot i edge
+    rw [old] at read
+    cases read
+    exact ok
+
+-- An update may satisfy its own local checks yet break a sibling's contract.
+theorem incoming_required (valid : Valid rel h)
+    {j k : Nat} {source : Node} (separate : j ≠ i) (old : h j = some source)
+    (edge : source.field k = some i) (incompatible : ¬ rel source.payload k n.payload) :
+    ¬ Valid rel (put h i n) := by
+  intro after
+  exact incompatible ((update_iff valid).mp after |>.2 j source separate old k edge)
+
+-- Result of resolving a call argument to a heap object. A shared loan
+-- supplies no replacement. An exclusive loan supplies its returned node.
+structure Argument where
+  target : Nat
+  replacement : Option Node
+
+def Compatible (a b : Argument) : Prop :=
+  a.target = b.target → a.replacement = none ∧ b.replacement = none
+
+def Changes (args : List Argument) (loc : Nat) : Prop :=
+  ∃ a ∈ args, a.target = loc ∧ ∃ v, a.replacement = some v
+
+def publish (h : Store) (args : List Argument) (loc : Nat) : Option Node :=
+  match args with
+  | [] => h loc
+  | a :: tail => match a.replacement with
+    | none => publish h tail loc
+    | some v => if a.target = loc then some v else publish h tail loc
+
+private theorem frame {args : List Argument} (stable : ¬ Changes args i) :
+    publish h args i = h i := by
+  induction args with
+  | nil => rfl
+  | cons a tail ih =>
+    have rest : ¬ Changes tail i := by
+      rintro ⟨b, mem, eq, out⟩
+      exact stable ⟨b, List.mem_cons_of_mem a mem, eq, out⟩
+    cases out : a.replacement with
+    | none => simp [publish, out, ih rest]
+    | some v =>
+      have ne : a.target ≠ i :=
+        fun eq => stable ⟨a, List.mem_cons_self, eq, v, out⟩
+      simp [publish, out, ne, ih rest]
+
+theorem alias_rejected {a b : Argument} {tail : List Argument}
+    (same : a.target = b.target) (write : a.replacement = some n) (other : b ∈ tail) :
+    ¬ (a :: tail).Pairwise Compatible := by
+  intro ok
+  have absent := ((List.pairwise_cons.mp ok).1 b other same).1
+  rw [write] at absent
+  cases absent
+
+-- Pairwise permissions are positional, so even two identical writes
+-- cannot masquerade as one. Shared aliases retain their pre-call value.
+theorem call_result {args : List Argument} {a : Argument}
+    (loans : args.Pairwise Compatible) (arg : a ∈ args) :
+    publish h args a.target = a.replacement.or (h a.target) := by
+  induction args with
+  | nil => cases arg
+  | cons first rest ih =>
+    obtain ⟨sep, tail⟩ := List.pairwise_cons.mp loans
+    rcases List.mem_cons.mp arg with eq | later
+    · subst first
+      have unchanged : ¬ Changes rest a.target := by
+        rintro ⟨b, mem, same, v, returned⟩
+        rw [(sep b mem same.symm).2] at returned
+        cases returned
+      cases out : a.replacement <;> simp [publish, out, frame unchanged, Option.or]
+    · cases out : first.replacement with
+      | none => simp [publish, out, ih tail later]
+      | some v =>
+        have ne : first.target ≠ a.target := by
+          intro same
+          rw [(sep a later same).1] at out
+          cases out
+        simp [publish, out, ne, ih tail later]
+
+-- Evaluate all changed sources against the same final store, including
+-- edges between outputs. Only unchanged sources pointing at outputs
+-- require an additional incoming check.
+def CallChecks (rel : Relation) (h : Store) (args : List Argument) : Prop :=
+  (∀ a ∈ args, ∀ v, a.replacement = some v → ∀ k j, v.field k = some j →
+    ∃ m, publish h args j = some m ∧ rel v.payload k m.payload) ∧
+  (∀ i, ¬ Changes args i → ∀ v, h i = some v → ∀ k j, v.field k = some j →
+    Changes args j → ∃ m, publish h args j = some m ∧ rel v.payload k m.payload)
+
+theorem call_valid_iff {args : List Argument} (valid : Valid rel h)
+    (loans : args.Pairwise Compatible) :
+    Valid rel (publish h args) ↔ CallChecks rel h args := by
+  constructor
+  · intro after
+    constructor
+    · intro a mem v result
+      exact after a.target v (by rw [call_result loans mem, result]; rfl)
+    · intro src fixed v found k j edge _
+      exact after src v (by rw [frame fixed, found]) k j edge
+  · rintro ⟨outgoing, incoming⟩ src v found k j edge
+    by_cases source : Changes args src
+    · obtain ⟨a, mem, eq, node, result⟩ := source
+      subst src
+      rw [call_result loans mem, result] at found
+      cases found
+      exact outgoing a mem v result k j edge
+    · rw [frame source] at found
+      by_cases target : Changes args j
+      · exact incoming src source v found k j edge target
+      · rw [frame target]
+        exact valid src v found k j edge
+
+/-! Ownership-tree invariant connecting Stage 2 local/field permissions to
+    pairwise `Compatible` arguments in `StrongUpdate.Graph`. -/
+
+/-- A heap-graph walk starting from an explicit node address along a sequence
+    of field keys. -/
+inductive StoreWalk (h : Store) : Nat → List Nat → Nat → Prop where
+  | refl {i : Nat} : StoreWalk h i [] i
+  | step {i j target k : Nat} {n : Node} {rest : List Nat} :
+      h i = some n → n.field k = some j → StoreWalk h j rest target →
+      StoreWalk h i (k :: rest) target
+
+/-- A heap-graph walk starting from a local root slot along a field path. -/
+inductive TreeWalk {Slot : Type} (root : Slot → Option Nat) (h : Store) :
+    Slot → List Nat → Nat → Prop where
+  | root {s : Slot} {i : Nat} : root s = some i → TreeWalk root h s [] i
+  | field {s : Slot} {p : List Nat} {i j k : Nat} {n : Node} :
+      TreeWalk root h s p i → h i = some n → n.field k = some j →
+      TreeWalk root h s (p ++ [k]) j
+
+/-- An ownership tree over a heap store `h`: every local root resolves to a live
+    node owned by that local, and every field edge out of an owned node resolves
+    to a live child whose unique parent is `(parentAddr, fieldKey)`. -/
+structure OwnedTree (Slot : Type) (h : Store) where
+  root : Slot → Option Nat
+  parent : Nat → Option (Sum Slot (Nat × Nat))
+  root_live : ∀ s i, root s = some i → (∃ n, h i = some n) ∧ parent i = some (.inl s)
+  field_owned : ∀ i n k j, parent i ≠ none → h i = some n → n.field k = some j →
+    (∃ m, h j = some m) ∧ parent j = some (.inr (i, k))
+
+theorem owned_tree_walk_live {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s : Slot} {p : List Nat} {i : Nat} (w : TreeWalk tree.root h s p i) :
+    (∃ n, h i = some n) ∧ tree.parent i ≠ none := by
+  induction w with
+  | root hr =>
+    obtain ⟨live, own⟩ := tree.root_live _ _ hr
+    exact ⟨live, by simp [own]⟩
+  | field _ hn hf ih =>
+    obtain ⟨live, own⟩ := tree.field_owned _ _ _ _ ih.2 hn hf
+    exact ⟨live, by simp [own]⟩
+
+theorem owned_tree_walk_unique {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s₁ s₂ : Slot} {p₁ p₂ : List Nat} {i : Nat}
+    (w₁ : TreeWalk tree.root h s₁ p₁ i) (w₂ : TreeWalk tree.root h s₂ p₂ i) :
+    s₁ = s₂ ∧ p₁ = p₂ := by
+  induction w₁ generalizing s₂ p₂ with
+  | root hr₁ =>
+    have own₁ := (tree.root_live _ _ hr₁).2
+    cases w₂ with
+    | root hr₂ =>
+      have own₂ := (tree.root_live _ _ hr₂).2
+      rw [own₁] at own₂
+      cases own₂
+      exact ⟨rfl, rfl⟩
+    | field w₂' hn₂ hf₂ =>
+      have own₂ := (tree.field_owned _ _ _ _ (owned_tree_walk_live tree w₂').2 hn₂ hf₂).2
+      rw [own₁] at own₂
+      cases own₂
+  | field w₁' hn₁ hf₁ ih =>
+    have own₁ := (tree.field_owned _ _ _ _ (owned_tree_walk_live tree w₁').2 hn₁ hf₁).2
+    cases w₂ with
+    | root hr₂ =>
+      have own₂ := (tree.root_live _ _ hr₂).2
+      rw [own₁] at own₂
+      cases own₂
+    | field w₂' hn₂ hf₂ =>
+      have own₂ := (tree.field_owned _ _ _ _ (owned_tree_walk_live tree w₂').2 hn₂ hf₂).2
+      rw [own₁] at own₂
+      cases own₂
+      obtain ⟨rfl, rfl⟩ := ih w₂'
+      exact ⟨rfl, rfl⟩
+
+theorem owned_tree_disjoint_paths {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s₁ s₂ : Slot} {p₁ p₂ : List Nat} {i j : Nat}
+    (w₁ : TreeWalk tree.root h s₁ p₁ i) (w₂ : TreeWalk tree.root h s₂ p₂ j)
+    (disjoint : s₁ ≠ s₂ ∨ (¬ p₁ <+: p₂ ∧ ¬ p₂ <+: p₁)) : i ≠ j := by
+  intro same
+  subst j
+  obtain ⟨rfl, rfl⟩ := owned_tree_walk_unique tree w₁ w₂
+  rcases disjoint with ne | ⟨notPre, _⟩
+  · exact ne rfl
+  · exact notPre (List.prefix_refl _)
+
+theorem stage2_permissions_compatible {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    (entries : List (Slot × List Nat × Argument))
+    (walks : ∀ e ∈ entries, TreeWalk tree.root h e.1 e.2.1 e.2.2.target)
+    (checked : entries.Pairwise (fun a b =>
+      a.1 = b.1 → (a.2.1 <+: b.2.1 ∨ b.2.1 <+: a.2.1) →
+      a.2.2.replacement = none ∧ b.2.2.replacement = none)) :
+    (entries.map (fun e => e.2.2)).Pairwise Compatible := by
+  rw [List.pairwise_map]
+  induction entries with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨sep, tail⟩ := List.pairwise_cons.mp checked
+    apply List.pairwise_cons.mpr
+    refine ⟨?_, ih (fun e he => walks e (List.mem_cons_of_mem _ he)) tail⟩
+    intro y hy same
+    have wx := walks x List.mem_cons_self
+    have wy := walks y (List.mem_cons_of_mem _ hy)
+    obtain ⟨eqS, eqP⟩ := owned_tree_walk_unique tree wx (same.symm ▸ wy)
+    exact sep y hy eqS (Or.inl (eqP ▸ List.prefix_refl _))
+
+end Vesper.StrongUpdate.Graph

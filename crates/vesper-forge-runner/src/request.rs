@@ -1,7 +1,9 @@
 //! What to execute: one macro component invocation with declared inputs,
 //! deterministic settings and explicit budgets.
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vesper_loom_sandbox::{Determinism, OUTPUT_GUEST_PATH, ResourceLimits, StepKind};
@@ -10,6 +12,9 @@ use crate::record::{DIAGNOSTIC, HEADER, RecordLimits, SCOPE, STDIO_STREAMS, TEXT
 
 /// Longest exported entry point name a request may name.
 pub(crate) const MAX_ENTRY_BYTES: usize = 256;
+pub(crate) const MAX_COMPONENT_BYTES: usize = 16 << 20;
+const MAX_INPUTS: usize = 32;
+const MAX_INPUT_PATH_BYTES: usize = 4096;
 
 /// The two macro step kinds. Build scripts are deliberately not
 /// representable: they belong to `vesper-loom-build`.
@@ -44,6 +49,32 @@ pub struct InputSpec {
     pub guest_path: String,
 }
 
+/// A host grant pairs the exact guest mount with a canonical directory.
+/// Preserve non-Unicode paths losslessly in the local approval digest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct MountGrants(BTreeMap<String, BTreeSet<Vec<u8>>>);
+
+impl MountGrants {
+    pub fn capture(inputs: &[InputSpec]) -> std::io::Result<Self> {
+        let mut mounts = Self::default();
+        for input in inputs {
+            let host = input.host_path.canonicalize()?;
+            mounts
+                .0
+                .entry(input.guest_path.clone())
+                .or_default()
+                .insert(host.as_os_str().as_encoded_bytes().to_vec());
+        }
+        Ok(mounts)
+    }
+
+    pub fn permits(&self, guest: &str, host: &Path) -> bool {
+        self.0
+            .get(guest)
+            .is_some_and(|paths| paths.contains(host.as_os_str().as_encoded_bytes()))
+    }
+}
+
 /// One macro execution request. The token input comes from the hygiene
 /// session at expansion time; everything else is here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +97,7 @@ impl MacroRequest {
         let limits = ResourceLimits {
             transport: caps.transport,
             max_memory_bytes: caps.max_memory_bytes,
-            fuel: 2_000_000_000,
+            fuel: caps.max_fuel,
             max_output_entries: 1,
             max_output_bytes: 0,
             max_stdio_bytes: caps.max_stdio_bytes,
@@ -113,16 +144,53 @@ impl MacroRequest {
         }
     }
 
-    /// Checks the request against the runner's caps. Mount layout and zero
-    /// limits are additionally checked by the sandbox's own `StepConfig`
-    /// validation, which the runner performs before any snapshot or cache
-    /// lookup.
-    pub fn validate(&self, caps: &RunnerLimits) -> Result<(), RequestError> {
-        if !crate::ported::binding::forge_entry_valid(&self.entry, MAX_ENTRY_BYTES as u64) {
+    pub(crate) fn admits_metering(&self, fuel: u64, peak: u64) -> bool {
+        fuel <= self.limits.fuel && peak <= self.limits.max_memory_bytes as u64
+    }
+
+    /// Bound data before hashing a component, copying names or resolving
+    /// paths, even when constructing a quotation binding.
+    pub(crate) fn validate_metadata(&self) -> Result<(), RequestError> {
+        check_cap(
+            "component_bytes",
+            self.component.len() as u128,
+            MAX_COMPONENT_BYTES as u128,
+        )?;
+        check_cap("input_count", self.inputs.len() as u128, MAX_INPUTS as u128)?;
+        if self.entry.len() > MAX_ENTRY_BYTES
+            || !crate::ported::binding::forge_entry_valid(&self.entry, MAX_ENTRY_BYTES as u64)
+        {
             return Err(RequestError::BadEntry);
         }
-        // Mirrors the sandbox's own `StepConfig` layout rules so that a request
-        // that could never run is rejected before a cache lookup, too.
+        for i in &self.inputs {
+            check_cap(
+                "input_path_bytes",
+                i.host_path.as_os_str().len().max(i.guest_path.len()) as u128,
+                MAX_INPUT_PATH_BYTES as u128,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Each argument occupies at least one slot even when empty. Bound
+    /// both the slot count and the byte sum before cloning into an invocation.
+    pub(crate) fn preflight(&self, caps: &RunnerLimits) -> Result<(), RequestError> {
+        self.validate_metadata()?;
+        let max_text = self
+            .limits
+            .transport
+            .max_text_bytes
+            .min(caps.transport.max_text_bytes) as u128;
+        check_cap("argument_count", self.args.len() as u128, max_text)?;
+        let text =
+            self.entry.len() as u128 + self.args.iter().map(|s| s.len() as u128).sum::<u128>();
+        check_cap("invocation_text_bytes", text, max_text)
+    }
+
+    /// Check limits and the sandbox's mount layout rules before snapshot or
+    /// cache lookup, even for a request prepared by another runner.
+    pub fn validate(&self, caps: &RunnerLimits) -> Result<(), RequestError> {
+        self.preflight(caps)?;
         let out = guest_components(OUTPUT_GUEST_PATH).expect("constant is valid");
         let mut seen: Vec<(&str, Vec<&str>)> = Vec::new();
         for i in &self.inputs {
@@ -144,93 +212,80 @@ impl MacroRequest {
         let l = &self.limits;
         let t = &l.transport;
         let c = &caps.transport;
-        match crate::ported::binding::forge_request_limits_check(
-            l.fuel == 0,
-            l.max_memory_bytes == 0,
-            l.max_instances == 0,
-            l.wall_clock_backstop.is_zero(),
-            t.max_tokens as u64,
-            c.max_tokens as u64,
-            t.max_text_bytes as u64,
-            c.max_text_bytes as u64,
-            t.max_scopes_per_token as u64,
-            c.max_scopes_per_token as u64,
-            t.max_total_scopes as u64,
-            c.max_total_scopes as u64,
-            t.max_diagnostics as u64,
-            c.max_diagnostics as u64,
-            l.max_memory_bytes as u64,
-            caps.max_memory_bytes as u64,
-            l.max_stdio_bytes as u64,
-            caps.max_stdio_bytes as u64,
-        ) {
-            0 => {}
-            1 => return Err(RequestError::ZeroLimit { field: "fuel" }),
-            2 => {
-                return Err(RequestError::ZeroLimit {
-                    field: "max_memory_bytes",
-                });
-            }
-            3 => {
-                return Err(RequestError::ZeroLimit {
-                    field: "max_instances",
-                });
-            }
-            4 => {
-                return Err(RequestError::ZeroLimit {
-                    field: "wall_clock_backstop",
-                });
-            }
-            5 => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "transport.max_tokens",
-                    value: t.max_tokens,
-                    cap: c.max_tokens,
-                });
-            }
-            6 => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "transport.max_text_bytes",
-                    value: t.max_text_bytes,
-                    cap: c.max_text_bytes,
-                });
-            }
-            7 => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "transport.max_scopes_per_token",
-                    value: t.max_scopes_per_token,
-                    cap: c.max_scopes_per_token,
-                });
-            }
-            8 => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "transport.max_total_scopes",
-                    value: t.max_total_scopes,
-                    cap: c.max_total_scopes,
-                });
-            }
-            9 => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "transport.max_diagnostics",
-                    value: t.max_diagnostics,
-                    cap: c.max_diagnostics,
-                });
-            }
-            10 => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "max_memory_bytes",
-                    value: l.max_memory_bytes,
-                    cap: caps.max_memory_bytes,
-                });
-            }
-            _ => {
-                return Err(RequestError::LimitAboveCap {
-                    field: "max_stdio_bytes",
-                    value: l.max_stdio_bytes,
-                    cap: caps.max_stdio_bytes,
-                });
-            }
-        }
+        let transport = [
+            (
+                "transport.max_tokens",
+                t.max_tokens as u64,
+                c.max_tokens as u64,
+            ),
+            (
+                "transport.max_text_bytes",
+                t.max_text_bytes as u64,
+                c.max_text_bytes as u64,
+            ),
+            (
+                "transport.max_scopes_per_token",
+                t.max_scopes_per_token as u64,
+                c.max_scopes_per_token as u64,
+            ),
+            (
+                "transport.max_total_scopes",
+                t.max_total_scopes as u64,
+                c.max_total_scopes as u64,
+            ),
+            (
+                "transport.max_diagnostics",
+                t.max_diagnostics as u64,
+                c.max_diagnostics as u64,
+            ),
+            (
+                "max_memory_bytes",
+                l.max_memory_bytes as u64,
+                caps.max_memory_bytes as u64,
+            ),
+            (
+                "max_stdio_bytes",
+                l.max_stdio_bytes as u64,
+                caps.max_stdio_bytes as u64,
+            ),
+        ];
+        let execution = [
+            ("fuel", l.fuel, caps.max_fuel),
+            (
+                "max_table_elements",
+                l.max_table_elements as u64,
+                caps.max_table_elements as u64,
+            ),
+            (
+                "max_instances",
+                l.max_instances as u64,
+                caps.max_instances as u64,
+            ),
+            (
+                "max_memories",
+                l.max_memories as u64,
+                caps.max_memories as u64,
+            ),
+            ("max_tables", l.max_tables as u64, caps.max_tables as u64),
+            (
+                "max_output_entries",
+                l.max_output_entries as u64,
+                caps.max_output_entries as u64,
+            ),
+            (
+                "max_output_bytes",
+                l.max_output_bytes,
+                caps.max_output_bytes,
+            ),
+        ];
+        check_limits(l, &transport)?;
+        check_limits(l, &execution)?;
+        // A Duration's nanosecond count can exceed a machine word.
+        check_cap(
+            "wall_clock_backstop",
+            l.wall_clock_backstop.as_nanos(),
+            caps.max_wall_clock_backstop.as_nanos(),
+        )?;
         // Even at the caps, a maximal record must stay storable.
         let worst = worst_case_record(&self.record_limits(caps));
         if worst.is_none_or(|w| w > caps.max_record_bytes) {
@@ -241,6 +296,64 @@ impl MacroRequest {
         }
         Ok(())
     }
+}
+
+const LIMITS_PER_CHECK: usize = 7;
+const ZERO_FIELDS: [&str; 4] = [
+    "fuel",
+    "max_memory_bytes",
+    "max_instances",
+    "wall_clock_backstop",
+];
+const ACCEPTED: u8 = 0;
+
+fn check_limits(
+    limits: &ResourceLimits,
+    fields: &[(&'static str, u64, u64); LIMITS_PER_CHECK],
+) -> Result<(), RequestError> {
+    let [a, b, c, d, e, f, g] = *fields;
+    let code = crate::ported::binding::forge_request_limits_check(
+        limits.fuel == 0,
+        limits.max_memory_bytes == 0,
+        limits.max_instances == 0,
+        limits.wall_clock_backstop.is_zero(),
+        a.1,
+        a.2,
+        b.1,
+        b.2,
+        c.1,
+        c.2,
+        d.1,
+        d.2,
+        e.1,
+        e.2,
+        f.1,
+        f.2,
+        g.1,
+        g.2,
+    );
+    if code == ACCEPTED {
+        return Ok(());
+    }
+    let index = usize::from(code) - 1;
+    if let Some(&field) = ZERO_FIELDS.get(index) {
+        return Err(RequestError::ZeroLimit { field });
+    }
+    let Some(&(field, value, cap)) = fields.get(index - ZERO_FIELDS.len()) else {
+        return Err(RequestError::InvalidLimitCode(code));
+    };
+    Err(RequestError::LimitAboveCap {
+        field,
+        value: value.into(),
+        cap: cap.into(),
+    })
+}
+
+fn check_cap(field: &'static str, value: u128, cap: u128) -> Result<(), RequestError> {
+    if value > cap {
+        return Err(RequestError::LimitAboveCap { field, value, cap });
+    }
+    Ok(())
 }
 
 fn guest_components(path: &str) -> Result<Vec<&str>, &'static str> {
@@ -290,10 +403,19 @@ pub struct RunnerLimits {
     pub max_memory_bytes: usize,
     pub max_stdio_bytes: usize,
     pub max_record_bytes: usize,
+    pub max_fuel: u64,
+    pub max_table_elements: usize,
+    pub max_instances: usize,
+    pub max_memories: usize,
+    pub max_tables: usize,
+    pub max_output_bytes: u64,
+    pub max_output_entries: usize,
+    pub max_wall_clock_backstop: Duration,
 }
 
 impl Default for RunnerLimits {
     fn default() -> Self {
+        let sandbox = ResourceLimits::default();
         Self {
             transport: vesper_loom_sandbox::TransportLimits {
                 max_tokens: 1 << 16,
@@ -302,9 +424,17 @@ impl Default for RunnerLimits {
                 max_total_scopes: 1 << 16,
                 max_diagnostics: 256,
             },
-            max_memory_bytes: 64 << 20,
-            max_stdio_bytes: 64 << 10,
+            max_memory_bytes: sandbox.max_memory_bytes,
+            max_stdio_bytes: sandbox.max_stdio_bytes,
             max_record_bytes: 8 << 20,
+            max_fuel: 2_000_000_000,
+            max_table_elements: sandbox.max_table_elements,
+            max_instances: sandbox.max_instances,
+            max_memories: sandbox.max_memories,
+            max_tables: sandbox.max_tables,
+            max_output_bytes: sandbox.max_output_bytes,
+            max_output_entries: sandbox.max_output_entries,
+            max_wall_clock_backstop: sandbox.wall_clock_backstop,
         }
     }
 }
@@ -313,6 +443,7 @@ impl Default for RunnerLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestError {
     BadEntry,
+    InvalidLimitCode(u8),
     ZeroLimit {
         field: &'static str,
     },
@@ -322,8 +453,9 @@ pub enum RequestError {
     },
     LimitAboveCap {
         field: &'static str,
-        value: usize,
-        cap: usize,
+        /// Wall clock values use nanoseconds.
+        value: u128,
+        cap: u128,
     },
     RecordBoundTooLarge {
         worst_case: Option<usize>,

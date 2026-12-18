@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn vesper_loom_sandbox_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_loom_sandbox_seq_free(seq: i64) -> i64;
     fn vesper_loom_sandbox_live_allocations() -> i64;
+    fn vesper_loom_sandbox_policy_growth(result: *mut u64, aggregate: i64, current: i64, desired: i64, cap: i64) -> i64;
     fn vesper_loom_sandbox_policy_is_prefix(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_guest_path(path: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_limits(fuel: i64, max_memory_bytes: i64, max_instances: i64, backstop_is_zero: i64) -> i64;
@@ -39,6 +40,16 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_loom_sandbox_live_allocations() }
+}
+
+/// Calls `policy_growth` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_policy_growth`).
+pub fn policy_growth(aggregate: u64, current: u64, desired: u64, cap: u64) -> (bool, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_policy_growth` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_sandbox_policy_growth(result.as_mut_ptr(), aggregate as i64, current as i64, desired as i64, cap as i64) };
+    <(bool, u64) as Abi>::get(&result[0..])
 }
 
 /// Calls `policy_is_prefix` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_policy_is_prefix`).

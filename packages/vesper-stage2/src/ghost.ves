@@ -1,0 +1,90 @@
+use @vesper/ast::merge::{merger_new, merge_modal_module};
+use @vesper/ast::{ast_new};
+use @vesper/check-lower-input::package_modes::{
+    has_ghost, checked_ghost_proof, project_in_package, ghost_scope_new
+};
+use @vesper/check-names-packages::{
+    AssembledModule, Assembly, assembly_source, assembly_has_diagnostics, assembly_diagnostics_text,
+    assembly_parse_errors, assemble_next_bytes
+};
+
+pub fn has_package_ghosts(in mods: ChunkSeq[AssembledModule]) -> bool {
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if has_ghost(in m.ast) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn check_package_ghosts(
+    in a: Assembly,
+    in encoded: Slice[u8],
+    inout mods: ChunkSeq[AssembledModule],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    if assembly_parse_errors(in a) != 0 || !has_package_ghosts(in mods) {
+        return true;
+    }
+    if assembly_has_diagnostics(in a) {
+        let rows = assembly_diagnostics_text(in a);
+        err.extend(in rows.as_slice());
+        return false;
+    }
+    let source = match assembly_source(in a, in encoded) {
+        Option::Some(text) => text,
+        Option::None => {
+            err.extend(in "invalid ghost package source ranges".as_bytes());
+            return false;
+        },
+    };
+    // Only the modules the proof has to see are merged; the rest of a large
+    // graph would not fit the heap twice.
+    let mut scope = ghost_scope_new();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            scope.add(in m.ast);
+        }
+    }
+    let chosen = scope.select();
+    let mut merged = merger_new();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if chosen.try_get(i) == Option::Some(true) {
+                merge_modal_module(inout merged, in m.ast);
+            }
+        }
+    }
+    if !checked_ghost_proof(in source.as_str(), in merged.ast, inout err) {
+        return false;
+    }
+    for i in 0..mods.len() {
+        if chosen.try_get(i) != Option::Some(true) {
+            continue;
+        }
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            m.ast = project_in_package(in m.ast, in merged.ast, source.len(), true);
+        }
+    }
+    true
+}
+
+// A ghost-bearing package has to be checked as a whole before optimization
+// sees the runtime tree. Preserve streaming assembly for other packages.
+pub fn next_optimizer_module(
+    inout a: Assembly,
+    in encoded: Slice[u8],
+    inout projected: ChunkSeq[AssembledModule],
+    index: u64
+) -> Option[AssembledModule] {
+    match projected.try_get_mut(index) {
+        Option::Some(m) => {
+            let ast = replace(inout m.ast, sink ast_new());
+            Option::Some(AssembledModule { ast: ast, file: m.file, base: m.base })
+        },
+        // For a projected package its assembly cursor is already exhausted.
+        Option::None => assemble_next_bytes(inout a, in encoded),
+    }
+}

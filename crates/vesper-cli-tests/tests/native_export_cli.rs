@@ -49,6 +49,58 @@ fn library_build_writes_object_and_interface() {
 }
 
 #[test]
+fn wide_fields_and_optional_payloads_use_two_word_cells() {
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+    const SOURCE: &str =
+        include_str!("../../../tests/fixtures/lean_extract/wide_mirror/src/lib.ves");
+    const MANIFEST: &str =
+        include_str!("../../../tests/fixtures/lean_extract/wide_mirror/Loom.toml");
+    let dir = scratch("wide-mirrors");
+    let package = dir.join("wide");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(package.join("src/lib.ves"), SOURCE).unwrap();
+    std::fs::write(package.join("Loom.toml"), MANIFEST).unwrap();
+    let interface = dir.join("wide.json");
+    let binding = dir.join("wide.rs");
+    let out = support::fixture_command(&dir)
+        .args(["build", "--lib", "--lib-name", "wide", "--target", TARGET])
+        .arg(&package)
+        .arg("--interface")
+        .arg(&interface)
+        .arg("--rust-binding")
+        .arg(&binding)
+        .arg("-o")
+        .arg(dir.join("wide.o"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&std::fs::read(interface).unwrap()).unwrap();
+    let record = &json["types"]["Wide"];
+    assert_eq!(record["words"], 5);
+    let fields = record["variants"][0]["fields"].as_array().unwrap();
+    let offsets: Vec<_> = fields
+        .iter()
+        .map(|field| field["offset"].as_u64().unwrap())
+        .collect();
+    assert_eq!(offsets, [0, 2, 3]);
+    let text = std::fs::read_to_string(binding).unwrap();
+    for cell in [
+        "pub a: vesper_port_abi::Words<i128, 2>",
+        "pub b: vesper_port_abi::Word<u8>",
+        "pub c: vesper_port_abi::Words<u128, 2>",
+        "OptionMirror<vesper_port_abi::Words<i128, 2>>",
+    ] {
+        assert!(text.contains(cell), "missing {cell} in {text}");
+    }
+    assert!(!text.contains("Word<i128>") && !text.contains("Word<u128>"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn verifier_tee_and_codegen_flags_are_refused() {
     let dir = scratch("flags");
     for flag in [

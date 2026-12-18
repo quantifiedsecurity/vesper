@@ -3477,8 +3477,8 @@ pub struct OptimizerTypes {
     inferred: ChunkSeq[u64]
 }
 
-fn code_of(in ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
-    let node = ctx.types.node(ty);
+fn code_of(in types: Types, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
+    let node = types.node(ty);
     if node.kind == TyKind::Lit {
         return CODE_INT_LITERAL;
     }
@@ -3489,13 +3489,73 @@ fn code_of(in ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
         CODE_U8
     } else if node.name == u32_name {
         CODE_U32
-    } else if node.name == ctx.types.s_u64 {
+    } else if node.name == types.s_u64 {
         CODE_U64
-    } else if node.name == ctx.types.s_i64 {
+    } else if node.name == types.s_i64 {
         CODE_I64
     } else {
         CODE_OTHER
     }
+}
+
+fn emit_checked_row(
+    inout codes: ChunkSeq[u64],
+    inout mine: ChunkSeq[bool],
+    in types: Types,
+    in expressions: Slice[SpanRow],
+    in skip: Slice[bool],
+    first: u64,
+    i: u64,
+    lo: u64,
+    hi: u64,
+    u8_name: u32,
+    u32_name: u32
+) -> bool {
+    let row = match expressions.try_get(first +% i) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    if row.start < lo || row.end > hi || skip.try_get(i).unwrap_or(false) {
+        return true;
+    }
+    let _ = mine.try_set(i, true);
+    codes.push(row.start -% lo);
+    codes.push(row.end -% lo);
+    codes.push(code_of(in types, row.ty, u8_name, u32_name));
+    true
+}
+
+fn emit_checked_rows(
+    inout codes: ChunkSeq[u64],
+    inout mine: ChunkSeq[bool],
+    in types: Types,
+    in expressions: Slice[SpanRow],
+    in skip: Slice[bool],
+    first: u64,
+    count: u64,
+    lo: u64,
+    hi: u64,
+    u8_name: u32,
+    u32_name: u32
+) -> bool {
+    for i in 0..count {
+        if !emit_checked_row(
+            inout codes,
+            inout mine,
+            in types,
+            in expressions,
+            in skip,
+            first,
+            i,
+            lo,
+            hi,
+            u8_name,
+            u32_name
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 // A list of `words` in the AST's pool; list 0 is the empty one.
@@ -3765,6 +3825,27 @@ fn first_row_from(in rows: Slice[SpanRow], start: u64) -> u64 {
     lo
 }
 
+// No upper span limit includes all remaining checked expressions.
+pub const NO_SPAN_LIMIT: u64 = 18446744073709551615;
+
+// An inclusive span range becomes a half-open range of row indices.
+// Refuse reversed bounds before the caller sizes its scratch tables.
+pub fn optimizer_window(in rows: ChunkSeq[SpanRow], lo: u64, hi: u64) -> Option[(u64, u64, u64)] {
+    if lo > hi {
+        return None;
+    }
+    let first = first_row_from(in rows.as_slice(), lo);
+    let last = if hi == NO_SPAN_LIMIT {
+        rows.len()
+    } else {
+        first_row_from(in rows.as_slice(), hi +% 1)
+    };
+    if last < first {
+        return None;
+    }
+    Some((first, last, last -% first))
+}
+
 // The types the optimizer reads for this module. For a package its names
 // have already been resolved in `ast`; the joined source indexes its spans.
 //
@@ -4017,9 +4098,6 @@ fn copy_type_rows(in rows: TypeRows) -> TypeRows {
     TypeRows { words: copy_seq(in rows.words), text: copy_seq(in rows.text) }
 }
 
-// No upper span: every checked expression belongs to the module.
-pub const NO_SPAN_LIMIT: u64 = 18446744073709551615;
-
 // `optimizer_types` over the checked world `ctx`, for the module `ast`
 // whose spans are its own offsets plus `lo`: the rows of the checked
 // expressions in [`lo`, `hi`], in the module's own offsets.
@@ -4044,13 +4122,7 @@ fn optimizer_rows_spelling(
     // The module's rows are contiguous in the sorted world: scratch tables
     // cover only them, since a package of hundreds of modules would
     // otherwise allocate one world-sized table per module.
-    let first = first_row_from(in ctx.world.expr_types.as_slice(), lo);
-    let last = if hi == NO_SPAN_LIMIT {
-        ctx.world.expr_types.len()
-    } else {
-        first_row_from(in ctx.world.expr_types.as_slice(), hi +% 1)
-    };
-    let count = last -% first;
+    let (first, last, count) = optimizer_window(in ctx.world.expr_types, lo, hi)?;
     let mut codes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The callees of `wrapping_*` calls: the Rust checker never types them
     // (they are reserved intrinsics), and the optimizer reads a typed callee
@@ -4059,18 +4131,20 @@ fn optimizer_rows_spelling(
     // The rows of this module, by their index among the world's.
     let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
     mine.resize(count, false);
-    for i in 0..count {
-        let row = match ctx.world.expr_types.try_get(first +% i) {
-            Option::Some(r) => r,
-            Option::None => return Option::None,
-        };
-        if row.start < lo || row.end > hi || skip.try_get(i).unwrap_or(false) {
-            continue;
-        }
-        let _ = mine.try_set(i, true);
-        codes.push(row.start -% lo);
-        codes.push(row.end -% lo);
-        codes.push(code_of(in ctx, row.ty, u8_name, u32_name));
+    if !emit_checked_rows(
+        inout codes,
+        inout mine,
+        in ctx.types,
+        in ctx.world.expr_types.as_slice(),
+        in skip.as_slice(),
+        first,
+        count,
+        lo,
+        hi,
+        u8_name,
+        u32_name
+    ) {
+        return Option::None;
     }
     // The `let`s with no written type, by the row of their value's span.
     let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);

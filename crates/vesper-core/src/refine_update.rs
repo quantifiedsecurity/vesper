@@ -455,11 +455,64 @@ impl EntailState {
     }
 }
 
+/// One incoming control-flow edge and its path assumptions.
+pub struct Incoming<'a> {
+    pub path: &'a [RefineClause],
+    pub value: &'a RefineType,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceError {
+    NoPredecessors,
+    IncompatibleType,
+    BudgetExhausted,
+}
+
+/// Infer the strongest conjunction from a finite set of candidate clauses
+/// common to every predecessor. The budget counts edge/qualifier queries.
+/// Returning an error never exposes a partially verified candidate set.
+pub fn infer_join(
+    incoming: &[Incoming<'_>],
+    candidates: &RefineType,
+    mut queries_left: usize,
+) -> Result<RefineType, InferenceError> {
+    if incoming.is_empty() {
+        return Err(InferenceError::NoPredecessors);
+    }
+    if incoming
+        .iter()
+        .any(|edge| edge.value.base != candidates.base || !edge.value.mode.leq(candidates.mode))
+    {
+        return Err(InferenceError::IncompatibleType);
+    }
+    let mut result = RefineType::new(
+        candidates.base.clone(),
+        candidates.binder.clone(),
+        Vec::new(),
+        candidates.mode,
+    );
+    let mut query = result.clone();
+    'candidate: for clause in &candidates.clauses {
+        query.clauses.clear();
+        query.clauses.push(clause.clone());
+        for edge in incoming {
+            queries_left = queries_left
+                .checked_sub(1)
+                .ok_or(InferenceError::BudgetExhausted)?;
+            if !is_refine_subtype(edge.path, edge.value, &query) {
+                continue 'candidate;
+            }
+        }
+        result.clauses.push(clause.clone());
+    }
+    Ok(result)
+}
+
 /// `[Sub-Refine]` judgment: `Delta ; Phi |- lhs <: rhs`.
 ///
 /// Checks base type equality, modal subtyping (`lhs.mode <= rhs.mode`),
 /// and decidable conjunction entailment under path condition `phi`.
-/// Inconsistent assumptions (ex falso) discharge any target clause, and
+/// Inconsistent assumptions discharge a clause only within its stability class.
 /// `MeasureCmp` / `IntCmp` / `IntRange` / `BitMaskEq` are solved in interval +
 /// bitwise-mask abstract domains.
 ///
@@ -485,10 +538,7 @@ pub fn is_refine_subtype(phi: &[RefineClause], lhs: &RefineType, rhs: &RefineTyp
         all_state.add_atom(norm);
     }
 
-    if all_state.unsat {
-        return true;
-    }
-
+    // Select the admissible assumptions before applying ex falso.
     for target in &rhs.clauses {
         let norm = normalize_atom(&target.atom, Some(rhs.binder.as_str()));
         let state = match target.stability {

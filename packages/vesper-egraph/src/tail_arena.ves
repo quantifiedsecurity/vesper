@@ -1,0 +1,101 @@
+// One equality class per statically known tail-arena request. Use a local
+// graph so that no equalities can leak between distinct capability scopes.
+// Decode the address, next cursor and work from the chosen term.
+use self::arena::{
+    ArenaRequest, ArenaBump, check_arena_bump, dispatch_arena, decode_arena, CAPABILITY, STATE,
+    WORK, ADDRESS, BUMP
+};
+use self::graph::{egraph_new};
+use self::extract::{Extracted, extractor};
+
+const CURSOR: u32 = 2;
+const LIMIT: u32 = 3;
+const PERFORM: u32 = 4;
+const RESUME: u32 = 5;
+const LEAF: u8 = 0;
+const UNARY: u8 = 1;
+const BINARY: u8 = 2;
+
+fn arena_arity() -> ChunkSeq[u8] {
+    let mut arity = ChunkSeq::with_capacity[u8](widen_u64(BUMP) +% 1);
+    arity.push(LEAF);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(LEAF);
+    arity.push(UNARY);
+    arity.push(BINARY);
+    arity
+}
+
+pub fn checked_candidate(in request: ArenaRequest) -> Option[ArenaBump] {
+    let (aligned, next, charged) = match dispatch_arena(
+        request.cursor,
+        request.bytes,
+        request.limit,
+        request.alignment
+    ) {
+        Some(words) => words,
+        None => return None,
+    };
+    let candidate = ArenaBump {
+        handler: request.handler,
+        token: request.token,
+        address: aligned,
+        next,
+        work: charged
+    };
+    if !check_arena_bump(in request, in candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub fn checked_proposal(
+    in request: ArenaRequest,
+    sink result: Option[Extracted]
+) -> Option[ArenaBump] {
+    let plan = match result {
+        Some(found) => found,
+        None => return None,
+    };
+    decode_arena(
+        in request,
+        in plan.expr_op,
+        in plan.expr_data,
+        in plan.expr_child0,
+        in plan.expr_child1
+    )
+}
+
+// The solver proposes a plan. Only checked_proposal can admit it.
+pub fn search_arena(in request: ArenaRequest, in candidate: ArenaBump) -> Option[Extracted] {
+    let arity = arena_arity();
+    let mut graph = egraph_new(in arity);
+    let cap = graph.add(CAPABILITY, wrapping_i64(request.handler), 0, 0);
+    let state = graph.add(STATE, wrapping_i64(request.token), cap, 0);
+    let cursor = graph.add(CURSOR, wrapping_i64(request.cursor), state, 0);
+    let limit = graph.add(LIMIT, wrapping_i64(request.limit), cursor, 0);
+    let call = graph.add(PERFORM, wrapping_i64(request.bytes), limit, 0);
+    let source = graph.add(RESUME, wrapping_i64(request.alignment), call, 0);
+    let work = graph.add(WORK, wrapping_i64(candidate.work), 0, 0);
+    let result = graph.add(ADDRESS, wrapping_i64(candidate.address), work, 0);
+    let direct = graph.add(BUMP, wrapping_i64(candidate.next), state, result);
+    graph.union(source, direct);
+    graph.rebuild();
+    let mut plan = extractor(in graph);
+    if !plan.find_best(in graph, source) {
+        return None;
+    }
+    Some(plan)
+}
+
+pub fn fuse_tail_arena(in request: ArenaRequest) -> Option[ArenaBump] {
+    let candidate = match checked_candidate(in request) {
+        Some(found) => found,
+        None => return None,
+    };
+    checked_proposal(in request, sink search_arena(in request, in candidate))
+}

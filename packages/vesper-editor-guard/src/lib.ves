@@ -9,8 +9,11 @@
 // `lexical_trip` is the part before the parse and `ast_trip` the part after
 // it. Each answers 0 when the source passes, a reason code (`trip_message`)
 // when Rust refuses it, or `GUARD_UNKNOWN` where this port does not tell:
-// the printed size of a row type.
-use @vesper/ast::{Ast, expr_at, list_at, list_len, none, pat_at, type_at};
+// for example, a term with no known printed size.
+use @vesper/ast::{
+    Ast, expr_at, list_at, list_len, none, pat_at, type_at, lit_at, TYPE_PART_I_EXPR, EX_LITERAL,
+    LIT_INT, LIT_WIDE_INT
+};
 use @vesper/ast::lower::{lower_source};
 use @vesper/front::{Tokens, Diags};
 use @vesper/front::lex::{lex_raw, token_end};
@@ -323,7 +326,7 @@ pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
 // ------------------------------------------------------- printed types
 
 // The printed byte length of a type (`Display of Type`), cut off at one past
-// `cap`; `PRINT_UNKNOWN` for a literal type no source writes. A row type is
+// `cap`; `PRINT_UNKNOWN` for an unsupported type or term. A row type is
 // printed as `eff ` and the `Debug` of its effects, whose derived layout the
 // `DEBUG_*` lengths below add up.
 const PRINT_UNKNOWN: u64 = 18446744073709551615;
@@ -371,6 +374,43 @@ const MODE_AFFINE_WORD: u32 = 1;
 const MODE_LINEAR_WORD: u32 = 2;
 const PASS_IN_WORD: u32 = 0;
 const PASS_INOUT_WORD: u32 = 1;
+
+// The ordinary display of a Part I operand is its derived Debug form.
+// Count the value and both decimal offsets, even for a one-byte grade.
+const DECIMAL_RADIX: u128 = 10;
+const LIMB_BITS: u32 = 64;
+const GRADE_SHAPE: Str = "Expr(Expr { kind: Literal(Int()), span: .. })";
+const WIDE_GRADE_SHAPE: Str = "Expr(Expr { kind: Literal(WideInt()), span: .. })";
+const TERM_WRAPPER: Str = "PartITerm()";
+
+fn digits(value: u128) -> u64 {
+    let mut n = value;
+    let mut count = 1u64;
+    while n >= DECIMAL_RADIX {
+        n = n / DECIMAL_RADIX;
+        count = count +% 1;
+    }
+    count
+}
+
+fn operand_len(in ast: Ast, id: u32) -> u64 {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return PRINT_UNKNOWN;
+    }
+    let v = lit_at(in ast, e.a);
+    let shape = if v.kind == LIT_INT {
+        GRADE_SHAPE
+    } else if v.kind == LIT_WIDE_INT {
+        WIDE_GRADE_SHAPE
+    } else {
+        return PRINT_UNKNOWN;
+    };
+    let value = (widen_u128(v.hi) << LIMB_BITS) | widen_u128(v.bits);
+    let number = digits(value) +% (if v.neg { 1 } else { 0 });
+    let span = digits(widen_u128(e.start)) +% digits(widen_u128(e.end));
+    shape.as_bytes().len() +% number +% span
+}
 
 fn symbol_bytes(in ast: Ast, sym: u32, inout scratch: String) -> u64 {
     scratch.clear();
@@ -470,6 +510,13 @@ fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> u64 {
 // The length of the derived `Debug` of the type `type_id`, or PRINT_UNKNOWN.
 fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
     let node = type_at(in ast, type_id);
+    if node.kind == TYPE_PART_I_EXPR {
+        let inner = operand_len(in ast, node.a);
+        if inner == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        return TERM_WRAPPER.as_bytes().len() +% inner;
+    }
     if node.kind == TYPE_NAMED || node.kind == TYPE_TUPLE {
         let list = if node.kind == TYPE_NAMED {
             node.b
@@ -593,6 +640,11 @@ fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 
             return PRINT_UNKNOWN;
         }
         total = PRINT_ROW_PREFIX_BYTES +% effects;
+    } else if node.kind == TYPE_PART_I_EXPR {
+        total = operand_len(in ast, node.a);
+        if total == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
     } else {
         // An integer literal type that no source writes.
         return PRINT_UNKNOWN;
@@ -951,6 +1003,8 @@ fn visit_type(in ast: Ast, inout g.{todo}: Guard, id: u32, next: u64) {
         push_node(inout g, TAG_EFFECTS, node.c, next);
     } else if node.kind == TYPE_ROW {
         push_node(inout g, TAG_EFFECTS, node.a, next);
+    } else if node.kind == TYPE_PART_I_EXPR {
+        push_node(inout g, TAG_EXPR, node.a, next);
     }
 }
 

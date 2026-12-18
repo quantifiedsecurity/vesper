@@ -251,7 +251,7 @@ const SEQ_FILL_RANGE_ARGS: u64 = 3;
 const SWAP_OPERATION: Str = "swap";
 pub const REPLACE_OPERATION: Str = "replace";
 const CHUNK_SEQ_FINISH_OPERATION: Str = "ChunkSeq::finish";
-const REPLACE_VALUE_ARG: u64 = 1;
+const PLACE_SECOND_ARG: u64 = 1;
 
 copy struct ConstantTypeFault {
     start: u64,
@@ -1695,6 +1695,18 @@ fn type_region_closure_with_buffers(
     };
     tc.ret_ty = goal;
     let mut body = check_owned_expr(inout tc, in a, e.c, goal);
+    // An explicit return diverges inside the child, but supplies the
+    // value received by its caller. Keep that type across inference.
+    if body == tc.never_ty && tc.types.kind(goal) == TyKind::Infer {
+        let tail = final_return(in a, a.ex(e.c));
+        if tail != NONE64 {
+            let value = a.ex(a.ex(tail).a);
+            let supplied = span_ty(in tc, value.s0, value.s1);
+            if supplied != NONE32 {
+                body = supplied;
+            }
+        }
+    }
     if ordinary_signature {
         body = contextual_callable_type(inout tc, in a, e.c, goal, body);
         signature_fault = signature_fault
@@ -2382,6 +2394,15 @@ fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
     ))
 }
 
+// Each place receives the other operand, so a one-way coercion is insufficient.
+fn check_swap_types(inout tc: Tc, left: u32, right: u32, site: Ex) {
+    if !compatible(in tc.types, tc.world.k, left, right)
+        || !compatible(in tc.types, tc.world.k, right, left)
+    {
+        note_callable_fault(inout tc, site);
+    }
+}
+
 // These lexically resolved primitives do not have package signatures.
 fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
     let name = n32(ce.a);
@@ -2416,8 +2437,11 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     } else {
         let second = call_arg_expr(in a, e, 1);
         let second_ty = check_expr(inout tc, in a, second, first_ty);
+        if swap {
+            check_swap_types(inout tc, first_ty, second_ty, a.ex(second));
+        }
         let mode = if swap { TyPass::Inout } else { TyPass::Sink };
-        check_argument_mode(inout tc, in a, e, REPLACE_VALUE_ARG, mode, second_ty);
+        check_argument_mode(inout tc, in a, e, PLACE_SECOND_ARG, mode, second_ty);
         let pass = if swap {
             TyPass::Inout
         } else {
@@ -3913,7 +3937,7 @@ pub fn record_stream_argument(
         .push(BoxCo { caller: tc.cur_fn, self_ty: actual, object: formal, site: at.s0 });
 }
 
-use self::linear::{scope_declaration};
+use self::linear::{final_return, scope_declaration};
 use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS, PULSE_TIMEOUT, PULSE_TIMER, PULSE_CANCEL};
 
 const TIMEOUT_ARGS: u64 = 2;
@@ -7243,7 +7267,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         }
                                     }
                                     // The new value of `replace` has the place's type.
-                                    if replace && ai == REPLACE_VALUE_ARG {
+                                    if replace && ai == PLACE_SECOND_ARG {
                                         pt = arg0_ty;
                                     }
                                     // A capacity is a `u64` (`SeqOp::WithCapacity`).
@@ -7267,7 +7291,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     }
                                     let consumes = adt != NONE32
                                         || (finish && ai == 0)
-                                        || (replace && ai == REPLACE_VALUE_ARG);
+                                        || (replace && ai == PLACE_SECOND_ARG);
                                     let at = if consumes {
                                         check_owned_expr(inout tc, in a, av, pt)
                                     } else {
@@ -7282,6 +7306,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         }
                                         check_argument_mode(inout tc, in a, e, ai, TyPass::In, at);
                                     } else if swap || (replace && ai == 0) {
+                                        if swap && ai == PLACE_SECOND_ARG {
+                                            check_swap_types(inout tc, arg0_ty, at, a.ex(av));
+                                        }
                                         check_argument_mode(
                                             inout tc,
                                             in a,

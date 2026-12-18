@@ -159,6 +159,54 @@ theorem modalPair_preserves_field_floors (declared : ModeVec) (left right : Moda
     Vesper.UnifiedTypeTheory.modevec_le_trans right.wellFormed
       (Vesper.UnifiedTypeTheory.modevec_le_trans floors.2 aggregate)⟩
 
+/-- Every alternative contributes its fields, even when another variant
+    happens to be live at the use site. -/
+def aggregateMode (declared : ModeVec) (variants : List (List ModalField)) : ModeVec :=
+  variants.flatten.foldl (fun mode field => modalJoin mode field.floor) declared
+
+theorem join_le_iff (x y limit : ModeVec) :
+    ModeVec.Le (modalJoin x y) limit ↔ ModeVec.Le x limit ∧ ModeVec.Le y limit := by
+  simp only [ModeVec.Le, modalJoin, upperBy_rank, Nat.max_le]
+  grind
+
+theorem aggregate_le_iff (declared limit : ModeVec) (variants : List (List ModalField)) :
+    ModeVec.Le (aggregateMode declared variants) limit ↔
+    ModeVec.Le declared limit ∧ ∀ row ∈ variants, ∀ field ∈ row, ModeVec.Le field.floor limit := by
+  have fold (fields : List ModalField) (start : ModeVec) :
+      ModeVec.Le (fields.foldl (fun mode field => modalJoin mode field.floor) start) limit ↔
+      ModeVec.Le start limit ∧ ∀ f ∈ fields, ModeVec.Le f.floor limit := by
+    induction fields generalizing start with
+    | nil => simp
+    | cons f rest ih =>
+      rw [List.foldl_cons, ih, join_le_iff]
+      simp only [List.forall_mem_cons, and_assoc]
+  rw [aggregateMode, fold]
+  simp only [List.mem_flatten]
+  grind
+
+/-- Model of dependency edges from an aggregate or alias to a component.
+    Cycles are allowed. Only a stable solution may be used for admission. -/
+inductive Depends (edge : Nat → Nat → Prop) : Nat → Nat → Prop where
+  | direct {a b} : edge a b → Depends edge a b
+  | via {a b c} : edge a b → Depends edge b c → Depends edge a c
+
+theorem inherited_restrictions {edge : Nat → Nat → Prop} {a b : Nat}
+    (modes : Nat → ModeVec)
+    (stable : ∀ i j, edge i j → ModeVec.Le (modes j) (modes i))
+    (path : Depends edge a b) : ModeVec.Le (modes b) (modes a) := by
+  induction path with
+  | direct h => exact stable _ _ h
+  | via h _ ih => exact Vesper.UnifiedTypeTheory.modevec_le_trans ih (stable _ _ h)
+
+theorem ordered_dependency_rejected {edge : Nat → Nat → Prop} {a b : Nat}
+    (modes : Nat → ModeVec)
+    (stable : ∀ i j, edge i j → ModeVec.Le (modes j) (modes i))
+    (path : Depends edge a b) (ordered : (modes b).ord = .lifo) :
+    (modes a).ord ≠ .unordered := by
+  have bound := (inherited_restrictions modes stable path).2.2.2
+  intro unordered
+  simp [ordered, unordered] at bound
+
 private theorem coreUsage_rank (usage : UsageMode) :
     (coreUsage usage).rank = usage.rank := by
   cases usage <;> rfl
@@ -4050,3 +4098,754 @@ end Vesper.MetatheoryUnified.Reachable
 #print axioms Vesper.MetatheoryUnified.Reachable.terminal_observation
 #print axioms Vesper.MetatheoryUnified.Reachable.force_from_budget
 #print axioms Vesper.MetatheoryUnified.Reachable.dispatch_observation
+
+/-! Field moves in the tracked record fragment of stage2/src/linear.ves.
+Inputs are instantiated fields after substitution. A split is the immutable
+part list behind a snapshot index. Unknown records and unavailable paths
+fail the move. -/
+namespace Vesper.MetatheoryUnified.FieldMoves
+
+open Vesper.UnifiedTypeTheory (ModeVec UsageMode)
+open Vesper.Metatheory.Polymorphism (Ty)
+
+structure Field where
+  name : Nat
+  modal : ModalField
+  explicitFloor : Bool
+  omitted : explicitFloor = false → modal.floor.usage = modal.intrinsic.usage
+
+/-- The world reserves zero for an omitted floor. -/
+def modality (f : Field) : Nat :=
+  if f.explicitFloor then f.modal.floor.usage.rank + 1 else 0
+
+def tracked (f : Field) : Bool :=
+  modality f == UsageMode.linear.rank + 1 || f.modal.ty.kind == .linear
+
+theorem tracked_iff_floor (f : Field) : tracked f = true ↔ f.modal.floor.usage = .linear := by
+  have bound := f.modal.wellFormed.1
+  have omitted := f.omitted
+  unfold tracked modality
+  rw [← f.modal.kindMatches]
+  cases e : f.explicitFloor <;> cases i : f.modal.intrinsic.usage <;>
+    cases m : f.modal.floor.usage <;> simp [e, i, m, coreUsage] at *
+
+theorem required_of_tracked (declared : ModeVec) (fields : List Field)
+    (member : f ∈ fields) (linear : tracked f = true) :
+    (aggregateMode declared [fields.map Field.modal]).usage = .linear := by
+  let mode := aggregateMode declared [fields.map Field.modal]
+  have bound := ((aggregate_le_iff declared mode [fields.map Field.modal]).mp
+    (by simp [mode])).2 _ (List.mem_singleton_self _) _ (List.mem_map_of_mem member)
+  have usage := bound.1
+  rw [(tracked_iff_floor f).mp linear] at usage
+  change mode.usage = .linear
+  cases h : mode.usage <;> simp [h] at usage ⊢
+
+inductive State where
+  | live
+  | moved
+  | unknown
+  | split (name : Nat) (child tail : State)
+  deriving DecidableEq
+
+def owed : State → Bool
+  | .live => true
+  | .split _ child tail => owed child || owed tail
+  | _ => false
+
+/-- A moved tail ends the scan. An omitted field has no recorded move. -/
+def scan (name : Nat) : State → State
+  | .split key child tail => if key = name then child else scan name tail
+  | _ => .live
+
+def fieldState (name : Nat) (old : State) : State :=
+  match old with
+  | .split .. => scan name old
+  | _ => old
+
+def nextChild (selected : Nat) (old : State) (descend : Field → State) (f : Field) : State :=
+  if f.name = selected then descend f else fieldState f.name old
+
+/-- Reverse iteration with prepend_part. The callback performs the move
+at the remaining path. A failed recursive move poisons the whole result. -/
+def rebuild (selected : Nat) (old : State) (descend : Field → State) : List Field → State
+  | [] => .moved
+  | f :: fs =>
+    let tail := rebuild selected old descend fs
+    if !tracked f then tail else
+    let child := nextChild selected old descend f
+    if tail = .unknown ∨ (f.name = selected ∧ child = .unknown) then .unknown
+    else .split f.name child tail
+
+def moveField (world : Ty → List Field) (ty : Ty) (old : State) : List Nat → State
+  | [] => .moved
+  | name :: path =>
+    let fields := world ty
+    if fields.any (fun f => tracked f && f.name == name) then
+      rebuild name old (fun f => moveField world f.modal.ty (fieldState f.name old) path) fields
+    else .unknown
+
+variable {fields : List Field} {sibling : Field} {selected : Nat} {old : State}
+    {descend : Field → State}
+
+theorem rebuild_owed (ok : rebuild selected old descend fields ≠ .unknown) :
+    owed (rebuild selected old descend fields) = true ↔
+      ∃ f ∈ fields, f.modal.floor.usage = .linear ∧ owed (nextChild selected old descend f) = true := by
+  induction fields with
+  | nil => simp [rebuild, owed]
+  | cons f fs ih =>
+    simp only [rebuild] at ok ⊢
+    by_cases keep : tracked f = true
+    · simp only [keep, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok ⊢
+      split at ok
+      · contradiction
+      next good =>
+        rw [ite_eq_right good, owed, Bool.or_eq_true, ih (fun bad => good (.inl bad))]
+        have floor := (tracked_iff_floor f).mp keep
+        simp only [List.mem_cons]
+        grind
+    · simp [keep] at ok ⊢
+      rw [ih ok]
+      have skip := mt (tracked_iff_floor f).mpr keep
+      grind
+
+private theorem scan_child (member : sibling ∈ fields)
+    (linear : tracked sibling = true)
+    (distinct : ∀ f ∈ fields, f.name = sibling.name → f.name = selected → f = sibling)
+    (ok : rebuild selected old descend fields ≠ .unknown) :
+    scan sibling.name (rebuild selected old descend fields) = nextChild selected old descend sibling ∧
+    rebuild selected old descend fields ≠ .moved ∧
+    (sibling.name = selected → nextChild selected old descend sibling ≠ .unknown) := by
+  induction fields with
+  | nil => contradiction
+  | cons f fs ih =>
+    simp only [rebuild] at ok ⊢
+    by_cases keep : tracked f = true
+    · simp only [keep, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok ⊢
+      split at ok
+      · contradiction
+      next good =>
+        rw [ite_eq_right good, scan]
+        split
+        next same =>
+          by_cases hit : f.name = selected
+          · have eq := distinct f (by simp) same hit
+            subst f
+            exact ⟨rfl, by simp, fun selected' bad => good (.inr ⟨selected', bad⟩)⟩
+          · simp [nextChild, same.symm, hit]
+        next other =>
+          have inside := (List.mem_cons.mp member).resolve_left (fun h => other (h ▸ rfl))
+          have sub := ih inside (fun g m => distinct g (.tail _ m)) (fun bad => good (.inl bad))
+          exact ⟨sub.1, by simp, sub.2.2⟩
+    · simp [keep] at ok ⊢
+      exact ih ((List.mem_cons.mp member).resolve_left (fun h => keep (h ▸ linear)))
+        (fun g m => distinct g (.tail _ m)) ok
+
+theorem move_preserves_sibling {world : Ty → List Field} {ty : Ty} {path : List Nat}
+    (member : sibling ∈ world ty) (linear : tracked sibling = true)
+    (different : sibling.name ≠ selected)
+    (ok : moveField world ty old (selected :: path) ≠ .unknown) :
+    let result := moveField world ty old (selected :: path)
+    fieldState sibling.name result = fieldState sibling.name old ∧
+      (owed (fieldState sibling.name old) = true → owed result = true) := by
+  simp only [moveField] at ok ⊢
+  split at ok
+  next found =>
+    rw [ite_eq_left found]
+    obtain ⟨preserved, splitState, _⟩ := scan_child member linear
+      (fun _ _ same hit => (different (same.symm.trans hit)).elim) ok
+    simp only [nextChild, different, ↓reduceIte] at preserved
+    refine ⟨?_, fun debt => (rebuild_owed ok).mpr
+      ⟨sibling, member, (tracked_iff_floor sibling).mp linear, by simp [nextChild, different, debt]⟩⟩
+    generalize rebuild _ _ _ _ = result at *
+    cases result <;> simp_all [fieldState, scan]
+  · contradiction
+
+theorem move_selected {world : Ty → List Field} {ty : Ty} {path : List Nat}
+    (member : sibling ∈ world ty) (linear : tracked sibling = true)
+    (unique : ∀ f ∈ world ty, f.name = sibling.name → f = sibling)
+    (ok : moveField world ty old (sibling.name :: path) ≠ .unknown) :
+    let result := moveField world ty old (sibling.name :: path)
+    let child := moveField world sibling.modal.ty (fieldState sibling.name old) path
+    fieldState sibling.name result = child ∧ child ≠ .unknown ∧
+      (owed child = true → owed result = true) := by
+  simp only [moveField] at ok ⊢
+  split at ok
+  next found =>
+    rw [ite_eq_left found]
+    obtain ⟨preserved, splitState, defined⟩ := scan_child member linear
+      (fun f m eq _ => unique f m eq) ok
+    simp only [nextChild, ↓reduceIte] at preserved defined
+    refine ⟨?_, defined trivial, fun debt => (rebuild_owed ok).mpr
+      ⟨sibling, member, (tracked_iff_floor sibling).mp linear, by simp [nextChild, debt]⟩⟩
+    generalize rebuild _ _ _ _ = result at *
+    cases result <;> simp_all [fieldState, scan]
+  · contradiction
+
+/-- Follow resolved declarations through a nested record. Distinct field
+names identify the type used for the recursive descent. -/
+inductive LinearPath (world : Ty → List Field) : Ty → List Nat → Prop where
+  | endAt (ty : Ty) : LinearPath world ty []
+  | step {ty : Ty} {f : Field} {rest : List Nat} :
+      f ∈ world ty → f.modal.floor.usage = .linear →
+      (∀ g ∈ world ty, g.name = f.name → g = f) →
+      LinearPath world f.modal.ty rest → LinearPath world ty (f.name :: rest)
+
+def separate : List Nat → List Nat → Prop
+  | i :: p, j :: q => i ≠ j ∨ separate p q
+  | _, _ => False
+
+def owedAt : List Nat → State → Prop
+  | [], s => s = .live
+  | i :: p, s => owed s = true ∧ owedAt p (fieldState i s)
+
+theorem owedAt_live (p : List Nat) : owedAt p .live := by
+  induction p with
+  | nil => rfl
+  | cons i p ih => exact ⟨rfl, ih⟩
+
+theorem owed_of_owedAt {p : List Nat} {s : State} (h : owedAt p s) : owed s = true := by
+  cases p with
+  | nil => cases h; rfl
+  | cons => exact h.1
+
+theorem move_preserves_path {p q : List Nat} {world : Ty → List Field} {ty : Ty}
+    (route : LinearPath world ty p) (apart : separate p q) (prior : owedAt p old)
+    (ok : moveField world ty old q ≠ .unknown) : owedAt p (moveField world ty old q) := by
+  induction route generalizing old q with
+  | endAt => cases q <;> contradiction
+  | @step ty f rest member floor unique route ih =>
+    cases q with
+    | nil => contradiction
+    | cons key more =>
+      have linear := (tracked_iff_floor f).mpr floor
+      by_cases same : f.name = key
+      · subst key
+        obtain ⟨selectedChild, known, inherits⟩ := move_selected member linear unique ok
+        have child := ih (apart.resolve_left (fun eq => eq rfl)) prior.2 known
+        exact ⟨inherits (owed_of_owedAt child), by rw [selectedChild]; exact child⟩
+      · obtain ⟨preserved, inherits⟩ := move_preserves_sibling member linear same ok
+        exact ⟨inherits (owed_of_owedAt prior.2), by rw [preserved]; exact prior.2⟩
+
+/-! Numeric snapshots. The three reserved states precede the split list
+indices. A representation witnesses successful arena lookups and the
+cached obligation bit, including for nested records. -/
+def live : Nat := 0
+def moved : Nat := 1
+def unknown : Nat := 2
+def firstSplit : Nat := 3
+
+structure Part where
+  name : Nat
+  child : Nat
+  tail : Nat
+  debt : Bool
+
+abbrev Arena := List Part
+
+inductive Represents (arena : Arena) : Nat → State → Prop where
+  | live : Represents arena live .live
+  | moved : Represents arena moved .moved
+  | unknown : Represents arena unknown .unknown
+  | split {i : Nat} {p : Part} {c t : State} :
+      arena[i]? = some p →
+      Represents arena p.child c →
+      Represents arena p.tail t →
+      p.tail < i + firstSplit →
+      p.debt = (owed c || owed t) →
+      Represents arena (i + firstSplit) (.split p.name c t)
+
+variable {a b : Arena} {index : Nat} {s t : State}
+
+theorem Represents.unique (r : Represents a index s) (r' : Represents a index t) :
+    s = t := by
+  induction r generalizing t with
+  | live => cases r'; rfl
+  | moved => cases r'; rfl
+  | unknown => cases r'; rfl
+  | split get child tail smaller cached ihc iht =>
+    cases r' with
+    | split found c t _ _ =>
+      have same := Option.some.inj (get.symm.trans found)
+      cases same
+      rw [ihc c, iht t]
+
+def Extends (a b : Arena) : Prop := ∀ (i : Nat) (p : Part), a[i]? = some p → b[i]? = some p
+
+theorem Extends.refl (a : Arena) : Extends a a := fun _ _ h => h
+
+theorem Extends.trans {c : Arena} (ab : Extends a b) (bc : Extends b c) : Extends a c :=
+  fun _ _ h => bc _ _ (ab _ _ h)
+
+theorem Represents.extend (r : Represents a index s) (ab : Extends a b) :
+    Represents b index s := by
+  induction r with
+  | live => exact .live
+  | moved => exact .moved
+  | unknown => exact .unknown
+  | split get _ _ smaller cached ihc iht => exact .split (ab _ _ get) ihc iht smaller cached
+
+def cachedOwed (a : Arena) (index : Nat) : Bool :=
+  if index < firstSplit then index == live
+  else ((a[index - firstSplit]?).map Part.debt).getD true
+
+theorem Represents.cached (r : Represents a index s) : cachedOwed a index = owed s := by
+  cases r with
+  | live | moved | unknown => rfl
+  | split get _ _ _ cached =>
+    simp [cachedOwed, get, cached, owed]
+    omega
+
+def Valid (a : Arena) : Prop :=
+  ∀ (i : Nat) (p : Part), a[i]? = some p → ∃ c t,
+    Represents a p.child c ∧ Represents a p.tail t ∧ p.tail < i + firstSplit ∧
+    p.debt = (owed c || owed t)
+
+theorem Represents.bound (r : Represents a index s) : index < a.length + firstSplit := by
+  cases r with
+  | live | moved | unknown =>
+    simp only [FieldMoves.live, FieldMoves.moved, FieldMoves.unknown, firstSplit]
+    omega
+  | split get _ _ _ _ =>
+    exact Nat.add_lt_add_right (List.getElem?_eq_some_iff.mp get).choose _
+
+theorem empty_valid : Valid [] := by simp [Valid]
+
+def matchesPart (key child tail : Nat) (p : Part) : Bool :=
+  p.name == key && p.child == child && p.tail == tail
+
+def prependPart (a : Arena) (key child tail : Nat) : Arena × Nat :=
+  let i := a.findIdx (matchesPart key child tail)
+  if i < a.length then (a, i + firstSplit)
+  else (a ++ [⟨key, child, tail, cachedOwed a child || cachedOwed a tail⟩], a.length + firstSplit)
+
+structure Outcome (a : Arena) (out : Arena × Nat) (expected : State) : Prop where
+  valid : Valid out.1
+  extendsArena : Extends a out.1
+  represents : Represents out.1 out.2 expected
+
+theorem prepend_correct (key : Nat) {child tail : Nat} (valid : Valid a)
+    (c : Represents a child s) (t' : Represents a tail t) :
+    Outcome a (prependPart a key child tail) (.split key s t) := by
+  unfold prependPart
+  dsimp only
+  split
+  next hit =>
+    have same := List.findIdx_getElem (w := hit)
+    simp only [matchesPart, Bool.and_eq_true, beq_iff_eq] at same
+    obtain ⟨⟨nameEq, childEq⟩, tailEq⟩ := same
+    obtain ⟨x, y, childRep, tailRep, smaller, debt⟩ := valid _ _ (List.getElem?_eq_getElem hit)
+    have rep := Represents.split (List.getElem?_eq_getElem hit) childRep tailRep smaller debt
+    rw [childEq] at childRep
+    rw [tailEq] at tailRep
+    rw [nameEq, childRep.unique c, tailRep.unique t'] at rep
+    exact ⟨valid, .refl _, rep⟩
+  next miss =>
+    let p : Part := ⟨key, child, tail, cachedOwed a child || cachedOwed a tail⟩
+    have append : Extends a (a ++ [p]) := by
+      intro i q found
+      rw [List.getElem?_append_left (List.getElem?_eq_some_iff.mp found).choose]
+      exact found
+    have debt : p.debt = (owed s || owed t) := by simp [p, c.cached, t'.cached]
+    have last : (a ++ [p])[a.length]? = some p := by simp
+    refine ⟨?_, append, .split last (c.extend append) (t'.extend append) t'.bound debt⟩
+    intro i q found
+    change (a ++ [p])[i]? = some q at found
+    by_cases old : i < a.length
+    · rw [List.getElem?_append_left old] at found
+      obtain ⟨x, y, xc, yt, smaller, cached⟩ := valid i q found
+      exact ⟨x, y, xc.extend append, yt.extend append, smaller, cached⟩
+    · have bound := (List.getElem?_eq_some_iff.mp found).choose
+      simp only [List.length_append, List.length_cons, List.length_nil] at bound
+      have eq : i = a.length := by omega
+      rw [eq, last] at found
+      cases found
+      subst i
+      exact ⟨s, t, c.extend append, t'.extend append, t'.bound, debt⟩
+
+/-- The termination guard follows from prepend_part allocating strictly
+after the tail. It cannot fail on represented lists. -/
+def scanIndex (a : Arena) (name index : Nat) : Nat :=
+  if index < firstSplit then live else
+  match a[index - firstSplit]? with
+  | none => moved
+  | some part =>
+    if part.name = name then part.child
+    else if _smaller : part.tail < index then scanIndex a name part.tail else moved
+termination_by index
+
+def fieldIndex (a : Arena) (name index : Nat) : Nat :=
+  if index < firstSplit then index else scanIndex a name index
+
+theorem scan_correct (r : Represents a index s) (name : Nat) :
+    Represents a (scanIndex a name index) (scan name s) := by
+  induction r with
+  | live | moved | unknown =>
+    rw [scanIndex, ite_eq_left (by decide)]
+    exact .live
+  | @split i p c t get child tail smaller cached ihc iht =>
+    rw [scanIndex, ite_eq_right (by omega), Nat.add_sub_cancel, get]
+    simp only [scan]
+    split
+    · exact child
+    · exact iht
+
+theorem field_correct (r : Represents a index s) (name : Nat) :
+    Represents a (fieldIndex a name index) (fieldState name s) := by
+  have scanned := scan_correct r name
+  cases r with
+  | live => exact .live
+  | moved => exact .moved
+  | unknown => exact .unknown
+  | split =>
+    rw [fieldIndex, ite_eq_right (by omega)]
+    exact scanned
+
+/-- Numerical version of the backwards field loop. Each iteration reads
+the current parts table after all later fields have been processed. -/
+def rebuildIndex (selected index : Nat) (step : Field → Arena → Nat → Arena × Nat)
+    (a : Arena) : List Field → Arena × Nat
+  | [] => (a, moved)
+  | f :: fs =>
+    let out := rebuildIndex selected index step a fs
+    if !tracked f then out else
+    if out.2 = unknown then out else
+    let child := fieldIndex out.1 f.name index
+    if f.name = selected then
+      let next := step f out.1 child
+      if next.2 = unknown then next else prependPart next.1 f.name next.2 out.2
+    else prependPart out.1 f.name child out.2
+
+def moveIndex (world : Ty → List Field) (ty : Ty) (a : Arena) (index : Nat) :
+    List Nat → Arena × Nat
+  | [] => (a, moved)
+  | name :: path =>
+    let fields := world ty
+    let out := rebuildIndex name index
+      (fun f arena n => moveIndex world f.modal.ty arena n path) a fields
+    if fields.any (fun f => tracked f && f.name == name) then out
+    else (out.1, unknown)
+
+theorem Represents.unknown_iff (r : Represents a index s) :
+    index = FieldMoves.unknown ↔ s = .unknown := by
+  cases r with
+  | live | moved | unknown => decide
+  | @split i =>
+    have diff : i + firstSplit ≠ FieldMoves.unknown := by
+      unfold firstSplit FieldMoves.unknown
+      omega
+    simp [diff]
+
+theorem Outcome.weaken {out : Arena × Nat} (o : Outcome b out s) (ab : Extends a b) :
+    Outcome a out s :=
+  ⟨o.valid, ab.trans o.extendsArena, o.represents⟩
+
+theorem rebuild_correct {step : Field → Arena → Nat → Arena × Nat}
+    (valid : Valid a) (r : Represents a index old)
+    (recursive : ∀ (f : Field) {b : Arena} {n : Nat}, Valid b →
+      Represents b n (fieldState f.name old) → Outcome b (step f b n) (descend f)) :
+    Outcome a (rebuildIndex selected index step a fields)
+      (rebuild selected old descend fields) := by
+  induction fields with
+  | nil => exact ⟨valid, .refl _, .moved⟩
+  | cons f fs ih =>
+    simp only [rebuildIndex, rebuild]
+    by_cases keep : tracked f = true
+    · simp only [keep, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      have child := field_correct (r.extend ih.extendsArena) f.name
+      simp only [ih.represents.unknown_iff]
+      split
+      next bad =>
+        simp only [bad, true_or, ↓reduceIte]
+        rwa [bad] at ih
+      next ok =>
+        simp only [ok, false_or, nextChild]
+        by_cases same : f.name = selected
+        · subst selected
+          have nested := recursive f ih.valid child
+          simp only [↓reduceIte, true_and, nested.represents.unknown_iff]
+          split
+          next bad =>
+            have weakened := nested.weaken ih.extendsArena
+            rwa [bad] at weakened
+          next good =>
+            exact (prepend_correct _ nested.valid nested.represents
+              (ih.represents.extend nested.extendsArena)).weaken
+                (ih.extendsArena.trans nested.extendsArena)
+        · simp only [same, ↓reduceIte, false_and]
+          exact (prepend_correct _ ih.valid child ih.represents).weaken ih.extendsArena
+    · simpa [keep] using ih
+
+theorem move_correct (world : Ty → List Field) (path : List Nat) {ty : Ty}
+    (valid : Valid a) (r : Represents a index old) :
+    Outcome a (moveIndex world ty a index path) (moveField world ty old path) := by
+  induction path generalizing a index old ty with
+  | nil => exact ⟨valid, .refl _, .moved⟩
+  | cons name path ih =>
+    have proof := rebuild_correct (selected := name) (fields := world ty)
+      (descend := fun f => moveField world f.modal.ty (fieldState f.name old) path)
+      (step := fun f b n => moveIndex world f.modal.ty b n path)
+      valid r (fun f {_ _} v r' => ih v r')
+    simp only [moveIndex, moveField]
+    split
+    · exact proof
+    · exact ⟨proof.valid, proof.extendsArena, .unknown⟩
+
+/-- The required-binding arm of join_into. None in a snapshot means a
+dead edge. None as the result indicates the E0309 mismatch. -/
+def merge (left right : Option Nat) : Option (Option Nat) :=
+  match left, right with
+  | none, r => some r
+  | l, none => some l
+  | some l, some r =>
+    if l = r then some (some l)
+    else if l = unknown ∨ r = unknown then some (some unknown)
+    else none
+
+theorem merge_known {l r : Nat} (left : l ≠ unknown) (right : r ≠ unknown) :
+    merge (some l) (some r) = if l = r then some (some l) else none := by
+  simp [merge, left, right]
+
+theorem mismatch_rejected {l r : Nat} (left : Represents a l s) (right : Represents a r t)
+    (ls : s ≠ .unknown) (rs : t ≠ .unknown) (different : s ≠ t) :
+    merge (some l) (some r) = none := by
+  rw [merge_known (mt left.unknown_iff.mp ls) (mt right.unknown_iff.mp rs)]
+  split
+  next same => subst r; exact (different (left.unique right)).elim
+  · rfl
+
+def pathIndex (a : Arena) (index : Nat) : List Nat → Nat
+  | [] => index
+  | key :: more => pathIndex a (fieldIndex a key index) more
+
+/-- Successful projected takes in walk_record_field, including its
+precheck against repeating a move. -/
+def project (world : Ty → List Field) (ty : Ty) (a : Arena) (index : Nat)
+    (key : Nat) (more : List Nat) : Option (Arena × Nat) :=
+  if pathIndex a index (key :: more) ≠ live then none else
+  let out := moveIndex world ty a index (key :: more)
+  if out.2 = unknown then none else some out
+
+structure Obligation (a : Arena) (index : Nat) (key : List Nat) : Prop where
+  preserved : ∃ state, Represents a index state ∧ owedAt key state
+
+theorem Obligation.extend {key : List Nat} (o : Obligation a index key) (ab : Extends a b) :
+    Obligation b index key := by
+  obtain ⟨s, rep, preserved⟩ := o.preserved
+  exact ⟨s, rep.extend ab, preserved⟩
+
+theorem Obligation.debt {key : List Nat} (o : Obligation a index key) :
+    cachedOwed a index = true ∧ index ≠ unknown := by
+  obtain ⟨s, rep, preserved⟩ := o.preserved
+  have debt := owed_of_owedAt preserved
+  exact ⟨rep.cached.trans debt, fun eq => by rw [rep.unknown_iff.mp eq] at debt; contradiction⟩
+
+theorem project_correct {world : Ty → List Field} {ty : Ty} {more : List Nat}
+    {out : Arena × Nat} {key : List Nat} (route : LinearPath world ty key)
+    (different : separate key (selected :: more))
+    (valid : Valid a) (prior : Obligation a index key)
+    (accepted : project world ty a index selected more = some out) :
+    Valid out.1 ∧ Extends a out.1 ∧ Obligation out.1 out.2 key := by
+  obtain ⟨state, rep, preserved⟩ := prior.preserved
+  have correct := move_correct world (selected :: more) (ty := ty) valid rep
+  unfold project at accepted
+  split at accepted
+  · contradiction
+  next available =>
+    dsimp only at accepted
+    split at accepted
+    · contradiction
+    next known =>
+      cases accepted
+      have ok := mt correct.represents.unknown_iff.mpr known
+      exact ⟨correct.valid, correct.extendsArena,
+        ⟨_, correct.represents, move_preserves_path route different preserved ok⟩⟩
+
+def Retains (a : Arena) (key : List Nat) (snap : Option Nat) : Prop :=
+  ∀ i, snap = some i → Obligation a i key
+
+theorem merge_retains {key : List Nat} {l r joined : Option Nat}
+    (left : Retains a key l) (right : Retains a key r) (ok : merge l r = some joined) :
+    Retains a key joined := by
+  cases l with
+  | none => cases ok; exact right
+  | some i =>
+    cases r with
+    | none => cases ok; exact left
+    | some j =>
+      rw [merge_known (left _ rfl).debt.2 (right _ rfl).debt.2] at ok
+      split at ok
+      · cases ok; exact left
+      · contradiction
+
+/-- The projection events for one binding between its initialization and
+the next whole-value operation. A stopped edge has no successor at this
+join. Checks on returns and other exits are separate. -/
+inductive Flow where
+  | stay
+  | stop
+  | take (key : Nat) (more : List Nat)
+  | seq (first second : Flow)
+  | branch (first second : Flow)
+
+def avoids (key : List Nat) : Flow → Prop
+  | .stay | .stop => True
+  | .take name more => separate key (name :: more)
+  | .seq x y | .branch x y => avoids key x ∧ avoids key y
+
+/-- The second arm restores the incoming index. It keeps every interned
+part from the first arm so the snapshots share a table at merge. -/
+def run (world : Ty → List Field) (ty : Ty) :
+    Flow → Arena → Nat → Option (Arena × Option Nat)
+  | .stay, a, i => some (a, some i)
+  | .stop, a, _ => some (a, none)
+  | .take name more, a, i =>
+    (project world ty a i name more).map (fun out => (out.1, some out.2))
+  | .seq x y, a, i =>
+    match run world ty x a i with
+    | some (b, some j) => run world ty y b j
+    | other => other
+  | .branch x y, a, i => do
+    let (b, l) ← run world ty x a i
+    let (c, r) ← run world ty y b i
+    let joined ← merge l r
+    pure (c, joined)
+
+theorem run_retains {world : Ty → List Field} {ty : Ty} {flow : Flow}
+    {out : Arena × Option Nat} {path : List Nat} (route : LinearPath world ty path)
+    (apart : avoids path flow) (valid : Valid a) (prior : Obligation a index path)
+    (accepted : run world ty flow a index = some out) :
+    Valid out.1 ∧ Extends a out.1 ∧ Retains out.1 path out.2 := by
+  induction flow generalizing a index out with
+  | stay =>
+    cases accepted
+    exact ⟨valid, .refl _, by intro i eq; cases eq; exact prior⟩
+  | stop =>
+    cases accepted
+    exact ⟨valid, .refl _, by simp [Retains]⟩
+  | take key more =>
+    rw [run, Option.map_eq_some_iff] at accepted
+    obtain ⟨pair, taken, rfl⟩ := accepted
+    obtain ⟨v, e, o⟩ := project_correct route apart valid prior taken
+    exact ⟨v, e, by intro i eq; cases eq; exact o⟩
+  | seq x y ix iy =>
+    rw [run] at accepted
+    cases first : run world ty x a index with
+    | none => rw [first] at accepted; contradiction
+    | some pair =>
+      rw [first] at accepted
+      obtain ⟨b, snap⟩ := pair
+      obtain ⟨v, ab, keep⟩ := ix apart.1 valid prior first
+      cases snap with
+      | none => cases accepted; exact ⟨v, ab, keep⟩
+      | some j =>
+        obtain ⟨v', bc, result⟩ := iy apart.2 v (keep j rfl) accepted
+        exact ⟨v', ab.trans bc, result⟩
+  | branch x y ix iy =>
+    simp only [run, bind, Option.bind_eq_some_iff] at accepted
+    obtain ⟨⟨b, left⟩, first, ⟨c, right⟩, second, snap, joined, accepted⟩ := accepted
+    cases accepted
+    obtain ⟨v, ab, keep⟩ := ix apart.1 valid prior first
+    obtain ⟨v', bc, keep'⟩ := iy apart.2 v (prior.extend ab) second
+    exact ⟨v', ab.trans bc, merge_retains (fun i h => (keep i h).extend bc) keep' joined⟩
+
+def checkLive (declared : ModeVec) (fields : List Field) (arena : Arena) (index : Nat) : Bool :=
+  (aggregateMode declared [fields.map Field.modal]).usage != .linear || !cachedOwed arena index
+
+/-- Every continuing accepted projection trace that leaves a linear
+sibling untouched fails the owned binding's scope-exit check. Arbitrary
+nested paths, branch orders and previously interned parts are allowed. -/
+theorem projected_floor_cannot_exit {world : Ty → List Field} {ty : Ty} {flow : Flow}
+    {last name : Nat} {rest : List Nat} (declared : ModeVec)
+    (route : LinearPath world ty (name :: rest)) (apart : avoids (name :: rest) flow)
+    (valid : Valid a) (accepted : run world ty flow a live = some (b, some last)) :
+    checkLive declared (world ty) b last = false := by
+  have start : Obligation a live (name :: rest) := ⟨.live, .live, owedAt_live _⟩
+  have result := (run_retains route apart valid start accepted).2.2 last rfl
+  cases route with
+  | step member floor _ _ =>
+    have linear := required_of_tracked declared _ member ((tracked_iff_floor _).mpr floor)
+    simp [checkLive, linear, result.debt.1]
+
+private theorem rebuild_leaf_defined (key : Nat) (source : State) (fs : List Field) :
+    rebuild key source (fun _ => .moved) fs ≠ .unknown := by
+  induction fs with
+  | nil => simp [rebuild]
+  | cons f fs ih =>
+    by_cases chosen : f.name = key <;> simp [rebuild, nextChild, chosen, ih]
+    all_goals split <;> simp_all
+
+theorem Represents.moved_iff (r : Represents a index s) :
+    index = FieldMoves.moved ↔ s = .moved := by
+  cases r with
+  | live | moved | unknown => decide
+  | @split i =>
+    have diff : i + firstSplit ≠ FieldMoves.moved := by
+      unfold firstSplit FieldMoves.moved
+      omega
+    simp [diff]
+
+/-- A first projection of a linear resource succeeds in every valid
+arena. Looking it up again finds the moved marker, including when the
+other fields still contain live resources. -/
+theorem take_once {world : Ty → List Field} {ty : Ty} {f : Field}
+    (valid : Valid a) (member : f ∈ world ty) (linear : f.modal.ty.kind = .linear)
+    (unique : ∀ g ∈ world ty, g.name = f.name → g = f) :
+    ∃ b j, project world ty a live f.name [] = some (b, j) ∧
+      fieldIndex b f.name j = moved ∧ project world ty b j f.name [] = none := by
+  have trackedField : tracked f = true := by simp [tracked, linear]
+  have found : (world ty).any (fun g => tracked g && g.name == f.name) = true :=
+    List.any_eq_true.mpr ⟨f, member, by simp [trackedField]⟩
+  have known : moveField world ty .live [f.name] ≠ .unknown := by
+    simp only [moveField, found, ↓reduceIte]
+    exact rebuild_leaf_defined _ _ _
+  have computed := move_correct world [f.name] (ty := ty) valid (.live : Represents a live .live)
+  have ok := mt computed.represents.unknown_iff.mp known
+  have marker := (field_correct computed.represents f.name).moved_iff.mpr
+    (move_selected member trackedField unique known).1
+  refine ⟨_, _, ?_, marker, ?_⟩
+  · simp only [project, pathIndex, ok, ↓reduceIte]
+    rfl
+  · simp only [project, pathIndex, marker]
+    rw [ite_eq_left (by decide : moved ≠ live)]
+
+/-- Boundary case of the field loop. A successful move of any resource
+cannot silently drop a scalar sibling whose only obligation is the explicit
+floor. Its branch snapshot is usable for a join but cannot leave scope. -/
+theorem mixed_record_rejected {world : Ty → List Field} {ty : Ty} {f : Field}
+    (valid : Valid a) (declared : ModeVec) (member : f ∈ world ty)
+    (linear : f.modal.ty.kind = .linear) (other : sibling ∈ world ty)
+    (scalar : sibling.modal.ty.kind = .copy)
+    (explicitFloor : modality sibling = UsageMode.linear.rank + 1)
+    (unique : ∀ g ∈ world ty, ∀ h ∈ world ty, g.name = h.name → g = h) :
+    ∃ b j, project world ty a live f.name [] = some (b, j) ∧
+      checkLive declared (world ty) b j = false := by
+  obtain ⟨b, j, ok, _⟩ := take_once valid member linear (fun g m => unique g m f member)
+  refine ⟨b, j, ok, ?_⟩
+  have apart : sibling.name ≠ f.name := by
+    intro same
+    rw [unique sibling other f member same, linear] at scalar
+    contradiction
+  have floor := (tracked_iff_floor sibling).mp (by simp [tracked, explicitFloor])
+  have route : LinearPath world ty [sibling.name] :=
+    .step other floor (fun g m => unique g m sibling other) (.endAt _)
+  apply projected_floor_cannot_exit (flow := .take f.name []) declared route
+    (Or.inl apart) valid
+  simp [run, ok]
+
+end Vesper.MetatheoryUnified.FieldMoves
+
+#print axioms Vesper.MetatheoryUnified.FieldMoves.tracked_iff_floor
+#print axioms Vesper.MetatheoryUnified.FieldMoves.required_of_tracked
+#print axioms Vesper.MetatheoryUnified.FieldMoves.rebuild_owed
+#print axioms Vesper.MetatheoryUnified.FieldMoves.move_preserves_sibling
+#print axioms Vesper.MetatheoryUnified.FieldMoves.move_selected
+#print axioms Vesper.MetatheoryUnified.FieldMoves.move_preserves_path
+#print axioms Vesper.MetatheoryUnified.FieldMoves.prepend_correct
+#print axioms Vesper.MetatheoryUnified.FieldMoves.field_correct
+#print axioms Vesper.MetatheoryUnified.FieldMoves.move_correct
+#print axioms Vesper.MetatheoryUnified.FieldMoves.mismatch_rejected
+#print axioms Vesper.MetatheoryUnified.FieldMoves.merge_retains
+#print axioms Vesper.MetatheoryUnified.FieldMoves.run_retains
+#print axioms Vesper.MetatheoryUnified.FieldMoves.projected_floor_cannot_exit
+#print axioms Vesper.MetatheoryUnified.FieldMoves.take_once
+#print axioms Vesper.MetatheoryUnified.FieldMoves.mixed_record_rejected

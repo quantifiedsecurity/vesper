@@ -332,21 +332,137 @@ fn check_adt(inout builder: B, in types: Types, in world: World, adt: Adt, rec: 
 const NEED_VALUE: u32 = 1;
 const NEED_EQUALITY: u32 = 2;
 
-fn need_instance(in types: Types, in world: World, inout needs: ChunkSeq[u32], ty: u32, flag: u32) {
-    let node = types.node(ty);
-    if node.kind == TyKind::Tuple
-        || (node.kind == TyKind::Named && node.n != 0 && flag == NEED_EQUALITY)
-    {
-        for i in 0..w(node.n) {
-            need_instance(in types, in world, inout needs, types.arg(ty, i), flag);
+// A default value for an array-backed table does not need a default
+// element. A stored field does. Propagate these requirements by formal
+// position, so unrelated binders with the same name stay independent.
+fn needs_argument(in world: World, in required: ChunkSeq[bool], name: u32, i: u64) -> bool {
+    if name == world.k.chunk_seq || name == world.k.slice || name == world.k.tiled_seq {
+        return false;
+    }
+    if name == world.k.box_ && world.box_active {
+        return true;
+    }
+    let index = world.lookup(name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    i < w(adt.gn) && required.try_get(add(w(adt.ga), i)).unwrap_or(false)
+}
+
+fn formal_position(in world: World, owner: Adt, name: u32) -> Option[u64] {
+    for i in 0..w(owner.gn) {
+        let pos = add(w(owner.ga), i);
+        let param = world.generic(pos);
+        if !param.row && param.name == name {
+            return Some(pos);
         }
-        return;
+    }
+    None
+}
+
+fn mark_formals(
+    in types: Types,
+    in world: World,
+    inout required: ChunkSeq[bool],
+    owner: Adt,
+    ty: u32
+) -> bool {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named && node.n == 0 {
+        let pos = match formal_position(in world, owner, node.name) {
+            Some(id) => id,
+            None => return false,
+        };
+        return !required.try_get(pos).unwrap_or(false) && required.try_set(pos, true);
+    }
+    if node.kind == TyKind::Fn {
+        return mark_formals(in types, in world, inout required, owner, node.r);
+    }
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        if node.kind == TyKind::Tuple
+            || (node.kind == TyKind::Named && needs_argument(in world, in required, node.name, i))
+        {
+            let arg = types.arg(ty, i);
+            changed = mark_formals(in types, in world, inout required, owner, arg) || changed;
+        }
+    }
+    changed
+}
+
+// Each successful pass adds a previously unmarked position. Iterating
+// to a fixed point handles nested wrappers and recursive declarations.
+fn value_formals(in builder: B, in types: Types, in world: World) -> ChunkSeq[bool] {
+    let mut required = ChunkSeq::new[bool]();
+    required.resize(world.generics.len(), false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..world.adts.len() {
+            let adt = world.adt(wrapping_u32(i));
+            // Lean chooses none without constructing an Option payload.
+            if adt.gn == 0 || spells(in builder, adt.name, in "Option") {
+                continue;
+            }
+            for j in 0..w(adt.vn) {
+                let variant = world.variant(add(w(adt.va), j));
+                for k in 0..w(variant.fc) {
+                    let field = world.field(add(w(variant.fa), k));
+                    changed = mark_formals(in types, in world, inout required, adt, field.ty)
+                        || changed;
+                }
+            }
+        }
+    }
+    required
+}
+
+fn need_instance(
+    in types: Types,
+    in world: World,
+    in required: ChunkSeq[bool],
+    inout needs: ChunkSeq[u32],
+    owner: u32,
+    ty: u32,
+    flag: u32
+) {
+    let node = types.node(ty);
+    // Formal parameters can shadow top-level type names. Their concrete
+    // requirements are handled at the use of the enclosing declaration.
+    if node.kind == TyKind::Named && node.n == 0 && owner != NONE32 {
+        match formal_position(in world, world.adt(owner), node.name) {
+            Some(_) => return,
+            None => {},
+        }
+    }
+    // Visit actuals at every use. The declaration's fields are shared,
+    // but the same wrapper can occur with different concrete arguments.
+    if node.kind == TyKind::Tuple || node.kind == TyKind::Named {
+        for i in 0..w(node.n) {
+            if node.kind == TyKind::Tuple
+                || flag == NEED_EQUALITY
+                || needs_argument(in world, in required, node.name, i)
+            {
+                need_instance(
+                    in types,
+                    in world,
+                    in required,
+                    inout needs,
+                    owner,
+                    types.arg(ty, i),
+                    flag
+                );
+            }
+        }
+    } else if node.kind == TyKind::Fn && flag == NEED_VALUE {
+        need_instance(in types, in world, in required, inout needs, owner, node.r, flag);
     }
     if node.kind != TyKind::Named {
         return;
     }
     let index = world.lookup(node.name);
-    if index == NONE32 || node.n != 0 {
+    if index == NONE32 || (node.n != 0 && flag == NEED_EQUALITY) {
         return;
     }
     let old = u32_at(in needs, w(node.name));
@@ -359,7 +475,7 @@ fn need_instance(in types: Types, in world: World, inout needs: ChunkSeq[u32], t
         let variant = world.variant(add(w(adt.va), i));
         for j in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), j));
-            need_instance(in types, in world, inout needs, field.ty, flag);
+            need_instance(in types, in world, in required, inout needs, index, field.ty, flag);
         }
     }
 }
@@ -371,6 +487,7 @@ pub fn instance_needs(
     in program: Program,
     in fns: Fns
 ) -> ChunkSeq[u32] {
+    let required = value_formals(in builder, in types, in world);
     let mut needs = ChunkSeq::new[u32]();
     for i in 0..program.fn_count() {
         let func = fun(in program, in fns, i);
@@ -385,17 +502,41 @@ pub fn instance_needs(
                     let op = n32(program.op(inst.a));
                     if spells(in builder, op, in "==") || spells(in builder, op, in "!=") {
                         let operand = func.value_ty(program.op(add(inst.a, 1)));
-                        need_instance(in types, in world, inout needs, operand, NEED_EQUALITY);
+                        need_instance(
+                            in types,
+                            in world,
+                            in required,
+                            inout needs,
+                            NONE32,
+                            operand,
+                            NEED_EQUALITY
+                        );
                     }
                 }
             }
         }
         if sequence {
-            need_instance(in types, in world, inout needs, func.result, NEED_VALUE);
+            need_instance(
+                in types,
+                in world,
+                in required,
+                inout needs,
+                NONE32,
+                func.result,
+                NEED_VALUE
+            );
             for p in 0..func.params.len() {
                 let param = func.param(p);
                 if param.pass == TyPass::Inout {
-                    need_instance(in types, in world, inout needs, param.ty, NEED_VALUE);
+                    need_instance(
+                        in types,
+                        in world,
+                        in required,
+                        inout needs,
+                        NONE32,
+                        param.ty,
+                        NEED_VALUE
+                    );
                 }
             }
         }

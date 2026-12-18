@@ -58,9 +58,11 @@ use self::contract::{Contracts, contracts, contracts_from_lowering, read_contrac
 use self::module::{defs_new, K_NONCOMPUTABLE, emit_ordered, order, references_symbol, take_module};
 use self::markers::{MacroMarkers, empty_markers, emit_markers};
 use self::input::{Effects};
-use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::types::{Types};
 use @vesper/check-data::world::{World};
-use self::gen::{G, Y, collect_slot_aliases, termination, function, gen_new};
+use self::gen::{
+    G, Y, collect_slot_aliases, termination, function, gen_new, scalar_constant, SCALAR_REFUSAL
+};
 use self::prelude::{
     arithmetic_semantics, arithmetic_simp_bundle, cps_monad, divergence, fail_models, handler_cps,
     in_i64, lift_action, model_simp_bundle
@@ -516,7 +518,16 @@ pub fn extract_text_bytes_from_lowering(in input: Slice[u8]) -> (bool, ChunkSeq[
 // Forge supplies digests from the checked artifact. Add declarations
 // before printing, while the owner of each CFG block is still known.
 pub fn extract_marked_text(in input: Slice[u8], in markers: MacroMarkers) -> (bool, ChunkSeq[u8]) {
-    let r#out = marked_module(in input, false, in markers);
+    checked_text(marked_module(in input, false, in markers))
+}
+
+// Emit the same full report that verify --extract checks, retaining
+// extraction failures as failures when used by the emit command.
+pub fn extract_checked_report(in input: Slice[u8]) -> (bool, ChunkSeq[u8]) {
+    checked_text(extract_report_bytes_from_lowering(in input))
+}
+
+fn checked_text(sink r#out: ChunkSeq[u8]) -> (bool, ChunkSeq[u8]) {
     let prefix = ERROR_PREFIX.as_bytes();
     let plen = prefix.len();
     if r#out.len() >= plen {
@@ -681,11 +692,7 @@ fn module_bytes_core(
     // the executable definitions
     for i in 0..fn_count {
         let func = ctx.ast.function(i);
-        let scalar_const = lean_builder.names.is_constant(func.name)
-            && types.kind(func.result) == TyKind::Named
-            && types.node(func.result).n == 0
-            && ctx.env.world.lookup(types.name(func.result)) == NONE32;
-        if scalar_const {
+        if scalar_constant(in lean_builder, in types, in ctx, func) {
             continue;
         }
         let program_entry = u32_at(in ctx.env.fn_by_name, widen_u64(func.name));
@@ -778,10 +785,12 @@ fn module_bytes_core(
             lean_builder.quiet = 0;
             gen.reset();
             let def_term = function(inout lean_builder, inout types, in ctx, inout gen, i);
-            // The structured translator cannot reconstruct a loop. Use the
-            // same checked CFG as the executable, binding fuel at every
-            // block and using total companions throughout the family.
-            if lean_builder.failed && lean_builder.err.as_slice().eq(in LOOP_REFUSAL.as_bytes()) {
+            // Loops and calls to inlined constants require the same checked
+            // CFG as the executable, with fuel at every block.
+            let scalar = lean_builder.err.as_slice().eq(in SCALAR_REFUSAL.as_bytes());
+            if lean_builder.failed
+                && (scalar || lean_builder.err.as_slice().eq(in LOOP_REFUSAL.as_bytes()))
+            {
                 let entry = u32_at(in ctx.env.fn_by_name, widen_u64(ctx.ast.function(i).name));
                 if entry != 0 {
                     lean_builder.words.clear();
@@ -810,7 +819,11 @@ fn module_bytes_core(
                         continue;
                     }
                     if !lean_builder.failed {
-                        lean_builder.fail(in LOOP_REFUSAL);
+                        if scalar {
+                            lean_builder.fail(in SCALAR_REFUSAL);
+                        } else {
+                            lean_builder.fail(in LOOP_REFUSAL);
+                        }
                     }
                 }
             }

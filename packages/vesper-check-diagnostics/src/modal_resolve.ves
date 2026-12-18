@@ -1,11 +1,14 @@
-use @vesper/ast::{Ast, EX_FIELD, expr_at, list_at, list_len, none, ExprNode, FnNode, type_name};
+use @vesper/ast::{
+    Ast, EX_FIELD, EX_NAME, expr_at, list_at, list_len, none, ExprNode, FnNode, type_name
+};
 use @vesper/check-data::types::{TyPass};
 use self::gate_diagnostic::{GateReason};
 use @vesper/check-data::util::{n32};
 use self::unknown_types::{fn_node};
 use self::modal_projection::{place};
+use self::modal_patterns::{field_type};
 use self::modal_flow::{visit};
-use self::modes_4axis::{bound};
+use self::modes_4axis::{bound, symbol};
 use self::modal_state::{Value, Flow, fail, plain, find_local};
 use self::modal_types::{abstract_bits, conflict};
 use self::modal_graph::{facts};
@@ -38,6 +41,40 @@ fn method(in a: Ast, owner: u32, name: u32) -> u32 {
     none()
 }
 
+const SELF_NAME: Str = "self";
+
+// The type named by the `impl` that declares function `id`: an untyped
+// `self` receiver is an instance of it.
+fn impl_owner(in a: Ast, id: u32) -> u32 {
+    for i in 0..a.impls.len() {
+        if let Option::Some(item) = a.impls.at(i) {
+            for j in 0..list_len(in a, item.methods) {
+                if list_at(in a, item.methods, j) == id {
+                    return type_name(in a, item.ty);
+                }
+            }
+        }
+    }
+    none()
+}
+
+// The type of a receiver rooted at an untyped `self`, following its fields.
+fn self_owner(in a: Ast, owner: u32, x: ExprNode) -> u32 {
+    if x.kind == EX_NAME && x.a == symbol(in a, SELF_NAME) {
+        return impl_owner(in a, owner);
+    }
+    if x.kind == EX_FIELD {
+        let base = self_owner(in a, owner, expr_at(in a, x.a));
+        if base != none() {
+            let ty = field_type(in a, base, x.b);
+            if ty != none() {
+                return type_name(in a, ty);
+            }
+        }
+    }
+    none()
+}
+
 pub fn resolve(
     in a: Ast,
     in g: ChunkSeq[u64],
@@ -53,7 +90,12 @@ pub fn resolve(
     if target.kind == EX_FIELD {
         let x = expr_at(in a, target.a);
         if let Option::Some(value) = place(in a, in g, in s, x) {
-            id = method(in a, value.name, target.b);
+            let owner = if value.name == none() {
+                self_owner(in a, s.owner, x)
+            } else {
+                value.name
+            };
+            id = method(in a, owner, target.b);
             if id != none() {
                 receiver = 1;
             }

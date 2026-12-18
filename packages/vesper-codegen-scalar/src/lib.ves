@@ -687,6 +687,24 @@ fn ops_new(inout names: Names, inout tables: Tables) -> Ops {
 
 pub const TABLE_PREFIX: Str = "$table$";
 
+// The planner writes the three coordinates before the request triple.
+fn append_record(
+    inout plan: ChunkSeq[u64],
+    func_index: u64,
+    block_index: u64,
+    inst_index: u64,
+    code: u64,
+    a: u64,
+    b: u64
+) {
+    plan.push(func_index);
+    plan.push(block_index);
+    plan.push(inst_index);
+    plan.push(code);
+    plan.push(a);
+    plan.push(b);
+}
+
 impl Ops {
     fn is_comparison(self, op: u32) -> bool {
         op == self.eq
@@ -695,6 +713,80 @@ impl Ops {
             || op == self.le
             || op == self.gt
             || op == self.ge
+    }
+
+    // The condition code of comparison `op` (`Codegen::binary`).
+    fn plan_cc(in self, op: u32, unsigned: bool) -> u64 {
+        if op == self.eq {
+            return CC_EQ;
+        }
+        if op == self.ne {
+            return CC_NE;
+        }
+        let base = if op == self.lt {
+            CC_SLT
+        } else if op == self.le {
+            CC_SLE
+        } else if op == self.gt {
+            CC_SGT
+        } else {
+            CC_SGE
+        };
+        if unsigned {
+            add(base, CC_UNSIGNED)
+        } else {
+            base
+        }
+    }
+
+    // The request and immediate after the operand, overflow and partiality checks.
+    fn word_request(in self, op: u32, unsigned: bool) -> Option[(u64, u64)] {
+        if self.is_comparison(op) {
+            return Option::Some((PLAN_ICMP, self.plan_cc(op, unsigned)));
+        }
+        let bin_op = if op == self.plus || op == self.wrapping_add {
+            BIN_IADD
+        } else if op == self.minus || op == self.wrapping_sub {
+            BIN_ISUB
+        } else if op == self.star || op == self.wrapping_mul {
+            BIN_IMUL
+        } else if op == self.slash && unsigned {
+            BIN_UDIV
+        } else if op == self.percent && unsigned {
+            BIN_UREM
+        } else if op == self.percent {
+            BIN_SREM
+        } else {
+            return Option::None;
+        };
+        Option::Some((PLAN_BINOP, bin_op))
+    }
+
+    fn plan_word(
+        in self,
+        inout plan: ChunkSeq[u64],
+        func_index: u64,
+        block_index: u64,
+        inst_index: u64,
+        op: u32,
+        unsigned: bool,
+        coerce_words: u64
+    ) {
+        match self.word_request(op, unsigned) {
+            Option::Some(request) => {
+                let (code, arg) = request;
+                append_record(
+                    inout plan,
+                    func_index,
+                    block_index,
+                    inst_index,
+                    code,
+                    arg,
+                    coerce_words
+                );
+            },
+            Option::None => {},
+        }
     }
 }
 
@@ -1448,12 +1540,7 @@ impl Gen {
         a: u64,
         b: u64
     ) {
-        self.plan.push(func_index);
-        self.plan.push(block_index);
-        self.plan.push(inst_index);
-        self.plan.push(code);
-        self.plan.push(a);
-        self.plan.push(b);
+        append_record(inout self.plan, func_index, block_index, inst_index, code, a, b);
     }
 
     // The plan of `Op::Constant`: `expr_at`'s `Literal` arm and `coerce`.
@@ -1554,31 +1641,6 @@ impl Gen {
         }
     }
 
-    // The condition code of comparison `op` (`Codegen::binary`).
-    fn plan_cc(in self, op: u32, unsigned: bool) -> u64 {
-        let ops = self.ops;
-        if op == ops.eq {
-            return CC_EQ;
-        }
-        if op == ops.ne {
-            return CC_NE;
-        }
-        let base = if op == ops.lt {
-            CC_SLT
-        } else if op == ops.le {
-            CC_SLE
-        } else if op == ops.gt {
-            CC_SGT
-        } else {
-            CC_SGE
-        };
-        if unsigned {
-            add(base, CC_UNSIGNED)
-        } else {
-            base
-        }
-    }
-
     // The plan of `Op::Binary(op, a, b)`, in `expr_at`'s arm order.
     fn plan_binary(inout self, func_index: u64, block_index: u64, inst_index: u64, inst: InstRow) {
         let op = n32(self.program.op(inst.a));
@@ -1660,33 +1722,15 @@ impl Gen {
         {
             return;
         }
-        if ops.is_comparison(op) {
-            self.record(
-                func_index,
-                block_index,
-                inst_index,
-                PLAN_ICMP,
-                self.plan_cc(op, unsigned),
-                coerce_words
-            );
-            return;
-        }
-        let bin_op = if op == ops.plus || op == ops.wrapping_add {
-            BIN_IADD
-        } else if op == ops.minus || op == ops.wrapping_sub {
-            BIN_ISUB
-        } else if op == ops.star || op == ops.wrapping_mul {
-            BIN_IMUL
-        } else if op == ops.slash && unsigned {
-            BIN_UDIV
-        } else if op == ops.percent && unsigned {
-            BIN_UREM
-        } else if op == ops.percent {
-            BIN_SREM
-        } else {
-            return;
-        };
-        self.record(func_index, block_index, inst_index, PLAN_BINOP, bin_op, coerce_words);
+        ops.plan_word(
+            inout self.plan,
+            func_index,
+            block_index,
+            inst_index,
+            op,
+            unsigned,
+            coerce_words
+        );
     }
 
     // The plan of one function's instructions.

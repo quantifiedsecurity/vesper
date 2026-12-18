@@ -1,7 +1,11 @@
 //! Chapter 6 split frame ABI. Only the worker owns the free list and
 //! completion ring. The allocation made during admission never moves.
+// The production guards and updates are parsed by lean/FiberLease.lean.
+mod finish;
+mod policy;
+
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     collections::VecDeque,
     rc::Rc,
     task::Poll,
@@ -152,12 +156,17 @@ impl<T> EscrowPool<T> {
     pub fn poll_one(&mut self) -> Option<Poll<()>> {
         let mut entry = self.reap_ring.pop_front()?;
         let result = (entry.step)(&mut entry.cell);
+        self.finish_poll(entry, result);
+        Some(result)
+    }
+
+    fn finish_poll(&mut self, entry: ReapEntry<T>, result: Poll<()>) {
+        assert!(Rc::ptr_eq(&entry.cell.owner, &self.owner));
         if result.is_ready() {
             self.free.push(entry.cell);
         } else {
             self.reap_ring.push_back(entry);
         }
-        Some(result)
     }
 }
 
@@ -194,15 +203,21 @@ impl ReapToken {
     /// Each ticket needs its own terminal CQE. An old, repeated or
     /// out-of-range index cannot advance the current generation's barrier.
     pub fn complete_at(&self, index: usize, result: u64) -> bool {
-        if self.slot.generation.get() != self.generation || index >= self.operations {
+        let Some(terminal) = self.slot.terminal.get(index) else {
             return false;
-        }
-        let terminal = &self.slot.terminal[index];
-        if terminal.get().is_some() {
+        };
+        let Some(remaining) = policy::remaining_after(
+            self.slot.generation.get(),
+            self.generation,
+            index,
+            self.operations,
+            terminal.get().is_some(),
+            self.slot.remaining.get(),
+        ) else {
             return false;
-        }
+        };
         terminal.set(Some(result));
-        self.slot.remaining.set(self.slot.remaining.get() - 1);
+        self.slot.remaining.set(remaining);
         true
     }
 }
@@ -215,10 +230,38 @@ struct ReapStatus {
     step: ReapStep,
 }
 
+// Only an unsubmitted reservation may hand its payload to a preparation
+// callback. The callback consumes that capability before issuing the token.
+struct ReservedLease(Box<EscrowCell<ReapStatus>>);
+
+impl ReservedLease {
+    fn prepare(self, prepare: impl FnOnce(&mut [u8]) -> usize) -> (NativeLease, ReapToken) {
+        let mut cell = self.0;
+        let operations = prepare(cell.payload());
+        let slot = Rc::clone(&cell.state.slot);
+        assert!(
+            operations <= slot.terminal.len(),
+            "unadmitted escrow ticket count"
+        );
+        slot.remaining.set(operations);
+        for terminal in &slot.terminal[..operations.max(1)] {
+            terminal.set(None);
+        }
+        let token = ReapToken {
+            generation: slot.generation.get(),
+            slot,
+            operations,
+            _slab: Rc::clone(&cell.owner),
+        };
+        (NativeLease(cell), token)
+    }
+}
+
 /// Only the worker can transfer a live lease to its ring. Device-owned
 /// bytes are withheld from the generated reaper until the CQE arrives.
 pub struct PulseWorkerShard {
     pool: EscrowPool<ReapStatus>,
+    max_tickets: usize,
 }
 
 impl PulseWorkerShard {
@@ -253,7 +296,7 @@ impl PulseWorkerShard {
                 step: |_, _| unreachable!("free escrow cell"),
             })
         })?;
-        Some(Self { pool })
+        Some(Self { pool, max_tickets })
     }
 
     pub fn acquire(
@@ -276,36 +319,25 @@ impl PulseWorkerShard {
         step: ReapStep,
         prepare: impl FnOnce(&mut [u8]) -> usize,
     ) -> Option<(NativeLease, ReapToken)> {
+        Some(self.reserve(step)?.prepare(prepare))
+    }
+
+    fn reserve(&mut self, step: ReapStep) -> Option<ReservedLease> {
         let mut cell = self.pool.acquire()?;
-        let slot = Rc::clone(&cell.state.slot);
+        let slot = &cell.state.slot;
         let Some(generation) = slot.generation.get().checked_add(1) else {
             self.pool.claim(cell);
             return None;
         };
         slot.generation.set(generation);
         cell.state.step = step;
-        let operations = prepare(cell.payload());
-        assert!(
-            operations <= slot.terminal.len(),
-            "unadmitted escrow ticket count"
-        );
-        slot.remaining.set(operations);
-        for terminal in &slot.terminal[..operations.max(1)] {
-            terminal.set(None);
-        }
-        let token = ReapToken {
-            slot,
-            generation,
-            operations,
-            _slab: Rc::clone(&self.pool.owner),
-        };
-        Some((NativeLease(cell), token))
+        Some(ReservedLease(cell))
     }
 
     /// A normal claim consumes the matching completion evidence. On a
     /// premature claim the caller keeps the lease and can still detach it.
     pub fn claim(&mut self, lease: NativeLease) -> Result<(), NativeLease> {
-        if lease.0.state.slot.remaining.get() != 0 {
+        if !policy::can_claim(true, false, lease.0.state.slot.remaining.get()) {
             return Err(lease);
         }
         self.pool.claim(lease.0);
@@ -314,10 +346,11 @@ impl PulseWorkerShard {
 
     pub fn detach(&mut self, lease: NativeLease) {
         self.pool.detach(lease.0, |cell| {
-            if cell.state.slot.remaining.get() != 0 {
+            let slot = &cell.state.slot;
+            let Some(result) = policy::poll_argument(slot.remaining.get(), slot.terminal[0].get())
+            else {
                 return Poll::Pending;
-            }
-            let result = cell.state.slot.terminal[0].get().unwrap_or_default();
+            };
             (cell.state.step)(cell.payload(), result)
         });
     }
@@ -328,6 +361,53 @@ impl PulseWorkerShard {
 
     pub fn poll_one(&mut self) -> Option<Poll<()>> {
         self.pool.poll_one()
+    }
+}
+
+/// Worker-local handle shared by the seed and standalone scheduler adapters.
+/// No mutable borrow crosses an application callback. Neither a reserved
+/// cell nor a partially polled queue entry can escape to the adapter.
+#[derive(Clone)]
+pub struct SharedWorker(Rc<RefCell<PulseWorkerShard>>);
+
+impl SharedWorker {
+    pub fn new(shard: PulseWorkerShard) -> Self {
+        Self(Rc::new(RefCell::new(shard)))
+    }
+
+    /// Reject oversize batches before calling `prepare` or reserving a cell.
+    pub fn prepare_batch(
+        &self,
+        tickets: usize,
+        step: ReapStep,
+        prepare: impl FnOnce(&mut [u8]),
+    ) -> Option<(NativeLease, ReapToken)> {
+        let reserved = {
+            let mut shard = self.0.borrow_mut();
+            if tickets > shard.max_tickets {
+                return None;
+            }
+            shard.reserve(step)?
+        };
+        Some(reserved.prepare(|payload| {
+            prepare(payload);
+            tickets
+        }))
+    }
+
+    pub fn detach(&self, lease: NativeLease) {
+        self.0.borrow_mut().detach(lease);
+    }
+
+    pub fn pending(&self) -> usize {
+        self.0.borrow().pending()
+    }
+
+    pub fn poll_one(&self) -> Option<Poll<()>> {
+        let mut entry = self.0.borrow_mut().pool.reap_ring.pop_front()?;
+        let result = (entry.step)(&mut entry.cell);
+        self.0.borrow_mut().pool.finish_poll(entry, result);
+        Some(result)
     }
 }
 

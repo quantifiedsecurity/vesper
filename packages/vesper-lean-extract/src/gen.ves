@@ -9,32 +9,35 @@
 // differential compares the other functions.
 
 use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyPass};
+use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
 use self::ast::{
     Ast, EffDecl, EffOp, Range, L_BOOL, L_BYTE_STRING, L_FLOAT, L_INT, L_WIDE, NONE, NONE32,
-    PK_BIND, PK_CTOR, PK_LITERAL, PK_TUPLE, PK_WILD, Q_AS_SLICE, Q_CLEAR, Q_EXTEND, Q_FINISH, Q_GET,
-    Q_IS_EMPTY, Q_LAST, Q_LEN, Q_NEW, Q_POP, Q_PUSH, Q_RESERVE, Q_SET, Q_SUB_SLICE, Q_TRUNCATE,
-    Q_TRY_GET, Q_TRY_SET, Q_WITH_CAPACITY, SrcFn, TO_COL_GET, TO_COL_SET, TO_GET, TO_LEN,
-    TO_LOAD_TILE_VEC, TO_NEW, TO_PUSH, TO_SET, TO_TILE_COUNT, TO_WITH_CAPACITY, TO_WITH_REGION,
-    X_ASSIGN, X_BINARY, X_BLOCK, X_CALL, X_CLOSURE, X_FIELD, X_HANDLE, X_IF, X_INDEX, X_LITERAL,
-    X_LOOP, X_MATCH, X_NAME, X_STRUCT, X_TRY, X_TUPLE, X_UNARY, X_MUTABLE_VIEW_MATCH
+    PK_BIND, PK_CTOR, PK_LITERAL, PK_TUPLE, PK_WILD, Q_AS_SLICE, Q_CLEAR, Q_EXTEND, Q_FIND_NOT_IN,
+    Q_FINISH, Q_GET, Q_IS_EMPTY, Q_LAST, Q_LEN, Q_NEW, Q_POP, Q_PUSH, Q_RESERVE, Q_RESIZE, Q_SET,
+    Q_STRING_BYTES, Q_STRING_LEN, Q_STRING_PUSH, Q_STRING_PUSH_CHAR, Q_STRING_TRY_BYTE, Q_SUB_SLICE,
+    Q_TRUNCATE, Q_TRY_GET, Q_TRY_SET, Q_WITH_CAPACITY, SrcFn, TO_COL_GET, TO_COL_SET, TO_GET,
+    TO_LEN, TO_LOAD_TILE_VEC, TO_NEW, TO_PUSH, TO_SET, TO_TILE_COUNT, TO_WITH_CAPACITY,
+    TO_WITH_REGION, X_ASSIGN, X_BINARY, X_BLOCK, X_CALL, X_CLOSURE, X_FIELD, X_HANDLE, X_IF,
+    X_INDEX, X_LITERAL, X_LOOP, X_MATCH, X_NAME, X_STRUCT, X_TRY, X_TUPLE, X_UNARY,
+    X_MUTABLE_VIEW_MATCH
 };
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DECREASING, K_DEF, K_PARTIAL, K_STRUCTURAL,
     OP_ADD, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR,
     OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BOOL, P_INT, P_RECORD, P_STRING,
-    RUNTIME_ERROR_TYPE, SYNC, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT, U_NEG, put_decimal
+    RUNTIME_ERROR_TYPE, MONAD_PARAM, SYNC, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT, U_NEG,
+    put_decimal
 };
 use self::tm::{
     arrow, arrows, let_instance, match_stmt2, app, app1, app2, app3, app_args, arm, ascribe,
     assign as push_assign, bind_local, bind_pattern_stmt, binary, empty, explicit, anonymous,
-    binder_sym, expr_stmt, extend, field as record_field, gapp1, gapp2, gapp3, get, global, global2,
-    if_stmt, infer, ite, lambda, let_local, let_pattern, lref, match_term, named, named_arg,
-    named_arg_sym, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product, project,
-    project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get, unary, unit,
-    update
+    binder_sym, class_scan, expr_stmt, extend, field as record_field, gapp1, gapp2, gapp3, get,
+    global, global2, if_stmt, infer, ite, lambda, let_local, let_pattern, lref, match_term, named,
+    named_arg, named_arg_sym, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product,
+    project, project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get,
+    unary, unit, update
 };
 use self::ty::{
     E_NONE, emit_ty, emit_ty_m, primitive, report, spells, ty_check, ty_error, ty_error_m
@@ -43,7 +46,8 @@ use self::cfg::{conversion_opcode, effectful_arrow, is_generator_next, machine_i
 use self::arithmetic::{
     integer_widens_to, saturating_machine_integer, total_machine_integer, decide, in_range,
     int_kind, kind_signed, negative, op_is, overflow_action, overflow_check, saturating_arithmetic,
-    saturation_operator, shift_count_guard, shift_direction, shift_term
+    saturation_operator, rotate_direction, rotate_term, shift_count_guard, shift_direction,
+    shift_term
 };
 use self::fn_input::{Fns, Sig, SlotAlias};
 use self::emit::{
@@ -74,6 +78,8 @@ const SATURATING_PREFIX: Str = "saturating$";
 
 const INOUT_SLICE: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
 const MUTABLE_VIEW_REFUSAL: Str = "Lean extraction only supports replacing a ChunkSeq element through a mutable view";
+const OPTION_SOME_CTOR: Str = "Option::Some";
+const OPTION_NONE_CTOR: Str = "Option::None";
 const MATCH_PRESENT_PATTERN: u64 = 2;
 const MATCH_PRESENT_BODY: u64 = 3;
 const MATCH_ABSENT_PATTERN: u64 = 4;
@@ -81,6 +87,9 @@ const MATCH_ABSENT_BODY: u64 = 5;
 const CTOR_FIELD_COUNT: u64 = 2;
 // `=`, trimmed from the end of a compound-assignment operator.
 const ASSIGN_BYTE: u8 = 61;
+const WRAPPING_ADD_OP: Str = "+%";
+const WRAPPING_SUB_OP: Str = "-%";
+const WRAPPING_MUL_OP: Str = "*%";
 const CTOR_FIRST_PATTERN: u64 = 4;
 const CALL_FIRST_PASS: u64 = 2;
 const CALL_FIRST_VALUE: u64 = 3;
@@ -95,6 +104,17 @@ pub struct Y {
     ast: Ast,
     fip: bool,
     infer: u32,
+}
+
+pub const SCALAR_REFUSAL: Str = "Lean extraction requires a checked CFG for inlined scalar constants";
+
+// The checked IR folds these calls to their value. The structured
+// translator must never reference their omitted function declarations.
+pub fn scalar_constant(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> bool {
+    builder.names.is_constant(func.name)
+        && types.kind(func.result) == TyKind::Named
+        && types.node(func.result).n == 0
+        && ctx.env.world.lookup(types.name(func.result)) == NONE32
 }
 
 pub copy struct Local {
@@ -884,7 +904,7 @@ fn evidence(inout builder: B, in gen: G, cap: Cap) -> T {
         args.push(state_arg);
         let output_arg = named_arg(inout builder, in "O", layer.output);
         args.push(output_arg);
-        let monad_arg = named_arg(inout builder, in "m", layer.base);
+        let monad_arg = named_arg(inout builder, in MONAD_PARAM, layer.base);
         args.push(monad_arg);
         let term_arg = pos(inout builder, term);
         args.push(term_arg);
@@ -1302,6 +1322,31 @@ fn literal(inout builder: B, in types: Types, kind: u64, lo: u64, hi: u64, sym: 
     builder.since(mark)
 }
 
+// The CFG folds a scalar constant through empty blocks to its literal.
+// The structured fallback must produce the same typed value because
+// scalar constant declarations are omitted from the extracted module.
+fn scalar_value(inout builder: B, in types: Types, in ctx: Y, inout gen: G, func: SrcFn) -> T {
+    let mut value = func.body;
+    while value != NONE && ctx.ast.kind(value) == X_BLOCK {
+        value = counter_tail(in ctx.ast, value);
+    }
+    if value == NONE || ctx.ast.kind(value) != X_LITERAL {
+        builder.fail(in SCALAR_REFUSAL);
+        return unit(inout builder);
+    }
+    let term = literal(
+        inout builder,
+        in types,
+        ctx.ast.x(value, 0),
+        ctx.ast.x(value, 1),
+        ctx.ast.x(value, 2),
+        ctx.ast.xs(value, 1),
+        func.result
+    );
+    let result = ty(inout builder, in types, in ctx, in gen, func.result);
+    ascribe(inout builder, term, result)
+}
+
 // ----- constructors --------------------------------------------------------------
 
 // `Generator::constructor_name(n)` as an encoded name.
@@ -1312,10 +1357,10 @@ fn constructor_name(inout builder: B, in ctx: Y, name: u32) -> T {
     if spells(in builder, name, in "Err") {
         return rooted2(inout builder, in "Except", in "error");
     }
-    if spells(in builder, name, in "Some") || spells(in builder, name, in "Option::Some") {
+    if spells(in builder, name, in "Some") || spells(in builder, name, in OPTION_SOME_CTOR) {
         return rooted2(inout builder, in "Option", in "some");
     }
-    if spells(in builder, name, in "None") || spells(in builder, name, in "Option::None") {
+    if spells(in builder, name, in "None") || spells(in builder, name, in OPTION_NONE_CTOR) {
         return rooted2(inout builder, in "Option", in "none");
     }
     let ctor = lookup_constructor(in builder, in ctx.env.world, name);
@@ -2498,6 +2543,10 @@ fn binary_expr(
     );
     let left_value = get(in values, 0);
     let right_value = get(in values, 1);
+    if let Option::Some(left) = rotate_direction(in builder, op) {
+        let count_kind = int_kind(in builder, in types, type_of(in ctx, right_id));
+        return rotate_term(inout builder, left, kind, count_kind, left_value, right_value);
+    }
     if let Option::Some(shift_left) = shift_direction(in builder, op) {
         let count_kind = int_kind(in builder, in types, type_of(in ctx, right_id));
         if overflow(in ctx, expr_id)
@@ -2520,11 +2569,11 @@ fn binary_expr(
     }
     // The source wrapping operators lower to ordinary machine-width Lean
     // arithmetic, like the named wrapping intrinsics.
-    let wrapping = if op_is(in builder, op, in "+%") {
+    let wrapping = if op_is(in builder, op, in WRAPPING_ADD_OP) {
         OP_ADD
-    } else if op_is(in builder, op, in "-%") {
+    } else if op_is(in builder, op, in WRAPPING_SUB_OP) {
         OP_SUB
-    } else if op_is(in builder, op, in "*%") {
+    } else if op_is(in builder, op, in WRAPPING_MUL_OP) {
         OP_MUL
     } else {
         NONE64
@@ -2897,13 +2946,13 @@ fn view_replacement(in builder: B, in ast: Ast, in gen: G, id: u64) -> u64 {
     let some = ast.x(id, MATCH_PRESENT_PATTERN);
     let absent = ast.x(id, MATCH_ABSENT_PATTERN);
     if ast.pkind(some) != PK_CTOR
-        || !spells(in builder, ast.pxs(some, 0), in "Option::Some")
+        || !spells(in builder, ast.pxs(some, 0), in OPTION_SOME_CTOR)
         || ast.px(some, 1) != 0
         || ast.px(some, CTOR_FIELD_COUNT) != 1
         || ast.pkind(absent) != PK_CTOR
-        || !spells(in builder, ast.pxs(absent, 0), in "Option::None")
+        || !spells(in builder, ast.pxs(absent, 0), in OPTION_NONE_CTOR)
         || ast.px(absent, CTOR_FIELD_COUNT) != 0
-        || !named_expr(in builder, in ast, ast.x(id, MATCH_ABSENT_BODY), in "Option::None")
+        || !named_expr(in builder, in ast, ast.x(id, MATCH_ABSENT_BODY), in OPTION_NONE_CTOR)
     {
         return NONE;
     }
@@ -2912,7 +2961,7 @@ fn view_replacement(in builder: B, in ast: Ast, in gen: G, id: u64) -> u64 {
     if ast.pkind(binder) != PK_BIND
         || ast.kind(present) != X_CALL
         || ast.x(present, 1) != 1
-        || !named_expr(in builder, in ast, ast.x(present, 0), in "Option::Some")
+        || !named_expr(in builder, in ast, ast.x(present, 0), in OPTION_SOME_CTOR)
     {
         return NONE;
     }
@@ -2956,7 +3005,7 @@ fn replace_view(
     let index = ctx.ast.x(call, CALL_FIRST_VALUE);
     let replacement = view_replacement(in builder, in ctx.ast, in gen, id);
     if !spells(in builder, ctx.ast.xs(callee, 1), in "try_get_mut")
-        || !is_named(in builder, in types, type_of(in ctx, recv), in "ChunkSeq")
+        || !is_named(in builder, in types, type_of(in ctx, recv), in COUNTER_ROWS)
         || (ctx.ast.kind(index) != X_NAME && ctx.ast.kind(index) != X_LITERAL)
         || replacement == NONE
     {
@@ -3103,6 +3152,46 @@ fn seq_op(
         seq_update(inout builder, inout types, in ctx, inout gen, recv_id, value, inout r#out);
         return unit(inout builder);
     }
+    if op == Q_STRING_TRY_BYTE {
+        let utf8 = gapp1(inout builder, in "String", in "toUTF8", a0);
+        let bytes = gapp1(inout builder, in "ByteArray", in "data", utf8);
+        let index = to_nat(inout builder, a1);
+        return gapp2(inout builder, in "GetElem?", in "getElem?", bytes, index);
+    }
+    if op == Q_STRING_PUSH_CHAR {
+        let tmp = temp(inout builder, inout gen);
+        let scalar = to_nat(inout builder, a1);
+        let valid = gapp1(inout builder, in "Nat", in "isValidChar", scalar);
+        let ok = gapp1(inout builder, in "Decidable", in "decide", valid);
+        let none = unit(inout builder);
+        let_local(inout builder, inout r#out, tmp, ok, false, none, false);
+        let ch = gapp1(inout builder, in "Char", in "ofNat", scalar);
+        let next = gapp2(inout builder, in "String", in "push", a0, ch);
+        let success = lref(inout builder, tmp);
+        let value = ite(inout builder, success, next, a0);
+        seq_update(inout builder, inout types, in ctx, inout gen, recv_id, value, inout r#out);
+        return lref(inout builder, tmp);
+    }
+    if op == Q_STRING_PUSH {
+        let value = gapp2(inout builder, in "String", in "append", a0, a1);
+        seq_update(inout builder, inout types, in ctx, inout gen, recv_id, value, inout r#out);
+        return unit(inout builder);
+    }
+    if op == Q_STRING_LEN {
+        let length = gapp1(inout builder, in "String", in "utf8ByteSize", a0);
+        return gapp1(inout builder, in "Nat", in "toUInt64", length);
+    }
+    if op == Q_RESIZE {
+        let zero = nat_u64(inout builder, 0);
+        let new_len = to_nat(inout builder, a1);
+        let length = size(inout builder, a0);
+        let prefix = gapp3(inout builder, in "Array", in "extract", a0, zero, new_len);
+        let count = binary(inout builder, OP_SUB, new_len, length);
+        let padding = gapp2(inout builder, in "Array", in "replicate", count, a2);
+        let value = gapp2(inout builder, in "Array", in "append", prefix, padding);
+        seq_update(inout builder, inout types, in ctx, inout gen, recv_id, value, inout r#out);
+        return unit(inout builder);
+    }
     if op == Q_TRUNCATE {
         let zero = nat_u64(inout builder, 0);
         let new_len = to_nat(inout builder, a1);
@@ -3125,8 +3214,15 @@ fn seq_op(
         let unit_value = unit(inout builder);
         return seq_checked(inout builder, inout gen, is_empty, unit_value, inout r#out);
     }
+    if op == Q_STRING_BYTES {
+        let encoded = gapp1(inout builder, in "String", in "toUTF8", a0);
+        return gapp1(inout builder, in "ByteArray", in "data", encoded);
+    }
     if op == Q_AS_SLICE {
         return a0;
+    }
+    if op == Q_FIND_NOT_IN {
+        return class_scan(inout builder, in terms);
     }
     // Q_SUB_SLICE
     let lo = to_nat(inout builder, a1);
@@ -3583,6 +3679,30 @@ fn call(
                 return value;
             }
         }
+        if !local && !is_fn && args.len() == 2 {
+            if let Option::Some(left) = rotate_direction(in builder, callee_name) {
+                let lhs = args.try_get(0).unwrap_or(NONE);
+                let rhs = args.try_get(1).unwrap_or(NONE);
+                let kind = int_kind(in builder, in types, type_of(in ctx, lhs));
+                let count_kind = int_kind(in builder, in types, type_of(in ctx, rhs));
+                let values = operands(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    in args.as_slice(),
+                    inout r#out
+                );
+                return rotate_term(
+                    inout builder,
+                    left,
+                    kind,
+                    count_kind,
+                    get(in values, 0),
+                    get(in values, 1)
+                );
+            }
+        }
         if float != NONE && !local && !is_fn {
             fail_sym(inout builder, ctx.ast.sym(float));
             return unit(inout builder);
@@ -3743,6 +3863,21 @@ fn call(
     }
     let sig = ctx.env.fns.sig(w(ctx.env.fns.find(callee_name)));
     let func_index = ctx.ast.fn_index(callee_name);
+    if func_index != NONE
+        && scalar_constant(in builder, in types, in ctx, ctx.ast.function(func_index))
+    {
+        if gen.fuel || !args.is_empty() {
+            builder.fail(in SCALAR_REFUSAL);
+            return unit(inout builder);
+        }
+        return scalar_value(
+            inout builder,
+            in types,
+            in ctx,
+            inout gen,
+            ctx.ast.function(func_index)
+        );
+    }
     // Beta-reduce only a transparent, single-use pure callback. Never
     // coerce a divergent fuel computation into a pure return value.
     if gen.fuel && !gen.in_family(callee_name) && func_index != NONE && !args.is_empty() {
@@ -6349,6 +6484,14 @@ fn counter_scalar(in builder: B, in ast: Ast, func: SrcFn, e: u64) -> bool {
         }
         return false;
     }
+    if ast.kind(e) == X_BINARY {
+        let op = ast.xs(e, 0);
+        return (op_is(in builder, op, in WRAPPING_ADD_OP)
+            || op_is(in builder, op, in WRAPPING_SUB_OP)
+            || op_is(in builder, op, in WRAPPING_MUL_OP))
+            && counter_scalar(in builder, in ast, func, ast.x(e, BINARY_LEFT))
+            && counter_scalar(in builder, in ast, func, ast.x(e, BINARY_RIGHT));
+    }
     if ast.kind(e) != X_CALL || ast.x(e, CALL_ARITY) != BINARY_ARITY {
         return false;
     }
@@ -6457,11 +6600,264 @@ fn structural_fold(in builder: B, in types: Types, in ast: Ast, func: SrcFn, bod
     recurs
 }
 
+const COUNTER_BYTE: Str = "u8";
+const COUNTER_INDEX: Str = "u32";
+const COUNTER_ROWS: Str = "ChunkSeq";
+const COUNTER_OPTION: Str = "Option";
+
+// No polymorphism, borrowing, field restrictions or hidden functions in
+// a measured record accumulator. Do not admit arbitrary named types.
+fn counter_record(in builder: B, in types: Types, in world: World, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return false;
+    }
+    let index = world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    if adt.is_enum || adt.mode != TyMode::Copy || adt.tile != 0 || adt.gn != 0 || adt.vn != 1 {
+        return false;
+    }
+    let variant = world.variant(w(adt.va));
+    for k in 0..w(variant.fc) {
+        let field = world.field(w(variant.fa) +% k);
+        if field.modality != 0
+            || !is_named(in builder, in types, field.ty, in COUNTER_TYPE)
+                && !is_named(in builder, in types, field.ty, in COUNTER_BYTE)
+                && !is_named(in builder, in types, field.ty, in COUNTER_INDEX)
+                && !is_named(in builder, in types, field.ty, in COUNTER_BOOLEAN)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_counter_record(in types: Types, ty: u32, state: u32) -> bool {
+    let node = types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && node.name == types.node(state).name
+}
+
+// A pure callback can stop the traversal early or supply an updated
+// accumulator. Its identity must be forwarded unchanged on the tail edge.
+// A global or primitive spelling could hide a second recursive reference.
+fn counter_callback(in builder: B, in types: Types, in ast: Ast, func: SrcFn, i: u64) -> bool {
+    let ty = ast.param_ty(func, i);
+    let arrow = types.node(ty);
+    let name = ast.param_name(func, i);
+    if arrow.kind != TyKind::Fn
+        || effectful_arrow(in types, ty)
+        || ast.fn_index(name) != NONE
+        || spells(in builder, name, in COUNTER_SUB)
+        || spells(in builder, name, in COUNTER_ADD)
+        || spells(in builder, name, in COUNTER_MUL)
+    {
+        return false;
+    }
+    if !is_named(in builder, in types, func.result, in COUNTER_TYPE)
+        && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN)
+    {
+        // A pure step may also read an explicitly lent row table. The
+        // recursive edge verifies its element layout and argument identity.
+        let state = if w(arrow.n) == BINARY_ARITY {
+            let input = types.arg(ty, 0);
+            if widen_u64(types.param_pass(ty, 0)) != TyPass::In
+                || !is_named(in builder, in types, input, in COUNTER_ROWS)
+                || types.node(input).n != 1
+            {
+                return false;
+            }
+            1
+        } else {
+            0
+        };
+        return w(arrow.n) == inc(state)
+            && widen_u64(types.param_pass(ty, state)) == TyPass::In
+            && same_counter_record(in types, types.arg(ty, state), func.result)
+            && is_named(in builder, in types, arrow.r, in COUNTER_OPTION)
+            && types.node(arrow.r).n == 1
+            && same_counter_record(in types, types.arg(arrow.r, 0), func.result);
+    }
+    for k in 0..w(arrow.n) {
+        let arg = types.arg(ty, k);
+        if widen_u64(types.param_pass(ty, k)) != TyPass::In
+            || !is_named(in builder, in types, arg, in COUNTER_TYPE)
+                && !is_named(in builder, in types, arg, in COUNTER_BOOLEAN)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn counter_test(in builder: B, in types: Types, in ast: Ast, func: SrcFn, e: u64) -> bool {
+    if ast.kind(e) != X_CALL {
+        return false;
+    }
+    for j in 0..ast.x(e, CALL_ARITY) {
+        let arg = ast.x(e, CALL_FIRST_VALUE +% (j *% CALL_ARG_STRIDE));
+        if !counter_scalar(in builder, in ast, func, arg) {
+            return false;
+        }
+    }
+    for i in 0..func.param_count {
+        if counter_name(in ast, ast.x(e, 0), ast.param_name(func, i)) {
+            return counter_callback(in builder, in types, in ast, func, i);
+        }
+    }
+    false
+}
+
+const OPTION_ARMS: u64 = 2;
+
+// Bind only a fresh name; shadowing the counter would invalidate its
+// descent proof. The other arm terminates without making a call.
+fn counter_binding(in builder: B, in ast: Ast, func: SrcFn, e: u64) -> u32 {
+    if ast.x(e, MATCH_COUNT) != OPTION_ARMS {
+        return NONE32;
+    }
+    let some = ast.x(e, MATCH_PRESENT_PATTERN);
+    let absent = ast.x(e, MATCH_ABSENT_PATTERN);
+    if ast.pkind(some) != PK_CTOR
+        || !spells(in builder, ast.pxs(some, 0), in OPTION_SOME_CTOR)
+        || ast.px(some, CTOR_FIELD_COUNT) != 1
+        || ast.pkind(absent) != PK_CTOR
+        || !spells(in builder, ast.pxs(absent, 0), in OPTION_NONE_CTOR)
+        || ast.px(absent, CTOR_FIELD_COUNT) != 0
+        || !counter_scalar(in builder, in ast, func, ast.x(e, MATCH_ABSENT_BODY))
+    {
+        return NONE32;
+    }
+    let binder = ast.px(some, CTOR_FIRST_PATTERN);
+    if ast.pkind(binder) != PK_BIND {
+        return NONE32;
+    }
+    let name = ast.pxs(binder, 0);
+    if name == func.name
+        || spells(in builder, name, in COUNTER_SUB)
+        || spells(in builder, name, in COUNTER_ADD)
+        || spells(in builder, name, in COUNTER_MUL)
+    {
+        return NONE32;
+    }
+    for i in 0..func.param_count {
+        if name == ast.param_name(func, i) {
+            return NONE32;
+        }
+    }
+    name
+}
+
+// The last two parameters are the remaining budget and the accumulator.
+const SCAN_SUFFIX_PARAMS: u64 = 2;
+
+fn scan_delta(in builder: B, in ast: Ast, arg: u64, param: u32, in op: Str) -> bool {
+    ast.kind(arg) == X_BINARY
+        && op_is(in builder, ast.xs(arg, 0), in op)
+        && counter_name(in ast, ast.x(arg, BINARY_LEFT), param)
+        && counter_literal(in ast, ast.x(arg, BINARY_RIGHT), 1)
+}
+
+// In a first-order scan the probe borrows every input except the
+// decreasing budget, in order. Only the index may advance. A direct
+// Option-returning probe cannot be a decreasing peer. The dependency
+// pass rejects a cycle through the probe and propagates partial callees.
+fn direct_scan(
+    in builder: B,
+    in types: Types,
+    in ctx: Y,
+    func: SrcFn,
+    guard: u64,
+    base: u64,
+    branch: u64,
+    binding: u32
+) -> Option[CounterEdge] {
+    let probe = ctx.ast.x(branch, 0);
+    let call = ctx.ast.x(branch, MATCH_PRESENT_BODY);
+    if func.param_count < SCAN_SUFFIX_PARAMS
+        || ctx.ast.kind(probe) != X_CALL
+        || ctx.ast.kind(ctx.ast.x(probe, 0)) != X_NAME
+        || inc(ctx.ast.x(probe, CALL_ARITY)) != func.param_count
+        || ctx.ast.kind(call) != X_CALL
+        || !counter_name(in ctx.ast, ctx.ast.x(call, 0), func.name)
+        || ctx.ast.x(call, CALL_ARITY) != func.param_count
+    {
+        return Option::None;
+    }
+    let name = ctx.ast.xs(ctx.ast.x(probe, 0), 0);
+    let id = ctx.ast.fn_index(name);
+    if id == NONE || name == func.name || fn_effectful(in types, in ctx, id) {
+        return Option::None;
+    }
+    let target = ctx.ast.function(id);
+    if target.body == NONE
+        || target.polymorphic
+        || ctx.env.fns.sig(w(ctx.env.fns.find(name))).gn != 0
+        || inc(target.param_count) != func.param_count
+        || !is_named(in builder, in types, target.result, in COUNTER_OPTION)
+        || types.node(target.result).n != 1
+    {
+        return Option::None;
+    }
+    let budget = func.param_count -% SCAN_SUFFIX_PARAMS;
+    let state = inc(budget);
+    let absent = ctx.ast.x(branch, MATCH_ABSENT_BODY);
+    if ctx.ast.kind(absent) != X_LITERAL
+        && !counter_name(in ctx.ast, absent, ctx.ast.param_name(func, state))
+    {
+        return Option::None;
+    }
+    for i in 0..func.param_count {
+        let param = ctx.ast.param_name(func, i);
+        let ty = ctx.ast.param_ty(func, i);
+        let arg = ctx.ast.x(call, CALL_FIRST_VALUE +% i *% CALL_ARG_STRIDE);
+        if ctx.ast.param_pass(func, i) != TyPass::In
+            || types.kind(ty) != TyKind::Named
+            || param == name
+            || param == func.name
+        {
+            return Option::None;
+        }
+        if i == budget {
+            if !is_named(in builder, in types, ty, in COUNTER_TYPE)
+                || !counter_name(in ctx.ast, ctx.ast.x(guard, BINARY_LEFT), param)
+                || !scan_delta(in builder, in ctx.ast, arg, param, in WRAPPING_SUB_OP)
+            {
+                return Option::None;
+            }
+            continue;
+        }
+        let k = if i == state { budget } else { i };
+        let input = ctx.ast.x(probe, CALL_FIRST_VALUE +% k *% CALL_ARG_STRIDE);
+        if ctx.ast.param_pass(target, k) != TyPass::In || !counter_name(in ctx.ast, input, param) {
+            return Option::None;
+        }
+        if i == state {
+            if !counter_name(in ctx.ast, base, param) || !counter_name(in ctx.ast, arg, binding) {
+                return Option::None;
+            }
+        } else if !counter_name(in ctx.ast, arg, param)
+            && (inc(i) != budget
+                || !is_named(in builder, in types, ty, in COUNTER_TYPE)
+                || !scan_delta(in builder, in ctx.ast, arg, param, in WRAPPING_ADD_OP))
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(CounterEdge { parameter: budget, target: func.name })
+}
+
 fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Option[CounterEdge] {
+    let record = !is_named(in builder, in types, func.result, in COUNTER_TYPE)
+        && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN);
     if func.polymorphic
         || func.param_count == 0
-        || (!is_named(in builder, in types, func.result, in COUNTER_TYPE)
-            && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN))
+        || record && !counter_record(in builder, in types, in ctx.env.world, func.result)
         || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0
     {
         return Option::None;
@@ -6478,8 +6874,31 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
         return Option::None;
     }
     let base = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_THEN));
-    let call = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_ELSE));
+    let mut call = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_ELSE));
+    let mut binding = NONE32;
+    let mut probe = NONE;
+    if call != NONE && ctx.ast.kind(call) == X_MATCH {
+        probe = ctx.ast.x(call, 0);
+        binding = counter_binding(in builder, in ctx.ast, func, call);
+        if binding == NONE32 || base == NONE {
+            return Option::None;
+        }
+        if !counter_test(in builder, in types, in ctx.ast, func, probe) {
+            return direct_scan(in builder, in types, in ctx, func, guard, base, call, binding);
+        }
+        call = ctx.ast.x(call, MATCH_PRESENT_BODY);
+    } else if call != NONE && ctx.ast.kind(call) == X_IF {
+        let done = counter_tail(in ctx.ast, ctx.ast.x(call, IF_THEN));
+        if done == NONE
+            || !counter_scalar(in builder, in ctx.ast, func, done)
+            || !counter_test(in builder, in types, in ctx.ast, func, ctx.ast.x(call, 0))
+        {
+            return Option::None;
+        }
+        call = counter_tail(in ctx.ast, ctx.ast.x(call, IF_ELSE));
+    }
     if base == NONE
+        || record && binding == NONE32
         || !counter_scalar(in builder, in ctx.ast, func, base)
         || call == NONE
         || ctx.ast.kind(call) != X_CALL
@@ -6491,14 +6910,57 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
     let mut parameter = NONE;
     for i in 0..func.param_count {
         let arg = ctx.ast.x(call, add(CALL_FIRST_VALUE, i *% CALL_ARG_STRIDE));
-        if ctx.ast.param_pass(func, i) != TyPass::In
-            || !is_named(in builder, in types, ctx.ast.param_ty(func, i), in COUNTER_TYPE)
-            || !counter_scalar(in builder, in ctx.ast, func, arg)
-        {
+        if ctx.ast.param_pass(func, i) != TyPass::In {
             return Option::None;
         }
         let counter = ctx.ast.param_name(func, i);
+        let ty = ctx.ast.param_ty(func, i);
+        if types.kind(ty) == TyKind::Fn {
+            if !counter_callback(in builder, in types, in ctx.ast, func, i)
+                || !counter_name(in ctx.ast, ctx.ast.x(call, 0), func.name)
+                || !counter_name(in ctx.ast, arg, counter)
+            {
+                return Option::None;
+            }
+            continue;
+        }
+        // Both the probe and recursive call must borrow exactly this
+        // parameter. A nested function, collection or field restriction
+        // would make the table unsuitable for scalar copy reads.
+        if record && is_named(in builder, in types, ty, in COUNTER_ROWS) {
+            if probe == NONE
+                || ctx.ast.x(probe, CALL_ARITY) != BINARY_ARITY
+                || !counter_name(in ctx.ast, ctx.ast.x(probe, CALL_FIRST_VALUE), counter)
+                || !counter_name(in ctx.ast, arg, counter)
+                || types.node(ty).n != 1
+                || !counter_record(in builder, in types, in ctx.env.world, types.arg(ty, 0))
+            {
+                return Option::None;
+            }
+            continue;
+        }
+        if record && same_counter_record(in types, ty, func.result) {
+            if !counter_name(in ctx.ast, base, counter) || !counter_name(in ctx.ast, arg, binding) {
+                return Option::None;
+            }
+            continue;
+        }
+        if !is_named(in builder, in types, ty, in COUNTER_TYPE)
+            && !is_named(in builder, in types, ty, in COUNTER_BOOLEAN)
+            || (!counter_scalar(in builder, in ctx.ast, func, arg)
+                && !(binding != NONE32 && counter_name(in ctx.ast, arg, binding)))
+        {
+            return Option::None;
+        }
         if counter_name(in ctx.ast, ctx.ast.x(guard, BINARY_LEFT), counter) {
+            if ctx.ast.kind(arg) == X_BINARY
+                && op_is(in builder, ctx.ast.xs(arg, 0), in WRAPPING_SUB_OP)
+                && counter_name(in ctx.ast, ctx.ast.x(arg, BINARY_LEFT), counter)
+                && counter_literal(in ctx.ast, ctx.ast.x(arg, BINARY_RIGHT), 1)
+            {
+                parameter = i;
+                continue;
+            }
             if ctx.ast.kind(arg) != X_CALL || ctx.ast.x(arg, CALL_ARITY) != BINARY_ARITY {
                 return Option::None;
             }
@@ -6565,7 +7027,8 @@ pub fn function(
     // A fuel companion is always over `m` (`Generator::new(world, m)`).
     let polymorphic = func.polymorphic || gen.fuel;
     if polymorphic {
-        gen.monad = named(inout builder, in "m");
+        gen.mark_used(builder.intern(in MONAD_PARAM));
+        gen.monad = named(inout builder, in MONAD_PARAM);
         gen.monad_id = false;
     } else {
         gen.monad = global(inout builder, in "Id");
@@ -6595,7 +7058,7 @@ pub fn function(
         if gen.in_family(func.name) {
             let diverge_sym = builder.intern(in "VesperDiverge");
             let diverge_ref = sref(inout builder, diverge_sym);
-            let monad_ref = named(inout builder, in "m");
+            let monad_ref = named(inout builder, in MONAD_PARAM);
             let diverge_ty = app1(inout builder, diverge_ref, monad_ref);
             let diverge_inst = anonymous(inout builder, B_INSTANCE, diverge_ty);
             binders.push(diverge_inst);
@@ -6641,7 +7104,7 @@ pub fn function(
             }
             let effect_sym = builder.joined(in "Effect_", inst.name, in "");
             let effect_ref = sref(inout builder, effect_sym);
-            let monad_ref = named(inout builder, in "m");
+            let monad_ref = named(inout builder, in MONAD_PARAM);
             targs.push(monad_ref);
             let cap_ty = app(inout builder, effect_ref, in targs);
             let bd = binder_sym(inout builder, B_INSTANCE, variable, cap_ty);
@@ -6652,9 +7115,10 @@ pub fn function(
         let param_name = ctx.ast.param_name(func, i);
         builder.check(param_name, in "identifier");
         let param_term = ty(inout builder, in types, in ctx, in gen, ctx.ast.param_ty(func, i));
-        let bd = explicit(inout builder, param_name, param_term);
+        let lean_name = builder.local_symbol(polymorphic, param_name);
+        let bd = explicit(inout builder, lean_name, param_term);
         binders.push(bd);
-        gen.mark_used(param_name);
+        gen.mark_used(lean_name);
     }
     let sync = polymorphic && takes_sync(in types, in ctx, func_index);
     if sync {
@@ -6672,7 +7136,7 @@ pub fn function(
             }
         }
         let states_ty = product(inout builder, in states);
-        let monad_ref = named(inout builder, in "m");
+        let monad_ref = named(inout builder, in MONAD_PARAM);
         let unit_ty = global(inout builder, in "Unit");
         let monad_unit = app1(inout builder, monad_ref, unit_ty);
         let sync_arrow = arrow(inout builder, states_ty, monad_unit);
@@ -6700,19 +7164,20 @@ pub fn function(
     }
     let mut result = product(inout builder, in results);
     if effectful {
-        let monad_ref = named(inout builder, in "m");
+        let monad_ref = named(inout builder, in MONAD_PARAM);
         result = app1(inout builder, monad_ref, result);
     }
     let measure = termination(in builder, in types, in ctx, func);
     let mut r#out = empty();
     for i in 0..func.param_count {
         let param_name = ctx.ast.param_name(func, i);
+        let lean_name = builder.local_symbol(polymorphic, param_name);
         if measure.kind != K_STRUCTURAL || effectful {
-            let param_ref = lref(inout builder, param_name);
+            let param_ref = lref(inout builder, lean_name);
             let none = unit(inout builder);
-            let_local(inout builder, inout r#out, param_name, param_ref, false, none, true);
+            let_local(inout builder, inout r#out, lean_name, param_ref, false, none, true);
         }
-        let id = declare_as(inout gen, param_name, ctx.ast.param_ty(func, i), param_name);
+        let id = declare_as(inout gen, param_name, ctx.ast.param_ty(func, i), lean_name);
     }
     if sync {
         gen.own_sync = true;

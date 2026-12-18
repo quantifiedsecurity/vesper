@@ -14,11 +14,12 @@ use @vesper/driver::{
     slot_entry, slot_format, slot_input, slot_output, slot_target
 };
 use @vesper/driver-front::{
-    FrontEnd, IrEmit, Opened, delegate, drive_front_for_package_jit, emit_hir, emit_ir_lowered,
-    error, front_stats, is_failure, open_compile, pass, pass_failed, print, stdout_stream,
-    step_emit_lean, stderr_stream, step_run, step_with, text, value, world_decls, write_output
+    FORMAT_LEAN, FORMAT_LEAN_REPORT, FrontEnd, IrEmit, Opened, delegate,
+    drive_front_for_package_jit, emit_hir, emit_ir_lowered, error, front_stats, is_failure,
+    open_compile, pass, pass_failed, print, stdout_stream, step_emit_lean, stderr_stream, step_run,
+    step_with, text, value, world_decls, write_output
 };
-use @vesper/lean-extract::extract_text_bytes_from_lowering;
+use @vesper/lean-extract::{extract_checked_report, extract_text_bytes_from_lowering};
 use @vesper/driver-front::world::{
     function, function_count, has_pulse_session, is_none, main_result, param_count, world_of
 };
@@ -56,7 +57,6 @@ const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
-const FORMAT_LEAN: Str = "lean";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
 // of @vesper/driver-passes).
@@ -396,7 +396,16 @@ fn emit_lean_checked(
         return error(in BACKEND_NOT_YET.as_bytes());
     }
     let input = text(in s);
-    let (ok, extracted) = extract_text_bytes_from_lowering(in input.as_slice());
+    let (ok, extracted) = if is(in o, slot_format(), in FORMAT_LEAN_REPORT) {
+        // Ghost obligations are supplied separately from the lowering report.
+        // Refuse to omit them or append them to its final contracts section.
+        if !proofs.is_empty() {
+            return error(in "lean-report cannot include separate ghost proofs".as_bytes());
+        }
+        extract_checked_report(in input.as_slice())
+    } else {
+        extract_text_bytes_from_lowering(in input.as_slice())
+    };
     if !ok {
         // Stage 2's generator frames are not Rust's: a refusal over them (a
         // callback shape the first-order model does not cover, say) is not
@@ -491,7 +500,10 @@ fn checked_command(
             IrEmit::IrUnfinished => error(in BACKEND_NOT_YET.as_bytes()),
         };
     }
-    if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_LEAN) {
+    if o.command == cmd_emit()
+        && (is(in o, slot_format(), in FORMAT_LEAN)
+            || is(in o, slot_format(), in FORMAT_LEAN_REPORT))
+    {
         return emit_lean_checked(inout s, in o, in proofs);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_OBJECT) {

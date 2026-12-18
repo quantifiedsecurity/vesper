@@ -87,12 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         version: 1,
         grants: vec![AuthorityGrant::Exact(net)],
     }];
-    context.bindings = vec![MacroBinding::for_component(
-        MACRO,
-        COMPONENT,
-        MacroKind::ProcMacro,
-        "template",
-    )];
+    context.bindings = vec![
+        MacroBinding::for_component(MACRO, COMPONENT, MacroKind::ProcMacro, "template")
+            .with_inputs(&request.inputs)?,
+    ];
 
     let engine = Arc::new(MacroEngine::new()?);
     let runner = MacroRunner::open(

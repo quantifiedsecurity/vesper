@@ -17,6 +17,8 @@ use std::{
     rc::Rc,
 };
 use vesper_fiber_abi::abi::{OutputShape, OutputSlot, SessionOutputs, WORD_BYTES};
+#[cfg(test)]
+use vesper_fiber_abi::evidence;
 use vesper_fiber_abi::{
     Fiber, FiberConfig, abi, escrow,
     evidence::{EvidenceRegistry, EvidenceVector, Installation},

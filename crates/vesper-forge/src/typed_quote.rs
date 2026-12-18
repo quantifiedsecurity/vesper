@@ -357,6 +357,25 @@ pub struct ExprSource {
     tokens: Vec<Token>,
 }
 impl ExprSource {
+    /// Check the source identity and the package whose ceiling applies
+    /// before dispatching a component, including calls without inputs.
+    pub fn validate_invocation(
+        &self,
+        host: &HygieneHost,
+        site: InvocationSite,
+        inputs: &[ExprInput],
+    ) -> Result<(), TypedError> {
+        owner(&self.owner, host)?;
+        let caller = match site {
+            InvocationSite::Source(package) => package,
+            InvocationSite::Expansion(parent) => host.expansion(parent)?.root_caller,
+        };
+        if self.package != caller || inputs.iter().any(|i| !Arc::ptr_eq(&self.source, &i.source)) {
+            return Err(TypedError::SourceMismatch);
+        }
+        Ok(())
+    }
+
     pub fn original_source(&self) -> &str {
         &self.source
     }
@@ -1189,7 +1208,7 @@ impl HygieneHost {
         let id = expansion.id();
         let result = self.finish_expr_inner(&expansion, items, budget);
         if result.is_err() {
-            let _ = self.abandon(id);
+            self.reject_expr(id)?;
         }
         result
     }

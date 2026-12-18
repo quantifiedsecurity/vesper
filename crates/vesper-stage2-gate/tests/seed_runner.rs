@@ -286,7 +286,14 @@ fn main() -> u64 {
             ),
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
-            assert!(error.contains("E0211"), "{label}: {error}");
+            // A `copy` field modality cannot hold a linear type, so the
+            // package field check refuses the concealing field first.
+            let code = if label == "concealed-linear-field" {
+                "E0105"
+            } else {
+                "E0211"
+            };
+            assert!(error.contains(code), "{label}: {error}");
         }
     });
 }

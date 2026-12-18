@@ -1,11 +1,23 @@
-use @vesper/ast::{Ast, list_at, none, ExprNode, type_at, type_name};
+use @vesper/ast::{Ast, list_at, list_len, none, ExprNode, type_at, type_name};
 use @vesper/front::parse::{MODE_LIFO_BIT, MODE_CONTENDED_BIT, MODE_PINNED_BIT};
 use @vesper/check-data::types::{TyPass};
 use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
 use @vesper/check-data::util::{u64_at};
 use self::modes_4axis::{CAPSULE, EXTERNAL, OWNED, symbol, base_type, annotation};
 use self::modal_usage::{Obligation, LIMITED, acquire, consume};
-use self::modal_graph::{facts};
+use self::modal_graph::{facts, field_facts};
+use self::modal_types::{mentions};
+use self::index_binders::{generic_name};
+use self::modal_rows::{local_row, push_local};
+use self::ghost_transfer::{ProofTarget, runtime_leak};
+
+pub copy struct ProofCall {
+    owner: u32,
+    site: u32,
+    target: u32,
+    kind: ProofTarget,
+    erased: bool
+}
 
 // Lexical binding identities are indices, never source spellings. A branch
 // can only pop a suffix of the incoming stack. Local guards must be gone
@@ -24,7 +36,8 @@ pub copy struct Local {
     name: u32,
     value: Value,
     ghost: bool,
-    borrowed: bool
+    borrowed: bool,
+    immutable_alias: u32
 }
 
 pub struct Flow {
@@ -32,6 +45,7 @@ pub struct Flow {
     locals: ChunkSeq[Local],
     stack: ChunkSeq[u64],
     proof_ops: ChunkSeq[ExprNode],
+    proof_calls: ChunkSeq[ProofCall],
     error: Option[GateDiagnostic],
     owner: u32,
     result: u64,
@@ -71,15 +85,34 @@ pub fn plain(bits: u64) -> Value {
     }
 }
 
+// Generic binders shadow nominal declarations, including same-named
+// aliases. An abstract field remains external until instantiated.
+pub fn scoped_facts(in a: Ast, in g: ChunkSeq[u64], t: u32, generics: u32) -> u64 {
+    if list_len(in a, generics) == 0 {
+        return facts(in a, in g, t);
+    }
+    let bits = field_facts(in a, in g, t, generics, none());
+    for i in 0..list_len(in a, generics) {
+        if mentions(in a, t, generic_name(in a, generics, i)) {
+            return bits | EXTERNAL;
+        }
+    }
+    bits
+}
+
 pub fn typed(in a: Ast, in g: ChunkSeq[u64], t: u32) -> Value {
+    scoped_type(in a, in g, t, none())
+}
+
+pub fn scoped_type(in a: Ast, in g: ChunkSeq[u64], t: u32, generics: u32) -> Value {
     let base = base_type(in a, t);
-    let mut v = plain(facts(in a, in g, t) | (annotation(in a, t) & LIMITED));
+    let mut v = plain(scoped_facts(in a, in g, t, generics) | (annotation(in a, t) & LIMITED));
     v.ty = t;
     v.name = type_name(in a, base);
     if v.name != none() && v.name == symbol(in a, CAPSULE) {
         let inner = list_at(in a, type_at(in a, base).b, 0);
         v.payload = type_name(in a, base_type(in a, inner));
-        v.payload_bits = facts(in a, in g, inner);
+        v.payload_bits = scoped_facts(in a, in g, inner, generics);
     }
     v
 }
@@ -97,20 +130,11 @@ pub fn bind(
     if !borrowed {
         acquire(inout s, v.bits);
     }
-    s.locals.push(Local { name, value: v, ghost, borrowed });
+    push_local(inout s.locals, name, v, ghost, borrowed, none());
 }
 
 pub fn find_local(in s: Flow, name: u32) -> u64 {
-    let mut i = s.locals.len();
-    while i > 0 {
-        i = i -% 1;
-        if let Option::Some(local) = s.locals.try_get(i) {
-            if local.name == name {
-                return i;
-            }
-        }
-    }
-    s.locals.len()
+    local_row(in s.locals, name)
 }
 
 fn active_guard(in s: Flow, id: u64) -> bool {
@@ -122,11 +146,10 @@ fn active_guard(in s: Flow, id: u64) -> bool {
     false
 }
 
-pub fn read(inout s: Flow, e: ExprNode, ghost: bool, pass: u8) -> Value {
-    let id = find_local(in s, e.a);
+pub fn read(inout s: Flow, id: u64, e: ExprNode, ghost: bool, pass: u8) -> Value {
     if let Option::Some(local) = s.locals.try_get(id) {
         let bits = local.value.bits;
-        if !ghost && local.ghost {
+        if runtime_leak(ghost, local.ghost) {
             fail(inout s, GateReason::GhostLeak, e);
         }
         if ghost

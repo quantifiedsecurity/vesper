@@ -4,7 +4,7 @@ use crate::{
     key::{COMPONENT_INPUT, MOUNT_INPUT_PREFIX},
     quote_key,
     quote_record::{self, RawRecord},
-    request::MacroRequest,
+    request::{MacroRequest, MountGrants, RunnerLimits},
     runner::{
         CachePolicy, CacheStatus, CorruptionPolicy, ExecOptions, INPUT_DIR_PREFIX, MacroEngine,
         MacroRunner, OUTPUT_DIR,
@@ -29,11 +29,6 @@ const QUOTE_RUNNER_NAME: &str = "vesper-forge-quotation-runner";
 const QUOTE_RUNNER_VERSION: &str = "1";
 /// Derivation input naming the canonical quotation invocation.
 const QUOTE_INVOCATION_INPUT: &str = "quote-invocation";
-/// Fixed finite limits on request metadata the runner clones: component
-/// bytes, declared inputs and each input path.
-pub(crate) const MAX_COMPONENT_BYTES: usize = 16 << 20;
-const MAX_INPUTS: usize = 32;
-const MAX_INPUT_PATH_BYTES: usize = 4096;
 /// Read buffer for a cached raw record.
 const READ_BUFFER_BYTES: usize = 8192;
 /// Prefix of a quotation run directory, followed by the process id and a
@@ -155,6 +150,14 @@ impl QuoteRunner {
         self.caps = caps;
         Ok(self)
     }
+    /// Bound the component execution independently of the quotation wire limits.
+    pub fn with_runtime_caps(mut self, caps: RunnerLimits) -> Self {
+        self.base = self.base.with_caps(caps);
+        self
+    }
+    pub fn runtime_caps(&self) -> &RunnerLimits {
+        self.base.caps()
+    }
     pub fn store(&self) -> &Store {
         self.base.store()
     }
@@ -172,11 +175,20 @@ impl QuoteRunner {
         invocation: &q::Invocation,
         limits: q::Limits,
     ) -> Result<Prepared, Error> {
+        self.prepare_with_grants(request, invocation, limits, &[])
+    }
+    pub(crate) fn prepare_with_grants(
+        &self,
+        request: &MacroRequest,
+        invocation: &q::Invocation,
+        limits: q::Limits,
+        grants: &[&MountGrants],
+    ) -> Result<Prepared, Error> {
         self.check(request, invocation, limits)?;
         let canonical = quote_key::canonical_invocation(invocation, limits)?;
         // Full structured encoding is bounded before source/component snapshots
         // or cloned request/slot metadata can be published.
-        let legacy = self.base.prepare(request, Vec::new())?;
+        let legacy = self.base.prepare_with_grants(request, Vec::new(), grants)?;
         let invocation_id = self.store().put_blob(Domain::Source, &canonical)?.id;
         let component = legacy.component();
         let mounts = legacy.snapshots().to_vec();
@@ -246,17 +258,8 @@ impl QuoteRunner {
     ) -> Result<(), Error> {
         limits.validate()?;
         limits.check_invocation(inv)?;
-        // Fixed additional finite limits cover cloned request metadata/components.
-        if req.component.len() > MAX_COMPONENT_BYTES || req.inputs.len() > MAX_INPUTS {
-            return Err(Error::Request("component/input-count limit"));
-        }
-        for i in &req.inputs {
-            if i.guest_path.len() > MAX_INPUT_PATH_BYTES
-                || i.host_path.as_os_str().len() > MAX_INPUT_PATH_BYTES
-            {
-                return Err(Error::Request("input path limit"));
-            }
-        }
+        req.validate(self.base.caps())
+            .map_err(crate::RunnerError::from)?;
         let kind = match req.kind {
             crate::MacroKind::ProcMacro => q::MacroKind::ProcMacro,
             crate::MacroKind::DeriveMacro => q::MacroKind::DeriveMacro,
@@ -273,8 +276,6 @@ impl QuoteRunner {
         {
             return Err(Error::Request("limits exceed runner caps"));
         }
-        req.validate(self.base.caps())
-            .map_err(crate::RunnerError::from)?;
         Ok(())
     }
     pub fn execute(&self, p: &Prepared, options: ExecOptions) -> Result<RawExecution, Error> {
@@ -395,6 +396,14 @@ impl QuoteRunner {
         )?;
         if record.key != p.key.0.0 {
             return Err(Error::Corrupt("raw record execution key".into()));
+        }
+        if !p
+            .request
+            .admits_metering(record.fuel_consumed, record.peak_memory_bytes)
+        {
+            return Err(Error::Corrupt(
+                "raw record metering exceeds the request".into(),
+            ));
         }
         Ok(Some((id, record)))
     }

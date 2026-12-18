@@ -1,0 +1,88 @@
+use @vesper/ast::merge::{merger_new, merge_modal_module};
+use @vesper/check-data::util::{add, push_decimal, w};
+use @vesper/check-data::world::{bounds_new, read_mode};
+use @vesper/check-lower-input::package_modes::{
+    check_package_modes, has_mode_spec, project_field_modes
+};
+use @vesper/check-names-packages::{AssembledModule};
+use self::collect::{CollectedProgram};
+
+pub fn has_package_modes(in mods: ChunkSeq[AssembledModule]) -> bool {
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if has_mode_spec(in m.ast) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn check_package_fields(
+    inout mods: ChunkSeq[AssembledModule],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    if !has_package_modes(in mods) {
+        return true;
+    }
+    let mut merged = merger_new();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            merge_modal_module(inout merged, in m.ast);
+        }
+    }
+    if !check_package_modes(in merged.ast, inout err) {
+        return false;
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            project_field_modes(inout m.ast);
+        }
+    }
+    true
+}
+
+// The collected world numbers explicit field floors one above TyMode.
+// The zero sentinel delegates to the intrinsic mode. The world has
+// resolved aliases here, so the type and each generic bound have the
+// same meaning they will have in the ownership checker.
+const INHERIT_USAGE: u8 = 0;
+const RELAXED_USAGE: Str = "E0105: field modality would weaken ownership of '";
+
+pub fn check_field_usage(in p: CollectedProgram, inout err: ChunkSeq[u8]) {
+    if p.alias_error {
+        // Alias diagnostics take precedence over a malformed field type.
+        return;
+    }
+    for i in 0..p.adt_sites.len() {
+        let site = match p.adt_sites.try_get(i) {
+            Option::Some(site) => site,
+            Option::None => continue,
+        };
+        let adt = p.world.adt(site.adt);
+        let mut bounds = bounds_new();
+        for j in 0..w(adt.gn) {
+            let generic = p.world.generic(add(w(adt.ga), j));
+            if !generic.row {
+                bounds.set(generic.name, generic.bound);
+            }
+        }
+        for j in 0..w(adt.vn) {
+            let variant = p.world.variant(add(w(adt.va), j));
+            for k in 0..w(variant.fc) {
+                let field = p.world.field(add(w(variant.fa), k));
+                if field.modality == INHERIT_USAGE {
+                    continue;
+                }
+                let mode = read_mode(in p.types, in p.names, in p.world, field.ty, in bounds);
+                if mode > field.modality -% 1 {
+                    err.extend(in RELAXED_USAGE.as_bytes());
+                    p.names.write(field.name, inout err);
+                    err.extend(in "' at byte ".as_bytes());
+                    push_decimal(inout err, w(site.start));
+                    return;
+                }
+            }
+        }
+    }
+}

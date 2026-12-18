@@ -26,8 +26,9 @@ use self::util::{integer_suffix_start};
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_case, w_wire, w_for,
     w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
-    w_continue, w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while,
-    w_from_bits, is_float_kind_word, w_alias, w_derive, derive_bit, w_export, w_mod, w_Region
+    w_continue, w_underscore, w_super, w_const, is_primitive_word, is_argument_word,
+    is_cast_target_word, w_while, w_from_bits, is_float_kind_word, w_alias, w_derive, derive_bit,
+    w_export, w_mod, w_Region
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -213,13 +214,17 @@ fn tend(in p: P, i: u64) -> u64 {
 }
 
 // `Parser::index`: the token index of the `n`th upcoming non-trivia token.
-fn idx(in p: P, n: u64) -> u64 {
-    let j = add(w32(in p.rank, p.pos), n);
+pub fn token_index(in p: P, pos: u64, n: u64) -> u64 {
+    let j = add(w32(in p.rank, pos), n);
     if j < p.sig.len() {
         w32(in p.sig, j)
     } else {
         p.ntok -% 1
     }
+}
+
+fn idx(in p: P, n: u64) -> u64 {
+    token_index(in p, p.pos, n)
 }
 
 fn kind(in p: P) -> u8 {
@@ -305,6 +310,12 @@ fn exhaust(inout p: P, kind: u64, limit: u64) {
     let mut m = ChunkSeq::new[u8]();
     limit_message(inout m, kind, limit, p.src.len());
     diag_push_limit(inout p.d, 3, at, at, in m.as_slice(), p.max_diag);
+    drain_events(inout p);
+}
+
+// Both parser exhaustion and the limited lexer fallback keep all remaining
+// leaves up to Eof. An empty stream has no leaves or sentinel to subtract.
+fn drain_events(inout p: P) {
     loop {
         if p.pos >= p.ntok || tk(in p, p.pos) == k_eof() {
             return;
@@ -912,10 +923,14 @@ fn mode(inout p: P) -> bool {
     }
 }
 
+// Macro header spans and ordinary parameters consume the same markers.
+pub fn pass_marker(k: u8) -> bool {
+    k == k_in() || k == k_inout() || k == k_sink() || k == k_out() || k == k_escrow()
+}
+
 // `Parser::pass`: consume an optional pass marker.
 fn pass(inout p: P) -> bool {
-    let k = kind(in p);
-    if k == k_in() || k == k_inout() || k == k_sink() || k == k_out() || k == k_escrow() {
+    if pass_marker(kind(in p)) {
         bump(inout p);
         true
     } else {
@@ -2952,7 +2967,7 @@ fn type_args_inner(inout p: P) {
                 lower(inout p);
             }
         } else if tk(in p, cur) == k_lower()
-            && !is_primitive_word(tword(in p, cur))
+            && !is_argument_word(tword(in p, cur))
             && !at_path_root(in p)
             && !(tword(in p, cur) == w_dyn() && dyn_trait_start(nth(in p, 1), nth(in p, 2)))
         {
@@ -3954,8 +3969,17 @@ const PRECEDENCE: [u64; 128] = [
     0, 0, 0, 0,
 ];
 
+enum PrecedenceIndex: _ {
+    Mask = 127,
+}
+
+// Never reinterpret a malformed high token as its low-bit operator.
 pub fn precedence(k: u8) -> u64 {
-    PRECEDENCE[k & 127]
+    if k > PrecedenceIndex::Mask {
+        0
+    } else {
+        PRECEDENCE[k & PrecedenceIndex::Mask]
+    }
 }
 
 // `+%=`, `-%=` and `*%=`, which lower to a plain assignment.
@@ -4133,8 +4157,6 @@ fn postfix(inout p: P, pipe: bool) -> Ex {
     record(inout p, e)
 }
 
-// Whether `[` after `e` opens explicit type arguments of a call rather
-// than an index (`Parser::postfix_inner`).
 // Whether a bracketed argument list is followed by an associated member.
 pub fn bracket_member_at(in t: Tokens, start: u64, end: u64) -> bool {
     let mut depth: u64 = 0;
@@ -4162,28 +4184,52 @@ pub fn bracket_member_at(in t: Tokens, start: u64, end: u64) -> bool {
     false
 }
 
+// The significant tokens immediately following an opening bracket.
+// A float constructor begins an index expression even though its head
+// is also a scalar type. A bare float type still begins a generic list.
+pub fn generic_arguments(first: u8, second: u8, third: u8, word: u8, third_word: u8) -> bool {
+    if first == k_lower() {
+        return second == k_colon()
+            || (word == w_super() && second == k_colon_colon())
+            || (word == w_dyn() && dyn_trait_start(second, third))
+            || (is_argument_word(word)
+                && !(is_float_kind_word(word)
+                    && second == k_colon_colon()
+                    && third == k_lower()
+                    && third_word == w_from_bits()));
+    }
+    first == k_upper()
+        || first == k_l_bracket()
+        || first == k_fn()
+        || first == k_at()
+        || (first == k_eff() && (second == k_lower() || second == k_l_bracket()))
+        || (is_mode_kind(first) && second == k_fn())
+        || (first == k_self_kw() && second == k_colon_colon())
+}
+
+const BRACKET_FIRST: u64 = 1;
+const BRACKET_SECOND: u64 = 2;
+const BRACKET_THIRD: u64 = 3;
+
 fn generic_call(in p: P) -> bool {
-    let n1 = nth(in p, 1);
-    if n1 == k_lower() && nth(in p, 2) == k_colon() {
-        return true;
-    }
-    let t1 = idx(in p, 1);
-    if n1 == k_upper()
-        || n1 == k_l_bracket()
-        || n1 == k_fn()
-        || (n1 == k_eff() && (nth(in p, 2) == k_lower() || nth(in p, 2) == k_l_bracket()))
-        || n1 == k_at()
-        || (is_mode_kind(n1) && nth(in p, 2) == k_fn())
-    {
-        return true;
-    }
-    // `f[self::m::T](x)`, `f[super::T](x)`: a qualified type argument.
-    if (n1 == k_self_kw() || at_word(in p, 1, w_super())) && nth(in p, 2) == k_colon_colon() {
-        return true;
-    }
-    n1 == k_lower()
-        && ((tword(in p, t1) == w_dyn() && dyn_trait_start(nth(in p, 2), nth(in p, 3)))
-            || is_primitive_word(tword(in p, t1)))
+    let first = idx(in p, BRACKET_FIRST);
+    let third = idx(in p, BRACKET_THIRD);
+    generic_arguments(
+        tk(in p, first),
+        nth(in p, BRACKET_SECOND),
+        tk(in p, third),
+        tword(in p, first),
+        tword(in p, third)
+    )
+}
+
+// Return the call decision and whether the call consumes an associated member.
+fn bracket_call(in p: P, head: u8) -> (bool, bool) {
+    let typed_member = head == x_name()
+        && p.pos != 0
+        && tk(in p, p.pos -% 1) == k_upper()
+        && bracket_member_at(in p.t, idx(in p, 0), p.ntok);
+    (typed_member || generic_call(in p), typed_member)
 }
 
 fn postfix_inner(inout p: P, pipe: bool) -> Ex {
@@ -4217,11 +4263,8 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
             expect(inout p, k_r_paren());
             ex(x_call(), start, last_end(in p), hmax(e.h, a))
         } else if k == k_l_bracket() {
-            let typed_member = e.k == x_name()
-                && p.pos != 0
-                && tk(in p, p.pos -% 1) == k_upper()
-                && bracket_member_at(in p.t, idx(in p, 0), p.ntok);
-            if typed_member || generic_call(in p) {
+            let (is_call, typed_member) = bracket_call(in p, e.k);
+            if is_call {
                 type_args(inout p);
                 if typed_member {
                     expect(inout p, k_colon_colon());
@@ -4876,12 +4919,8 @@ fn parse_core_tokens(
     let nsyms = inc(t.sym_start.len());
     let mut p = parse_tokens_new(in source, sink t, sink d, nsyms, max_diag, max_depth);
     start_node(inout p, NodeKind::Module);
-    let ntok = p.ntok;
     if p.t.limited {
-        for i in 0..(ntok -% 1) {
-            p.ev.push(narrow(i));
-        }
-        p.pos = ntok -% 1;
+        drain_events(inout p);
         finish_node(inout p);
         return p;
     }
@@ -6251,12 +6290,8 @@ fn parse_profile_tokens(
     p.surface = true;
     p.template_scopes = template_scopes;
     start_node(inout p, NodeKind::Module);
-    let ntok = p.ntok;
     if p.t.limited {
-        for i in 0..(ntok -% 1) {
-            p.ev.push(narrow(i));
-        }
-        p.pos = ntok -% 1;
+        drain_events(inout p);
         finish_node(inout p);
         return p;
     }

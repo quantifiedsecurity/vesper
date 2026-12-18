@@ -9,10 +9,10 @@
 //
 // The front end (parse, check, lowering input) is the caller's, since only the
 // caller's package holds the Vesper checker: `extract_source` runs before it
-// and `extract_run` after it. `--olean-store` is not here yet.
+// and `extract_run` after it. Only an accepted audit can supply certificate bytes.
 use @vesper/proof-audit::{name_valid};
 use @vesper/proof-audit::audit::{Au, Options, join, lean_toolchain, stage_drop, stage_new};
-use @vesper/proof-audit::audit::audit as audit_module;
+use @vesper/proof-audit::audit::{audit_retaining, seq};
 use @vesper/proof-audit::json::{put_string, put_u64};
 use @vesper/proof-audit::provenance::{blake3_hex};
 use @vesper/proof-audit::strs::{
@@ -25,13 +25,14 @@ use super::contracts::{bindings};
 use super::discover::{discover};
 use super::run::{
     CONTRACTS, CONFIG, DEFAULT_TIMEOUT_SECONDS, EXTRACT, Failure, IO, KERNEL, MAX_JSON,
-    MAX_PATH_BYTES, NO_STAGE, PROOFS, RESOURCE, Ran, TOOLCHAIN, arg_at, canon, compile, failed,
-    failure, failure_io, failure_str, ok, read_source, stage_name, text, write_file
+    MAX_PATH_BYTES, NO_STAGE, PROOFS, RESOURCE, Ran, STORE, TOOLCHAIN, arg_at, canon, compile,
+    failed, failure, failure_io, failure_str, ok, read_source, stage_name, text, write_file
 };
 use self::contracts::{put_index};
 
 const EXTRACT_SCHEMA: Str = "vesper.verify-extract/1";
 const MODEL_FILE: Str = "VesperExtract.lean";
+const MODEL_ARTIFACT: Str = "VesperExtract.olean";
 const MODEL_NAME: Str = "VesperExtract";
 const WITNESS_THEOREM: Str = "VesperVerify.model_verified";
 const WITNESS_SOURCE: Str = "\nnamespace VesperVerify\ntheorem model_verified : True := trivial\nend VesperVerify\n";
@@ -66,7 +67,7 @@ struct ExOpts {
     cw_keys: Strs,
     cw_values: Strs,
     axioms: Strs,
-    has_store: bool,
+    store: ChunkSeq[u8],
     lean: ChunkSeq[u8],
     timeout: u64,
     json: bool,
@@ -84,7 +85,7 @@ fn ex_options_new() -> ExOpts {
         cw_keys: strs_new(),
         cw_values: strs_new(),
         axioms: strs_new(),
-        has_store: false,
+        store: ChunkSeq::new[u8](),
         lean: ChunkSeq::new[u8](),
         timeout: DEFAULT_TIMEOUT_SECONDS,
         json: false,
@@ -164,7 +165,11 @@ fn ex_options(in args: Strs, inout f: Failure) -> ExOpts eff [Ffi[StdEnv]] {
                 continue;
             }
             if same_str(in s, in "--olean-store") {
-                o.has_store = true;
+                o.store = arg_at(in args, i);
+                if o.store.is_empty() {
+                    f = failure_str(CONFIG, in "invalid --olean-store path");
+                    return o;
+                }
                 i = i +% 1;
                 continue;
             }
@@ -208,11 +213,9 @@ fn ex_options(in args: Strs, inout f: Failure) -> ExOpts eff [Ffi[StdEnv]] {
 }
 
 // What `extract_source` read: the command's refusal when it failed, or the
-// source (and proofs) for the front end. `declined` is an option this build
-// does not run yet (`--olean-store`).
+// source (and proofs) for the front end.
 pub struct Sourced {
     pub failed: bool,
-    pub declined: bool,
     pub r#out: ChunkSeq[u8],
     pub err: ChunkSeq[u8],
     pub path: ChunkSeq[u8],
@@ -222,7 +225,6 @@ pub struct Sourced {
 fn sourced_new() -> Sourced {
     Sourced {
         failed: false,
-        declined: false,
         r#out: ChunkSeq::new[u8](),
         err: ChunkSeq::new[u8](),
         path: ChunkSeq::new[u8](),
@@ -276,10 +278,6 @@ pub fn extract_source(in args: Strs) -> Sourced eff [Ffi[StdFs], Ffi[StdEnv]] {
     let json = json_asked(in args);
     let mut f = ok();
     let o = ex_options(in args, inout f);
-    if !failed(in f) && o.has_store {
-        s.declined = true;
-        return s;
-    }
     if !failed(in f) {
         s.path.extend(in o.source.as_slice());
         s.source = read_source(in o.source.as_slice(), inout f);
@@ -471,6 +469,37 @@ fn expected_types(in keys: Strs, inout theorems: Strs, inout types: Strs) {
     }
 }
 
+// The CLI owns Loom publication. Keep these data private to the current
+// invocation until both compilation and the kernel audit have succeeded.
+pub struct Certificate {
+    pub path: ChunkSeq[u8],
+    pub bundle: ChunkSeq[u8],
+    pub artifact: ChunkSeq[u8],
+    pub options: Strs,
+    pub json: bool
+}
+
+pub fn certificate_new() -> Certificate {
+    Certificate {
+        path: ChunkSeq::new[u8](),
+        bundle: ChunkSeq::new[u8](),
+        artifact: ChunkSeq::new[u8](),
+        options: strs_new(),
+        json: false
+    }
+}
+
+fn csv(in names: Strs) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    for i in 0..count(in names) {
+        if i != 0 {
+            result.push(COMMA_BYTE);
+        }
+        result.extend(in names.bytes[start(in names, i)..end(in names, i)]);
+    }
+    result
+}
+
 // The second part of `execute_extract`, once the front end has produced the
 // report: the audited bundle and what the command prints. A failed front end
 // is the caller's to refuse; `report` is the extraction report's text, or
@@ -478,14 +507,15 @@ fn expected_types(in keys: Strs, inout theorems: Strs, inout types: Strs) {
 pub fn extract_run(
     in args: Strs,
     in source: Slice[u8],
-    in report: Slice[u8]
+    in report: Slice[u8],
+    inout cert: Certificate
 ) -> Ran eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
     let json = json_asked(in args);
     let mut f = ok();
     let o = ex_options(in args, inout f);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !failed(in f) {
-        r#out = execute(in o, in source, in report, inout f);
+        r#out = execute(in o, in source, in report, inout cert, inout f);
     }
     if failed(in f) {
         return rejected(f, json);
@@ -497,6 +527,7 @@ fn execute(
     in o: ExOpts,
     in source: Slice[u8],
     in report: Slice[u8],
+    inout cert: Certificate,
     inout f: Failure
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -613,6 +644,7 @@ fn execute(
         in model_hash,
         in proofs_text,
         source.len(),
+        inout cert,
         inout f
     );
     stage_drop(in stage.as_slice());
@@ -631,6 +663,7 @@ fn in_stage(
     in model_hash: ChunkSeq[u8],
     in proofs_text: ChunkSeq[u8],
     input_bytes: u64,
+    inout cert: Certificate,
     inout f: Failure
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -684,7 +717,9 @@ fn in_stage(
         expected_types: expected_constants
     };
     let mut a = Au { failed: false, err: ChunkSeq::new[u8]() };
-    let audited = audit_module(inout a, in options, id());
+    let storing = !o.store.is_empty();
+    let retain = if storing { MODEL_ARTIFACT } else { "" };
+    let audited = audit_retaining(inout a, in options, id(), in retain, inout cert.artifact);
     if a.failed {
         f = failure(KERNEL, in a.err.as_slice());
         return none;
@@ -692,6 +727,34 @@ fn in_stage(
     if !audited.accepted || count(in audited.forbidden) != 0 {
         f = failure_str(KERNEL, in "generated theorem failed the kernel axiom policy");
         return none;
+    }
+    let proofs_hash = if o.has_proofs {
+        blake3_hex(in proofs_text.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if storing {
+        if cert.artifact.is_empty() {
+            f = failure_str(STORE, in "missing audited .olean artifact");
+            return none;
+        }
+        cert.json = o.json;
+        cert.path = seq(in o.store.as_slice());
+        cert.bundle = seq(in bundle.as_slice());
+        let allowed = csv(in options.allowed);
+        let selected = csv(in options.theorems);
+        push(inout cert.options, in "allowed_axioms".as_bytes());
+        push(inout cert.options, in allowed.as_slice());
+        push(inout cert.options, in "lean_model_blake3".as_bytes());
+        push(inout cert.options, in model_hash.as_slice());
+        push(inout cert.options, in "lean_version".as_bytes());
+        push(inout cert.options, in audited.version.as_slice());
+        push(inout cert.options, in "proofs_blake3".as_bytes());
+        push(inout cert.options, in proofs_hash.as_slice());
+        push(inout cert.options, in "source_blake3".as_bytes());
+        push(inout cert.options, in source_hash.as_slice());
+        push(inout cert.options, in "theorems".as_bytes());
+        push(inout cert.options, in selected.as_slice());
     }
     if o.emit_lean {
         let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -727,7 +790,6 @@ fn in_stage(
     put_string(inout r#out, in model_hash.as_slice());
     if o.has_proofs {
         put_str(inout r#out, in ",\"proofs_blake3\":");
-        let proofs_hash = blake3_hex(in proofs_text.as_slice());
         put_string(inout r#out, in proofs_hash.as_slice());
     }
     put_str(inout r#out, in ",\"input_bytes\":");
@@ -747,7 +809,10 @@ fn in_stage(
     put_str(inout r#out, in ",\"audit\":");
     let mut at: u64 = 0;
     canon(in audited.json.as_slice(), inout at, inout r#out);
-    put_str(inout r#out, in "}\n");
+    // The CLI appends the certificate and closes the object on publication.
+    if !storing {
+        put_str(inout r#out, in "}\n");
+    }
     if r#out.len() > MAX_JSON {
         f = failure_str(RESOURCE, in "verification JSON exceeds 2 MiB");
         return none;

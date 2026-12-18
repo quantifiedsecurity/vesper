@@ -1207,10 +1207,11 @@ impl Gen {
             {
                 return self.handle_refused(HANDLE_SHAPE);
             }
-            // The state's value is the instruction's one operand.
+            // Like a product argument, product state is a frame-local
+            // address. Both the initial and resumed states use one word.
             if r.stateful
                 && (!self.body_operand(in h, inc(i.a), inout ops)
-                    || self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0)))) != LANE_I64)
+                    || !effect_word(self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))))))
             {
                 return self.handle_refused(HANDLE_SHAPE);
             }
@@ -1332,15 +1333,36 @@ impl Gen {
         true
     }
 
+    // The native dispatch table keys operations by effect. A label is
+    // immaterial only if there is no dispatch in the handled computation.
+    // Specializing a checked allocation leaves just the returned address.
+    fn constant_handler_body(in self, fi: u64) -> bool {
+        let f = self.program.function(fi);
+        if f.bc != 1 {
+            return false;
+        }
+        let block = self.program.block(f.b0);
+        if block.term != Term::Return || block.ic == 0 {
+            return false;
+        }
+        for k in 0..block.ic {
+            let op = self.program.inst(add(block.i0, k)).op;
+            if op != Op::Const && op != Op::Unary {
+                return false;
+            }
+        }
+        true
+    }
+
     // Whether a handler of an effect other than `Fail` is one the plan
-    // takes: an effect with no type arguments and no label, not a region;
+    // takes: no type arguments, region or dispatch by label;
     // a `return` pattern that binds a name or nothing, or for a state the
     // pair `(value, state)`; each clause's patterns names or wildcards.
     fn effect_handler_shape(in self, r: HandlerRow) -> bool {
         if r.nargs != 0
-            || r.labelled
             || r.region
             || r.body == NO_GRAPH
+            || (r.labelled && !self.constant_handler_body(r.body))
             || r.ret_graph == NO_GRAPH
             || r.op_n == 0
         {
@@ -1622,7 +1644,7 @@ impl Gen {
     }
 
     // The words of a perform of the operation at `depth` and `index`
-    // (`INST_PERFORM`): the arguments as operands (`Pass::Sink` words), then
+    // (`INST_PERFORM`): the arguments as operands (owned or plain borrowed words), then
     // the handler's depth and the operation's index. False for a call that
     // is not one of those.
     pub fn body_perform(
@@ -1652,10 +1674,14 @@ impl Gen {
         }
         for k in 0..nargs {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            if self.program.op(at) != PASS_SINK || !self.body_operand(in h, inc(at), inout ops) {
+            let pass = self.program.op(at);
+            if (pass != PASS_SINK && pass != PASS_IN)
+                || !self.body_operand(in h, inc(at), inout ops)
+            {
                 return false;
             }
-            if !effect_word(self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k))))) {
+            let ty = n32(u64_at(in h.vty, u64_at(in ops, k)));
+            if !effect_word(self.body_lane(ty)) || (pass == PASS_IN && !self.body_inline_type(ty)) {
                 return false;
             }
         }
@@ -1769,7 +1795,7 @@ impl Gen {
                 return false;
             }
             let lane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, inc(k)))));
-            if !effect_word(lane) || (k != 0 && lane != LANE_I64) {
+            if !effect_word(lane) {
                 return false;
             }
         }

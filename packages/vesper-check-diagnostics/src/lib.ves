@@ -4799,6 +4799,70 @@ fn checked_modal(
     checked_projection(in source, in a, standalone, builtin_from, scan_len, inout d)
 }
 
+// The package backend owns its runtime projection. Require a complete clean
+// proof check here before it is allowed to remove any source obligations.
+pub fn checked_ghost_proof(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
+    // Match checked_core's order. In particular, clock forcing in a ghost
+    // binding violates the clock contract before the generic effect gate.
+    // Elaborate a copy so the runtime projection still sees source names.
+    if has_contracts(in a) {
+        let mut prepared = ast_clone_in_heap(in a);
+        if let Option::Some(problem) = elaborate_contracts(inout prepared) {
+            detail.extend(in problem_code(problem.reason).as_bytes());
+            detail.extend(in ": ".as_bytes());
+            detail.extend(in problem_message(problem.reason).as_bytes());
+            detail.extend(in " at byte ".as_bytes());
+            push_decimal(inout detail, widen_u64(problem.start));
+            return false;
+        }
+        return checked_ghost_projection(in source, in prepared, inout detail);
+    }
+    checked_ghost_projection(in source, in a, inout detail)
+}
+
+fn checked_ghost_projection(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
+    let mut d = diags_new();
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    if check_ghost(in a, inout gate) || check_modal(in a, inout gate, inout d.proof_ops) {
+        if let Option::Some(rejection) = gate {
+            detail.extend(in gate_code(rejection.reason).as_bytes());
+            detail.extend(in ": ".as_bytes());
+            detail.extend(in gate_message(rejection.reason).as_bytes());
+            detail.extend(in " at byte ".as_bytes());
+            push_decimal(inout detail, rejection.start);
+        }
+        return false;
+    }
+    let proof = project(in a, source.len(), false);
+    // A generic bound on `Eq`, `Ord` or `Hash` needs the builtin prelude, as
+    // in the package check (`checked_package`).
+    let reason = match builtins_in_module(in source, in proof) {
+        ModuleBuiltins::NotInjected =>
+            checked_projection(in source, in proof, true, NO_BUILTINS, source.len(), inout d),
+        ModuleBuiltins::Rejected(errors) => {
+            report_derive_errors(in errors, inout d);
+            ChunkSeq::new[u8]()
+        },
+        ModuleBuiltins::Injected(injection) =>
+            checked_package_injected(in proof, in injection, inout d),
+    };
+    if let Option::Some(diag) = d.rows.try_get(0) {
+        detail.extend(in d.text[diag.code_a..diag.code_b]);
+        detail.extend(in ": ".as_bytes());
+        detail.extend(in d.text[diag.msg_a..diag.msg_b]);
+        detail.extend(in " at byte ".as_bytes());
+        push_decimal(inout detail, diag.start);
+        return false;
+    }
+    // The merged proof projection must yield exactly one checked module.
+    if !is_clean_decline(in reason.as_slice()) || d.clean.len() != 1 {
+        detail.extend(in "ghost proof check incomplete: ".as_bytes());
+        detail.extend(in reason.as_slice());
+        return false;
+    }
+    true
+}
+
 fn checked_projection(
     in source: Str,
     in a: Ast,

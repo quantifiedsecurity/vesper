@@ -8,6 +8,7 @@ use @vesper/front::parse::{
     MODE_PINNED_BIT
 };
 use @vesper/check-data::util::{n32, u32_at};
+use self::modal_transfer::{Wrapper, type_wrapper, bound_matches, bound_bits};
 
 // Source modalities. Compute the reachable restrictions of each nominal
 // type to a fixed point, including recursive types and all enum variants.
@@ -107,11 +108,12 @@ pub fn needs_capsule(in a: Ast) -> bool {
     names_type(in a, CAPSULE) || has_marker(in a, SEAL, EX_NAME) || has_marker(in a, OPEN, EX_NAME)
 }
 
+pub fn has_mode_spec(in a: Ast) -> bool {
+    names_type(in a, MODE_SPEC_TYPE_NAME) || has_marker(in a, MODE_SPEC_TYPE_NAME, EX_BINARY)
+}
+
 pub fn has_modal(in a: Ast) -> bool {
-    names_type(in a, MODE_SPEC_TYPE_NAME)
-        || has_marker(in a, MODE_SPEC_TYPE_NAME, EX_BINARY)
-        || has_ghost(in a)
-        || needs_capsule(in a)
+    has_mode_spec(in a) || has_ghost(in a) || needs_capsule(in a)
 }
 
 pub fn mask(in a: Ast, t: u32) -> u64 {
@@ -122,13 +124,16 @@ pub fn bound(in a: Ast, owner: u32, param: u32) -> u64 {
     let mut bits: u64 = 0;
     for i in 0..a.m_bounds.len() {
         if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
-            if b.owner == owner && b.param == param {
+            if bound_matches(owner, param, b.owner, b.param) {
                 if let Option::Some(r) = a.trait_refs.at(widen_u64(b.trait_ref)) {
-                    if r.name == symbol(in a, MODE_SPEC_TYPE_NAME) {
-                        bits = bits | mask(in a, list_at(in a, r.args, 0));
-                    } else if r.name == symbol(in a, GHOST_DECL_NAME) {
-                        bits = bits | ERASED;
-                    }
+                    let modes = symbol(in a, MODE_SPEC_TYPE_NAME);
+                    let value = if r.name == modes {
+                        mask(in a, list_at(in a, r.args, 0))
+                    } else {
+                        0
+                    };
+                    bits = bits
+                        | bound_bits(r.name, modes, symbol(in a, GHOST_DECL_NAME), value, ERASED);
                 }
             }
         }
@@ -136,27 +141,32 @@ pub fn bound(in a: Ast, owner: u32, param: u32) -> u64 {
     bits
 }
 
+fn wrapper(in a: Ast, kind: u8, name: u32) -> Wrapper {
+    if kind != TYPE_NAMED {
+        return Wrapper::Plain;
+    }
+    type_wrapper(
+        name,
+        symbol(in a, MODE_SPEC_TYPE_NAME),
+        symbol(in a, GHOST_TYPE_NAME),
+        symbol(in a, GHOST_MEASURE_TYPE_NAME)
+    )
+}
+
 pub fn base_type(in a: Ast, t: u32) -> u32 {
     let ty = type_at(in a, t);
-    if ty.kind == TYPE_NAMED
-        && (ty.a == symbol(in a, MODE_SPEC_TYPE_NAME)
-            || ty.a == symbol(in a, GHOST_TYPE_NAME)
-            || ty.a == symbol(in a, GHOST_MEASURE_TYPE_NAME))
-    {
-        return base_type(in a, list_at(in a, ty.b, 0));
+    match wrapper(in a, ty.kind, ty.a) {
+        Wrapper::Plain => t,
+        _ => base_type(in a, list_at(in a, ty.b, 0)),
     }
-    t
 }
 
 pub fn annotation(in a: Ast, t: u32) -> u64 {
     let ty = type_at(in a, t);
-    if ty.kind == TYPE_NAMED {
-        if ty.a == symbol(in a, MODE_SPEC_TYPE_NAME) {
-            return mask(in a, list_at(in a, ty.b, 1));
-        }
-        if ty.a == symbol(in a, GHOST_TYPE_NAME) || ty.a == symbol(in a, GHOST_MEASURE_TYPE_NAME) {
-            return annotation(in a, list_at(in a, ty.b, 0)) | ERASED;
-        }
+    match wrapper(in a, ty.kind, ty.a) {
+        Wrapper::Plain => 0,
+        Wrapper::Modes =>
+            mask(in a, list_at(in a, ty.b, 1)) | annotation(in a, list_at(in a, ty.b, 0)),
+        Wrapper::Ghost => annotation(in a, list_at(in a, ty.b, 0)) | ERASED,
     }
-    0
 }

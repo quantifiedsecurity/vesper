@@ -27,6 +27,10 @@ use @vesper/place-ir-lower::ast::{
 };
 use @vesper/place-ir-lower::lower::{L, clause_free_names, closure_free_names, free_names_new};
 use @vesper/place-ir-lower::ops::{is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled};
+use self::cfg::{
+    FIND_NOT_IN, POP, RESERVE, RESIZE, STRING_AS_BYTES, STRING_LEN, STRING_PUSH, STRING_PUSH_CHAR,
+    STRING_RESERVE, STRING_TRY_BYTE
+};
 use self::ast::{
     Ast,
     EffDecl,
@@ -47,6 +51,7 @@ use self::ast::{
     Q_AS_SLICE,
     Q_CLEAR,
     Q_EXTEND,
+    Q_FIND_NOT_IN,
     Q_FINISH,
     Q_GET,
     Q_IS_EMPTY,
@@ -57,6 +62,12 @@ use self::ast::{
     Q_PUSH,
     Q_RESERVE,
     Q_SET,
+    Q_RESIZE,
+    Q_STRING_BYTES,
+    Q_STRING_LEN,
+    Q_STRING_PUSH,
+    Q_STRING_PUSH_CHAR,
+    Q_STRING_TRY_BYTE,
     Q_SUB_SLICE,
     Q_TRUNCATE,
     Q_TRY_GET,
@@ -127,7 +138,7 @@ const HANDLE_ENTRY_METHOD: u64 = 2;
 const HANDLE_ENTRY_OTHER: u64 = 3;
 
 const INOUT_SLICE_MSG: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
-const STR_SUBSTR_MSG: Str = "Lean extraction does not model the string operation 'substr' yet (strings are modeled as Lean String literals only)";
+const STR_SUBSTR_MSG: Str = "Lean extraction does not model the string operation 'substr' yet";
 const FLOAT_REFUSAL_PREFIX: Str = "Lean extraction does not model the float intrinsic '";
 const FLOAT_REFUSAL_SUFFIX: Str = "' yet (vesper.float.ieee754/1: only + - * /, negation and comparisons of f32 and f64 are modeled)";
 
@@ -302,7 +313,7 @@ fn seq_code_from_label(in names: Names, label: u32) -> u64 {
     if spells(in names, label, in "Push") {
         return Q_PUSH;
     }
-    if spells(in names, label, in "Pop") {
+    if spells(in names, label, in POP) {
         return Q_POP;
     }
     if spells(in names, label, in "Get") || spells(in names, label, in "SliceGet") {
@@ -326,7 +337,7 @@ fn seq_code_from_label(in names: Names, label: u32) -> u64 {
     if spells(in names, label, in "Truncate") {
         return Q_TRUNCATE;
     }
-    if spells(in names, label, in "Reserve") {
+    if spells(in names, label, in RESERVE) {
         return Q_RESERVE;
     }
     if spells(in names, label, in "Extend") {
@@ -335,8 +346,14 @@ fn seq_code_from_label(in names: Names, label: u32) -> u64 {
     if spells(in names, label, in "Finish") {
         return Q_FINISH;
     }
+    if spells(in names, label, in RESIZE) {
+        return Q_RESIZE;
+    }
     if spells(in names, label, in "AsSlice") {
         return Q_AS_SLICE;
+    }
+    if spells(in names, label, in FIND_NOT_IN) {
+        return Q_FIND_NOT_IN;
     }
     if spells(in names, label, in "SubSlice") {
         return Q_SUB_SLICE;
@@ -345,31 +362,31 @@ fn seq_code_from_label(in names: Names, label: u32) -> u64 {
 }
 
 fn str_op_name(in names: Names, label: u32) -> Str {
-    if spells(in names, label, in "Str(Len)") {
+    if spells(in names, label, in STRING_LEN) {
         return "len";
     }
     if spells(in names, label, in "Str(ByteAt)") {
         return "byte_at";
     }
-    if spells(in names, label, in "Str(TryByteAt)") {
+    if spells(in names, label, in STRING_TRY_BYTE) {
         return "try_byte_at";
     }
     if spells(in names, label, in "Str(AsStr)") {
         return "as_str";
     }
-    if spells(in names, label, in "Str(AsBytes)") {
+    if spells(in names, label, in STRING_AS_BYTES) {
         return "as_bytes";
     }
-    if spells(in names, label, in "Str(PushStr)") {
+    if spells(in names, label, in STRING_PUSH) {
         return "push_str";
     }
-    if spells(in names, label, in "Str(PushChar)") {
+    if spells(in names, label, in STRING_PUSH_CHAR) {
         return "push_char";
     }
     if spells(in names, label, in "Str(Clear)") {
         return "clear";
     }
-    if spells(in names, label, in "Str(Reserve)") {
+    if spells(in names, label, in STRING_RESERVE) {
         return "reserve";
     }
     ""
@@ -401,7 +418,7 @@ fn push_seq_refusal(
         let mut msg = ChunkSeq::new[u8]();
         push_bytes(in "Lean extraction does not model the string operation '", inout msg);
         push_bytes(in op, inout msg);
-        push_bytes(in "' yet (strings are modeled as Lean String literals only)", inout msg);
+        push_bytes(in "' yet", inout msg);
         let sym = ctx.names.intern(in msg.as_slice());
         r#out.push(ROUTE_REFUSAL);
         r#out.push(w(sym));
@@ -468,6 +485,40 @@ fn push_seq_route(
     } else if ex.n > 0 {
         let arg0 = lower.ex(lower.x(add(ex.b, CALL_ARG_VALUE_OFFSET)));
         first_ty = expr_type_id(inout ctx, arg0.s0, arg0.s1);
+    }
+    if widen_u64(callee.kind) == X_FIELD && is_text_ty(in ctx, first_ty) {
+        if ex.n == 0 && spells(in ctx.names, res.label, in STRING_AS_BYTES) {
+            r#out.push(ROUTE_CODE);
+            r#out.push(Q_STRING_BYTES);
+            return;
+        }
+        if ex.n == 0 && spells(in ctx.names, res.label, in STRING_LEN) {
+            r#out.push(ROUTE_CODE);
+            r#out.push(Q_STRING_LEN);
+            return;
+        }
+        if ex.n == 1 && spells(in ctx.names, res.label, in STRING_TRY_BYTE) {
+            r#out.push(ROUTE_CODE);
+            r#out.push(Q_STRING_TRY_BYTE);
+            return;
+        }
+        if ex.n == 1 && ctx.types.name(first_ty) == ctx.world.k.string {
+            if spells(in ctx.names, res.label, in STRING_PUSH) {
+                r#out.push(ROUTE_CODE);
+                r#out.push(Q_STRING_PUSH);
+                return;
+            }
+            if spells(in ctx.names, res.label, in STRING_PUSH_CHAR) {
+                r#out.push(ROUTE_CODE);
+                r#out.push(Q_STRING_PUSH_CHAR);
+                return;
+            }
+            if spells(in ctx.names, res.label, in STRING_RESERVE) {
+                r#out.push(ROUTE_CODE);
+                r#out.push(Q_RESERVE);
+                return;
+            }
+        }
     }
     let operation = if widen_u64(callee.kind) == X_FIELD {
         n32(callee.b)

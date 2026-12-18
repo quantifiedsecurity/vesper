@@ -28,7 +28,8 @@ use @vesper/cranelift-native::api::{
     define_trampoline, linkage_preemptible, seal_all_blocks, Module, Builder, Data
 };
 use @vesper/codegen-control-emit::{
-    emit_session_data_offset, emit_session_exit, emit_session_park_emit, emit_session_park_prep
+    CTX_RESULT, EXIT_FAILED, emit_session_exit, session_data_addr_v2, session_park_emit_v2,
+    session_park_prep_v2, SessionParkEmit
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
@@ -675,29 +676,13 @@ const INST_DISARM_BOXES: u64 = 154;
 const INST_EXIT_JOIN: u64 = 155;
 const INST_SESSION_PARK: u64 = 156;
 
-// Fiber ABI v2 offsets and tags (`crates/vesper-fiber-abi/src/abi.rs`).
-const SESSION_CTX_EVIDENCE: i32 = 48;
-const SESSION_CTX_DATA_BASE: i32 = 56;
-const SESSION_CTX_PARK: u64 = 72;
-const SESSION_CTX_RESULT: i32 = 160;
-const SESSION_EV_SLOTS: i32 = 8;
-const SESSION_SLOT_SIZE: u64 = 32;
-const SESSION_SLOT_ID: i32 = 0;
-const SESSION_SLOT_FN: i32 = 16;
-const SESSION_SLOT_STATE: i32 = 24;
-const SESSION_PARK_EVIDENCE: u64 = 0;
-const SESSION_PARK_OP: u64 = 8;
-const SESSION_PARK_FLAGS: u64 = 12;
-const SESSION_PARK_ARG0: u64 = 16;
-const SESSION_PARK_ARG1: u64 = 24;
-const SESSION_RES_EVIDENCE: i32 = 24;
-const SESSION_RES_KIND: i32 = 0;
-const SESSION_RES_VALUE: i32 = 8;
-const SESSION_RES_DATA_BASE: i32 = 16;
-const SESSION_KIND_VALUE: i64 = 0;
-const SESSION_KIND_ERROR: i64 = 1;
-const SESSION_KIND_CANCELLED: i64 = 2;
-const SESSION_EXIT_FAILED: i64 = 1;
+// Both failure paths have stored the error and released their drop slots.
+// The result identifies the instance. The zero belongs to the dead block.
+fn session_failure(inout b: Builder, ctx: Value, index: u64) -> Value {
+    let code = ins_iconst(inout b, ty_i64(), wrapping_i64((index +% 1)));
+    emit_session_exit(inout b, ctx, CTX_RESULT, EXIT_FAILED, 0, code, true);
+    ins_iconst(inout b, ty_i64(), 0)
+}
 
 pub copy struct SessionEmit {
     active: bool,
@@ -1549,6 +1534,55 @@ fn wide_division(wb: u64) -> bool {
     wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM
 }
 
+copy struct InstHeader {
+    kind_word: u64,
+    never_call: bool,
+    replayed: bool,
+    refresh_only: bool,
+    kind: u64,
+    dest: u64,
+    post: u64,
+    location: u64,
+    planned: bool,
+}
+
+fn read_inst_header(inout w: Words) -> InstHeader {
+    let kind_word = w.next();
+    let never_call = (kind_word & NEVER_CALL) != 0;
+    let replayed = (kind_word & REPLAYED) != 0;
+    let refresh_only = (kind_word & REFRESH_ONLY) != 0;
+    let kind = kind_word & (NEVER_CALL -% 1);
+    let dest = w.next();
+    let post = w.next();
+    let location = w.next();
+    InstHeader {
+        kind_word: kind_word,
+        never_call: never_call,
+        replayed: replayed,
+        refresh_only: refresh_only,
+        kind: kind,
+        dest: dest,
+        post: post,
+        location: location,
+        planned: kind == INST_PLANNED,
+    }
+}
+
+fn operand_words(inout w: Words, inout ops: ChunkSeq[u64]) -> u64 {
+    let n = w.next();
+    for k in 0..n {
+        ops.push(w.next());
+    }
+    n
+}
+
+fn planned_packet(inout b: Builder, inout w: Words, optimize: bool, x: Value, y: Value) -> Value {
+    let request = w.next();
+    let a = w.next();
+    let k = w.next();
+    planned(inout b, wrapping_u32(request), a, k, optimize, x, y)
+}
+
 fn at32(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
@@ -1558,6 +1592,40 @@ fn at32(in s: Slice[u32], i: u64) -> u32 {
 
 fn at64(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
+}
+
+// A shadowing continuation with the wrong arity is a refusal, even if
+// an outer binding of that name would have accepted the arguments.
+fn continuation_slot(
+    in names: ChunkSeq[u64],
+    in params: ChunkSeq[u64],
+    name: u64,
+    operands: u64
+) -> u64 {
+    let mut at = NONE64;
+    let mut k = names.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = k -% 1;
+        if at64(in names.as_slice(), k) == name {
+            at = k;
+            break;
+        }
+    }
+    if at == NONE64 || operands == 0 || at64(in params.as_slice(), at) != (operands -% 1) {
+        return NONE64;
+    }
+    at
+}
+
+// Skip the indirect callee. Preserve the order of the result and the
+// new state when supplying arguments to the continuation block.
+fn resume_values(in values: ChunkSeq[u32], in ops: ChunkSeq[u64], inout args: ChunkSeq[u32]) {
+    for j in 1..ops.len() {
+        args.push(at32(in values.as_slice(), at64(in ops.as_slice(), j)));
+    }
 }
 
 // The words of `s` from `from` on.
@@ -3012,6 +3080,17 @@ impl Body {
         } else {
             for k in 0..ops.len() {
                 self.read(inout b, at64(in ops.as_slice(), k));
+            }
+        }
+    }
+
+    fn operand_receivers(inout self, in ops: ChunkSeq[u64]) {
+        // A read of a slice parameter read at entry is its receiver.
+        for k in 0..ops.len() {
+            let i = at64(in ops.as_slice(), k);
+            let receiver = self.entry_read(i);
+            if !is_invalid(receiver) {
+                let ok = self.values.try_set(i, receiver.id);
             }
         }
     }
@@ -4617,11 +4696,10 @@ impl Body {
     ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
-            let dest = emit_session_data_offset(
+            let dest = session_data_addr_v2(
                 inout b,
                 ptr,
                 self.session.ctx,
-                SESSION_CTX_DATA_BASE,
                 self.session.failure_offset
             );
             let mut offset: u64 = 0;
@@ -4643,17 +4721,7 @@ impl Body {
             }
             self.abort_drops(inout b, inout m);
             self.drop_all(inout b, inout m);
-            let code = ins_iconst(inout b, ty_i64(), wrapping_i64(index +% 1));
-            emit_session_exit(
-                inout b,
-                self.session.ctx,
-                SESSION_CTX_RESULT,
-                SESSION_EXIT_FAILED,
-                0,
-                code,
-                true
-            );
-            return ins_iconst(inout b, ty_i64(), 0);
+            return session_failure(inout b, self.session.ctx, index);
         }
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
@@ -4683,28 +4751,17 @@ impl Body {
     ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
-            let dest = emit_session_data_offset(
+            let dest = session_data_addr_v2(
                 inout b,
                 ptr,
                 self.session.ctx,
-                SESSION_CTX_DATA_BASE,
                 self.session.failure_offset
             );
             let value = coerce(inout b, error, kind, self.optimize);
             ins_store(inout b, PLAIN, value, dest, 0);
             self.abort_drops(inout b, inout m);
             self.drop_all(inout b, inout m);
-            let code = ins_iconst(inout b, ty_i64(), wrapping_i64(index +% 1));
-            emit_session_exit(
-                inout b,
-                self.session.ctx,
-                SESSION_CTX_RESULT,
-                SESSION_EXIT_FAILED,
-                0,
-                code,
-                true
-            );
-            return ins_iconst(inout b, ty_i64(), 0);
+            return session_failure(inout b, self.session.ctx, index);
         }
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
@@ -4734,6 +4791,59 @@ impl Body {
             ins_store(inout b, PLAIN, bv, dst, wrapping_i32(off));
             off = off +% 1;
         }
+    }
+
+    // Keep the buffer address for the value continuation's copy back.
+    fn park_request(
+        in self,
+        inout b: Builder,
+        ptr: Ty,
+        depth: u64,
+        op_tag: u64,
+        has_buffer: bool,
+        buf_len: u64,
+        staging_offset: u64,
+        buf_local: u64,
+        buf_is_scalar: bool
+    ) -> (SessionParkEmit, Value) {
+        let prep = session_park_prep_v2(
+            inout b,
+            ptr,
+            self.session.ctx,
+            depth,
+            has_buffer,
+            wrapping_i64(staging_offset)
+        );
+        let mut buf_ptr = Value { id: invalid() };
+        if has_buffer {
+            if buf_is_scalar {
+                let v = use_var(inout b, var_at(in self.locals, buf_local));
+                ins_store(inout b, PLAIN, v, prep.staged, 0);
+            } else {
+                buf_ptr = use_var(inout b, var_at(in self.locals, buf_local));
+                self.copy_buf_bytes(inout b, buf_ptr, prep.staged, buf_len);
+            }
+        }
+        let arg0 = if has_buffer { wrapping_i64(buf_len) } else { 0 };
+        let arg1 = if has_buffer {
+            wrapping_i64(staging_offset)
+        } else {
+            0
+        };
+        let em = session_park_emit_v2(
+            inout b,
+            ptr,
+            self.session.park_fn,
+            self.session.ctx,
+            prep.identity,
+            wrapping_i64(op_tag),
+            arg0,
+            arg1,
+            self.session.violation,
+            has_buffer,
+            wrapping_i64(staging_offset)
+        );
+        (em, buf_ptr)
     }
 
     fn emit_session_park(
@@ -4766,62 +4876,16 @@ impl Body {
         }
         let ptr = module_pointer_type(in m);
         let r#out = self.storage(inout b, in m, result_size);
-        let prep = emit_session_park_prep(
+        let (em, buf_ptr) = self.park_request(
             inout b,
             ptr,
-            self.session.ctx,
             depth,
+            op_tag,
             has_buffer,
-            wrapping_i64(staging_offset),
-            SESSION_CTX_EVIDENCE,
-            SESSION_EV_SLOTS,
-            SESSION_SLOT_SIZE,
-            SESSION_SLOT_ID,
-            SESSION_SLOT_FN,
-            SESSION_SLOT_STATE,
-            SESSION_CTX_DATA_BASE
-        );
-        let mut buf_ptr = Value { id: invalid() };
-        if has_buffer {
-            if buf_is_scalar {
-                let v = use_var(inout b, var_at(in self.locals, buf_local));
-                ins_store(inout b, PLAIN, v, prep.staged, 0);
-            } else {
-                buf_ptr = use_var(inout b, var_at(in self.locals, buf_local));
-                self.copy_buf_bytes(inout b, buf_ptr, prep.staged, buf_len);
-            }
-        }
-        let arg0 = if has_buffer { wrapping_i64(buf_len) } else { 0 };
-        let arg1 = if has_buffer {
-            wrapping_i64(staging_offset)
-        } else {
-            0
-        };
-        let em = emit_session_park_emit(
-            inout b,
-            ptr,
-            self.session.park_fn,
-            self.session.ctx,
-            prep.identity,
-            wrapping_i64(op_tag),
-            arg0,
-            arg1,
-            self.session.violation,
-            has_buffer,
-            wrapping_i64(staging_offset),
-            SESSION_CTX_PARK,
-            SESSION_PARK_EVIDENCE,
-            SESSION_PARK_OP,
-            SESSION_PARK_FLAGS,
-            SESSION_PARK_ARG0,
-            SESSION_PARK_ARG1,
-            SESSION_RES_EVIDENCE,
-            SESSION_RES_KIND,
-            SESSION_RES_VALUE,
-            SESSION_RES_DATA_BASE,
-            SESSION_KIND_VALUE,
-            SESSION_KIND_ERROR,
-            SESSION_KIND_CANCELLED
+            buf_len,
+            staging_offset,
+            buf_local,
+            buf_is_scalar
         );
         let park_join = create_block(inout b);
         // `on_value` (current block): copy buffer back if Read, store value ctor.
@@ -7469,6 +7533,70 @@ impl Body {
         result
     }
 
+    fn resolve_operands(inout self, inout b: Builder, kind_word: u64, in ops: ChunkSeq[u64]) {
+        if (kind_word & NO_READ) == 0 {
+            self.read_operands(inout b, in ops);
+        }
+        self.operand_receivers(in ops);
+    }
+
+    fn operand_values(
+        inout self,
+        inout b: Builder,
+        kind_word: u64,
+        dest: u64,
+        location: u64,
+        n: u64,
+        in ops: ChunkSeq[u64]
+    ) -> (Value, Value, Value) {
+        // `set_location`, after the operands' reads; the arm's own
+        // `expr_located` sets and restores the same location.
+        if self.locations && location != NO_LOCATION {
+            set_srcloc(inout b, wrapping_u32(location));
+            self.cur_loc = location;
+        }
+        let none = Value { id: invalid() };
+        if (kind_word & ABORT_DROP) != 0 && self.join == invalid() {
+            self.abort_drop = self.value(dest);
+        }
+        let x = if n >= 1 {
+            self.value(at64(in ops.as_slice(), 0))
+        } else {
+            none
+        };
+        let y = if n >= 2 {
+            self.value(at64(in ops.as_slice(), 1))
+        } else {
+            none
+        };
+        let z = if n >= 3 {
+            self.value(at64(in ops.as_slice(), 2))
+        } else {
+            none
+        };
+        (x, y, z)
+    }
+
+    fn publish_result(
+        inout self,
+        inout b: Builder,
+        dest: u64,
+        post: u64,
+        replayed: bool,
+        v: Value
+    ) -> bool {
+        // A value built in a field of a later constructor is built there.
+        if self.field_home(dest) != NONE64 && !self.is_placed(dest) {
+            return false;
+        }
+        let v = body_coerce(inout b, v, post, self.optimize);
+        let ok = self.values.try_set(dest, v.id);
+        if !replayed {
+            def_var(inout b, var_at(in self.registers, dest), v);
+        }
+        true
+    }
+
     fn jump_pair(
         inout self.{call_args},
         inout b.{raw}: Builder,
@@ -7514,18 +7642,16 @@ impl Body {
         inout w: Words,
         inout ops: ChunkSeq[u64]
     ) -> bool {
-        let kind_word = w.next();
-        let never_call = (kind_word & NEVER_CALL) != 0;
-        let replayed = (kind_word & REPLAYED) != 0;
-        let refresh_only = (kind_word & REFRESH_ONLY) != 0;
-        let kind = kind_word & (NEVER_CALL -% 1);
-        let dest = w.next();
-        let post = w.next();
-        let location = w.next();
-        let n = w.next();
-        for k in 0..n {
-            ops.push(w.next());
-        }
+        let head = read_inst_header(inout w);
+        let kind_word = head.kind_word;
+        let never_call = head.never_call;
+        let replayed = head.replayed;
+        let refresh_only = head.refresh_only;
+        let kind = head.kind;
+        let dest = head.dest;
+        let post = head.post;
+        let location = head.location;
+        let n = operand_words(inout w, inout ops);
         if kind == INST_DISARM_BOXES {
             if dest == 0 || dest > self.abort_boxes.len() {
                 return false;
@@ -7565,17 +7691,7 @@ impl Body {
             }
             return true;
         }
-        if (kind_word & NO_READ) == 0 {
-            self.read_operands(inout b, in ops);
-        }
-        // A read of a slice parameter read at entry is its receiver.
-        for k in 0..ops.len() {
-            let i = at64(in ops.as_slice(), k);
-            let receiver = self.entry_read(i);
-            if !is_invalid(receiver) {
-                let ok = self.values.try_set(i, receiver.id);
-            }
-        }
+        self.resolve_operands(inout b, kind_word, in ops);
         if refresh_only {
             // The walk names each argument (`ir_temp`) before the repeated
             // read; the receiver's is made by the call, after it.
@@ -7585,31 +7701,7 @@ impl Body {
             }
             return true;
         }
-        // `set_location`, after the operands' reads; the arm's own
-        // `expr_located` sets and restores the same location.
-        if self.locations && location != NO_LOCATION {
-            set_srcloc(inout b, wrapping_u32(location));
-            self.cur_loc = location;
-        }
-        let none = Value { id: invalid() };
-        if (kind_word & ABORT_DROP) != 0 && self.join == invalid() {
-            self.abort_drop = self.value(dest);
-        }
-        let x = if n >= 1 {
-            self.value(at64(in ops.as_slice(), 0))
-        } else {
-            none
-        };
-        let y = if n >= 2 {
-            self.value(at64(in ops.as_slice(), 1))
-        } else {
-            none
-        };
-        let z = if n >= 3 {
-            self.value(at64(in ops.as_slice(), 2))
-        } else {
-            none
-        };
+        let (x, y, z) = self.operand_values(inout b, kind_word, dest, location, n, in ops);
         if kind == INST_TMC_ARGS {
             self.tmc_args.clear();
             for k in 0..n {
@@ -7617,11 +7709,8 @@ impl Body {
             }
             return true;
         }
-        let v = if kind == INST_PLANNED {
-            let request = w.next();
-            let a = w.next();
-            let k = w.next();
-            let r = planned(inout b, wrapping_u32(request), a, k, self.optimize, x, y);
+        let v = if head.planned {
+            let r = planned_packet(inout b, inout w, self.optimize, x, y);
             if is_invalid(r) {
                 return false;
             }
@@ -8834,7 +8923,7 @@ impl Body {
             } else if iex == IEX_BIT_UNARY {
                 let src_var = temp(inout b, x);
                 let src = operand(inout b, src_var, k0, self.optimize);
-                let raw = emit_bit_builtin(inout b, sub, ik, src, none);
+                let raw = emit_bit_builtin(inout b, sub, ik, src, Value { id: invalid() });
                 coerce(inout b, raw, rk, self.optimize)
             } else if iex == IEX_BIT_BINARY {
                 let lv = temp(inout b, x);
@@ -9379,7 +9468,7 @@ impl Body {
             let store = w.next();
             let hole = (kind_word & TMC_BOX) != 0;
             let value = if hole {
-                none
+                Value { id: invalid() }
             } else {
                 self.value(at64(in ops.as_slice(), 0))
             };
@@ -9882,14 +9971,8 @@ impl Body {
         } else {
             return false;
         };
-        // A value built in a field of a later constructor is built there.
-        if self.field_home(dest) != NONE64 && !self.is_placed(dest) {
+        if !self.publish_result(inout b, dest, post, replayed, v) {
             return false;
-        }
-        let v = body_coerce(inout b, v, post, self.optimize);
-        let ok = self.values.try_set(dest, v.id);
-        if !replayed {
-            def_var(inout b, var_at(in self.registers, dest), v);
         }
         if (kind_word & TMC_FINISH) != 0 && !self.tmc_finish(inout b) {
             return false;
@@ -9940,11 +10023,7 @@ impl Body {
         true
     }
 
-    // A block's terminator, after its operands' reads.
-    // The rest of a graph after its locals (`ir_graph_at`): each value's
-    // register, the blocks' parameters, then each block in the lowering
-    // order, sealed on the way, with its instructions and terminator.
-    fn graph_rest(inout self, inout b: Builder, inout m: Module, inout w: Words, nb: u64) -> bool {
+    fn declare_registers(inout self, inout b: Builder, inout w: Words) -> (u64, u64) {
         let nv = w.next();
         let lanes = w.at;
         for k in 0..nv {
@@ -9954,6 +10033,15 @@ impl Body {
             self.values.push(invalid());
         }
         self.refresh_all = !self.optimize && nv <= FULL_REFRESH_VALUES;
+        (nv, lanes)
+    }
+
+    // A block's terminator, after its operands' reads.
+    // The rest of a graph after its locals (`ir_graph_at`): each value's
+    // register, the blocks' parameters, then each block in the lowering
+    // order, sealed on the way, with its instructions and terminator.
+    fn graph_rest(inout self, inout b: Builder, inout m: Module, inout w: Words, nb: u64) -> bool {
+        let (nv, lanes) = self.declare_registers(inout b, inout w);
         // Block parameters, and where each block's list is.
         let mut starts = checkout(inout self.free_words);
         for bi in 0..nb {
@@ -10581,6 +10669,45 @@ impl Body {
         p
     }
 
+    fn graph_blocks(inout self, inout b: Builder, inout w: Words) -> u64 {
+        let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let entry = create_block(inout b);
+        ins_jump(inout b, entry, in no_args.as_slice());
+        switch_to_block(inout b, entry);
+        let nb = w.next();
+        self.blocks.push(entry.id);
+        for k in 1..nb {
+            self.blocks.push(create_block(inout b).id);
+        }
+        nb
+    }
+
+    fn graph_homes(inout self, inout w: Words) {
+        // The values built in a field of a later constructor, or inside a
+        // write's destination, as the function's own plan lists them.
+        let nfield = w.next() *% FIELD_HOME_WORDS;
+        for k in 0..nfield {
+            let word = w.next();
+            if k % FIELD_HOME_WORDS == 0 {
+                self.homes.push(word);
+            }
+            self.fhomes.push(word);
+        }
+        let nplace = w.next();
+        for _ in 0..nplace {
+            let value = w.next();
+            let local = w.next();
+            let nsteps = w.next();
+            self.homes.push(value);
+            self.phomes.push(value);
+            self.phomes.push(local);
+            self.phomes.push(nsteps);
+            for _ in 0..nsteps {
+                self.phomes.push(w.next());
+            }
+        }
+    }
+
     // `ir_graph_at` of a nested graph: a fresh entry block jumped to; its
     // locals by name (a name in scope shares its slot, else a zeroed
     // variable in a new one; either keeps a home slot unless it is a
@@ -10652,38 +10779,8 @@ impl Body {
         let saved_fields = self.field_slots.len();
         self.drop_base = saved_drops;
         self.join = join.id;
-        let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let entry = create_block(inout b);
-        ins_jump(inout b, entry, in no_args.as_slice());
-        switch_to_block(inout b, entry);
-        let nb = w.next();
-        self.blocks.push(entry.id);
-        for k in 1..nb {
-            self.blocks.push(create_block(inout b).id);
-        }
-        // The values built in a field of a later constructor, or inside a
-        // write's destination, as the function's own plan lists them.
-        let nfield = w.next() *% FIELD_HOME_WORDS;
-        for k in 0..nfield {
-            let word = w.next();
-            if k % FIELD_HOME_WORDS == 0 {
-                self.homes.push(word);
-            }
-            self.fhomes.push(word);
-        }
-        let nplace = w.next();
-        for _ in 0..nplace {
-            let value = w.next();
-            let local = w.next();
-            let nsteps = w.next();
-            self.homes.push(value);
-            self.phomes.push(value);
-            self.phomes.push(local);
-            self.phomes.push(nsteps);
-            for _ in 0..nsteps {
-                self.phomes.push(w.next());
-            }
-        }
+        let nb = self.graph_blocks(inout b, inout w);
+        self.graph_homes(inout w);
         let nl = w.next();
         for k in 0..nl {
             let name = w.next();
@@ -11419,32 +11516,15 @@ impl Body {
         let name = w.next();
         let tail = w.next() != 0;
         let lane = w.next();
-        let mut at = NONE64;
-        let mut k = self.cont_name.len();
-        loop {
-            if k == 0 {
-                break;
-            }
-            k = k -% 1;
-            if at64(in self.cont_name.as_slice(), k) == name {
-                at = k;
-                break;
-            }
-        }
-        if at == NONE64
-            || ops.is_empty()
-            || at64(in self.cont_params.as_slice(), at) != (ops.len() -% 1)
-        {
+        let at = continuation_slot(in self.cont_name, in self.cont_params, name, ops.len());
+        if at == NONE64 {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
         let depth = at64(in self.cont_depth.as_slice(), at);
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
-        for j in 1..ops.len() {
-            let id = self.value(at64(in ops.as_slice(), j)).id;
-            self.call_args.push(id);
-        }
+        resume_values(in self.values, in ops, inout self.call_args);
         if tail {
             ins_jump(inout b, entry, in self.call_args.as_slice());
             let unreachable = create_block(inout b);

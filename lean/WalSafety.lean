@@ -1,4 +1,4 @@
--- WalSafety.lean (§8.3)
+-- WalSafety.lean (§§1.4 and 9.3)
 -- End-to-end transactional WAL safety proofs for `WriteTxn` and `appendBatch`:
 -- * Lawful disjoint lens (`Broker.getIndexMetrics` / `Broker.setIndexMetrics`).
 -- * `appendBatch_crc_err_aborts_cleanly`: on CRC validation failure, the WAL slot
@@ -178,7 +178,113 @@ theorem appendBatch_ok_commits_and_releases
     rfl, rfl⟩⟩
   omega
 
+-- Chapter 1, examples/wal/src/lib.ves. The older Chapter 9 abstraction
+-- above counts durable slots and assumes an infallible flush. Here active
+-- denotes an open transaction. A failed flush definitely wrote nothing.
+namespace SingleSlot
+
+structure State where
+  index : UInt64
+  metrics : UInt64
+  config : UInt64
+  active : Bool := false
+  pinned : Bool := false
+  flushed : Bool := false
+  recycled : Bool := false
+  slot : UInt64 := 0
+  releasedPage : UInt64 := 0
+  recycledPayload : UInt64 := 0
+  deriving DecidableEq, Repr
+
+inductive Outcome where
+  | badCrc | overflow | flush | ok (slot : UInt64)
+  deriving DecidableEq, Repr
+
+def crcStep (v : UInt8) : UInt8 :=
+  if v ≥ 128 then (v <<< 1) ^^^ 7 else v <<< 1
+
+def crc (payload : UInt8) : UInt8 := Nat.repeat crcStep 8 payload
+
+-- The example widens the input, masks each product and then applies
+-- the polynomial. Prove the loop invariant at the machine widths.
+def wideStep (v : UInt64) : UInt64 :=
+  let shifted := (v * 2) &&& 255
+  if v ≥ 128 then shifted ^^^ 7 else shifted
+
+theorem wide_step (v : UInt8) : wideStep v.toUInt64 = (crcStep v).toUInt64 := by
+  have table : ∀ i : Fin 256, wideStep (UInt8.ofFin i).toUInt64 =
+      (crcStep (UInt8.ofFin i)).toUInt64 := by decide +kernel
+  exact table v.toFin
+
+theorem crc_correspondence (p tag : UInt8) :
+    Nat.repeat wideStep 8 p.toUInt64 = tag.toUInt64 ↔ crc p = tag := by
+  have loop (n : Nat) :
+      Nat.repeat wideStep n p.toUInt64 = (Nat.repeat crcStep n p).toUInt64 := by
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      simp only [Nat.repeat, ih, wide_step]
+  rw [loop]
+  change (crc p).toUInt64 = tag.toUInt64 ↔ crc p = tag
+  generalize crc p = computed
+  constructor
+  · intro h
+    simpa using congrArg UInt64.toUInt8 h
+  · exact congrArg UInt8.toUInt64
+
+def release (s : State) : State :=
+  { s with active := false, pinned := false, releasedPage := s.slot }
+
+def recycle (s : State) (p : UInt8) : State :=
+  { s with recycled := true, recycledPayload := p.toUInt64 }
+
+def commit (s : State) (fail : Bool) : State × Outcome :=
+  if fail then (release s, .flush)
+  else (release { s with flushed := true }, .ok s.slot)
+
+def append (s : State) (p tag : UInt8) (fail : Bool) : State × Outcome :=
+  let tx := { s with active := true, pinned := true, slot := s.config }
+  if crc p != tag then (release (recycle tx p), .badCrc)
+  else if s.metrics == UInt64.ofNat (UInt64.size - 1) then
+    (release (recycle tx p), .overflow)
+  else
+    match commit tx fail with
+    | (t, .ok slot) => ({ t with index := p.toUInt64, metrics := s.metrics + 1 }, .ok slot)
+    | (t, err) => (recycle t p, err)
+
+-- Specify observable outcomes independently of acquisition and release.
+theorem append_contract (s : State) (p tag : UInt8) (fail : Bool) :
+    let (t, result) := append s p tag fail
+    t.active = false ∧ t.pinned = false ∧ t.releasedPage = s.config ∧
+    t.config = s.config ∧
+    (if crc p ≠ tag then result = .badCrc
+     else if s.metrics = UInt64.ofNat (UInt64.size - 1) then result = .overflow
+     else if fail then result = .flush else result = .ok s.config) ∧
+    match result with
+    | .ok slot => slot = s.config ∧ t.flushed = true ∧ t.recycled = s.recycled ∧
+        t.index = p.toUInt64 ∧ t.metrics.toNat = s.metrics.toNat + 1
+    | _ => t.index = s.index ∧ t.metrics = s.metrics ∧ t.flushed = s.flushed ∧
+        t.recycled = true ∧ t.recycledPayload = p.toUInt64 := by
+  unfold append
+  generalize crc p = checksum
+  by_cases h : checksum = tag
+  · by_cases m : s.metrics = UInt64.ofNat (UInt64.size - 1)
+    · simp [release, recycle, h, m]
+    · simp at m
+      cases fail <;> simp [commit, release, recycle, h, m]
+      have bound := s.metrics.toNat_lt
+      have ne := mt UInt64.toNat_inj.mp m
+      simp at ne
+      omega
+  · simp [release, recycle, h]
+
+example : crc 1 = 7 := by decide
+end SingleSlot
+
 end Vesper.WalSafety
+
+#print axioms Vesper.WalSafety.SingleSlot.append_contract
+#print axioms Vesper.WalSafety.SingleSlot.crc_correspondence
 
 #print axioms Vesper.WalSafety.Broker.config_preserved_by_setIndexMetrics
 #print axioms Vesper.WalSafety.Broker.get_set_indexMetrics

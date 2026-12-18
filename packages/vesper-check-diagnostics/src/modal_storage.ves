@@ -10,7 +10,7 @@ use self::modes_4axis::{
     symbol, bound, SEQUENCE_NAME, STRING_NAME, BOX_NAME, OPTION_NAME, OWNED, EXTERNAL, RESTRICTED
 };
 use self::modal_fields::{field_conflict};
-use self::modal_graph::{facts};
+use self::modal_graph::{facts, field_facts};
 use self::modal_types::{conflict};
 use self::modal_state::{Value, plain};
 use self::linear::{SEQ_NEW, SEQ_WITH_CAPACITY};
@@ -52,6 +52,59 @@ fn storage_site(in a: Ast, t: u32) -> (u64, u64) {
     (0, 0)
 }
 
+fn contains_type(in a: Ast, root: u32, id: u32) -> bool {
+    if root == id {
+        return true;
+    }
+    let node = type_at(in a, root);
+    if node.kind != TYPE_NAMED && node.kind != TYPE_TUPLE {
+        return false;
+    }
+    let args = if node.kind == TYPE_TUPLE {
+        node.a
+    } else {
+        node.b
+    };
+    for i in 0..list_len(in a, args) {
+        if contains_type(in a, list_at(in a, args, i), id) {
+            return true;
+        }
+    }
+    false
+}
+
+// The arena scan also visits open declarations such as type A[G] =
+// Option[G]. A local G is not a dependency on an unrelated guard G.
+fn argument_facts(in a: Ast, in g: ChunkSeq[u64], id: u32) -> u64 {
+    let bits = facts(in a, in g, id);
+    if (bits & RESTRICTED) == 0 {
+        return bits;
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            if list_len(in a, alias.params) != 0 && contains_type(in a, alias.ty, id) {
+                return field_facts(in a, in g, id, none(), alias.params);
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        if list_len(in a, adt.generics) == 0 {
+            continue;
+        }
+        for j in 0..list_len(in a, adt.variants) {
+            let v = variant_node(in a, list_at(in a, adt.variants, j));
+            for k in 0..list_len(in a, v.fields) {
+                let f = field_node(in a, list_at(in a, v.fields, k));
+                if contains_type(in a, f.ty, id) {
+                    return field_facts(in a, in g, id, adt.generics, none());
+                }
+            }
+        }
+    }
+    bits
+}
+
 pub fn check_storage(in a: Ast, in g: ChunkSeq[u64], inout error: Option[GateDiagnostic]) -> bool {
     for i in 0..a.types.len() {
         let t = type_at(in a, n32(i));
@@ -79,7 +132,7 @@ pub fn check_storage(in a: Ast, in g: ChunkSeq[u64], inout error: Option[GateDia
             if index_type(in a, owner, p) != none() {
                 continue;
             }
-            let bits = facts(in a, in g, list_at(in a, args, j));
+            let bits = argument_facts(in a, in g, list_at(in a, args, j));
             let bad = conflict(bits, bound(in a, owner, p));
             if bad
                 || field_conflict(in a, owner, p, bits)

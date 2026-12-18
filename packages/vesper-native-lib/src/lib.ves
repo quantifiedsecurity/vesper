@@ -824,16 +824,15 @@ const ONE_BIT: u64 = 1;
 // moving the module out of this batch's Stage 2 scratch space.
 const OWNED_GROUP: u64 = 16;
 
+// Large plans already end their own batch. Release earlier builders before
+// starting one as well, so their tables are not live during SSA sealing.
 // A large body's SSA construction and pass tables need a fresh group.
 // The big-body flag alone is set only *after* the lowering step.
-fn large_plan(in plans: Plans, in main: Slice[u8], index: u64) -> bool {
-    let entry = plans.at.try_get(index).unwrap_or(NO_PLAN);
-    if entry == NO_PLAN {
-        return false;
-    }
-    let parked = (entry & PARKED_PLAN) != 0;
-    let first = entry & ~PARKED_PLAN;
-    first > 0 && plan_word(in plans.words, in main, parked, first -% 1) > WORKER_PLAN_WORDS
+fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: u64) -> bool {
+    let at = entry & ~PARKED_PLAN;
+    entry != NO_PLAN
+        && at != 0
+        && plan_word(in words, in main, (entry & PARKED_PLAN) != 0, at -% 1) > WORKER_PLAN_WORDS
 }
 
 // Discard the encoder's temporary tables and old buffer capacities before
@@ -1127,6 +1126,18 @@ fn call_count(word: u64) -> u64 {
 }
 
 test {
+    fn test_large_plan_boundary() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(WORKER_PLAN_WORDS);
+        words.push(WORKER_PLAN_WORDS +% 1);
+        let empty = ChunkSeq::new[u8]();
+        !starts_large_plan(in words, in empty.as_slice(), NO_PLAN)
+            && !starts_large_plan(in words, in empty.as_slice(), 0)
+            && !starts_large_plan(in words, in empty.as_slice(), 1)
+            && starts_large_plan(in words, in empty.as_slice(), 2)
+            && !starts_large_plan(in words, in empty.as_slice(), PARKED_PLAN | 2)
+    }
+
     fn test_call_count_decodes_each_field_before_adding() -> bool {
         let with_table: u64 = 1 | (1 << VTABLE_WORDS_SHIFT);
         call_count(with_table) == 2 && call_count(with_table | (3 << NESTED_CALLS_SHIFT)) == 5
@@ -2948,7 +2959,11 @@ pub fn define_into(
             || (executable
                 && !main.is_empty()
                 && next < count
-                && large_plan(in plans, in main, next));
+                && starts_large_plan(
+                    in plans.words,
+                    in main,
+                    plans.at.try_get(next).unwrap_or(NO_PLAN)
+                ));
         if failures == 0 && refused == 0 && close_group {
             failures = flush_batch(
                 inout m,

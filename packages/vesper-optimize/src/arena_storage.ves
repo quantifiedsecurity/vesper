@@ -1,0 +1,596 @@
+use @vesper/ast::{
+    ExprNode, Lit, ListRef, EffectNode, FnNode, ParamNode, EffectDeclNode, ArgNode, PatNode,
+    TypeNode, ClauseNode, EffectsNode, ItemNode
+};
+use @vesper/egraph::arena::{
+    ArenaBump, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_bits, check_arena_install,
+    arena_marker, arena_rollback, arena_space, ArenaBinder, ArenaArgument, ArenaOp, ArenaEffect,
+    ArenaDecl, arena_u64_name, ArenaClause, arena_operators, arena_handler, arena_call, arena_sites,
+    read_arena_clause, arena_request
+};
+use self::input::{TypeRow, type_code};
+
+fn projected(e: ExprNode) -> ArenaNode {
+    ArenaNode { kind: e.kind, a: e.a, b: e.b, c: e.c, d: e.d, e: e.e, start: e.start, end: e.end }
+}
+
+fn expression(node: ArenaNode) -> ExprNode {
+    ExprNode {
+        kind: node.kind,
+        start: node.start,
+        end: node.end,
+        a: node.a,
+        b: node.b,
+        c: node.c,
+        d: node.d,
+        e: node.e
+    }
+}
+
+fn literal(value: ArenaLiteral) -> Lit {
+    Lit { kind: value.kind, neg: value.neg, bits: value.bits, hi: value.hi }
+}
+
+pub fn node_at(in entries: ChunkSeq[ExprNode], id: u32) -> ArenaNode {
+    match entries.try_get(widen_u64(id)) {
+        Some(e) => projected(e),
+        None => ArenaNode { kind: 0, a: 0, b: 0, c: 0, d: 0, e: 0, start: 0, end: 0 },
+    }
+}
+
+pub fn value_at(in entries: ChunkSeq[Lit], id: u32) -> ArenaLiteral {
+    match entries.try_get(widen_u64(id)) {
+        Some(lit) => ArenaLiteral { kind: lit.kind, neg: lit.neg, bits: lit.bits, hi: lit.hi },
+        None => ArenaLiteral { kind: 0, neg: false, bits: 0, hi: 0 },
+    }
+}
+
+// Concrete AST writes. The correspondence proof compares these operations
+// with the generic e-graph transformer for all input arrays.
+fn append_word(
+    inout nodes: ChunkSeq[ExprNode],
+    inout literals: ChunkSeq[Lit],
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    integer: u8,
+    bits: u64
+) -> u32 {
+    let mut value = operand;
+    value.start = suffix.start;
+    value.end = suffix.start;
+    value.a = wrapping_u32(literals.len());
+    literals.push(literal(ArenaLiteral { kind: integer, neg: false, bits, hi: 0 }));
+    let mut marker = suffix;
+    marker.b = wrapping_u32(nodes.len());
+    nodes.push(expression(value));
+    let id = wrapping_u32(nodes.len());
+    nodes.push(expression(marker));
+    id
+}
+
+fn append_block(inout nodes: ChunkSeq[ExprNode], block: ArenaNode, answer: u32) -> u32 {
+    let mut body = block;
+    body.b = answer;
+    let id = wrapping_u32(nodes.len());
+    nodes.push(expression(body));
+    id
+}
+
+fn stage_rows(
+    inout nodes: ChunkSeq[ExprNode],
+    inout literals: ChunkSeq[Lit],
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    block: ArenaNode,
+    call: ArenaNode,
+    integer: u8,
+    in bump: ArenaBump
+) -> (u32, u32) {
+    let cursor = append_word(inout nodes, inout literals, suffix, operand, integer, bump.next);
+    let mut at_call = suffix;
+    at_call.start = call.start;
+    at_call.end = call.end;
+    let address = append_word(inout nodes, inout literals, at_call, operand, integer, bump.address);
+    let body = append_block(inout nodes, block, address);
+    (cursor, body)
+}
+
+fn commit_rows(
+    inout nodes: ChunkSeq[ExprNode],
+    handler: ArenaNode,
+    id: u32,
+    cursor: u32,
+    body: u32,
+    in request: ArenaRequest,
+    in bump: ArenaBump,
+    address: u64,
+    state: u64
+) -> bool {
+    let mut replacement = handler;
+    replacement.c = cursor;
+    replacement.d = body;
+    if request.handler == widen_u64(id)
+        && request.token == widen_u64(handler.b)
+        && check_arena_install(in request, in bump, address, state)
+    {
+        nodes.try_set(widen_u64(id), expression(replacement))
+    } else {
+        false
+    }
+}
+
+pub fn stage(
+    inout nodes: ChunkSeq[ExprNode],
+    inout literals: ChunkSeq[Lit],
+    handler: ArenaNode,
+    integer: u8,
+    in bump: ArenaBump
+) -> (u32, u32) {
+    let block = node_at(in nodes, handler.d);
+    let call = node_at(in nodes, block.b);
+    let suffix = node_at(in nodes, handler.c);
+    let operand = node_at(in nodes, suffix.b);
+    stage_rows(inout nodes, inout literals, suffix, operand, block, call, integer, in bump)
+}
+
+pub fn commit(
+    inout nodes: ChunkSeq[ExprNode],
+    handler: ArenaNode,
+    id: u32,
+    cursor: u32,
+    replacement: u32,
+    in request: ArenaRequest,
+    in bump: ArenaBump,
+    address: u64,
+    state: u64
+) -> bool {
+    commit_rows(inout nodes, handler, id, cursor, replacement, in request, in bump, address, state)
+}
+
+pub fn stored_word(
+    in nodes: ChunkSeq[ExprNode],
+    in values: ChunkSeq[Lit],
+    in rows: ChunkSeq[TypeRow],
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary: u8,
+    integer: u8
+) -> Option[u64] {
+    let suffix = node_at(in nodes, id);
+    let operand = node_at(in nodes, suffix.b);
+    if !arena_marker(suffix, operand, in offsets, in text, count, unary, integer) {
+        return None;
+    }
+    let value = value_at(in values, operand.a);
+    let code = type_code(in rows, suffix.start, suffix.end);
+    let (bits, valid) = arena_bits(value, code, in syntax);
+    if valid { Some(bits) } else { None }
+}
+
+pub fn tail_at(
+    in nodes: ChunkSeq[ExprNode],
+    in lists: ChunkSeq[ListRef],
+    in syntax: ArenaSyntax,
+    id: u32
+) -> Option[u32] {
+    let block = node_at(in nodes, id);
+    let size = span_size(in lists, block.a);
+    if block.kind != syntax.block_kind
+        || size != 0
+        || block.d != syntax.absent
+        || block.b == syntax.absent
+    {
+        return None;
+    }
+    Some(block.b)
+}
+
+fn stage_result(
+    in nodes: ChunkSeq[ExprNode],
+    in values: ChunkSeq[Lit],
+    in rows: ChunkSeq[TypeRow],
+    in lists: ChunkSeq[ListRef],
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    cursor: u32,
+    replacement: u32,
+    unary: u8,
+    integer: u8
+) -> Option[(u64, u64)] {
+    let id = match tail_at(in nodes, in lists, in syntax, replacement) {
+        Some(t) => t,
+        None => return None,
+    };
+    let address = match stored_word(
+        in nodes,
+        in values,
+        in rows,
+        in syntax,
+        in offsets,
+        in text,
+        count,
+        id,
+        unary,
+        integer
+    ) {
+        Some(v) => v,
+        None => return None,
+    };
+    match stored_word(
+        in nodes,
+        in values,
+        in rows,
+        in syntax,
+        in offsets,
+        in text,
+        count,
+        cursor,
+        unary,
+        integer
+    ) {
+        Some(v) => Some((address, v)),
+        None => None,
+    }
+}
+
+pub fn install(
+    inout nodes: ChunkSeq[ExprNode],
+    inout values: ChunkSeq[Lit],
+    in rows: ChunkSeq[TypeRow],
+    in lists: ChunkSeq[ListRef],
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary: u8,
+    integer: u8,
+    in request: ArenaRequest,
+    in bump: ArenaBump
+) -> bool {
+    let n = nodes.len();
+    let k = values.len();
+    if !arena_space(n, k, syntax.absent) {
+        return false;
+    }
+    let handler = node_at(in nodes, id);
+    let (cursor, body) = stage(inout nodes, inout values, handler, syntax.integer_kind, in bump);
+    let accepted = match stage_result(
+        in nodes,
+        in values,
+        in rows,
+        in lists,
+        in syntax,
+        in offsets,
+        in text,
+        count,
+        cursor,
+        body,
+        unary,
+        integer
+    ) {
+        Some((address, state)) =>
+            commit(inout nodes, handler, id, cursor, body, in request, in bump, address, state),
+        None => false,
+    };
+    if !accepted {
+        arena_rollback[ExprNode, Lit](inout nodes, inout values, n, k);
+    }
+    accepted
+}
+
+pub fn span_size(in spans: ChunkSeq[ListRef], id: u32) -> u64 {
+    match spans.try_get(widen_u64(id)) {
+        Some(row) => widen_u64(row.len),
+        None => 0,
+    }
+}
+
+pub fn span_item(
+    in spans: ChunkSeq[ListRef],
+    in pool: ChunkSeq[u32],
+    absent: u32,
+    id: u32,
+    i: u64
+) -> u32 {
+    match spans.try_get(widen_u64(id)) {
+        Some(row) => {
+            let list = row;
+            if i < widen_u64(list.len) {
+                pool.try_get(widen_u64(list.first) +% i).unwrap_or(absent)
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+pub fn effect_at(in rows: ChunkSeq[EffectNode], id: u32) -> Option[ArenaEffect] {
+    let e = match rows.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ArenaEffect { name: e.name, label: e.label, args: e.args })
+}
+
+pub fn operation_at(in rows: ChunkSeq[FnNode], id: u32) -> Option[ArenaOp] {
+    let f = match rows.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ArenaOp { name: f.name, generics: f.generics, params: f.params, result: f.result })
+}
+
+pub fn parameter_at(in rows: ChunkSeq[ParamNode], id: u32) -> Option[u32] {
+    let p = match rows.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(p.ty)
+}
+
+pub fn declaration_at(in rows: ChunkSeq[EffectDeclNode], index: u64) -> Option[ArenaDecl] {
+    let d = match rows.try_get(index) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ArenaDecl { name: d.name, linear: d.linear, generics: d.generics, ops: d.ops })
+}
+
+pub fn clause_at(in rows: ChunkSeq[ClauseNode], id: u32) -> Option[ClauseNode] {
+    rows.try_get(widen_u64(id))
+}
+
+pub fn pattern_kind(in rows: ChunkSeq[PatNode], id: u32) -> u8 {
+    match rows.try_get(widen_u64(id)) {
+        Some(p) => p.kind,
+        None => 0,
+    }
+}
+
+pub fn binding_at(in rows: ChunkSeq[PatNode], tag: u8, absent: u32, id: u32) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let pat = ArenaBinder { kind: row.kind, name: row.a };
+            if pat.kind == tag { pat.name } else { absent }
+        },
+        None => absent,
+    }
+}
+
+pub fn argument_at(
+    in rows: ChunkSeq[ArgNode],
+    in spans: ChunkSeq[ListRef],
+    absent: u32,
+    id: u32
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let arg = ArenaArgument {
+                explicit: row.explicit,
+                projections: row.projections,
+                expr: row.expr
+            };
+            if !arg.explicit && span_size(in spans, arg.projections) == 0 {
+                arg.expr
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+pub fn word_type_at(
+    in rows: ChunkSeq[TypeNode],
+    in spans: ChunkSeq[ListRef],
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    named: u8,
+    id: u32
+) -> bool {
+    let node = match rows.try_get(widen_u64(id)) {
+        Some(t) => t,
+        None => return false,
+    };
+    node.kind == named
+        && span_size(in spans, node.b) == 0
+        && arena_u64_name(in offsets, in text, count, node.a)
+}
+
+// Only visit parameterless functions with a closed, empty effect row.
+pub fn eligible_body(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    in effects: ChunkSeq[EffectsNode],
+    in spans: ChunkSeq[ListRef],
+    function_kind: u8,
+    absent: u32,
+    index: u64
+) -> Option[u32] {
+    let id = match order.try_get(index) {
+        Some(value) => value,
+        None => return None,
+    };
+    let item = match items.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    if item.kind != function_kind {
+        return None;
+    }
+    let f = match functions.try_get(widen_u64(item.node)) {
+        Some(value) => value,
+        None => return None,
+    };
+    let row = match effects.try_get(widen_u64(f.effects)) {
+        Some(value) => value,
+        None => return None,
+    };
+    if span_size(in spans, f.params) != 0
+        || span_size(in spans, f.generics) != 0
+        || span_size(in spans, row.instances) != 0
+        || row.tail != absent
+    {
+        return None;
+    }
+    Some(f.body)
+}
+
+pub copy struct ArenaTags {
+    handle: u8,
+    bind: u8,
+    branch: u8,
+    binary: u8,
+    name: u8,
+    le: u32,
+    add: u32
+}
+
+pub fn clause_limit(
+    in node: fn(u32) -> ArenaNode,
+    in length: fn(u32) -> u64,
+    in binding: fn(u32, u64) -> u32,
+    in argument: fn(u32, u64) -> u32,
+    in word: fn(u32) -> Option[u64],
+    in source: ArenaClause
+) -> Option[u64] {
+    let (sites, valid) = arena_sites(in node, in length, in binding, in argument, in source);
+    if !valid {
+        return None;
+    }
+    let read = read_arena_clause(in node, in sites);
+    if !read.accepted {
+        return None;
+    }
+    word(read.limit)
+}
+
+pub fn select_request(
+    in node: fn(u32) -> ArenaNode,
+    in pattern: fn(u32) -> u8,
+    in instance: fn(u32) -> Option[ArenaEffect],
+    in length: fn(u32) -> u64,
+    in entry: fn(u32, u64) -> u32,
+    in binding: fn(u32, u64) -> u32,
+    in argument: fn(u32, u64) -> u32,
+    in type_at_span: fn(u32, u32) -> u8,
+    in word: fn(u32) -> Option[u64],
+    in allocator: fn(u32, u32) -> bool,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    in clauses: ChunkSeq[ClauseNode],
+    in syntax: ArenaSyntax,
+    in tags: ArenaTags,
+    id: u32
+) -> Option[ArenaRequest] {
+    if !arena_operators(in offsets, in text, count, tags.le, tags.add) {
+        return None;
+    }
+    let effect = match arena_handler(
+        in node,
+        in pattern,
+        in instance,
+        in length,
+        tags.handle,
+        tags.bind,
+        syntax.absent,
+        id
+    ) {
+        Some(e) => e,
+        None => return None,
+    };
+    let (call, valid) = arena_call(
+        in node,
+        in length,
+        in entry,
+        in argument,
+        in type_at_span,
+        in syntax,
+        id
+    );
+    if !valid {
+        return None;
+    }
+    let op = match clause_at(in clauses, call.operation) {
+        Some(row) => row,
+        None => return None,
+    };
+    if !allocator(effect.name, op.name) {
+        return None;
+    }
+    let cursor = match word(call.cursor) {
+        Some(first) => first,
+        None => return None,
+    };
+    let source = ArenaClause {
+        label: effect.label,
+        field: call.field,
+        name: op.name,
+        pats: op.pats,
+        body: op.body,
+        le: tags.le,
+        add: tags.add,
+        absent: syntax.absent,
+        if_kind: tags.branch,
+        block_kind: syntax.block_kind,
+        call_kind: syntax.call_kind,
+        binary_kind: tags.binary,
+        name_kind: tags.name
+    };
+    let limit = match clause_limit(
+        in node,
+        in length,
+        in binding,
+        in argument,
+        in word,
+        in source
+    ) {
+        Some(bound) => bound,
+        None => return None,
+    };
+    match word(call.amount) {
+        Some(bytes) => Some(arena_request(id, in call, cursor, limit, bytes)),
+        None => None,
+    }
+}
+
+// Continue at the returned index after specializing one candidate. A
+// nonempty result advances strictly and stays within the original bound.
+pub fn next_eligible(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    in effects: ChunkSeq[EffectsNode],
+    in spans: ChunkSeq[ListRef],
+    function_kind: u8,
+    absent: u32,
+    index: u64,
+    limit: u64
+) -> (u64, Option[u32]) {
+    for i in index..limit {
+        match eligible_body(
+            in order,
+            in items,
+            in functions,
+            in effects,
+            in spans,
+            function_kind,
+            absent,
+            i
+        ) {
+            Some(body) => return (i +% 1, Some(body)),
+            None => continue,
+        };
+    }
+    (limit, None)
+}

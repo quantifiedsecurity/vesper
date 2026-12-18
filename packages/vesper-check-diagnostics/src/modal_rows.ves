@@ -1,0 +1,386 @@
+use @vesper/ast::{AdtNode, TypeAliasNode, ItemNode, FnNode, ParamNode, TypeNode, ListRef};
+use self::modal_transfer::{ModalBits, ITEM_FUNCTION, first_match};
+use self::modal_state::{Value, Local};
+
+// Keep these array reads together so extraction can instantiate the
+// projections with the same AST records as package compilation.
+pub fn adt_hit(in rows: ChunkSeq[AdtNode], i: u64, key: u32) -> bool {
+    match rows.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
+}
+
+pub fn alias_hit(in rows: ChunkSeq[TypeAliasNode], i: u64, key: u32) -> bool {
+    match rows.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
+}
+
+pub fn top_level_entry(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    at: u64,
+    key: u32,
+    absent: u32
+) -> u32 {
+    match order.try_get(at) {
+        Some(id) => match items.try_get(widen_u64(id)) {
+            Some(item) => if item.kind == ITEM_FUNCTION {
+                let index = item.node;
+                match functions.try_get(widen_u64(index)) {
+                    Some(row) => if row.name == key { index } else { absent },
+                    None => absent,
+                }
+            } else {
+                absent
+            },
+            None => absent,
+        },
+        None => absent,
+    }
+}
+
+pub fn function_signature(in rows: ChunkSeq[FnNode], id: u32, absent: u32) -> (u32, u32) {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => (row.params, row.result),
+        None => (absent, absent),
+    }
+}
+
+pub fn signature_argument(in rows: ChunkSeq[ParamNode], id: u32, absent: u32) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => row.ty,
+        None => absent,
+    }
+}
+
+pub fn local_hit(in rows: ChunkSeq[Local], i: u64, key: u32) -> bool {
+    match rows.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
+}
+
+// Direct table scans keep aggregate borrows explicit across each step.
+copy struct TableCursor {
+    position: u64
+}
+
+fn adt_probe(in rows: ChunkSeq[AdtNode], key: u32, cursor: TableCursor) -> Option[TableCursor] {
+    if adt_hit(in rows, cursor.position, key) {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn adt_scan(
+    in rows: ChunkSeq[AdtNode],
+    key: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match adt_probe(in rows, key, cursor) {
+            Option::Some(next) => adt_scan(in rows, key, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn alias_probe(
+    in rows: ChunkSeq[TypeAliasNode],
+    key: u32,
+    cursor: TableCursor
+) -> Option[TableCursor] {
+    if alias_hit(in rows, cursor.position, key) {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn alias_scan(
+    in rows: ChunkSeq[TypeAliasNode],
+    key: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match alias_probe(in rows, key, cursor) {
+            Option::Some(next) => alias_scan(in rows, key, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn local_probe(in rows: ChunkSeq[Local], key: u32, cursor: TableCursor) -> Option[TableCursor] {
+    if local_hit(in rows, cursor.position -% 1, key) {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position -% 1 })
+    }
+}
+
+fn local_scan(
+    in rows: ChunkSeq[Local],
+    key: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match local_probe(in rows, key, cursor) {
+            Option::Some(next) => local_scan(in rows, key, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn item_probe(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32,
+    cursor: TableCursor
+) -> Option[TableCursor] {
+    if top_level_entry(in order, in items, in functions, cursor.position, key, absent) != absent {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn item_scan(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match item_probe(in order, in items, in functions, key, absent, cursor) {
+            Option::Some(next) =>
+                item_scan(in order, in items, in functions, key, absent, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+pub fn nominal_row(
+    in adts: ChunkSeq[AdtNode],
+    in aliases: ChunkSeq[TypeAliasNode],
+    key: u32
+) -> (u64, bool) {
+    let start = TableCursor { position: 0 };
+    let i = adt_scan(in adts, key, adts.len(), start).position;
+    if i != adts.len() {
+        (i, true)
+    } else {
+        let j = alias_scan(in aliases, key, aliases.len(), start).position;
+        (adts.len() +% j, j != aliases.len())
+    }
+}
+
+pub fn function_row(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32
+) -> u32 {
+    let start = TableCursor { position: 0 };
+    let i = item_scan(in order, in items, in functions, key, absent, order.len(), start).position;
+    top_level_entry(in order, in items, in functions, i, key, absent)
+}
+
+pub fn local_row(in rows: ChunkSeq[Local], key: u32) -> u64 {
+    let count = rows.len();
+    let last = local_scan(in rows, key, count, TableCursor { position: count }).position;
+    if last == 0 { count } else { last -% 1 }
+}
+
+// Resolve once at the use site. A local binding hides every top-level
+// declaration, including when the local itself has no callable value.
+pub fn name_target(
+    in locals: ChunkSeq[Local],
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32
+) -> (u64, u32) {
+    let slot = local_row(in locals, key);
+    if slot == locals.len() {
+        (slot, function_row(in order, in items, in functions, key, absent))
+    } else {
+        (slot, absent)
+    }
+}
+
+// A direct generic return carries the actual value's callable and type.
+// Its restrictions still include the declaration and every earlier
+// argument that can reach that same result, independent of argument order.
+pub fn generic_result(
+    previous: Value,
+    actual: Value,
+    input: bool,
+    output: bool,
+    direct: bool,
+    selected: bool,
+    m: ModalBits
+) -> (Value, bool) {
+    if input && output {
+        let mut next = if direct { actual } else { previous };
+        let axes = m.pinned | m.contended | m.lifo;
+        next.bits = next.bits | ((previous.bits | actual.bits) & axes);
+        if direct && selected {
+            let owns = previous.bits & actual.bits & m.owned;
+            next.bits = ((previous.bits | actual.bits) & ~m.owned) | owns;
+            let payload_owns = previous.payload_bits & actual.payload_bits & m.owned;
+            next.payload_bits = ((previous.payload_bits | actual.payload_bits) & ~m.owned)
+                | payload_owns;
+        }
+        (next, selected || direct)
+    } else {
+        (previous, selected)
+    }
+}
+
+// Preserve the merged axes even when variance requires the earlier
+// callback signature or a common explicit type for all alternatives.
+pub fn generic_signature(
+    previous: Value,
+    joined: Value,
+    retain: bool,
+    explicit: bool,
+    expected: u32,
+    absent: u32
+) -> Value {
+    let mut result = if retain { previous } else { joined };
+    result.bits = joined.bits;
+    result.payload_bits = joined.payload_bits;
+    if explicit {
+        result.ty = expected;
+        result.callable = absent;
+        result.closure = absent;
+    }
+    result
+}
+
+// Functions and sealed capsules do not expose their arguments.
+pub fn occurrence_window(
+    in types: ChunkSeq[TypeNode],
+    in lists: ChunkSeq[ListRef],
+    id: u32,
+    key: u32,
+    capsule: u32,
+    named: u8,
+    tuple: u8
+) -> (bool, u64, u64) {
+    match types.try_get(widen_u64(id)) {
+        Some(row) => if row.kind == named && row.a == key {
+            (true, 0, 0)
+        } else if row.kind == tuple || (row.kind == named && row.a != capsule) {
+            let list = if row.kind == tuple { row.a } else { row.b };
+            match lists.try_get(widen_u64(list)) {
+                Some(span) => {
+                    let start = widen_u64(span.first);
+                    let count = widen_u64(span.len);
+                    (false, start, count)
+                },
+                None => (false, 0, 0),
+            }
+        } else {
+            (false, 0, 0)
+        },
+        None => (false, 0, 0),
+    }
+}
+
+// The callback receives absolute positions in the shared word pool.
+// Functions and sealed capsules do not expose their arguments.
+pub fn occurrence(
+    in types: ChunkSeq[TypeNode],
+    in lists: ChunkSeq[ListRef],
+    in child: fn(u64) -> bool,
+    id: u32,
+    key: u32,
+    capsule: u32,
+    named: u8,
+    tuple: u8
+) -> bool {
+    let (found, start, count) = occurrence_window(
+        in types,
+        in lists,
+        id,
+        key,
+        capsule,
+        named,
+        tuple
+    );
+    found || first_match(in child, start, count) != start +% count
+}
+
+pub fn occurrence_key(in words: ChunkSeq[u32], at: u64, absent: u32) -> u32 {
+    match words.try_get(at) {
+        Some(key) => key,
+        None => absent,
+    }
+}
+
+// A direct argument also carries the restrictions of its explicit
+// type application, even if no value argument introduced them.
+pub fn generic_source(v: Value, supplied: u64, m: ModalBits) -> Value {
+    let mut source = v;
+    let axes = m.pinned | m.contended | m.lifo;
+    source.bits = source.bits | (supplied & axes);
+    source
+}
+
+// Only a direct, immutable binding can preserve the identity of a callable.
+// A non-callable local also hides an outer function with the same name.
+pub fn binding_alias(in rows: ChunkSeq[Local], key: u32, fallback: u32) -> u32 {
+    match rows.try_get(local_row(in rows, key)) {
+        Option::Some(prior) => prior.immutable_alias,
+        Option::None => fallback,
+    }
+}
+
+pub fn push_local(
+    inout rows: ChunkSeq[Local],
+    name: u32,
+    value: Value,
+    ghost: bool,
+    borrowed: bool,
+    absent: u32
+) {
+    rows.push(Local { name, value, ghost, borrowed, immutable_alias: absent });
+}
+
+pub fn record_alias(inout rows: ChunkSeq[Local], slot: u64, alias: u32, absent: u32) {
+    if alias != absent {
+        if let Option::Some(local) = rows.try_get(slot) {
+            let mut bound = local;
+            bound.immutable_alias = alias;
+            rows.try_set(slot, bound);
+        }
+    }
+}
+
+pub fn end_locals(inout rows: ChunkSeq[Local], mark: u64) {
+    rows.truncate(mark);
+}

@@ -168,12 +168,16 @@ pub fn context(
         version: 11,
         grants: ceiling,
     }];
-    c.bindings = vec![MacroBinding::for_component(
-        DERIVE_MACRO,
-        &request.component,
-        request.kind,
-        &request.entry,
-    )];
+    c.bindings = vec![
+        MacroBinding::for_component(
+            DERIVE_MACRO,
+            &request.component,
+            request.kind,
+            &request.entry,
+        )
+        .with_inputs(&request.inputs)
+        .unwrap(),
+    ];
     c
 }
 

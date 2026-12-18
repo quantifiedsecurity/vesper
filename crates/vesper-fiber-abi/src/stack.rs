@@ -4,6 +4,7 @@
 //! fault instead of silent corruption; it is not a substitute for stack-size
 //! analysis (a frame larger than one page can skip it, and no stack probes are
 //! inserted into generated code by this prototype).
+use crate::abi::FiberContext;
 use std::io;
 
 pub const DEFAULT_STACK_SIZE: usize = 256 * 1024;
@@ -41,14 +42,18 @@ fn page_size() -> usize {
 }
 
 fn usable_len(size: usize, page: usize) -> io::Result<usize> {
-    let usable = size
-        .checked_add(page - 1)
-        .ok_or_else(|| io::Error::other("stack size overflow"))?
-        & !(page - 1);
-    if usable < MIN_STACK_PAGES * page {
+    // A fixed reservation must fit the context in its first page. Both
+    // layouts advance in whole pages and must keep the stack top aligned.
+    if page < size_of::<FiberContext>() || !page.is_multiple_of(align_of::<FiberContext>()) {
+        return Err(io::Error::other("page incompatible with fiber context"));
+    }
+    let pages = size.div_ceil(page);
+    if pages < MIN_STACK_PAGES {
         return Err(io::Error::other("fiber stack must be at least four pages"));
     }
-    Ok(usable)
+    pages
+        .checked_mul(page)
+        .ok_or_else(|| io::Error::other("stack size overflow"))
 }
 
 /// Total reservation length of a stack of `size` usable bytes:
@@ -280,6 +285,33 @@ impl Drop for FiberStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_rounding_checks_context_size_alignment_and_overflow() {
+        let page = size_of::<FiberContext>();
+        let minimum = MIN_STACK_PAGES * page;
+        assert!(usable_len(minimum, 0).is_err());
+        assert!(usable_len(minimum, page - 1).is_err());
+        assert!(usable_len(minimum, page + 1).is_err());
+        assert!(usable_len(minimum - page, page).is_err());
+        assert_eq!(usable_len(minimum - page + 1, page).unwrap(), minimum);
+        assert_eq!(usable_len(minimum, page).unwrap(), minimum);
+        assert_eq!(usable_len(minimum + 1, page).unwrap(), minimum + page);
+        assert!(usable_len(usize::MAX, page).is_err());
+        assert!(usable_len(usize::MAX, usize::MAX - align_of::<FiberContext>() + 1).is_err());
+    }
+
+    #[test]
+    fn reservation_lengths_distinguish_the_context_page() {
+        let page = page_size();
+        let usable = MIN_STACK_PAGES * page;
+        let bare = usable + page;
+        assert_eq!(layout(usable, false).unwrap(), (bare, 0));
+        assert_eq!(layout(usable, true).unwrap(), (bare + page, page));
+        let last = usize::MAX - usize::MAX % page;
+        assert_eq!(layout(last - page, false).unwrap(), (last, 0));
+        assert!(layout(last - page, true).is_err());
+    }
+
     #[test]
     fn stack_is_aligned_and_guarded() {
         let s = FiberStack::new(64 * 1024).unwrap();

@@ -1278,6 +1278,29 @@ fn suffixed_word(in l: L, ex: Ex) -> Option[(Ex, u32)] {
     }
 }
 
+const STRUCT_FIELD_WORDS: u64 = 2;
+
+// Generated expressions may share a span with a captured type variable.
+// A literal in a record constructor has the instantiated field type.
+fn field_value(inout l: L, record: Ex, at: u64) -> u32 {
+    let id = l.ast.x(inc(at));
+    let value = l.ast.ex(id);
+    if value.kind == X_LITERAL && (value.a == Lit::Int || value.a == Lit::WideInt) {
+        let owner = span_type(in l, record.s0, record.s1);
+        let name = n32(l.ast.x(at));
+        let ty = field_step(inout l.ctx.types, in l.ctx.names, in l.ctx.world, owner, name, false);
+        if ty != NONE32
+            && l.ctx.types.kind(ty) == TyKind::Named
+            && l.ctx.world.k.is_integer(l.ctx.types.node(ty).name)
+        {
+            let start = l.operands.len();
+            put_literal(inout l, value.a, value.b, value.c);
+            return emit_at(inout l, Op::Const, start, value.s0, value.s1, ty);
+        }
+    }
+    expr(inout l, id)
+}
+
 // `Lower::expr`.
 pub fn expr(inout l: L, id: u64) -> u32 {
     let ex = l.ast.ex(id);
@@ -1417,14 +1440,14 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_STRUCT {
         let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
         for i in 0..ex.n {
-            let value = expr(inout l, l.ast.x(add(ex.b, inc(i *% 2))));
+            let value = field_value(inout l, ex, ex.b +% (i *% STRUCT_FIELD_WORDS));
             values.push(value);
         }
         let ops_start = l.operands.len();
         put(inout l, ex.a, Tag::Name);
         put(inout l, ex.n, Tag::Raw);
         for i in 0..ex.n {
-            put(inout l, l.ast.x(add(ex.b, i *% 2)), Tag::Name);
+            put(inout l, l.ast.x(ex.b +% (i *% STRUCT_FIELD_WORDS)), Tag::Name);
             put(inout l, w(u32_at(in values, i)), Tag::Value);
         }
         let checked_result = emit(inout l, Op::Data, ops_start, ex.s0, ex.s1);
@@ -1664,7 +1687,10 @@ fn element_bottom(inout l: L, e: u64) -> u64 {
                 let ty = span_type(in l, base.s0, base.s1);
                 if is_sequence_owner(in l.ctx, ty) || is_slice_type(in l.ctx, ty) {
                     let mut path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
-                    if place(inout l, ex.a, inout path, false) != NONE32 {
+                    // Indexing a subslice also lends the underlying element.
+                    // The range itself is still a view, not an element.
+                    let slice = base.kind == X_INDEX && element_interval(in l, l.ast.ex(base.b));
+                    if slice || place(inout l, ex.a, inout path, false) != NONE32 {
                         found = cur;
                     }
                     return_vector[u32](inout l.ctx.types.work.ids, sink path);

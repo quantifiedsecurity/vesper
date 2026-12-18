@@ -34,9 +34,8 @@ fn dev_null() -> File {
 /// original request stays owned here for `delay` more polls.
 #[derive(Default)]
 struct DelayedDriver {
-    pending: VecDeque<(usize, Request<NativeTask>)>,
+    pending: VecDeque<(usize, Request<NativeTask>, bool)>,
     delay: usize,
-    cancelled: bool,
     acks: usize,
     cancel_calls: usize,
     fail_cancel: usize,
@@ -69,7 +68,7 @@ impl Driver<NativeTask> for DelayedDriver {
             assert!(matches!(step, Step::Failed(ref m) if m.contains("owner retained")));
             return Ok(());
         }
-        self.pending.push_back((self.delay, request));
+        self.pending.push_back((self.delay, request, false));
         Ok(())
     }
     fn poll(&mut self, _: bool) -> Result<Vec<Finished<NativeTask>>, PollError<NativeTask>> {
@@ -82,12 +81,12 @@ impl Driver<NativeTask> for DelayedDriver {
         }
         let mut done = vec![];
         let mut keep = VecDeque::new();
-        while let Some((delay, mut request)) = self.pending.pop_front() {
+        while let Some((delay, mut request, cancelled)) = self.pending.pop_front() {
             if delay > 0 {
-                keep.push_back((delay - 1, request));
+                keep.push_back((delay - 1, request, cancelled));
                 continue;
             }
-            let result = if self.cancelled {
+            let result = if cancelled {
                 Err(vesper_pulse::driver::cancelled_error())
             } else {
                 let n = self.payload.len().min(request.buffer.len());
@@ -112,7 +111,9 @@ impl Driver<NativeTask> for DelayedDriver {
         // Acknowledge the cancellation command for every in-flight request;
         // release nothing.
         self.acks += self.pending.len();
-        self.cancelled = true;
+        for (_, _, cancelled) in &mut self.pending {
+            *cancelled = true;
+        }
         Ok(())
     }
 }
@@ -227,6 +228,59 @@ fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
 }
 
 #[test]
+fn cancellation_reaps_even_an_empty_batch_only_after_actual_exit() {
+    use std::cell::Cell;
+    use std::task::Poll;
+    use vesper_fiber_abi::escrow::PulseWorkerShard;
+
+    thread_local! {
+        static REAPED: Cell<usize> = const { Cell::new(0) };
+    }
+    let (jit, evidence, _) = setup();
+    for at in [CancelPoint::BeforeStart, CancelPoint::AfterYield] {
+        REAPED.set(0);
+        let shard = PulseWorkerShard::admit(1, 1, 1).unwrap();
+        let mut rt = NativeRuntime::with_escrow(DelayedDriver::default(), shard);
+        let fiber = jit.spawn_cancel_repark(evidence.clone()).unwrap();
+        let (id, token) = rt
+            .spawn_with_escrow_batch(
+                &mut Some((fiber, None)),
+                0,
+                |_, first| {
+                    assert_eq!(first, 0);
+                    REAPED.set(REAPED.get() + 1);
+                    Poll::Ready(())
+                },
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(!token.complete(0));
+        if at == CancelPoint::AfterYield {
+            rt.tick(false).unwrap();
+            rt = rt.shutdown(1, false).unwrap_err().runtime;
+            assert_eq!(rt.live(), [id]);
+            assert!(rt.records().is_empty());
+            assert_eq!(rt.pending_reapers(), 0);
+            assert_eq!(REAPED.get(), 0);
+        }
+        rt.cancel().unwrap();
+        let drained = rt.shutdown(1, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        let record = &drained.records[0];
+        assert_eq!(record.fiber_id, id);
+        assert_eq!(record.status, exit::CANCELLED);
+        assert_eq!(record.cancelled, Some(at));
+        if at == CancelPoint::AfterYield {
+            assert_eq!(record.result, 1 + prototype::CLEANUP_DONE);
+        } else {
+            assert_eq!(record.parks, 0);
+        }
+        assert_eq!(REAPED.get(), 1);
+        assert_eq!(drained.driver.cancel_calls, 1);
+    }
+}
+
+#[test]
 fn drain_budget_returns_reparked_owners_that_later_complete() {
     let (jit, evidence, _) = setup();
     let code = jit.code_liveness();
@@ -298,6 +352,88 @@ fn a_failed_driver_cancel_is_retried_then_never_repeated() {
 }
 
 #[test]
+fn retry_after_failed_cancel_cannot_target_a_new_cleanup_read() {
+    use vesper_fiber_abi::abi::{
+        EFFECT_ASYNC, FiberContext, OP_READ, OP_YIELD, ParkRequest, ResumeKind,
+    };
+    use vesper_fiber_abi::evidence::Installation;
+    use vesper_fiber_abi::fiber::vesper_fiber_park;
+
+    unsafe extern "C" fn cleanup_read(ctx: *mut FiberContext, _: u64) -> u64 {
+        // SAFETY: The running entry owns the installed async slot. The read
+        // targets the first byte of the frame, with no borrow across a park.
+        unsafe {
+            let evidence = (*(*(*ctx).evidence).slots).identity;
+            (*ctx).park = ParkRequest {
+                evidence,
+                op: OP_YIELD,
+                ..Default::default()
+            };
+            let signal = vesper_fiber_park(ctx);
+            if signal.is_null() || (*signal).kind != ResumeKind::Cancelled as u32 {
+                return exit::ABI_VIOLATION;
+            }
+            (*ctx).park = ParkRequest {
+                evidence,
+                op: OP_READ,
+                arg0: 1,
+                ..Default::default()
+            };
+            let signal = vesper_fiber_park(ctx);
+            if signal.is_null() || (*signal).kind != ResumeKind::Value as u32 {
+                return exit::FAILED;
+            }
+            (*ctx).result = (*signal).value;
+            exit::CANCELLED
+        }
+    }
+
+    let mut registry = EvidenceRegistry::new();
+    let evidence = Rc::new(
+        EvidenceVector::install(&mut registry, &[Installation::parking(EFFECT_ASYNC)]).unwrap(),
+    );
+    for fail_cancel in [1, 2] {
+        // SAFETY: The entry is static, uses one parking slot, and needs one byte.
+        let fiber = unsafe {
+            vesper_fiber_abi::Fiber::new(
+                cleanup_read,
+                0,
+                evidence.clone(),
+                Rc::new(()),
+                vesper_fiber_abi::FiberConfig {
+                    data_bytes: 1,
+                    ..Default::default()
+                },
+            )
+        }
+        .unwrap();
+        let mut rt = NativeRuntime::new(DelayedDriver {
+            fail_cancel,
+            payload: vec![42],
+            ..Default::default()
+        });
+        let id = rt.spawn(fiber, Some(dev_null()));
+        rt.tick(false).unwrap();
+        rt.cancel().unwrap_err();
+        for _ in 1..fail_cancel {
+            rt.tick(false).unwrap_err();
+            assert_eq!(rt.live(), [id]);
+            assert_eq!(rt.driver().pending(), 0);
+        }
+        rt.tick(false).unwrap();
+        assert_eq!(rt.driver().pending(), 1);
+        rt.cancel().unwrap();
+        let drained = rt.drain(4, false).unwrap();
+        assert_eq!(drained.driver.cancel_calls, fail_cancel + 1);
+        assert_eq!(drained.driver.acks, 0);
+        assert_eq!(drained.driver.released, 1);
+        assert_eq!(drained.records[0].cancelled, Some(CancelPoint::AfterYield));
+        assert_eq!(drained.records[0].status, exit::CANCELLED);
+        assert_eq!(drained.records[0].result, 1);
+    }
+}
+
+#[test]
 fn clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel() {
     let (jit, evidence, clock) = setup();
     let mut rt = NativeRuntime::new(DelayedDriver::default());
@@ -307,9 +443,42 @@ fn clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel() {
         Some(dev_null()),
     );
     let drained = rt.drain(4, false).unwrap();
+    assert_eq!(drained.records.len(), 1);
+    assert_eq!(drained.completed.len(), 1);
+    assert_eq!(drained.completed[0].status, exit::CANCELLED);
+    assert!(drained.failures.is_empty());
     assert_eq!(drained.records[0].fiber_id, late);
     assert_eq!(drained.records[0].cancelled, Some(CancelPoint::BeforeStart));
     assert_eq!(unsafe { *clock }, 0);
+}
+
+#[test]
+fn typed_and_untyped_failures_each_record_one_exit_before_routing() {
+    let (jit, evidence, _) = setup();
+    for typed in [false, true] {
+        let mut rt = NativeRuntime::new(DelayedDriver {
+            fail_submit: 1,
+            ..Default::default()
+        });
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let id = if typed {
+            rt.spawn_fallible(fiber, Some(dev_null()))
+        } else {
+            rt.spawn(fiber, Some(dev_null()))
+        };
+        let drained = rt.drain(16, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        let record = &drained.records[0];
+        assert_eq!(record.fiber_id, id);
+        assert_eq!(record.status, exit::FAILED);
+        assert_eq!(record.cancelled, None);
+        assert_eq!(drained.failures.len(), usize::from(!typed));
+        assert_eq!(drained.completed.len(), usize::from(typed));
+        if typed {
+            assert_eq!(drained.completed[0].status, record.status);
+            assert_eq!(drained.completed[0].result, record.result);
+        }
+    }
 }
 
 #[test]
@@ -371,6 +540,164 @@ fn submission_and_completion_errors_keep_every_owner() {
     assert_eq!(rt.live(), vec![id]);
     let drained = rt.drain(16, false).unwrap();
     assert_eq!(drained.records[0].cancelled, Some(CancelPoint::DuringIo));
+}
+
+#[test]
+fn io_cannot_resume_a_yield_even_during_cancellation() {
+    let (jit, evidence, _) = setup();
+    for cancelled in [false, true] {
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let task = NativeTask::new(fiber, Some(dev_null()));
+        let Step::Yield(task) = task.resume(Event::Start) else {
+            panic!("expected initial yield");
+        };
+        let io = Event::Io(vesper_pulse::scheduler::IoEvent {
+            file: dev_null(),
+            buffer: vec![1],
+            result: Ok(1),
+        });
+        let event = if cancelled {
+            Event::Cancelled(Box::new(io))
+        } else {
+            io
+        };
+        assert!(
+            matches!(task.resume(event), Step::Failed(m) if m.contains("I/O delivered to a yield"))
+        );
+    }
+}
+
+#[test]
+fn yield_cannot_complete_a_read_even_during_cancellation() {
+    use std::task::Poll;
+    use vesper_fiber_abi::escrow::PulseWorkerShard;
+
+    let (jit, evidence, _) = setup();
+    for event in [Event::Yield, Event::Cancelled(Box::new(Event::Yield))] {
+        let shard = PulseWorkerShard::admit(1, 1, 1).unwrap();
+        let mut rt = NativeRuntime::with_escrow(DelayedDriver::default(), shard);
+        let (fiber, config) = fixed_read(&jit, &evidence);
+        let (id, ticket) = rt
+            .spawn_with_escrow(
+                &mut Some((fiber, Some(dev_null()))),
+                |payload, result| {
+                    assert_eq!(u64::from(payload[0]), result);
+                    Poll::Ready(())
+                },
+                |_, payload| payload[0] = 42,
+            )
+            .unwrap();
+        rt.tick(false).unwrap();
+        rt.tick(false).unwrap();
+        let (_, mut request, _) = rt.driver().pending.pop_front().expect("outstanding read");
+        let token = request.continuation.parked_mut().unwrap().token();
+        let step = request.continuation.resume(event);
+        assert!(matches!(step, Step::Failed(ref m) if m.contains("owner retained")));
+        assert!(rt.records().is_empty());
+        assert_stack_reserved(config);
+        let mut retained = rt.take_retained();
+        assert_eq!(retained.len(), 1);
+        let task = &mut retained[0].task;
+        assert_eq!(task.fiber_id(), id);
+        assert_eq!(task.cancelled_at(), None);
+        assert_eq!(task.parked_mut().unwrap().token(), token);
+        let busy = rt.drain(1, false).unwrap_err();
+        assert!(matches!(busy.reason, Incomplete::Stalled { .. }));
+        let rt = busy.runtime;
+        // Deliver the actual completion, including the driver-owned resources.
+        let completion = Event::Io(vesper_pulse::scheduler::IoEvent {
+            file: request.file,
+            buffer: request.buffer,
+            result: Ok(0),
+        });
+        let step = retained
+            .pop()
+            .unwrap()
+            .task
+            .resume(Event::Cancelled(Box::new(completion)));
+        assert!(matches!(step, Step::Complete(_)));
+        assert_eq!(rt.pending_reapers(), 1);
+        let waiting = rt.drain(1, false).unwrap_err();
+        assert_eq!(waiting.runtime.pending_reapers(), 1);
+        assert!(ticket.complete(42));
+        assert!(!ticket.complete(42));
+        let drained = waiting.runtime.drain(1, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        assert_eq!(drained.records[0].cancelled, Some(CancelPoint::DuringIo));
+    }
+}
+
+#[test]
+fn dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier() {
+    use std::cell::RefCell;
+    use std::task::Poll;
+    use vesper_fiber_abi::escrow::PulseWorkerShard;
+
+    // ReapStep is a function pointer. Use worker-local storage to give it
+    // ownership of another task on the same shard.
+    thread_local! {
+        static HELD: RefCell<Option<NativeTask>> = const { RefCell::new(None) };
+    }
+    const SLOTS: usize = 2;
+    const PAYLOAD: usize = 1;
+    const RESULT: u64 = 42;
+    let (jit, evidence, _) = setup();
+    for drop_in_prepare in [true, false] {
+        let shard = PulseWorkerShard::admit(PAYLOAD, SLOTS, PAYLOAD * SLOTS).unwrap();
+        let mut rt = NativeRuntime::with_escrow(
+            DelayedDriver {
+                restart_on_submit: true,
+                ..Default::default()
+            },
+            shard,
+        );
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let (id, ticket) = rt
+            .spawn_with_escrow(
+                &mut Some((fiber, Some(dev_null()))),
+                |payload, result| {
+                    assert_eq!(result, RESULT);
+                    assert_eq!(payload[0], RESULT as u8);
+                    Poll::Ready(())
+                },
+                |_, payload| payload[0] = RESULT as u8,
+            )
+            .unwrap();
+        rt.tick(false).unwrap();
+        rt.tick(false).unwrap();
+        let retained = rt.take_retained().pop().expect("faulted read");
+        assert_eq!(retained.task.fiber_id(), id);
+        assert!(HELD.replace(Some(retained.task)).is_none());
+
+        let other = jit.spawn_pulse_read(2, evidence.clone()).unwrap();
+        rt.spawn_with_escrow_batch(
+            &mut Some((other, None)),
+            0,
+            |_, _| {
+                drop(HELD.take());
+                Poll::Ready(())
+            },
+            |_, _| {
+                if drop_in_prepare {
+                    drop(HELD.take());
+                }
+            },
+        )
+        .unwrap();
+        rt.cancel().unwrap();
+        // Give each lease a turn. The dropped task must still be waiting
+        // for the terminal completion, even after its sibling was reaped.
+        for _ in 0..SLOTS {
+            rt.tick(false).unwrap();
+        }
+        assert!(rt.live().is_empty());
+        assert_eq!(rt.pending_reapers(), 1);
+        assert!(ticket.complete(RESULT));
+        assert!(!ticket.complete(RESULT));
+        let stopped = rt.drain(1, false).unwrap_err();
+        assert_eq!(stopped.runtime.pending_reapers(), 0);
+        assert!(matches!(stopped.reason, Incomplete::Lost { fiber_ids } if fiber_ids == [id]));
+    }
 }
 
 #[test]

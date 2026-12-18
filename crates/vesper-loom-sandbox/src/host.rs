@@ -481,6 +481,33 @@ impl Limiter {
     }
 }
 
+#[cfg(vesper_port)]
+use crate::binding::policy_growth;
+
+#[cfg(any(not(vesper_port), test))]
+fn reference_growth(aggregate: u64, current: u64, desired: u64, cap: u64) -> (bool, u64) {
+    if current > desired {
+        return (false, u64::MAX);
+    }
+    match aggregate
+        .checked_sub(current)
+        .and_then(|other| other.checked_add(desired))
+    {
+        Some(total) => (total <= cap, total),
+        None => (false, u64::MAX),
+    }
+}
+
+#[cfg(not(vesper_port))]
+use self::reference_growth as policy_growth;
+
+fn growth(aggregate: usize, current: usize, desired: usize, cap: usize) -> Result<usize, usize> {
+    let (approved, total) =
+        policy_growth(aggregate as u64, current as u64, desired as u64, cap as u64);
+    let requested = usize::try_from(total).map_err(|_| usize::MAX)?;
+    approved.then_some(requested).ok_or(requested)
+}
+
 impl ResourceLimiter for Limiter {
     fn memory_growing(
         &mut self,
@@ -493,11 +520,13 @@ impl ResourceLimiter for Limiter {
         if maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
-        let total = self.memory - current.min(self.memory) + desired;
-        if total > self.max_memory {
-            self.memory_denied = Some(total);
-            return Ok(false);
-        }
+        let total = match growth(self.memory, current, desired, self.max_memory) {
+            Ok(total) => total,
+            Err(requested) => {
+                self.memory_denied = Some(requested);
+                return Ok(false);
+            }
+        };
         self.memory_before_grow = Some((self.memory, self.peak_memory));
         self.memory = total;
         self.peak_memory = self.peak_memory.max(total);
@@ -528,11 +557,13 @@ impl ResourceLimiter for Limiter {
         if maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
-        let total = self.table - current.min(self.table) + desired;
-        if total > self.max_table {
-            self.table_denied = Some(total);
-            return Ok(false);
-        }
+        let total = match growth(self.table, current, desired, self.max_table) {
+            Ok(total) => total,
+            Err(requested) => {
+                self.table_denied = Some(requested);
+                return Ok(false);
+            }
+        };
         self.table_before_grow = Some(self.table);
         self.table = total;
         Ok(true)
@@ -884,6 +915,46 @@ mod tests {
         let mut r = SplitMix64::new(0);
         assert_eq!(r.next(), 0xE220_A839_7B1D_CDAF);
         assert_eq!(r.next(), 0x6E78_9E6A_A1B9_65F4);
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn growth_matches_checked_arithmetic_at_word_boundaries() {
+        let values = [0, 1, 2, u32::MAX as u64, 1 << 63, u64::MAX - 1, u64::MAX];
+        for aggregate in values {
+            for current in values {
+                for desired in values {
+                    for cap in values {
+                        assert_eq!(
+                            policy_growth(aggregate, current, desired, cap),
+                            reference_growth(aggregate, current, desired, cap),
+                            "{aggregate} - {current} + {desired} against {cap}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growth_never_wraps_the_store_total() {
+        let mut l = Limiter::new(&ResourceLimits {
+            max_memory_bytes: usize::MAX,
+            max_table_elements: usize::MAX,
+            ..ResourceLimits::default()
+        });
+        assert!(l.memory_growing(0, usize::MAX - 1, None).unwrap());
+        assert!(l.table_growing(0, usize::MAX - 1, None).unwrap());
+        assert!(l.memory_growing(0, 1, None).unwrap());
+        assert!(l.table_growing(0, 1, None).unwrap());
+        assert!(!l.memory_growing(1, 2, None).unwrap());
+        assert!(!l.table_growing(1, 2, None).unwrap());
+        assert_eq!(
+            (l.memory, l.table, l.peak_memory),
+            (usize::MAX, usize::MAX, usize::MAX)
+        );
+        assert_eq!(l.memory_denied, Some(usize::MAX));
+        assert_eq!(l.table_denied, Some(usize::MAX));
     }
 
     #[test]

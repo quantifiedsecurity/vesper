@@ -85,8 +85,9 @@ impl<T> IoDriver<T> {
             Ok(id) => id,
             Err(e) => return Err((io_error(e.errno), request)),
         };
-        self.slab.insert(request);
-        Ok(RequestId(id))
+        let id = RequestId(id);
+        self.slab.insert(id, request);
+        Ok(id)
     }
     pub fn cancel(&mut self, id: RequestId) -> io::Result<bool> {
         port::uring_cancel(self.inner.get_mut(), id.get()).map_err(|e| io_error(e.errno))
@@ -115,7 +116,6 @@ impl<T> IoDriver<T> {
     pub fn poll(&mut self, wait: bool) -> Result<Vec<Completion<T>>, PollError<T>> {
         let polled = port::uring_poll(self.inner.get_mut(), wait);
         self.collect(&polled)
-            .map_err(|(error, completed)| PollError { error, completed })
     }
     /// Consume the driver after cancelling and harvesting every request. The
     /// scheduler must resume each returned continuation, including ECANCELED.
@@ -123,7 +123,7 @@ impl<T> IoDriver<T> {
         let polled = port::uring_shutdown(self.inner.get_mut());
         match self.collect(&polled) {
             Ok(completed) => Ok(completed),
-            Err((error, completed)) => Err(ShutdownError {
+            Err(PollError { error, completed }) => Err(ShutdownError {
                 error,
                 completed,
                 driver: Box::new(self),
@@ -131,19 +131,17 @@ impl<T> IoDriver<T> {
         }
     }
     /// The completions of one poll, or the first driver error with them.
-    #[allow(clippy::type_complexity)]
     fn collect(
         &mut self,
         polled: &port::vesper__pulse__UringPoll,
-    ) -> Result<Vec<Completion<T>>, (io::Error, Vec<Completion<T>>)> {
+    ) -> Result<Vec<Completion<T>>, PollError<T>> {
         let view = polled.as_ref();
         let data = view.data();
         let data = data.as_slice();
         let completions = view.completions();
-        let mut completed = Vec::with_capacity(completions.len());
-        for i in 0..completions.len() {
+        let batch = (0..completions.len()).map(|i| {
             let c = completions.get(i).expect("index below the length");
-            completed.push(self.slab.finish(Finished {
+            Finished {
                 id: c.id.bits,
                 token: c.token,
                 ok: c.ok,
@@ -151,12 +149,11 @@ impl<T> IoDriver<T> {
                 start: c.start,
                 error: (!c.ok).then(|| io_error(c.errno)),
                 data,
-            }));
-        }
-        match view.error() {
-            0 => Ok(completed),
-            code => Err((io_error(code), completed)),
-        }
+            }
+        });
+        let code = view.error();
+        self.slab
+            .collect(batch, (code != 0).then(|| io_error(code)))
     }
 }
 

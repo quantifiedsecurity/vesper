@@ -1,6 +1,6 @@
 use @vesper/ast::{
     Ast, EX_NAME, EX_BLOCK, EX_TUPLE, EX_FIELD, EX_CALL, EX_IF, EX_UNARY, EX_BINARY,
-    MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, expr_at, lit_at, none
+    MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, ExprNode, expr_at, lit_at, none
 };
 use self::gate_diagnostic::{GateReason};
 use self::unknown_types::{fn_node};
@@ -8,13 +8,13 @@ use self::ghost::{EX_STRUCT, marked, erased};
 use self::modes_4axis::{SEAL, OPEN, RESTRICTED, symbol};
 use self::modal_calls::{call};
 use self::modal_control::{block};
-use self::modal_state::{Value, Flow, fail, plain, find_local, read};
+use self::modal_state::{Value, Flow, fail, plain, read};
 use self::modal_types::{conflict};
 use self::modal_branches::{branches};
 use self::modal_values::{value};
 use self::modal_operators::{operation};
 use self::modal_exits::{exit_value};
-use self::modal_resolve::{function_named};
+use self::modal_rows::{name_target, local_row};
 use self::ghost_purity::{ghost_result_of_runtime};
 
 pub const AND_OP: Str = "&&";
@@ -31,6 +31,24 @@ pub const EX_RANGE: u8 = 19;
 pub const EX_BREAK: u8 = 20;
 pub const EX_RETURN: u8 = 21;
 pub const EX_CONTINUE: u8 = 22;
+
+// A `for` over an integer range runs a bounded number of times, so ghost code
+// may use it. `break`, `continue` and other loops stay refused.
+pub fn bounded_for(in a: Ast, e: ExprNode) -> bool {
+    e.kind == EX_FOR && e.b != none() && expr_at(in a, e.b).kind == EX_RANGE
+}
+
+// A write to a ghost local changes no runtime state.
+fn ghost_local_write(in a: Ast, in s: Flow, e: ExprNode) -> bool {
+    let target = expr_at(in a, e.b);
+    if target.kind != EX_NAME {
+        return false;
+    }
+    match s.locals.try_get(local_row(in s.locals, target.a)) {
+        Option::Some(local) => local.ghost,
+        Option::None => false,
+    }
+}
 
 pub fn visit(
     in a: Ast,
@@ -52,8 +70,8 @@ pub fn visit(
     }
     if ghost
         && (e.kind == EX_LOOP
-            || e.kind == EX_FOR
-            || e.kind == EX_ASSIGN
+            || (e.kind == EX_FOR && !bounded_for(in a, e))
+            || (e.kind == EX_ASSIGN && !ghost_local_write(in a, in s, e))
             || e.kind == EX_HANDLE
             || e.kind == EX_TRY
             || (e.kind == EX_RETURN
@@ -69,9 +87,17 @@ pub fn visit(
         if e.a == symbol(in a, SEAL) || e.a == symbol(in a, OPEN) {
             fail(inout s, GateReason::Capsule, e);
         }
-        if find_local(in s, e.a) == s.locals.len() {
+        let (slot, target) = name_target(
+            in s.locals,
+            in a.m_items,
+            in a.items.items,
+            in a.fns.items,
+            e.a,
+            none()
+        );
+        if slot == s.locals.len() {
             let mut v = plain(0);
-            v.callable = function_named(in a, e.a);
+            v.callable = target;
             if v.callable != none()
                 && !ghost
                 && erased(in a, fn_node(in a, v.callable).result)
@@ -83,7 +109,7 @@ pub fn visit(
             }
             return v;
         }
-        return read(inout s, e, ghost, pass);
+        return read(inout s, slot, e, ghost, pass);
     }
     if e.kind == EX_BLOCK {
         return block(in a, in g, inout s, e, ghost);
@@ -92,7 +118,7 @@ pub fn visit(
         return branches(in a, in g, inout s, e, ghost);
     }
     if e.kind == EX_CALL {
-        return call(in a, in g, inout s, e, ghost);
+        return call(in a, in g, inout s, id, e, ghost);
     }
     if e.kind == EX_UNARY {
         if !ghost && marked(in a, id, GHOST_EXPR_OPERATOR) {

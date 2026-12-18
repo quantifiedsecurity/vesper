@@ -1,0 +1,307 @@
+// The modules of a package graph that its ghost proof has to see together.
+//
+// Merging every module of a compiler-sized graph to check one ghost library
+// costs more memory than the build has. The proof needs the modules that
+// declare ghost code, the modules that use their ghost items, and everything
+// those modules name, so that the merged tree still resolves and type-checks.
+//
+// Assembly qualifies every item it renames with its package and module
+// (`pkg__module__item`), and each module's interner keeps the hash of every
+// name it spells. A hash hit is a dependency; a collision only widens the
+// selection, which stays sound.
+use @vesper/ast::{Ast, none, push_symbol, type_name};
+use @vesper/check-data::util::{n32, u32_at};
+use self::unknown_types::{fn_node, param_node, adt_node};
+use @vesper/ast::{list_at, list_len};
+use self::ghost::{erased};
+use self::modes_4axis::{ERASED, bound, has_ghost};
+
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONSTANT: u8 = 7;
+// The separator assembly puts between a qualified name's parts.
+const QUALIFIER: u8 = 95;
+const QUALIFIER_RUN: u64 = 2;
+const EMPTY_SLOT: u32 = 0;
+const FIRST_CAPACITY: u64 = 1024;
+// Grow when the table is half full.
+const LOAD_SHIFT: u64 = 1;
+
+// An open-addressing map from a name hash to the module that declares it.
+struct Owners {
+    keys: ChunkSeq[u64],
+    // 0 is empty, otherwise the module index + 1.
+    slots: ChunkSeq[u32],
+    count: u64,
+}
+
+fn owners_with(capacity: u64) -> Owners {
+    let mut o = Owners { keys: ChunkSeq::new[u64](), slots: ChunkSeq::new[u32](), count: 0 };
+    for _ in 0..capacity {
+        o.keys.push(0);
+        o.slots.push(EMPTY_SLOT);
+    }
+    o
+}
+
+fn owner_of(in o: Owners, h: u64) -> u32 {
+    let mask = o.keys.len() -% 1;
+    let mut i = h & mask;
+    loop {
+        let slot = o.slots.try_get(i).unwrap_or(EMPTY_SLOT);
+        if slot == EMPTY_SLOT {
+            return none();
+        }
+        if o.keys.try_get(i) == Option::Some(h) {
+            return slot -% 1;
+        }
+        i = (i +% 1) & mask;
+    }
+}
+
+fn owner_put(inout o: Owners, h: u64, module: u32) {
+    if (o.count +% 1) << LOAD_SHIFT > o.keys.len() {
+        let mut grown = owners_with(o.keys.len() << 1);
+        for i in 0..o.keys.len() {
+            let slot = o.slots.try_get(i).unwrap_or(EMPTY_SLOT);
+            if slot != EMPTY_SLOT {
+                owner_put(inout grown, o.keys.try_get(i).unwrap_or(0), slot -% 1);
+            }
+        }
+        o = grown;
+    }
+    let mask = o.keys.len() -% 1;
+    let mut i = h & mask;
+    loop {
+        let slot = o.slots.try_get(i).unwrap_or(EMPTY_SLOT);
+        if slot == EMPTY_SLOT {
+            let _ = o.keys.try_set(i, h);
+            let _ = o.slots.try_set(i, module +% 1);
+            o.count = o.count +% 1;
+            return;
+        }
+        // The first declaration of a hash keeps it.
+        if o.keys.try_get(i) == Option::Some(h) {
+            return;
+        }
+        i = (i +% 1) & mask;
+    }
+}
+
+// What the selection keeps of one module.
+struct Facts {
+    ghost: bool,
+    // Every name the module spells.
+    mentions: ChunkSeq[u64],
+    // The names its impls and conformances extend.
+    targets: ChunkSeq[u64],
+}
+
+pub struct GhostScope {
+    owners: Owners,
+    ghost_items: Owners,
+    modules: ChunkSeq[Facts],
+}
+
+pub fn ghost_scope_new() -> GhostScope {
+    GhostScope {
+        owners: owners_with(FIRST_CAPACITY),
+        ghost_items: owners_with(FIRST_CAPACITY),
+        modules: ChunkSeq::new[Facts](),
+    }
+}
+
+fn name_hash(in a: Ast, sym: u32) -> u64 {
+    a.names.hashes.try_get(widen_u64(sym)).unwrap_or(0)
+}
+
+// Whether assembly qualified `sym`. Only the root module keeps bare names,
+// and nothing outside it can name them.
+fn qualified(in a: Ast, sym: u32) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    push_symbol(in a, sym, inout text);
+    let mut run: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(QUALIFIER) {
+            run = run +% 1;
+            if run == QUALIFIER_RUN {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn item_name(in a: Ast, kind: u8, node: u32) -> u32 {
+    if kind == ITEM_ADT {
+        return adt_node(in a, widen_u64(node)).name;
+    }
+    if kind == ITEM_FUNCTION {
+        return fn_node(in a, node).name;
+    }
+    if kind == ITEM_EFFECT {
+        if let Option::Some(d) = a.effect_decls.at(widen_u64(node)) {
+            return d.name;
+        }
+    }
+    if kind == ITEM_TRAIT {
+        if let Option::Some(t) = a.traits.at(widen_u64(node)) {
+            return t.name;
+        }
+    }
+    if kind == ITEM_CONSTANT {
+        if let Option::Some(c) = a.constants.try_get(widen_u64(node)) {
+            return c.name;
+        }
+    }
+    none()
+}
+
+// Whether a declaration is a ghost item: an erased type, or a function that
+// takes or returns an erased value.
+fn ghost_item(in a: Ast, kind: u8, node: u32) -> bool {
+    if kind == ITEM_ADT {
+        let adt = adt_node(in a, widen_u64(node));
+        return (bound(in a, adt.name, adt.name) & ERASED) != 0;
+    }
+    if kind == ITEM_FUNCTION {
+        let f = fn_node(in a, node);
+        if erased(in a, f.result) {
+            return true;
+        }
+        for j in 0..list_len(in a, f.params) {
+            if erased(in a, param_node(in a, list_at(in a, f.params, j)).ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl GhostScope {
+    // Record module `a`, the next in the graph's order.
+    pub fn add(inout self, in a: Ast) {
+        let module = n32(self.modules.len());
+        let ghost = has_ghost(in a);
+        for i in 0..a.m_items.len() {
+            if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
+                let name = item_name(in a, item.kind, item.node);
+                if qualified(in a, name) {
+                    owner_put(inout self.owners, name_hash(in a, name), module);
+                    if ghost && ghost_item(in a, item.kind, item.node) {
+                        owner_put(inout self.ghost_items, name_hash(in a, name), module);
+                    }
+                }
+            }
+        }
+        for i in 0..a.type_aliases.len() {
+            if let Option::Some(t) = a.type_aliases.at(i) {
+                if qualified(in a, t.name) {
+                    owner_put(inout self.owners, name_hash(in a, t.name), module);
+                }
+            }
+        }
+        let mut mentions = ChunkSeq::new[u64]();
+        mentions.extend(in a.names.hashes.as_slice());
+        let mut targets = ChunkSeq::new[u64]();
+        for i in 0..a.impls.len() {
+            if let Option::Some(item) = a.impls.at(i) {
+                targets.push(name_hash(in a, type_name(in a, item.ty)));
+            }
+        }
+        for i in 0..a.confs.len() {
+            if let Option::Some(c) = a.confs.at(i) {
+                targets.push(name_hash(in a, type_name(in a, c.self_ty)));
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(c.trait_ref)) {
+                    targets.push(name_hash(in a, r.name));
+                }
+            }
+        }
+        self.modules.push(Facts { ghost, mentions, targets });
+    }
+
+    // For each recorded module, whether the ghost proof has to include it.
+    // Empty when no module has ghost code.
+    pub fn select(in self) -> ChunkSeq[bool] {
+        let mut chosen = ChunkSeq::new[bool]();
+        let mut work = ChunkSeq::new[u32]();
+        for i in 0..self.modules.len() {
+            let ghost = match self.modules.try_get(i) {
+                Option::Some(m) => m.ghost,
+                Option::None => false,
+            };
+            chosen.push(ghost);
+            if ghost {
+                work.push(n32(i));
+            }
+        }
+        if work.is_empty() {
+            return ChunkSeq::new[bool]();
+        }
+        // The modules that use a ghost item.
+        if self.ghost_items.count != 0 {
+            for i in 0..self.modules.len() {
+                if let Option::Some(m) = self.modules.try_get(i) {
+                    if !m.ghost && mentions_any(in m.mentions, in self.ghost_items) {
+                        let _ = chosen.try_set(i, true);
+                        work.push(n32(i));
+                    }
+                }
+            }
+        }
+        loop {
+            // Everything a chosen module names.
+            while let Option::Some(module) = work.pop() {
+                if let Option::Some(m) = self.modules.try_get(widen_u64(module)) {
+                    for j in 0..m.mentions.len() {
+                        let owner = owner_of(in self.owners, m.mentions.try_get(j).unwrap_or(0));
+                        if owner != none()
+                            && chosen.try_get(widen_u64(owner)) == Option::Some(false)
+                        {
+                            let _ = chosen.try_set(widen_u64(owner), true);
+                            work.push(owner);
+                        }
+                    }
+                }
+            }
+            // The impls of a chosen type or trait, wherever they are declared.
+            for i in 0..self.modules.len() {
+                if chosen.try_get(i) != Option::Some(false) {
+                    continue;
+                }
+                if let Option::Some(m) = self.modules.try_get(i) {
+                    for j in 0..m.targets.len() {
+                        let owner = owner_of(in self.owners, m.targets.try_get(j).unwrap_or(0));
+                        if owner != none()
+                            && chosen.try_get(widen_u64(owner)) == Option::Some(true)
+                        {
+                            let _ = chosen.try_set(i, true);
+                            work.push(n32(i));
+                            break;
+                        }
+                    }
+                }
+            }
+            if work.is_empty() {
+                break;
+            }
+        }
+        chosen
+    }
+}
+
+fn mentions_any(in mentions: ChunkSeq[u64], in table: Owners) -> bool {
+    for j in 0..mentions.len() {
+        if owner_of(in table, mentions.try_get(j).unwrap_or(0)) != none() {
+            return true;
+        }
+    }
+    false
+}

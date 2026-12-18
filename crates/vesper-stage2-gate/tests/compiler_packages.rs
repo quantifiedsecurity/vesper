@@ -152,6 +152,221 @@ fn build(
     build_compiler_package_probe(compiler, dir)
 }
 
+// Exercise the source prover directly so the enumerating fallback cannot
+// conceal a symbolic failure. Shadowed calls must also decline on fallback.
+#[test]
+fn stage2_symbolic_calls_and_while_invariants() {
+    const STEM: &str = "symbolic-source-contracts";
+    // This component parses and proves eleven modules, including replaying
+    // solver certificates. Each proof retains the production checker limits.
+    const PROBE_FUEL: u64 = 100_000_000_000;
+    const PROBE: &str = r#"
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::source_proof::{prove_module};
+use @vesper/check-diagnostics::source_contracts::{Decision, verify_contracts};
+
+fn verified(in source: Str) -> bool {
+    let l = lower_source(in source);
+    if l.p.d.code.len() != 0 || l.desync != 0 {
+        return false;
+    }
+    match prove_module(in l.ast) {
+        Decision::ContractVerified => true,
+        _ => false,
+    }
+}
+
+fn failed(in source: Str) -> bool {
+    let l = lower_source(in source);
+    if l.p.d.code.len() != 0 || l.desync != 0 {
+        return false;
+    }
+    match prove_module(in l.ast) {
+        Decision::FailedProof(_, _, _) => true,
+        _ => false,
+    }
+}
+
+fn declined(in source: Str) -> bool {
+    let l = lower_source(in source);
+    if l.p.d.code.len() != 0 || l.desync != 0 {
+        return false;
+    }
+    match prove_module(in l.ast) {
+        Decision::ContractUnsupported => {},
+        _ => return false,
+    }
+    let mut erased = lower_source(in source).ast;
+    match verify_contracts(in l.ast, inout erased) {
+        Decision::ContractUnsupported => true,
+        _ => false,
+    }
+}
+
+pub fn main() -> u64 {
+    if !verified(in "fn mix(x: u32) -> u32 { if x == 0 { 1 } else { ~x } } fn f(x: u32) -> { v: bool | v } { mix(x) == mix(x) }") {
+        return 1;
+    }
+    if !failed(in "fn step(inout x: u32) -> u32 { x = x +% 1; x } fn f(inout x: u32) -> { v: bool | v } { step(inout x) == step(inout x) }") {
+        return 2;
+    }
+    if !declined(in "fn mix(x: u8) -> { n: u8 | n == 0 } { 0 } fn f(mix: u8) -> { n: u8 | n == 0 } { mix(3) }") {
+        return 3;
+    }
+    if !declined(in "fn f(x: u8) -> { n: u8 | n == x } { let wrapping_add: u8 = 0; wrapping_add(x, 0) }") {
+        return 4;
+    }
+    if !verified(in "fn count(n: u8) -> { v: u8 | v == n } { let mut i: u8 = 0; while i < n { i = i +% 1; } i }") {
+        return 5;
+    }
+    if !failed(in "fn count(n: u8) -> { v: u8 | v == n } { let mut i: u8 = 0; while i < n { i = i +% 2; } i }") {
+        return 6;
+    }
+    if !failed(in "fn count(n: u8) -> { v: u8 | v == 0 } { let mut i: u8 = 0; while i < n { i = i +% 1; } i }") {
+        return 7;
+    }
+    if !verified(in "fn count() -> { v: u8 | v == 7 } { let mut i: u8 = 0; while i < 7 { i = i +% 1; } i }") {
+        return 8;
+    }
+    if !verified(in "fn count() -> { v: u8 | v == 0 } { let mut i: u8 = 0; while false { i = i +% 1; } i }") {
+        return 9;
+    }
+    if !declined(in "fn count() -> { v: u8 | v == 0 } { let mut i: u8 = 0; while true { break; } i }") {
+        return 10;
+    }
+    if !declined(in "fn count(a: u64, b: u64, c: u64, d: u64, e: u64) -> { v: u64 | v == a } { while false {} a }") {
+        return 11;
+    }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let manifest = programs::manifest(STEM, &[], &["ast", "check-diagnostics"]);
+        let bytes = programs::build(STEM, &manifest, PROBE).expect("build symbolic source probe");
+        let ctx = Ctx {
+            fuel: Some(PROBE_FUEL),
+            ..Ctx::default()
+        };
+        assert_eq!(run(&bytes, &ctx).unwrap(), 0, "failed probe case");
+    });
+}
+
+// Compile each interface in its own dependency graph. Quorum and the
+// layout runner's benchmark library both define InvalidThreshold.
+#[test]
+fn stage2_build_support_packages() {
+    const CALLS: &str = r#"
+use @vesper/codegen-calls::data::{Task, empty_calls, put_calls, read_calls};
+use @vesper/check-data::input::{Reader, ctx_new};
+const WORD_BYTES: u64 = 8;
+pub fn main() -> u64 {
+    let mut ctx = ctx_new();
+    ctx.nmap.push(0);
+    ctx.nmap.push(1);
+    let mut calls = empty_calls();
+    calls.tasks.push(Task { entry: 0, optimize: true, trace_host: false, library: false, more_roots: false, emit: true });
+    calls.tasks.push(Task { entry: 1, optimize: false, trace_host: false, library: false, more_roots: true, emit: false });
+    let mut words = ChunkSeq::new[u64]();
+    put_calls(in calls, in ctx.types, inout words);
+    let end = words.len() *% WORD_BYTES;
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(end +% WORD_BYTES, 0);
+    for i in 0..words.len() {
+        if !bytes.try_write_u64_le(i *% WORD_BYTES, words.try_get(i).unwrap_or(0)) { return 1; }
+    }
+    let mut reader = Reader { pos: 0 };
+    let decoded = read_calls(inout reader, in bytes.as_slice(), in ctx);
+    if reader.pos != end || decoded.tasks.len() != 2 { return 2; }
+    let first = decoded.task(0);
+    let second = decoded.task(1);
+    if !first.emit || !first.optimize || first.entry != 0 { return 3; }
+    if second.emit || !second.more_roots || second.entry != 1 { return 4; }
+    0
+}
+"#;
+    const BTREE: &str = r#"
+use @vesper/loom-btree::{LoomTable, new_store, put, commit, snapshot_bytes, open_store, generation, get};
+pub fn main() -> u64 {
+    let mut store = new_store();
+    if !put(inout store, LoomTable::Derivations, in "drv".as_bytes(), in "out".as_bytes()) {
+        return 1;
+    }
+    let committed = commit(inout store);
+    let snapshot = snapshot_bytes(in store);
+    let loaded = match open_store(in snapshot.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return 2,
+    };
+    if generation(in loaded) != committed { return 3; }
+    match get(in loaded, LoomTable::Derivations, in "drv".as_bytes()) {
+        Option::Some(value) => if value.as_slice().eq(in "out".as_bytes()) { 0 } else { 4 },
+        Option::None => 5,
+    }
+}
+"#;
+    const QUORUM: &str = r#"
+use @vesper/loom-quorum::{new_registry, active_operator_count, register_operator, revoke_operator, RegisterResult, RegisterError};
+pub fn main() -> u64 {
+    let mut reg = new_registry();
+    match register_operator(inout reg, in "builder", in "key", in "group") {
+        RegisterResult::Ok => {},
+        _ => return 1,
+    }
+    match register_operator(inout reg, in "builder", in "other", in "group") {
+        RegisterResult::Err(RegisterError::DuplicateOperatorId) => {},
+        _ => return 2,
+    }
+    if active_operator_count(in reg) != 1 || !revoke_operator(inout reg, in "builder")
+        || active_operator_count(in reg) != 0 { return 3; }
+    0
+}
+"#;
+    const LAYOUT: &str = r#"
+use @vesper/layout-runner::report::prefix;
+pub fn main() -> u64 {
+    let mut msg = ChunkSeq::new[u8]();
+    prefix(inout msg, 12);
+    if msg.as_slice().eq(in "layout run 12: ".as_bytes()) { 0 } else { 1 }
+}
+"#;
+    const PROOF_PACKAGE: &str = "packages/vesper-tool-proof";
+    with_large_stack(|| {
+        let dir = fresh("build-support");
+        let compiler = stage_a(&dir);
+        let manifest = programs::manifest("build-support", &[], &["codegen-calls", "check-data"]);
+        let bytes = build(&compiler, &dir, &manifest, CALLS).expect("build call table probe");
+        assert_eq!(run(&bytes, &Ctx::default()).unwrap(), 0, "task flags");
+        for (package, source) in [
+            ("loom-btree", BTREE),
+            ("loom-quorum", QUORUM),
+            ("layout-runner", LAYOUT),
+        ] {
+            let manifest = programs::manifest("build-support", &[], &[package]);
+            let bytes = build(&compiler, &dir, &manifest, source)
+                .unwrap_or_else(|e| panic!("building {package}: {e}"));
+            let result =
+                run(&bytes, &Ctx::default()).unwrap_or_else(|e| panic!("running {package}: {e}"));
+            assert_eq!(result, 0, "{package}");
+        }
+        // WASI has no write_all by handle, so even an empty response must
+        // report an I/O error. source_contracts_cli runs the native stream.
+        const IO_ERROR: u64 = 2;
+        let proof = compiler
+            .build(
+                &dir,
+                &[PROOF_PACKAGE, "/out/proof.wasm"],
+                &dir.join("proof.wasm"),
+            )
+            .expect("build checked erasure tool");
+        assert_eq!(
+            run(&proof, &Ctx::default()).unwrap(),
+            IO_ERROR,
+            "WASI output"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
 #[test]
 fn stage2_compiles_compiler_packages() {
     with_large_stack(|| {

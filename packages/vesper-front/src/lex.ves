@@ -47,11 +47,12 @@ fn char_len(c: u8) -> u64 {
 fn run_end(in b: Slice[u8], at: u64, lo: u64, hi: u64) -> u64 {
     let n = b.len();
     if at >= n {
-        return n;
-    }
-    match b[at..n].find_not_in(lo, hi, false) {
-        Option::Some(j) => add(at, j),
-        Option::None => n,
+        n
+    } else {
+        match b[at..n].find_not_in(lo, hi, false) {
+            Option::Some(j) => add(at, j),
+            Option::None => n,
+        }
     }
 }
 
@@ -459,13 +460,28 @@ const BYTE_INFO: [u64; 256] = [
     1095233372160, 1095233372160, 1095233372160, 1095233372160,
 ];
 
+const SCAN_WORD_BYTES: u64 = 8;
+const NAMED_KIND_BITS: u64 = 54591512;
+const THIRD_BYTE: u32 = 2;
+const TWO_BYTE_PUNCT: u64 = 2;
+const THREE_BYTE_PUNCT: u64 = 3;
+const PUNCTUATION_CLASS: u8 = 7;
+
+enum ByteIndex: _ {
+    Mask = 255,
+}
+
+fn byte_info(w: u64) -> u64 {
+    BYTE_INFO[w & ByteIndex::Mask]
+}
+
 fn field(info: u64, at: u32) -> u8 {
-    wrapping_u8(wrapping_shr_u64(info, at))
+    wrapping_u8(info >>% at)
 }
 
 // The byte `i` (0-7) of the word `w`.
 fn byte_of(w: u64, i: u32) -> u8 {
-    wrapping_u8(wrapping_shr_u64(w, i *% 8))
+    wrapping_u8(w >>% (i *% 8))
 }
 
 // The punctuation token at `at` whose byte info is `info` and whose next
@@ -477,6 +493,78 @@ fn punct(at: u64, info: u64, d: u8) -> (u8, u64) {
         (field(info, 40), add(at, 2))
     } else {
         (field(info, 8), inc(at))
+    }
+}
+
+// The longest punctuation token, including updates such as `+%=`.
+fn punctuation(at: u64, w: u64, info: u64) -> (u8, u64) {
+    let first = byte_of(w, 0);
+    let next = byte_of(w, 1);
+    if first == b':' && next == b'>' {
+        (k_cast_widen(), add(at, TWO_BYTE_PUNCT))
+    } else if first == next
+        && byte_of(w, THIRD_BYTE) == ASCII_EQUALS
+        && (first == b'<' || first == b'>')
+    {
+        (
+            if first == b'<' {
+                k_shl_eq()
+            } else {
+                k_shr_eq()
+            },
+            add(at, THREE_BYTE_PUNCT)
+        )
+    } else if first == next && byte_of(w, THIRD_BYTE) == b'%' && (first == b'<' || first == b'>') {
+        (
+            if first == b'<' {
+                k_wrap_shl()
+            } else {
+                k_wrap_shr()
+            },
+            add(at, THREE_BYTE_PUNCT)
+        )
+    } else if next == b'|' && (first == b'+' || first == b'-' || first == b'*') {
+        let kind = if first == b'+' {
+            k_sat_add()
+        } else if first == b'-' {
+            k_sat_sub()
+        } else {
+            k_sat_mul()
+        };
+        (kind, add(at, TWO_BYTE_PUNCT))
+    } else if next == b'%' && (first == b'+' || first == b'-' || first == b'*') {
+        // `+%=`, `-%=` and `*%=` are one token, as in the Rust lexer's longest match.
+        let update = byte_of(w, THIRD_BYTE) == ASCII_EQUALS;
+        let kind = if first == b'+' {
+            if update {
+                k_wrap_add_eq()
+            } else {
+                k_wrap_add()
+            }
+        } else if first == b'-' {
+            if update {
+                k_wrap_sub_eq()
+            } else {
+                k_wrap_sub()
+            }
+        } else if update {
+            k_wrap_mul_eq()
+        } else {
+            k_wrap_mul()
+        };
+        (
+            kind,
+            add(
+                at,
+                if update {
+                    THREE_BYTE_PUNCT
+                } else {
+                    TWO_BYTE_PUNCT
+                }
+            )
+        )
+    } else {
+        punct(at, info, next)
     }
 }
 
@@ -524,14 +612,17 @@ fn non_space(w: u64) -> u64 {
     (space & (w ^ high)) ^ high
 }
 
+const BYTE_INDEX_SHIFT: u32 = 3;
+
 // The end of the run that starts at `at`, whose first eight bytes `w` have
 // the non-member bits `non`: within the word, else by the byte-class scan
 // `lo`/`hi` from `at + 8`.
 fn run_from(in b: Slice[u8], at: u64, non: u64, lo: u64, hi: u64) -> u64 {
     if non != 0 {
-        return add(at, widen_u64(trailing_zeros_u64(non) >> 3));
+        add(at, widen_u64(trailing_zeros_u64(non) >> BYTE_INDEX_SHIFT))
+    } else {
+        run_end(in b, add(at, SCAN_WORD_BYTES), lo, hi)
     }
-    run_end(in b, add(at, 8), lo, hi)
 }
 
 // The first `min(len, 8)` bytes of the word `w`, zero above.
@@ -977,7 +1068,82 @@ pub fn lex_sugar_raw_with_limits(
 fn named_kind(k: u8) -> bool {
     // Bits 3 (Upper), 4 (Lower), 16 (linear), 22 (self), 24 (state) and 25
     // (with).
-    k < 32 && (wrapping_shr_u64(54591512, widen_u32(k)) & 1) != 0
+    k < 32 && ((NAMED_KIND_BITS >>% widen_u32(k)) & 1) != 0
+}
+
+fn shebang_offset(in b: Slice[u8]) -> u64 {
+    let bom_bytes: u64 = 3;
+    let utf8_bom: u64 = 0xbfbbef;
+    let bom_mask: u64 = 0xffffff;
+    if b.len() >= bom_bytes && (word_at(in b, 0, SCAN_WORD_BYTES) & bom_mask) == utf8_bom {
+        bom_bytes
+    } else {
+        0
+    }
+}
+
+// Preserve the precedence of prefix forms before ordinary punctuation.
+enum ScanRoute: _ {
+    Bom = 0,
+    Shebang = 1,
+    Character = 2,
+    Lower = 3,
+    Coalesce = 4,
+    RequireSome = 5,
+    Punctuation = 6,
+    Whitespace = 7,
+    Other = 8,
+}
+
+fn scan_route(at: u64, w: u64, info: u64, shebang_start: u64) -> u8 {
+    let shebang_marker: u64 = 0x2123;
+    let marker_mask: u64 = 0xffff;
+    let whitespace_class: u8 = 1;
+    let class = wrapping_u8(info);
+    if at == 0 && shebang_start != 0 {
+        ScanRoute::Bom
+    } else if at == shebang_start && (w & marker_mask) == shebang_marker {
+        ScanRoute::Shebang
+    } else if byte_of(w, 0) == ASCII_APOSTROPHE {
+        ScanRoute::Character
+    } else if class == LOWER_BYTE_CLASS {
+        ScanRoute::Lower
+    } else if byte_of(w, 1) == ASCII_QUESTION && byte_of(w, 0) == ASCII_QUESTION {
+        ScanRoute::Coalesce
+    } else if byte_of(w, 1) == ASCII_QUESTION && byte_of(w, 0) == ASCII_BANG {
+        ScanRoute::RequireSome
+    } else if class == PUNCTUATION_CLASS {
+        ScanRoute::Punctuation
+    } else if class == whitespace_class {
+        ScanRoute::Whitespace
+    } else {
+        ScanRoute::Other
+    }
+}
+
+fn profile_kind(scanned: u8, profile: u8, w: u64) -> u8 {
+    let backtick: u64 = 96;
+    if profile == PROFILE_SUGAR && scanned == k_error() && (w & ByteIndex::Mask) == backtick {
+        k_backtick()
+    } else if profile == PROFILE_SPEC && scanned == k_error() && byte_of(w, 0) == ASCII_HASH {
+        k_spec_hash()
+    } else {
+        scanned
+    }
+}
+
+// Append the token and, when classifying, its empty symbol tag. Only
+// named tokens need the identifier interning path in the caller.
+fn push_scanned(inout t: Tokens, kind: u8, at: u64, classify: bool) -> bool {
+    push_token(inout t, kind, at);
+    if !classify {
+        return false;
+    }
+    if named_kind(kind) {
+        return true;
+    }
+    t.sym.push(0);
+    false
 }
 
 fn lex_tokens(
@@ -989,18 +1155,9 @@ fn lex_tokens(
     max_diag: u64
 ) -> Tokens {
     let n = b.len();
-    let bom_bytes: u64 = 3;
-    let utf8_bom: u64 = 0xbfbbef;
-    let bom_mask: u64 = 0xffffff;
-    let shebang_marker: u64 = 0x2123;
-    let marker_mask: u64 = 0xffff;
     let carriage_return: u8 = 13;
     let newline: u8 = 10;
-    let shebang_start = if n >= bom_bytes && (word_at(in b, 0, 8) & bom_mask) == utf8_bom {
-        bom_bytes
-    } else {
-        0
-    };
+    let shebang_start = shebang_offset(in b);
     let mut t = if classify {
         tokens_new(n)
     } else {
@@ -1013,12 +1170,12 @@ fn lex_tokens(
         }
         // The next token. The common kinds (identifiers, punctuation and
         // whitespace) are read here, the rest by `next_token_rest`.
-        let w = word_at(in b, at, 8);
-        let info = BYTE_INFO[w & 255];
-        let class = wrapping_u8(info);
-        let (scanned, end) = if at == 0 && shebang_start != 0 {
+        let w = word_at(in b, at, SCAN_WORD_BYTES);
+        let info = byte_info(w);
+        let route = scan_route(at, w, info, shebang_start);
+        let (scanned, end) = if route == ScanRoute::Bom {
             (k_bom(), shebang_start)
-        } else if at == shebang_start && (w & marker_mask) == shebang_marker {
+        } else if route == ScanRoute::Shebang {
             let mut end = add(at, 2);
             loop {
                 if end >= n {
@@ -1031,9 +1188,9 @@ fn lex_tokens(
                 end = inc(end);
             }
             (k_shebang(), end)
-        } else if byte_of(w, 0) == ASCII_APOSTROPHE {
+        } else if route == ScanRoute::Character {
             quoted_literal(in b, at, k_character())
-        } else if class == LOWER_BYTE_CLASS {
+        } else if route == ScanRoute::Lower {
             let first = byte_of(w, 0);
             let next = byte_of(w, 1);
             let tail = byte_of(w, 2);
@@ -1057,7 +1214,7 @@ fn lex_tokens(
                 && wrapping_u8(BYTE_INFO[tail]) == LOWER_BYTE_CLASS
             {
                 let start = add(at, RAW_NAME_PREFIX_BYTES);
-                let chars = word_at(in b, start, 8);
+                let chars = word_at(in b, start, SCAN_WORD_BYTES);
                 (
                     k_lower(),
                     run_from(in b, start, non_ident(chars), digit_class(), ident_class_hi())
@@ -1086,71 +1243,18 @@ fn lex_tokens(
             } else {
                 lower(in b, at, w)
             }
-        } else if byte_of(w, 1) == ASCII_QUESTION && byte_of(w, 0) == ASCII_QUESTION {
+        } else if route == ScanRoute::Coalesce {
             (k_coalesce(), add(at, 2))
-        } else if byte_of(w, 1) == ASCII_QUESTION && byte_of(w, 0) == ASCII_BANG {
+        } else if route == ScanRoute::RequireSome {
             (k_require_some(), add(at, 2))
-        } else if class == 7 {
-            let first = byte_of(w, 0);
-            let next = byte_of(w, 1);
-            if first == 58 && next == 62 {
-                (k_cast_widen(), add(at, 2))
-            } else if first == next && byte_of(w, 2) == 61 && (first == 60 || first == 62) {
-                (if first == 60 { k_shl_eq() } else { k_shr_eq() }, add(at, 3))
-            } else if first == next && byte_of(w, 2) == 37 && (first == 60 || first == 62) {
-                (
-                    if first == 60 {
-                        k_wrap_shl()
-                    } else {
-                        k_wrap_shr()
-                    },
-                    add(at, 3)
-                )
-            } else if next == 124 && (first == 43 || first == 45 || first == 42) {
-                let kind = if first == 43 {
-                    k_sat_add()
-                } else if first == 45 {
-                    k_sat_sub()
-                } else {
-                    k_sat_mul()
-                };
-                (kind, add(at, 2))
-            } else if next == 37 && (first == 43 || first == 45 || first == 42) {
-                // `+%=`, `-%=` and `*%=` are one token, as in the Rust lexer's longest match.
-                let update = byte_of(w, 2) == ASCII_EQUALS;
-                let kind = if first == 43 {
-                    if update {
-                        k_wrap_add_eq()
-                    } else {
-                        k_wrap_add()
-                    }
-                } else if first == 45 {
-                    if update {
-                        k_wrap_sub_eq()
-                    } else {
-                        k_wrap_sub()
-                    }
-                } else if update {
-                    k_wrap_mul_eq()
-                } else {
-                    k_wrap_mul()
-                };
-                (kind, add(at, if update { 3 } else { 2 }))
-            } else {
-                punct(at, info, next)
-            }
-        } else if class == 1 {
+        } else if route == ScanRoute::Punctuation {
+            punctuation(at, w, info)
+        } else if route == ScanRoute::Whitespace {
             (k_whitespace(), run_from(in b, at, non_space(w), space_class(), 0))
         } else {
             next_token_rest(in b, at, w, info)
         };
-        let kind = if profile == PROFILE_SUGAR && scanned == k_error() && (w & 255) == 96 {
-            k_backtick()
-        } else if profile == PROFILE_SPEC && scanned == k_error() && byte_of(w, 0) == ASCII_HASH {
-            k_spec_hash()
-        } else {
-            scanned
-        };
+        let kind = profile_kind(scanned, profile, w);
         if t.kind.len() >= max_tok {
             let last = t.kind.len() -% 1;
             // The tail's end is the Eof's start, `n`.
@@ -1180,30 +1284,25 @@ fn lex_tokens(
             }
             diag_push(inout d, 1, at, end, in "invalid token or unterminated comment".as_bytes());
         }
-        push_token(inout t, kind, at);
-        if classify {
-            if named_kind(kind) {
-                let raw = kind == k_lower()
-                    && byte_of(w, 0) == ASCII_RAW_PREFIX
-                    && byte_of(w, 1) == ASCII_HASH
-                    && end > add(at, RAW_NAME_PREFIX_BYTES);
-                let start = if raw {
-                    add(at, RAW_NAME_PREFIX_BYTES)
-                } else {
-                    at
-                };
-                let len = end -% start;
-                let chars = if raw {
-                    word_at(in b, start, len)
-                } else {
-                    prefix_word(w, len)
-                };
-                let tag = intern(inout t, in b, start, end, kind, chars);
-                let word = if raw { 0 } else { shl((tag >> 32) & 255, 24) };
-                t.sym.push(wrapping_u32((tag & 16777215) | word));
+        if push_scanned(inout t, kind, at, classify) {
+            let raw = kind == k_lower()
+                && byte_of(w, 0) == ASCII_RAW_PREFIX
+                && byte_of(w, 1) == ASCII_HASH
+                && end > add(at, RAW_NAME_PREFIX_BYTES);
+            let start = if raw {
+                add(at, RAW_NAME_PREFIX_BYTES)
             } else {
-                t.sym.push(0);
-            }
+                at
+            };
+            let len = end -% start;
+            let chars = if raw {
+                word_at(in b, start, len)
+            } else {
+                prefix_word(w, len)
+            };
+            let tag = intern(inout t, in b, start, end, kind, chars);
+            let word = if raw { 0 } else { shl((tag >> 32) & 255, 24) };
+            t.sym.push(wrapping_u32((tag & 16777215) | word));
         }
         at = end;
     }

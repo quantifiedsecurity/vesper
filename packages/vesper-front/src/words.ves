@@ -6,7 +6,7 @@
 // crates/vesper-syntax/src/parser.rs).
 
 use self::util::{add, byte};
-use self::kinds::{k_escrow, k_reap};
+use self::kinds::{k_escrow, k_lower, k_reap};
 
 fn is(in b: Slice[u8], s: u64, in w: Slice[u8]) -> bool {
     for i in 0..w.len() {
@@ -190,6 +190,32 @@ pub fn is_primitive_word(w: u8) -> bool {
     w >= 30 && w <= 44
 }
 
+// The six endian spellings in PrimType have the same parsing role.
+// A word packs the original identifier bytes in little-endian order.
+const U16LE_WORD: u64 = 435607187829;
+const U32LE_WORD: u64 = 435606926197;
+const U64LE_WORD: u64 = 435607058037;
+const U16BE_WORD: u64 = 435439415669;
+const U32BE_WORD: u64 = 435439154037;
+const U64BE_WORD: u64 = 435439285877;
+
+fn w_wire_type() -> u8 {
+    56
+}
+
+fn wire_spelling(w: u64) -> bool {
+    w == U16LE_WORD
+        || w == U32LE_WORD
+        || w == U64LE_WORD
+        || w == U16BE_WORD
+        || w == U32BE_WORD
+        || w == U64BE_WORD
+}
+
+pub fn is_argument_word(w: u8) -> bool {
+    is_primitive_word(w) || w == w_wire_type()
+}
+
 // A cast target is an integer kind; a lossless cast may also target a float.
 pub fn is_cast_target_word(w: u8, lossless: bool) -> bool {
     (w >= 30 && w <= 39) || w == 43 || w == 44 || (lossless && (w == 40 || w == 41))
@@ -198,7 +224,11 @@ pub fn is_cast_target_word(w: u8, lossless: bool) -> bool {
 // The kind of the lower-case identifier `b[s..s + n]` whose first bytes
 // are the word `w` (`word_at`): a keyword or Lower (4).
 pub fn keyword(n: u64, w: u64) -> u8 {
-    if n <= 6 { keyword_word(w) } else { 4 }
+    if n <= MAX_KEYWORD_BYTES {
+        keyword_word(w)
+    } else {
+        k_lower()
+    }
 }
 
 // The contextual word of the Lower token `b[s..s + n]` whose first bytes
@@ -225,6 +255,11 @@ pub fn upper_word(n: u64, w: u64) -> u8 {
 
 // Keywords by a perfect hash of their word. Each entry stores its word in
 // bits 0-55 and its token kind in bits 56-63.
+const MAX_KEYWORD_BYTES: u64 = 6;
+const KEYWORD_INDEX_SHIFT: u32 = 59;
+const KEYWORD_INDEX_MASK: u64 = 31;
+const KEYWORD_SPELLING_MASK: u64 = 72057594037927935;
+const KEYWORD_KIND_SHIFT: u32 = 56;
 const KEYWORD_HASH: u64 = 18228538065172573037;
 const KEYWORDS: [u64; 32] = [
     // with
@@ -292,21 +327,24 @@ const REAP_WORD: u64 = 1885431154;
 
 pub fn keyword_word(w: u64) -> u8 {
     if w == ESCROW_WORD {
-        return k_escrow();
-    }
-    if w == REAP_WORD {
-        return k_reap();
-    }
-    let e = KEYWORDS[((w *% KEYWORD_HASH) >> 59) & 31];
-    if (e & 72057594037927935) == w {
-        wrapping_u8(e >> 56)
+        k_escrow()
+    } else if w == REAP_WORD {
+        k_reap()
     } else {
-        4
+        let e = KEYWORDS[((w *% KEYWORD_HASH) >> KEYWORD_INDEX_SHIFT) & KEYWORD_INDEX_MASK];
+        if (e & KEYWORD_SPELLING_MASK) == w {
+            wrapping_u8(e >> KEYWORD_KIND_SHIFT)
+        } else {
+            k_lower()
+        }
     }
 }
 
 // The contextual word of a Lower token of at most eight bytes, by word.
 pub fn lower_word_of(w: u64) -> u8 {
+    if wire_spelling(w) {
+        return w_wire_type();
+    }
     match w {
         // alias
         495555538017 => 46,

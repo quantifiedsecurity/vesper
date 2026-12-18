@@ -5,13 +5,16 @@ use @vesper/ast::{
 };
 use self::unknown_types::{param_node, stmt_node, fn_node};
 use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-collect::{name_text};
 use @vesper/ast::merge::{reachable_module};
 use @vesper-std/arena::{idx_from_raw};
 use self::modal_flow::{EX_CLOSURE};
+use self::modal_fields::{project_field_modes};
 use self::modes_4axis::{ERASED, symbol, has_indices, needs_capsule, annotation};
 use self::ghost_indices::{project_indices};
 use self::capsule::{capsule_prelude, representation, transfer};
 use self::ghost_items::{kept_fields, erase_items};
+use self::ghost_transfer::{runtime_slot};
 use self::ghost_purity::{ghost_result_of_runtime, runtime_ghost_call};
 
 // Build two projections of the same syntax tree. The proof projection
@@ -65,7 +68,22 @@ fn stripped(in a: Ast, id: u32, runtime: bool) -> ExprNode {
 }
 
 pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
+    project_in_package(in a, in a, end, runtime)
+}
+
+// Assembly has resolved the names, but each module owns a separate
+// interner. Look up declarations by the resolved spelling.
+pub fn package_name(in a: Ast, in declarations: Ast, name: u32) -> u32 {
+    if name == none() {
+        return name;
+    }
+    let text = name_text(in a, name);
+    symbol(in declarations, text.as_str())
+}
+
+pub fn project_in_package(in a: Ast, in declarations: Ast, end: u64, runtime: bool) -> Ast {
     let mut b = ast_clone_in_heap(in a);
+    project_field_modes(inout b);
     b.m_bounds.clear();
     for i in 0..a.m_bounds.len() {
         let id = u32_at(in a.m_bounds, i);
@@ -88,7 +106,7 @@ pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
             for j in 0..(list_len(in a, t.a) / PAIR_WORDS) {
                 let pos = j *% PAIR_WORDS;
                 let ty = list_at(in a, t.a, pos +% 1);
-                if !erased(in a, ty) {
+                if runtime_slot(erased(in a, ty)) {
                     b.list_word(list_at(in a, t.a, pos));
                     b.list_word(ty);
                 }
@@ -98,7 +116,7 @@ pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
         b.types.set(idx_from_raw[TypeNode](id), t);
     }
     if runtime {
-        erase_items(in a, inout b);
+        erase_items(in a, in declarations, inout b);
     }
     // The bodies of runtime functions that return a ghost value lose their tail.
     let mut ghost_bodies = ChunkSeq::new[u32]();
@@ -138,7 +156,7 @@ pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
             let ids_mark = b.list_mark();
             for j in 0..list_len(in a, e.c) {
                 let id = list_at(in a, e.c, j);
-                if !marked(in a, argument(in a, id).expr, GHOST_ARG_OPERATOR) {
+                if runtime_slot(marked(in a, argument(in a, id).expr, GHOST_ARG_OPERATOR)) {
                     b.list_word(id);
                 }
             }
@@ -147,19 +165,19 @@ pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
             let ids_mark = b.list_mark();
             for j in 0..list_len(in a, e.a) {
                 let id = list_at(in a, e.a, j);
-                if !erased(in a, param_node(in a, id).ty) {
+                if runtime_slot(erased(in a, param_node(in a, id).ty)) {
                     b.list_word(id);
                 }
             }
             e.a = b.finish_list(ids_mark);
         } else if runtime && e.kind == EX_STRUCT {
-            e.b = kept_fields(in a, inout b, e.a, e.b);
+            e.b = kept_fields(in a, in declarations, inout b, e.a, e.b);
         }
         b.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
     }
-    let indexed = has_indices(in a);
+    let indexed = has_indices(in declarations);
     if indexed {
-        project_indices(in a, inout b, runtime);
+        project_indices(in a, in declarations, inout b, runtime);
     }
     if runtime || indexed {
         b = reachable_module(in b);

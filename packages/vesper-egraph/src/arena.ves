@@ -1,0 +1,992 @@
+// The tail arena operation takes an absolute cursor and an exclusive end.
+// Charge alignment padding as well as the payload. A rejected candidate
+// must keep the original dispatch, including its exhaustion clause.
+pub const BYTE_ALIGNMENT: u64 = 1;
+
+pub copy struct ArenaRequest {
+    handler: u64,
+    token: u64,
+    cursor: u64,
+    limit: u64,
+    alignment: u64,
+    bytes: u64
+}
+
+pub copy struct ArenaBump {
+    handler: u64,
+    token: u64,
+    address: u64,
+    next: u64,
+    work: u64
+}
+
+// The extractor stores children before parents. Check both edges of
+// the root and both unary edges before trusting any data, even when
+// a missing row's zero fallback would match the capability.
+pub const CAPABILITY: u32 = 0;
+pub const STATE: u32 = 1;
+pub const WORK: u32 = 6;
+pub const ADDRESS: u32 = 7;
+pub const BUMP: u32 = 8;
+
+pub copy struct ArenaTerm {
+    op: u32,
+    value: u64,
+    left: u64,
+    right: u64
+}
+
+fn arena_term(
+    in ops: ChunkSeq[u32],
+    in data: ChunkSeq[i64],
+    in left: ChunkSeq[u32],
+    in right: ChunkSeq[u32],
+    i: u64
+) -> ArenaTerm {
+    ArenaTerm {
+        op: ops.try_get(i).unwrap_or(0),
+        value: wrapping_u64(data.try_get(i).unwrap_or(0)),
+        left: widen_u64(left.try_get(i).unwrap_or(0)),
+        right: widen_u64(right.try_get(i).unwrap_or(0))
+    }
+}
+
+pub fn decode_arena(
+    in request: ArenaRequest,
+    in ops: ChunkSeq[u32],
+    in data: ChunkSeq[i64],
+    in left: ChunkSeq[u32],
+    in right: ChunkSeq[u32]
+) -> Option[ArenaBump] {
+    let n = ops.len();
+    if n == 0 || data.len() != n || left.len() != n || right.len() != n {
+        return None;
+    }
+    let root = n -% 1;
+    let result = arena_term(in ops, in data, in left, in right, root);
+    if result.op != BUMP || result.left >= root || result.right >= root {
+        return None;
+    }
+    let input = arena_term(in ops, in data, in left, in right, result.left);
+    let address = arena_term(in ops, in data, in left, in right, result.right);
+    if input.op != STATE
+        || address.op != ADDRESS
+        || input.left >= result.left
+        || address.left >= result.right
+    {
+        return None;
+    }
+    let handler = arena_term(in ops, in data, in left, in right, input.left);
+    let cost = arena_term(in ops, in data, in left, in right, address.left);
+    let bump = ArenaBump {
+        handler: handler.value,
+        token: input.value,
+        address: address.value,
+        next: result.value,
+        work: cost.value
+    };
+    if handler.op == CAPABILITY && cost.op == WORK && check_arena_bump(in request, in bump) {
+        Some(bump)
+    } else {
+        None
+    }
+}
+
+// Resolved symbols of the handler, call and clause, before any equality
+// tests. The AST reader checks the node shapes and supplies the interned
+// operator names separately from the actual operators at the three sites.
+pub copy struct ArenaPattern {
+    label: u32,
+    receiver: u32,
+    operation: u32,
+    clause: u32,
+    amount: u32,
+    position: u32,
+    continuation: u32,
+    le: u32,
+    add: u32,
+    comparison: u32,
+    guard_op: u32,
+    guard_left: u32,
+    guard_right: u32,
+    callee: u32,
+    answer: u32,
+    update_op: u32,
+    update_left: u32,
+    update_right: u32
+}
+
+pub fn check_arena_pattern(in pattern: ArenaPattern) -> bool {
+    pattern.label == pattern.receiver
+        && pattern.operation == pattern.clause
+        && pattern.amount != pattern.position
+        && pattern.amount != pattern.continuation
+        && pattern.position != pattern.continuation
+        && pattern.le != pattern.add
+        && pattern.comparison == pattern.le
+        && pattern.guard_op == pattern.add
+        && pattern.guard_left == pattern.position
+        && pattern.guard_right == pattern.amount
+        && pattern.callee == pattern.continuation
+        && pattern.answer == pattern.position
+        && pattern.update_op == pattern.add
+        && pattern.update_left == pattern.position
+        && pattern.update_right == pattern.amount
+}
+
+// Read through the optimizer's expression store. Keep the edges, not
+// just their resolved symbols, inside the extracted computation.
+pub copy struct ArenaNode {
+    kind: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    start: u32,
+    end: u32
+}
+
+pub copy struct ArenaSites {
+    label: u32,
+    field: u32,
+    clause: u32,
+    amount: u32,
+    position: u32,
+    continuation: u32,
+    le: u32,
+    add: u32,
+    test: u32,
+    resume: u32,
+    answer: u32,
+    update: u32,
+    binary_kind: u8,
+    name_kind: u8
+}
+
+pub copy struct ArenaLiteral {
+    kind: u8,
+    neg: bool,
+    bits: u64,
+    hi: u64
+}
+
+pub copy struct ArenaSyntax {
+    absent: u32,
+    block_kind: u8,
+    call_kind: u8,
+    field_kind: u8,
+    word_type: u8,
+    integer_kind: u8
+}
+
+pub copy struct ArenaCall {
+    effect: u32,
+    token: u32,
+    cursor: u32,
+    field: u32,
+    operation: u32,
+    amount: u32
+}
+
+// Read the enclosing state binder and labelled effect before inspecting
+// the operation. A missing index must not stand for the first AST node.
+pub copy struct ArenaEffect {
+    name: u32,
+    label: u32,
+    args: u32
+}
+
+pub fn arena_handler(
+    in node: fn(u32) -> ArenaNode,
+    in pattern_kind: fn(u32) -> u8,
+    in instance: fn(u32) -> Option[ArenaEffect],
+    in length: fn(u32) -> u64,
+    handle_kind: u8,
+    bind_kind: u8,
+    absent: u32,
+    id: u32
+) -> Option[ArenaEffect] {
+    let h = node(id);
+    if h.kind != handle_kind || h.b == absent || pattern_kind(h.b) != bind_kind {
+        return None;
+    }
+    match instance(h.a) {
+        Some(e) => if e.name != absent && e.label != absent && length(e.args) == 0 {
+            Some(e)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+pub copy struct ArenaDecl {
+    name: u32,
+    linear: bool,
+    generics: u32,
+    ops: u32
+}
+
+pub copy struct ArenaOp {
+    name: u32,
+    generics: u32,
+    params: u32,
+    result: u32
+}
+
+pub fn arena_signature(
+    in length: fn(u32) -> u64,
+    in entry: fn(u32, u64) -> u32,
+    in operation: fn(u32) -> Option[ArenaOp],
+    in parameter: fn(u32) -> Option[u32],
+    in is_word: fn(u32) -> bool,
+    in decl: ArenaDecl,
+    name: u32
+) -> bool {
+    if !decl.linear || length(decl.generics) != 0 || length(decl.ops) != 1 {
+        return false;
+    }
+    match operation(entry(decl.ops, 0)) {
+        None => false,
+        Some(op) =>
+            op.name == name
+                && length(op.generics) == 0
+                && length(op.params) == 1
+                && is_word(op.result)
+                && match parameter(entry(op.params, 0))
+        {
+            Some(ty) => is_word(ty),
+            None => false,
+        },
+    }
+}
+
+// Some(false) means no declaration so far. A second match or an
+// incompatible declaration invalidates the scan permanently.
+pub fn arena_declaration(
+    in signature: fn(ArenaDecl) -> bool,
+    effect: u32,
+    found: bool,
+    decl: Option[ArenaDecl]
+) -> Option[bool] {
+    match decl {
+        None => None,
+        Some(d) => if d.name != effect {
+            Some(found)
+        } else if !found && signature(d) {
+            Some(true)
+        } else {
+            None
+        },
+    }
+}
+
+pub fn arena_scan(
+    in step: fn(u64, bool) -> Option[bool],
+    i: u64,
+    remaining: u64,
+    found: bool
+) -> bool {
+    if remaining == 0 {
+        found
+    } else {
+        match step(i, found) {
+            Option::Some(next) => arena_scan(in step, i +% 1, remaining -% 1, next),
+            Option::None => false,
+        }
+    }
+}
+
+pub fn arena_declarations(
+    in get: fn(u64) -> Option[ArenaDecl],
+    in signature: fn(ArenaDecl) -> bool,
+    effect: u32,
+    count: u64
+) -> bool {
+    arena_scan(
+        in |i, found| arena_declaration(in signature, effect, found, get(i)),
+        0,
+        count,
+        false
+    )
+}
+
+pub const RETURN_AND_OPERATION: u64 = 2;
+
+// The caller has recognized a handler and a state binder. Select the
+// operation clause and call through the same handler, excluding statements,
+// generic calls, method parameters and missing positional arguments.
+pub fn arena_call(
+    in node: fn(u32) -> ArenaNode,
+    in length: fn(u32) -> u64,
+    in entry: fn(u32, u64) -> u32,
+    in argument: fn(u32, u64) -> u32,
+    in type_at_span: fn(u32, u32) -> u8,
+    in syntax: ArenaSyntax,
+    id: u32
+) -> (ArenaCall, bool) {
+    let handler = node(id);
+    let block = node(handler.d);
+    let call = node(block.b);
+    let field = node(call.a);
+    let amount = argument(call.c, 0);
+    let valid = length(handler.e) == RETURN_AND_OPERATION
+        && block.kind == syntax.block_kind
+        && length(block.a) == 0
+        && block.d == syntax.absent
+        && block.b != syntax.absent
+        && call.kind == syntax.call_kind
+        && length(call.b) == 0
+        && length(call.c) == 1
+        && field.kind == syntax.field_kind
+        && field.c == syntax.absent
+        && type_at_span(call.start, call.end) == syntax.word_type
+        && amount != syntax.absent;
+    let selected = ArenaCall {
+        effect: handler.a,
+        token: handler.b,
+        cursor: handler.c,
+        field: call.a,
+        operation: entry(handler.e, 1),
+        amount
+    };
+    (selected, valid)
+}
+
+// The suffix recognizer establishes the u64 spelling. Follow the operand
+// index from that suffix, never a span-matched literal in another node.
+pub fn arena_word(
+    in node: fn(u32) -> ArenaNode,
+    in literal: fn(u32) -> ArenaLiteral,
+    in type_at_span: fn(u32, u32) -> u8,
+    in syntax: ArenaSyntax,
+    id: u32
+) -> (u64, bool) {
+    let suffix = node(id);
+    let value = literal(node(suffix.b).a);
+    arena_bits(value, type_at_span(suffix.start, suffix.end), in syntax)
+}
+
+pub fn arena_bits(value: ArenaLiteral, code: u8, in syntax: ArenaSyntax) -> (u64, bool) {
+    let valid = code == syntax.word_type
+        && value.kind == syntax.integer_kind
+        && !value.neg
+        && value.hi == 0;
+    (value.bits, valid)
+}
+
+pub fn arena_request(
+    id: u32,
+    in call: ArenaCall,
+    cursor: u64,
+    limit: u64,
+    bytes: u64
+) -> ArenaRequest {
+    ArenaRequest {
+        handler: widen_u64(id),
+        token: widen_u64(call.token),
+        cursor,
+        limit,
+        alignment: BYTE_ALIGNMENT,
+        bytes
+    }
+}
+
+pub copy struct ArenaClause {
+    label: u32,
+    field: u32,
+    name: u32,
+    pats: u32,
+    body: u32,
+    le: u32,
+    add: u32,
+    absent: u32,
+    if_kind: u8,
+    block_kind: u8,
+    call_kind: u8,
+    binary_kind: u8,
+    name_kind: u8
+}
+
+pub const OPERATION_PATTERNS: u64 = 3;
+pub const RESUME_PATTERN: u64 = 2;
+pub const RESUME_ARGUMENTS: u64 = 2;
+
+// Accessors are total. Missing bindings and non-positional arguments
+// return the AST's absent index. Validate lengths before accepting any
+// element since lists may share a backing pool.
+pub fn arena_sites(
+    in node: fn(u32) -> ArenaNode,
+    in length: fn(u32) -> u64,
+    in binding: fn(u32, u64) -> u32,
+    in argument: fn(u32, u64) -> u32,
+    in clause: ArenaClause
+) -> (ArenaSites, bool) {
+    let branch = node(clause.body);
+    let block = node(branch.b);
+    let resume = node(block.b);
+    let amount = binding(clause.pats, 0);
+    let position = binding(clause.pats, 1);
+    let continuation = binding(clause.pats, RESUME_PATTERN);
+    let answer = argument(resume.c, 0);
+    let update = argument(resume.c, 1);
+    let valid = length(clause.pats) == OPERATION_PATTERNS
+        && amount != clause.absent
+        && position != clause.absent
+        && continuation != clause.absent
+        && branch.kind == clause.if_kind
+        && branch.c != clause.absent
+        && block.kind == clause.block_kind
+        && length(block.a) == 0
+        && block.d == clause.absent
+        && block.b != clause.absent
+        && resume.kind == clause.call_kind
+        && length(resume.b) == 0
+        && length(resume.c) == RESUME_ARGUMENTS
+        && answer != clause.absent
+        && update != clause.absent;
+    let sites = ArenaSites {
+        label: clause.label,
+        field: clause.field,
+        clause: clause.name,
+        amount,
+        position,
+        continuation,
+        le: clause.le,
+        add: clause.add,
+        test: branch.a,
+        resume: block.b,
+        answer,
+        update,
+        binary_kind: clause.binary_kind,
+        name_kind: clause.name_kind
+    };
+    (sites, valid)
+}
+
+pub copy struct ArenaRead {
+    accepted: bool,
+    limit: u32
+}
+
+pub fn read_arena_clause(in node: fn(u32) -> ArenaNode, in sites: ArenaSites) -> ArenaRead {
+    let field = node(sites.field);
+    let receiver = node(field.a);
+    let test = node(sites.test);
+    let guard = node(test.b);
+    let gl = node(guard.b);
+    let gr = node(guard.c);
+    let resume = node(sites.resume);
+    let callee = node(resume.a);
+    let answer = node(sites.answer);
+    let update = node(sites.update);
+    let ul = node(update.b);
+    let ur = node(update.c);
+    arena_pattern_result(
+        in sites,
+        field,
+        receiver,
+        test,
+        guard,
+        gl,
+        gr,
+        callee,
+        answer,
+        update,
+        ul,
+        ur
+    )
+}
+
+pub fn arena_pattern_result(
+    in sites: ArenaSites,
+    field: ArenaNode,
+    receiver: ArenaNode,
+    test: ArenaNode,
+    guard: ArenaNode,
+    gl: ArenaNode,
+    gr: ArenaNode,
+    callee: ArenaNode,
+    answer: ArenaNode,
+    update: ArenaNode,
+    ul: ArenaNode,
+    ur: ArenaNode
+) -> ArenaRead {
+    let pattern = ArenaPattern {
+        label: sites.label,
+        receiver: receiver.a,
+        operation: field.b,
+        clause: sites.clause,
+        amount: sites.amount,
+        position: sites.position,
+        continuation: sites.continuation,
+        le: sites.le,
+        add: sites.add,
+        comparison: test.a,
+        guard_op: guard.a,
+        guard_left: gl.a,
+        guard_right: gr.a,
+        callee: callee.a,
+        answer: answer.a,
+        update_op: update.a,
+        update_left: ul.a,
+        update_right: ur.a
+    };
+    let accepted = test.kind == sites.binary_kind
+        && guard.kind == sites.binary_kind
+        && update.kind == sites.binary_kind
+        && receiver.kind == sites.name_kind
+        && gl.kind == sites.name_kind
+        && gr.kind == sites.name_kind
+        && callee.kind == sites.name_kind
+        && answer.kind == sites.name_kind
+        && ul.kind == sites.name_kind
+        && ur.kind == sites.name_kind
+        && check_arena_pattern(in pattern);
+    ArenaRead { accepted, limit: test.c }
+}
+
+pub fn arena_candidate(in request: ArenaRequest) -> ArenaBump {
+    let alignment = request.alignment;
+    let padding = if alignment == 0 {
+        0
+    } else {
+        let remainder = request.cursor % alignment;
+        if remainder == 0 {
+            0
+        } else {
+            alignment -% remainder
+        }
+    };
+    let address = request.cursor +% padding;
+    ArenaBump {
+        handler: request.handler,
+        token: request.token,
+        address,
+        next: address +% request.bytes,
+        work: padding +% request.bytes
+    }
+}
+
+pub fn check_arena_bump(in request: ArenaRequest, in bump: ArenaBump) -> bool {
+    let expected = arena_candidate(in request);
+    request.alignment != 0
+        && bump.handler == request.handler
+        && bump.token == request.token
+        && bump.address == expected.address
+        && bump.next == expected.next
+        && bump.work == expected.work
+        && request.cursor <= bump.address
+        && bump.address <= bump.next
+        && bump.next <= request.limit
+}
+
+// Only the byte clause is eligible for this AST specialization. Check the
+// literal operands read back from the replacement before committing it.
+pub fn check_arena_install(
+    in request: ArenaRequest,
+    in bump: ArenaBump,
+    address: u64,
+    state: u64
+) -> bool {
+    request.alignment == BYTE_ALIGNMENT
+        && check_arena_bump(in request, in bump)
+        && address == bump.address
+        && state == bump.next
+}
+
+// The specialization appends two new literal operands with their
+// suffixes and one statement-free block. Reserve the whole index range
+// before writing so a full arena cannot leave a partial replacement.
+const NEW_WORDS: u64 = 2;
+const NEW_EXPRESSIONS: u64 = 5;
+
+pub fn arena_space(nodes: u64, literals: u64, absent: u32) -> bool {
+    let end = widen_u64(absent);
+    nodes <= end
+        && literals <= end
+        && NEW_EXPRESSIONS <= end -% nodes
+        && NEW_WORDS <= end -% literals
+}
+
+pub fn arena_append_word[E: mod copy, L: mod copy](
+    inout nodes: ChunkSeq[E],
+    inout literals: ChunkSeq[L],
+    in expr: fn(ArenaNode) -> E,
+    in lit: fn(ArenaLiteral) -> L,
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    integer: u8,
+    bits: u64
+) -> u32 {
+    let mut value = operand;
+    value.start = suffix.start;
+    value.end = suffix.start;
+    value.a = wrapping_u32(literals.len());
+    literals.push(lit(ArenaLiteral { kind: integer, neg: false, bits, hi: 0 }));
+    let mut marker = suffix;
+    marker.b = wrapping_u32(nodes.len());
+    nodes.push(expr(value));
+    let id = wrapping_u32(nodes.len());
+    nodes.push(expr(marker));
+    id
+}
+
+pub fn arena_append_block[E: mod copy](
+    inout nodes: ChunkSeq[E],
+    in expr: fn(ArenaNode) -> E,
+    block: ArenaNode,
+    answer: u32
+) -> u32 {
+    let mut body = block;
+    body.b = answer;
+    let id = wrapping_u32(nodes.len());
+    nodes.push(expr(body));
+    id
+}
+
+pub fn arena_stage[E: mod copy, L: mod copy](
+    inout nodes: ChunkSeq[E],
+    inout literals: ChunkSeq[L],
+    in expr: fn(ArenaNode) -> E,
+    in lit: fn(ArenaLiteral) -> L,
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    block: ArenaNode,
+    call: ArenaNode,
+    integer: u8,
+    in bump: ArenaBump
+) -> (u32, u32) {
+    let cursor = arena_append_word[E, L](
+        inout nodes,
+        inout literals,
+        in expr,
+        in lit,
+        suffix,
+        operand,
+        integer,
+        bump.next
+    );
+    let mut at_call = suffix;
+    at_call.start = call.start;
+    at_call.end = call.end;
+    let address = arena_append_word[E, L](
+        inout nodes,
+        inout literals,
+        in expr,
+        in lit,
+        at_call,
+        operand,
+        integer,
+        bump.address
+    );
+    let body = arena_append_block[E](inout nodes, in expr, block, address);
+    (cursor, body)
+}
+
+pub fn arena_rollback[E: mod copy, L: mod copy](
+    inout nodes: ChunkSeq[E],
+    inout literals: ChunkSeq[L],
+    node_count: u64,
+    literal_count: u64
+) {
+    nodes.truncate(node_count);
+    literals.truncate(literal_count);
+}
+
+pub fn arena_commit[E: mod copy](
+    inout nodes: ChunkSeq[E],
+    in expr: fn(ArenaNode) -> E,
+    handler: ArenaNode,
+    id: u32,
+    cursor: u32,
+    body: u32,
+    in request: ArenaRequest,
+    in bump: ArenaBump,
+    address: u64,
+    state: u64
+) -> bool {
+    let mut replacement = handler;
+    replacement.c = cursor;
+    replacement.d = body;
+    if request.handler == widen_u64(id)
+        && request.token == widen_u64(handler.b)
+        && check_arena_install(in request, in bump, address, state)
+    {
+        nodes.try_set(widen_u64(id), expr(replacement))
+    } else {
+        false
+    }
+}
+
+const TRIPLE_BYTES: u64 = 3;
+const TRIPLE_LAST: u64 = 2;
+const WIDEN_PREFIX_BYTES: u64 = 6;
+const U64_MARKER_BYTES: u64 = 9;
+
+// The spelled bytes of a parser-produced u64 suffix are "widen_u64".
+// Compare in place without constructing a string or trusting a hash.
+fn arena_triple(in text: Slice[u8], start: u64, a: u8, b: u8, c: u8) -> bool {
+    text.try_get(start).unwrap_or(0) == a
+        && text.try_get(start +% 1).unwrap_or(0) == b
+        && text.try_get(start +% TRIPLE_LAST).unwrap_or(0) == c
+}
+
+// Keep the logical row bound in the accessor. Adjacent AST lists can
+// share the same pool, so an in-bounds pool index alone is insufficient.
+pub copy struct ArenaList {
+    first: u32,
+    len: u32
+}
+
+pub fn arena_length[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> ArenaList,
+    id: u32
+) -> u64 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => widen_u64(project(row).len),
+        None => 0,
+    }
+}
+
+pub fn arena_entry[T: mod copy](
+    in rows: ChunkSeq[T],
+    in pool: ChunkSeq[u32],
+    in project: fn(T) -> ArenaList,
+    absent: u32,
+    id: u32,
+    i: u64
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let list = project(row);
+            if i < widen_u64(list.len) {
+                pool.try_get(widen_u64(list.first) +% i).unwrap_or(absent)
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+pub copy struct ArenaArgument {
+    explicit: bool,
+    projections: u32,
+    expr: u32
+}
+
+pub fn arena_argument[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> ArenaArgument,
+    in length: fn(u32) -> u64,
+    absent: u32,
+    id: u32
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let arg = project(row);
+            if !arg.explicit && length(arg.projections) == 0 {
+                arg.expr
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+pub copy struct ArenaBinder {
+    kind: u8,
+    name: u32
+}
+
+pub fn arena_binding[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> ArenaBinder,
+    bind_kind: u8,
+    absent: u32,
+    id: u32
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let pat = project(row);
+            if pat.kind == bind_kind {
+                pat.name
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+fn arena_span(
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    size: u64
+) -> (u64, bool) {
+    let i = widen_u64(id);
+    let start = offsets.try_get(i).unwrap_or(0);
+    let end = offsets.try_get(i +% 1).unwrap_or(0);
+    let valid = i < count
+        && i +% 1 < offsets.len()
+        && start <= end
+        && end <= text.len()
+        && end -% start == size;
+    (start, valid)
+}
+
+const OPERATOR_BYTES: u64 = 2;
+
+fn arena_pair(
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    first: u8,
+    second: u8
+) -> bool {
+    let (start, valid) = arena_span(in offsets, in text, count, id, OPERATOR_BYTES);
+    valid
+        && text.try_get(start).unwrap_or(0) == first
+        && text.try_get(start +% 1).unwrap_or(0) == second
+}
+
+// Verify the actual name bytes as well as the interned identities. A
+// coincidentally matching symbol index is insufficient for the rewrite.
+pub fn arena_operators(
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    le: u32,
+    add: u32
+) -> bool {
+    arena_pair(in offsets, in text, count, le, b'<', b'=')
+        && arena_pair(in offsets, in text, count, add, b'+', b'%')
+}
+
+pub fn arena_u64_name(in offsets: ChunkSeq[u64], in text: Slice[u8], count: u64, id: u32) -> bool {
+    let (start, valid) = arena_span(in offsets, in text, count, id, TRIPLE_BYTES);
+    valid && arena_triple(in text, start, b'u', b'6', b'4')
+}
+
+pub fn arena_suffix(
+    in node: fn(u32) -> ArenaNode,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary_kind: u8,
+    literal_kind: u8
+) -> bool {
+    let suffix = node(id);
+    arena_marker(suffix, node(suffix.b), in offsets, in text, count, unary_kind, literal_kind)
+}
+
+pub fn arena_marker(
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    unary_kind: u8,
+    literal_kind: u8
+) -> bool {
+    let (start, valid) = arena_span(in offsets, in text, count, suffix.a, U64_MARKER_BYTES);
+    suffix.kind == unary_kind
+        && operand.kind == literal_kind
+        && operand.start == operand.end
+        && valid
+        && arena_triple(in text, start, b'w', b'i', b'd')
+        && arena_triple(in text, start +% TRIPLE_BYTES, b'e', b'n', b'_')
+        && arena_triple(in text, start +% WIDEN_PREFIX_BYTES, b'u', b'6', b'4')
+}
+
+pub fn arena_row[T: mod copy](
+    in entries: ChunkSeq[T],
+    in project: fn(T) -> ArenaNode,
+    id: u32
+) -> ArenaNode {
+    match entries.try_get(widen_u64(id)) {
+        Some(e) => project(e),
+        None => ArenaNode { kind: 0, a: 0, b: 0, c: 0, d: 0, e: 0, start: 0, end: 0 },
+    }
+}
+
+pub fn arena_value[T: mod copy](
+    in entries: ChunkSeq[T],
+    in project: fn(T) -> ArenaLiteral,
+    id: u32
+) -> ArenaLiteral {
+    match entries.try_get(widen_u64(id)) {
+        Some(lit) => project(lit),
+        None => ArenaLiteral { kind: 0, neg: false, bits: 0, hi: 0 },
+    }
+}
+
+// The operand must be the zero-width literal produced for a suffixed
+// integer, never a source-level conversion of an ordinary expression.
+pub fn arena_checked_word(
+    in node: fn(u32) -> ArenaNode,
+    in literal: fn(u32) -> ArenaLiteral,
+    in type_at_span: fn(u32, u32) -> u8,
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary_kind: u8,
+    literal_kind: u8
+) -> Option[u64] {
+    if !arena_suffix(in node, in offsets, in text, count, id, unary_kind, literal_kind) {
+        return None;
+    }
+    let (bits, valid) = arena_word(in node, in literal, in type_at_span, in syntax, id);
+    if valid { Some(bits) } else { None }
+}
+
+// The operation runs at the supplied cursor. Even on rejection the linear
+// continuation is used exactly once, with the original state.
+linear effect Allocation {
+    fn allocate(size: u64) -> Option[u64];
+}
+
+pub fn dispatch_arena(
+    start: u64,
+    amount: u64,
+    limit: u64,
+    alignment: u64
+) -> Option[(u64, u64, u64)] {
+    // Remainder may signal division by zero. Compute it before the
+    // operation acquires its linear continuation, using its initial state.
+    let remainder = if alignment == 0 { 0 } else { start % alignment };
+    handle Allocation state cursor = start in {
+        Allocation::allocate(amount)
+    } with {
+        return (x, s) => match x {
+            Some(address) => Some((address, s, s -% start)),
+            None => None,
+        },
+        allocate(n, p, k) => if alignment == 0 {
+            k(None, p)
+        } else {
+            let padding = if remainder == 0 {
+                0
+            } else {
+                alignment -% remainder
+            };
+            let address = p +% padding;
+            let next = address +% n;
+            if p <= address && address <= next && next <= limit {
+                k(Some(address), next)
+            } else {
+                k(None, p)
+            }
+        },
+    }
+}

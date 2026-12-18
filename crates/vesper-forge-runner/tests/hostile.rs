@@ -202,6 +202,141 @@ fn failed_runs_close_their_expansion() {
 }
 
 #[test]
+fn only_approved_expansions_can_delegate_to_a_private_child() {
+    let w = World::new();
+    let dir = w.template("outer", "connect()");
+    std::fs::write(dir.join("inner.vsp"), "hash_into(1)").unwrap();
+    let outer = w.template_request(&dir);
+    let inner = outer.clone().with_args(["/in/tpl/inner.vsp"]);
+    let private = d(DERIVE, 20);
+    let mut ctx = context(&outer, vec![], vec![]);
+    ctx.registry
+        .add_definition(DefInfo {
+            id: private,
+            path: "@vesper-wire/derive::private".into(),
+            kind: DefKind::Macro,
+            visibility: Visibility::Package,
+        })
+        .unwrap();
+    let mut child = ctx.bindings[0].clone();
+    child.macro_def = private;
+    ctx.bindings.push(child);
+    ctx.macro_policies.push(MacroPolicy {
+        macro_def: private,
+        version: 1,
+        emits: vec![],
+    });
+    let call = |site| MacroCall {
+        macro_def: private,
+        site,
+        input: vec![],
+        before: vec![],
+        after: vec![],
+        request: &inner,
+    };
+    let options = ExecOptions::default();
+    let mut s = ctx.open_session(SessionId(1)).unwrap();
+    // Application code has no direct access to this macro.
+    let direct = s
+        .expand(&w.runner, call(InvocationSite::Source(APP)), options)
+        .unwrap();
+    assert!(direct.rejection().is_some() && direct.execution.is_none());
+    for status in [CacheStatus::Miss, CacheStatus::Hit] {
+        let parent = expand(&mut s, &w.runner, &outer, "", "", options).unwrap();
+        assert_eq!(parent.execution.as_ref().unwrap().status, status);
+        assert!(matches!(parent.rejection(), Some(Rejection::Authority(_))));
+        let id = parent.expansion.unwrap();
+        let denied = s
+            .expand(&w.runner, call(InvocationSite::Expansion(id)), options)
+            .unwrap();
+        assert!(
+            matches!(
+                denied.rejection(),
+                Some(Rejection::Hygiene(ForgeError::ExpansionNotFinished(site))) if *site == id
+            ),
+            "nested verdict {:?}, execution {:?}",
+            denied.verdict,
+            denied.execution
+        );
+        assert!(denied.execution.is_none() && denied.expansion.is_none());
+        assert_eq!(w.executions(), 1);
+        assert_eq!(w.records(), 1);
+    }
+    // With both policies permitting the parent, its raw cache hit can
+    // delegate to the private macro and read the declared input.
+    ctx.macro_policies[0].emits = vec![exact(net())];
+    ctx.ceilings[0].grants = vec![exact(net())];
+    let mut allowed = ctx.open_session(SessionId(2)).unwrap();
+    let parent = expand(&mut allowed, &w.runner, &outer, "", "", options).unwrap();
+    assert!(parent.accepted().is_some());
+    assert_eq!(parent.execution.as_ref().unwrap().status, CacheStatus::Hit);
+    let nested = allowed
+        .expand(
+            &w.runner,
+            call(InvocationSite::Expansion(parent.expansion.unwrap())),
+            options,
+        )
+        .unwrap();
+    assert!(nested.accepted().is_some());
+    assert_eq!(w.executions(), 2);
+    // Even a warm child cache cannot be consulted via a rejected parent.
+    let bad = expand(&mut s, &w.runner, &outer, "", "", options).unwrap();
+    let blocked = s
+        .expand(
+            &w.runner,
+            call(InvocationSite::Expansion(bad.expansion.unwrap())),
+            options,
+        )
+        .unwrap();
+    assert!(blocked.rejection().is_some() && blocked.execution.is_none());
+    std::fs::write(dir.join("t.vsp"), "unresolved()").unwrap();
+    let unresolved = expand(&mut allowed, &w.runner, &outer, "", "", options).unwrap();
+    assert!(matches!(
+        unresolved.rejection(),
+        Some(Rejection::Hygiene(_))
+    ));
+    let blocked = allowed
+        .expand(
+            &w.runner,
+            call(InvocationSite::Expansion(unresolved.expansion.unwrap())),
+            options,
+        )
+        .unwrap();
+    assert!(blocked.rejection().is_some() && blocked.execution.is_none());
+    assert_eq!(w.executions(), 3);
+}
+
+#[test]
+fn argument_slots_and_bytes_are_bounded_before_expansion() {
+    let w = World::new();
+    let mut req = request("template");
+    let slots = req.entry.len();
+    req.limits.transport.max_text_bytes = slots;
+    req.args = vec![String::new(); slots];
+    req.validate(w.runner.caps()).unwrap();
+    req.args.push(String::new());
+    assert!(matches!(
+        run(&w, &req),
+        Err(RunnerError::Request(RequestError::LimitAboveCap {
+            field: "argument_count",
+            ..
+        }))
+    ));
+    req.args = vec!["a".into()];
+    assert!(matches!(
+        run(&w, &req),
+        Err(RunnerError::Request(RequestError::LimitAboveCap {
+            field: "invocation_text_bytes",
+            ..
+        }))
+    ));
+    req.limits.transport.max_text_bytes += 1;
+    req.validate(w.runner.caps()).unwrap();
+    assert_eq!(w.executions(), 0);
+    assert_eq!(w.records(), 0);
+}
+
+#[test]
 fn requests_beyond_the_runner_caps_are_refused_before_running() {
     let w = World::new();
     let mut big = request("template");
@@ -302,4 +437,84 @@ fn execute_revalidates_against_the_executing_runners_caps() {
         })
     ));
     assert_eq!(w.records(), 0);
+}
+
+#[test]
+fn runner_bounds_each_runtime_resource_before_even_a_verified_hit() {
+    let w = World::new();
+    let req = w.template_request(&w.template("t", "hash_into(1)"));
+    let prepared = w.runner.prepare(&req, vec![]).unwrap();
+    let outcome = w.runner.execute(&prepared, ExecOptions::default()).unwrap();
+    assert_eq!(outcome.status, CacheStatus::Miss);
+    let limits = &req.limits;
+    let caps = RunnerLimits::default();
+    for (field, tight) in [
+        (
+            "fuel",
+            RunnerLimits {
+                max_fuel: limits.fuel - 1,
+                ..caps
+            },
+        ),
+        (
+            "max_table_elements",
+            RunnerLimits {
+                max_table_elements: limits.max_table_elements - 1,
+                ..caps
+            },
+        ),
+        (
+            "max_instances",
+            RunnerLimits {
+                max_instances: limits.max_instances - 1,
+                ..caps
+            },
+        ),
+        (
+            "max_memories",
+            RunnerLimits {
+                max_memories: limits.max_memories - 1,
+                ..caps
+            },
+        ),
+        (
+            "max_tables",
+            RunnerLimits {
+                max_tables: limits.max_tables - 1,
+                ..caps
+            },
+        ),
+        (
+            "max_output_entries",
+            RunnerLimits {
+                max_output_entries: limits.max_output_entries - 1,
+                ..caps
+            },
+        ),
+        (
+            "wall_clock_backstop",
+            RunnerLimits {
+                max_wall_clock_backstop: limits.wall_clock_backstop
+                    - std::time::Duration::from_nanos(1),
+                ..caps
+            },
+        ),
+    ] {
+        let strict = w.reopen(engine()).with_caps(tight);
+        assert!(matches!(strict.prepare(&req, vec![]),
+            Err(RunnerError::Request(RequestError::LimitAboveCap {field: failed, ..})) if failed == field));
+        assert!(matches!(strict.execute(&prepared, ExecOptions::default()),
+            Err(RunnerError::Request(RequestError::LimitAboveCap {field: failed, ..})) if failed == field));
+    }
+    let mut too_large = req.clone();
+    too_large.limits.max_output_bytes = caps.max_output_bytes + 1;
+    assert!(matches!(
+        w.runner.prepare(&too_large, vec![]),
+        Err(RunnerError::Request(RequestError::LimitAboveCap {
+            field: "max_output_bytes",
+            ..
+        }))
+    ));
+    assert_eq!(w.executions(), 1);
+    assert_eq!(w.records(), 1);
 }

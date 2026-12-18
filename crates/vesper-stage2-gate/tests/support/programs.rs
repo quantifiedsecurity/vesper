@@ -52,6 +52,18 @@ pub fn build(stem: &str, manifest: &str, src: &str) -> Result<Vec<u8>, String> {
     built
 }
 
+/// Like `build`, using Stage A's memory64 layout for the generated program.
+pub fn build_wide(stem: &str, manifest: &str, src: &str) -> Result<Vec<u8>, String> {
+    let dir = fresh(stem);
+    write_probe(&dir.join("wrap"), manifest, src);
+    let built = {
+        let _one = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+        shared_stage_a().build_wide(&dir, &["/out/wrap", "/out/out.wasm"], &dir.join("out.wasm"))
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    built
+}
+
 /// Stage A's component for the package at `<dir>/wrap`, whose other
 /// packages the caller wrote under `dir` too.
 pub fn build_dir(dir: &Path) -> Result<Vec<u8>, String> {

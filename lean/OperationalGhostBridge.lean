@@ -215,6 +215,63 @@ theorem aborting_ghost_cannot_be_instrumented :
   rintro ⟨proof, term⟩
   exact Vesper.GhostErasure.ghost_failure_rejected (term ▸ proof.typed)
 
+/-- A general trace-preserving simulation between the polymorphic operational
+semantics (`Steps Sig`) and a compiled backend state machine (`BSteps`). -/
+structure BackendSimulation (Sig : Nat → EffSig) (BState : Type) where
+  BSteps : BState → List Act → BState → Prop
+  R : Conf → BState → Prop
+  terminal : BState → Prop
+  forward : ∀ {before after actions bBefore},
+    R before bBefore → Steps Sig before actions after →
+    ∃ bAfter, BSteps bBefore actions bAfter ∧ R after bAfter
+  backward : ∀ {before bBefore bAfter actions},
+    R before bBefore → BSteps bBefore actions bAfter →
+    ∃ after, Steps Sig before actions after ∧ R after bAfter
+  terminal_reflects : ∀ {c b}, R c b → terminal b → (IsVal c.e ∨ c.e = .abort)
+
+/-- For any sound backend simulating `Steps Sig`, executing an annotated
+program with arbitrary checked ghost instrumentation produces the exact same
+observable `Act` traces as executing the compiled backend on the erased program. -/
+theorem backend_erasure_trace_equivalence {BState : Type}
+    (sim : BackendSimulation Sig BState)
+    {before : Conf} {bBefore : BState} (rel : sim.R before bBefore)
+    (pending : List CheckedGhost) (actions : List Act) :
+    (∃ after, AnnotatedSteps Sig instrument ⟨before, pending⟩ actions ⟨after, []⟩) ↔
+      (∃ bAfter, sim.BSteps bBefore actions bAfter) := by
+  constructor
+  · rintro ⟨after, steps⟩
+    obtain ⟨bAfter, bSteps, _⟩ := sim.forward rel (erase_annotated_steps steps)
+    exact ⟨bAfter, bSteps⟩
+  · rintro ⟨bAfter, bSteps⟩
+    obtain ⟨after, steps, _⟩ := sim.backward rel bSteps
+    exact ⟨after, lift_runtime_steps steps pending⟩
+
+/-- Every terminating compiled backend run of a well-typed program preserves
+exact-once linear resource and linear continuation exhaustion. -/
+theorem backend_annotated_linear_exhaustion {BState : Type}
+    (instrument : Instrumentation)
+    (sim : BackendSimulation Sig BState)
+    {expression : Expr} {ty : Ty} {row : Row}
+    (typed : HasType Sig Ctx.empty RCtx.empty expression ty .copy row)
+    (closed : ∀ label, Label.user label ∉ row)
+    {bStart bEnd : BState} {actions : List Act}
+    (rel : sim.R ⟨expression, RCtx.empty, 0⟩ bStart)
+    (bRun : sim.BSteps bStart actions bEnd)
+    (bDone : sim.terminal bEnd)
+    (pending : List CheckedGhost) :
+    (∀ resource, (Act.mint resource ∈ actions ∨ Act.capture resource .linear ∈ actions) →
+      relCount resource actions = 1) ∧
+    (∀ r, Act.mint r ∈ actions →
+      actions.count (.consume r) = 1 ∧ actions.count (.resume r) = 0) ∧
+    (∀ r, Act.capture r .linear ∈ actions →
+      actions.count (.resume r) = 1 ∧ actions.count (.consume r) = 0) := by
+  obtain ⟨after, steps, relEnd⟩ := sim.backward rel bRun
+  have finished := sim.terminal_reflects relEnd bDone
+  have lifted : AnnotatedSteps Sig instrument ⟨⟨expression, RCtx.empty, 0⟩, pending⟩
+      actions ⟨after, []⟩ := lift_runtime_steps steps pending
+  refine ⟨annotated_linear_exhaustion typed closed lifted finished,
+    annotated_exhaustion_per_kind typed closed lifted finished⟩
+
 end Vesper.OperationalGhostBridge
 
 #print axioms Vesper.OperationalGhostBridge.ghost_step_keeps_runtime
@@ -237,3 +294,6 @@ end Vesper.OperationalGhostBridge
 #print axioms Vesper.OperationalGhostBridge.annotations_cannot_terminate_loop
 #print axioms Vesper.OperationalGhostBridge.leaking_ghost_cannot_be_instrumented
 #print axioms Vesper.OperationalGhostBridge.aborting_ghost_cannot_be_instrumented
+#print axioms Vesper.OperationalGhostBridge.backend_erasure_trace_equivalence
+#print axioms Vesper.OperationalGhostBridge.backend_annotated_linear_exhaustion
+

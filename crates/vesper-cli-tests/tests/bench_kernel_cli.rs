@@ -217,6 +217,94 @@ fn scratch() -> std::path::PathBuf {
     dir.canonicalize().unwrap()
 }
 
+// The benchmark driver requires the native BenchImage interface. Check
+// the actual package entry points even when the installed tools differ.
+#[test]
+fn native_tool_options() {
+    const INVALID_OPTION: &str = "--invalid-option";
+    let root = support::repo_root().join("packages");
+    let dir = std::env::temp_dir().join(format!("vesper-tool-options-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (package, usage) in [
+        ("vesper-tool-bench", "Usage: vesper bench FILE"),
+        ("vesper-tool-migrate", "Usage: vesper migrate --source"),
+    ] {
+        let executable = dir.join(package);
+        let build = support::vesper()
+            .arg("build")
+            .arg(root.join(package))
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{package}: {build:?}");
+        let help = Command::new(&executable).arg("--help").output().unwrap();
+        assert!(help.status.success(), "{package}: {help:?}");
+        assert!(
+            help.stdout.starts_with(usage.as_bytes()),
+            "{package}: {help:?}"
+        );
+        let invalid = Command::new(&executable)
+            .arg(INVALID_OPTION)
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(1), "{package}: {invalid:?}");
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(INVALID_OPTION));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// The baseline reader imports native filesystem bindings through the CAS
+// store. Exercise its actual revision parser without contacting a repository.
+#[test]
+fn native_bench_baseline_checks_revision_arguments() {
+    const PROBE: &str = r#"
+use @vesper/bench-baseline::git::valid_rev;
+pub fn main() -> u64 {
+    if !valid_rev(in "main") || !valid_rev(in "refs/heads/test") { return 1; }
+    if valid_rev(in "") || valid_rev(in "--help") || valid_rev(in "x:y") { return 2; }
+    if valid_rev(in "two words") || valid_rev(in "x y") { return 3; }
+    0
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("vesper-bench-baseline-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let package = support::repo_root().join("packages/vesper-git-baseline");
+    fs::write(
+        dir.join("Loom.toml"),
+        format!(
+            r#"[package]
+name = "@test/bench-baseline"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+"@vesper/bench-baseline" = {{ version = "^0.1", path = {package:?} }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.ves"), PROBE).unwrap();
+    let executable = dir.join("baseline");
+    let build = support::vesper()
+        .arg("build")
+        .arg(&dir)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(executable).output().unwrap();
+    assert!(run.status.success(), "revision probe: {run:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn compiled_scalar_entries_load_through_the_bench_kernel() {
     let dir = scratch();

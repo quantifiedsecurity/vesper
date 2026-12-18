@@ -7,6 +7,8 @@ use std::path::Path;
 /// The package Stage 2 builds into the native object compiler.
 const STAGE2_NATIVE_PACKAGE: &str = "packages/vesper-stage2-native";
 const REGION_FAULT_STATUS: i32 = 70;
+const LINEARITY_STAGE: &str = "stage=linearity";
+const LOAN_CONFLICT: &str = "E0301";
 
 pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     let native_out = dir.join("stage2_native.wasm");
@@ -3029,16 +3031,27 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     assert!(status.success(), "invalid slice index modified its owner");
 
     let accepted = std::fs::read(&object).unwrap();
+    // Stage 2 rejects the second argument before native code generation.
+    let shared_slice = "s[3..n]";
     let mixed_overlap = disjoint
         .replace("inout high: Slice[u64]", "in high: Slice[u64]")
         .replace("scale(inout high, 0, 100);", "let _high_len = high.len();")
         .replace(
             "split(inout s[0..mid], inout s[mid..n]);",
-            "split(inout s[0..mid], in s[3..n]);",
+            &format!("split(inout s[0..mid], in {shared_slice});"),
         );
+    let start = mixed_overlap.find(shared_slice).unwrap();
+    let end = start + shared_slice.len();
     std::fs::write(&source, mixed_overlap).unwrap();
+    let _ = std::fs::remove_file(sidecar_path(&object, ".err.txt"));
     assert_ne!(compile("disjoint_probe"), 0);
-    assert!(read_stage2_sidecar_notes(&object).contains("stage=native_backend"));
+    let error = read_stage2_sidecar_notes(&object);
+    assert!(
+        error.contains(LINEARITY_STAGE)
+            && error.contains(LOAN_CONFLICT)
+            && error.contains(&format!("in fn run, bytes {start}..{end}")),
+        "{error}"
+    );
     assert_eq!(std::fs::read(&object).unwrap(), accepted);
 
     let linear = std::fs::read_to_string(repo().join("tests/fixtures/seq/linear_elements.ves"))

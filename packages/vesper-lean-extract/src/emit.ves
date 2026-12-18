@@ -19,29 +19,30 @@ use @vesper/place-ir::{InstRow, Program};
 use self::arithmetic::{
     int_kind, integer_widens_to, narrow_machine_integer, overflow_check, overflow_guard,
     saturating_arithmetic, saturating_machine_integer, saturation_operator, total_machine_integer,
-    shift_count_guard, shift_direction, shift_term
+    rotate_direction, rotate_term, shift_count_guard, shift_direction, shift_term
 };
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DEF, K_PARTIAL, P_NAT, OP_ADD, OP_BIT_AND,
     OP_BIT_OR, OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT,
     OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BIND, P_BOOL, P_CTOR, P_INT, P_STRING, P_TUPLE, P_WILD,
-    S_BIND, S_LET, SYNC, T_APP, T_ARROW, T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT,
-    T_PRODUCT, T_PROJECT, T_REF, T_STRING, T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG,
+    S_BIND, S_LET, MONAD_PARAM, SYNC, T_APP, T_ARROW, T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH,
+    T_NAT, T_PRODUCT, T_PROJECT, T_REF, T_STRING, T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG,
     put_decimal
 };
 use self::ty::{emit_ty, primitive, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
-    ArrayOp, array_op, ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at, arm_bindings,
-    block_has, block_params, fun, liveness, checked_arithmetic_overflow, checked_narrowing,
-    checked_zero_divisor, row_aborts, call_bindings, call_capability, matching_effect,
-    instruction_failure, row_operation, conversion_opcode, is_replace, machine_integer, pattern_end,
-    reachable_blocks, set_next, takes
+    ArrayOp, array_op, ARG_PATH, ARG_ROOT, ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at,
+    arm_bindings, block_has, block_params, fun, liveness, checked_arithmetic_overflow,
+    checked_narrowing, checked_zero_divisor, row_aborts, call_bindings, call_capability,
+    matching_effect, instruction_failure, row_operation, conversion_opcode, is_replace,
+    machine_integer, pattern_end, reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::build::T;
 use self::tm::{
-    binary, get, gapp1, gapp2, gapp3, ite, nat_u64 as term_nat, project_fixed, unit as term_unit
+    CLASS_SCAN_ARITY, binary, class_scan, get, gapp1, gapp2, gapp3, global2, ite,
+    nat_u64 as term_nat, project_fixed, unit as term_unit
 };
 use self::arithmetic::decide;
 
@@ -53,6 +54,7 @@ const IDLE_ASSERTION_ERROR: Str = "generator continuation is not idle";
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
 // The two words a generator `next` returns: the item and the frame.
 const NEXT_RESULT_WORDS: u64 = 2;
+const U64_BYTES: u64 = 8;
 const MONAD_BINDERS: u64 = 2;
 const EFFECT_CLASS_PREFIX: Str = "Effect_";
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
@@ -146,12 +148,12 @@ fn unit_tuple(inout builder.{words}: B) {
     builder.w(0);
 }
 
-// The local behind bit `bit`: its raw name's symbol.
-fn local_sym(inout builder.{names}: B, in func: Fun, bit: u64) -> u32 {
-    if bit < func.nlocals() {
-        u32_at(in func.local_names, bit)
+// The local behind bit `bit`: its Lean binder or generated value.
+fn local_sym(inout builder.{names}: B, in emitter: S, bit: u64) -> u32 {
+    if bit < emitter.func.nlocals() {
+        builder.local_symbol(emitter.monadic, u32_at(in emitter.func.local_names, bit))
     } else {
-        let value_id = u64_at(in func.value_ids, bit -% func.nlocals());
+        let value_id = u64_at(in emitter.func.value_ids, bit -% emitter.func.nlocals());
         value_sym(inout builder, value_id)
     }
 }
@@ -271,7 +273,7 @@ fn effect_params(inout builder: B, in types: Types, in env: X, in emitter: S) {
         builder.named(in DIVERGE_CLASS);
         builder.args(mark);
         builder.arg();
-        builder.named(in "m");
+        builder.named(in MONAD_PARAM);
         builder.binder(B_EXPLICIT, in CFG_FUEL);
         builder.global(in "Nat");
         return;
@@ -292,7 +294,7 @@ fn effect_params(inout builder: B, in types: Types, in env: X, in emitter: S) {
             typ(inout builder, in types, in env, u32_at(in types.items, add(w(effect.a), j)));
         }
         builder.arg();
-        builder.named(in "m");
+        builder.named(in MONAD_PARAM);
     }
 }
 
@@ -310,7 +312,7 @@ fn sync_param(inout builder: B, in types: Types, in env: X, in emitter: S, optio
     builder.w(T_ARROW);
     typ(inout builder, in types, in env, emitter.func.param(0).ty);
     let mark = builder.app(1);
-    builder.named(in "m");
+    builder.named(in MONAD_PARAM);
     builder.args(mark);
     builder.arg();
     builder.global(in "Unit");
@@ -338,7 +340,7 @@ fn inout_count(in func: Fun) -> u64 {
 fn result_type(inout builder: B, in types: Types, in env: X, in emitter: S) {
     if emitter.monadic {
         let mark = builder.app(1);
-        builder.named(in "m");
+        builder.named(in MONAD_PARAM);
         builder.args(mark);
         builder.arg();
     }
@@ -430,8 +432,8 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
     builder.args(mark);
     generic_args(inout builder, in env, emitter.sig);
     if emitter.monadic {
-        builder.named_arg(in "m");
-        builder.named(in "m");
+        builder.named_arg(in MONAD_PARAM);
+        builder.named(in MONAD_PARAM);
     }
     if emitter.fuel {
         builder.arg();
@@ -463,7 +465,7 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
             }
         }
         if !done {
-            let local_name = local_sym(inout builder, in emitter.func, bit);
+            let local_name = local_sym(inout builder, in emitter, bit);
             builder.sref(local_name);
         }
         bit = set_next_in(in emitter, block_index, inc(bit));
@@ -881,7 +883,7 @@ fn let_update(
     inout builder: B,
     inout types: Types,
     in env: X,
-    in func: Fun,
+    in emitter: S,
     root: u32,
     in path: ChunkSeq[u32],
     in value: ChunkSeq[u64]
@@ -889,9 +891,19 @@ fn let_update(
     builder.w(S_LET);
     builder.w(0);
     builder.w(P_BIND);
-    builder.ident(root);
+    let local = builder.local_symbol(emitter.monadic, root);
+    builder.ident(local);
     builder.w(0);
-    update(inout builder, inout types, in env, root, in path, 0, func.local_ty(root), in value);
+    update(
+        inout builder,
+        inout types,
+        in env,
+        local,
+        in path,
+        0,
+        emitter.func.local_ty(root),
+        in value
+    );
 }
 
 // A `Write` place `a.b.c`: the root symbol and the path.
@@ -1041,16 +1053,17 @@ fn box_pattern(in builder: B, in env: X, i: u64) -> bool {
 }
 
 // `Emitter::pattern` of the pattern at `i`.
-fn pattern(inout builder: B, in types: Types, in env: X, i: u64) {
+fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) {
     if box_pattern(in builder, in env, i) {
-        pattern(inout builder, in types, in env, add(i, 7));
+        pattern(inout builder, in types, in env, monadic, add(i, 7));
         return;
     }
     let kind = env.program.op(i);
     let payload = add(i, 3);
     if kind == Pat::Bind {
         builder.w(P_BIND);
-        builder.ident(n32(env.program.op(payload)));
+        let name = builder.local_symbol(monadic, n32(env.program.op(payload)));
+        builder.ident(name);
     } else if kind == Pat::Wild {
         builder.w(P_WILD);
     } else if kind == Pat::Literal {
@@ -1083,7 +1096,7 @@ fn pattern(inout builder: B, in types: Types, in env: X, i: u64) {
         }
         let mut cursor = inc(payload);
         for m in 0..count {
-            pattern(inout builder, in types, in env, cursor);
+            pattern(inout builder, in types, in env, monadic, cursor);
             cursor = pattern_end(in env.program, cursor);
         }
     } else if kind == Pat::Constructor {
@@ -1114,7 +1127,7 @@ fn pattern(inout builder: B, in types: Types, in env: X, i: u64) {
                 builder.fail(in "missing pattern field");
                 builder.w(P_WILD);
             } else {
-                pattern(inout builder, in types, in env, at);
+                pattern(inout builder, in types, in env, monadic, at);
             }
         }
         constructor_check(inout builder, in env.world, ctor);
@@ -1325,7 +1338,8 @@ fn sync_frame(inout builder: B, in emitter: S) {
     builder.named(in SYNC);
     builder.args(sync);
     builder.arg();
-    builder.sref(emitter.func.param(0).name);
+    let local = builder.local_symbol(emitter.monadic, emitter.func.param(0).name);
+    builder.sref(local);
 }
 
 fn arithmetic_overflow_guard(
@@ -1459,6 +1473,26 @@ fn integer_conversion_instruction(
     builder.paste(in statements);
 }
 
+fn write_operand(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    receiver: u64,
+    new_value: T
+) {
+    let root = env.program.op(add(receiver, ARG_ROOT));
+    if root == 0 || env.program.op(receiver) != TyPass::Inout {
+        builder.fail(in "mutable array operand requires an inout place");
+        return;
+    }
+    let path = ir_path(in env.program, env.program.op(add(receiver, ARG_PATH)));
+    let mark = builder.at();
+    builder.put(new_value);
+    let updated = builder.cut(mark);
+    let_update(inout builder, inout types, in env, in emitter, n32(root -% 1), in path, in updated);
+}
+
 // Build the right hand side using SSA operands, then update the receiver's
 // original place. A failed checked copy leaves the destination unchanged.
 fn array_instruction(
@@ -1473,11 +1507,18 @@ fn array_instruction(
     let n = env.program.op(args);
     let arity: u64 = match op {
         ArrayOp::ArrayNew => 0,
+        ArrayOp::ArrayFindNotIn => CLASS_SCAN_ARITY,
         ArrayOp::ArrayCapacity
         | ArrayOp::ArrayLength
+        | ArrayOp::ArrayStringLen
+        | ArrayOp::ArrayStringBytes
         | ArrayOp::ArrayAsSlice
+        | ArrayOp::ArrayPop
         | ArrayOp::ArrayClear => 1,
-        ArrayOp::ArrayTrySet | ArrayOp::ArrayCopyFrom | ArrayOp::ArraySubSlice => 3,
+        ArrayOp::ArrayTrySet
+        | ArrayOp::ArrayResize
+        | ArrayOp::ArrayCopyFrom
+        | ArrayOp::ArraySubSlice => 3,
         _ => 2,
     };
     if n != arity || op == ArrayOp::ArrayUnsupported {
@@ -1508,6 +1549,9 @@ fn array_instruction(
         ArrayOp::ArrayAsSlice => {
             result = a;
         },
+        ArrayOp::ArrayFindNotIn => {
+            result = class_scan(inout builder, in terms);
+        },
         ArrayOp::ArraySubSlice => {
             let lo = project_fixed(inout builder, b, in "toNat");
             let hi = project_fixed(inout builder, c, in "toNat");
@@ -1519,6 +1563,10 @@ fn array_instruction(
         },
         ArrayOp::ArrayPush => {
             update = Option::Some(gapp2(inout builder, in "Array", in "push", a, b));
+        },
+        ArrayOp::ArrayPop => {
+            result = gapp1(inout builder, in "Array", in "back?", a);
+            update = Option::Some(gapp1(inout builder, in "Array", in "pop", a));
         },
         ArrayOp::ArrayExtend => {
             update = Option::Some(gapp2(inout builder, in "Array", in "append", a, b));
@@ -1533,6 +1581,56 @@ fn array_instruction(
         ArrayOp::ArrayTryGet => {
             let i = project_fixed(inout builder, b, in "toNat");
             result = gapp2(inout builder, in "GetElem?", in "getElem?", a, i);
+        },
+        ArrayOp::ArrayResize => {
+            let end = project_fixed(inout builder, b, in "toNat");
+            let len = gapp1(inout builder, in "Array", in "size", a);
+            let prefix = gapp3(inout builder, in "Array", in "extract", a, zero, end);
+            let count = binary(inout builder, OP_SUB, end, len);
+            let padding = gapp2(inout builder, in "Array", in "replicate", count, c);
+            update = Option::Some(gapp2(inout builder, in "Array", in "append", prefix, padding));
+        },
+        // Capacity does not change the sequence of values.
+        ArrayOp::ArrayReserve => {},
+        ArrayOp::ArraySwap => update = Option::Some(b),
+        ArrayOp::ArrayStringTryByte => {
+            let utf8 = gapp1(inout builder, in "String", in "toUTF8", a);
+            let bytes = gapp1(inout builder, in "ByteArray", in "data", utf8);
+            let index = project_fixed(inout builder, b, in "toNat");
+            result = gapp2(inout builder, in "GetElem?", in "getElem?", bytes, index);
+        },
+        ArrayOp::ArrayStringPushChar => {
+            let scalar = project_fixed(inout builder, b, in "toNat");
+            let valid = gapp1(inout builder, in "Nat", in "isValidChar", scalar);
+            result = decide(inout builder, valid);
+            let ch = gapp1(inout builder, in "Char", in "ofNat", scalar);
+            let next = gapp2(inout builder, in "String", in "push", a, ch);
+            update = Option::Some(ite(inout builder, result, next, a));
+        },
+        ArrayOp::ArrayStringPush => {
+            update = Option::Some(gapp2(inout builder, in "String", in "append", a, b));
+        },
+        ArrayOp::ArrayStringLen => {
+            let len = gapp1(inout builder, in "String", in "utf8ByteSize", a);
+            result = gapp1(inout builder, in "Nat", in "toUInt64", len);
+        },
+        ArrayOp::ArrayStringBytes => {
+            let bytes = gapp1(inout builder, in "String", in "toUTF8", a);
+            result = gapp1(inout builder, in "ByteArray", in "data", bytes);
+        },
+        ArrayOp::ArrayReadU64Le => {
+            let i = project_fixed(inout builder, b, in "toNat");
+            let width = term_nat(inout builder, U64_BYTES);
+            let end = binary(inout builder, OP_ADD, i, width);
+            let len = gapp1(inout builder, in "Array", in "size", a);
+            let fits = binary(inout builder, OP_LE, end, len);
+            let ok = decide(inout builder, fits);
+            let span = gapp3(inout builder, in "Array", in "extract", a, i, end);
+            let bytes = gapp1(inout builder, in "ByteArray", in "mk", span);
+            let word = gapp1(inout builder, in "ByteArray", in "toUInt64LE!", bytes);
+            let some = gapp1(inout builder, in "Option", in "some", word);
+            let none = global2(inout builder, in "Option", in "none");
+            result = ite(inout builder, ok, some, none);
         },
         ArrayOp::ArrayTrySet => {
             let i = project_fixed(inout builder, b, in "toNat");
@@ -1562,25 +1660,13 @@ fn array_instruction(
     let_dest_end(inout builder, in types, in env, inst);
     let mut count: u64 = 1;
     if let Option::Some(new_value) = update {
-        let receiver = arg_at(args, 0);
-        let root = env.program.op(add(receiver, 2));
-        if root == 0 || env.program.op(receiver) != TyPass::Inout {
-            builder.fail(in "mutable array operand requires an inout place");
-            return 0;
+        write_operand(inout builder, inout types, in env, in emitter, arg_at(args, 0), new_value);
+        if op == ArrayOp::ArraySwap {
+            // Both operands are pre-update SSA values. Rebuilding the
+            // second path must retain the first update on a shared root.
+            write_operand(inout builder, inout types, in env, in emitter, arg_at(args, 1), a);
+            count = inc(count);
         }
-        let path = ir_path(in env.program, env.program.op(add(receiver, 3)));
-        let mark = builder.at();
-        builder.put(new_value);
-        let updated = builder.cut(mark);
-        let_update(
-            inout builder,
-            inout types,
-            in env,
-            in emitter.func,
-            n32(root -% 1),
-            in path,
-            in updated
-        );
         count = inc(count);
     }
     let statements = builder.cut(start);
@@ -1613,7 +1699,7 @@ fn instruction(
     if op == Op::Bind {
         builder.w(S_LET);
         builder.w(0);
-        pattern(inout builder, in types, in env, inc(operand_at));
+        pattern(inout builder, in types, in env, emitter.monadic, inc(operand_at));
         builder.w(0);
         value(inout builder, env.program.op(operand_at));
         let_dest(inout builder, in types, in env, inst);
@@ -1642,7 +1728,8 @@ fn instruction(
                 let stripped_sym = builder.names.intern(in stripped.as_slice());
                 let signed = signed_kind(in builder, in types, emitter.func.value_ty(value_id));
                 let base_mark = builder.slice_len();
-                project_ref(inout builder, in types, root, in path, emitter.func.local_ty(root));
+                let local = builder.local_symbol(emitter.monadic, root);
+                project_ref(inout builder, in types, local, in path, emitter.func.local_ty(root));
                 let lhs = builder.cut(base_mark);
                 let value_mark = builder.slice_len();
                 value(inout builder, value_id);
@@ -1657,7 +1744,7 @@ fn instruction(
             }
         }
         let new = builder.cut(mark);
-        let_update(inout builder, inout types, in env, in emitter.func, root, in path, in new);
+        let_update(inout builder, inout types, in env, in emitter, root, in path, in new);
         let_dest(inout builder, in types, in env, inst);
         unit_tuple(inout builder);
         let_dest_end(inout builder, in types, in env, inst);
@@ -1681,24 +1768,16 @@ fn instruction(
             return 0;
         }
         let target = arg_at(args, 0);
-        let root = env.program.op(add(target, 2));
+        let root = env.program.op(add(target, ARG_ROOT));
         if root == 0 {
             builder.fail(in "replace requires a place");
             return 0;
         }
-        let path = ir_path(in env.program, env.program.op(add(target, 3)));
+        let path = ir_path(in env.program, env.program.op(add(target, ARG_PATH)));
         let mark = builder.slice_len();
         value(inout builder, env.program.op(inc(arg_at(args, 1))));
         let new = builder.cut(mark);
-        let_update(
-            inout builder,
-            inout types,
-            in env,
-            in emitter.func,
-            n32(root -% 1),
-            in path,
-            in new
-        );
+        let_update(inout builder, inout types, in env, in emitter, n32(root -% 1), in path, in new);
         let_dest(inout builder, in types, in env, inst);
         value(inout builder, env.program.op(inc(target)));
         let_dest_end(inout builder, in types, in env, inst);
@@ -1842,7 +1921,8 @@ fn instruction(
             }
         } else {
             let path = ir_path(in env.program, env.program.op(inc(operand_at)));
-            project_ref(inout builder, in types, root, in path, emitter.func.local_ty(root));
+            let local = builder.local_symbol(emitter.monadic, root);
+            project_ref(inout builder, in types, local, in path, emitter.func.local_ty(root));
         }
     } else if op == Op::Unary {
         let op_sym = n32(env.program.op(operand_at));
@@ -1883,12 +1963,13 @@ fn instruction(
         } else if spells(in builder, op_sym, in ">=") {
             cmp = OP_GE;
         }
+        let rotate = rotate_direction(in builder, op_sym);
         if cmp != NONE64 {
             global_app(inout builder, in "Decidable", in "decide");
             builder.binary(cmp);
             value(inout builder, left_value);
             value(inout builder, right_value);
-        } else if let Option::Some(shift_left) = shift_direction(in builder, op_sym) {
+        } else if let Option::Some(shift_left) = shift_direction(in builder, op_sym).or(rotate) {
             let kind = int_kind(in builder, in types, emitter.func.value_ty(left_value));
             let count_kind = int_kind(in builder, in types, emitter.func.value_ty(right_value));
             let scratch = builder.at();
@@ -1897,7 +1978,11 @@ fn instruction(
             let at = builder.at();
             value(inout builder, right_value);
             let right = builder.since(at);
-            let term = shift_term(inout builder, shift_left, kind, count_kind, left, right);
+            let term = if rotate.is_some() {
+                rotate_term(inout builder, shift_left, kind, count_kind, left, right)
+            } else {
+                shift_term(inout builder, shift_left, kind, count_kind, left, right)
+            };
             let words = builder.cut(term.a);
             builder.words.truncate(scratch);
             builder.paste(in words);
@@ -2019,7 +2104,8 @@ fn closure(inout builder: B, in types: Types, in env: X, in emitter: S, inst: In
     generic_args(inout builder, in env, emitter.sig);
     for k in 0..row.n {
         builder.arg();
-        builder.sref(env.fns.capture(row, k));
+        let local = builder.local_symbol(emitter.monadic, env.fns.capture(row, k));
+        builder.sref(local);
     }
     for k in 0..param_count {
         builder.arg();
@@ -2103,26 +2189,18 @@ fn indirect(inout builder: B, inout types: Types, in env: X, in emitter: S, inst
     for k in 0..arg_count {
         let at = arg_at(args, k);
         if env.program.op(at) == TyPass::Inout {
-            let root = env.program.op(add(at, 2));
+            let root = env.program.op(add(at, ARG_ROOT));
             if root == 0 {
                 builder.fail(in "mutable indirect argument requires place");
                 return count;
             }
             let root_sym = n32(root -% 1);
-            let path = ir_path(in env.program, env.program.op(add(at, 3)));
+            let path = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
             let state_mark = builder.slice_len();
             let state_name = state_sym(inout builder, w(inst.dest), state_index);
             builder.sref(state_name);
             let new = builder.cut(state_mark);
-            let_update(
-                inout builder,
-                inout types,
-                in env,
-                in emitter.func,
-                root_sym,
-                in path,
-                in new
-            );
+            let_update(inout builder, inout types, in env, in emitter, root_sym, in path, in new);
             count = inc(count);
             state_index = inc(state_index);
         }
@@ -2257,8 +2335,8 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         }
     }
     if delegate {
-        builder.named_arg(in "m");
-        builder.named(in "m");
+        builder.named_arg(in MONAD_PARAM);
+        builder.named(in MONAD_PARAM);
         for i in 0..dictionaries.len() {
             pass_capability(inout builder, i, w(u32_at(in dictionaries, i)));
         }
@@ -2285,7 +2363,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         if k < sig.param_count && widen_u64(env.fns.param(sig, k).pass) == TyPass::Inout {
             let param = env.fns.param(sig, k);
             let at = arg_at(args, k);
-            let root = env.program.op(add(at, 2));
+            let root = env.program.op(add(at, ARG_ROOT));
             if root == 0 {
                 builder.fail(in "mutable Lean argument requires a place");
                 return count;
@@ -2308,7 +2386,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
                 let state_mark = builder.slice_len();
                 project_ref(inout builder, in types, state_name, in sub, param.ty);
                 let new = builder.cut(state_mark);
-                let mut full = ir_path(in env.program, env.program.op(add(at, 3)));
+                let mut full = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
                 for j in 0..sub.len() {
                     full.push(u32_at(in sub, j));
                 }
@@ -2316,7 +2394,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
                     inout builder,
                     inout types,
                     in env,
-                    in emitter.func,
+                    in emitter,
                     root_sym,
                     in full,
                     in new
@@ -2535,13 +2613,13 @@ fn tiled(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: I
             at = arg_at(args, k);
         }
     }
-    if at == NONE64 || env.program.op(add(at, 2)) == 0 {
+    if at == NONE64 || env.program.op(add(at, ARG_ROOT)) == 0 {
         builder.fail(in "mutable TiledSeq argument requires a place");
         return 0;
     }
-    let root_sym = n32(env.program.op(add(at, 2)) -% 1);
-    let path = ir_path(in env.program, env.program.op(add(at, 3)));
-    let_update(inout builder, inout types, in env, in emitter.func, root_sym, in path, in term);
+    let root_sym = n32(env.program.op(add(at, ARG_ROOT)) -% 1);
+    let path = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
+    let_update(inout builder, inout types, in env, in emitter, root_sym, in path, in term);
     let_dest(inout builder, in types, in env, inst);
     unit_tuple(inout builder);
     let_dest_end(inout builder, in types, in env, inst);
@@ -2623,7 +2701,8 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
         for j in 0..emitter.func.params.len() {
             let param_row = emitter.func.param(j);
             if param_row.pass == TyPass::Inout {
-                builder.sref(param_row.name);
+                let local = builder.local_symbol(emitter.monadic, param_row.name);
+                builder.sref(local);
             }
         }
     } else if block.term == Term::Jump {
@@ -2650,9 +2729,9 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
             let target = env.program.op(end);
             let bound = u64_at(in emitter.arms, target);
             if bound == NONE64 {
-                pattern(inout builder, in types, in env, pattern_at);
+                pattern(inout builder, in types, in env, emitter.monadic, pattern_at);
             } else {
-                pattern(inout builder, in types, in env, bound);
+                pattern(inout builder, in types, in env, emitter.monadic, bound);
             }
             jump_block(inout builder, in env, in emitter, target, NONE64);
             pattern_at = inc(end);
@@ -2677,7 +2756,8 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
             for j in 0..emitter.func.params.len() {
                 let param_row = emitter.func.param(j);
                 if param_row.pass == TyPass::Inout {
-                    builder.sref(param_row.name);
+                    let local = builder.local_symbol(emitter.monadic, param_row.name);
+                    builder.sref(local);
                 }
             }
         }
@@ -2716,7 +2796,7 @@ fn block_definition(
         }
         builder.w(B_EXPLICIT);
         builder.w(1);
-        let local_name = local_sym(inout builder, in emitter.func, bit);
+        let local_name = local_sym(inout builder, in emitter, bit);
         builder.ident(local_name);
         typ(inout builder, in types, in env, emitter.func.bit_ty(bit));
         bit = set_next_in(in emitter, block_index, inc(bit));
@@ -2795,7 +2875,8 @@ fn main_definition(inout builder: B, in types: Types, in env: X, in emitter: S) 
         let param_row = emitter.func.param(j);
         builder.w(B_EXPLICIT);
         builder.w(1);
-        builder.ident(param_row.name);
+        let local = builder.local_symbol(emitter.monadic, param_row.name);
+        builder.ident(local);
         typ(inout builder, in types, in env, param_row.ty);
     }
     sync_param(inout builder, in types, in env, in emitter, true);

@@ -298,8 +298,6 @@ fn extract_rejects_invalid_flags_and_forbidden_axiom_policies() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn extract_rejects_bad_source_empty_proofs_missing_lean_and_symlinks_without_writing_store() {
     // Parse error.
     let bad_syntax = Fixture::new(b"fn broken( {");
@@ -1367,6 +1365,1320 @@ fn combined_contracts_check_both_witnesses_and_reject_a_missing_write() {
     }
 }
 
+const CALLBACK_CAPTURE: &str = "ownership-capture";
+const SHARED_LOAN: &str = "ownership-shared";
+const SCAN_MEASURE: &str = "termination_by «remaining».toNat";
+const PARTIAL_SCAN: &str = "partial def «scan»";
+
+const LEAN_OUTPUT: &str = "lean";
+
+fn emit_callback_lean(source: &str) -> Output {
+    emit_lean_format(source, LEAN_OUTPUT)
+}
+
+fn emit_lean_format(source: &str, format: &str) -> Output {
+    let f = Fixture::new(source.as_bytes());
+    run_fixture_cli(&f, &["emit", "--emit", format, "--no-opt"])
+}
+
+fn run_fixture_cli(f: &Fixture, args: &[&str]) -> Output {
+    run(support::fixture_command(&f.root).args(args).arg(&f.source))
+}
+
+#[test]
+fn generic_generator_state_is_integer() {
+    const AFFINE: &str =
+        include_str!("../../../tests/fixtures/inline_generators/genericaffine.ves");
+    const COPY: &str = include_str!("../../../tests/fixtures/inline_generators/genericcopy.ves");
+    const MUTABLE: &str = include_str!("../../../tests/fixtures/inline_generators/genericmut.ves");
+    const NESTED: &str =
+        include_str!("../../../tests/fixtures/inline_generators/genericnested.ves");
+    const CHECK: &str = "\n#eval Vesper.main\n";
+    const RESULT: &str = "42";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for source in [AFFINE, COPY, MUTABLE, NESTED] {
+        let fixture = Fixture::new(source.as_bytes());
+        for args in [
+            &["emit", "--emit", LEAN_OUTPUT][..],
+            &["emit", "--emit", LEAN_OUTPUT, "--no-opt"][..],
+        ] {
+            let emitted = run_fixture_cli(&fixture, args);
+            assert!(
+                emitted.status.success(),
+                "{}",
+                String::from_utf8_lossy(&emitted.stderr)
+            );
+            let module = String::from_utf8(emitted.stdout).unwrap();
+            assert!(module.contains("«$generator_state» : _root_.«Int64»"));
+            if let Some(lean) = lean() {
+                let path = fixture.root.join("Generator.lean");
+                fs::write(&path, module + CHECK).unwrap();
+                let result = run(Command::new(lean).arg(path));
+                assert!(
+                    result.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), RESULT);
+            }
+        }
+    }
+}
+
+#[test]
+fn recursive_inout_state_derives_instances_for_nested_generic_fields() {
+    const SOURCE: &str = r#"pub struct Store[T] { items: ChunkSeq[T] }
+pub struct Value[T] { value: T }
+pub struct Nested[T] { cell: Value[T] }
+pub struct Mixed[P, T] {
+    rows: Store[P],
+    data: Nested[T]
+}
+pub struct Payload { tag: u64 }
+pub struct Other { bit: bool }
+pub struct Unused { zero: Never }
+pub struct T { impossible: Never }
+pub struct Optional[T] { item: Option[T] }
+pub struct State {
+    first: Nested[Payload],
+    second: Nested[Other],
+    mixed: Mixed[Unused, Payload],
+    maybe: Optional[Unused],
+    count: u64
+}
+pub fn advance(inout state: State) {
+    for i in 0..state.mixed.rows.items.len() {
+        state.count = state.count +% i;
+    }
+}"#;
+    const INSTANCE: &str = "deriving «Inhabited»";
+    const LOOP: &str = "partial def «$block_advance_";
+    const END: &str = "\nend\n";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let output = emit_callback_lean(SOURCE);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let module = String::from_utf8(output.stdout).unwrap();
+    assert!(module.contains(LOOP));
+    // Both instantiations of Nested require the payload's default.
+    // Mixed's other argument occurs only beneath an empty array.
+    // Optional can choose none. The global T is shadowed by the binders.
+    for name in [
+        "Value", "Nested", "Mixed", "Payload", "Other", "Store", "State", "Optional", "T", "Unused",
+    ] {
+        let start = format!("structure «{name}»");
+        let (_, rest) = module.split_once(&start).unwrap();
+        let (declaration, _) = rest.split_once(END).unwrap();
+        assert_eq!(
+            declaration.contains(INSTANCE),
+            !matches!(name, "Unused" | "T"),
+            "{name}"
+        );
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("State.lean");
+        fs::write(&path, module).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+}
+
+#[test]
+fn string_bytes_only_converts_the_resolved_read_only_method() {
+    const BYTES: &str = r#"pub struct Storage {
+    text: String
+}
+
+pub fn byte(in text: String, i: u64) -> Option[u8] {
+    text.as_bytes().try_get(i)
+}
+
+pub fn size(in source: Storage) -> u64 {
+    source.text.as_bytes().len()
+}
+"#;
+    const OTHER: &str = r#"pub copy struct Named {
+    id: u64
+}
+
+impl Named {
+    pub fn as_bytes(in self) -> u64 { self.id }
+}
+
+pub fn identity(in source: Named) -> u64 {
+    source.as_bytes()
+}
+"#;
+    const CONVERSION: &str = "_root_.«ByteArray».«data» (_root_.«String».«toUTF8»";
+    const METHOD: &str = "def «Named::as_bytes»";
+    const READS: usize = 2;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let bytes = emit_callback_lean(BYTES);
+    assert!(
+        bytes.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bytes.stderr)
+    );
+    let lean = String::from_utf8(bytes.stdout).unwrap();
+    assert_eq!(lean.matches(CONVERSION).count(), READS);
+    let other = emit_callback_lean(OTHER);
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    let lean = String::from_utf8(other.stdout).unwrap();
+    assert!(lean.contains(METHOD) && !lean.contains(CONVERSION));
+    for source in [
+        "pub fn unchecked(in text: String) -> u8 eff [Fail[RuntimeError]] { text.byte_at(0) }",
+        "pub fn size(in text: String) -> u64 { text.len(4) }",
+        "pub fn change(in text: Str) { text.push_str(in \"x\"); }",
+        "pub fn first(in text: String) -> u64 { text.as_bytes(9).len() }",
+        "pub fn change(inout text: String) { text.clear(); }",
+    ] {
+        let refused = emit_callback_lean(source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn cfg_preserves_checked_little_endian_reads_and_utf8() {
+    const SOURCE: &str = r#"pub struct Buffer { text: String }
+pub fn read(in b: Slice[u8], at: u64) -> Option[u64] {
+    let mut answer: Option[u64] = None;
+    for _ in 0..1 {
+        answer = b.try_read_u64_le(at);
+    }
+    answer
+}
+
+pub fn char_count(in t: Buffer) -> u64 {
+    let mut answer: u64 = 0;
+    for _ in 0..1 {
+        answer = t.text.as_bytes().len();
+    }
+    answer
+}
+"#;
+    const SHADOW: &str = r#"pub copy struct Reader { n: u64 }
+impl Reader {
+    pub fn try_read_u64_le(in self, i: u64) -> Option[u64] { Some(self.n) }
+}
+
+pub fn read(in b: Reader, at: u64) -> Option[u64] {
+    let mut answer: Option[u64] = None;
+    for _ in 0..1 {
+        answer = b.try_read_u64_le(at);
+    }
+    answer
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+
+def testBytes : Array UInt8 := #[0, 1, 2, 3, 4, 5, 6, 7, 8]
+def loopFuel : Nat := 16
+
+example : «read$fuel» loopFuel testBytes 1 = some (some 0x0807060504030201) := by decide
+example : «read$fuel» loopFuel testBytes 2 = some none := by decide
+example : «read$fuel» loopFuel testBytes (UInt64.ofNat (2^64 - 1)) = some none := by decide
+example : «char_count$fuel» loopFuel ⟨"é"⟩ = some 2 := by decide
+
+end Vesper
+"#;
+    const WORD: &str = "_root_.«ByteArray».«toUInt64LE!»";
+    const CONVERSION: &str = "_root_.«ByteArray».«data» (_root_.«String».«toUTF8»";
+    const USER_METHOD: &str = "def «Reader::try_read_u64_le»";
+    const EXECUTABLE_AND_FUEL: usize = 2;
+    const METHOD: &str = "try_read_u64_le";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let result = emit_callback_lean(SOURCE);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(module.matches(WORD).count(), EXECUTABLE_AND_FUEL);
+    assert_eq!(module.matches(CONVERSION).count(), EXECUTABLE_AND_FUEL);
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("Read.lean");
+        fs::write(&path, module + CHECKS).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+
+    let result = emit_callback_lean(SHADOW);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    assert!(module.contains(USER_METHOD) && !module.contains(WORD));
+    for source in [
+        SOURCE.replace(METHOD, "try_read_u64_be"),
+        SOURCE
+            .replace(METHOD, "try_read_u32_le")
+            .replace("Option[u64]", "Option[u32]"),
+    ] {
+        let refused = emit_callback_lean(&source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn constant_array_literals_follow_the_declared_element_types() {
+    const SOURCE: &str = r#"const BIN: u64 = 9;
+const MASK: u64 = 3;
+const END: u64 = 18446744073709551615;
+const HIGH: bool = true;
+const DATA: [u64; 4] = [0, 1, BIN, 87120160832775];
+const NEST: (u8, (u32, u64)) = (255, (4294967295, 87120160832775));
+
+pub fn entry(i: u64) -> u64 { DATA[i & 3] }
+pub fn masked(i: u64) -> u64 {
+    if HIGH && i == END { BIN } else { DATA[i & MASK] }
+}
+pub fn nested() -> (u8, (u32, u64)) { NEST }"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+example : entry 0 = 0 := by decide
+example : entry 2 = 9 := by decide
+example : entry 3 = 87120160832775 := by decide
+example : entry 4 = 0 := by decide
+example : masked 0 = 0 := by decide
+example : masked 7 = 87120160832775 := by decide
+example : masked 18446744073709551615 = 9 := by decide
+example : nested = (255, (4294967295, 87120160832775)) := by decide
+end Vesper
+"#;
+    const INT64_TYPE: &str = "_root_.«Int64»";
+    const TYPE_ERROR: &str = "E0200";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let emitted = emit_callback_lean(SOURCE);
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let module = String::from_utf8(emitted.stdout).unwrap();
+    for scalar in ["BIN", "MASK", "END", "HIGH"] {
+        assert!(!module.contains(&format!("«const${scalar}»")), "{scalar}");
+    }
+    for name in ["const$DATA", "const$NEST"] {
+        let body = module
+            .lines()
+            .find(|line| line.contains(&format!("«$block_{name}_0»  :")))
+            .expect("extracted array constant initializer");
+        assert!(!body.contains(INT64_TYPE), "{body}");
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("Constants.lean");
+        fs::write(&path, module + CHECKS).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+    for source in [
+        "const INVALID: [u8; 2] = [1, 256];",
+        "const INVALID: [u8; 2] = [1, 2u32];",
+        "const INVALID: [u8; 2] = [true, 3];",
+    ] {
+        let rejected = emit_callback_lean(source);
+        assert!(!rejected.status.success(), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(TYPE_ERROR),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn lean_models_utf8_and_sequence_mutation() {
+    const SOURCE: &str = r#"pub fn resize(inout xs: ChunkSeq[u32], goal: u64, value: u32) {
+    xs.resize(goal, value);
+}
+
+pub fn size(in text: String) -> u64 { text.len() }
+
+pub fn insert(inout text: String, in tail: Str, point: u32) -> (bool, u64) {
+    text.reserve(tail.len());
+    text.push_str(in tail);
+    let valid = text.push_char(point);
+    (valid, text.len())
+}
+
+pub fn byte(in source: Str, at: u64) -> Option[u8] {
+    source.try_byte_at(at)
+}
+
+pub struct Pair { left: String, right: String }
+pub fn update_pair(inout t: Pair) { t.left.push_str(in t.right); }
+
+pub fn scan_class(in bytes: Slice[u8], lo: u64, hi: u64, high: bool) -> Option[u64] {
+    bytes.find_not_in(lo, hi, high)
+}
+
+pub fn scan_tail(in bytes: Slice[u8], start: u64, lo: u64, hi: u64, high: bool) -> u64 {
+    let end = bytes.len();
+    if start >= end {
+        end
+    } else {
+        match bytes[start..end].find_not_in(lo, hi, high) {
+            Option::Some(at) => wrapping_add(start, at),
+            Option::None => end,
+        }
+    }
+}
+
+pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for _ in 0..1 {
+        let bytes = text.as_bytes();
+        let span = bytes[lo..hi];
+        n = span.len();
+    }
+    n
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+
+def boundaryMask : UInt64 := 0x8000000000000001
+def classBytes : Array UInt8 := #[0, 63, 64, 127, 128, 255]
+
+example : scan_class #[] 0 0 false = none := by decide
+example : scan_class classBytes boundaryMask boundaryMask false = some 4 := by decide
+example : scan_class classBytes boundaryMask boundaryMask true = none := by decide
+example : scan_class classBytes 1 boundaryMask true = some 1 := by decide
+example : scan_class classBytes boundaryMask 0 true = some 2 := by decide
+example : scan_class classBytes boundaryMask 1 true = some 3 := by decide
+example : scan_tail classBytes 1 0 boundaryMask true = 1 := by decide
+example : scan_tail classBytes 2 0 boundaryMask false = 4 := by decide
+example : scan_tail classBytes 2 0 boundaryMask true = 6 := by decide
+example : scan_tail classBytes 6 0 0 false = 6 := by decide
+
+example : «chain$fuel» 20 "é" 1 2 = some 1 := by decide
+example : resize #[1, 2] 1 9 = ((), #[1]) := by decide
+example : resize #[1, 2] 2 9 = ((), #[1, 2]) := by decide
+example : resize #[1, 2] 4 9 = ((), #[1, 2, 9, 9]) := by decide
+example : size "é" = 2 := by decide
+example : insert "x" "é" 0x1F680 = ((true, 7), "xé🚀") := by decide
+example : insert "x" "é" 0xD800 = ((false, 3), "xé") := by decide
+example : insert "x" "é" 0x110000 = ((false, 3), "xé") := by decide
+example : byte "é" 1 = some 0xA9 := by decide
+example : byte "é" 2 = none := by decide
+example : insert "x" "é" 0xFFFFFFFF = ((false, 3), "xé") := by decide
+example : (update_pair ⟨"x", "é"⟩).2.left = "xé" := by decide
+example : (update_pair ⟨"x", "é"⟩).2.right = "é" := by decide
+
+def decodeFuel : Nat := 60
+
+def decode (bytes : Array UInt8) : Option (Option String) :=
+  «String::from_utf8$fuel» decodeFuel bytes
+
+example : decode #[0xC3, 0xA9] = some (some "é") := by decide
+example : decode #[0xC3] = some none := by decide
+example : decode #[0xC0, 0xAF] = some none := by decide
+example : decode #[0xED, 0xA0, 0x80] = some none := by decide
+example : decode #[0xF4, 0x90, 0x80, 0x80] = some none := by decide
+
+end Vesper
+"#;
+    const SHADOW: &str = r#"pub copy struct Impl { n: u32 }
+impl Impl {
+    pub fn len(in self) -> u32 { self.n }
+    pub fn try_byte_at(in self, at: u64) -> u32 { self.n }
+    pub fn push_str(in self, x: u64) -> u32 { self.n }
+    pub fn push_char(in self, x: u32) -> u32 { self.n }
+    pub fn resize(in self, x: u64, y: u32) -> u32 { self.n }
+    pub fn reserve(in self, n: u64) -> u32 { self.n }
+    pub fn find_not_in(in self, lo: u64, hi: u64, high: bool) -> u32 { self.n }
+}
+pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32, u32) {
+    (v.len(), v.try_byte_at(0), v.push_str(0), v.push_char(0), v.resize(0, 0), v.reserve(0),
+        v.find_not_in(0, 0, false))
+}
+"#;
+    const METHODS: &[&str] = &[
+        "len",
+        "try_byte_at",
+        "push_str",
+        "push_char",
+        "resize",
+        "reserve",
+        "find_not_in",
+    ];
+    const BYTE_COUNT: &str = "_root_.«String».«utf8ByteSize»";
+    const VALID: &str = "_root_.«Nat».«isValidChar»";
+    const FIRST_INDEX: &str = "_root_.«List».«findIdx?»";
+    const FILL: &str = "_root_.«Array».«replicate»";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let result = emit_callback_lean(SOURCE);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    for op in [BYTE_COUNT, VALID, FILL, FIRST_INDEX] {
+        assert!(module.contains(op), "{op}");
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("Mutation.lean");
+        fs::write(&path, module + CHECKS).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+    let result = emit_callback_lean(SHADOW);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    for method in METHODS {
+        assert!(module.contains(&format!("def «Impl::{method}»")));
+    }
+    for op in [BYTE_COUNT, VALID, FILL, FIRST_INDEX] {
+        assert!(!module.contains(op), "{op}");
+    }
+    for source in [
+        r#"pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for _ in 0..1 {
+        let view = text[lo..hi];
+        n = view.len();
+    }
+    n
+}"#,
+        r#"pub fn size(in s: Str) -> u64 { s.len() }
+pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for _ in 0..1 {
+        n = size(in text[lo..hi]);
+    }
+    n
+}"#,
+        r#"pub fn append(inout text: String) -> u64 { let old = text.as_bytes(); text.push_str(in "more"); old.len() }"#,
+        r#"pub fn change(inout t: String, in x: Str) { t.push_str(in x); }
+pub fn test(inout t: String) { change(inout t, in t); }"#,
+        r#"pub fn change(inout xs: ChunkSeq[u32]) -> u64 { let parts = xs.as_slice(); xs.resize(0, 0); parts.len() }"#,
+    ] {
+        let rejected = emit_callback_lean(source);
+        assert!(!rejected.status.success(), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn cfg_pop_reads_before_updating_the_original_field() {
+    const SOURCE: &str = r#"pub struct Stack { words: ChunkSeq[u32], tag: u32 }
+pub fn one(inout stack: Stack) -> Option[u32] {
+    let mut answer: Option[u32] = None;
+    for _ in 0..1 {
+        answer = stack.words.pop();
+    }
+    answer
+}
+
+pub fn discard(inout stack: Stack) {
+    for _ in 0..1 {
+        let _ = stack.words.pop();
+    }
+}
+
+pub fn main() -> u64 {
+    let mut stack = Stack { words: ChunkSeq::new[u32](), tag: 7 };
+    if one(inout stack).unwrap_or(11) != 11 || stack.words.len() != 0 { return 1; }
+    stack.words.push(23);
+    stack.words.push(29);
+    if one(inout stack).unwrap_or(0) != 29 || stack.words.len() != 1 { return 2; }
+    if one(inout stack).unwrap_or(0) != 23 || stack.words.len() != 0 { return 3; }
+    if one(inout stack).unwrap_or(31) != 31 || stack.tag != 7 { return 4; }
+    stack.words.push(41);
+    discard(inout stack);
+    discard(inout stack);
+    if stack.words.len() != 0 || stack.tag != 7 { return 5; }
+    42
+}
+"#;
+    const SHADOW: &str = r#"pub copy struct Reader { value: u32 }
+impl Reader { pub fn pop(in self) -> Option[u32] { Some(self.value) } }
+pub fn read(in r: Reader) -> Option[u32] {
+    let mut answer: Option[u32] = None;
+    for _ in 0..1 { answer = r.pop(); }
+    answer
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+
+def testFuel : Nat := 32
+example (xs : Array UInt32) (tag : UInt32) :
+    «one$fuel» testFuel ⟨xs,tag⟩ = some (xs.back?,⟨xs.pop,tag⟩) := by rfl
+example : «one$fuel» testFuel ⟨#[],7⟩ = some (none,⟨#[],7⟩) := by rfl
+example : «one$fuel» testFuel ⟨#[23,29],7⟩ = some (some 29,⟨#[23],7⟩) := by rfl
+example (xs : Array UInt32) (tag : UInt32) :
+    «discard$fuel» testFuel ⟨xs,tag⟩ = some ((),⟨xs.pop,tag⟩) := by rfl
+example : «main$fuel» testFuel = some 42 := by decide
+
+end Vesper
+"#;
+    const METHOD: &str = "def «Reader::pop»";
+    const ARRAY_POP: &str = "«Array».«pop»";
+    const EXPECTED: &str = "42";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let runtime = run_fixture_cli(&fixture, &[&["run"][..], flags].concat());
+        assert!(
+            runtime.status.success(),
+            "{}",
+            String::from_utf8_lossy(&runtime.stderr)
+        );
+        assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+        let emitted = run_fixture_cli(
+            &fixture,
+            &[&["emit", "--emit", LEAN_OUTPUT][..], flags].concat(),
+        );
+        assert!(
+            emitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&emitted.stderr)
+        );
+        let module = String::from_utf8(emitted.stdout).unwrap();
+        for operation in ["back?", "pop"] {
+            assert!(module.contains(&format!("«Array».«{operation}»")));
+        }
+        if let Some(lean) = lean() {
+            let path = fixture.root.join("Pop.lean");
+            fs::write(&path, module + CHECKS).unwrap();
+            let checked = run(Command::new(lean).arg(path));
+            assert!(
+                checked.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&checked.stdout),
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
+
+    let shadow = emit_callback_lean(SHADOW);
+    assert!(
+        shadow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shadow.stderr)
+    );
+    let module = String::from_utf8(shadow.stdout).unwrap();
+    assert!(module.contains(METHOD) && !module.contains(ARRAY_POP));
+    for source in [
+        "pub fn read(in xs: Slice[u32]) -> Option[u32] { xs.pop() }",
+        "pub fn temporary() -> Option[u32] { ChunkSeq::new[u32]().pop() }",
+        "pub fn borrowed(in xs: ChunkSeq[u32]) -> Option[u32] { xs.pop() }",
+        "pub fn wrong(inout xs: ChunkSeq[u32]) -> Option[u32] { xs.pop(1) }",
+    ] {
+        let refused = emit_callback_lean(source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn lean_rotations_use_the_full_bit_pattern_and_modular_count() {
+    const SOURCE: &str = r#"pub fn left(x: u32, n: u32) -> u32 { rotate_left(x,n) }
+pub fn right(x: u64, n: u32) -> u64 { rotate_right(x,n) }
+pub fn byte(x: u8, n: u64) -> u8 { rotate_right(x,n) }
+pub fn signed(x: i16, n: u32) -> i16 { rotate_left(x,n) }
+pub fn wide(x: i64, n: i8) -> i64 { rotate_right(x,n) }
+pub fn narrow(x: i8, n: u16) -> i8 { rotate_left(x,n) }
+pub fn wleft(x: u32, n: u32) -> u32 { wrapping_shl_u32(x,n) }
+pub fn wright(x: u32, n: u32) -> u32 { wrapping_shr_u32(x,n) }
+pub fn main() -> u64 {
+    if left(2147483648, 1) != 1 || left(7, 32) != 7 { return 1; }
+    if right(1,65) != 9223372036854775808 { return 2; }
+    if byte(1,18446744073709551615) != 2 { return 3; }
+    if signed(-32768, 1) != 1 || wide(1,-1) != 2 { return 4; }
+    if narrow(-2, 9) != -3 { return 5; }
+    if wleft(2147483648, 1) != 0 || wright(1,1) != 0 { return 6; }
+    42
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+example (x n : UInt32) : left x n =
+    UInt32.ofBitVec (x.toBitVec.rotateLeft n.toNat) := by rfl
+example (x : UInt64) (n : UInt32) : right x n =
+    UInt64.ofBitVec (x.toBitVec.rotateRight n.toNat) := by rfl
+example : byte 1 18446744073709551615 = 2 := by decide
+example : signed (-32768) 1 = 1 := by decide
+example : wide 1 (-1) = 2 := by decide
+example : narrow (-2) 9 = -3 := by decide
+example : wleft 2147483648 1 = 0 := by decide
+example : wright 1 1 = 0 := by decide
+example : main = 42 := by decide
+end Vesper
+"#;
+    const EXPECTED: &str = "42";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let runtime = run_fixture_cli(&fixture, &[&["run"][..], flags].concat());
+        assert!(
+            runtime.status.success(),
+            "{}",
+            String::from_utf8_lossy(&runtime.stderr)
+        );
+        assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+        let emitted = run_fixture_cli(
+            &fixture,
+            &[&["emit", "--emit", LEAN_OUTPUT][..], flags].concat(),
+        );
+        assert!(
+            emitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&emitted.stderr)
+        );
+        let module = String::from_utf8(emitted.stdout).unwrap();
+        for operation in ["rotateLeft", "rotateRight"] {
+            assert!(module.contains(&format!("«BitVec».«{operation}»")));
+        }
+        if let Some(lean) = lean() {
+            let path = fixture.root.join("Rotations.lean");
+            fs::write(&path, module + CHECKS).unwrap();
+            let checked = run(Command::new(lean).arg(path));
+            assert!(
+                checked.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&checked.stdout),
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
+    for source in [
+        "pub fn f(x: u32) -> u32 { rotate_left(x, false) }",
+        "pub fn f(x: u128, n: u32) -> u128 { rotate_right(x, n) }",
+        "pub fn f(x: u8, n: i128) -> u8 { rotate_left(x, n) }",
+    ] {
+        let refused = emit_callback_lean(source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn lean_matches_intern_growth_reuse_and_operator_ids() {
+    use std::fmt::Write;
+    const INTERN: &str = "packages/vesper-std/intern/src/lib.ves";
+    const TAIL: &str = "packages/vesper-optimize/src/tail_arena.ves";
+    const ENTRY: &str = "pub fn arena_operator_ids(";
+    // The ninth distinct symbol triggers rehashing. Repeat symbols on
+    // either side of the resize, including non-ASCII and empty strings.
+    const NAMES: &[&str] = &[
+        "",
+        "tag",
+        "γ",
+        "é",
+        "prefixABC",
+        "prefixABD",
+        "prefixABCDEF012345",
+        "γ",
+        "prefixABCE",
+        "a",
+        "<=",
+        "+%",
+        "prefixABC",
+        "+%",
+        "<=",
+        "",
+    ];
+    // The checksum folds first-occurrence IDs, then packs the pair below it.
+    const EXPECTED: &str = "12770997732759272746";
+    const FUEL: u32 = 500;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let root = support::repo_root();
+    let intern = fs::read_to_string(root.join(INTERN)).unwrap();
+    let tail = fs::read_to_string(root.join(TAIL)).unwrap();
+    let section = |start: &str, end: &str| {
+        let body = &intern[intern.find(start).unwrap()..];
+        &body[..body.find(end).unwrap()]
+    };
+    let mut source = [
+        section("pub copy struct Symbol", "impl Eq for Symbol"),
+        section("pub struct Interner", "// The hash"),
+        section("pub fn hash_str(", "// Each scalar sequence"),
+        "impl Interner {",
+        section("    fn range(", "    // The symbol for `s`"),
+        section("    pub fn lookup_view(", "    // The byte length"),
+        "}",
+        &tail[tail.find(ENTRY).unwrap()..],
+        "fn main() -> u64 {",
+        "    let mut t = interner_new();",
+        "    let mut value: u64 = 1;",
+    ]
+    .join("\n");
+    for (i, name) in NAMES.iter().enumerate() {
+        write!(source, "\n    let sym{i} = t.intern(in {name:?});").unwrap();
+        write!(
+            source,
+            "\n    value = wrapping_add(wrapping_mul(value, 31), widen_u64(sym{i}.id));"
+        )
+        .unwrap();
+    }
+    source.push_str(
+        r#"
+    match arena_operator_ids(in t) {
+        Some(pair) => {
+            let (cmp, add) = pair;
+            wrapping_add(wrapping_mul(value, 1024),
+                wrapping_add(wrapping_mul(widen_u64(cmp), 32), widen_u64(add)))
+        },
+        None => 0,
+    }
+}
+"#,
+    );
+    let fixture = Fixture::new(source.as_bytes());
+    let runtime = run_fixture_cli(&fixture, &["run"]);
+    assert!(
+        runtime.status.success(),
+        "{}",
+        String::from_utf8_lossy(&runtime.stderr)
+    );
+    assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+    let emitted = emit_callback_lean(&source);
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    if let Some(lean) = lean() {
+        let path = fixture.root.join("Interner.lean");
+        let mut code = String::from_utf8(emitted.stdout).unwrap();
+        writeln!(
+            code,
+            "\n#eval Vesper.main\n#eval (Vesper.«main$fuel» {FUEL} : Option UInt64)"
+        )
+        .unwrap();
+        fs::write(&path, code).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(checked.stdout).unwrap().trim(),
+            format!("{EXPECTED}\nsome {EXPECTED}")
+        );
+    }
+}
+
+#[test]
+fn lean_monad_binder_does_not_capture_parameters_or_fields() {
+    const SOURCE: &str = r#"copy struct Meter { m: u64 }
+
+impl Meter {
+    fn m(in self) -> u64 { self.m }
+}
+
+fn advance(inout m: Meter, steps: u64) {
+    for _ in 0..steps {
+        m.m = m.m +% 1;
+    }
+}
+
+fn total(m: u64, steps: u64) -> u64 {
+    let mut meter = Meter { m: m };
+    advance(inout meter, steps);
+    meter.m()
+}
+
+fn main() -> u64 { total(40, 2) }
+"#;
+    const REPORT: &str = "lean-report";
+    const PROOF: &str = "-- proof\n";
+    const OMITTED: &str = "-- omitted\n";
+    const EXPECTED: &str = "42";
+    const FUEL: u64 = 64;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    let runtime = run_fixture_cli(&fixture, &["run"]);
+    assert!(
+        runtime.status.success(),
+        "{}",
+        String::from_utf8_lossy(&runtime.stderr)
+    );
+    assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+    let emitted = emit_lean_format(SOURCE, REPORT);
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let report = String::from_utf8(emitted.stdout).unwrap();
+    let (code, rest) = report.split_once(PROOF).unwrap();
+    let (proof, _) = rest.split_once(OMITTED).unwrap();
+    assert!(code.contains("def «total» («m» : _root_.«UInt64»)"));
+    for module in [code, proof] {
+        assert!(module.contains("def «Meter::m»"));
+        assert!(module.contains(".«m»"));
+        assert!(module.contains("«steps» : _root_.«UInt64»"));
+        assert!(module.contains("«$local_m» : «Meter»"));
+        if let Some(lean) = lean() {
+            let path = fixture.root.join("MonadName.lean");
+            let checked = format!(
+                r#"{module}
+example : (Vesper.«total$fuel» {FUEL} 40 2 : Option UInt64) = some {EXPECTED} := by rfl
+example : (Vesper.«total$fuel» {FUEL} 40 0 : Option UInt64) = some 40 := by rfl
+example : (Vesper.«total$fuel» 0 40 2 : Option UInt64) = none := by rfl
+"#
+            );
+            fs::write(&path, checked).unwrap();
+            let result = run(Command::new(lean).arg(path));
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations() {
+    const REPORT: &str = "lean-report";
+    const LOOP: &str = r#"const LIMIT: u64 = 258;
+pub fn count(n: u64) -> u64 {
+    let mut answer = 0u64;
+    for _ in 0..n {
+        answer = answer +% 1;
+    }
+    answer
+}
+pub fn from_constant() -> u64 { count(LIMIT) }"#;
+    const PROOF: &str = r#"use @vesper-std/verify::{Int,ghost_calc};
+@proof fn chain(x:Int) {ghost calc {x*x == x*x+0; <= x*x+1 }}
+fn keep(x:bool)->bool ensures result==x {x}"#;
+    const PROOF_SECTION: &str = "-- proof\n";
+    const OMITTED_SECTION: &str = "-- omitted\n";
+    const TOTALITY_SECTION: &str = "-- totality\n";
+    const CONTRACTS_SECTION: &str = "-- contracts\n";
+    const LOOP_FUEL: &str = "def «count$fuel»";
+    const CALLER_FUEL: &str = "def «from_constant$fuel»";
+    const SKIPPED_CONSTANT: &str = "«const$LIMIT»";
+    const PARTIAL_DEFINITION: &str = "partial def";
+    const EXECUTABLE_LOOP: &str = "Vesper.count";
+    const LOOP_STATUS: &str = "count: fuel";
+    const MISSING_OBLIGATION: &str = "lean-report cannot include separate ghost proofs";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let emitted = emit_callback_lean(LOOP);
+    let reported = emit_lean_format(LOOP, REPORT);
+    assert!(emitted.status.success());
+    assert!(
+        reported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reported.stderr)
+    );
+    let report = String::from_utf8(reported.stdout).unwrap();
+    let (code, rest) = report.split_once(PROOF_SECTION).unwrap();
+    assert_eq!(code.as_bytes(), emitted.stdout);
+    assert!(code.contains(PARTIAL_DEFINITION) && code.contains(LOOP_FUEL));
+    let (proof, rest) = rest.split_once(OMITTED_SECTION).unwrap();
+    assert!(proof.contains(LOOP_FUEL) && !proof.contains(PARTIAL_DEFINITION));
+    for module in [code, proof] {
+        assert!(module.contains(CALLER_FUEL));
+        assert!(!module.contains(SKIPPED_CONSTANT));
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(LOOP.as_bytes());
+        let path = fixture.root.join("Counter.lean");
+        fs::write(&path, proof).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+    let (omitted, rest) = rest.split_once(TOTALITY_SECTION).unwrap();
+    assert!(omitted.lines().any(|name| name == EXECUTABLE_LOOP));
+    let (totality, contracts) = rest.split_once(CONTRACTS_SECTION).unwrap();
+    assert!(totality.lines().any(|row| row == LOOP_STATUS));
+    assert!(contracts.trim().is_empty());
+    let length = emit_lean_format("pub fn size(s: Str) -> u64 { s.len() }", REPORT);
+    assert!(length.status.success());
+    let report = String::from_utf8(length.stdout).unwrap();
+    let (code, rest) = report.split_once(PROOF_SECTION).unwrap();
+    let (proof, _) = rest.split_once(OMITTED_SECTION).unwrap();
+    for module in [code, proof] {
+        assert!(module.contains("_root_.«String».«utf8ByteSize»"));
+    }
+    for source in [
+        PROOF,
+        "pub fn bad() -> u64 { true }",
+        "pub fn bad(s: Str, lo: u64, hi: u64) -> u64 { s[lo..hi].len() }",
+    ] {
+        let output = emit_lean_format(source, REPORT);
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        if source == PROOF {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(MISSING_OBLIGATION));
+        }
+    }
+}
+
+#[test]
+fn lent_callback_forwarding_requires_a_resolved_borrow_and_no_escape() {
+    const SOURCE: &str = r#"
+fn read(in k: fn(u64) -> u64, x: u64) -> u64 { k(x) }
+fn run(in f: fn(u64) -> u64) -> u64 { f(40) }
+fn forward(in k: fn(u64) -> u64) -> u64 { run(in |x| read(in k, x)) }
+pub fn main() -> u64 { forward(in |x| x +% 2) }
+"#;
+    const FORWARD: &str = "read(in k, x)";
+    const FORWARD_DEF: &str = "def «forward»";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for source in [
+        SOURCE.to_owned(),
+        SOURCE.replace(FORWARD, "read(in k, k(x))"),
+    ] {
+        let output = emit_callback_lean(&source);
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(FORWARD_DEF),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for mutant in [
+        SOURCE
+            .replace("fn read(in k", "fn read(sink k")
+            .replace(FORWARD, "read(sink k, x)"),
+        SOURCE
+            .replace("fn read(in k", "fn read(inout k")
+            .replace(FORWARD, "read(inout k, x)"),
+        SOURCE.replace("fn read(in k: fn", "fn read(in k: copy fn"),
+        SOURCE.replace(
+            "run(in |x|",
+            "let read = |in f: fn(u64) -> u64, x: u64| f(x); run(in |x|",
+        ),
+        SOURCE.replace(
+            "run(in |x| read(in k, x))",
+            "let g = |x: u64| read(in k, x); g(40)",
+        ),
+        SOURCE.replace(FORWARD, "{ let g = k; g(x) }"),
+    ] {
+        assert_ne!(mutant, SOURCE);
+        let output = emit_callback_lean(&mutant);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && diagnostic.contains(CALLBACK_CAPTURE),
+            "{mutant}: {diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn measured_direct_probe_forwards_loans_and_decreases_the_budget() {
+    const SCAN: &str = r#"
+pub copy struct Row { start: u32, code: u8 }
+pub struct Data { rows: ChunkSeq[Row] }
+fn probe(in data: Data, in text: Slice[u8], lo: u32, hi: u32, i: u64, found: bool) -> Option[bool] {
+    match data.rows.try_get(i) {
+        None => None,
+        Some(row) => Some(found || (lo <= row.start && row.start < hi && i < text.len())),
+    }
+}
+pub fn scan(in data: Data, in text: Slice[u8], lo: u32, hi: u32,
+            i: u64, remaining: u64, found: bool) -> bool {
+    if remaining == 0 {
+        found
+    } else {
+        match probe(in data, in text, lo, hi, i, found) {
+            Option::Some(next) => scan(in data, in text, lo, hi, i +% 1, remaining -% 1, next),
+            Option::None => false,
+        }
+    }
+}
+"#;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let baseline = emit_callback_lean(SCAN);
+    let lean = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline.status.success() && lean.contains(SCAN_MEASURE) && !lean.contains(PARTIAL_SCAN),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    for (before, after) in [
+        ("remaining -% 1", "remaining"),
+        ("remaining -% 1", "remaining -% 2"),
+        ("remaining == 0", "i == 0"),
+        ("i +% 1", "i +% 2"),
+        ("lo, hi, i, found", "hi, lo, i, found"),
+        ("lo, hi, i +% 1", "hi, lo, i +% 1"),
+        ("-% 1, next", "-% 1, found"),
+        (
+            "None => None,",
+            "None => Some(scan(in data, in text, lo, hi, i, 1, found)),",
+        ),
+    ] {
+        let mutant = SCAN.replace(before, after);
+        assert_ne!(mutant, SCAN);
+        let output = emit_callback_lean(&mutant);
+        let lean = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && !lean.contains(SCAN_MEASURE) && lean.contains(PARTIAL_SCAN),
+            "{mutant}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn measured_table_scan_requires_flat_copy_rows_and_unchanged_loans() {
+    const SCAN: &str = r#"
+pub copy struct Row { start: u32, code: u8 }
+pub copy struct Window { index: u64, result: u8 }
+pub fn scan(in step: fn(in ChunkSeq[Row], Window) -> Option[Window],
+            in rows: ChunkSeq[Row], remaining: u64, window: Window) -> Window {
+    if remaining == 0 {
+        window
+    } else {
+        match step(in rows, window) {
+            Option::Some(next) => scan(in step, in rows, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+"#;
+    const ALTERNATIVE: &str = "in alt: ChunkSeq[Row], in rows:";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let baseline = emit_callback_lean(SCAN);
+    let lean = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline.status.success() && lean.contains(SCAN_MEASURE) && !lean.contains(PARTIAL_SCAN)
+    );
+    for mutant in [
+        SCAN.replace("code: u8", "code: copy fn(u64) -> u8"),
+        SCAN.replace("code: u8", "code: ChunkSeq[u8]"),
+        SCAN.replace("code: u8", "code: u8 @@ affine"),
+        SCAN.replace("ChunkSeq[Row]", "ChunkSeq[u64]"),
+        SCAN.replace("in rows", "inout rows")
+            .replace("fn(in ChunkSeq", "fn(inout ChunkSeq"),
+        SCAN.replace("in rows:", ALTERNATIVE)
+            .replace("in step, in rows,", "in step, in rows, in alt,"),
+        SCAN.replace("in rows:", ALTERNATIVE)
+            .replace("step(in rows", "step(in alt")
+            .replace("in step, in rows,", "in step, in alt, in rows,"),
+    ] {
+        assert_ne!(mutant, SCAN);
+        let output = emit_callback_lean(&mutant);
+        let lean = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && !lean.contains(SCAN_MEASURE) && lean.contains(PARTIAL_SCAN),
+            "{mutant}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let write = SCAN
+        .replace("fn(in ChunkSeq", "fn(inout ChunkSeq")
+        .replace("step(in rows", "step(inout rows");
+    let output = emit_callback_lean(&write);
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && diagnostic.contains(SHARED_LOAN),
+        "{write}: {diagnostic}"
+    );
+}
+
+#[test]
+fn measured_record_scan_checks_fields_modes_and_captures() {
+    const SCAN: &str = r#"
+pub copy struct Window { lower: u64, upper: u64, result: u8 }
+pub fn scan(in step: fn(Window) -> Option[Window], remaining: u64, window: Window) -> Window {
+    if remaining == 0 {
+        window
+    } else {
+        match step(window) {
+            Option::Some(next) => scan(in step, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+"#;
+    const ARRAY_ESCAPE: &str = r#"
+pub fn read(in rows: ChunkSeq[u8]) -> Window {
+    scan(in |w| Some(Window { lower: w.lower, upper: w.upper, result: rows }), 1,
+        Window { lower: 0, upper: 0, result: rows })
+}
+"#;
+    const MUTATE: &str = r#"
+pub fn mutate() -> Window {
+    let mut value = 0u8;
+    scan(in |w| { value = 1; Some(w) }, 1, Window { lower: 0, upper: 0, result: value })
+}
+"#;
+    const MUTATION: &str = "E0410";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let baseline = emit_callback_lean(SCAN);
+    let emitted = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline.status.success()
+            && emitted.contains(SCAN_MEASURE)
+            && !emitted.contains(PARTIAL_SCAN)
+    );
+
+    for mutant in [
+        SCAN.replace("result: u8", "result: copy fn(u64) -> u8"),
+        SCAN.replace(
+            "copy struct Window { lower: u64, upper: u64, result: u8 }",
+            "copy enum Window { Hit(u8), Miss }",
+        ),
+        SCAN.replace("remaining -% 1", "remaining -% 2"),
+        SCAN.replace("-% 1, next", "-% 1, window"),
+        SCAN.replace(
+            "in step: fn",
+            "in replacement: fn(Window) -> Option[Window], in step: fn",
+        )
+        .replace("scan(in step,", "scan(in step, in replacement,"),
+        SCAN.replace("Option[Window],", "Option[Window] eff [Fail[u64]],")
+            .replace("-> Window {", "-> Window eff [Fail[u64]] {"),
+    ] {
+        assert_ne!(mutant, SCAN);
+        let output = emit_callback_lean(&mutant);
+        let lean = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && !lean.contains(SCAN_MEASURE) && lean.contains(PARTIAL_SCAN),
+            "{mutant}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (mutant, reason) in [
+        (
+            SCAN.replace("result: u8", "result: ChunkSeq[u8]") + ARRAY_ESCAPE,
+            CALLBACK_CAPTURE,
+        ),
+        (SCAN.to_owned() + MUTATE, MUTATION),
+        (
+            SCAN.replace("fn(Window)", "fn(inout Window)")
+                .replace("step(window)", "step(inout window)"),
+            SHARED_LOAN,
+        ),
+    ] {
+        let output = emit_callback_lean(&mutant);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && diagnostic.contains(reason),
+            "{mutant}: {diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn measured_callback_scan_requires_a_guard_and_a_stable_callback() {
+    const SCAN: &str = r#"
+fn scan(in step: fn(u64, u64) -> Option[u64], i: u64, remaining: u64, state: u64) -> u64 {
+    if remaining == 0 {
+        state
+    } else {
+        match step(i, state) {
+            Option::Some(next) => scan(in step, i +% 1, remaining -% 1, next),
+            Option::None => 0,
+        }
+    }
+}
+"#;
+    const STEP: &str = "remaining -% 1";
+    const COMPANION: &str = "«scan$fuel»";
+
+    fn emit(source: &str) -> String {
+        let output = emit_callback_lean(source);
+        assert!(
+            output.status.success(),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for source in [
+        SCAN.to_owned(),
+        SCAN.replace(STEP, "wrapping_sub(remaining, 1)"),
+    ] {
+        let lean = emit(&source);
+        assert!(lean.contains(SCAN_MEASURE), "{source}");
+        assert!(
+            !lean.contains(PARTIAL_SCAN) && !lean.contains(COMPANION),
+            "{source}"
+        );
+    }
+    for mutant in [
+        SCAN.replace(STEP, "remaining"),
+        SCAN.replace(STEP, "remaining -% 2"),
+        SCAN.replace(STEP, "remaining +% 1"),
+        SCAN.replace("next", "remaining"),
+        SCAN.replace(
+            "Option::None => 0",
+            "Option::None => scan(in step, i, remaining, state)",
+        ),
+        SCAN.replace("in step:", "in alt: fn(u64, u64) -> Option[u64], in step:")
+            .replace("scan(in step,", "scan(in step, in alt,"),
+        SCAN.replace("in step", "inout step"),
+        format!("fn step(i: u64, n: u64) -> Option[u64] {{ Option::None }}\n{SCAN}"),
+    ] {
+        assert_ne!(mutant, SCAN);
+        let lean = emit(&mutant);
+        assert!(!lean.contains(SCAN_MEASURE), "{mutant}");
+        assert!(
+            lean.contains(PARTIAL_SCAN) && lean.contains(COMPANION),
+            "{mutant}"
+        );
+    }
+}
+
 #[test]
 fn recursive_callbacks_keep_distinct_fail_labels_in_proofs() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -1472,6 +2784,35 @@ fn effectful_recursive_callback_contract_admission_uses_total_proof_projection()
     let cached: Value = serde_json::from_slice(&cached.stdout).unwrap();
     assert_eq!(cached["olean_certificate"]["cache_hit"], true);
     assert_eq!(cached["lean_model_blake3"], report["lean_model_blake3"]);
+    assert_eq!(cached["audit"]["kernel_replayed"], true);
+    let object_id = cached["olean_certificate"]["object_id"].as_str().unwrap();
+    let digest = object_id.strip_prefix("b3v1:artifact:blob:").unwrap();
+    const SHARD_HEX_DIGITS: usize = 2;
+    let artifact = store
+        .join("objects/v1/artifact/blob")
+        .join(&digest[..SHARD_HEX_DIGITS])
+        .join(digest);
+    let original = fs::read(&artifact).unwrap();
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    fs::write(&artifact, &changed).unwrap();
+    reject_json(f.verify(&args), Some("store"));
+    assert_eq!(fs::read(&artifact).unwrap(), changed);
+    fs::remove_file(&artifact).unwrap();
+    reject_json(f.verify(&args), Some("store"));
+    assert!(!artifact.exists(), "never repair a missing object on a hit");
+    fs::write(&artifact, original).unwrap();
+    let mut derivations = fs::read_dir(store.join("derivations/v1")).unwrap();
+    let shard = derivations.next().unwrap().unwrap().path();
+    assert!(derivations.next().is_none());
+    let mut records = fs::read_dir(shard).unwrap();
+    let record = records.next().unwrap().unwrap().path();
+    assert!(records.next().is_none());
+    let saved = fs::read(&record).unwrap();
+    fs::write(&record, []).unwrap();
+    reject_json(f.verify(&args), Some("store"));
+    assert_eq!(fs::metadata(&record).unwrap().len(), 0);
+    fs::write(&record, &saved).unwrap();
     // The first 42 is the base-case result; leave the postcondition unchanged.
     let wrong = Fixture::new(source.replacen("42", "41", 1).as_bytes());
     reject_json(wrong.verify(&args), Some("compile"));

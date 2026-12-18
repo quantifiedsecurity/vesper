@@ -29,6 +29,8 @@ const RESULT_TYPE_ARGS: u32 = 2;
 
 // Argument width: pass, value, place root (symbol + 1, or 0), place path.
 pub const ARG_WORDS: u64 = 4;
+pub const ARG_ROOT: u64 = 2;
+pub const ARG_PATH: u64 = 3;
 
 pub copy struct PRow {
     name: u32,
@@ -404,7 +406,17 @@ pub copy enum ArrayOp {
     ArrayCapacity,
     ArrayLength,
     ArrayPush,
+    ArrayPop,
     ArrayTryGet,
+    ArrayReadU64Le,
+    ArrayStringBytes,
+    ArrayStringLen,
+    ArrayStringPush,
+    ArrayReserve,
+    ArraySwap,
+    ArrayStringTryByte,
+    ArrayStringPushChar,
+    ArrayResize,
     ArrayTrySet,
     ArrayClear,
     ArrayTruncate,
@@ -412,8 +424,22 @@ pub copy enum ArrayOp {
     ArrayAsSlice,
     ArraySubSlice,
     ArrayCopyFrom,
+    ArrayFindNotIn,
     ArrayUnsupported
 }
+
+const TRY_READ_U64_LE: Str = "Wide(Wide { bytes: 8, big: false, write: false, total: true })";
+pub const FIND_NOT_IN: Str = "FindNotIn";
+pub const POP: Str = "Pop";
+pub const RESIZE: Str = "Resize";
+pub const RESERVE: Str = "Reserve";
+const SWAP: Str = "Swap";
+pub const STRING_RESERVE: Str = "Str(Reserve)";
+pub const STRING_TRY_BYTE: Str = "Str(TryByteAt)";
+pub const STRING_PUSH_CHAR: Str = "Str(PushChar)";
+pub const STRING_PUSH: Str = "Str(PushStr)";
+pub const STRING_LEN: Str = "Str(Len)";
+pub const STRING_AS_BYTES: Str = "Str(AsBytes)";
 
 pub fn array_op(in program: Program, in names: Names, inst: InstRow) -> ArrayOp {
     let label = program.pool_row(program.op(inst.a)).label;
@@ -427,8 +453,30 @@ pub fn array_op(in program: Program, in names: Names, inst: InstRow) -> ArrayOp 
         ArrayOp::ArrayLength
     } else if names.spells(label, in "Push".as_bytes()) {
         ArrayOp::ArrayPush
+    } else if names.spells(label, in POP.as_bytes()) {
+        ArrayOp::ArrayPop
     } else if names.spells(label, in "TryGet".as_bytes()) {
         ArrayOp::ArrayTryGet
+    } else if names.spells(label, in TRY_READ_U64_LE.as_bytes()) {
+        ArrayOp::ArrayReadU64Le
+    } else if names.spells(label, in RESIZE.as_bytes()) {
+        ArrayOp::ArrayResize
+    } else if names.spells(label, in STRING_LEN.as_bytes()) {
+        ArrayOp::ArrayStringLen
+    } else if names.spells(label, in STRING_RESERVE.as_bytes())
+        || names.spells(label, in RESERVE.as_bytes())
+    {
+        ArrayOp::ArrayReserve
+    } else if names.spells(label, in SWAP.as_bytes()) {
+        ArrayOp::ArraySwap
+    } else if names.spells(label, in STRING_TRY_BYTE.as_bytes()) {
+        ArrayOp::ArrayStringTryByte
+    } else if names.spells(label, in STRING_PUSH_CHAR.as_bytes()) {
+        ArrayOp::ArrayStringPushChar
+    } else if names.spells(label, in STRING_PUSH.as_bytes()) {
+        ArrayOp::ArrayStringPush
+    } else if names.spells(label, in STRING_AS_BYTES.as_bytes()) {
+        ArrayOp::ArrayStringBytes
     } else if names.spells(label, in "TrySet".as_bytes()) {
         ArrayOp::ArrayTrySet
     } else if names.spells(label, in "Clear".as_bytes()) {
@@ -441,6 +489,8 @@ pub fn array_op(in program: Program, in names: Names, inst: InstRow) -> ArrayOp 
         ArrayOp::ArrayAsSlice
     } else if names.spells(label, in "SubSlice".as_bytes()) {
         ArrayOp::ArraySubSlice
+    } else if names.spells(label, in FIND_NOT_IN.as_bytes()) {
+        ArrayOp::ArrayFindNotIn
     } else if names.spells(label, in "CopyFrom { total: true }".as_bytes()) {
         ArrayOp::ArrayCopyFrom
     } else {
@@ -578,7 +628,7 @@ pub fn row_operation(
             return NONE32;
         }
         split = split -% 1;
-        if split < (end -% separator.len())
+        if split < end -% separator.len()
             && names.text.try_get(split).unwrap_or(0) == separator.try_get(0).unwrap_or(0)
             && names.text.try_get(inc(split)).unwrap_or(0) == separator.try_get(1).unwrap_or(0)
         {
@@ -608,8 +658,8 @@ pub fn call_capability(in program: Program, args: u64) -> u32 {
 }
 
 fn owned_child_argument(in program: Program, in func: Fun, at: u64) -> bool {
-    let root = program.op(add(at, 2));
-    let path = program.path(program.op(add(at, 3)));
+    let root = program.op(add(at, ARG_ROOT));
+    let path = program.path(program.op(add(at, ARG_PATH)));
     program.op(at) == TyPass::Inout
         && root != 0
         && root != inc(w(func.param(0).name))
@@ -916,6 +966,14 @@ pub fn takes(
             if inst.fallible != 0 || source_failure {
                 return false;
             }
+            // A substring is a UTF-8 view. Array.extract only represents
+            // element slices and cannot check character boundaries.
+            if inst.op == Op::Seq
+                && array_op(in program, in names, inst) == ArrayOp::ArraySubSlice
+                && types.node(inst.ty).name == world.k.str_
+            {
+                return false;
+            }
             if inst.op == Op::Handle
                 || inst.op == Op::Index
                 || (inst.op == Op::Closure && monadic)
@@ -1099,7 +1157,7 @@ fn inout_roots(
     let arg_count = program.op(at);
     for k in 0..arg_count {
         let arg = arg_at(at, k);
-        let root = program.op(add(arg, 2));
+        let root = program.op(add(arg, ARG_ROOT));
         if program.op(arg) == TyPass::Inout && root != 0 {
             let slot = func.slot_bit(n32(root -% 1));
             set_add(inout uses, slot);
@@ -1192,7 +1250,7 @@ pub fn uses_defs(
             let count = program.op(args_at);
             for k in 0..count {
                 if k < sig.param_count && widen_u64(fns.param(sig, k).pass) == TyPass::Inout {
-                    let root = program.op(add(arg_at(args_at, k), 2));
+                    let root = program.op(add(arg_at(args_at, k), ARG_ROOT));
                     if root != 0 {
                         let arg_slot = func.slot_bit(n32(root -% 1));
                         set_add(inout uses, arg_slot);

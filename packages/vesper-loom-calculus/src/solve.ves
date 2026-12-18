@@ -8,12 +8,13 @@
 // features) have nf flags per package, rrow (required capabilities) nc. nfirst holds four
 // words per node: its edges ea[at .. at + n] (dependency indices) and its
 // native edges eb[at .. at + 3n] (name, text, requirement).
-use self::{GNode, L, SEdge, Snap};
+use self::{Dep, GNode, L, Man, Root, SEdge, Snap};
+use self::decode::{new_l};
 use self::anvil_test_table::{missing_capability};
 use self::util::{
-    Ascii, Code, Order, SortKind, add, dep, diag, diag_ord, feat, find_feat, gb, id_at, inc, is_lit,
-    man, mul, none, put, put_id, put_ver, put_join, req, root, sbool, sedge, slen, soff, sort, ssel,
-    sw, sys
+    Ascii, CmpOp, Code, Order, SortKind, add, cmp, ver, dep, diag, diag_ord, feat, find_feat, gb,
+    id_at, inc, ident_ord, is_lit, pre_ord, man, mul, none, put, put_id, put_ver, put_join, req,
+    root, sbool, sedge, slen, soff, sort, ssel, sw, sys
 };
 use self::check::{check_manifest, emit_at, emit_id, emit_lit, mark, since, system_name_valid};
 use self::semver::{matches};
@@ -170,6 +171,79 @@ fn dense(inout l.{clist, cmap, flist, fmap, mk, k}: L, caps: bool) -> u64 {
     n
 }
 
+// Roots and manifest defaults both add features to the package's row.
+fn request_features(inout l: L, base: u64, at: u64, n: u64) {
+    for j in 0..n {
+        let f = fx(in l, id_at(in l, add(at, j)));
+        setb(inout l.frow, add(base, f), true);
+    }
+}
+
+fn request_root(inout l: L, p: u64, r: Root) {
+    let base = mul(p, l.nf);
+    request_features(inout l, base, r.feat_at, r.feat_n);
+    l.queue.push(p);
+}
+
+// Initialize the feature and capability matrices and discard earlier edges.
+fn initialize_rows(inout l: L, np: u64) {
+    fill_bool(inout l.frow, mul(np, l.nf));
+    fill_bool(inout l.nrow, mul(np, l.nf));
+    fill_bool(inout l.rrow, mul(np, l.nc));
+    fill_bool(inout l.reach, np);
+    fill_bool(inout l.hasn, np);
+    fill_bool(inout l.queued, np);
+    fill_word(inout l.nfirst, mul(np, NODE_SPAN_WORDS), 0);
+    l.ea.clear();
+    l.eb.clear();
+    l.queue.clear();
+}
+
+// Both passes share a mark array. Each dense scan clears it for the next use.
+fn initialize_universes(inout l: L, np: u64) {
+    mark_universe(inout l, true);
+    l.nc = dense(inout l, true);
+    mark_universe(inout l, false);
+    l.nf = dense(inout l, false);
+    initialize_rows(inout l, np);
+}
+
+// Validate the ordered candidates and keep the last index of each name.
+fn select_winners(inout l: L) {
+    for j in 0..l.work.len() {
+        let mi = sw(in l.work, j);
+        check_manifest(inout l, mi);
+        let name = man(in l, mi).name;
+        if sw(in l.pof, name) != none() {
+            emit_id(
+                inout l,
+                Code::DuplicatePackage,
+                name,
+                name,
+                "version uniqueness requires one selection per package name"
+            );
+        }
+        setw(inout l.pof, name, mi);
+    }
+}
+
+// Convert manifest winners by name into consecutive package indices.
+fn package_indices(inout l: L, k: u64) -> u64 {
+    l.pname.clear();
+    l.psel.clear();
+    let mut np: u64 = 0;
+    for id in 0..k {
+        let mi = sw(in l.pof, id);
+        if mi != none() {
+            l.pname.push(id);
+            l.psel.push(mi);
+            setw(inout l.pof, id, np);
+            np = inc(np);
+        }
+    }
+    np
+}
+
 pub fn solve(inout l: L) {
     let diag_at = l.diags.len();
     let k = l.k;
@@ -199,33 +273,8 @@ pub fn solve(inout l: L) {
         let x = sw(in l.idx, i);
         l.work.push(x);
     }
-    for j in 0..l.work.len() {
-        let mi = sw(in l.work, j);
-        check_manifest(inout l, mi);
-        let name = man(in l, mi).name;
-        if sw(in l.pof, name) != none() {
-            emit_id(
-                inout l,
-                Code::DuplicatePackage,
-                name,
-                name,
-                "version uniqueness requires one selection per package name"
-            );
-        }
-        setw(inout l.pof, name, mi);
-    }
-    l.pname.clear();
-    l.psel.clear();
-    let mut np: u64 = 0;
-    for id in 0..k {
-        let mi = sw(in l.pof, id);
-        if mi != none() {
-            l.pname.push(id);
-            l.psel.push(mi);
-            setw(inout l.pof, id, np);
-            np = inc(np);
-        }
-    }
+    select_winners(inout l);
+    let np = package_indices(inout l, k);
     l.np = np;
     // Native selections in (name, version) order.
     l.idx.clear();
@@ -259,20 +308,7 @@ pub fn solve(inout l: L) {
     fill_word(inout l.fmap, k, none());
     l.clist.clear();
     l.flist.clear();
-    mark_universe(inout l, true);
-    l.nc = dense(inout l, true);
-    mark_universe(inout l, false);
-    l.nf = dense(inout l, false);
-    fill_bool(inout l.frow, mul(np, l.nf));
-    fill_bool(inout l.nrow, mul(np, l.nf));
-    fill_bool(inout l.rrow, mul(np, l.nc));
-    fill_bool(inout l.reach, np);
-    fill_bool(inout l.hasn, np);
-    fill_bool(inout l.queued, np);
-    fill_word(inout l.nfirst, mul(np, NODE_SPAN_WORDS), 0);
-    l.ea.clear();
-    l.eb.clear();
-    l.queue.clear();
+    initialize_universes(inout l, np);
     // Roots.
     for i in 0..l.root_n {
         let r = root(in l, add(l.root_at, i));
@@ -291,12 +327,7 @@ pub fn solve(inout l: L) {
                 put_id(inout l, rt);
                 emit_at(inout l, Code::VersionMismatch, r.name, so, sl, mo);
             }
-            let base = mul(p, l.nf);
-            for j in 0..r.feat_n {
-                let f = fx(in l, id_at(in l, add(r.feat_at, j)));
-                setb(inout l.frow, add(base, f), true);
-            }
-            l.queue.push(p);
+            request_root(inout l, p, r);
         } else {
             emit_lit(
                 inout l,
@@ -317,33 +348,41 @@ pub fn solve(inout l: L) {
         head = inc(head);
         visit(inout l, p);
     }
+    complete_snapshot(inout l, diag_at);
+}
+
+// Evaluate the capability closure on the final feature selections.
+fn complete_snapshot(inout l: L, diag_at: u64) {
+    reverse_index(inout l);
     propagate(inout l);
     final_checks(inout l);
     finish_snapshot(inout l, diag_at);
 }
 
-// One worklist step for package p.
-fn visit(inout l: L, p: u64) {
-    let nf = l.nf;
-    let nc = l.nc;
-    let mi = sw(in l.psel, p);
-    let m = man(in l, mi);
-    let name = m.name;
-    let base = mul(p, nf);
-    let cbase = mul(p, nc);
-    let first = !sbool(in l.reach, p);
-    setb(inout l.reach, p, true);
-    for j in 0..m.fs_n {
-        let f = fx(in l, id_at(in l, add(m.fs_at, j)));
-        setb(inout l.frow, add(base, f), true);
-    }
+fn seed_features(inout l: L, base: u64) {
     l.work.clear();
-    for c in 0..nf {
+    for c in 0..l.nf {
         if sbool(in l.frow, add(base, c)) {
             let id = sw(in l.flist, c);
             l.work.push(id);
         }
     }
+}
+
+fn enqueue_nested(inout l: L, base: u64, at: u64, n: u64) {
+    for j in 0..n {
+        let sub = id_at(in l, add(at, j));
+        let sx = fx(in l, sub);
+        if !sbool(in l.frow, add(base, sx)) {
+            setb(inout l.frow, add(base, sx), true);
+            l.work.push(sub);
+        }
+    }
+}
+
+fn expand_features(inout l: L, base: u64, in m: Man) {
+    request_features(inout l, base, m.fs_at, m.fs_n);
+    seed_features(inout l, base);
     let mut wi: u64 = 0;
     loop {
         if wi >= l.work.len() {
@@ -354,63 +393,98 @@ fn visit(inout l: L, p: u64) {
         let fi = find_feat(in l, in m, f);
         if fi != none() {
             let ft = feat(in l, fi);
-            for j in 0..ft.sub_n {
-                let sub = id_at(in l, add(ft.sub_at, j));
-                let sx = fx(in l, sub);
-                if !sbool(in l.frow, add(base, sx)) {
-                    setb(inout l.frow, add(base, sx), true);
-                    l.work.push(sub);
-                }
-            }
+            enqueue_nested(inout l, base, ft.sub_at, ft.sub_n);
         } else {
-            emit_id(inout l, Code::UnknownFeature, name, f, "requested feature is not declared");
+            emit_id(inout l, Code::UnknownFeature, m.name, f, "requested feature is not declared");
         }
     }
+}
+
+fn save_features(inout l: L, base: u64) {
+    for c in 0..l.nf {
+        let v = sbool(in l.frow, add(base, c));
+        setb(inout l.nrow, add(base, c), v);
+    }
+}
+
+fn clear_requirements(inout l: L, cbase: u64) {
+    for c in 0..l.nc {
+        setb(inout l.rrow, add(cbase, c), false);
+    }
+}
+
+fn add_requirements(inout l: L, cbase: u64, at: u64, n: u64) {
+    for j in 0..n {
+        let c = cx(in l, id_at(in l, add(at, j)));
+        setb(inout l.rrow, add(cbase, c), true);
+    }
+}
+
+// Reuse the previous expansion only when the feature row is unchanged.
+fn refresh_rows(inout l: L, p: u64, base: u64, cbase: u64, first: bool, in m: Man) -> bool {
     if !first && sbool(in l.hasn, p) {
         let mut same = true;
-        for c in 0..nf {
+        for c in 0..l.nf {
             if sbool(in l.frow, add(base, c)) != sbool(in l.nrow, add(base, c)) {
                 same = false;
                 break;
             }
         }
         if same {
-            return;
+            return false;
         }
     }
-    for c in 0..nf {
-        let v = sbool(in l.frow, add(base, c));
-        setb(inout l.nrow, add(base, c), v);
+    save_features(inout l, base);
+    clear_requirements(inout l, cbase);
+    add_requirements(inout l, cbase, m.ceil_at, m.ceil_n);
+    true
+}
+
+fn prepare_visit(inout l: L, p: u64, base: u64, cbase: u64, in m: Man) -> bool {
+    let first = !sbool(in l.reach, p);
+    setb(inout l.reach, p, true);
+    expand_features(inout l, base, in m);
+    refresh_rows(inout l, p, base, cbase, first, in m)
+}
+
+fn append_systems(inout l: L, at: u64, n: u64) {
+    for j in 0..n {
+        let s = sys(in l, add(at, j));
+        if s.ok && system_name_valid(in l, s.name) {
+            let rt = req(in l, s.req).text;
+            l.se.push(SEdge { name: s.name, text: rt, req: s.req });
+        }
     }
-    for c in 0..nc {
-        setb(inout l.rrow, add(cbase, c), false);
-    }
-    for j in 0..m.ceil_n {
-        let c = cx(in l, id_at(in l, add(m.ceil_at, j)));
-        setb(inout l.rrow, add(cbase, c), true);
-    }
+}
+
+fn select_effects(inout l: L, base: u64, cbase: u64, in m: Man) {
     l.se.clear();
     for i in 0..m.feat_n {
         let ft = feat(in l, add(m.feat_at, i));
         if sbool(in l.nrow, add(base, fx(in l, ft.name))) {
-            for j in 0..ft.deps_n {
-                let d = id_at(in l, add(ft.deps_at, j));
-                setb(inout l.mk, d, true);
-            }
-            for j in 0..ft.eff_n {
-                let e = cx(in l, id_at(in l, add(ft.eff_at, j)));
-                setb(inout l.rrow, add(cbase, e), true);
-            }
-            for j in 0..ft.sys_n {
-                let s = sys(in l, add(ft.sys_at, j));
-                if s.ok && system_name_valid(in l, s.name) {
-                    let rt = req(in l, s.req).text;
-                    l.se.push(SEdge { name: s.name, text: rt, req: s.req });
-                }
-            }
+            mark_range(inout l, ft.deps_at, ft.deps_n);
+            add_requirements(inout l, cbase, ft.eff_at, ft.eff_n);
+            append_systems(inout l, ft.sys_at, ft.sys_n);
         }
     }
-    let e_at = l.ea.len();
+}
+
+fn forward_features(inout l: L, tp: u64, in d: Dep) {
+    let tbase = mul(tp, l.nf);
+    let mut grew = false;
+    for j in 0..d.feat_n {
+        let f = fx(in l, id_at(in l, add(d.feat_at, j)));
+        if !sbool(in l.frow, add(tbase, f)) {
+            setb(inout l.frow, add(tbase, f), true);
+            grew = true;
+        }
+    }
+    if !sbool(in l.reach, tp) || grew {
+        l.queue.push(tp);
+    }
+}
+
+fn select_dependencies(inout l: L, name: u64, in m: Man) {
     for i in 0..m.dep_n {
         let di = add(m.dep_at, i);
         let d = dep(in l, di);
@@ -423,18 +497,7 @@ fn visit(inout l: L, p: u64) {
                     let rt = req(in l, d.req).text;
                     emit_mismatch(inout l, name, d.name, "", tv, rt);
                 }
-                let tbase = mul(tp, nf);
-                let mut grew = false;
-                for j in 0..d.feat_n {
-                    let f = fx(in l, id_at(in l, add(d.feat_at, j)));
-                    if !sbool(in l.frow, add(tbase, f)) {
-                        setb(inout l.frow, add(tbase, f), true);
-                        grew = true;
-                    }
-                }
-                if !sbool(in l.reach, tp) || grew {
-                    l.queue.push(tp);
-                }
+                forward_features(inout l, tp, in d);
             } else {
                 emit_id(
                     inout l,
@@ -446,6 +509,23 @@ fn visit(inout l: L, p: u64) {
             }
         }
     }
+}
+
+// One worklist step for package p.
+fn visit(inout l: L, p: u64) {
+    let nf = l.nf;
+    let nc = l.nc;
+    let mi = sw(in l.psel, p);
+    let m = man(in l, mi);
+    let name = m.name;
+    let base = mul(p, nf);
+    let cbase = mul(p, nc);
+    if !prepare_visit(inout l, p, base, cbase, in m) {
+        return;
+    }
+    select_effects(inout l, base, cbase, in m);
+    let e_at = l.ea.len();
+    select_dependencies(inout l, name, in m);
     for i in 0..m.feat_n {
         let ft = feat(in l, add(m.feat_at, i));
         for j in 0..ft.deps_n {
@@ -519,11 +599,10 @@ fn edge_target(in l: L, e: u64) -> u64 {
     }
 }
 
-// Propagate required capabilities backwards over active edges.
-fn propagate(inout l: L) {
-    let nc = l.nc;
+// Both passes visit exactly the same active targets. First count the
+// incoming edges, then write each parent at the target's moving cursor.
+fn index_edges(inout l: L, write: bool) {
     let np = l.np;
-    fill_word(inout l.pcount, np, 0);
     for p in 0..np {
         if sbool(in l.hasn, p) {
             let nb = mul(p, NODE_SPAN_WORDS);
@@ -533,11 +612,20 @@ fn propagate(inout l: L) {
                 let tp = edge_target(in l, add(at, e));
                 if tp != none() {
                     let c = sw(in l.pcount, tp);
+                    if write {
+                        setw(inout l.plist, c, p);
+                    }
                     setw(inout l.pcount, tp, inc(c));
                 }
             }
         }
     }
+}
+
+fn reverse_index(inout l: L) {
+    let np = l.np;
+    fill_word(inout l.pcount, np, 0);
+    index_edges(inout l, false);
     l.pstart.clear();
     let mut total: u64 = 0;
     for p in 0..np {
@@ -550,21 +638,13 @@ fn propagate(inout l: L) {
         let s = sw(in l.pstart, p);
         setw(inout l.pcount, p, s);
     }
-    for p in 0..np {
-        if sbool(in l.hasn, p) {
-            let nb = mul(p, NODE_SPAN_WORDS);
-            let at = sw(in l.nfirst, nb);
-            let n = sw(in l.nfirst, inc(nb));
-            for e in 0..n {
-                let tp = edge_target(in l, add(at, e));
-                if tp != none() {
-                    let c = sw(in l.pcount, tp);
-                    setw(inout l.plist, c, p);
-                    setw(inout l.pcount, tp, inc(c));
-                }
-            }
-        }
-    }
+    index_edges(inout l, true);
+}
+
+// Propagate required capabilities backwards over active edges.
+fn propagate(inout l: L) {
+    let nc = l.nc;
+    let np = l.np;
     l.queue.clear();
     for p in 0..np {
         if sbool(in l.hasn, p) {
@@ -608,6 +688,27 @@ fn final_checks(inout l: L) {
     }
 }
 
+// Mark one declared set, collect missing IDs in capability-column order,
+// then clear every mark for the next node or edge.
+fn collect_excess(inout l: L, base: u64, start: u64, count: u64) {
+    let nc = l.nc;
+    for j in 0..count {
+        let c = id_at(in l, add(start, j));
+        setb(inout l.mk, c, true);
+    }
+    l.work.clear();
+    for c in 0..nc {
+        let id = sw(in l.clist, c);
+        if missing_capability(sbool(in l.rrow, add(base, c)), sbool(in l.mk, id)) {
+            l.work.push(id);
+        }
+    }
+    for j in 0..count {
+        let c = id_at(in l, add(start, j));
+        setb(inout l.mk, c, false);
+    }
+}
+
 fn check_node(inout l: L, p: u64) {
     let nc = l.nc;
     if !sbool(in l.hasn, p) {
@@ -617,21 +718,7 @@ fn check_node(inout l: L, p: u64) {
         let m = man(in l, sw(in l.psel, p));
         let name = m.name;
         let base = mul(p, nc);
-        for j in 0..m.ceil_n {
-            let c = id_at(in l, add(m.ceil_at, j));
-            setb(inout l.mk, c, true);
-        }
-        l.work.clear();
-        for c in 0..nc {
-            let id = sw(in l.clist, c);
-            if missing_capability(sbool(in l.rrow, add(base, c)), sbool(in l.mk, id)) {
-                l.work.push(id);
-            }
-        }
-        for j in 0..m.ceil_n {
-            let c = id_at(in l, add(m.ceil_at, j));
-            setb(inout l.mk, c, false);
-        }
+        collect_excess(inout l, base, m.ceil_at, m.ceil_n);
         let so = mark(in l);
         put(inout l, "package.capability_ceiling");
         emit_excess(
@@ -675,22 +762,8 @@ fn check_edge(inout l: L, name: u64, e: u64) {
     {
         {
             let d = dep(in l, sw(in l.ea, e));
-            for j in 0..d.eff_n {
-                let c = id_at(in l, add(d.eff_at, j));
-                setb(inout l.mk, c, true);
-            }
             let tb = mul(tp, nc);
-            l.work.clear();
-            for c in 0..nc {
-                let id = sw(in l.clist, c);
-                if missing_capability(sbool(in l.rrow, add(tb, c)), sbool(in l.mk, id)) {
-                    l.work.push(id);
-                }
-            }
-            for j in 0..d.eff_n {
-                let c = id_at(in l, add(d.eff_at, j));
-                setb(inout l.mk, c, false);
-            }
+            collect_excess(inout l, tb, d.eff_at, d.eff_n);
             let dso = soff(in l, d.name);
             let dsl = slen(in l, d.name);
             emit_excess(
@@ -899,4 +972,1511 @@ fn commit_rest(
         diag_n,
         graph: diag_n == 0
     });
+}
+
+test {
+    // Two active packages depend on each other. Package 1 starts with
+    // every capability. Keep a stale queue entry from feature solving.
+    fn cycle(columns: u64) -> L {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.np = 2;
+        l.nc = columns;
+        l.queue.push(none());
+        for p in 0..l.np {
+            l.hasn.push(true);
+            l.queued.push(false);
+            l.pof.push(p);
+            l.nfirst.push(p);
+            l.nfirst.push(1);
+            l.nfirst.push(0);
+            l.nfirst.push(0);
+            l.ea.push(p);
+            l.deps.push(Dep {
+                name: 1 -% p,
+                req: 0,
+                eff_at: 0,
+                eff_n: 0,
+                opt: false,
+                feat_at: 0,
+                feat_n: 0
+            });
+            for c in 0..columns {
+                l.rrow.push(p == 1);
+            }
+        }
+        l
+    }
+
+    fn test_cycle_without_columns() -> bool {
+        let mut l = cycle(0);
+        reverse_index(inout l);
+        propagate(inout l);
+        l.queue.len() == l.np && !sbool(in l.queued, 0) && !sbool(in l.queued, 1)
+    }
+
+    fn test_cycle_multiple_bits_one_requeue() -> bool {
+        let mut l = cycle(2);
+        reverse_index(inout l);
+        propagate(inout l);
+        for i in 0..mul(l.np, l.nc) {
+            if !sbool(in l.rrow, i) {
+                return false;
+            }
+        }
+        l.queue.len() == inc(l.np)
+            && sw(in l.queue, l.np) == 0
+            && !sbool(in l.queued, 0)
+            && !sbool(in l.queued, 1)
+    }
+
+    fn test_inactive_child_does_not_propagate() -> bool {
+        let mut l = cycle(1);
+        setb(inout l.hasn, 1, false);
+        reverse_index(inout l);
+        propagate(inout l);
+        l.queue.len() == 1 && !sbool(in l.rrow, 0) && sbool(in l.rrow, 1)
+    }
+
+    // Dense columns and interned IDs deliberately have different orders.
+    // The second call uses an empty budget after a repeated declaration.
+    fn test_mask_reuse() -> bool {
+        let mut l = cycle(3);
+        fill_bool(inout l.mk, l.nc);
+        l.clist.push(2);
+        l.clist.push(0);
+        l.clist.push(1);
+        l.ids.push(0);
+        l.ids.push(2);
+        l.ids.push(2);
+        let base = l.nc;
+        collect_excess(inout l, base, 1, 2);
+        if l.work.len() != 2 || sw(in l.work, 0) != 0 || sw(in l.work, 1) != 1 {
+            return false;
+        }
+        collect_excess(inout l, base, 0, 0);
+        if l.work.len() != l.nc || sw(in l.work, 0) != 2 {
+            return false;
+        }
+        l.ids.push(1);
+        collect_excess(inout l, base, 0, 4);
+        l.work.is_empty() && !sbool(in l.mk, 0) && !sbool(in l.mk, 1) && !sbool(in l.mk, 2)
+    }
+
+    fn test_mask_without_columns() -> bool {
+        let mut l = cycle(0);
+        l.work.push(0);
+        collect_excess(inout l, 0, 0, 0);
+        l.work.is_empty()
+    }
+
+    fn test_index_order_and_reuse() -> bool {
+        let mut l = cycle(1);
+        // Package 0 references package 1 and itself. Package 1 references
+        // package 0 twice and then an absent selection.
+        l.pof.push(none());
+        l.deps
+            .push(Dep { name: 2, req: 0, eff_at: 0, eff_n: 0, opt: false, feat_at: 0, feat_n: 0 });
+        l.ea.push(1);
+        l.ea.push(1);
+        l.ea.push(2);
+        setw(inout l.nfirst, 1, 2);
+        setw(inout l.nfirst, NODE_SPAN_WORDS, 2);
+        setw(inout l.nfirst, inc(NODE_SPAN_WORDS), 3);
+        reverse_index(inout l);
+        if l.pstart.len() != 3
+            || sw(in l.pstart, 0) != 0
+            || sw(in l.pstart, 1) != 3
+            || sw(in l.pstart, 2) != 4
+            || l.plist.len() != 4
+            || sw(in l.plist, 0) != 0
+            || sw(in l.plist, 1) != 1
+            || sw(in l.plist, 2) != 1
+            || sw(in l.plist, 3) != 0
+        {
+            return false;
+        }
+        setb(inout l.hasn, 1, false);
+        reverse_index(inout l);
+        l.plist.len() == 1
+            && sw(in l.plist, 0) == 0
+            && sw(in l.pstart, 1) == 1
+            && sw(in l.pstart, 2) == 1
+    }
+
+    // Package 0 exceeds its ceiling and forbids Ffi. Package 1 accepts
+    // Ffi and has two edges to package 0 with different budgets.
+    fn test_final_reports() -> bool {
+        let mut l = cycle(1);
+        fill_bool(inout l.mk, l.nc);
+        l.clist.push(0);
+        l.ids.push(0);
+        put(inout l, "Ffi");
+        l.roff.push(0);
+        l.rlen.push(3);
+        l.roff.push(0);
+        l.rlen.push(0);
+        let mut allowed = man(in l, none());
+        allowed.name = 1;
+        allowed.forbid = false;
+        allowed.ceil_n = 1;
+        let denied = man(in l, none());
+        l.mans.push(allowed);
+        l.mans.push(denied);
+        l.psel.push(1);
+        l.psel.push(0);
+        let mut parallel = dep(in l, 1);
+        parallel.eff_n = 1;
+        l.deps.push(parallel);
+        l.ea.push(2);
+        setw(inout l.nfirst, inc(NODE_SPAN_WORDS), 2);
+        emit_lit(inout l, Code::MissingRoot, none(), "root", "earlier diagnostic");
+        reverse_index(inout l);
+        propagate(inout l);
+        final_checks(inout l);
+        if l.diags.len() != 5
+            || diag(in l.diags, 0).code != Code::MissingRoot
+            || diag(in l.diags, 1).code != Code::CapabilityEscalation
+            || diag(in l.diags, 2).code != Code::UnsafeFfiForbidden
+            || diag(in l.diags, 3).code != Code::EdgeCapabilityEscalation
+            || diag(in l.diags, 3).pkg != 0
+            || diag(in l.diags, 4).code != Code::EdgeCapabilityEscalation
+            || diag(in l.diags, 4).pkg != 1
+        {
+            return false;
+        }
+        // Inactive package 0 and both incoming budgets must now be skipped.
+        setb(inout l.hasn, 0, false);
+        final_checks(inout l);
+        l.diags.len() == 5 && !sbool(in l.mk, 0) && l.work.is_empty()
+    }
+
+    // Keep an older ID before the snapshot, interleave a feature between
+    // two capability rows, then commit again with one package inactive.
+    fn test_snapshot_ranges() -> bool {
+        let mut l = cycle(2);
+        l.nf = 1;
+        l.flist.push(1);
+        l.nrow.push(true);
+        l.nrow.push(false);
+        l.clist.push(9);
+        l.clist.push(7);
+        l.pname.push(3);
+        l.pname.push(4);
+        l.psel.push(1);
+        l.psel.push(0);
+        l.reach.push(true);
+        l.reach.push(true);
+        l.gids.push(99);
+        reverse_index(inout l);
+        propagate(inout l);
+        commit(inout l, 0, 0);
+        let first = match l.gn.try_get(0) {
+            Option::Some(d) => d,
+            Option::None => return false,
+        };
+        let second = match l.gn.try_get(1) {
+            Option::Some(d) => d,
+            Option::None => return false,
+        };
+        let good = match l.snaps.try_get(0) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if !good.graph
+            || good.node_at != 0
+            || good.node_n != 2
+            || first.req_at != 1
+            || first.req_n != 2
+            || first.feat_at != 3
+            || first.feat_n != 1
+            || first.name != 3
+            || first.man != 1
+            || second.req_at != 4
+            || second.req_n != 2
+            || second.feat_n != 0
+            || sw(in l.gids, 0) != 99
+            || sw(in l.gids, 1) != 9
+            || sw(in l.gids, 2) != 7
+            || sw(in l.gids, 3) != 1
+            || sw(in l.gids, 4) != 9
+            || sw(in l.gids, 5) != 7
+        {
+            return false;
+        }
+        setb(inout l.hasn, 1, false);
+        emit_lit(inout l, Code::MissingRoot, none(), "root", "missing selection");
+        commit(inout l, 0, 1);
+        let bad = match l.snaps.try_get(1) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        !bad.graph && bad.node_at == 2 && bad.node_n == 1 && l.gn.len() == 3 && l.gids.len() == 9
+    }
+
+    fn test_sorted_snapshot() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        emit_lit(inout l, Code::UnsafeFfiForbidden, none(), "old", "outside snapshot");
+        let start = l.diags.len();
+        emit_lit(inout l, Code::EdgeCapabilityEscalation, 0, "lib", "budget");
+        emit_lit(inout l, Code::CapabilityEscalation, 0, "pkg", "z");
+        emit_lit(inout l, Code::UnsafeFfiForbidden, none(), "old", "outside snapshot");
+        emit_lit(inout l, Code::CapabilityEscalation, 0, "pkg", "a");
+        emit_lit(inout l, Code::EdgeCapabilityEscalation, 0, "lib", "budget");
+        finish_snapshot(inout l, start);
+        let first = match l.snaps.try_get(0) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if first.graph
+            || first.diag_at != start
+            || first.diag_n != 4
+            || l.diags.len() != 5
+            || diag(in l.diags, 0).code != Code::UnsafeFfiForbidden
+            || diag(in l.diags, 1).code != Code::CapabilityEscalation
+            || diag(in l.diags, 2).code != Code::CapabilityEscalation
+            || diag(in l.diags, 3).code != Code::EdgeCapabilityEscalation
+            || diag(in l.diags, 4).code != Code::UnsafeFfiForbidden
+            || diag_ord(in l, in l.diags, 1, 2) != Order::Less
+        {
+            return false;
+        }
+        let end = l.diags.len();
+        finish_snapshot(inout l, end);
+        let second = match l.snaps.try_get(1) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        second.graph && second.diag_at == end && second.diag_n == 0 && l.diags.len() == end
+    }
+
+    fn test_complete_snapshot() -> bool {
+        let mut l = cycle(1);
+        l.clist.push(0);
+        l.ids.push(0);
+        fill_bool(inout l.mk, l.np);
+        for p in 0..l.np {
+            let mut selected = man(in l, none());
+            selected.name = p;
+            selected.forbid = false;
+            l.mans.push(selected);
+            l.psel.push(p);
+            l.pname.push(p);
+            l.reach.push(true);
+        }
+        emit_lit(inout l, Code::MissingRoot, none(), "old", "earlier diagnostic");
+        complete_snapshot(inout l, 1);
+        let snap = match l.snaps.try_get(0) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if snap.graph
+            || snap.node_n != 2
+            || snap.diag_at != 1
+            || snap.diag_n != 4
+            || l.diags.len() != 5
+            || diag(in l.diags, 0).code != Code::MissingRoot
+        {
+            return false;
+        }
+        for p in 0..l.np {
+            let node = match l.gn.try_get(p) {
+                Option::Some(d) => d,
+                Option::None => return false,
+            };
+            let pkg = diag(in l.diags, inc(p));
+            let edge = diag(in l.diags, add(3, p));
+            if node.name != p
+                || node.req_n != 1
+                || node.req_at != p
+                || pkg.code != Code::CapabilityEscalation
+                || pkg.pkg != p
+                || edge.code != Code::EdgeCapabilityEscalation
+                || edge.pkg != p
+            {
+                return false;
+            }
+        }
+        l.gids.len() == 2 && sbool(in l.rrow, 0) && !sbool(in l.queued, 0)
+    }
+
+    fn add_spelling(inout l: L, in text: Str) {
+        l.roff.push(l.pool.len());
+        l.rlen.push(text.len());
+        put(inout l, in text);
+    }
+
+    fn test_foreign_head() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        put(inout l, "prefix");
+        add_spelling(inout l, "Ffi");
+        add_spelling(inout l, "UnsafeFfi");
+        add_spelling(inout l, "Ffi[IO[write]]");
+        add_spelling(inout l, "UnsafeFfi[");
+        add_spelling(inout l, "");
+        add_spelling(inout l, "[Ffi]");
+        add_spelling(inout l, "FfiExtra");
+        add_spelling(inout l, "ffi");
+        add_spelling(inout l, "λFfi[IO]");
+        for id in 0..l.roff.len() {
+            if foreign(in l, id) != (id < 4) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_foreign_warning() -> bool {
+        let mut l = cycle(2);
+        add_spelling(inout l, "Ffi[IO]");
+        add_spelling(inout l, "UnsafeFfi");
+        fill_bool(inout l.mk, l.np);
+        for p in 0..l.np {
+            let mut selected = man(in l, none());
+            selected.name = p;
+            selected.forbid = true;
+            l.mans.push(selected);
+            l.psel.push(p);
+            l.clist.push(p);
+            l.pname.push(p);
+            l.reach.push(true);
+        }
+        // Only package 1 requires the two foreign capabilities.
+        final_checks(inout l);
+        let mut seen = false;
+        for i in 0..l.diags.len() {
+            let d = diag(in l.diags, i);
+            if d.code == Code::UnsafeFfiForbidden {
+                if seen || d.pkg != 1 {
+                    return false;
+                }
+                seen = true;
+            }
+        }
+        if !seen {
+            return false;
+        }
+        let mut allowed = man(in l, 1);
+        allowed.forbid = false;
+        l.mans.try_set(1, allowed);
+        let start = l.diags.len();
+        final_checks(inout l);
+        for i in start..l.diags.len() {
+            if diag(in l.diags, i).code == Code::UnsafeFfiForbidden {
+                return false;
+            }
+        }
+        // Closure now gives package 0 the same requirements. Its policy
+        // still forbids them even after prior writes to the byte pool.
+        let offset = l.diags.len();
+        complete_snapshot(inout l, offset);
+        let snap = match l.snaps.try_get(0) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if snap.graph || snap.diag_at != offset || snap.diag_n != 5 {
+            return false;
+        }
+        let mut inherited = false;
+        for i in offset..l.diags.len() {
+            let d = diag(in l.diags, i);
+            if d.code == Code::UnsafeFfiForbidden {
+                if inherited || d.pkg != 0 {
+                    return false;
+                }
+                inherited = true;
+            }
+        }
+        inherited && foreign(in l, 0) && foreign(in l, 1)
+    }
+
+    fn test_initialize_rows() -> bool {
+        let mut l = cycle(1);
+        l.nf = 3;
+        l.frow.push(true);
+        l.nrow.push(true);
+        l.reach.push(true);
+        l.queued.push(true);
+        l.eb.push(1);
+        let count = l.np;
+        initialize_rows(inout l, count);
+        if l.frow.len() != 6
+            || l.nrow.len() != 6
+            || l.rrow.len() != 2
+            || l.hasn.len() != count
+            || l.reach.len() != count
+            || l.queued.len() != count
+            || l.nfirst.len() != mul(count, NODE_SPAN_WORDS)
+            || !l.ea.is_empty()
+            || !l.eb.is_empty()
+            || !l.queue.is_empty()
+        {
+            return false;
+        }
+        for j in 0..l.frow.len() {
+            if sbool(in l.frow, j) || sbool(in l.nrow, j) {
+                return false;
+            }
+        }
+        for p in 0..count {
+            if sbool(in l.rrow, p)
+                || sbool(in l.reach, p)
+                || sbool(in l.hasn, p)
+                || sbool(in l.queued, p)
+            {
+                return false;
+            }
+        }
+        for j in 0..l.nfirst.len() {
+            if sw(in l.nfirst, j) != 0 {
+                return false;
+            }
+        }
+        l.np = 0;
+        initialize_rows(inout l, 0);
+        l.frow.is_empty()
+            && l.nrow.is_empty()
+            && l.rrow.is_empty()
+            && l.reach.is_empty()
+            && l.hasn.is_empty()
+            && l.queued.is_empty()
+            && l.nfirst.is_empty()
+            && l.deps.len() == count
+    }
+
+    fn test_request_features() -> bool {
+        let mut l = cycle(0);
+        l.nf = 2;
+        let count = l.np;
+        initialize_rows(inout l, count);
+        l.fmap.push(1);
+        l.fmap.push(0);
+        l.ids.push(0);
+        l.ids.push(1);
+        l.ids.push(1);
+        let r = Root { name: 1, req: 0, feat_at: 1, feat_n: 2 };
+        request_root(inout l, 1, r);
+        if sbool(in l.frow, 0)
+            || sbool(in l.frow, 1)
+            || !sbool(in l.frow, 2)
+            || sbool(in l.frow, 3)
+        {
+            return false;
+        }
+        // A manifest default extends this same row. Empty requests
+        // still enqueue the root and must not clear either feature.
+        request_features(inout l, 2, 0, 1);
+        let empty = Root { name: 0, req: 0, feat_at: 3, feat_n: 0 };
+        request_root(inout l, 0, empty);
+        request_root(inout l, 1, r);
+        !sbool(in l.frow, 0)
+            && !sbool(in l.frow, 1)
+            && sbool(in l.frow, 2)
+            && sbool(in l.frow, 3)
+            && !sbool(in l.nrow, 2)
+            && l.queue.len() == 3
+            && sw(in l.queue, 0) == 1
+            && sw(in l.queue, 1) == 0
+            && sw(in l.queue, 2) == 1
+    }
+
+    fn test_dense_indices() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.k = 6;
+        let k = l.k;
+        fill_bool(inout l.mk, k);
+        fill_word(inout l.cmap, k, none());
+        fill_word(inout l.fmap, k, none());
+        setb(inout l.mk, 4, true);
+        setb(inout l.mk, 1, true);
+        setb(inout l.mk, 4, true);
+        if dense(inout l, true) != 2
+            || l.clist.len() != 2
+            || sw(in l.clist, 0) != 1
+            || sw(in l.clist, 1) != 4
+            || cx(in l, 1) != 0
+            || cx(in l, 4) != 1
+            || cx(in l, 5) != none()
+            || !l.flist.is_empty()
+            || fx(in l, 4) != none()
+        {
+            return false;
+        }
+        if dense(inout l, false) != 0 {
+            return false;
+        }
+        setb(inout l.mk, 5, true);
+        setb(inout l.mk, 0, true);
+        setb(inout l.mk, 4, true);
+        if dense(inout l, false) != 3
+            || l.flist.len() != 3
+            || sw(in l.flist, 0) != 0
+            || sw(in l.flist, 1) != 4
+            || sw(in l.flist, 2) != 5
+            || fx(in l, 1) != none()
+            || cx(in l, 4) != 1
+        {
+            return false;
+        }
+        for j in 0..l.flist.len() {
+            if fx(in l, sw(in l.flist, j)) != j {
+                return false;
+            }
+        }
+        for id in 0..k {
+            if sbool(in l.mk, id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_initialize_universes() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.k = 10;
+        l.np = 2;
+        let k = l.k;
+        let np = l.np;
+        fill_bool(inout l.mk, k);
+        fill_word(inout l.cmap, k, none());
+        fill_word(inout l.fmap, k, none());
+        l.ids.push(1);
+        l.ids.push(3);
+        l.ids.push(4);
+        l.ids.push(5);
+        l.ids.push(6);
+        l.ids.push(7);
+        l.ids.push(8);
+        l.ids.push(9);
+        let mut m = man(in l, 0);
+        m.ceil_at = 7;
+        m.ceil_n = 1;
+        l.mans.push(m);
+        m.ceil_at = 0;
+        m.fs_at = 1;
+        m.fs_n = 1;
+        m.dep_n = 1;
+        m.feat_n = 1;
+        l.mans.push(m);
+        l.mans.push(m);
+        l.sel_at = 1;
+        l.sel_n = 2;
+        l.deps.push(Dep { name: 2, req: 0, eff_at: 2, eff_n: 1, opt: true, feat_at: 3, feat_n: 1 });
+        let mut f = feat(in l, 0);
+        f.name = 2;
+        f.eff_at = 4;
+        f.eff_n = 1;
+        f.sub_at = 5;
+        f.sub_n = 1;
+        l.feats.push(f);
+        l.roots.push(Root { name: 0, req: 0, feat_at: 7, feat_n: 1 });
+        l.roots.push(Root { name: 1, req: 0, feat_at: 6, feat_n: 1 });
+        l.root_at = 1;
+        l.root_n = 1;
+        l.queue.push(0);
+        initialize_universes(inout l, np);
+        if l.nc != 3
+            || l.nf != 5
+            || cx(in l, 1) != 0
+            || cx(in l, 4) != 1
+            || cx(in l, 6) != 2
+            || cx(in l, 9) != none()
+            || fx(in l, 2) != 0
+            || fx(in l, 3) != 1
+            || fx(in l, 5) != 2
+            || fx(in l, 7) != 3
+            || fx(in l, 8) != 4
+            || fx(in l, 9) != none()
+            || l.frow.len() != 10
+            || l.rrow.len() != 6
+            || !l.queue.is_empty()
+        {
+            return false;
+        }
+        for id in 0..k {
+            if sbool(in l.mk, id) {
+                return false;
+            }
+        }
+        l.sel_n = 0;
+        l.root_n = 0;
+        l.clist.clear();
+        l.flist.clear();
+        initialize_universes(inout l, np);
+        l.nc == 0 && l.nf == 0 && l.frow.is_empty() && l.rrow.is_empty()
+    }
+
+    fn test_package_indices() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.k = 6;
+        let k = l.k;
+        fill_word(inout l.pof, k, none());
+        l.psel.push(0);
+        l.pname.push(0);
+        if package_indices(inout l, k) != 0 || !l.psel.is_empty() || !l.pname.is_empty() {
+            return false;
+        }
+        setw(inout l.pof, 5, 8);
+        setw(inout l.pof, 0, 7);
+        setw(inout l.pof, 2, 9);
+        setw(inout l.pof, 2, 3);
+        package_indices(inout l, k) == 3
+            && l.psel.len() == 3
+            && l.pname.len() == 3
+            && sw(in l.pname, 0) == 0
+            && sw(in l.pname, 1) == 2
+            && sw(in l.pname, 2) == 5
+            && sw(in l.psel, 0) == 7
+            && sw(in l.psel, 1) == 3
+            && sw(in l.psel, 2) == 8
+            && sw(in l.pof, 0) == 0
+            && sw(in l.pof, 1) == none()
+            && sw(in l.pof, 2) == 1
+            && sw(in l.pof, 4) == none()
+            && sw(in l.pof, 5) == 2
+    }
+
+    fn test_select_winners() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "std/alpha");
+        add_spelling(inout l, "std/beta");
+        add_spelling(inout l, "std/gamma");
+        l.k = l.roff.len();
+        let k = l.k;
+        fill_word(inout l.pof, k, none());
+        select_winners(inout l);
+        if !l.diags.is_empty() || sw(in l.pof, 0) != none() {
+            return false;
+        }
+        let mut m = man(in l, none());
+        m.name = 0;
+        l.mans.push(m);
+        m.name = 2;
+        l.mans.push(m);
+        m.sandbox = true;
+        m.net = true;
+        l.mans.push(m);
+        m.sandbox = false;
+        m.net = false;
+        l.mans.push(m);
+        l.work.push(3);
+        l.work.push(0);
+        l.work.push(2);
+        l.work.push(1);
+        select_winners(inout l);
+        if sw(in l.pof, 0) != 0
+            || sw(in l.pof, 1) != none()
+            || sw(in l.pof, 2) != 1
+            || l.diags.len() != 3
+            || diag(in l.diags, 0).code != Code::UnsupportedBuildPolicy
+            || diag(in l.diags, 1).code != Code::DuplicatePackage
+            || diag(in l.diags, 2).code != Code::DuplicatePackage
+            || diag(in l.diags, 2).pkg != 2
+        {
+            return false;
+        }
+        let np = package_indices(inout l, k);
+        np == 2
+            && sw(in l.pof, 0) == 0
+            && sw(in l.pof, 1) == none()
+            && sw(in l.pof, 2) == 1
+            && sw(in l.psel, 0) == 0
+            && sw(in l.psel, 1) == 1
+    }
+
+    fn test_manifest_reports() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "std/alpha");
+        add_spelling(inout l, "Read[IO[a.b:c@d/e-f_g],Write]");
+        add_spelling(inout l, "Read[]");
+        add_spelling(inout l, "Read]");
+        add_spelling(inout l, "Read[");
+        add_spelling(inout l, "read");
+        add_spelling(inout l, "Read?");
+        add_spelling(inout l, "a/.../b");
+        add_spelling(inout l, "a/../b");
+        add_spelling(inout l, "a/..");
+        add_spelling(inout l, "/b");
+        add_spelling(inout l, "a:b");
+        add_spelling(inout l, "a\\b");
+        add_spelling(inout l, "");
+        add_spelling(inout l, "feat-a_1");
+        add_spelling(inout l, "lib.c++");
+        add_spelling(inout l, "lib?");
+        l.k = l.roff.len();
+        for i in 0..l.k {
+            l.ids.push(i);
+        }
+        let mut m = man(in l, none());
+        m.ceil_at = 1;
+        m.ceil_n = 6;
+        m.sandbox = true;
+        m.path_at = 7;
+        m.path_n = 7;
+        m.feat_n = 2;
+        let mut f = feat(in l, none());
+        f.name = 14;
+        f.sub_at = 13;
+        f.sub_n = 3;
+        f.sys_n = 2;
+        l.feats.push(f);
+        f.name = 15;
+        f.sub_n = 0;
+        f.sys_n = 0;
+        l.feats.push(f);
+        let mut s = sys(in l, none());
+        s.ok = true;
+        s.name = 15;
+        s.raw = 15;
+        l.syss.push(s);
+        s.name = 16;
+        s.raw = 16;
+        l.syss.push(s);
+        l.mans.push(m);
+        check_manifest(inout l, 0);
+        if l.diags.len() != 14 {
+            return false;
+        }
+        for i in 0..5 {
+            if diag(in l.diags, i).code != Code::InvalidCapability {
+                return false;
+            }
+        }
+        for i in 5..11 {
+            if diag(in l.diags, i).code != Code::UnsupportedBuildPolicy {
+                return false;
+            }
+        }
+        diag(in l.diags, 11).code == Code::UnknownFeature
+            && diag(in l.diags, 12).code == Code::InvalidSystemRequirement
+            && diag(in l.diags, 13).code == Code::InvalidFeature
+    }
+
+    fn test_manifest_dependencies() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "a");
+        add_spelling(inout l, "b");
+        add_spelling(inout l, "c");
+        add_spelling(inout l, "d");
+        add_spelling(inout l, "e");
+        add_spelling(inout l, "f");
+        add_spelling(inout l, "g");
+        add_spelling(inout l, "Read");
+        add_spelling(inout l, "Write[]");
+        l.k = l.roff.len();
+        for i in 0..l.k {
+            l.ids.push(i);
+        }
+        let mut m = man(in l, none());
+        m.dep_n = 3;
+        m.feat_n = 1;
+        l.mans.push(m);
+        let mut d = dep(in l, none());
+        d.name = 1;
+        d.eff_at = 7;
+        d.eff_n = 1;
+        l.deps.push(d);
+        d.name = 3;
+        d.eff_at = 8;
+        l.deps.push(d);
+        d.name = 5;
+        d.eff_n = 0;
+        l.deps.push(d);
+        let mut f = feat(in l, none());
+        f.name = 0;
+        f.deps_n = 7;
+        f.eff_at = 8;
+        f.eff_n = 1;
+        f.sys_n = 1;
+        l.feats.push(f);
+        let malformed = sys(in l, none());
+        l.syss.push(malformed);
+        check_manifest(inout l, 0);
+        if l.diags.len() != 7 {
+            return false;
+        }
+        for i in 2..6 {
+            if diag(in l.diags, i).code != Code::UnknownDependency {
+                return false;
+            }
+        }
+        diag(in l.diags, 0).code == Code::InvalidCapability
+            && diag(in l.diags, 1).code == Code::InvalidCapability
+            && diag(in l.diags, 6).code == Code::InvalidSystemRequirement
+    }
+
+    fn test_nested_feature_closure() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        let mut m = man(in l, none());
+        l.work.push(7);
+        expand_features(inout l, 0, in m);
+        if !l.work.is_empty() || !l.diags.is_empty() {
+            return false;
+        }
+        add_spelling(inout l, "alpha");
+        add_spelling(inout l, "beta");
+        add_spelling(inout l, "cycle");
+        add_spelling(inout l, "missing");
+        add_spelling(inout l, "unused");
+        l.nf = l.roff.len();
+        l.np = 2;
+        initialize_rows(inout l, 2);
+        for i in 0..l.nf {
+            l.flist.push(i);
+            l.fmap.push(i);
+        }
+        // Package zero keeps its own request. Package one starts at alpha
+        // and also receives beta from the manifest defaults.
+        setb(inout l.frow, 4, true);
+        setb(inout l.frow, 5, true);
+        l.ids.push(1);
+        m.fs_n = 1;
+        let mut f = feat(in l, none());
+        f.name = 0;
+        f.sub_at = 1;
+        f.sub_n = 3;
+        l.ids.push(0);
+        l.ids.push(2);
+        l.ids.push(2);
+        l.feats.push(f);
+        f.name = 1;
+        f.sub_at = 4;
+        f.sub_n = 2;
+        l.ids.push(2);
+        l.ids.push(3);
+        l.feats.push(f);
+        f.name = 2;
+        f.sub_at = 6;
+        l.ids.push(0);
+        l.ids.push(3);
+        l.feats.push(f);
+        f.name = 4;
+        f.sub_at = 8;
+        f.sub_n = 1;
+        l.ids.push(4);
+        l.feats.push(f);
+        m.feat_n = l.feats.len();
+        expand_features(inout l, 5, in m);
+        if l.work.len() != 4
+            || l.diags.len() != 1
+            || diag(in l.diags, 0).code != Code::UnknownFeature
+        {
+            return false;
+        }
+        for i in 0..4 {
+            if sw(in l.work, i) != i || sbool(in l.frow, i) || !sbool(in l.frow, add(5, i)) {
+                return false;
+            }
+        }
+        sbool(in l.frow, 4) && !sbool(in l.frow, 9)
+    }
+
+    fn test_visit_refresh() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.np = 2;
+        l.nf = 2;
+        l.nc = 3;
+        initialize_rows(inout l, 2);
+        let mut m = man(in l, none());
+        m.feat_n = 2;
+        m.ceil_n = 1;
+        let mut f = feat(in l, none());
+        for i in 0..2 {
+            l.flist.push(i);
+            l.fmap.push(i);
+            l.cmap.push(none());
+            f.name = i;
+            l.feats.push(f);
+        }
+        for i in 0..3 {
+            l.clist.push(add(2, i));
+            l.cmap.push(i);
+        }
+        l.ids.push(3);
+        l.ids.push(4);
+        setb(inout l.rrow, 1, true);
+        setb(inout l.rrow, 3, true);
+        setb(inout l.hasn, 1, true);
+        // A first visit must clear stale bits even with an empty feature row.
+        if !prepare_visit(inout l, 1, 2, 3, in m)
+            || !sbool(in l.reach, 1)
+            || sbool(in l.rrow, 3)
+            || !sbool(in l.rrow, 4)
+        {
+            return false;
+        }
+        add_requirements(inout l, 3, 1, 1);
+        // A cached visit leaves accumulated effects in place.
+        if prepare_visit(inout l, 1, 2, 3, in m) || !sbool(in l.rrow, 5) {
+            return false;
+        }
+        // A change in the final column forces a full refresh.
+        setb(inout l.frow, 3, true);
+        if !prepare_visit(inout l, 1, 2, 3, in m) || !sbool(in l.nrow, 3) || sbool(in l.rrow, 5) {
+            return false;
+        }
+        setb(inout l.hasn, 1, false);
+        setb(inout l.rrow, 3, true);
+        prepare_visit(inout l, 1, 2, 3, in m)
+            && sbool(in l.rrow, 1)
+            && !sbool(in l.rrow, 3)
+            && sbool(in l.rrow, 4)
+            && !sbool(in l.rrow, 5)
+            && !sbool(in l.reach, 0)
+            && l.diags.is_empty()
+    }
+
+    fn test_selected_effects() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "Disabled");
+        add_spelling(inout l, "Enabled");
+        add_spelling(inout l, "std/fs");
+        add_spelling(inout l, "lib.ok++");
+        add_spelling(inout l, "lib?");
+        add_spelling(inout l, ">=1");
+        l.k = l.roff.len();
+        l.np = 2;
+        l.nf = 2;
+        l.nc = 2;
+        initialize_rows(inout l, 2);
+        fill_bool(inout l.mk, 6);
+        l.fmap.push(0);
+        l.fmap.push(1);
+        l.cmap.push(1);
+        l.cmap.push(0);
+        l.ids.push(0);
+        l.ids.push(1);
+        l.ids.push(2);
+        l.ids.push(2);
+        l.ids.push(1);
+        l.ids.push(1);
+        let mut f = feat(in l, none());
+        f.deps_n = 1;
+        f.eff_n = 1;
+        l.feats.push(f);
+        f.name = 1;
+        f.deps_at = 2;
+        f.deps_n = 2;
+        f.eff_at = 4;
+        f.eff_n = 2;
+        f.sys_n = 3;
+        l.feats.push(f);
+        let mut requirement = req(in l, none());
+        requirement.text = 5;
+        l.reqs.push(requirement);
+        let mut s = sys(in l, none());
+        s.ok = true;
+        s.name = 3;
+        l.syss.push(s);
+        s.name = 4;
+        l.syss.push(s);
+        s.ok = false;
+        s.name = 3;
+        l.syss.push(s);
+        let mut m = man(in l, none());
+        m.feat_n = 2;
+        setb(inout l.nrow, 0, true);
+        setb(inout l.nrow, 3, true);
+        setb(inout l.rrow, 0, true);
+        select_effects(inout l, 2, 2, in m);
+        if sbool(in l.mk, 0)
+            || !sbool(in l.mk, 2)
+            || !sbool(in l.rrow, 0)
+            || sbool(in l.rrow, 1)
+            || !sbool(in l.rrow, 2)
+            || sbool(in l.rrow, 3)
+            || l.se.len() != 1
+            || sedge(in l.se, 0).name != 3
+            || sedge(in l.se, 0).text != 5
+        {
+            return false;
+        }
+        m.feat_n = 0;
+        select_effects(inout l, 0, 0, in m);
+        l.se.is_empty() && sbool(in l.rrow, 2) && sbool(in l.mk, 2)
+    }
+
+    fn test_feature_transfer() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.np = 2;
+        l.nf = 2;
+        initialize_rows(inout l, 2);
+        l.fmap.push(1);
+        l.fmap.push(0);
+        l.ids.push(0);
+        l.ids.push(0);
+        l.ids.push(1);
+        let mut d = dep(in l, none());
+        forward_features(inout l, 1, in d);
+        if l.queue.len() != 1 || sw(in l.queue, 0) != 1 {
+            return false;
+        }
+        setb(inout l.reach, 1, true);
+        forward_features(inout l, 1, in d);
+        if l.queue.len() != 1 {
+            return false;
+        }
+        d.feat_n = 2;
+        forward_features(inout l, 1, in d);
+        forward_features(inout l, 1, in d);
+        if l.queue.len() != 2
+            || sw(in l.queue, 1) != 1
+            || sbool(in l.frow, 2)
+            || !sbool(in l.frow, 3)
+        {
+            return false;
+        }
+        d.feat_n = 3;
+        forward_features(inout l, 1, in d);
+        if l.queue.len() != 3 || sw(in l.queue, 2) != 1 {
+            return false;
+        }
+        setb(inout l.reach, 1, false);
+        forward_features(inout l, 1, in d);
+        l.queue.len() == 4
+            && sw(in l.queue, 3) == 1
+            && !sbool(in l.frow, 0)
+            && !sbool(in l.frow, 1)
+            && sbool(in l.frow, 2)
+            && sbool(in l.frow, 3)
+    }
+
+    fn test_identifier_order() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        add_spelling(inout l, "alpha");
+        add_spelling(inout l, "alpha.2");
+        add_spelling(inout l, "alpha.10");
+        add_spelling(inout l, "alpha.beta");
+        add_spelling(inout l, "alpha.002");
+        add_spelling(inout l, "alpha.000");
+        add_spelling(inout l, "alpha.0");
+        pre_ord(in l, 0, 0) == Order::Equal
+            && pre_ord(in l, 0, 1) == Order::Greater
+            && pre_ord(in l, 1, 0) == Order::Less
+            && pre_ord(in l, 1, 2) == Order::Less
+            && pre_ord(in l, 2, 1) == Order::Greater
+            && pre_ord(in l, 2, 3) == Order::Less
+            && pre_ord(in l, 4, 3) == Order::Greater
+            && ident_ord(in l, 5, 2, true) == Order::Greater
+            && ident_ord(in l, 5, 3, true) == Order::Less
+            && ident_ord(in l, 6, 7, true) == Order::Greater
+    }
+
+    fn test_requirement_selection() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        add_spelling(inout l, "alpha.2");
+        add_spelling(inout l, "alpha.10");
+        let mut v = ver(in l, none());
+        v.major = 1;
+        v.minor = 2;
+        v.patch = 3;
+        l.vers.push(v);
+        v.pre = 2;
+        l.vers.push(v);
+        let mut r = req(in l, none());
+        l.reqs.push(r);
+        if !matches(in l, 0, 0) || matches(in l, 0, 1) {
+            return false;
+        }
+        let mut c = cmp(in l, none());
+        c.op = CmpOp::GreaterEq;
+        c.major = 1;
+        c.has_minor = true;
+        c.minor = 2;
+        c.has_patch = true;
+        c.patch = 2;
+        c.pre = 1;
+        l.cmps.push(c);
+        r.n = 1;
+        l.reqs.push(r);
+        if !matches(in l, 1, 0) || matches(in l, 1, 1) {
+            return false;
+        }
+        c.patch = 3;
+        l.cmps.push(c);
+        r.n = 2;
+        l.reqs.push(r);
+        if !matches(in l, 2, 0) || !matches(in l, 2, 1) {
+            return false;
+        }
+        c.op = CmpOp::Less;
+        c.pre = 0;
+        l.cmps.push(c);
+        r.n = 3;
+        l.reqs.push(r);
+        if matches(in l, 3, 0) || !matches(in l, 3, 1) {
+            return false;
+        }
+        r.n = 4;
+        l.reqs.push(r);
+        !matches(in l, 4, 0) && !matches(in l, 4, 1)
+    }
+
+    fn test_requirement_operators() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        let mut v = ver(in l, none());
+        v.minor = 1;
+        v.patch = 2;
+        l.vers.push(v);
+        v.patch = 3;
+        l.vers.push(v);
+        v.minor = 2;
+        l.vers.push(v);
+        let mut c = cmp(in l, none());
+        c.has_minor = true;
+        c.minor = 1;
+        c.has_patch = true;
+        c.patch = 2;
+        c.op = CmpOp::Exact;
+        l.cmps.push(c);
+        c.op = CmpOp::Greater;
+        l.cmps.push(c);
+        c.op = CmpOp::LessEq;
+        l.cmps.push(c);
+        c.op = CmpOp::Tilde;
+        l.cmps.push(c);
+        c.op = CmpOp::Caret;
+        l.cmps.push(c);
+        c.op = CmpOp::Wildcard;
+        c.has_patch = false;
+        l.cmps.push(c);
+        for i in 0..l.cmps.len() {
+            let mut r = req(in l, none());
+            r.at = i;
+            r.n = 1;
+            l.reqs.push(r);
+        }
+        matches(in l, 0, 0)
+            && !matches(in l, 0, 1)
+            && !matches(in l, 1, 0)
+            && matches(in l, 1, 2)
+            && matches(in l, 2, 0)
+            && !matches(in l, 2, 1)
+            && matches(in l, 3, 1)
+            && !matches(in l, 3, 2)
+            && matches(in l, 4, 1)
+            && !matches(in l, 4, 2)
+            && matches(in l, 5, 1)
+            && !matches(in l, 5, 2)
+    }
+
+    fn test_version_mismatch() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        add_spelling(inout l, "alpha.4");
+        add_spelling(inout l, "build.07");
+        add_spelling(inout l, "lib");
+        add_spelling(inout l, ">=1");
+        let mut v = ver(in l, none());
+        l.vers.push(v);
+        v.major = none();
+        v.minor = 10;
+        v.pre = 1;
+        v.build = 2;
+        l.vers.push(v);
+        let start = l.pool.len();
+        emit_mismatch(inout l, 7, 3, "", 0, 4);
+        let second = l.pool.len();
+        emit_mismatch(inout l, 8, 3, "native version ", 1, 4);
+        let a = diag(in l.diags, 0);
+        let b = diag(in l.diags, 1);
+        l.diags.len() == 2
+            && a.code == Code::VersionMismatch
+            && a.pkg == 7
+            && a.mo == start
+            && is_lit(in l, a.mo, a.ml, "0.0.0 does not satisfy >=1")
+            && b.code == Code::VersionMismatch
+            && b.pkg == 8
+            && b.mo == second
+            && is_lit(in l, b.so, b.sl, "lib")
+            && is_lit(
+                in l,
+                b.mo,
+                b.ml,
+                "native version 18446744073709551615.10.0-alpha.4+build.07 does not satisfy >=1"
+            )
+    }
+
+    fn test_dependency_selection() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        add_spelling(inout l, "selected");
+        add_spelling(inout l, "missing");
+        add_spelling(inout l, "inactive");
+        add_spelling(inout l, ">=1");
+        l.np = 2;
+        l.nf = 1;
+        initialize_rows(inout l, 2);
+        fill_bool(inout l.mk, 5);
+        l.pof.push(0);
+        l.pof.push(1);
+        l.pof.push(none());
+        l.pof.push(none());
+        l.fmap.push(0);
+        l.ids.push(0);
+        setb(inout l.reach, 1, true);
+        setb(inout l.mk, 1, true);
+        let v = ver(in l, none());
+        l.vers.push(v);
+        let mut c = cmp(in l, none());
+        c.op = CmpOp::GreaterEq;
+        c.major = 1;
+        l.cmps.push(c);
+        let mut r = req(in l, none());
+        l.reqs.push(r);
+        r.n = 1;
+        r.text = 4;
+        l.reqs.push(r);
+        let mut d = dep(in l, none());
+        d.name = 3;
+        d.opt = true;
+        l.deps.push(d);
+        d.name = 1;
+        d.req = 1;
+        d.feat_n = 1;
+        l.deps.push(d);
+        d.req = 0;
+        l.deps.push(d);
+        d.name = 2;
+        d.opt = false;
+        d.feat_n = 0;
+        l.deps.push(d);
+        let mut m = man(in l, none());
+        m.dep_n = 4;
+        l.mans.push(m);
+        m.name = 1;
+        m.dep_n = 0;
+        l.mans.push(m);
+        l.psel.push(0);
+        l.psel.push(1);
+        l.ea.push(3);
+        select_dependencies(inout l, 1, in m);
+        if l.ea.len() != 1 || !l.diags.is_empty() {
+            return false;
+        }
+        let parent = man(in l, 0);
+        select_dependencies(inout l, 0, in parent);
+        l.ea.len() == 4
+            && sw(in l.ea, 0) == 3
+            && sw(in l.ea, 1) == 1
+            && sw(in l.ea, 2) == 2
+            && sw(in l.ea, 3) == 3
+            && !sbool(in l.frow, 0)
+            && sbool(in l.frow, 1)
+            && l.queue.len() == 1
+            && sw(in l.queue, 0) == 1
+            && l.diags.len() == 2
+            && diag(in l.diags, 0).code == Code::VersionMismatch
+            && diag(in l.diags, 1).code == Code::MissingDependency
+    }
+
+    fn test_visit_spans() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        add_spelling(inout l, "feature");
+        add_spelling(inout l, "target");
+        add_spelling(inout l, "parent");
+        l.k = l.roff.len();
+        l.np = 2;
+        l.nf = 1;
+        initialize_rows(inout l, 2);
+        fill_bool(inout l.mk, l.k);
+        l.flist.push(1);
+        l.fmap.push(none());
+        l.fmap.push(0);
+        l.ids.push(2);
+        l.ids.push(2);
+        let mut f = feat(in l, none());
+        f.name = 1;
+        f.deps_n = 2;
+        l.feats.push(f);
+        let mut d = dep(in l, none());
+        d.name = 2;
+        d.opt = true;
+        l.deps.push(d);
+        let mut m = man(in l, none());
+        m.name = 2;
+        l.mans.push(m);
+        m.name = 3;
+        m.feat_n = 1;
+        m.dep_n = 1;
+        l.mans.push(m);
+        l.psel.push(0);
+        l.psel.push(1);
+        l.pof.push(none());
+        l.pof.push(none());
+        l.pof.push(0);
+        l.pof.push(1);
+        let version = ver(in l, none());
+        l.vers.push(version);
+        let requirement = req(in l, none());
+        l.reqs.push(requirement);
+        l.ea.push(0);
+        visit(inout l, 1);
+        if !l.queue.is_empty() || l.ea.len() != 1 || !sbool(in l.hasn, 1) {
+            return false;
+        }
+        setb(inout l.frow, 1, true);
+        visit(inout l, 1);
+        visit(inout l, 1);
+        !sbool(in l.mk, 2)
+            && l.ea.len() == 2
+            && l.queue.len() == 1
+            && sw(in l.queue, 0) == 0
+            && sw(in l.nfirst, NODE_SPAN_WORDS) == 1
+            && sw(in l.nfirst, inc(NODE_SPAN_WORDS)) == 1
+            && sw(in l.nfirst, add(NODE_SPAN_WORDS, NODE_NATIVE_AT)) == 0
+            && sw(in l.nfirst, add(NODE_SPAN_WORDS, NODE_NATIVE_COUNT)) == 0
+            && sw(in l.nfirst, 0) == 0
+            && !sbool(in l.hasn, 0)
+            && l.diags.is_empty()
+    }
+
+    fn test_native_order() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        sort(inout l, SortKind::NativeEdges);
+        if !l.idx.is_empty() {
+            return false;
+        }
+        l.se.push(SEdge { name: 2, text: 4, req: 0 });
+        l.idx.push(0);
+        sort(inout l, SortKind::NativeEdges);
+        if l.idx.len() != 1 || sw(in l.idx, 0) != 0 {
+            return false;
+        }
+        l.se.push(SEdge { name: 2, text: 3, req: 1 });
+        l.se.push(SEdge { name: 1, text: 7, req: 2 });
+        l.se.push(SEdge { name: 1, text: 5, req: 3 });
+        l.se.push(SEdge { name: 2, text: 3, req: 4 });
+        l.se.push(SEdge { name: 0, text: 8, req: 5 });
+        l.se.push(SEdge { name: 1, text: 6, req: 6 });
+        for i in 1..l.se.len() {
+            l.idx.push(i);
+        }
+        sort(inout l, SortKind::NativeEdges);
+        l.idx.len() == 7
+            && sw(in l.idx, 0) == 5
+            && sw(in l.idx, 1) == 3
+            && sw(in l.idx, 2) == 6
+            && sw(in l.idx, 3) == 2
+            && sw(in l.idx, 4) == 1
+            && sw(in l.idx, 5) == 4
+            && sw(in l.idx, 6) == 0
+            && sedge(in l.se, 0).text == 4
+            && sedge(in l.se, 4).req == 4
+    }
+
+    fn test_native_visit() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        add_spelling(inout l, "");
+        add_spelling(inout l, ">=1");
+        add_spelling(inout l, ">=2");
+        add_spelling(inout l, "feature");
+        add_spelling(inout l, "lib.a");
+        add_spelling(inout l, "lib.b");
+        add_spelling(inout l, "pkg");
+        l.k = l.roff.len();
+        l.np = 1;
+        l.nf = 1;
+        initialize_rows(inout l, 1);
+        l.flist.push(3);
+        fill_word(inout l.fmap, l.k, none());
+        setw(inout l.fmap, 3, 0);
+        setb(inout l.frow, 0, true);
+        let mut f = feat(in l, none());
+        f.name = 3;
+        f.sys_n = 4;
+        l.feats.push(f);
+        let mut m = man(in l, none());
+        m.name = 6;
+        m.feat_n = 1;
+        l.mans.push(m);
+        l.psel.push(0);
+        let mut v = ver(in l, none());
+        v.major = 1;
+        l.vers.push(v);
+        fill_word(inout l.sysof, l.k, none());
+        setw(inout l.sysof, 5, 0);
+        let mut c = cmp(in l, none());
+        c.op = CmpOp::GreaterEq;
+        c.major = 1;
+        l.cmps.push(c);
+        c.major = 2;
+        l.cmps.push(c);
+        let mut r = req(in l, none());
+        r.n = 1;
+        r.text = 1;
+        l.reqs.push(r);
+        r.at = 1;
+        r.text = 2;
+        l.reqs.push(r);
+        let mut s = sys(in l, none());
+        s.ok = true;
+        s.name = 5;
+        s.req = 1;
+        l.syss.push(s);
+        s.req = 0;
+        l.syss.push(s);
+        s.name = 4;
+        l.syss.push(s);
+        s.name = 5;
+        s.req = 1;
+        l.syss.push(s);
+        l.eb.push(77);
+        visit(inout l, 0);
+        visit(inout l, 0);
+        l.eb.len() == 10
+            && sw(in l.eb, 0) == 77
+            && sw(in l.eb, 1) == 4
+            && sw(in l.eb, 2) == 1
+            && sw(in l.eb, 3) == 0
+            && sw(in l.eb, 4) == 5
+            && sw(in l.eb, 5) == 1
+            && sw(in l.eb, 6) == 0
+            && sw(in l.eb, 7) == 5
+            && sw(in l.eb, 8) == 2
+            && sw(in l.eb, 9) == 1
+            && sw(in l.nfirst, NODE_NATIVE_AT) == 1
+            && sw(in l.nfirst, NODE_NATIVE_COUNT) == 3
+            && sbool(in l.hasn, 0)
+            && l.diags.len() == 2
+            && diag(in l.diags, 0).code == Code::MissingSystemPackage
+            && diag(in l.diags, 1).code == Code::VersionMismatch
+    }
+
+    fn test_empty_index() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.pstart.push(none());
+        reverse_index(inout l);
+        propagate(inout l);
+        l.pstart.len() == 1
+            && sw(in l.pstart, 0) == 0
+            && l.plist.is_empty()
+            && l.pcount.is_empty()
+            && l.queue.is_empty()
+    }
 }

@@ -38,9 +38,15 @@
 //! delivered to an unstarted task) report `Step::Failed`. Inside a
 //! [`NativeRuntime`] the task's live owner is retained, not dropped, and can
 //! be recovered with [`NativeRuntime::take_retained`].
+// The seed and standalone scheduler share the cancellation and exit paths.
+#[path = "cleanup.rs"]
+mod cleanup;
+#[path = "resume.rs"]
+mod resume;
+
 use crate::abi::exit;
 use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES};
-use crate::escrow::{NativeLease, PulseWorkerShard, ReapStep, ReapToken};
+use crate::escrow::{NativeLease, PulseWorkerShard, ReapStep, ReapToken, SharedWorker};
 use crate::fiber::{Exit, Fiber, Outcome, Parked, Resumption};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -122,7 +128,7 @@ pub struct RetainedTask {
 
 #[derive(Default)]
 struct ScopeState {
-    shard: Option<PulseWorkerShard>,
+    shard: Option<SharedWorker>,
     cancelled: bool,
     live: BTreeSet<u64>,
     records: Vec<TaskRecord>,
@@ -167,7 +173,7 @@ impl Drop for NativeTask {
             scope.live.remove(&id);
             scope.dropped.push(id);
             if let Some(lease) = self.escrow.take() {
-                scope.shard.as_mut().expect("admitted worker").detach(lease);
+                scope.shard.as_ref().expect("admitted worker").detach(lease);
             }
         }
         // The fiber's own Drop then runs its best-effort fallback.
@@ -216,8 +222,9 @@ impl NativeTask {
             _ => None,
         }
     }
-    /// Take the live owner and the task's file out of the task. `None` only
-    /// for a task that no longer owns a fiber.
+    /// Take an unbound live owner and its file. A missing owner or an
+    /// outstanding escrow lease returns `None`. Dropping a bound task
+    /// reports the loss and transfers its lease to the worker's reaper.
     pub fn into_owner(mut self) -> Option<(TaskOwner, Option<File>)> {
         // A fiber bound to a shard cannot leave it with a live loan.
         if self.escrow.is_some() {
@@ -231,28 +238,6 @@ impl NativeTask {
     }
     fn scope_cancelled(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.borrow().cancelled)
-    }
-    fn record_exit(&mut self, e: &Exit) {
-        if let Some(scope) = &self.scope {
-            let mut scope = scope.borrow_mut();
-            if let Some(lease) = self.escrow.take() {
-                let shard = scope.shard.as_mut().expect("admitted worker");
-                if self.cancel.is_some() || e.status != exit::COMPLETE {
-                    shard.detach(lease);
-                } else if let Err(lease) = shard.claim(lease) {
-                    // A return with outstanding I/O still owes compensation.
-                    shard.detach(lease);
-                }
-            }
-            scope.live.remove(&e.fiber_id);
-            scope.records.push(TaskRecord {
-                fiber_id: e.fiber_id,
-                status: e.status,
-                result: e.result,
-                cancelled: self.cancel,
-                parks: e.parks,
-            });
-        }
     }
     /// Report a fault without losing the owner when a scope can hold it.
     fn fault(mut self, state: State, reason: String) -> Step<Self> {
@@ -270,10 +255,6 @@ impl NativeTask {
             }
             None => Step::Failed(format!("native fiber {id}: {reason}")),
         }
-    }
-    fn deliver_cancel(&mut self, k: Parked, at: CancelPoint) -> Outcome {
-        self.cancel = Some(at);
-        k.cancel()
     }
 }
 
@@ -446,37 +427,21 @@ impl Resume for NativeTask {
         let Some(state) = self.state.take() else {
             return Step::Failed("native task resumed without a fiber".into());
         };
-        // Unwrap cancellation wrappers; the interrupted event still carries
-        // the owned file/buffer of a completed request.
-        let mut event = event;
-        let mut requested = false;
-        while let Event::Cancelled(inner) = event {
-            requested = true;
-            event = *inner;
-        }
-        let cancel = (requested || self.scope_cancelled()) && self.cancel.is_none();
+        // Only the matching interrupted event can return the task's owners.
+        let (event, cancel) = match self.validate_resume(&state, event) {
+            Ok(pair) => pair,
+            Err(reason) => return self.fault(state, reason.into()),
+        };
         match (state, event) {
             (State::Fresh(fiber), Event::Start) if cancel => {
-                self.cancel = Some(CancelPoint::BeforeStart);
-                let e = fiber.cancel();
-                self.record_exit(&e);
-                Step::Complete(encode_exit(&e))
+                self.step(Outcome::Exited(fiber.cancel()))
             }
             (State::Fresh(fiber), Event::Start) => {
                 let outcome = fiber.start();
                 self.step(outcome)
             }
-            (State::Fresh(fiber), other) => {
-                if let Event::Io(io) = other {
-                    self.file = Some(io.file);
-                }
-                self.fault(State::Fresh(fiber), "resumed before start".into())
-            }
-            (State::Parked(k), Event::Start) => {
-                self.fault(State::Parked(k), "started twice".into())
-            }
             (State::Parked(k), Event::Yield) if cancel => {
-                let outcome = self.deliver_cancel(k, CancelPoint::AfterYield);
+                let outcome = k.cancel();
                 self.step(outcome)
             }
             (State::Parked(k), Event::Yield) => {
@@ -488,14 +453,14 @@ impl Resume for NativeTask {
                 // only now may the cancellation edge run.
                 self.file = Some(io.file);
                 drop(io.buffer);
-                let outcome = self.deliver_cancel(k, CancelPoint::DuringIo);
+                let outcome = k.cancel();
                 self.step(outcome)
             }
             (State::Parked(mut k), Event::Io(io)) => {
                 let r = self.io_resumption(&mut k, io);
                 self.resume_or_fault(k, r)
             }
-            (State::Parked(_), Event::Cancelled(_)) => unreachable!("unwrapped above"),
+            _ => unreachable!("validate_resume returned a mismatched event"),
         }
     }
 }
@@ -651,7 +616,7 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     /// Install a pre-admitted worker before scheduling any fissioned task.
     pub fn with_escrow(driver: D, shard: PulseWorkerShard) -> Self {
         let runtime = Self::new(driver);
-        runtime.scope.borrow_mut().shard = Some(shard);
+        runtime.scope.borrow_mut().shard = Some(SharedWorker::new(shard));
         runtime
     }
 
@@ -663,13 +628,26 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         step: ReapStep,
         prepare: impl FnOnce(&mut Fiber, &mut [u8]),
     ) -> Option<(u64, ReapToken)> {
+        self.spawn_with_escrow_batch(owner, 1, step, prepare)
+    }
+
+    /// Admit one worker with a ticket for each outstanding operation at
+    /// its cut. A zero-ticket cut only owes cleanup on abnormal exit.
+    /// Reject oversize batches before touching either owner or invoking
+    /// `prepare`. Each terminal completion must use its own ticket index.
+    pub fn spawn_with_escrow_batch(
+        &mut self,
+        owner: &mut Option<(Fiber, Option<File>)>,
+        tickets: usize,
+        step: ReapStep,
+        prepare: impl FnOnce(&mut Fiber, &mut [u8]),
+    ) -> Option<(u64, ReapToken)> {
         let (fiber, _) = owner.as_mut()?;
-        let (lease, token) = self
-            .scope
-            .borrow_mut()
-            .shard
-            .as_mut()?
-            .acquire(step, |payload| prepare(fiber, payload))?;
+        // Preparation may drop or resume another retained task. It needs
+        // the scope available to transfer that task's lease to its ring.
+        let shard = self.scope.borrow().shard.clone()?;
+        let (lease, token) =
+            shard.prepare_batch(tickets, step, |payload| prepare(fiber, payload))?;
         let (fiber, file) = owner.take()?;
         let mut task = NativeTask::scoped(fiber, file, &self.scope);
         task.escrow = Some(lease);
@@ -683,7 +661,7 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
             .borrow()
             .shard
             .as_ref()
-            .map_or(0, PulseWorkerShard::pending)
+            .map_or(0, SharedWorker::pending)
     }
     pub fn scheduler(&mut self) -> &mut Scheduler<NativeTask, D> {
         &mut self.scheduler
@@ -691,16 +669,19 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     pub fn driver(&mut self) -> &mut D {
         self.scheduler.driver()
     }
-    /// Run one scheduler tick and collect its results.
+    /// Run one scheduler tick and collect its results. A failed driver
+    /// cancellation must be retried before resuming a task. Its cancellation
+    /// edge can submit cleanup I/O that a later `cancel_all` would also hit.
     pub fn tick(&mut self, wait: bool) -> io::Result<bool> {
+        if !self.driver_cancelled && self.is_cancelled() {
+            self.cancel()?;
+        }
         let ran = self.scheduler.tick(wait && self.pending_reapers() == 0);
         self.collect();
-        let reaped = self
-            .scope
-            .borrow_mut()
-            .shard
-            .as_mut()
-            .and_then(PulseWorkerShard::poll_one)
+        // Like prepare, the cleanup callback can release another task.
+        let shard = self.scope.borrow().shard.clone();
+        let reaped = shard
+            .and_then(|worker| worker.poll_one())
             .is_some_and(|poll| poll.is_ready());
         ran.map(|ran| ran || reaped)
     }
@@ -726,8 +707,20 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         self.scope.borrow().records.clone()
     }
     /// Recover tasks whose owners were retained after a fault.
+    /// A task with a live escrow lease still belongs to this worker.
     pub fn take_retained(&mut self) -> Vec<RetainedTask> {
-        std::mem::take(&mut self.scope.borrow_mut().retained)
+        let mut scope = self.scope.borrow_mut();
+        let mut retained = std::mem::take(&mut scope.retained);
+        for entry in &mut retained {
+            // fault() breaks the Rc cycle while the scope owns the task.
+            // Restore the binding before handing the task back so drain
+            // cannot retire a shard with a live loan.
+            if entry.task.escrow.is_some() {
+                scope.live.insert(entry.task.fiber_id());
+                entry.task.scope = Some(Rc::clone(&self.scope));
+            }
+        }
+        retained
     }
     /// Cancel every task (idempotent per task: each receives at most one
     /// cancellation). A driver error is returned with the runtime intact and
@@ -802,5 +795,78 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
             reason,
             runtime: self,
         })
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::abi::FiberContext;
+    use crate::evidence::{EvidenceRegistry, EvidenceVector};
+    use vesper_pulse::scheduler::{Event, IoEvent};
+
+    unsafe extern "C" fn complete(_: *mut FiberContext, _: u64) -> u64 {
+        exit::COMPLETE
+    }
+
+    fn fresh(scope: &Scope, file: Option<File>) -> NativeTask {
+        let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &[]).unwrap();
+        // SAFETY: the static entry uses the fiber ABI and returns without touching the context.
+        let fiber = unsafe {
+            Fiber::new(
+                complete,
+                0,
+                Rc::new(evidence),
+                Rc::new(()),
+                Default::default(),
+            )
+            .unwrap()
+        };
+        NativeTask::scoped(fiber, file, scope)
+    }
+
+    #[test]
+    fn foreign_completion_cannot_replace_an_unstarted_tasks_file() {
+        for has_file in [false, true] {
+            for wrappers in [0, 1, 2] {
+                let scope = Scope::default();
+                let original =
+                    has_file.then(|| File::open(std::env::current_exe().unwrap()).unwrap());
+                let size = original.as_ref().map(|file| file.metadata().unwrap().len());
+                let task = fresh(&scope, original);
+                let id = task.fiber_id();
+                let mut event = Event::Io(IoEvent {
+                    file: null_file().unwrap(),
+                    buffer: Vec::new(),
+                    result: Ok(0),
+                });
+                for _ in 0..wrappers {
+                    event = Event::Cancelled(Box::new(event));
+                }
+                assert!(matches!(task.resume(event), Step::Failed(_)));
+                let retained = scope.borrow_mut().retained.pop().unwrap().task;
+                assert_eq!(retained.cancelled_at(), None);
+                let (TaskOwner::Created(fiber), file) = retained.into_owner().unwrap() else {
+                    panic!("fresh owner changed state");
+                };
+                assert_eq!(fiber.id(), id);
+                assert_eq!(file.map(|f| f.metadata().unwrap().len()), size);
+                assert!(scope.borrow().records.is_empty());
+                fiber.cancel();
+            }
+        }
+    }
+
+    #[test]
+    fn nested_start_cancellation_records_one_exit() {
+        let scope = Scope::default();
+        let task = fresh(&scope, None);
+        let event = Event::Cancelled(Box::new(Event::Cancelled(Box::new(Event::Start))));
+        assert!(matches!(task.resume(event), Step::Complete(_)));
+        let state = scope.borrow();
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.records[0].cancelled, Some(CancelPoint::BeforeStart));
+        assert_eq!(state.records[0].status, exit::CANCELLED);
+        assert!(state.retained.is_empty());
     }
 }

@@ -68,24 +68,16 @@ pub struct GraphIdx {
     rule_pos: ChunkSeq[u64]
 }
 
-fn find_node(in gi: GraphIdx, pkg: u64, item: u64) -> u64 {
-    let n = gi.node_pkg.len();
+// Search the parallel identity columns of the node, rule or visited table.
+fn find_definition(
+    in packages: ChunkSeq[u64],
+    in items: ChunkSeq[u64],
+    pkg: u64,
+    item: u64
+) -> u64 {
+    let n = packages.len();
     for i in 0..n {
-        if at_c(in gi.node_pkg.as_slice(), i) == pkg
-            && at_c(in gi.node_item.as_slice(), i) == item
-        {
-            return i;
-        }
-    }
-    NONE
-}
-
-fn find_rule(in gi: GraphIdx, pkg: u64, item: u64) -> u64 {
-    let n = gi.rule_pkg.len();
-    for i in 0..n {
-        if at_c(in gi.rule_pkg.as_slice(), i) == pkg
-            && at_c(in gi.rule_item.as_slice(), i) == item
-        {
+        if at_c(in packages.as_slice(), i) == pkg && at_c(in items.as_slice(), i) == item {
             return i;
         }
     }
@@ -125,7 +117,7 @@ fn add_rule(
     in pi: ChunkSeq[u64],
     inout r: Reqs
 ) -> bool {
-    let ri = find_rule(in gi, eff_pkg, eff_item);
+    let ri = find_definition(in gi.rule_pkg, in gi.rule_item, eff_pkg, eff_item);
     if ri == NONE {
         return false;
     }
@@ -172,16 +164,6 @@ fn reverse(inout s: ChunkSeq[u64]) {
         let _ = s.try_set(k, z);
         let _ = s.try_set(j, a);
     }
-}
-
-fn find_visited(in par_pkg: ChunkSeq[u64], in par_item: ChunkSeq[u64], pkg: u64, item: u64) -> u64 {
-    let n = par_pkg.len();
-    for i in 0..n {
-        if at_c(in par_pkg.as_slice(), i) == pkg && at_c(in par_item.as_slice(), i) == item {
-            return i;
-        }
-    }
-    NONE
 }
 
 fn push_path(inout r#out: ChunkSeq[u64], in pp: ChunkSeq[u64], in pi: ChunkSeq[u64]) {
@@ -281,6 +263,18 @@ fn bfs_clear(inout b: Bfs) {
     b.pi.clear();
 }
 
+// The first visit fixes the parent and queue position together. The root
+// has no parent and uses the same insertion path after bfs_clear.
+fn enqueue(inout b: Bfs, pkg: u64, item: u64, parent: u64) {
+    if find_definition(in b.par_pkg, in b.par_item, pkg, item) == NONE {
+        let index = b.par_pkg.len();
+        b.par_pkg.push(pkg);
+        b.par_item.push(item);
+        b.par_parent.push(parent);
+        b.q.push(index);
+    }
+}
+
 // The transitive requirements of one operation over the graph table `g`:
 // [`Req::Ok`, n, (authority, n, (package, item)..)..] with each
 // authority's first witness path, or a fault code with the faulting
@@ -317,10 +311,7 @@ pub fn requirements_in(
     }
     bfs_clear(inout b);
     if op_kind == Op::Use {
-        b.par_pkg.push(op_a);
-        b.par_item.push(op_b);
-        b.par_parent.push(NONE);
-        b.q.push(0);
+        enqueue(inout b, op_a, op_b, NONE);
     } else {
         if !add_rule(in g, in gi, op_a, op_b, in b.pp, in b.pi, inout b.r) {
             r#out.push(Req::MissingHandlerRule);
@@ -329,10 +320,7 @@ pub fn requirements_in(
             r#out.push(0);
             return r#out;
         }
-        b.par_pkg.push(op_c);
-        b.par_item.push(op_d);
-        b.par_parent.push(NONE);
-        b.q.push(0);
+        enqueue(inout b, op_c, op_d, NONE);
     }
     let mut qhead: u64 = 0;
     loop {
@@ -344,7 +332,7 @@ pub fn requirements_in(
         let d_pkg = at_c(in b.par_pkg.as_slice(), qi);
         let d_item = at_c(in b.par_item.as_slice(), qi);
         build_path(in b.par_pkg, in b.par_item, in b.par_parent, qi, inout b.pp, inout b.pi);
-        let ni = find_node(in gi, d_pkg, d_item);
+        let ni = find_definition(in gi.node_pkg, in gi.node_item, d_pkg, d_item);
         if ni == NONE {
             r#out.push(Req::MissingNode);
             r#out.push(d_pkg);
@@ -391,13 +379,7 @@ pub fn requirements_in(
                 push_path(inout r#out, in b.pp, in b.pi);
                 return r#out;
             }
-            if find_visited(in b.par_pkg, in b.par_item, next_pkg, next_item) == NONE {
-                let nidx = b.par_pkg.len();
-                b.par_pkg.push(next_pkg);
-                b.par_item.push(next_item);
-                b.par_parent.push(qi);
-                b.q.push(nidx);
-            }
+            enqueue(inout b, next_pkg, next_item, qi);
         }
     }
     r#out.push(Req::Ok);

@@ -116,6 +116,83 @@ fn compare<T: PartialEq + std::fmt::Debug>(
 }
 
 #[test]
+fn cancellation_wraps_only_the_live_suffix_and_keeps_the_io_owners() {
+    const POPPED: u64 = 1;
+    const PARKED: u64 = 2;
+    const FAILED: u64 = 3;
+    const YIELDED: u64 = 4;
+    const LATER: u64 = 5;
+    const BUFFER: [u8; 3] = [0x10, 0x20, 0x30];
+    let mut queues = Port::new();
+    queues.cancel_ready();
+    assert!(queues.pop_ready().is_none());
+    queues.spawn(POPPED);
+    let file = null_file();
+    #[cfg(unix)]
+    let descriptor = std::os::fd::AsRawFd::as_raw_fd(&file);
+    #[cfg(windows)]
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&file);
+    let buffer = BUFFER.to_vec();
+    let original = buffer.as_ptr();
+    queues.io(
+        PARKED,
+        IoEvent {
+            file,
+            buffer,
+            result: Ok(BUFFER.len()),
+        },
+    );
+    assert_eq!(popped(queues.pop_ready()), Some((POPPED, Seen::Start)));
+    // Reuse a freed slab slot while the ready queue still has a consumed prefix.
+    queues.io(
+        FAILED,
+        IoEvent {
+            file: null_file(),
+            buffer: Vec::new(),
+            result: Err(io::Error::other("read failed")),
+        },
+    );
+    queues.yielded(YIELDED);
+    queues.cancel_ready();
+    queues.cancel_ready();
+    queues.spawn(LATER);
+    let Some((PARKED, Event::Cancelled(inner))) = queues.pop_ready() else {
+        panic!("expected the interrupted read");
+    };
+    let Event::Io(read) = *inner else {
+        panic!("expected exactly one cancellation wrapper");
+    };
+    assert_eq!(read.result.unwrap(), BUFFER.len());
+    assert_eq!(read.buffer, BUFFER);
+    assert_eq!(read.buffer.as_ptr(), original);
+    #[cfg(unix)]
+    assert_eq!(std::os::fd::AsRawFd::as_raw_fd(&read.file), descriptor);
+    #[cfg(windows)]
+    assert_eq!(
+        std::os::windows::io::AsRawHandle::as_raw_handle(&read.file),
+        handle
+    );
+    assert_eq!(
+        popped(queues.pop_ready()),
+        Some((
+            FAILED,
+            Seen::Cancelled(Box::new(Seen::Io(
+                Vec::new(),
+                Err((None, "read failed".into()))
+            )))
+        ))
+    );
+    assert_eq!(
+        popped(queues.pop_ready()),
+        Some((YIELDED, Seen::Cancelled(Box::new(Seen::Yield))))
+    );
+    assert_eq!(popped(queues.pop_ready()), Some((LATER, Seen::Start)));
+    assert!(queues.pop_ready().is_none());
+    queues.spawn(POPPED);
+    assert_eq!(popped(queues.pop_ready()), Some((POPPED, Seen::Start)));
+}
+
+#[test]
 fn port_matches_the_rust_queues() {
     let mut differences = 0u64;
     let mut cases = 0u64;

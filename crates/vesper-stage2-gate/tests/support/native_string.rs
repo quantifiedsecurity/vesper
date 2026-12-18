@@ -543,12 +543,25 @@ int main(int argc, char **argv) {
         case 'b': (void)hosted_subrange(0, 7); break;
         case 'r': (void)hosted_subrange(3, 1); break;
         case 's': (void)hosted_subrange(2, 3); break;
+        case 'e': (void)hosted_subrange(1, 2); break;
+        case 'i': (void)hosted_subrange(4, 4); break;
+        case 't': (void)hosted_subrange(0, 5); break;
         case 'x': (void)hosted_subrange(2, 7); break;
         case 'm': (void)hosted_subrange(0, UINT64_MAX); break;
         }
         return 1;
     }
-    return hosted_subrange(1, 6) != 10 || hosted_subrange(6, 6) != 5;
+    // Every pair of ordered UTF-8 boundaries of "hé界", including empty views.
+    const uint64_t boundaries[] = {0, 1, 3, 6};
+    const uint64_t fixed_length = 5;
+    const unsigned count = sizeof boundaries / sizeof boundaries[0];
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = i; j < count; ++j) {
+            uint64_t lo = boundaries[i], hi = boundaries[j];
+            if (hosted_subrange(lo, hi) != fixed_length + (hi - lo)) return 1;
+        }
+    }
+    return 0;
 }
 "#,
     )
@@ -569,6 +582,9 @@ int main(int argc, char **argv) {
         ("b", BOUNDS_DIAGNOSTIC),
         ("r", BOUNDS_DIAGNOSTIC),
         ("s", BOUNDARY_DIAGNOSTIC),
+        ("e", BOUNDARY_DIAGNOSTIC),
+        ("i", BOUNDARY_DIAGNOSTIC),
+        ("t", BOUNDARY_DIAGNOSTIC),
         ("x", BOUNDS_DIAGNOSTIC),
         ("m", BOUNDS_DIAGNOSTIC),
     ] {

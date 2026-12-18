@@ -29,6 +29,12 @@ use self::resource_grades::{
     symbol
 };
 
+use self::fission_views::{
+    EscrowView, ReapCapture, ViewOrigin, call_place, escrow_overlap, matching_origin, parent_bound,
+    reap_conflict, reap_ranges, view_index, view_source
+};
+use @vesper/check-core-typing::methods::{AS_SLICE, AS_SLICE_MUT, AS_BYTES, AS_STR};
+
 const REAPER: Str = "$reap$";
 // The pool proof has no free inputs; the solver still needs one wire.
 const POOL_PROOF_INPUTS: u64 = 1;
@@ -96,6 +102,9 @@ struct Proof {
     work: WorkVectors,
     ast: Ast,
     live: ChunkSeq[Ticket],
+    views: ChunkSeq[EscrowView],
+    origins: ChunkSeq[ViewOrigin],
+    view_floor: u64,
     invalid: Option[GateDiagnostic],
     more: ChunkSeq[GateDiagnostic],
     projection: u32,
@@ -441,7 +450,7 @@ copy struct Interval {
     hi: u64
 }
 
-fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
+fn slice_range(in a: Ast, x: ExprNode) -> Option[ExprNode] {
     if x.kind != EX_INDEX {
         return Option::None;
     }
@@ -449,6 +458,11 @@ fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
     if range.kind != EX_BINARY || !name_is(in a, range.a, in INTERVAL) {
         return Option::None;
     }
+    Option::Some(range)
+}
+
+fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
+    let range = slice_range(in a, x)?;
     let lo = number(in a, range.b)?;
     let hi = number(in a, range.c)?;
     if hi > lo {
@@ -573,19 +587,139 @@ fn same(in a: Ast, left: u32, right: u32) -> bool {
             || (x.kind == EX_FIELD && x.b == y.b && same(in a, x.a, y.a)))
 }
 
+copy struct SliceLocation {
+    base: u32,
+    lo: Option[u64],
+    hi: Option[u64]
+}
+
+// Descend through consecutive slice projections only. Field and element
+// projections change the coordinate system and must remain part of the base.
+fn slice_location(in a: Ast, base: u32, range: ExprNode) -> SliceLocation {
+    let mut at = base;
+    let mut lo = number(in a, range.b);
+    let mut hi = number(in a, range.c);
+    loop {
+        let parent = expr_at(in a, at);
+        if let Option::Some(bounds) = slice_range(in a, parent) {
+            let start = number(in a, bounds.b);
+            lo = parent_bound(start, lo);
+            hi = parent_bound(start, hi);
+            at = parent.a;
+        } else {
+            return SliceLocation { base: at, lo, hi };
+        }
+    }
+}
+
 fn prefix(in a: Ast, left: u32, right: u32) -> bool {
     let y = expr_at(in a, right);
     let x = expr_at(in a, left);
-    if let Option::Some(l) = interval(in a, x) {
-        if let Option::Some(r) = interval(in a, y) {
-            return l.lo < r.hi && r.lo < l.hi && same(in a, x.a, y.a);
+    if let Option::Some(l) = slice_range(in a, x) {
+        if let Option::Some(r) = slice_range(in a, y) {
+            let first = slice_location(in a, x.a, l);
+            let second = slice_location(in a, y.a, r);
+            return same(in a, first.base, second.base)
+                && reap_ranges(first.lo, first.hi, second.lo, second.hi);
         }
     }
     same(in a, left, right)
         || ((y.kind == EX_FIELD || y.kind == EX_INDEX) && prefix(in a, left, y.a))
 }
 
+fn view_of(in p: Proof, name: u32) -> u32 {
+    let index = view_index(in p.views, name);
+    view_source(in p.views, index, none())
+}
+
+// Record the underlying place for shared views and mutable slice loans.
+fn borrowed_place(in a: Ast, in p: Proof, id: u32) -> u32 {
+    let x = expr_at(in a, id);
+    let mut source = none();
+    if x.kind == EX_CALL && list_len(in a, x.c) == 0 {
+        let field = expr_at(in a, x.a);
+        if field.kind == EX_FIELD
+            && (name_is(in a, field.b, in AS_SLICE)
+                || name_is(in a, field.b, in AS_SLICE_MUT)
+                || name_is(in a, field.b, in AS_BYTES)
+                || name_is(in a, field.b, in AS_STR))
+        {
+            source = field.a;
+        }
+    } else if slice_range(in a, x).is_some() {
+        source = id;
+    } else if x.kind == EX_NAME {
+        return view_of(in p, x.a);
+    } else if (x.kind == EX_BLOCK || x.kind == EX_IF || x.kind == EX_MATCH)
+        && has_origin(in p, id, none())
+    {
+        return id;
+    }
+    if source == none() {
+        return none();
+    }
+    let prior = view_of(in p, root(in a, source));
+    if prior == none() { source } else { prior }
+}
+
+fn has_origin(in p: Proof, result: u32, place: u32) -> bool {
+    for i in 0..p.origins.len() {
+        if let Option::Some(row) = p.origins.try_get(i) {
+            if matching_origin(row, result, place == none() || row.place == place) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn add_origin(inout p: Proof, result: u32, place: u32) {
+    if !has_origin(in p, result, place) {
+        p.origins.push(ViewOrigin { result, place });
+    }
+}
+
+// Preserve possible sources before a block's lexical bindings leave scope.
+// Copy only distinct leaf places, including all arms of a nested choice.
+fn inherit_view(in a: Ast, inout p: Proof, result: u32, value: u32) {
+    if value == none() {
+        return;
+    }
+    let source = borrowed_place(in a, in p, value);
+    if source == none() {
+        return;
+    }
+    let term = expr_at(in a, source);
+    if term.kind == EX_NAME || term.kind == EX_FIELD || term.kind == EX_INDEX {
+        add_origin(inout p, result, source);
+    }
+    let count = p.origins.len();
+    for i in 0..count {
+        if let Option::Some(row) = p.origins.try_get(i) {
+            if row.result == source {
+                add_origin(inout p, result, row.place);
+            }
+        }
+    }
+}
+
+fn conflicts(in a: Ast, in p: Proof, loan: u32, place: u32) -> bool {
+    if prefix(in a, loan, place) || prefix(in a, place, loan) {
+        return true;
+    }
+    for i in 0..p.origins.len() {
+        if let Option::Some(row) = p.origins.try_get(i) {
+            let overlaps = prefix(in a, loan, row.place) || prefix(in a, row.place, loan);
+            if matching_origin(row, place, overlaps) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn frozen(in a: Ast, in p: Proof, id: u32) -> u32 {
+    let source = view_of(in p, root(in a, id));
     for i in 0..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
             if !t.active {
@@ -598,7 +732,12 @@ fn frozen(in a: Ast, in p: Proof, id: u32) -> u32 {
             for j in 0..list_len(in a, node.c) {
                 let b = arg(in a, node.c, j);
                 if b.pass == TyPass::Escrow
-                    && (prefix(in a, b.expr, id) || prefix(in a, id, b.expr))
+                    && escrow_overlap(
+                        conflicts(in a, in p, b.expr, id),
+                        source != none() && conflicts(in a, in p, b.expr, source),
+                        source,
+                        none()
+                    )
                 {
                     return t.name;
                 }
@@ -881,7 +1020,9 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             charge(in a, inout p, x, f, 0, g.effects, 1, false);
         }
     } else {
-        walk(in a, inout p, f, x.a, none());
+        // A method uses its receiver. The method name is not a disjoint field.
+        let place = call_place(callee.kind == EX_FIELD, x.a, callee.a);
+        walk(in a, inout p, f, place, none());
     }
     let args = call_args(in a, x, target, receiver);
     let mut claim = p.live.len();
@@ -915,6 +1056,7 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 continue;
             }
             if base == none()
+                || view_of(in p, base) != none()
                 || (pass != TyPass::Sink && pass != TyPass::Out)
                 || loan_bytes(in a, value, ty) == 0
             {
@@ -1770,8 +1912,26 @@ fn visit_stmt(in a: Ast, inout p: Proof, f: FnNode, stmt: StmtNode) {
         }
     }
     walk(in a, inout p, f, stmt.value, name);
+    let value = expr_at(in a, stmt.value);
+    if value.kind == EX_ASSIGN {
+        // Only a whole assignment statement in the binding's own block
+        // unconditionally replaces the old source on the following path.
+        let target = expr_at(in a, value.b);
+        if target.kind == EX_NAME {
+            let index = view_index(in p.views, target.a);
+            let source = borrowed_place(in a, in p, value.c);
+            if index >= p.view_floor && index < p.views.len() && source != none() {
+                let _ = p.views.try_set(index, EscrowView { name: target.a, source });
+            }
+        }
+    }
+    if name != none() {
+        let source = borrowed_place(in a, in p, stmt.value);
+        if source != none() || view_of(in p, name) != none() {
+            p.views.push(EscrowView { name, source });
+        }
+    }
     if stmt.kind == LET && pat.kind == PAT_CONSTRUCTOR {
-        let value = expr_at(in a, stmt.value);
         for i in 0..p.live.len() {
             if let Option::Some(t) = p.live.try_get(i) {
                 if t.active && value.kind == EX_NAME && t.name == value.a {
@@ -1995,43 +2155,96 @@ fn binder_before(in a: Ast, body: ExprNode, end: u64, name: u32) -> u32 {
     none()
 }
 
-// Validate both exits, even if a particular handler always resumes. A
-// loan may not expose a still-quarantined outer binding on the abort exit.
-fn check_slice(
-    in a: Ast,
-    inout p.{work.ids, work.flags, invalid, more, live}: Proof,
-    h: ExprNode,
-    cut: Cut,
-    at: ExprNode
-) {
-    let mut borrowed = take_vector[u32](inout p.work.ids);
-    let mut mutable = take_vector[bool](inout p.work.flags);
-    let mut escrowed = take_vector[bool](inout p.work.flags);
-    check_slice_with_buffers(
-        in a,
-        inout p,
-        h,
-        cut,
-        at,
-        inout borrowed,
-        inout mutable,
-        inout escrowed
-    );
-    return_vector[u32](inout p.work.ids, sink borrowed);
-    return_vector[bool](inout p.work.flags, sink mutable);
-    return_vector[bool](inout p.work.flags, sink escrowed);
+// All active loans stay frozen while rollback runs, including those from
+// an enclosing cut. Submissions have already checked mutual disjointness.
+fn frozen_captures(in a: Ast, in p: Proof) -> ChunkSeq[ReapCapture] {
+    let mut captures = ChunkSeq::new[ReapCapture]();
+    for i in 0..p.live.len() {
+        if let Option::Some(ticket) = p.live.try_get(i) {
+            if !ticket.active || ticket.bytes == 0 {
+                continue;
+            }
+            let node = expr_at(in a, ticket.call);
+            for j in 0..list_len(in a, node.c) {
+                let b = arg(in a, node.c, j);
+                if b.pass == TyPass::Escrow {
+                    let name = root(in a, b.expr);
+                    captures
+                        .push(ReapCapture { name, owner: name, place: b.expr, exclusive: true });
+                }
+            }
+        }
+    }
+    captures
 }
 
-fn check_slice_with_buffers(
+fn reap_places(in a: Ast, left: u32, right: u32) -> bool {
+    if left == none() || right == none() {
+        return false;
+    }
+    prefix(in a, left, right) || prefix(in a, right, left)
+}
+
+fn capture_place(
     in a: Ast,
-    inout p.{invalid, more, live}: Proof,
-    h: ExprNode,
-    cut: Cut,
-    at: ExprNode,
-    inout borrowed: ChunkSeq[u32],
-    inout mutable: ChunkSeq[bool],
-    inout escrowed: ChunkSeq[bool]
-) {
+    inout captures: ChunkSeq[ReapCapture],
+    before: u64,
+    q: ParamNode,
+    place: u32
+) -> bool {
+    let owner = if place == none() {
+        q.name
+    } else {
+        root(in a, place)
+    };
+    if owner == none() {
+        return false;
+    }
+    let current = ReapCapture { name: q.name, owner, place, exclusive: q.pass != TyPass::In };
+    for i in 0..before {
+        if let Option::Some(prior) = captures.try_get(i) {
+            if reap_conflict(current, prior, none(), reap_places(in a, place, prior.place)) {
+                return false;
+            }
+        }
+    }
+    captures.push(current);
+    true
+}
+
+fn capture_parameter(
+    in a: Ast,
+    in p: Proof,
+    inout captures: ChunkSeq[ReapCapture],
+    q: ParamNode
+) -> bool {
+    let before = captures.len();
+    let source = view_of(in p, q.name);
+    if (source == none() || root(in a, source) != none())
+        && !capture_place(in a, inout captures, before, q, source)
+    {
+        return false;
+    }
+    if source != none() {
+        // Alternative origins of the same parameter cannot conflict with
+        // one another. Compare each only with earlier parameters and loans.
+        for i in 0..p.origins.len() {
+            if let Option::Some(row) = p.origins.try_get(i) {
+                if row.result == source
+                    && !capture_place(in a, inout captures, before, q, row.place)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    captures.len() > before
+}
+
+// Validate both exits, even if a particular handler always resumes. A
+// loan may not expose a still-quarantined outer binding on the abort exit.
+fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
+    let mut captures = frozen_captures(in a, in p);
     for i in cut.floor..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
             if !t.active {
@@ -2043,7 +2256,7 @@ fn check_slice_with_buffers(
                 valid = true;
                 for j in 1..list_len(in a, r.params) {
                     let q = param(in a, r.params, j);
-                    let name = if q.pass == TyPass::Escrow {
+                    if q.pass == TyPass::Escrow {
                         let place = escrow_at(in a, t.call, loan);
                         if !loan_matches(in a, t, loan, q.ty) {
                             valid = false;
@@ -2057,23 +2270,9 @@ fn check_slice_with_buffers(
                         if binder_before(in a, cut.body, cut.index, base) == none() {
                             fail(inout p, at, GateReason::EscrowEscape);
                         }
-                        // The submission already checked place disjointness.
-                        // Only loans against ordinary named captures remain.
-                        base
-                    } else {
-                        q.name
-                    };
-                    for k in 0..borrowed.len() {
-                        if u32_at(in borrowed, k) == name
-                            && !(q.pass == TyPass::Escrow && escrowed.try_get(k).unwrap_or(false))
-                            && (q.pass != TyPass::In || mutable.try_get(k).unwrap_or(false))
-                        {
-                            fail(inout p, at, GateReason::ReapOverlap);
-                        }
+                    } else if !capture_parameter(in a, in p, inout captures, q) {
+                        fail(inout p, at, GateReason::ReapOverlap);
                     }
-                    borrowed.push(name);
-                    mutable.push(q.pass != TyPass::In);
-                    escrowed.push(q.pass == TyPass::Escrow);
                 }
                 valid = valid && escrow_at(in a, t.call, loan) == none();
             }
@@ -2251,7 +2450,12 @@ fn handler(in a: Ast, inout p: Proof, f: FnNode, id: u32) {
         walk(in a, inout p, f, h.d, none());
         return;
     }
+    let saved = p.view_floor;
+    let views = p.views.len();
+    p.view_floor = views;
     lower_cut(in a, inout p, f, id, h, expr_at(in a, h.d));
+    p.views.truncate(views);
+    p.view_floor = saved;
 }
 
 // Even an unconditional reap must typecheck the suffix and return arm.
@@ -2971,6 +3175,9 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             }
         },
         EX_BLOCK => {
+            let saved = p.view_floor;
+            let views = p.views.len();
+            p.view_floor = views;
             let floor = p.live.len();
             // The block whose statements from `from` on are still the
             // source's: each reaping `?` moves the rest into its `Ok` arm.
@@ -2986,7 +3193,10 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 }
             }
             walk(in a, inout p, f, x.b, none());
+            inherit_view(in a, inout p, id, x.b);
             p.live.truncate(floor);
+            p.views.truncate(views);
+            p.view_floor = saved;
         },
         EX_CALL => call(in a, inout p, f, id, binding),
         EX_HANDLE => handler(in a, inout p, f, id),
@@ -3010,6 +3220,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             while i < list_len(in a, x.b) {
                 let incoming = snapshot(in p);
                 walk(in a, inout p, f, list_at(in a, x.b, i), none());
+                inherit_view(in a, inout p, id, list_at(in a, x.b, i));
                 if i != 1 {
                     agree(inout p, in exits.as_slice(), x);
                 }
@@ -3027,10 +3238,24 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             let first = replace(inout p.live, sink incoming);
             walk(in a, inout p, f, x.c, none());
             agree(inout p, in first.as_slice(), x);
+            inherit_view(in a, inout p, id, x.b);
+            inherit_view(in a, inout p, id, x.c);
         },
         EX_BINARY | EX_ASSIGN | EX_FOR => {
             walk(in a, inout p, f, x.b, none());
             walk(in a, inout p, f, x.c, none());
+            if x.kind == EX_ASSIGN {
+                // A rebind in one branch must not erase another path's source.
+                let target = expr_at(in a, x.b);
+                let source = if target.kind == EX_NAME {
+                    view_of(in p, target.a)
+                } else {
+                    none()
+                };
+                if source != none() {
+                    inherit_view(in a, inout p, source, x.c);
+                }
+            }
         },
         EX_INDEX | EX_RANGE => {
             walk(in a, inout p, f, x.a, none());
@@ -3275,6 +3500,9 @@ fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fissi
         work: work_vectors(),
         ast: ast_clone_in_heap(in a),
         live: ChunkSeq::new[Ticket](),
+        views: ChunkSeq::new[EscrowView](),
+        origins: ChunkSeq::new[ViewOrigin](),
+        view_floor: 0,
         invalid: Option::None,
         more: ChunkSeq::new[GateDiagnostic](),
         projection: none(),
@@ -3298,6 +3526,8 @@ fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fissi
                 return Fission::FissionRejected(d, p.more);
             }
             p.live.truncate(0);
+            p.views.truncate(0);
+            p.origins.truncate(0);
         }
     }
     discharge(in a, inout p);

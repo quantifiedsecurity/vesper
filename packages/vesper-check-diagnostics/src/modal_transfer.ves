@@ -1,0 +1,262 @@
+// The caller builds this layout from the parser's individual modality
+// bits and the checker's private tags. The transfer functions derive the
+// masks for annotations, aliases, fields and crossings here.
+pub copy struct ModalBits {
+    pinned: u64,
+    contended: u64,
+    lifo: u64,
+    portable: u64,
+    uncontended: u64,
+    unordered: u64,
+    usage: u64,
+    external: u64,
+    erased: u64,
+    owned: u64
+}
+
+// Never persisted. A nested argument violated its own annotation before
+// joining its siblings, whose restrictions may be different.
+pub const INVALID_FLOOR: u64 = 4096;
+
+fn restrictions(m: ModalBits) -> u64 {
+    m.pinned | m.contended | m.lifo
+}
+
+pub fn annotation_facts(declared: u64, m: ModalBits) -> u64 {
+    declared & (restrictions(m) | m.erased)
+}
+
+pub fn declaration_seed(declared: u64, copyable: bool, m: ModalBits) -> u64 {
+    let own: u64 = if copyable { 0 } else { m.owned };
+    annotation_facts(declared, m) | own
+}
+
+pub fn merge_facts(previous: u64, child: u64, inherited: u64) -> u64 {
+    previous | (child & inherited)
+}
+
+pub fn inherit_alias(previous: u64, child: u64, m: ModalBits) -> u64 {
+    merge_facts(previous, child, restrictions(m) | m.erased | m.owned)
+}
+
+pub fn inherit_field(previous: u64, child: u64, m: ModalBits) -> u64 {
+    merge_facts(previous, child, restrictions(m) | m.external | m.owned)
+}
+
+pub fn finish_aggregate(bits: u64, declared: u64, empty: bool, m: ModalBits) -> u64 {
+    if empty && (declared & m.pinned) != 0 {
+        bits | m.external
+    } else {
+        bits
+    }
+}
+
+pub fn crossing_defaults(bits: u64, m: ModalBits) -> u64 {
+    let mut need: u64 = 0;
+    if (bits & m.pinned) == 0 {
+        need = need | m.portable;
+    }
+    if (bits & m.contended) == 0 {
+        need = need | m.uncontended;
+    }
+    if (bits & m.lifo) == 0 {
+        need = need | m.unordered;
+    }
+    need
+}
+
+pub fn crossing_conflict(actual: u64, required: u64, m: ModalBits) -> bool {
+    let both = actual | required;
+    let usage = required & m.usage;
+    (usage != 0 && (usage & (usage -% 1)) != 0)
+        || ((required & m.portable) != 0 && (both & m.pinned) != 0)
+        || ((required & m.uncontended) != 0 && (both & m.contended) != 0)
+        || ((required & m.unordered) != 0 && (both & m.lifo) != 0)
+}
+
+pub fn join_argument(previous: u64, child: u64, required: u64, m: ModalBits) -> u64 {
+    if crossing_conflict(child, required, m) {
+        previous | INVALID_FLOOR | child
+    } else {
+        previous | child
+    }
+}
+
+// The interner assigns fresh codes in each module. The decoder compares
+// codes from that same module, including the reserved ghost measure.
+pub copy enum Wrapper {
+    Plain,
+    Modes,
+    Ghost
+}
+
+pub fn type_wrapper(name: u32, modes: u32, ghost: u32, measure: u32) -> Wrapper {
+    if name == modes {
+        Wrapper::Modes
+    } else if name == ghost || name == measure {
+        Wrapper::Ghost
+    } else {
+        Wrapper::Plain
+    }
+}
+
+pub fn bound_matches(owner: u32, param: u32, row_owner: u32, row_param: u32) -> bool {
+    owner == row_owner && param == row_param
+}
+
+pub fn bound_bits(name: u32, modes: u32, ghost: u32, mask: u64, erased: u64) -> u64 {
+    if name == modes {
+        mask
+    } else if name == ghost {
+        erased
+    } else {
+        0
+    }
+}
+
+pub fn generic_restrictions(mask: u64, m: ModalBits) -> u64 {
+    let mut bits = mask & restrictions(m);
+    if (mask & m.portable) == 0 {
+        bits = bits | m.pinned;
+    }
+    if (mask & m.uncontended) == 0 {
+        bits = bits | m.contended;
+    }
+    bits
+}
+
+pub fn concrete_requirement(generic: bool, id: u32, absent: u32, kind: u8, infer: u8) -> bool {
+    !generic && id != absent && kind != infer
+}
+
+pub fn loses_order(actual: u64, required: u64, formal: u64, moved: bool, m: ModalBits) -> bool {
+    moved && (actual & m.lifo) != 0 && ((formal | required) & m.lifo) == 0
+}
+
+pub fn call_conflict(actual: u64, required: u64, exclusive: bool, m: ModalBits) -> bool {
+    crossing_conflict(actual, required, m) || (exclusive && (actual & m.contended) != 0)
+}
+
+pub copy enum SignatureSource {
+    Closure,
+    Declaration,
+    FunctionType,
+    Missing
+}
+
+pub fn signature_source(
+    closure: u32,
+    callable: u32,
+    absent: u32,
+    function_type: bool
+) -> SignatureSource {
+    if closure != absent {
+        SignatureSource::Closure
+    } else if callable != absent {
+        SignatureSource::Declaration
+    } else if function_type {
+        SignatureSource::FunctionType
+    } else {
+        SignatureSource::Missing
+    }
+}
+
+pub fn parameter_word(i: u64, pairs: bool, pair_words: u64) -> u64 {
+    if pairs { (i *% pair_words) +% 1 } else { i }
+}
+
+pub fn signature_conflict(provided: u64, expected: u64, argument: bool, m: ModalBits) -> bool {
+    if argument {
+        crossing_conflict(expected, crossing_defaults(provided, m), m)
+    } else {
+        crossing_conflict(provided, crossing_defaults(expected, m), m)
+    }
+}
+
+pub fn first_match(in hit: fn(u64) -> bool, i: u64, n: u64) -> u64 {
+    if n == 0 {
+        i
+    } else {
+        if hit(i) {
+            i
+        } else {
+            first_match(in hit, i +% 1, n -% 1)
+        }
+    }
+}
+
+pub fn row_matches[T: mod copy](
+    in rows: ChunkSeq[T],
+    in name: fn(T) -> u32,
+    i: u64,
+    key: u32
+) -> bool {
+    match rows.try_get(i) {
+        Some(row) => name(row) == key,
+        None => false,
+    }
+}
+
+pub fn declaration_index(
+    in adt_hit: fn(u64) -> bool,
+    in alias_hit: fn(u64) -> bool,
+    adts: u64,
+    aliases: u64
+) -> (u64, bool) {
+    let i = first_match(in adt_hit, 0, adts);
+    if i != adts {
+        (i, true)
+    } else {
+        let j = first_match(in alias_hit, 0, aliases);
+        (adts +% j, j != aliases)
+    }
+}
+
+// Function arenas include methods, effect operations and trait signatures.
+// Only the module's item list binds a bare function name.
+pub const ITEM_FUNCTION: u8 = 2;
+
+pub fn function_entry[I: mod copy, F: mod copy](
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[I],
+    in functions: ChunkSeq[F],
+    in kind: fn(I) -> u8,
+    in node: fn(I) -> u32,
+    in name: fn(F) -> u32,
+    at: u64,
+    key: u32,
+    absent: u32
+) -> u32 {
+    match order.try_get(at) {
+        Some(id) => match items.try_get(widen_u64(id)) {
+            Some(item) => if kind(item) == ITEM_FUNCTION {
+                let index = node(item);
+                if row_matches[F](in functions, in name, widen_u64(index), key) {
+                    index
+                } else {
+                    absent
+                }
+            } else {
+                absent
+            },
+            None => absent,
+        },
+        None => absent,
+    }
+}
+
+pub fn free_function(in entry: fn(u64) -> u32, count: u64, absent: u32) -> u32 {
+    let i = first_match(in |at| entry(at) != absent, 0, count);
+    entry(i)
+}
+
+// Search from the innermost binder. The absence sentinel is the length
+// of the stack, even when the stack is empty.
+pub fn last_match(in hit: fn(u64) -> bool, count: u64) -> u64 {
+    let distance = first_match(in |i| hit(count -% 1 -% i), 0, count);
+    if distance == count {
+        count
+    } else {
+        count -% 1 -% distance
+    }
+}

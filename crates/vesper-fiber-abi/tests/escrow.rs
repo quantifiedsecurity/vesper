@@ -4,7 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::task::Poll;
 use std::time::Instant;
-use vesper_fiber_abi::escrow::{CACHE_LINE_BYTES, PulseWorkerShard};
+use vesper_fiber_abi::abi::exit;
+use vesper_fiber_abi::escrow::{CACHE_LINE_BYTES, PulseWorkerShard, SharedWorker};
 
 struct CountAlloc;
 
@@ -28,6 +29,87 @@ unsafe impl GlobalAlloc for CountAlloc {
 
 #[global_allocator]
 static ALLOCATOR: CountAlloc = CountAlloc;
+
+#[test]
+fn shared_worker_claims_only_an_uncancelled_complete_batch() {
+    const TICKETS: usize = 3;
+    const POLLS_BEFORE_READY: usize = 3;
+    const FIRST: u64 = u64::MAX;
+    const EXITS: [u64; 5] = [
+        exit::COMPLETE,
+        exit::FAILED,
+        exit::CANCELLED,
+        exit::ABI_VIOLATION,
+        u64::MAX,
+    ];
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static ARGUMENT: Cell<u64> = const { Cell::new(0) };
+    }
+    fn compensate(_: &mut [u8], argument: u64) -> Poll<()> {
+        assert_eq!(argument, ARGUMENT.get());
+        let calls = CALLS.get();
+        CALLS.set(calls + 1);
+        if calls == POLLS_BEFORE_READY {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    let worker = SharedWorker::new(PulseWorkerShard::admit_batch(1, 1, 1, TICKETS).unwrap());
+    let before = ALLOCS.get();
+    assert!(
+        worker
+            .prepare_batch(TICKETS + 1, compensate, |_| panic!("oversize"))
+            .is_none()
+    );
+    let mut previous = None;
+    for status in EXITS {
+        for cancelled in [true, false] {
+            for count in (0..=TICKETS).rev() {
+                for at_exit in 0..=count {
+                    CALLS.set(0);
+                    ARGUMENT.set(if count == 0 { 0 } else { FIRST });
+                    let (lease, token) = worker.prepare_batch(count, compensate, |_| {}).unwrap();
+                    if let Some(stale) = previous.replace(token.clone()) {
+                        assert!(!stale.complete_at(0, 0));
+                    }
+                    assert!(!token.complete_at(usize::MAX, 0));
+                    for index in (0..at_exit).rev() {
+                        assert!(token.complete_at(index, FIRST - index as u64));
+                        assert!(!token.complete_at(index, 0));
+                    }
+                    worker.finish(lease, status, cancelled);
+                    if status == exit::COMPLETE && !cancelled && at_exit == count {
+                        assert_eq!(worker.poll_one(), None);
+                        assert_eq!(CALLS.get(), 0);
+                        continue;
+                    }
+                    for index in (at_exit..count).rev() {
+                        assert_eq!(worker.poll_one(), Some(Poll::Pending));
+                        assert_eq!(CALLS.get(), 0);
+                        assert!(token.complete_at(index, FIRST - index as u64));
+                    }
+                    for _ in 0..POLLS_BEFORE_READY {
+                        assert_eq!(worker.poll_one(), Some(Poll::Pending));
+                        assert_eq!(worker.pending(), 1);
+                        assert!(
+                            worker
+                                .prepare_batch(0, compensate, |_| panic!("premature reuse"))
+                                .is_none()
+                        );
+                    }
+                    assert_eq!(worker.poll_one(), Some(Poll::Ready(())));
+                    assert_eq!(worker.pending(), 0);
+                    assert_eq!(worker.poll_one(), None);
+                    assert_eq!(CALLS.get(), POLLS_BEFORE_READY + 1);
+                }
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+}
 
 #[test]
 fn every_ticket_needs_a_distinct_terminal_completion() {

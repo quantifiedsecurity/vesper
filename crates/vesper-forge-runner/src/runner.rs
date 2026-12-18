@@ -24,7 +24,7 @@ use crate::error::{RunnerError, io};
 use crate::identity::HostIdentity;
 use crate::key::{canonical_invocation, derivation_inputs};
 use crate::record::RawRecord;
-use crate::request::{MacroRequest, RequestError, RunnerLimits};
+use crate::request::{MacroRequest, MountGrants, RequestError, RunnerLimits};
 
 const RUN_PREFIX: &str = "macro-run-";
 /// Attempts at a fresh run directory name before giving up.
@@ -275,6 +275,16 @@ impl MacroRunner {
         request: &MacroRequest,
         tokens: Vec<Token>,
     ) -> Result<PreparedExecution, RunnerError> {
+        // Raw runs use mounts supplied directly by their trusted host.
+        self.prepare_with_grants(request, tokens, &[])
+    }
+
+    pub(crate) fn prepare_with_grants(
+        &self,
+        request: &MacroRequest,
+        tokens: Vec<Token>,
+        grants: &[&MountGrants],
+    ) -> Result<PreparedExecution, RunnerError> {
         request.validate(&self.caps)?;
         let invocation = Invocation::new(request.kind.step(), request.entry.clone())
             .with_args(request.args.iter().cloned())
@@ -298,6 +308,18 @@ impl MacroRunner {
                     guest_path: i.guest_path.clone(),
                     reason: e.to_string(),
                 })?;
+            // Check the same canonical path passed to the snapshotter, before
+            // ingesting any inputs or looking for a matching raw execution.
+            if !grants
+                .iter()
+                .all(|grant| grant.permits(&i.guest_path, &host))
+            {
+                return Err(RequestError::Mount {
+                    guest_path: i.guest_path.clone(),
+                    reason: "input directory is outside the expansion chain's grants".into(),
+                }
+                .into());
+            }
             for area in [self.store.root(), self.scratch.as_path()] {
                 if host.starts_with(area) || area.starts_with(&host) {
                     return Err(RequestError::LayoutOverlap {
@@ -474,6 +496,12 @@ impl MacroRunner {
                 "raw output {id} belongs to another execution, not {}",
                 prepared.key
             ));
+        }
+        if !prepared
+            .request
+            .admits_metering(record.fuel_consumed, record.peak_memory_bytes)
+        {
+            return Err("raw record metering exceeds the request".into());
         }
         Ok(Some((id, record)))
     }

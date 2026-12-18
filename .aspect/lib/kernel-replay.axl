@@ -1,0 +1,52 @@
+"""Replay fresh Lean artifacts with the repository's kernel helper."""
+
+load("./process.axl", "command")
+
+STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+AUDIT_SCHEMA_VERSION = 1
+# tools/proof-audit/Audit.lean validates this bound on each request.
+AUDIT_THEOREM_LIMIT = 128
+_AUDIT_TAG = "VESPER_PROOF_AUDIT_V1:"
+
+def _require(value, message):
+    if not value:
+        fail(message)
+
+def theorem_batches(names, required = {}):
+    _require(names and all([key in names for key in required]), "Missing required theorem")
+    _require(len({name: True for name in names}) == len(names), "Duplicate theorem across audit requests")
+    return [names[i:i + AUDIT_THEOREM_LIMIT] for i in range(0, len(names), AUDIT_THEOREM_LIMIT)]
+
+def kernel_replay(ctx, work, lean, prefix, module, names, required = {}):
+    axioms = {}
+    for index, batch in enumerate(theorem_batches(names, required)):
+        request = work + "/" + module + "-" + str(index) + ".json"
+        deps = {name: required[name] for name in batch if name in required}
+        axioms.update(_replay_batch(ctx, work, lean, prefix, module, batch, deps, request))
+    _require(sorted(axioms.keys()) == sorted(names), "Incomplete audit across requests")
+    return axioms
+
+def _replay_batch(ctx, work, lean, prefix, module, names, required, request):
+    ctx.std.fs.write(request, json.encode({
+        "schema_version": AUDIT_SCHEMA_VERSION,
+        "root": work,
+        "module": module,
+        "toolchain_prefix": prefix,
+        "theorems": names,
+    }))
+    result = command(ctx, lean, ["--run", "Audit.lean", request], work, {"LEAN_PATH": prefix + "/lib/lean"}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(result.status.success and "PANIC" not in result.stderr + result.stdout,
+             "Kernel replay failed for %s: %s%s" % (module, result.stderr, result.stdout))
+    _require(result.stdout.startswith(_AUDIT_TAG), "Missing proof audit response")
+    report = json.decode(result.stdout[len(_AUDIT_TAG):])
+    validate_report(names, report, required)
+    return {item["name"]: item["axioms"] for item in report["theorems"]}
+
+def validate_report(names, report, required):
+    _require(names and all([key in names for key in required]), "Missing required theorem")
+    _require(report["kernel_replayed"] and report["schema_version"] == AUDIT_SCHEMA_VERSION, "Expected kernel replay")
+    _require(sorted([item["name"] for item in report["theorems"]]) == sorted(names), "Incorrect theorem inventory")
+    for item in report["theorems"]:
+        _require(all([axiom in STANDARD_AXIOMS for axiom in item["axioms"]]), "Unexpected axiom in " + item["name"])
+        for dependency in required.get(item["name"], []):
+            _require(dependency in item["dependencies"], "Missing dependency %s in %s" % (dependency, item["name"]))

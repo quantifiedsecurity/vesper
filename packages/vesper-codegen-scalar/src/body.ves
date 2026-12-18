@@ -47,7 +47,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
-use @vesper/codegen-calls::instances::{contains_function};
+use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use super::{
@@ -1199,8 +1199,47 @@ pub fn source_location(start: u64, end: u64) -> u64 {
 }
 
 const PLAN_RECORD_WORDS: u64 = 6;
+const PLAN_INST_INDEX: u64 = 2;
 const PLAN_REQUEST_START: u64 = 3;
 const PLAN_REQUEST_END: u64 = 6;
+
+// The plan's record of each instruction, by its index in `f`.
+// Store one more than each word offset to distinguish a missing record.
+fn plan_records(
+    in program: Program,
+    in plan: ChunkSeq[u64],
+    base: u64,
+    first: u64,
+    start: u64,
+    to: u64
+) -> ChunkSeq[u64] {
+    let mut record: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut r = start;
+    loop {
+        if r >= to {
+            break;
+        }
+        let bi = u64_at(in plan, inc(r));
+        let ii = u64_at(in plan, add(r, PLAN_INST_INDEX));
+        let row = program.block(add(base, bi));
+        set(inout record, add(row.i0, ii) -% first, inc(r));
+        r = add(r, PLAN_RECORD_WORDS);
+    }
+    record
+}
+
+fn plan_offset(in record: ChunkSeq[u64], first: u64, x: u64) -> (u64, u64) {
+    let off = x -% first;
+    let rec = at(in record, off);
+    let planned = if rec == 0 { NONE64 } else { rec -% 1 };
+    (off, planned)
+}
+
+fn append_planned(in plan: ChunkSeq[u64], record_at: u64, inout words: ChunkSeq[u64]) {
+    for k in PLAN_REQUEST_START..PLAN_REQUEST_END {
+        words.push(u64_at(in plan, add(record_at, k)));
+    }
+}
 
 // `IntegerKind::wide`: `i128` (11) and `u128` (12).
 const KIND_WIDE_I128: u32 = 11;
@@ -1448,6 +1487,56 @@ pub struct Header {
     captures: u64,
     // the names a nested graph takes from outside (`external_captures`)
     capture_names: ChunkSeq[u64],
+}
+
+const BINARY_RHS: u64 = 2;
+
+impl Header {
+    fn value_index(in self, v: u64) -> u64 {
+        let x = at(in self.index, v);
+        if x == 0 { NONE64 } else { x -% 1 }
+    }
+
+    fn push_operand(in self, in program: Program, i: u64, inout ops: ChunkSeq[u64]) -> bool {
+        let v = self.value_index(program.op(i));
+        ops.push(v);
+        v != NONE64
+    }
+
+    fn binary_operands(in self, in program: Program, i: InstRow, inout ops: ChunkSeq[u64]) -> bool {
+        self.push_operand(in program, inc(i.a), inout ops)
+            && self.push_operand(in program, add(i.a, BINARY_RHS), inout ops)
+    }
+}
+
+fn select_planned_binary(planned: u64, lane: u64, inout kind: u64) -> bool {
+    if planned != NONE64 && lane == LANE_I64 {
+        kind = INST_PLANNED;
+        return true;
+    }
+    false
+}
+
+fn append_inst_header(
+    kind_word: u64,
+    dest: u64,
+    post: u64,
+    location: u64,
+    inout words: ChunkSeq[u64]
+) {
+    words.push(kind_word);
+    words.push(dest);
+    words.push(post);
+    // `set_location`'s offset (`native::source_loc`), or NONE64 for an
+    // instruction with no span.
+    words.push(location);
+}
+
+fn append_operands(in ops: ChunkSeq[u64], inout words: ChunkSeq[u64]) {
+    words.push(ops.len());
+    for k in 0..ops.len() {
+        words.push(u64_at(in ops, k));
+    }
 }
 
 fn hash_text(in text: Slice[u8]) -> u64 {
@@ -2094,7 +2183,7 @@ impl Gen {
     // represented by a pointer to its frame storage, just like a handler
     // result. Keep owning data, captured function values and borrows out
     // of this path: they need an independent lifetime or a specialized tag.
-    fn body_inline_type(inout self, t: u32) -> bool {
+    pub fn body_inline_type(inout self, t: u32) -> bool {
         if self.body_scalar_type(t) {
             return true;
         }
@@ -2308,7 +2397,25 @@ impl Gen {
         let result_def = default_type(inout self.ctx.types, ch.result);
         let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
         if !returns_function && !self.body_inline_type(ch.result) {
-            return false;
+            // A nested handled graph plans its own drop slots and moves
+            // the result into caller storage. Require a lexical handler
+            // for every ordinary effect before passing an owning product.
+            let syms = syms_new(inout self.ctx.names);
+            let effects = function_effects(in self.program, in self.ctx, f);
+            if !handler_inline_row(in self.ctx.types, in self.ctx.names, syms, effects)
+                || self.body_lane(result_def) != LANE_PRODUCT
+                || self.body_is_slice(result_def)
+                || contains_function(inout self.ctx.types, in self.ctx.world, result_def)
+            {
+                return false;
+            }
+            let row = self.ctx.types.row(effects);
+            for k in 0..widen_u64(row.n) {
+                let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+                if effect.name != syms.fail && !self.effect_in_scope(effect.name) {
+                    return false;
+                }
+            }
         }
         let mut has_function = returns_function;
         let worker = worker_loop_name(in self.ctx.names, f.name);
@@ -2904,8 +3011,7 @@ impl Gen {
 
     // The index of value `v`, or NONE64.
     fn body_value(in self, in h: Header, v: u64) -> u64 {
-        let x = at(in h.index, v);
-        if x == 0 { NONE64 } else { x -% 1 }
+        h.value_index(v)
     }
 
     // The index of local `name`, or NONE64.
@@ -2933,9 +3039,7 @@ impl Gen {
     // The value index of an operand word at `i`, pushed to `ops`; false
     // when the graph does not type it.
     fn body_operand(in self, in h: Header, i: u64, inout ops: ChunkSeq[u64]) -> bool {
-        let v = self.body_value(in h, self.program.op(i));
-        ops.push(v);
-        v != NONE64
+        h.push_operand(in self.program, i, inout ops)
     }
 
     // Classifies a 1-operand float intrinsic or conversion (`float_unary`)
@@ -3264,9 +3368,7 @@ impl Gen {
         inout kind: u64,
         inout extra: ChunkSeq[u64]
     ) -> bool {
-        if !self.body_operand(in h, inc(i.a), inout ops)
-            || !self.body_operand(in h, add(i.a, 2), inout ops)
-        {
+        if !h.binary_operands(in self.program, i, inout ops) {
             return false;
         }
         let t0 = n32(u64_at(in h.vty, u64_at(in ops, 0)));
@@ -3539,8 +3641,7 @@ impl Gen {
             }
             return self.body_equal(t0, t1, op, inout kind, inout extra);
         }
-        if planned != NONE64 && l0 == LANE_I64 {
-            kind = INST_PLANNED;
+        if select_planned_binary(planned, l0, inout kind) {
             return true;
         }
         if l0 == LANE_F32 || l0 == LANE_F64 {
@@ -6615,6 +6716,7 @@ impl Gen {
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_INLINE_CALL
+                && kind != INST_HANDLE_EFFECT
                 && kind != INST_PERFORM
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
@@ -6670,20 +6772,10 @@ impl Gen {
             o.push(reread_from);
             kind_word = kind_word | NO_READ;
         }
-        o.push(kind_word);
-        o.push(dest);
-        o.push(post);
-        // `set_location`'s offset (`native::source_loc`), or NONE64 for an
-        // instruction with no span.
-        o.push(location);
-        o.push(ops.len());
-        for k in 0..ops.len() {
-            o.push(u64_at(in ops, k));
-        }
+        append_inst_header(kind_word, dest, post, location, inout o);
+        append_operands(in ops, inout o);
         if kind == INST_PLANNED {
-            for k in PLAN_REQUEST_START..PLAN_REQUEST_END {
-                o.push(u64_at(in self.plan, add(planned, k)));
-            }
+            append_planned(in self.plan, planned, inout o);
         }
         for k in 0..extra.len() {
             o.push(u64_at(in extra, k));
@@ -10564,21 +10656,15 @@ impl Gen {
         self.body_fused_reads(in h, fi);
         self.wide_divisions = 0;
         let first = self.program.block(f.b0).i0;
-        // The plan's record of each instruction, by its index in `f`.
-        let mut record = self.take_words();
+        let record = plan_records(
+            in self.program,
+            in self.plan,
+            f.b0,
+            first,
+            u64_at(in self.plan_from, fi),
+            u64_at(in self.plan_to, fi)
+        );
         let mut tree = self.take_words();
-        let mut r = u64_at(in self.plan_from, fi);
-        let to = u64_at(in self.plan_to, fi);
-        loop {
-            if r >= to {
-                break;
-            }
-            let bi = u64_at(in self.plan, inc(r));
-            let ii = u64_at(in self.plan, add(r, 2));
-            let row = self.program.block(add(f.b0, bi));
-            set(inout record, add(row.i0, ii) -% first, inc(r));
-            r = add(r, PLAN_RECORD_WORDS);
-        }
         for k in 0..l.order.len() {
             let bi = u64_at(in l.order, k);
             let row = self.program.block(add(f.b0, bi));
@@ -11034,9 +11120,7 @@ impl Gen {
         inout builtin_calls: ChunkSeq[u64],
         inout block_words: ChunkSeq[u64]
     ) -> bool {
-        let off = x -% first;
-        let rec = at(in record, off);
-        let planned = if rec == 0 { NONE64 } else { rec -% 1 };
+        let (off, planned) = plan_offset(in record, first, x);
         let call = at(in slots.calls, off);
         self.handle_row = at(in slots.rows, off);
         self.handle_base = at(in slots.bases, off);
@@ -11590,10 +11674,8 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
     false
 }
 
-// Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
-// `Fail[E]` beside a capability effect that takes an argument. Read from
-// the row alone, so that marking every function interns no type.
-fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool {
+// Read the effect row from the graph header without interning a type.
+fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     let mut i = f.ha;
     let np = program.op(i);
     i = inc(i);
@@ -11604,7 +11686,15 @@ fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool
         i = add(i, 3);
     }
     let effects = n32(program.op(inc(i)));
-    let row = ctx.types.row(ctx.types.node(effects).r2);
+    ctx.types.node(effects).r2
+}
+
+fn inline_effect_row(in program: Program, in ctx: Ctx, ops: Ops, syms: Syms, f: FnRow) -> bool {
+    let effects = function_effects(in program, in ctx, f);
+    if handler_inline_row(in ctx.types, in ctx.names, syms, effects) {
+        return true;
+    }
+    let row = ctx.types.row(effects);
     if row.tail != 0 {
         return false;
     }
@@ -11694,9 +11784,10 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 // (`nested_entries_of`).
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let syms = syms_new(inout ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
-        if inline_fail_row(in program, in ctx, ops, f)
+        if inline_effect_row(in program, in ctx, ops, syms, f)
             || inline_function_param(in program, inout ctx, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));

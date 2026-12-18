@@ -34,8 +34,8 @@ use @vesper/place-ir::codes::{Op, Pat, Term};
 use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
-    contains_function, discover_roots, fail_only, function_value_instance, inline_expanded,
-    instance_key, is_root, ivars_new, program_facts, specialized, syms_new
+    contains_function, discover_roots, fail_only, function_value_instance, handler_inline_row,
+    inline_expanded, instance_key, is_root, ivars_new, program_facts, specialized, syms_new
 };
 use @vesper/codegen-calls::abi::{
     Errs, FnAbi, default_abi, internal, layout_facts, scalar, trace_entry_ok, uses_caller_slot
@@ -395,29 +395,47 @@ fn with_handle_aliases(in p: Program, f: FnRow, in locals: Locals) -> Locals {
     r#out
 }
 
-// `locals` and the locals declared by the nested graph that holds instruction
-// `ii` (the walk's `nested_locals_of`): a call in a handler's body lends
-// the locals the body declares itself.
-fn with_graph_locals(in p: Program, in locals: Locals, ii: u64) -> Locals {
-    let mut r#out = Locals { names: ChunkSeq::new[u32](), tys: ChunkSeq::new[u32]() };
-    r#out.names.extend(in locals.names.as_slice());
-    r#out.tys.extend(in locals.tys.as_slice());
-    for fi in 0..p.fn_count() {
+// The same nested instruction may occur in many specialized bodies.
+// Index its first enclosing function once. Repeated block scans allocate
+// a fresh row per visit in Stage 2, exhausting the executable builder heap.
+pub fn instruction_owners(in p: Program, needed: bool) -> ChunkSeq[u64] {
+    let mut owners = ChunkSeq::new[u64]();
+    if !needed {
+        return owners;
+    }
+    let absent = p.fn_count();
+    let count = p.insts.len();
+    owners.resize(count, absent);
+    for fi in 0..absent {
         let g = p.function(fi);
         for bi in g.b0..add(g.b0, g.bc) {
             let block = p.block(bi);
-            if ii < block.i0 || ii >= add(block.i0, block.ic) {
-                continue;
-            }
-            let own = header_locals(in p, g);
-            for j in 0..own.names.len() {
-                let name = u32_at(in own.names, j);
-                if !has_name(in r#out, name) {
-                    r#out.names.push(name);
-                    r#out.tys.push(u32_at(in own.tys, j));
+            let last = add(block.i0, block.ic);
+            let stop = if last < count { last } else { count };
+            for ii in block.i0..stop {
+                if u64_at(in owners, ii) == absent {
+                    let ok = owners.try_set(ii, fi);
                 }
             }
-            return r#out;
+        }
+    }
+    owners
+}
+
+// A call in a handler can lend both captured locals and its own locals.
+// A captured binding takes precedence over a same-named graph local.
+fn with_graph_locals(in p: Program, in locals: Locals, fi: u64) -> Locals {
+    let mut r#out = Locals { names: ChunkSeq::new[u32](), tys: ChunkSeq::new[u32]() };
+    r#out.names.extend(in locals.names.as_slice());
+    r#out.tys.extend(in locals.tys.as_slice());
+    if fi < p.fn_count() {
+        let own = header_locals(in p, p.function(fi));
+        for j in 0..own.names.len() {
+            let name = u32_at(in own.names, j);
+            if !has_name(in r#out, name) {
+                r#out.names.push(name);
+                r#out.tys.push(u32_at(in own.tys, j));
+            }
         }
     }
     r#out
@@ -707,6 +725,9 @@ fn inline_call_word(
     if t.node(f.result).kind != TyKind::Fn
         && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
         && !plain_aggregate(inout ls, inout t, inout names, in wd, f.result)
+        && !(handler_inline_row(in t, in names, k, f.row)
+            && !contains_function(inout t, in wd, f.result)
+            && aggregate_type(inout ls, inout t, inout names, in wd, f.result))
     {
         return NO_CALLEE;
     }
@@ -1410,6 +1431,7 @@ fn trampoline_word(
 // The call words of program function `fi`'s graph, appended to `o` after
 // their count.
 fn graph_calls(
+    in owners: ChunkSeq[u64],
     inout ls: Layouts,
     inout t: Types,
     inout names: Names,
@@ -1483,7 +1505,8 @@ fn graph_calls(
         let at = j *% NESTED_SITE_WORDS;
         let ii = nested.try_get(at).unwrap_or(0);
         let inst = p.inst(ii);
-        let own_locals = with_graph_locals(in p, in nested_locals, ii);
+        let owner = owners.try_get(ii).unwrap_or(p.fn_count());
+        let own_locals = with_graph_locals(in p, in nested_locals, owner);
         // A call in an inlined generic callee's graph is resolved under that
         // callee's instance (`call_function_into`'s `generic_vars`).
         let site_vars = site_instance_vars(inout t, in names, in d, in p, in nested, j, in vars);
@@ -1670,6 +1693,7 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
         }
         let ok = graph_of.try_set(name, inc(fi));
     }
+    let owners = instruction_owners(in p, !nested.is_empty());
     // program function -> where its `nested` entry starts
     let mut nested_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut e: u64 = 0;
@@ -1806,6 +1830,7 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
             let vars = task.found.vars_of(x);
             let own_nested = nested_of(in nested, in nested_at.as_slice(), g -% 1);
             graph_calls(
+                in owners,
                 inout ls,
                 inout c.types,
                 inout c.names,

@@ -91,10 +91,184 @@ fn main() -> u64 {
     );
 }
 
+/// The executable builder must pass the product address through both
+/// continuation entries, including the final return pattern.
+#[test]
+fn product_handler_state_follows_each_resumption() {
+    const SOURCE: &str = r#"copy struct Pair {
+    left: u64,
+    right: u64
+}
+
+linear effect Tick {
+    fn step(delta: u64) -> u64;
+}
+
+fn take(delta: u64) -> u64 eff [Tick] {
+    Tick::step(delta)
+}
+
+pub fn main() -> u64 {
+    let pair = Pair { left: 7, right: 13 };
+    handle Tick state s = pair in {
+        let a = take(2);
+        let b = take(3);
+        if a == 9 && b == 16 { 0 } else { 1 }
+    } with {
+        return (v, s) => if s.left == 7 && s.right == 13 { v } else { 2 },
+        step(delta, s, k) => k(s.left +% delta, Pair { left: s.right, right: s.left }),
+    }
+}
+"#;
+    let temp = Temp::package(SOURCE);
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let exe = temp
+            .0
+            .join("handler")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let build = support::vesper()
+            .arg("build")
+            .arg(&temp.0)
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "handler state {flags:?}: {run:?}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+// Exercise the package export path independently of the IR evaluator.
+// Encode both arguments so reversing the return bindings is observable.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn checked_byte_allocator_links_as_a_native_export() {
+    const SOURCE: &str =
+        include_str!("../../../tests/fixtures/lean_extract/arena/allocate_once.ves");
+    const LIBRARY: &str = "arena";
+    const DRIVER: &str = r#"#include <stdint.h>
+extern uint64_t vesper_arena_allocate_once(void);
+int main(void) {
+    const uint64_t expected = 812;
+    return vesper_arena_allocate_once() != expected;
+}
+"#;
+    let temp = Temp::package(SOURCE);
+    let object = temp.0.join("selected.o");
+    let build = compiler_for(&temp)
+        .args(["build", "--lib", "--target", TARGET, "--lib-name", LIBRARY])
+        .arg(&temp.0)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    link_and_run(&temp, &object, DRIVER);
+}
+
+// Emission sets a flag in the first root's task. Changing the count
+// instead consumes the handler facts as more tasks and loses both edges.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn named_entry_preserves_failure_handler_facts() {
+    const SOURCE: &str = r#"copy enum Fault { Missing }
+fn checked(x: u64) -> u64 eff [Fail[Fault]] {
+    if x == 0 { Fail::raise(Fault::Missing); }
+    x
+}
+pub fn resolve(x: u64) -> u64 {
+    handle Fail[Fault] in { checked(x) } with {
+        return value => value +% 1,
+        raise(_, _) => 7,
+    }
+}
+"#;
+    const DRIVER: &str = r#"#include <stdint.h>
+extern uint64_t resolve(uint64_t);
+int main(void) {
+    return resolve(0) != 7 || resolve(41) != 42;
+}
+"#;
+    const ENTRY: &str = "resolve";
+    let temp = Temp::package(SOURCE);
+    for flags in [&[][..], &["--no-opt"]] {
+        let object = temp.0.join("entry.o");
+        let build = compiler_for(&temp)
+            .arg("emit")
+            .arg(&temp.0)
+            .args([
+                "--emit", "object", "--entry", ENTRY, "--target", TARGET, "-o",
+            ])
+            .arg(&object)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{flags:?}: {build:?}");
+        link_and_run(&temp, &object, DRIVER);
+        fs::remove_file(object).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn compiler_for(temp: &Temp) -> std::process::Command {
+    if let Some(cli) = std::env::var_os("VESPER_CLI_WASM") {
+        let mut cmd = std::process::Command::new(
+            std::env::var_os("WASMTIME_BIN").expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
+        );
+        cmd.args(["run", "--dir"]).arg(&temp.0).arg(cli);
+        cmd
+    } else {
+        support::vesper()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn link_and_run(temp: &Temp, object: &std::path::Path, source: &str) {
+    let driver = temp.0.join("driver.c");
+    let exe = temp.0.join("driver");
+    fs::write(&driver, source).unwrap();
+    let link = std::process::Command::new("cc")
+        .arg(driver)
+        .arg(object)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    let run = std::process::Command::new(exe).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+}
+
 /// A scratch directory holding one program.
 struct Temp(PathBuf);
 
 impl Temp {
+    fn package(source: &str) -> Self {
+        let temp = Self::new(source);
+        fs::create_dir(temp.0.join("src")).unwrap();
+        fs::rename(temp.source(), temp.0.join("src/lib.ves")).unwrap();
+        fs::write(
+            temp.0.join("Loom.toml"),
+            r#"[package]
+name = "@test/handler"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        temp
+    }
+
     fn new(source: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "vesper-capability-effects-{}-{}",

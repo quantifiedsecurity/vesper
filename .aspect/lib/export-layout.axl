@@ -1,0 +1,188 @@
+"""Validate the word layouts in a freshly emitted native export interface."""
+
+# The export ABI uses eight-byte words on all of the supported targets.
+# A sequence is a handle. A slice or string is a three-word view.
+WORD_BYTES = 8
+_WORD_BITS = 64
+ADDRESS_SPACE = 1 << _WORD_BITS
+_MAX_WORDS = (ADDRESS_SPACE - 1) // WORD_BYTES
+_VIEW_WORDS = 3
+_TAG_WORDS = 1
+_FAIL_HEADER_WORDS = 1
+_WIDE_WORDS = 2
+_SCALARS = ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "usize", "isize", "f32", "f64", "bool", "Unit"]
+_WIDE = ["i128", "u128"]
+_SCALAR = "scalar"
+_NAMED = "named"
+_TUPLE = "tuple"
+_BOX = "box"
+_SLICE = "slice"
+_SEQ = "seq"
+_STR = "str"
+_OPAQUE = ["callback", "object", "extern"]
+_OPTION = "Option"
+_RESULT = "Result"
+_ATOMIC = "Atomic"
+_BUILTIN_ERRORS = ["ArithOverflow", "RuntimeError"]
+_RESULT_ARITY = 2
+_INOUT = "inout"
+
+def _children(node):
+    kind = node["kind"]
+    if kind == _NAMED:
+        return node["args"]
+    if kind == _TUPLE:
+        return node["items"]
+    if kind in [_SEQ, _SLICE]:
+        return [node["elem"]]
+    if kind == _BOX:
+        return [node["inner"]]
+    return []
+
+def _width(node, widths, types):
+    kind = node["kind"]
+    if kind == _SCALAR:
+        if node["name"] in _WIDE:
+            return _WIDE_WORDS
+        return 1 if node["name"] in _SCALARS else None
+    if kind == _TUPLE:
+        size = 0
+        for width in widths:
+            size += width
+        return max(1, size)
+    if kind in [_STR, _SLICE]:
+        return _VIEW_WORDS
+    if kind in [_BOX, _SEQ] or kind in _OPAQUE:
+        return 1
+    if kind != _NAMED:
+        return None
+    name = node["name"]
+    if name == _OPTION:
+        return _TAG_WORDS + widths[0] if len(widths) == 1 else None
+    if name == _RESULT:
+        return _TAG_WORDS + max(widths) if len(widths) == _RESULT_ARITY else None
+    if name == _ATOMIC:
+        return 1 if widths == [1] and node["args"][0]["kind"] == _SCALAR else None
+    if widths:
+        return None
+    if name in _BUILTIN_ERRORS:
+        return 1
+    return types.get(name, {}).get("words")
+
+def _words(ty, types, embedded = None):
+    # Postorder, without following nominal references recursively. Check
+    # every declaration separately, including types reachable behind boxes.
+    # Every JSON node contributes more than the two visits needed here.
+    pending = [(ty, False, True)]
+    sizes = []
+    for _ in range(len(json.encode(ty))):
+        node, ready, inline = pending.pop()
+        children = _children(node)
+        if children and not ready:
+            pending.append((node, True, inline))
+            inline = inline and node["kind"] not in [_BOX, _SLICE, _SEQ]
+            pending.extend([(child, False, inline) for child in children])
+            continue
+        width = _width(node, [sizes.pop() for _ in children], types)
+        if type(width) != "int" or width < 1 or width > _MAX_WORDS:
+            return None
+        if inline and embedded != None and node["kind"] == _NAMED and node["name"] in types:
+            embedded[node["name"]] = True
+        if not pending:
+            return width
+        sizes.append(width)
+    return None
+
+def _type_layout(name, decl, types, embedded):
+    variants = decl["variants"]
+    if not name or name != decl["name"] or not variants or type(decl["enum"]) != "bool":
+        return "invalid declaration"
+    if not decl["enum"] and (len(variants) != 1 or variants[0]["name"] != name):
+        return "invalid struct variant"
+    if type(decl["words"]) != "int" or decl["words"] > _MAX_WORDS:
+        return "invalid size"
+    payload = _TAG_WORDS if decl["enum"] else 0
+    maximum = 1
+    rows = {}
+    for variant in variants:
+        tag = variant["name"]
+        if not tag or tag in rows:
+            return "missing or duplicate variant"
+        fields = []
+        names = {}
+        cursor = payload
+        for field in variant["fields"]:
+            if not field["name"] or field["name"] in names:
+                return "missing or duplicate field"
+            names[field["name"]] = True
+            if type(field["offset"]) != "int" or field["offset"] != cursor:
+                return "non-contiguous field " + field["name"]
+            width = _words(field["ty"], types, embedded)
+            if not width:
+                return "unknown field layout " + field["name"]
+            fields.append((cursor * WORD_BYTES, width * WORD_BYTES))
+            cursor += width
+        maximum = max(maximum, cursor)
+        rows[tag] = fields
+    if maximum != decl["words"]:
+        return "declared size differs from the largest variant"
+    return {"size": maximum * WORD_BYTES, "payload_start": payload * WORD_BYTES, "variants": rows}
+
+def _passing_mode(ty, types, words, pointer, mutable = False):
+    # Match the distinction in vesper-codegen-export's plan. A one-word
+    # record is still an aggregate. A scalar of the same width is by value
+    # unless the call mutates it through an inout parameter.
+    if type(pointer) != "bool":
+        return False
+    if mutable or words > 1:
+        return pointer
+    kind = ty["kind"]
+    if kind == _NAMED and ty["name"] in types:
+        return pointer
+    if kind == _TUPLE:
+        return pointer == bool(ty["items"])
+    if kind in [_SCALAR, _BOX, _SEQ]:
+        return not pointer
+    # Leave opaque host types to the canonical signature comparison.
+    return True
+
+def checked_layouts(interface):
+    """Return byte layouts for all declarations or a diagnostic string."""
+    types = interface["types"]
+    layouts = {}
+    dependencies = {}
+    for name, decl in types.items():
+        dependencies[name] = {}
+        layout = _type_layout(name, decl, types, dependencies[name])
+        if type(layout) == "string":
+            return name + ": " + layout
+        layouts[name] = layout
+    # A direct nominal cycle can satisfy the arithmetic equations (e.g.
+    # T = struct { t: T }). Only indirect references may be recursive.
+    pending = dependencies.keys()
+    for _ in range(len(types)):
+        remaining = [name for name in pending if any([child in pending for child in dependencies[name]])]
+        if not remaining:
+            break
+        if remaining == pending:
+            return "recursive value layout: " + ", ".join(remaining)
+        pending = remaining
+    for f in interface["functions"]:
+        for param in f["params"]:
+            width = _words(param["ty"], types)
+            if not width:
+                return f["symbol"] + ": unknown parameter layout"
+            if not _passing_mode(param["ty"], types, width, param["pointer"], param.get("pass") == _INOUT):
+                return f["symbol"] + ": incorrect parameter passing mode"
+        result = _words(f["result"], types)
+        if not result or result != f["result_words"]:
+            return f["symbol"] + ": incorrect result width"
+        if not _passing_mode(f["result"], types, result, f["result_pointer"]):
+            return f["symbol"] + ": incorrect result passing mode"
+        errors = [_words(ty, types) for ty in f["errors"]]
+        if None in errors:
+            return f["symbol"] + ": unknown error layout"
+        failure = _FAIL_HEADER_WORDS + max(errors) if errors else None
+        if failure != f.get("fail_record_words"):
+            return f["symbol"] + ": incorrect failure record width"
+    return layouts

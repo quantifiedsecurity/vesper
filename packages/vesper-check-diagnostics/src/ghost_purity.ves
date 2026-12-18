@@ -1,32 +1,89 @@
 use @vesper/ast::{
-    Ast, ExprNode, EX_NAME, EX_CALL, EX_UNARY, EX_BINARY, expr_at, list_at, list_len, none,
-    GHOST_LET_OPERATOR
+    Ast, ExprNode, FnNode, EX_NAME, EX_FIELD, EX_CALL, EX_UNARY, EX_BINARY, expr_at, list_at,
+    list_len, none, GHOST_LET_OPERATOR
 };
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
-use self::modal_flow::{EX_INDEX, EX_TRY, EX_ASSIGN, EX_HANDLE, EX_LOOP, EX_FOR};
-use self::linear::{WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL};
+use self::modal_flow::{EX_INDEX, EX_TRY, EX_ASSIGN, EX_HANDLE, EX_LOOP, EX_FOR, bounded_for};
+use self::linear::{WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL, SEQ_NEW};
 use self::modes_4axis::{symbol};
 use self::unknown_types::{fn_node, param_node};
 use self::ghost::{erased, marked};
-use self::modal_resolve::{function_named};
+use self::modal_rows::{function_row};
+use self::modal_state::{ProofCall};
+use self::ghost_transfer::{ProofTarget, proof_header, proof_step};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 
 pub fn intrinsic(in a: Ast, name: u32) -> bool {
     name != none()
         && (name == symbol(in a, WRAPPING_ADD)
             || name == symbol(in a, WRAPPING_SUB)
-            || name == symbol(in a, WRAPPING_MUL))
+            || name == symbol(in a, WRAPPING_MUL)
+            || name == symbol(in a, SEQ_NEW))
+}
+
+const LEN_METHOD: Str = "len";
+const IS_EMPTY_METHOD: Str = "is_empty";
+const TRY_GET_METHOD: Str = "try_get";
+const GET_METHOD: Str = "get";
+const LAST_METHOD: Str = "last";
+const AS_SLICE_METHOD: Str = "as_slice";
+
+// Builtin collection reads: they neither write nor diverge, so a proof may
+// call them like the wrapping intrinsics.
+pub fn pure_builtin_method(in a: Ast, name: u32) -> bool {
+    name != none()
+        && (name == symbol(in a, LEN_METHOD)
+            || name == symbol(in a, IS_EMPTY_METHOD)
+            || name == symbol(in a, TRY_GET_METHOD)
+            || name == symbol(in a, GET_METHOD)
+            || name == symbol(in a, LAST_METHOD)
+            || name == symbol(in a, AS_SLICE_METHOD))
+}
+
+const PUSH_METHOD: Str = "push";
+const EXTEND_METHOD: Str = "extend";
+const TRY_SET_METHOD: Str = "try_set";
+const POP_METHOD: Str = "pop";
+const CLEAR_METHOD: Str = "clear";
+const TRUNCATE_METHOD: Str = "truncate";
+
+// Builtin collection writes: harmless in a proof when they update a value the
+// function owns (see `local_receiver`).
+pub fn builtin_mutator(in a: Ast, name: u32) -> bool {
+    name != none()
+        && (name == symbol(in a, PUSH_METHOD)
+            || name == symbol(in a, EXTEND_METHOD)
+            || name == symbol(in a, TRY_SET_METHOD)
+            || name == symbol(in a, POP_METHOD)
+            || name == symbol(in a, CLEAR_METHOD)
+            || name == symbol(in a, TRUNCATE_METHOD))
+}
+
+// The receiver path starts at a local of function `owner`, not a parameter.
+pub fn local_receiver(in a: Ast, owner: u32, receiver: u32) -> bool {
+    let mut x = expr_at(in a, receiver);
+    while x.kind == EX_FIELD {
+        x = expr_at(in a, x.a);
+    }
+    if x.kind != EX_NAME {
+        return false;
+    }
+    let f = fn_node(in a, owner);
+    for j in 0..list_len(in a, f.params) {
+        if param_node(in a, list_at(in a, f.params, j)).name == x.a {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn pure_signature(in a: Ast, id: u32) -> bool {
     let f = fn_node(in a, id);
-    if f.body == none() {
-        return false;
-    }
     if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
-        return row.tail == none() && list_len(in a, row.instances) == 0;
+        return proof_header(f.body, none(), row.tail, list_len(in a, row.instances));
     }
-    true
+    proof_header(f.body, none(), none(), 0)
 }
 
 // A function whose result is erased but whose body is runtime code: it writes
@@ -65,60 +122,299 @@ pub fn runtime_ghost_call(in a: Ast, value: u32) -> bool {
     if target.kind != EX_NAME {
         return false;
     }
-    let f = function_named(in a, target.a);
+    let f = function_row(in a.m_items, in a.items.items, in a.fns.items, target.a, none());
     f != none() && ghost_result_of_runtime(in a, f)
 }
 
-// Only total, acyclic calls can disappear. Check transitively, including
-// helpers whose signature happens to have an empty effect row.
-pub fn total(
+copy struct Visit {
+    active: bool,
+    checked: bool
+}
+
+// Record every call during the regular lexical traversal. Waiting until
+// every body has been visited lets a proof call a later declaration.
+pub fn check_proof_calls(
     in a: Ast,
-    id: u32,
-    inout active: ChunkSeq[u32],
+    in calls: ChunkSeq[ProofCall],
+    inout error: Option[GateDiagnostic],
     inout ops: ChunkSeq[ExprNode]
 ) -> bool {
-    for i in 0..active.len() {
-        if active.try_get(i) == Option::Some(id) {
+    let mut roots = false;
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            roots = roots || c.erased;
+        }
+    }
+    if !roots {
+        return false;
+    }
+    let mut sites = ChunkSeq::new[bool]();
+    for _ in 0..a.exprs.len() {
+        sites.push(false);
+    }
+    let mut state = ChunkSeq::new[Visit]();
+    for _ in 0..a.fns.len() {
+        state.push(Visit { active: false, checked: false });
+    }
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            let _ = sites.try_set(widen_u64(c.site), true);
+        }
+    }
+    let unproved = proof_bodies(in a, in calls, in sites, inout ops);
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            if c.erased && !total(in a, c, in calls, in unproved, inout state) {
+                let e = expr_at(in a, c.site);
+                reject_gate(
+                    inout error,
+                    GateReason::GhostEffect,
+                    widen_u64(e.start),
+                    widen_u64(e.end)
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A proof function may update its own locals; it may not write through a
+// parameter, the only places its caller can see.
+fn body_local_write(in a: Ast, f: FnNode, x: ExprNode) -> bool {
+    let target = expr_at(in a, x.b);
+    if target.kind != EX_NAME {
+        return false;
+    }
+    for j in 0..list_len(in a, f.params) {
+        if param_node(in a, list_at(in a, f.params, j)).name == target.a {
             return false;
         }
     }
-    if !pure_signature(in a, id) {
-        return false;
+    true
+}
+
+// The functions a proof can reach through checked calls.
+fn proof_reach(in a: Ast, in calls: ChunkSeq[ProofCall]) -> ChunkSeq[u32] {
+    let mut seen = ChunkSeq::new[bool]();
+    for _ in 0..a.fns.len() {
+        seen.push(false);
     }
-    let f = fn_node(in a, id);
-    active.push(id);
+    let mut reached = ChunkSeq::new[u32]();
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            if c.erased && c.kind == ProofTarget::CheckedCallee {
+                reach_one(inout seen, inout reached, c.target);
+            }
+        }
+    }
+    let mut next: u64 = 0;
+    while next < reached.len() {
+        let owner = reached.try_get(next).unwrap_or(none());
+        next = next +% 1;
+        for i in 0..calls.len() {
+            if let Option::Some(c) = calls.try_get(i) {
+                if c.owner == owner && c.kind == ProofTarget::CheckedCallee {
+                    reach_one(inout seen, inout reached, c.target);
+                }
+            }
+        }
+    }
+    reached
+}
+
+fn reach_one(inout seen: ChunkSeq[bool], inout reached: ChunkSeq[u32], id: u32) {
+    if seen.try_get(widen_u64(id)) == Option::Some(false) {
+        let _ = seen.try_set(widen_u64(id), true);
+        reached.push(id);
+    }
+}
+
+// One pass over the program marks each reachable function whose body loops,
+// handles, writes a caller place, indexes, or makes a call the lexical
+// traversal did not record. Scanning every expression once per callee does
+// not scale to a whole package.
+fn proof_bodies(
+    in a: Ast,
+    in calls: ChunkSeq[ProofCall],
+    in sites: ChunkSeq[bool],
+    inout ops: ChunkSeq[ExprNode]
+) -> ChunkSeq[bool] {
+    let reached = proof_reach(in a, in calls);
+    let mut unproved = ChunkSeq::new[bool]();
+    for _ in 0..a.fns.len() {
+        unproved.push(false);
+    }
+    let mut bodies = ChunkSeq::new[FnNode]();
+    for k in 0..reached.len() {
+        bodies.push(fn_node(in a, reached.try_get(k).unwrap_or(none())));
+    }
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, n32(i));
-        if x.start < f.start || x.end > f.end {
-            continue;
-        }
-        if x.kind == EX_LOOP
+        let operator = x.kind == EX_BINARY || x.kind == EX_UNARY;
+        let relevant = operator
+            || x.kind == EX_CALL
+            || x.kind == EX_LOOP
             || x.kind == EX_FOR
             || x.kind == EX_TRY
             || x.kind == EX_HANDLE
             || x.kind == EX_ASSIGN
-            || x.kind == EX_INDEX
-        {
-            return false;
+            || x.kind == EX_INDEX;
+        if !relevant {
+            continue;
         }
-        if x.kind == EX_BINARY || x.kind == EX_UNARY {
+        let mut inside = false;
+        for k in 0..bodies.len() {
+            if let Option::Some(f) = bodies.try_get(k) {
+                if x.start < f.start || x.end > f.end {
+                    continue;
+                }
+                inside = true;
+                // A call skipped by lexical resolution supplies no evidence.
+                let unrecorded = x.kind == EX_CALL && sites.try_get(i) != Option::Some(true);
+                let refused = x.kind == EX_LOOP
+                    || (x.kind == EX_FOR && !bounded_for(in a, x))
+                    || x.kind == EX_TRY
+                    || x.kind == EX_HANDLE
+                    || (x.kind == EX_ASSIGN && !body_local_write(in a, f, x))
+                    || x.kind == EX_INDEX
+                    || unrecorded;
+                if refused {
+                    let id = reached.try_get(k).unwrap_or(none());
+                    let _ = unproved.try_set(widen_u64(id), true);
+                }
+            }
+        }
+        if inside && operator {
             ops.push(x);
         }
-        if x.kind == EX_CALL {
-            let target = expr_at(in a, x.a);
-            if target.kind == EX_NAME
-                && intrinsic(in a, target.a)
-                && function_named(in a, target.a) == none()
-            {
-                continue;
-            }
-            if target.kind != EX_NAME
-                || !total(in a, function_named(in a, target.a), inout active, inout ops)
-            {
+    }
+    unproved
+}
+
+fn total(
+    in a: Ast,
+    call: ProofCall,
+    in calls: ChunkSeq[ProofCall],
+    in unproved: ChunkSeq[bool],
+    inout state: ChunkSeq[Visit]
+) -> bool {
+    match call.kind {
+        ProofTarget::CheckedIntrinsic => return true,
+        ProofTarget::UnprovedCall => return false,
+        ProofTarget::CheckedCallee => {},
+    }
+    let id = call.target;
+    let index = widen_u64(id);
+    let visit = match state.try_get(index) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if visit.checked {
+        return true;
+    }
+    if !proof_step(visit.active, pure_signature(in a, id)) {
+        return false;
+    }
+    let entered = state.try_set(index, Visit { active: true, checked: false });
+    if !entered {
+        return false;
+    }
+    // Follow every lexical edge, including calls with generated spans.
+    for i in 0..calls.len() {
+        if let Option::Some(child) = calls.try_get(i) {
+            if child.owner == id && !total(in a, child, in calls, in unproved, inout state) {
                 return false;
             }
         }
     }
-    active.pop();
-    true
+    if unproved.try_get(index) == Option::Some(true) {
+        return false;
+    }
+    state.try_set(index, Visit { active: false, checked: true })
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use self::modal_check::{check_modal};
+
+    fn ghost_outcome(in src: Str, accepted: bool) -> bool {
+        let a = lower_source(in src).ast;
+        let mut err: Option[GateDiagnostic] = Option::None;
+        let mut ops = ChunkSeq::new[ExprNode]();
+        let rejected = check_modal(in a, inout err, inout ops);
+        match err {
+            Option::Some(d) => !accepted && rejected && d.reason == GateReason::GhostEffect,
+            Option::None => accepted && !rejected,
+        }
+    }
+
+    fn test_unshadowed_wrapping() -> bool {
+        ghost_outcome(in "pub fn main() -> u64 { let @0 x = wrapping_add(40u64, 2u64); 42 }", true)
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } pub fn main() -> u64 { let wrapping_add = || rec(); let @0 x = wrapping_add(); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } fn invoke(wrapping_add: copy fn() -> u64) -> u64 { wrapping_add() } pub fn main() -> u64 { let @0 x = invoke(rec); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn helper() -> u64 { 7 } fn rec() -> u64 { rec() } fn invoke() -> u64 { let wrapping_add = rec; wrapping_add() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                false
+            )
+    }
+
+    fn test_lexical_targets() -> bool {
+        ghost_outcome(
+            in "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke(helper: copy fn() -> u64) -> u64 { helper() } pub fn main() -> u64 { let @0 x = invoke(rec); 42 }",
+            false
+        )
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke() -> u64 { let helper = rec; helper() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } fn invoke(f: copy fn() -> u64) -> u64 { f() } pub fn main() -> u64 { let @0 x = invoke(rec); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn helper() -> u64 { 7 } fn invoke() -> u64 { let rec = helper; rec() } fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                true
+            )
+    }
+
+    fn test_acyclic_calls() -> bool {
+        ghost_outcome(
+            in "fn helper() -> u64 { 7 } fn invoke() -> u64 { helper() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+            true
+        )
+            && ghost_outcome(
+                in "pub fn main() -> u64 { let @0 x = invoke(); 42 } fn invoke() -> u64 { wrapping_add(ok(),ok()) } fn ok() -> u64 { 7 }",
+                true
+            )
+            && ghost_outcome(
+                in "fn a() -> u64 { b() } fn b() -> u64 { a() } pub fn main() -> u64 { let @0 x = a(); 42 }",
+                false
+            )
+    }
+
+    fn test_alias_provenance() -> bool {
+        ghost_outcome(
+            in "fn helper() -> u64 { 7 } pub fn main() -> u64 { let f = helper; let g = f; let @0 x = g(); 42 }",
+            true
+        )
+            && ghost_outcome(
+                in "fn helper() -> u64 { 7 } fn invoke() -> u64 { let mut f = helper; f() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                false
+            )
+    }
+
+    fn test_runtime_recursion() -> bool {
+        ghost_outcome(
+            in "fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = rec(); 42 }",
+            false
+        )
+            && ghost_outcome(in "fn rec() -> u64 { rec() } pub fn main() -> u64 { rec() }", true)
+    }
 }

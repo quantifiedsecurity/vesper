@@ -7,7 +7,7 @@ load("./lib/elf-exports.axl", "aarch64_exports")
 load("./lib/flip-statistics.axl", "natural")
 load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "receipt_source")
 load("./lib/place-ir-blocks.axl", "lean_blocks")
-load("./lib/lean-modules.axl", _modules = "lean_modules", _topological = "lean_order")
+load("./lib/lean-modules.axl", "lean_source_args", _modules = "lean_modules", _topological = "lean_order")
 load("./lib/process.axl", "capture", "exit_code", "root_path", "scratch_dir")
 
 _MAX_DECLINES = 0
@@ -49,10 +49,9 @@ _BTREE_LEAF_COPY_HEADER = """fn copy_leaf_range[T: mod copy](
     fallback: T
 ) {"""
 _BTREE_LEAF_COPY_PROOF = "tests/fixtures/lean_extract/btree_leaf_copy.proofs.lean"
-# The emitted executable group starts at the first CFG block of the copy and
-# ends with the entry function itself.
-_BTREE_COPY_EXECUTABLE = "\nmutual\n  partial def «$block_copy_leaf_range_0» "
-_BTREE_COPY_ENTRY = "\n  partial def «copy_leaf_range» "
+_BTREE_COPY_GROUP = "\nmutual\n"
+_BTREE_COPY_NAME = "copy_leaf_range"
+_BTREE_COPY_BLOCKS = ["$block_copy_leaf_range_0", "$block_copy_leaf_range_1"]
 _BTREE_COPY_COMPANION = "\nend\nmutual\n  def «copy_leaf_range$fuel» "
 _CLIF_CAST_SOURCE = "packages/vesper-clif/src/lib.ves"
 _CLIF_CAST_HEADERS = ["pub fn w(x: u32) -> u64 {", "pub fn n32(x: u64) -> u32 {"]
@@ -168,7 +167,7 @@ def _spawn(ctx, cwd, argv, env, path):
     return struct(child = child, stdout = stdout, stderr = stderr, started = monotonic_ns(), program = argv[0])
 
 def _read_result(ctx, job):
-    return struct(stdout = str(ctx.std.fs.open(job.stdout).read()), stderr = str(ctx.std.fs.open(job.stderr).read()))
+    return struct(stdout = ctx.std.fs.read_to_string(job.stdout), stderr = ctx.std.fs.read_to_string(job.stderr))
 
 def _cancel(jobs):
     for job in jobs:
@@ -210,22 +209,26 @@ _CORRESPONDENCE_PLACE_IR = {
 _UNANSWERED = {}
 _NOT_YET = "not yet in the Rust-free vesper"
 
-# Fixtures whose proofs are not a standalone module: they take the exported
-# instruction lists of a native build as inputs. The loop over the fixtures
-# leaves them out, and `_extract_aarch64_exports` replays them against the
-# code of the aarch64 object it builds. The Rust test that supplied the lists
-# (`extracted_word_operations_refine_aarch64_exports`) was deleted with the
-# Rust compiler (#7751).
-_NATIVE_CODE_PROOFS = ["state_exports"]
+# Build both a standalone unit and the package with its linked drivers.
 _AARCH64_TARGET = "aarch64-unknown-linux-gnu"
 _AARCH64_LIBRARY = "refinement"
 _AARCH64_SYMBOL_PREFIX = "vesper_" + _AARCH64_LIBRARY + "_"
 _AARCH64_MODULE = "Aarch64Exports"
-_AARCH64_STATE_FIXTURE = "tests/fixtures/lean_extract/state_exports"
+_STATE_FIXTURE = "state_exports"
+_AARCH64_STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE
 _AARCH64_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
 _AARCH64_MAIN = "fn main() -> u64 { saturating_add_u64(inc(40), 1) }\n"
 _AARCH64_SCALAR_HEADERS = [(_CLIF_CAST_SOURCE, "pub fn inc(x: u64) -> u64 {"), (_SATURATING_SOURCE, "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {")]
-_AARCH64_EXPORTS = ["inc", "saturating_add_u64", "add_if", "replace", "guarded"]
+_STATE_INPUT = "in"
+_STATE_BORROW = "inout"
+_STATE_ARGUMENTS = {
+    "inc": [_STATE_INPUT],
+    "saturating_add_u64": [_STATE_INPUT, _STATE_INPUT],
+    "add_if": [_STATE_BORROW, _STATE_INPUT],
+    "replace": [_STATE_BORROW, _STATE_INPUT],
+    "guarded": [_STATE_BORROW, _STATE_INPUT],
+}
+_AARCH64_EXPORTS = _STATE_ARGUMENTS.keys()
 _LLD = "ld.lld"
 _ADVANCE_FIXTURE = "tests/fixtures/lean_extract/decreases"
 _ADVANCE_ENTRY_END = "fn advance_last("
@@ -268,10 +271,17 @@ def _extract_btree_leaf_entry(ctx, repository, compiler, destination, package):
     ctx.std.fs.write(package + "/BTreeLeafEntry.lean", "\n".join(["import BTreeArenaWords", extracted, proof]))
 
 def _btree_copy_proof_model(extracted):
-    preamble, executable, definitions = extracted.partition(_BTREE_COPY_EXECUTABLE)
-    omitted, boundary, companion = definitions.partition(_BTREE_COPY_COMPANION)
-    _require(executable and boundary, "expected the emitted leaf copy and its fuel companion")
-    _require(_BTREE_COPY_ENTRY in omitted, "expected the leaf copy entry function in the executable group")
+    definitions, boundary, companion = extracted.partition(_BTREE_COPY_COMPANION)
+    preamble, executable, group = definitions.rpartition(_BTREE_COPY_GROUP)
+    _require(executable and boundary and _BTREE_COPY_COMPANION not in companion,
+             "expected the emitted leaf copy and its fuel companion")
+    # Stage 2 prints the two recursive loop blocks before their entry.
+    # Recognize only that exact family or the single-entry printer. Never
+    # discard a different declaration from the group with the executable.
+    headers = [_function_header(line) for line in group.splitlines()]
+    _require(all([prefix == _PARTIAL_DEF for prefix, _ in headers]) and
+             [name for _, name in headers] in [[_BTREE_COPY_NAME], _BTREE_COPY_BLOCKS + [_BTREE_COPY_NAME]],
+             "unexpected leaf copy executable family")
     # Keep the fresh companion's body verbatim. The proof model needs only its
     # total fuel semantics, so exclude the executable group and skip codegen.
     model = preamble + "\nmutual\n  noncomputable def «copy_leaf_range$fuel» " + companion
@@ -351,7 +361,7 @@ _NIBBLE_MASK = (1 << _NIBBLE_BITS) - 1
 def _word_hex(word):
     return "0x" + "".join([_HEX_DIGITS[(word >> (_NIBBLE_BITS * place)) & _NIBBLE_MASK] for place in range(_WORD_NIBBLES - 1, -1, -1)])
 
-def _linker(ctx, lean):
+def _toolchain_linker(ctx, lean):
     # The Lean toolchain ships LLD beside `lean`. Without it the exports are
     # checked on the relocatable object alone, as the deleted Rust test did.
     lld = _parent(lean) + "/" + _LLD
@@ -497,7 +507,869 @@ def _input_module(model, ir, functions):
         "",
     ])
 
-def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False, lld = None, build = _run):
+_STATE_ABI = "vesper.native.export-abi/2"
+_STATE_WORD = {"kind": "scalar", "name": "u64"}
+_ELF_OBJECT = "Relocatable"
+_ELF_IMAGE = "Executable"
+_STATE_MANIFEST = """[package]
+name = "@test/refinement"
+version = "0.1.0"
+edition = "2026"
+"""
+_ARM_INSTRUCTION_BYTES = 4
+_BYTE_RADIX = 256
+_ARM_FORMAT = "elf64-littleaarch64"
+_ELF_FUNCTION = "Function"
+_ELF_GLOBAL = "Global"
+_ELF_EXEC = "SHF_EXECINSTR"
+_ELF_ALLOC = "SHF_ALLOC"
+_ELF_RELOCATIONS = ["SHT_REL", "SHT_RELA"]
+
+# llvm-readobj supplies section bytes, never disassembly or reassembled text.
+# Reject unresolved relocations and select by section index: all five text
+# sections can have the same name and the same section-relative address.
+def _state_words(obj, name):
+    return _symbol_units(obj, _state_label(name), _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+
+def _little_endian(data):
+    value = 0
+    for byte in reversed(data):
+        value = value * _BYTE_RADIX + byte
+    return value
+
+def _symbol_units(obj, label, expected, width, binding = _ELF_GLOBAL):
+    _require(obj["FileSummary"]["Format"] == expected, "expected ELF format " + expected)
+    matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
+    _require(len(matches) == 1, "expected one symbol " + label)
+    symbol = matches[0]
+    _require(symbol["Binding"]["Name"] == binding and symbol["Type"]["Name"] == _ELF_FUNCTION, "expected exported function " + label)
+    index = symbol["Section"]["Value"]
+    sections = [s["Section"] for s in obj["Sections"]]
+    _require(not [s for s in sections if s["Type"]["Name"] in _ELF_RELOCATIONS and s["Info"] == index], "unresolved relocations for " + label)
+    section = sections[index]
+    flags = [f["Name"] for f in section["Flags"]["Flags"]]
+    _require(section["Index"] == index and _ELF_EXEC in flags and _ELF_ALLOC in flags, "expected executable section for " + label)
+    data = section["SectionData"]["Bytes"]
+    start = symbol["Value"] - section["Address"]
+    size = symbol["Size"]
+    _require(size > 0 and start >= 0 and start + size <= len(data) and len(data) == section["Size"], "invalid symbol range for " + label)
+    _require(symbol["Value"] % width == 0 and size % width == 0, "unaligned code for " + label)
+    return [_little_endian(data[offset:offset + width]) for offset in range(start, start + size, width)]
+
+def _state_label(name):
+    return _AARCH64_SYMBOL_PREFIX + name
+
+def _check_state_abi(interface):
+    _require(interface["abi"] == _STATE_ABI and interface["library"] == _AARCH64_LIBRARY, "incorrect refinement ABI")
+    functions = interface["functions"]
+    _require(sorted([f["name"] for f in functions]) == sorted(_STATE_ARGUMENTS.keys()), "incorrect export inventory")
+    for function in functions:
+        name = function["name"]
+        _require(function["symbol"] == _state_label(name), "incorrect symbol for " + name)
+        _require(function["result"] == _STATE_WORD and function["result_words"] == 1 and not function["result_pointer"] and not function["errors"], "incorrect result for " + name)
+        params = function["params"]
+        _require([p["pass"] for p in params] == _STATE_ARGUMENTS[name], "incorrect parameters for " + name)
+        for param in params:
+            _require(param["ty"] == _STATE_WORD and param["pointer"] == (param["pass"] == _STATE_BORROW), "incorrect word representation for " + name)
+
+def _read_elf(ctx, repository, artifact, kind):
+    objects = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--sections", "--section-data", "--symbols", artifact]))
+    _require(len(objects) == 1 and objects[0]["ElfHeader"]["Type"].split(" ")[0] == kind, "expected one ELF " + kind)
+    obj = objects[0]
+    if kind == _ELF_IMAGE:
+        _require(not [s for s in obj["Sections"] if s["Section"]["Type"]["Name"] in _ELF_RELOCATIONS], "unexpected image relocations")
+    return obj
+
+def _state_elf(ctx, repository, artifact, kind):
+    obj = _read_elf(ctx, repository, artifact, kind)
+    words = {name: _state_words(obj, name) for name in _STATE_ARGUMENTS}
+    symbols = {_state_label(name): code for name, code in words.items()}
+    raw = aarch64_exports(ctx.std.fs.open(artifact).read(), symbols.keys())
+    _require(raw == symbols, "ELF readers disagree on AArch64 export instructions")
+    return words
+
+def _linker(ctx, repository):
+    linker = ctx.std.process.which(_LLD)
+    if not linker:
+        lib = _run(ctx, repository, ["rustc", "--print", "target-libdir"]).strip()
+        linker = lib.rsplit("/", 1)[0] + "/bin/gcc-ld/" + _LLD
+    return linker
+
+def _linked_state(ctx, repository, artifact):
+    linker = _linker(ctx, repository)
+    linked = artifact + ".elf"
+    driver = artifact + ".driver.o"
+    _run(ctx, repository, ["llvm-mc", "-triple", _AARCH64_TARGET, "-filetype=obj", _STATE_DRIVER, "-o", driver])
+    _run(ctx, repository, [linker, "--gc-sections", "-e", "_start", driver, artifact, "-o", linked])
+    return linked
+
+_FIBER_ROOT = "crates/vesper-fiber-abi/src/"
+_SWITCH_SOURCE = _FIBER_ROOT + "switch.rs"
+_STACK_SOURCE = _FIBER_ROOT + "stack.rs"
+_FIBER_SOURCE = _FIBER_ROOT + "fiber.rs"
+_ABI_LAYOUT = _FIBER_ROOT + "abi.rs"
+_SWITCH_LABEL = "vesper_fiber_switch"
+_START_LABEL = "vesper_fiber_start"
+_START_END = '    ".size ' + _START_LABEL + ', .-' + _START_LABEL + '",'
+_ARM_START_BODY = "macro_rules! aarch64_start_body {\n    () => {\n        concat!("
+_ARM_START_EXPANSION = "aarch64_start_body!(),"
+_ELF_LOCAL = "Local"
+_X86_TARGET = "x86_64-unknown-linux-gnu"
+_X86_FORMAT = "elf64-x86-64"
+_X86_CONFIG = '#[cfg(target_arch = "x86_64")]'
+_ARM_CONFIG = '#[cfg(all(target_arch = "aarch64", target_os = "linux"))]'
+_ASM_START = "\nstd::arch::global_asm!(\n"
+_ARM_BODY = "macro_rules! aarch64_switch_body {\n    () => {\n        concat!(\n"
+_ARM_EXPANSION = "aarch64_switch_body!(),"
+_SWITCH_END = '    ".size ' + _SWITCH_LABEL + ', .-' + _SWITCH_LABEL + '",'
+_X86_INSTRUCTION_UNIT = 1
+
+def _unique_body(source, start, end):
+    parts = source.split(start)
+    _require(len(parts) == 2, "missing or ambiguous switch source: " + start)
+    body, close, _ = parts[1].partition(end)
+    _require(close, "missing end of fiber switch")
+    return body
+
+def _asm_literal(line):
+    _require(line.startswith('"') and line.endswith('",'), "expected literal switch instruction: " + line)
+    return json.decode(line[:-1])
+
+# Read the actual global_asm! inputs, including the macro used by both
+# AArch64 platforms. Reject unfamiliar macro forms rather than dropping them.
+def _switch_assembly(source, target):
+    arm = target == _AARCH64_TARGET
+    _require(arm or target == _X86_TARGET, "unknown switch target")
+    config = _ARM_CONFIG if arm else _X86_CONFIG
+    block = _unique_body(source, config + _ASM_START, _START_END)
+    _require(block.count(_SWITCH_END) == 1, "missing end of fiber switch")
+    lines = [] if arm else [".intel_syntax noprefix"]
+    for raw in block.splitlines():
+        line = raw.strip()
+        if line.startswith("//"):
+            continue
+        if arm and line == _ARM_START_EXPANSION:
+            body = _unique_body(source, _ARM_START_BODY, ")\n")
+            lines.append("".join(json.decode("[" + body + "]")))
+        elif arm and line == _ARM_EXPANSION:
+            body = _unique_body(source, _ARM_BODY, "        )\n")
+            lines.append("".join([_asm_literal(op.strip()) for op in body.splitlines()]))
+        else:
+            lines.append(_asm_literal(line))
+    lines.append(_asm_literal(_START_END.strip()))
+    return "\n".join(lines) + "\n"
+
+def _runtime_switch(ctx, repository, directory, archive, target, expected, width):
+    # Only the member defining the trampoline is linked. The other members
+    # need the Rust executable's C runtime and exception personality.
+    prefix = archive + "["
+    marker = "]: " + _SWITCH_LABEL + " T "
+    symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-file-name", "--format=posix", archive])
+    members = [line[len(prefix):].partition(marker)[0] for line in symbols.splitlines() if line.startswith(prefix) and marker in line]
+    _require(len(members) == 1 and "/" not in members[0] and members[0].endswith(".o"), "expected one switch object in " + archive)
+    _run(ctx, repository, ["llvm-ar", "x", "--output", directory, archive, members[0]])
+    member = directory + "/" + members[0]
+    obj = _read_elf(ctx, repository, member, _ELF_OBJECT)
+    units = _trampolines(obj, expected, width)
+    linked = directory + "/" + target + ".elf"
+    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", _SWITCH_LABEL, member, "-o", linked])
+    image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    _require(_trampolines(image, expected, width, _ELF_LOCAL) == units, "linked fiber trampoline bytes differ for " + target)
+    return units
+
+def _trampolines(obj, expected, width, start_binding = _ELF_GLOBAL):
+    return {
+        _SWITCH_LABEL: _symbol_units(obj, _SWITCH_LABEL, expected, width),
+        _START_LABEL: _symbol_units(obj, _START_LABEL, expected, width, start_binding),
+    }
+
+def _switch_image(ctx, repository, directory, target):
+    source = ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE)
+    path = directory + "/" + target
+    ctx.std.fs.write(path + ".s", _switch_assembly(source, target))
+    _run(ctx, repository, ["llvm-mc", "-triple", target, "-filetype=obj", path + ".s", "-o", path + ".o"])
+    obj = _read_elf(ctx, repository, path + ".o", _ELF_OBJECT)
+    expected, width = (_ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if target == _AARCH64_TARGET else (_X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    units = _trampolines(obj, expected, width)
+    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
+    if runtime:
+        archive = runtime + "/" + target + "/debug/libvesper_fiber_abi.rlib"
+        _require(_runtime_switch(ctx, repository, directory, archive, target, expected, width) == units, "runtime switch differs for " + target)
+        _log(ctx, "verified object and linked switch against " + archive)
+    return units
+
+FISSION_SOURCE = "examples/continuation_fission_batch.ves"
+FISSION_DRIVER = "tests/fixtures/lean_extract/fission_driver.rs"
+_FISSION_ENTRY = "vesper_pulse_example"
+_FISSION_TEXT = ".text"
+_FISSION_GOT = ".got"
+_FISSION_PADS = ".data.rel.ro"
+_FISSION_WORD_BYTES = 8
+_FISSION_LAYOUT = {_FISSION_TEXT: 0x10000, _FISSION_GOT: 0x20000, _FISSION_PADS: 0x30000}
+_FISSION_LATE = "vesper_function_0__pulse_post_6"
+_FISSION_EARLY = "vesper_function_1__pulse_post_8"
+_FISSION_TARGETS = {
+    "entry": _FISSION_ENTRY,
+    "earlyPost": _FISSION_EARLY + ".project",
+    "latePost": _FISSION_LATE + ".project",
+    "earlyResume": "vesper_function_3__pulse_resume_9.project",
+    "lateResume": "vesper_function_2__pulse_resume_7.project",
+    "resume": "vesper.fission.resume",
+    "reap": "vesper.fission.reap",
+    "earlyStep": _FISSION_EARLY + ".step",
+    "lateStep": _FISSION_LATE + ".step",
+    "earlyBody": _FISSION_EARLY,
+    "lateBody": _FISSION_LATE,
+}
+
+def _fission_section(obj, name, width):
+    sections = [s["Section"] for s in obj["Sections"] if s["Section"]["Name"]["Name"] == name]
+    _require(len(sections) == 1, "expected one fission section " + name)
+    section = sections[0]
+    flags = [flag["Name"] for flag in section["Flags"]["Flags"]]
+    _require(_ELF_ALLOC in flags and (_ELF_EXEC in flags) == (name == _FISSION_TEXT), "invalid section flags " + name)
+    _require(section["Address"] == _FISSION_LAYOUT[name], "unexpected section address " + name)
+    data = section["SectionData"]["Bytes"]
+    _require(data and len(data) == section["Size"] and len(data) % width == 0, "invalid section size " + name)
+    return [_little_endian(data[i:i + width]) for i in range(0, len(data), width)]
+
+def _fission_image(ctx, repository, artifact):
+    linked = artifact + ".elf"
+    layout = ["--section-start=%s=0x%x" % (name, address) for name, address in _FISSION_LAYOUT.items()]
+    _run(ctx, repository, [_linker(ctx, repository), "--no-relax", "--image-base=0", "-e", _FISSION_ENTRY] +
+         layout + [artifact, "-o", linked])
+    obj = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    _symbol_units(obj, _FISSION_ENTRY, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+    generated = ["namespace VesperProofs.Fission"]
+    for name, label in _FISSION_TARGETS.items():
+        matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
+        _require(len(matches) == 1, "missing or ambiguous linked symbol " + label)
+        symbol = matches[0]
+        _require(symbol["Type"]["Name"] == _ELF_FUNCTION and symbol["Section"]["Name"] == _FISSION_TEXT, "invalid function " + label)
+        if label == _FISSION_ENTRY:
+            _require(symbol["Value"] == obj["ElfHeader"]["Entry"], "wrong fission entry")
+        generated.append("def %s : Nat := %d" % (name, symbol["Value"]))
+    for name, section, width in [
+        ("text", _FISSION_TEXT, _ARM_INSTRUCTION_BYTES),
+        ("got", _FISSION_GOT, _FISSION_WORD_BYTES),
+        ("pads", _FISSION_PADS, _FISSION_WORD_BYTES),
+    ]:
+        generated.append("def %s : Nat := %d" % (name, _FISSION_LAYOUT[section]))
+        generated.append("def %sWords : List Nat := %s" % (name, _fission_section(obj, section, width)))
+    return "\n".join(generated + ["end VesperProofs.Fission", ""])
+
+# Cargo 1.100 stores dependencies under build/<crate>/<hash>/out. Earlier
+# releases use deps. Proc macros always come from the host build.
+def _fission_deps(ctx, root):
+    paths = [root + "/deps"] if ctx.std.fs.exists(root + "/deps") else []
+    build = root + "/build"
+    if ctx.std.fs.exists(build):
+        for entry in ctx.std.fs.read_dir(build):
+            if entry.is_dir:
+                package = build + "/" + entry.path
+                for item in ctx.std.fs.read_dir(package):
+                    out = package + "/" + item.path + "/out"
+                    if item.is_dir and ctx.std.fs.exists(out):
+                        paths.append(out)
+    return ["-Ldependency=" + path for path in sorted(paths)]
+
+def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
+    # Keep the worker unmodified. Rename the example main to link a test
+    # executable whose main drives the worker and the real Rust reaper.
+    obj = artifact + ".driver.o"
+    _run(ctx, repository, ["llvm-objcopy", "--redefine-sym", "main=fission_example_main", artifact, obj])
+    out = artifact + ".driver"
+    root = runtime + "/" + target + "/debug"
+    args = ["rustc", "--edition", "2024", "-Dwarnings", "--target", target,
+            "--extern", "vesper_fiber_abi=" + root + "/libvesper_fiber_abi.rlib",
+            "-C", "link-arg=" + obj, FISSION_DRIVER, "-o", out]
+    if target == _AARCH64_TARGET:
+        linker = ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or "aarch64-linux-gnu-gcc"
+        args += ["-C", "linker=" + linker, "-C", "target-feature=+crt-static"]
+        sysroot = ctx.std.env.var("WAL_ARM_SYSROOT")
+        if sysroot:
+            args += ["-C", "link-arg=--sysroot=" + sysroot]
+    _run(ctx, repository, args + _fission_deps(ctx, root) + _fission_deps(ctx, runtime + "/debug"))
+    _run(ctx, repository, runner + [out])
+
+FISSION_VIEWS = "tests/fixtures/lean_extract/escrow_views.ves"
+_VIEW_RESULT = "42"
+_VIEW_DIAGNOSTIC = "[E0301]"
+_BOUND_DIAGNOSTIC = "[E0200]"
+_BOUND_MISMATCH = "expected u64, found bool"
+_VIEW_CONFLICT = "is frozen by escrow ticket"
+_VIEW_CUSTODY = "escrow needs an owned portable place"
+_REAP_OVERLAP = "reap clauses have overlapping mutable or escrow footprints"
+
+def _fission_views(ctx, repository, cli, root):
+    # Exercise the diagnostic and executable frontends against the same loan.
+    fixture = ctx.std.fs.read_to_string(repository + "/" + FISSION_VIEWS)
+    poll = "let value = Checkpoint::poll();"
+    receipt = "let receipt = claim(sink ticket, escrow page[0..1]);"
+    read = "let observed = view.try_get(0).unwrap_or(Page { id: 0 });"
+    borrow = "let view = page.as_slice();"
+    for token in [poll, receipt, read, borrow]:
+        _require(len(fixture.split(token)) == 2, "expected one escrow fixture site " + token)
+    before = fixture.replace(read, "").replace(poll, read + "\n" + poll)
+    separate = "let mut other = ChunkSeq::new[Page](); other.push(Page { id: 7 }); let view = other.as_slice();"
+    two = before.replace(borrow, "page.push(Page { id: 7 });\n" + borrow)
+    pair = before.replace(borrow, separate.replace("let view = other.as_slice();", borrow))
+    method = "page.as_slice()"
+    mutable = separate.replace("let view =", "let mut view =")
+    assigned = before.replace(borrow, mutable + "\nview = page.as_slice();")
+    redirected = before.replace(borrow, mutable.replace("other.as_slice()", method) + "\nview = other.as_slice();")
+    bounds = two.replace(borrow, "let from = 0u64; let upto = 2u64; " + borrow)
+    upper = bounds.replace("escrow page[0..1]", "escrow page[1..2]")
+    exclusive = fixture.replace(borrow, "let mut view = page.as_slice_mut();")
+    write = "let _ = view.try_set(0, Page { id: 9 });"
+    owner = "escrow page: Slice[Page]"
+    receiver = "reap(sink self, " + owner + ")"
+    release = "let Ticket { id } = self;"
+    for token in [receiver, release]:
+        _require(len(fixture.split(token)) == 2, "expected one reaper site " + token)
+    shared = "in view: Slice[Page]"
+    loan = fixture.replace(release, release + " let _ = view.try_get(0);")
+    aliased = loan.replace(receiver, "reap(sink self, " + owner + ", " + shared + ")")
+    reversed_args = loan.replace(receiver, "reap(sink self, " + shared + ", " + owner + ")")
+    mutator = exclusive.replace(receiver, "reap(sink self, " + owner + ", inout view: Slice[Page])").replace(release, release + " " + write)
+    adjacent = aliased.replace(borrow, "page.push(Page { id: 7 }); let view = page[1..2];")
+    rebind = aliased.replace(borrow, mutable + "\nview = page.as_slice();")
+    shadow = aliased.replace(borrow, borrow + "\n" + separate)
+    branch = aliased.replace(borrow, separate.replace("other.as_slice()", "if cancel { other.as_slice() } else { page.as_slice() }"))
+    redirected_capture = aliased.replace(borrow, mutable.replace("other.as_slice()", method) + "\nview = other.as_slice();")
+    shared_pair = aliased.replace(borrow, separate + " let second = other.as_slice();").replace(shared, shared + ", in second: Slice[Page]")
+    separate_pair = shared_pair.replace(shared + ", in second:", shared + ", inout second:").replace("let view = other.as_slice(); let second = other.as_slice();", "other.push(Page { id: 7 }); let view = other[0..1]; let mut second = other[1..2];")
+    empty_capture = aliased.replace(method, "page[0..0]").replace("unwrap_or(Page { id: 0 })", "unwrap_or(Page { id: 7 })")
+    parents = "page.push(Page { id: 7 }); page.push(Page { id: 7 }); "
+    nested = aliased.replace("escrow page[0..1]", "escrow page[1..2]").replace(borrow, parents + borrow)
+    nested_read = before.replace("escrow page[0..1]", "escrow page[1..2]").replace(borrow, parents + borrow)
+    nested_dynamic = nested.replace(borrow, "let from = 0u64; let view = page[1..3][from..2];")
+    checked_bounds = aliased.replace(borrow, separate.replace("let view =", "other.push(Page { id: 7 }); let view ="))
+    nested_empty = nested.replace(method, "page[1..3][0..0]").replace("unwrap_or(Page { id: 0 })", "unwrap_or(Page { id: 7 })")
+    cases = [
+        ("claimed", fixture, None),
+        ("reap-alias", aliased, _REAP_OVERLAP),
+        ("reap-reversed", reversed_args, _REAP_OVERLAP),
+        ("reap-mutator", mutator, _REAP_OVERLAP),
+        ("reap-branch", branch, _REAP_OVERLAP),
+        ("reap-rebound", rebind, _REAP_OVERLAP),
+        ("reap-dynamic", adjacent.replace("let view = page[1..2]", "let start = 0u64; let view = page[start..2]"), _REAP_OVERLAP),
+        ("reap-separate", aliased.replace(borrow, separate), None),
+        ("reap-shadow", shadow, None),
+        ("reap-redirected", redirected_capture, None),
+        ("reap-adjacent", adjacent, None),
+        ("reap-empty", empty_capture, None),
+        ("reap-parent", nested.replace(method, "page[1..3][0..1]"), _REAP_OVERLAP),
+        ("reap-nested", nested.replace(method, "page[0..3][1..3][0..1]"), _REAP_OVERLAP),
+        ("reap-nested-dynamic", nested_dynamic, _REAP_OVERLAP),
+        ("reap-parent-overflow", nested.replace(method, "page[1..3][0..18446744073709551615]"), _REAP_OVERLAP),
+        ("read-nested", nested_read.replace(method, "page[0..3][1..3][0..1]"), _VIEW_CONFLICT),
+        ("reap-parent-adjacent", nested.replace(method, "page[1..3][1..2]"), None),
+        ("reap-nested-adjacent", nested.replace(method, "page[0..3][1..3][1..2]"), None),
+        ("reap-nested-empty", nested_empty, None),
+        ("nested-inner-type", checked_bounds.replace("other.as_slice()", "other[true..2][0..1]"), _BOUND_MISMATCH),
+        ("nested-outer-type", checked_bounds.replace("other.as_slice()", "other[0..2][false..1]"), _BOUND_MISMATCH),
+        ("reap-shared-pair", shared_pair, None),
+        ("reap-disjoint-pair", separate_pair, None),
+        ("mutable-claimed", exclusive, None),
+        ("mutable-read", before.replace(method, "page.as_slice_mut()"), _VIEW_CONFLICT),
+        ("mutable-write", exclusive.replace(poll, write + "\n" + poll), _VIEW_CONFLICT),
+        ("separate", before.replace(borrow, separate), None),
+        ("shadow", before.replace(borrow, borrow + "\n" + separate), None),
+        ("adjacent", two.replace(method, "page[1..2]"), None),
+        ("empty", two.replace(method, "page[0..0]").replace("unwrap_or(Page { id: 0 })", "unwrap_or(Page { id: 7 })"), None),
+        ("adjacent-upper", bounds.replace(method, "page[1..upto]"), None),
+        ("adjacent-lower", upper.replace(method, "page[from..1]"), None),
+        ("dynamic-lower", bounds.replace(method, "page[from..1]"), _VIEW_CONFLICT),
+        ("dynamic-upper", bounds.replace(method, "page[0..upto]"), _VIEW_CONFLICT),
+        ("dynamic-both", bounds.replace(method, "page[from..upto]"), _VIEW_CONFLICT),
+        ("distinct", pair.replace(method, "if cancel { other.as_slice() } else { other.as_slice() }"), None),
+        ("overlap", two.replace(method, "page[0..2]"), _VIEW_CONFLICT),
+        ("wrapped", before.replace(method, "{ page.as_slice() }"), _VIEW_CONFLICT),
+        ("redirected", redirected, None),
+        ("still_live", redirected.replace("view = other.as_slice();", "if cancel { view = other.as_slice(); }"), _VIEW_CONFLICT),
+        ("assigned", assigned, _VIEW_CONFLICT),
+        ("conditional", before.replace(borrow, mutable + "\nif cancel { view = page.as_slice(); }"), _VIEW_CONFLICT),
+        ("left", pair.replace(method, "if cancel { page.as_slice() } else { other.as_slice() }"), _VIEW_CONFLICT),
+        ("right", pair.replace(method, "if cancel { other.as_slice() } else { page.as_slice() }"), _VIEW_CONFLICT),
+        ("match", pair.replace(method, "match cancel { true => page.as_slice(), false => other.as_slice() }"), _VIEW_CONFLICT),
+        ("before", before, _VIEW_CONFLICT),
+        ("after", fixture.replace(read, "").replace(receipt, read + "\n" + receipt), _VIEW_CONFLICT),
+        ("read", before.replace(borrow, "").replace("view.try_get", "page.try_get"), _VIEW_CONFLICT),
+        ("write", fixture.replace(borrow, "").replace(read, read.replace("view.", "page.")).replace(poll, "page.push(Page { id: 9 });\n" + poll), _VIEW_CONFLICT),
+        ("custody", fixture.replace("escrow page[0..1]", "escrow view[0..1]"), _VIEW_CUSTODY),
+    ]
+    src = root + "/src/main.ves"
+    for label, source, error in cases:
+        ctx.std.fs.write(src, source)
+        obj = root + "/views-" + label + ".o"
+        emit = ["emit", "--emit", "object", "--target", _AARCH64_TARGET, root, "-o", obj]
+        if error == None:
+            _require(_run(ctx, repository, cli + ["run", src]).strip() == _VIEW_RESULT, "wrong result for " + label)
+            _run(ctx, repository, cli + emit)
+            _require(ctx.std.fs.exists(obj), "no object for " + label)
+        else:
+            for argv in [["check", src], emit]:
+                child = _command(ctx, repository, cli + argv, {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
+                output = child.stderr + child.stdout
+                code = _BOUND_DIAGNOSTIC if error == _BOUND_MISMATCH else _VIEW_DIAGNOSTIC
+                _require(exit_code(child.status) != 0 and code in output and error in output, "wrong escrow diagnostic for " + label + ": " + output)
+            _require(not ctx.std.fs.exists(obj), "rejected escrow produced an object for " + label)
+
+def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
+    root = destination + "/fission"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
+    cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
+    _fission_views(ctx, repository, cli, root)
+    ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
+    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
+    emulator = ctx.std.env.var("QEMU_AARCH64")
+    arm = root + "/" + _AARCH64_TARGET + ".o"
+    _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _AARCH64_TARGET, root, "-o", arm])
+    generated = _fission_image(ctx, repository, arm)
+    if runtime:
+        host = root + "/" + _X86_TARGET + ".o"
+        _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _X86_TARGET, root, "-o", host])
+        _fission_run(ctx, repository, runtime, _X86_TARGET, host)
+        if emulator:
+            _fission_run(ctx, repository, runtime, _AARCH64_TARGET, arm, [emulator])
+    return generated
+
+_ELF_SHARED = "SharedObject"
+_ELF_LOAD = "PT_LOAD"
+_ELF_EXECUTE = "PF_X"
+_ELF_WRITE = "PF_W"
+_ELF_TEXTREL = "TEXTREL"
+_NM_CODE = "T"
+_NM_LOCAL_CODE = "t"
+_NM_FIELDS = 4
+
+def _switch_file_offset(image, expected, address, size):
+    _require(image["FileSummary"]["Format"] == expected, "wrong switch image architecture")
+    _require(image["ElfHeader"]["Type"].split(" ")[0] in [_ELF_IMAGE, _ELF_SHARED], "expected executable or PIE")
+    for entry in image.get("DynamicSection", []):
+        _require(entry["Type"] != _ELF_TEXTREL and _ELF_TEXTREL not in entry.get("Flags", []), "switch image declares text relocations")
+    offsets = []
+    for header in image["ProgramHeaders"]:
+        segment = header["ProgramHeader"]
+        if segment["Type"]["Name"] != _ELF_LOAD:
+            continue
+        delta = address - segment["VirtualAddress"]
+        if delta + size <= 0 or delta >= segment["MemSize"]:
+            continue
+        flags = [f["Name"] for f in segment["Flags"]["Flags"]]
+        _require(_ELF_EXECUTE in flags and _ELF_WRITE not in flags, "switch must be in read-only executable memory")
+        _require(delta >= 0 and delta + size <= min(segment["FileSize"], segment["MemSize"]), "switch crosses load boundary")
+        offsets.append(segment["Offset"] + delta)
+    _require(len(offsets) == 1, "expected one file mapping for the switch")
+    return offsets[0]
+
+# Inspect the file the kernel actually loads. Use the program headers, not
+# the section address as a file offset. Both Rust test executables are PIEs.
+def check_fiber_image(ctx, directory, path, arm):
+    repository = ctx.std.env.aspect_root_dir()
+    target, expected, width = (_AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if arm else (_X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    units = _switch_image(ctx, repository, directory, target)
+    symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-size", "--format=posix", "--radix=d", path])
+    images = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--program-headers", "--dynamic-table", path]))
+    _require(len(images) == 1, "expected one runtime image")
+    for label, words in units.items():
+        _check_trampoline(ctx, repository, path, symbols, images[0], expected, label, words, width)
+
+_START_RETURN = _START_LABEL + "_return"
+_X86_UD2_BYTES = 2
+
+def _code_entry(symbols, label):
+    # LLD localizes the hidden startup symbols. GNU ld can retain their
+    # global binding. The exported switch itself must always be global.
+    kinds = [_NM_CODE] if label == _SWITCH_LABEL else [_NM_CODE, _NM_LOCAL_CODE]
+    entries = [line.split() for line in symbols.splitlines() if line.startswith(label + " ")]
+    _require(len(entries) == 1 and len(entries[0]) == _NM_FIELDS and entries[0][1] in kinds, "expected one code symbol " + label)
+    return entries[0]
+
+def _check_start_return(symbols, expected, address, size, kind):
+    _, binding, pc, length = _code_entry(symbols, _START_RETURN)
+    trap_bytes = _ARM_INSTRUCTION_BYTES if expected == _ARM_FORMAT else _X86_UD2_BYTES
+    _require(kind == binding and int(length) == 0 and int(pc) == address + size - trap_bytes,
+             "incorrect fiber start return address")
+
+def _check_trampoline(ctx, repository, path, symbols, image, expected, label, units, width):
+    _, kind, value, length = _code_entry(symbols, label)
+    address, size = int(value), int(length)
+    _require(size == width * len(units) and address % width == 0, "bad switch size or alignment")
+    if label == _START_LABEL:
+        _check_start_return(symbols, expected, address, size, kind)
+    offset = _switch_file_offset(image, expected, address, size)
+    raw = _run(ctx, repository, ["od", "-An", "-v", "-tu1", "-j", str(offset), "-N", str(size), path])
+    code = [int(byte) for byte in raw.split()]
+    _require(len(code) == size, "truncated switch")
+    for index, unit in enumerate(units):
+        start = index * width
+        actual = _little_endian(code[start:start + width])
+        _require(actual == unit, "runtime " + label + " differs at byte " + str(start))
+    _log(ctx, "verified %d bytes of %s in %s at file offset %d" % (size, label, path, offset))
+
+_ARENA_SAMPLE = "tests/fixtures/lean_extract/arena/allocate_once.ves"
+ARENA_PROOF = "tests/fixtures/lean_extract/arena_return.proofs.lean"
+_ARENA_LIBRARY = "arena"
+_ARENA_FUNCTION = "allocate_once"
+DYNAMIC_DRIVER = "tests/fixtures/lean_extract/arena_driver.s"
+_DYNAMIC_FUNCTION = "dispatch_arena"
+_DYNAMIC_EFFECT = "linear effect Allocation {"
+_DYNAMIC_PARAMS = ["start", "amount", "limit", "alignment"]
+_DYNAMIC_PAYLOAD = [_STATE_WORD, _STATE_WORD, _STATE_WORD]
+_DYNAMIC_RESULT = {"kind": "named", "name": "Option", "args": [{"kind": "tuple", "items": _DYNAMIC_PAYLOAD}]}
+_ARENA_INTERFACE = "vesper.native.export-abi/1"
+_STD_IMPORT = "import «Std»"
+
+def _arena_code(ctx, repository, root, cli, target, expected, width, function = _ARENA_FUNCTION):
+    artifact = root + "/" + target + ".o"
+    interface = artifact + ".json"
+    _run(ctx, repository, cli + ["build", "--lib", "--target", target, "--lib-name", _ARENA_LIBRARY, root, "-o", artifact, "--interface", interface])
+    api = _json(ctx, interface)
+    _require(api["abi"] == _ARENA_INTERFACE and api["library"] == _ARENA_LIBRARY, "wrong allocator ABI")
+    _require(len(api["functions"]) == 1, "expected one allocator")
+    fn = api["functions"][0]
+    label = "vesper_" + _ARENA_LIBRARY + "_" + function
+    _require(fn["name"] == function and fn["symbol"] == label and not fn["errors"], "wrong allocator entry")
+    dynamic = function == _DYNAMIC_FUNCTION
+    params = _DYNAMIC_PARAMS if dynamic else []
+    _require([p["name"] for p in fn["params"]] == params, "wrong allocator arguments")
+    for param in fn["params"]:
+        _require(param["ty"] == _STATE_WORD and not param["pointer"], "expected scalar allocator input")
+    result = _DYNAMIC_RESULT if dynamic else _STATE_WORD
+    words = 1 + len(_DYNAMIC_PAYLOAD) if dynamic else 1
+    _require(fn["result"] == result and fn["result_words"] == words and fn["result_pointer"] == dynamic, "wrong allocator result layout")
+    obj = _read_elf(ctx, repository, artifact, _ELF_OBJECT)
+    units = _symbol_units(obj, label, expected, width)
+    linked = artifact + ".elf"
+    driver = []
+    if dynamic:
+        driver = [artifact + ".driver.o"]
+        define = "--defsym=ARM64=" + ("1" if target == _AARCH64_TARGET else "0")
+        _run(ctx, repository, ["llvm-mc", "-triple", target, define, "-filetype=obj", DYNAMIC_DRIVER, "-o"] + driver)
+    entry = "_start" if dynamic else label
+    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", entry] + driver + [artifact, "-o", linked])
+    image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    _require(_symbol_units(image, label, expected, width) == units, "allocator changed at link time")
+    if dynamic and ctx.std.env.var("QEMU_AARCH64"):
+        if target == _AARCH64_TARGET:
+            _run(ctx, repository, [ctx.std.env.var("QEMU_AARCH64"), linked])
+        elif _run(ctx, repository, ["uname", "-m"]).strip() == "x86_64":
+            _run(ctx, repository, [linked])
+        else:
+            _run(ctx, repository, ["qemu-x86_64", linked])
+        _log(ctx, "executed linked allocator checks for " + target)
+    return units
+
+# Keep the two complete extractions in separate namespaces. The normal
+# extractor optimizes before emission, so it cannot by itself witness the
+# semantics of the original operation dispatch.
+def arena_exports(ctx, repository, compiler, destination, source, wasmtime = None):
+    root = destination + "/" + _ARENA_LIBRARY
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_AARCH64_LIBRARY, _ARENA_LIBRARY))
+    ctx.std.fs.write(unit, source)
+    cli = [wasmtime, "run", "--dir", root, compiler] if wasmtime else [compiler]
+    code = []
+    for namespace, flags in [("BeforeFusion", ["--no-opt"]), ("AfterFusion", [])]:
+        generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"] + flags)
+        _require(generated.startswith(_STD_IMPORT + "\n"), "unexpected allocator imports")
+        code.extend(["namespace " + namespace, generated[len(_STD_IMPORT):], "end " + namespace])
+    arm = _arena_code(ctx, repository, root, cli, _AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+    x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    code.append("def allocator_arm : List UInt32 := " + str(arm))
+    code.append("def allocator_x86 : List UInt8 := " + str(x86))
+    _require(ctx.std.fs.read_to_string(unit) == source, "allocator source changed during verification")
+    return "\n".join(code)
+
+ARENA_CLIF_REPORT = "DispatchArena.clif"
+ARENA_CLIF_SYNTAX = "packages/vesper-egraph/proofs/ArenaClifSyntax.lean"
+_CLIF_WORD_BYTES = 8
+_CLIF_BITS_PER_BYTE = 8
+_CLIF_MAX_WORD = (1 << (_CLIF_BITS_PER_BYTE * _CLIF_WORD_BYTES)) - 1
+_CLIF_SELECT_ARITY = 3
+_CLIF_BINARY_ARITY = 2
+_CLIF_DECIMAL_DIGITS = "0123456789"
+_CLIF_PARAMETER_TYPE = ": i64"
+_CLIF_SIGNATURE = "function u0:0(i64, i64, i64, i64, i64) -> i64 system_v {"
+_CLIF_BINARY = {"iadd": "add", "isub": "sub", "urem": "rem", "icmp eq": "eq", "icmp ule": "ule"}
+
+def _clif_number(token, prefix = ""):
+    suffix = token[len(prefix):]
+    _require(token.startswith(prefix) and suffix and all([c in _CLIF_DECIMAL_DIGITS for c in suffix.elems()]), "bad CLIF number " + token)
+    value = int(suffix)
+    _require(str(value) == suffix and value <= _CLIF_MAX_WORD, "out of range CLIF number " + token)
+    return value
+
+def _clif_label(label, header):
+    name, paren, tail = label.partition("(")
+    args = []
+    if paren:
+        _require(tail.endswith(")"), "unclosed CLIF arguments")
+        for param in tail[:-1].split(", "):
+            if header:
+                _require(param.endswith(_CLIF_PARAMETER_TYPE), "invalid CLIF parameter " + param)
+                param = param.removesuffix(_CLIF_PARAMETER_TYPE)
+            args.append(_clif_number(param, "v"))
+    return _clif_number(name, "block"), args
+
+def _clif_memory(insn, value, operand):
+    base, plus, offset = operand.partition("+")
+    return ".%s %d %d %d" % (insn, value, _clif_number(base, "v"), _clif_number(offset) if plus else 0)
+
+def _clif_op(line, defined):
+    lhs, assign, rhs = line.partition(" = ")
+    if assign:
+        dst = _clif_number(lhs, "v")
+        op, _, operands = rhs.partition(" ")
+    elif " -> " in line:
+        left, _, operands = line.partition(" -> ")
+        dst = _clif_number(left, "v")
+        op = "alias"
+    else:
+        op, _, operands = line.partition(" ")
+        src, comma, target = operands.partition(", ")
+        _require(op in ["store", "store.i64"] and comma, "unrecognized CLIF effect " + line)
+        return _clif_memory("store", _clif_number(src, "v"), target)
+
+    _require(dst not in defined, "repeated CLIF definition " + line)
+    defined[dst] = True
+    if op == "alias":
+        _require(not assign, "unexpected CLIF alias")
+        return ".copy %d %d" % (dst, _clif_number(operands, "v"))
+    if op == "stack_addr.i64":
+        return ".addr %d %d" % (dst, _clif_number(operands, "ss"))
+    if op == "load.i64":
+        return _clif_memory("load", dst, operands)
+    if op == "iconst.i64":
+        return ".lit %d %d" % (dst, _clif_number(operands))
+
+    op = op.removesuffix(".i64")
+    if op in ["icmp", "icmp_imm"]:
+        cmp, _, operands = operands.partition(" ")
+        op += " " + cmp
+    args = operands.split(", ")
+    if op == "select" and len(args) == _CLIF_SELECT_ARITY:
+        return ".select %d %d %d %d" % (dst, _clif_number(args[0], "v"), _clif_number(args[1], "v"), _clif_number(args[2], "v"))
+    _require(len(args) == _CLIF_BINARY_ARITY, "bad CLIF operands " + line)
+    first = _clif_number(args[0], "v")
+    if op == "icmp_imm eq":
+        return ".equal %d %d %d" % (dst, first, _clif_number(args[1]))
+    _require(op in _CLIF_BINARY, "unrecognized CLIF operation " + line)
+    return ".binary .%s %d %d %d" % (_CLIF_BINARY[op], dst, first, _clif_number(args[1], "v"))
+
+def _clif_decode(source):
+    lines = source.strip().split("\n")
+    header = ["; " + _DYNAMIC_FUNCTION, _CLIF_SIGNATURE]
+    _require(lines[:len(header)] == header and lines[-1] == "}", "invalid allocator CLIF interface")
+    sizes, blocks, defined, incoming, arities = [], [], {}, [], {}
+    params, body, label = [], [], None
+    for raw in lines[len(header):-1]:
+        line = raw.strip().partition("  ; ")[0].strip()
+        if line.startswith("@"):
+            loc, _, rest = line.partition(" ")
+            _require(len(loc) > 1 and all([c in _HEX_DIGITS for c in loc[1:].elems()]), "bad CLIF location")
+            line = rest.strip()
+        if not line and not raw.strip():
+            continue
+        if line.startswith("ss"):
+            slot, sep, info = line.partition(" = explicit_slot ")
+            size, _, align = info.partition(", align = ")
+            _require(sep and not arities and _clif_number(slot, "ss") == len(sizes) and _clif_number(align) == _CLIF_WORD_BYTES, "bad CLIF stack slot")
+            sizes.append(_clif_number(size))
+            continue
+        if line.startswith("block") and line.endswith(":"):
+            _require(label == None, "unterminated CLIF block")
+            label, params = _clif_label(line[:-1], True)
+            _require(label not in arities, "duplicate CLIF block")
+            if not arities:
+                _require(label == 0 and len(params) == len(_DYNAMIC_PARAMS) + 1, "bad CLIF entry")
+            arities[label] = len(params)
+            for param in params:
+                _require(param not in defined, "repeated CLIF parameter")
+                defined[param] = True
+            body = []
+            continue
+        _require(label != None, "instruction outside CLIF block")
+        op, _, tail = line.partition(" ")
+        if op == "jump":
+            dest, args = _clif_label(tail, False)
+            end = ".jump %d %s" % (dest, args)
+            incoming.append((dest, len(args)))
+        elif op == "brif":
+            cond, yes, no = tail.split(", ")
+            a, b = _clif_number(yes, "block"), _clif_number(no, "block")
+            incoming.extend([(a, 0), (b, 0)])
+            end = ".branch %d %d %d" % (_clif_number(cond, "v"), a, b)
+        elif line == "trap user1":
+            end = ".trap"
+        elif op == "return":
+            end = ".ret %d" % _clif_number(tail, "v")
+        else:
+            body.append(_clif_op(line, defined))
+            continue
+        blocks.append("(%d, ⟨%s, [%s], %s⟩)" % (label, params, ", ".join(body), end))
+        label = None
+    _require(blocks and label == None and all([arities.get(dest) == count for dest, count in incoming]), "bad CLIF control flow")
+    return "def Vesper.ArenaClif.emitted : Vesper.ArenaClif.Code := ⟨%s, [\n  %s]⟩" % (sizes, ",\n  ".join(blocks))
+
+def _dynamic_clif(ctx, repository, compiler, destination, root, wasmtime):
+    runtime = wasmtime
+    if not runtime and compiler.endswith(".cwasm"):
+        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    cli = [compiler]
+    if runtime:
+        cli = [runtime, "run", "--allow-precompiled", "--dir", root + "::.", "--dir", root + "::/tmp", "--env", "TMPDIR=/tmp", "--argv0", "vesper", compiler]
+    outputs = []
+    for target in [_AARCH64_TARGET, _X86_TARGET]:
+        filename = "dispatch-" + target + ".clif"
+        path = root + "/" + filename
+        _run(ctx, repository, cli + ["emit", "." if runtime else root, "--emit", "clif", "--entry", _DYNAMIC_FUNCTION, "--target", target, "-o", filename if runtime else path], {"TMPDIR": root})
+        outputs.append(ctx.std.fs.read_to_string(path))
+    _require(outputs[0] == outputs[1], "allocator CLIF differs between targets")
+    ctx.std.fs.write(destination + "/" + ARENA_CLIF_REPORT, outputs[0])
+    return ctx.std.fs.read_to_string(repository + "/" + ARENA_CLIF_SYNTAX) + "\n" + _clif_decode(outputs[0])
+
+def dynamic_arena_exports(ctx, repository, compiler, destination, source, wasmtime = None):
+    # The native library interface exports every public definition. Isolate
+    # the ABI-compatible suffix and check its extraction against the full
+    # module in Lean. No wrapper, substituted input or rewritten body.
+    _, effect, tail = source.partition(_DYNAMIC_EFFECT)
+    _require(effect and _DYNAMIC_EFFECT not in tail, "expected one allocator effect")
+    root = destination + "/dynamic-arena"
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_AARCH64_LIBRARY, _ARENA_LIBRARY))
+    ctx.std.fs.write(unit, effect + tail)
+    cli = [wasmtime, "run", "--dir", root, compiler] if wasmtime else [compiler]
+    isolated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
+    _require(isolated.startswith(_STD_IMPORT + "\n"), "unexpected dynamic allocator imports")
+    arm = _arena_code(ctx, repository, root, cli, _AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES, _DYNAMIC_FUNCTION)
+    x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT, _DYNAMIC_FUNCTION)
+    clif = _dynamic_clif(ctx, repository, compiler, destination, root, wasmtime)
+    _require(ctx.std.fs.read_to_string(unit) == effect + tail, "dynamic allocator changed during verification")
+    return "\n".join([
+        "namespace IsolatedAllocation", isolated[len(_STD_IMPORT):], "end IsolatedAllocation",
+        "def allocator_dynamic_arm : List UInt32 := " + str(arm),
+        "def allocator_dynamic_x86 : List UInt8 := " + str(x86),
+        clif,
+    ])
+
+STATE_FIXTURE = _AARCH64_STATE_FIXTURE + ".ves"
+STATE_SCALAR_PROOF = _AARCH64_SCALAR_PROOF
+STATE_PROOF = _AARCH64_STATE_FIXTURE + ".proofs.lean"
+_STATE_DRIVER = "tests/fixtures/lean_extract/state_driver.s"
+STATE_HELPERS = [
+    STATE_SCALAR_PROOF,
+    ARENA_PROOF,
+    "tests/fixtures/lean_extract/fiber_switch.proofs.lean",
+    "tests/fixtures/lean_extract/fiber_switch_x86.proofs.lean",
+    "tests/fixtures/lean_extract/first_frame.proofs.lean",
+    "tests/fixtures/lean_extract/fiber_reservation.proofs.lean",
+    "tests/fixtures/lean_extract/fiber_startup.proofs.lean",
+]
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _STACK_SOURCE, _ABI_LAYOUT, _FIBER_SOURCE, _ARENA_SAMPLE] + STATE_HELPERS
+
+_FRAME_DECLARATION = "pub const SWITCH_FRAME_BYTES:"
+_FRAME_TARGET_COUNT = 2
+_FRAME_SEPARATOR = ").write("
+
+def _first_frame_words(source):
+    # Include both cfg guards and all declarations through initial_stack.
+    _require(source.count(_FRAME_DECLARATION) == _FRAME_TARGET_COUNT, "Unexpected switch frame declarations")
+    before = source.partition(_FRAME_DECLARATION)[0]
+    _require(before.rstrip().endswith(_X86_CONFIG), "Unexpected switch frame configuration")
+    start = before.rfind(_X86_CONFIG)
+    code = [line.partition("//")[0] for line in source[start:].splitlines()]
+    return " ".join(code).replace(_FRAME_SEPARATOR, " " + _FRAME_SEPARATOR + " ").split()
+
+def _layout_number(source, declaration, end):
+    value = _unique_body(source, declaration, end)
+    _require(value.isdigit(), "Expected an integer for " + declaration)
+    return value
+
+def _rust_words(source, ranges):
+    blocks = []
+    for header, end in ranges:
+        body = header + _unique_body(source, header, end)
+        blocks.append([word for line in body.splitlines() for word in line.partition("//")[0].split()])
+    return blocks
+
+def _startup_words(fiber):
+    return _rust_words(fiber, [
+        ("fn next_generation(", "\nthread_local! {"),
+        ("    pub unsafe fn new(", "\n    /// Save the scheduler"),
+        ("    pub fn start(mut self)", "\n        self.scheduler_image = capture.finish();"),
+        ("unsafe extern \"C\" fn fiber_main(", "\n/// Parameters for a new fiber."),
+    ])
+
+def _stack_plan(stack, abi):
+    blocks = _rust_words(stack, [
+        ("fn usable_len(", "\n\nimpl FiberStack {"),
+        ("    pub fn base(", "    pub fn is_empty("),
+        ("    pub fn context_slot(", "\n}\n\nimpl Drop"),
+    ])
+    constants = {
+        "stack_min_pages": _layout_number(stack, "const MIN_STACK_PAGES: usize = ", ";"),
+        "context_bytes": _layout_number(abi, "pub const CTX_SIZE: usize = ", ";"),
+        "context_alignment": _layout_number(abi, "assert!(align_of::<FiberContext>() == ", ");"),
+        "saved_offset": _layout_number(abi, "pub const CTX_SAVED_SP: i32 = ", ";"),
+        "scheduler_offset": _layout_number(abi, "pub const CTX_SCHEDULER_SP: i32 = ", ";"),
+        "resume_offset": _layout_number(abi, "pub const CTX_RESUME: i32 = ", ";"),
+    }
+    for assertion in [
+        "assert!(size_of::<FiberContext>() == offsets::CTX_SIZE);",
+        "check_offset!(FiberContext, saved_sp, offsets::CTX_SAVED_SP);",
+        "check_offset!(FiberContext, scheduler_sp, offsets::CTX_SCHEDULER_SP);",
+        "check_offset!(FiberContext, resume, offsets::CTX_RESUME);",
+    ]:
+        _require(assertion in abi, "Missing fiber layout check " + assertion)
+    return ["def stack_source : List (List String) := " + json.encode(blocks)] + [
+        "def " + name + " : Nat := " + value for name, value in constants.items()
+    ]
+
+def state_exports(ctx, repository, compiler, destination, wasmtime = None):
+    root = destination + "/" + _AARCH64_LIBRARY
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
+    definitions = [_production_definition(ctx.std.fs.read_to_string(repository + "/" + path), header) for path, header in _AARCH64_SCALAR_HEADERS]
+    definitions.append(ctx.std.fs.read_to_string(repository + "/" + STATE_FIXTURE))
+    ctx.std.fs.write(unit, "\n".join(definitions))
+    artifact = root + "/exports.o"
+    interface = root + "/exports.json"
+    cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
+    _run(ctx, repository, cli + ["build", "--lib", "--target", _AARCH64_TARGET, "--lib-name", _AARCH64_LIBRARY, root, "-o", artifact, "--interface", interface])
+    _check_state_abi(_json(ctx, interface))
+    words = _state_elf(ctx, repository, artifact, _ELF_OBJECT)
+    image = _linked_state(ctx, repository, artifact)
+    _require(_state_elf(ctx, repository, image, _ELF_IMAGE) == words, "linked code differs from the object under proof")
+    emulator = ctx.std.env.var("QEMU_AARCH64")
+    if emulator:
+        _run(ctx, repository, [emulator, image])
+        _log(ctx, "executed the five linked AArch64 exports under " + emulator)
+    code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
+    arm = _switch_image(ctx, repository, root, _AARCH64_TARGET)
+    sysv = _switch_image(ctx, repository, root, _X86_TARGET)
+    code.append("def switch_code : List UInt32 := " + str(arm[_SWITCH_LABEL]))
+    code.append("def switch_x86_code : List UInt8 := " + str(sysv[_SWITCH_LABEL]))
+    code.append("def start_code : List UInt32 := " + str(arm[_START_LABEL]))
+    code.append("def start_x86_code : List UInt8 := " + str(sysv[_START_LABEL]))
+    frame = _first_frame_words(ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE))
+    startup = _startup_words(ctx.std.fs.read_to_string(repository + "/" + _FIBER_SOURCE))
+    code.append("def startup_source : List (List String) := " + json.encode(startup))
+    code.extend(_stack_plan(ctx.std.fs.read_to_string(repository + "/" + _STACK_SOURCE),
+                            ctx.std.fs.read_to_string(repository + "/" + _ABI_LAYOUT)))
+    code.append("def initial_stack_words : List String := " + json.encode(frame))
+    generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
+    _require(generated.strip(), "empty state extraction")
+    code.append(arena_exports(ctx, repository, compiler, destination, ctx.std.fs.read_to_string(repository + "/" + _ARENA_SAMPLE), wasmtime))
+    return "\n".join([generated] + code)
+
+def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False, lld = None, build = _run, state = state_exports):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
     ctx.std.fs.create_dir_all(package)
@@ -510,22 +1382,24 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
         proofs = fixtures + "/" + proof_name + ".proofs.lean"
         if not ctx.std.fs.exists(proofs) or not ctx.std.fs.metadata(proofs).is_file:
             continue
-        if name in _NATIVE_CODE_PROOFS:
-            _log(ctx, "skipping " + name + " here: _extract_aarch64_exports replays it against native code")
-            continue
-        answer = _emit_lean(ctx, repository, compiler, path + ".ves")
-        if name in unanswered:
-            _require(answer.code and _NOT_YET in answer.stderr, "%s now answers `emit --emit lean`: remove it from _UNANSWERED (%s)" % (name, unanswered[name]))
-            _log(ctx, "skipping %s: Stage 2 does not emit its Lean yet (%s)" % (name, unanswered[name]))
-            continue
-        _checked(answer, answer.code, "vesper")
-        extracted = answer.stdout
+        code = []
+        if name == _STATE_FIXTURE:
+            extracted = state(ctx, repository, compiler, destination)
+            code = [ctx.std.fs.read_to_string(repository + "/" + helper) for helper in STATE_HELPERS]
+        else:
+            answer = _emit_lean(ctx, repository, compiler, path + ".ves")
+            if name in unanswered:
+                _require(answer.code and _NOT_YET in answer.stderr, "%s now answers `emit --emit lean`: remove it from _UNANSWERED (%s)" % (name, unanswered[name]))
+                _log(ctx, "skipping %s: Stage 2 does not emit its Lean yet (%s)" % (name, unanswered[name]))
+                continue
+            _checked(answer, answer.code, "vesper")
+            extracted = answer.stdout
         if proof_projection:
             extracted, omitted = _proof_module(extracted)
             if omitted:
                 _log(ctx, name + " total fuel proof projection omits executables " + ", ".join(omitted))
         module = "".join([part[:1].upper() + part[1:].lower() for part in name.split("_")])
-        parts = [extracted]
+        parts = [extracted] + code
         if ticket:
             parts = [
                 "import Lean\nimport GeneratorSource\nimport GeneratorEffectTrace",
@@ -592,7 +1466,7 @@ def _compile(ctx, repository, lean, work, env, jobs, extracted):
             ctx.std.fs.create_dir_all(_parent(target))
             # The module worker pool owns the requested parallelism. Nested
             # elaboration pools can exhaust memory on the larger extractions.
-            running[name] = _spawn(ctx, source.tree, [lean, "-j1", "-o", target, source.relative], env, logs + "/" + name)
+            running[name] = _spawn(ctx, source.tree, [lean, "-j1", "-o", target] + lean_source_args(source), env, logs + "/" + name)
         pending = remaining
         for name, job in list(running.items()):
             status = job.child.try_wait()
@@ -609,7 +1483,7 @@ def _compile(ctx, repository, lean, work, env, jobs, extracted):
 
 def compile_model_sources(ctx, repository, lean, work, compiler, jobs):
     """Compile models and the total proof projection of fresh fixture inputs."""
-    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True, lld = _linker(ctx, lean)) if compiler else {}
+    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True, lld = _toolchain_linker(ctx, lean)) if compiler else {}
     env = {"LEAN_PATH": work + "/olean"}
     return _compile(ctx, repository, lean, work, env, jobs, extracted)
 
@@ -804,7 +1678,7 @@ def sweep(ctx, repository, root, driver, lean, report_path, vesper = None, work 
         work = scratch_dir(ctx, "logos-sweep-")
     started = monotonic_ns()
     _log(ctx, "compiling lean/ models")
-    extracted = _extract(ctx, repository, root_path(cwd, vesper), work + "/extracted", lld = _linker(ctx, lean)) if vesper else {}
+    extracted = _extract(ctx, repository, root_path(cwd, vesper), work + "/extracted", lld = _toolchain_linker(ctx, lean)) if vesper else {}
     sweep_env = dict(env, LEAN_PATH = work + "/olean")
     order = _compile(ctx, repository, lean, work, sweep_env, jobs, extracted)
     compile_seconds = _seconds(started)
@@ -982,8 +1856,6 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".ves", source)
     ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".proofs.lean", "-- proofs\n")
     ctx.std.fs.write(fixtures + "/owned_effect_abort.proofs.lean", "-- abort proofs\n")
-    ctx.std.fs.write(fixtures + "/state_exports.ves", source)
-    ctx.std.fs.write(fixtures + "/state_exports.proofs.lean", "-- needs native code lists\n")
     ctx.std.fs.write(fixtures + "/checked_shift.ves", source)
     ctx.std.fs.write(fixtures + "/checked_shift.proofs.lean", "-- checked shift proofs\n")
     ctx.std.fs.write(fixtures + "/checked_shift.correspondence.lean",
@@ -1061,6 +1933,10 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(saturating_source, source + "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {\n    a\n}\n")
     ctx.std.fs.write(repository + "/" + _AARCH64_SCALAR_PROOF, "-- scalar decoder proofs\n")
     ctx.std.fs.write(fixtures + "/state_exports.ves", "pub fn add_if(inout x: u64, y: u64) -> u64 {\n    x\n}\n")
+    ctx.std.fs.write(repository + "/" + STATE_PROOF, "-- needs native code lists\n")
+    for helper in STATE_HELPERS:
+        if helper != STATE_SCALAR_PROOF:
+            ctx.std.fs.write(repository + "/" + helper, "-- " + helper + "\n")
     exports = [(_AARCH64_SYMBOL_PREFIX + name, [index + 1, 0xd65f03c0]) for index, name in enumerate(_AARCH64_EXPORTS)]
     advance = [(_ADVANCE_SYMBOL, [11, 12])]
     fixture = fixtures + "/decreases"
@@ -1079,9 +1955,17 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         write_bytes(ctx, output, _test_object(functions, None, 0x210000) if argv[0] == lld else _test_object(functions, 0 if functions == advance else None))
         return ""
     # `echo` stands in for the compiler: its Lean output is its arguments.
-    raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_ENTRY + "omitted entry" + _BTREE_COPY_COMPANION + "kept companion\nend"
+    entry = "  partial def «copy_leaf_range» : Nat := 0"
+    blocks = "".join(["  partial def «%s» : Nat := 1\n" % name for name in _BTREE_COPY_BLOCKS])
+    raw_copy = _BTREE_COPY_GROUP + entry + _BTREE_COPY_COMPANION + "kept companion\nend"
+    grouped = raw_copy.replace(entry, blocks + entry)
+    _require(_btree_copy_proof_model(grouped) == _btree_copy_proof_model(raw_copy),
+             "both leaf printers must retain the same companion")
+    _test_error(_btree_copy_proof_model, "unexpected leaf copy executable family", grouped.replace(_BTREE_COPY_BLOCKS[0], "other"))
+    _test_error(_btree_copy_proof_model, "unexpected leaf copy executable family", grouped.replace(entry, entry + "\n" + entry))
+    _test_error(_btree_copy_proof_model, "expected the emitted leaf copy", grouped.replace(_BTREE_COPY_COMPANION, ""))
     lld = "/bin/ld.lld"
-    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy, lld = lld, build = build_native)
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy, lld = lld, build = build_native, state = lambda ctx, repository, compiler, destination: "-- linked state inputs")
     _require(sorted(modules.keys()) == [
         BOUNDS_MODEL,
         "VesperExtracted.Aarch64Exports",
@@ -1108,6 +1992,7 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         "VesperExtracted.SignedProductCorrespondence",
         "VesperExtracted.SignedProductInput",
         "VesperExtracted.SortDepth",
+        "VesperExtracted.StateExports",
         "VesperExtracted.WordArithmetic",
         "VesperExtracted.WordArithmeticCorrespondence",
         "VesperExtracted.WordArithmeticInput",
@@ -1115,6 +2000,8 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     _require([argv[1] for argv in built if argv[0] == "/bin/echo"] == ["build", "build", "emit"] and len([argv for argv in built if argv[0] == lld]) == 2,
             "each native proof builds an AArch64 library and links it")
     _require(all([_AARCH64_TARGET in argv and "--lib" in argv for argv in built if argv[0] == "/bin/echo" and argv[1] == "build"]), "the exports come from AArch64 library builds")
+    state = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/StateExports.lean")
+    _require("-- linked state inputs" in state and "-- needs native code lists" in state and ARENA_PROOF in state, "package proof inputs missing")
     aarch64 = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/Aarch64Exports.lean")
     _require("def inc_code : List UInt32 := [0x00000001, 0xd65f03c0]" in aarch64 and "def guarded_code : List UInt32 := [0x00000005, 0xd65f03c0]" in aarch64,
              "the decoder proofs receive each export's words")
@@ -1127,7 +2014,7 @@ def «entry$contract» : Prop := «entry$fuel» = 1
              "the lowering proofs receive the checked IR and its faulty mutant")
     _test_error(lean_blocks, "exactly one wrapping addition", _test_advance_ir().replace("wrapping_add", "wrapping_sub"), "advance", True)
     leaf_copy = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/BTreeLeafCopy.lean")
-    _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and "omitted executable" not in leaf_copy,
+    _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and entry not in leaf_copy,
              "the audited leaf copy retains the emitted fuel companion")
     bounds = ctx.std.fs.read_to_string(repository + "/extracted/" + BOUNDS_MODEL + ".lean")
     receipt = repository + "/extracted/receipt_helpers.ves"
@@ -1199,7 +2086,159 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     # A fixture on the unanswered list that now answers must leave the list.
     _test_error(_extract, "now answers", ctx, repository, "/bin/echo", repository + "/listed", {_TICKET_FIXTURE: "#0"})
 
+def _test_state_abi():
+    functions = []
+    for name, modes in _STATE_ARGUMENTS.items():
+        functions.append({
+            "name": name,
+            "symbol": _state_label(name),
+            "result": _STATE_WORD,
+            "result_words": 1,
+            "result_pointer": False,
+            "errors": [],
+            "params": [{"pass": mode, "ty": _STATE_WORD, "pointer": mode == _STATE_BORROW} for mode in modes],
+        })
+    interface = {"abi": _STATE_ABI, "library": _AARCH64_LIBRARY, "functions": functions}
+    _check_state_abi(interface)
+    replace = [f for f in functions if f["name"] == "replace"][0]
+    replace["params"][0]["pointer"] = False
+    _test_error(_check_state_abi, "incorrect word representation", interface)
+    replace["params"][0]["pointer"] = True
+    replace["params"][0]["pass"] = _STATE_INPUT
+    _test_error(_check_state_abi, "incorrect parameters", interface)
+    replace["params"][0]["pass"] = _STATE_BORROW
+    replace["result_pointer"] = True
+    _test_error(_check_state_abi, "incorrect result", interface)
+    interface["functions"] = functions + [replace]
+    _test_error(_check_state_abi, "incorrect export inventory", interface)
+
+def _test_switch_mapping():
+    for kind in [_NM_CODE, _NM_LOCAL_CODE]:
+        marker = _START_RETURN + " " + kind + " 108 0"
+        _check_start_return(marker, _X86_FORMAT, 100, 10, kind)
+        _test_error(_check_start_return, "incorrect fiber start return address", marker, _X86_FORMAT, 100, 11, kind)
+        _test_error(_code_entry, "expected one code symbol", marker + "\n" + marker, _START_RETURN)
+    _test_error(_code_entry, "expected one code symbol", _SWITCH_LABEL + " " + _NM_LOCAL_CODE + " 100 10", _SWITCH_LABEL)
+    segment = {
+        "Type": {"Name": _ELF_LOAD},
+        "Flags": {"Flags": [{"Name": _ELF_EXECUTE}]},
+        "VirtualAddress": 4096,
+        "Offset": 256,
+        "FileSize": 128,
+        "MemSize": 160,
+    }
+    header = {"ProgramHeader": segment}
+    image = {
+        "FileSummary": {"Format": _X86_FORMAT},
+        "ElfHeader": {"Type": _ELF_SHARED},
+        "ProgramHeaders": [header],
+    }
+    _require(_switch_file_offset(image, _X86_FORMAT, 4160, 64) == 320, "last file-backed byte must be accepted")
+    _test_error(_switch_file_offset, "architecture", image, _ARM_FORMAT, 4160, 64)
+    _test_error(_switch_file_offset, "load boundary", image, _X86_FORMAT, 4160, 65)
+    _test_error(_switch_file_offset, "load boundary", image, _X86_FORMAT, 4095, 2)
+    _test_error(_switch_file_offset, "one file mapping", image, _X86_FORMAT, 4256, 1)
+    image["ProgramHeaders"] = [header, header]
+    _test_error(_switch_file_offset, "one file mapping", image, _X86_FORMAT, 4160, 64)
+    image["ProgramHeaders"] = [header]
+    image["DynamicSection"] = [{"Type": "FLAGS", "Flags": [_ELF_TEXTREL]}]
+    _test_error(_switch_file_offset, "relocations", image, _X86_FORMAT, 4160, 64)
+    image["DynamicSection"] = []
+    segment["Flags"]["Flags"].append({"Name": _ELF_WRITE})
+    _test_error(_switch_file_offset, "read-only executable", image, _X86_FORMAT, 4160, 64)
+
+def _test_state_words():
+    name = "inc"
+    section = {
+        "Index": 1,
+        "Type": {"Name": "SHT_PROGBITS"},
+        "Flags": {"Flags": [{"Name": _ELF_ALLOC}, {"Name": _ELF_EXEC}]},
+        "Address": 0,
+        "Size": 8,
+        "SectionData": {"Bytes": [0, 0, 0, 0, 192, 3, 95, 214]},
+    }
+    symbol = {
+        "Name": {"Name": "vesper_refinement_inc"},
+        "Binding": {"Name": _ELF_GLOBAL},
+        "Type": {"Name": _ELF_FUNCTION},
+        "Section": {"Value": 1},
+        "Value": 4,
+        "Size": 4,
+    }
+    obj = {
+        "FileSummary": {"Format": _ARM_FORMAT},
+        "Symbols": [{"Symbol": symbol}],
+        "Sections": [{"Section": {"Type": {"Name": "SHT_NULL"}}}, {"Section": section}],
+    }
+    _require(_state_words(obj, name) == [0xd65f03c0], "expected RET X30 at nonzero symbol offset")
+    _test_error(_state_words, "expected one symbol", obj, "missing")
+    obj["Symbols"].append({"Symbol": symbol})
+    _test_error(_state_words, "expected one symbol", obj, name)
+    obj["Symbols"].pop()
+    symbol["Size"] = 3
+    _test_error(_state_words, "unaligned code", obj, name)
+    symbol["Size"] = 8
+    _test_error(_state_words, "invalid symbol range", obj, name)
+    symbol["Size"] = 4
+    obj["Sections"].append({"Section": {"Type": {"Name": "SHT_RELA"}, "Info": 1}})
+    _test_error(_state_words, "unresolved relocations", obj, name)
+    obj["FileSummary"]["Format"] = "elf64-x86-64"
+    _test_error(_state_words, "expected ELF format", obj, name)
+
+def _clif_controls():
+    sample = """; dispatch_arena
+function u0:0(i64, i64, i64, i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+    block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+    @abcd v5 = isub.i64 v1, v2
+    jump block1(v5)
+    block1(v6: i64):
+    return v6
+}"""
+    decoded = _clif_decode(sample)
+    _require(".binary .sub 5 1 2" in decoded and ".jump 1 [5]" in decoded, "lost CLIF operands")
+    _require(_clif_decode(sample.replace("v1, v2", "v2, v1")) != decoded, "ignored operand order")
+    for before, after, error in [
+        ("system_v", "windows_fastcall", "interface"),
+        ("align = 8", "align = 1", "stack slot"),
+        ("v6: i64", "v6: i32", "parameter"),
+        ("v5 =", "v4 =", "repeated CLIF definition"),
+        ("isub.i64", "isub.i32", "unrecognized CLIF operation"),
+        ("v1, v2", "v1, v2+8", "CLIF number"),
+        ("jump block1(v5)", "jump block1", "control flow"),
+        ("block1(v5)", "block2(v5)", "control flow"),
+        ("return v6", "trap user2", "unrecognized CLIF effect"),
+    ]:
+        _test_error(_clif_decode, error, sample.replace(before, after))
+
 def _test(ctx):
+    _clif_controls()
+    _test_state_abi()
+    _test_state_words()
+    _test_switch_mapping()
+    if ctx.std.env.var("VESPER_FIBER_ARTIFACTS"):
+        directory = scratch_dir(ctx, "fiber-abi-replay-")
+        for arch in [_AARCH64_TARGET, _X86_TARGET]:
+            _require(_switch_image(ctx, ctx.std.env.aspect_root_dir(), directory, arch), "empty switch symbol")
+    switch = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _SWITCH_SOURCE)
+    _require(_first_frame_words(switch), "Empty first frame")
+    _test_error(_first_frame_words, "Unexpected switch frame declarations", switch + switch)
+    _test_error(_first_frame_words, "Unexpected switch frame configuration", switch.replace(_X86_CONFIG, ""))
+    fiber = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _FIBER_SOURCE)
+    startup = _startup_words(fiber)
+    _test_error(_startup_words, "missing or ambiguous switch source", fiber + fiber)
+    _test_error(_startup_words, "missing end of fiber switch", fiber.replace("self.scheduler_image = capture.finish();", ""))
+    swapped = fiber.replace("(*c).saved_sp,", "(*c).scheduler_sp,")
+    _require(_startup_words(swapped) != startup, "Switch source field change lost during extraction")
+    for target in [_AARCH64_TARGET, _X86_TARGET]:
+        body = _switch_assembly(switch, target)
+        _require(_SWITCH_LABEL + ":" in body, "missing switch entry")
+        _test_error(_switch_assembly, "ambiguous switch", switch + switch, target)
+        _require(_START_LABEL + ":" in body, "missing fiber start entry")
+        _test_error(_switch_assembly, "missing end", switch.replace(_START_END, ""), target)
+        _test_error(_switch_assembly, "missing end", switch.replace(_SWITCH_END, ""), target)
+    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_START_EXPANSION, "other!(),"), _AARCH64_TARGET)
+    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_EXPANSION, "other!(),"), _AARCH64_TARGET)
     graph = {
         "A": struct(imports = ["B", "external"]),
         "B": struct(imports = ["C"]),

@@ -1,0 +1,131 @@
+pub copy struct EscrowView {
+    name: u32,
+    source: u32
+}
+
+pub fn view_matches(in views: ChunkSeq[EscrowView], i: u64, key: u32) -> bool {
+    match views.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
+}
+
+copy struct ViewCursor {
+    remaining: u64
+}
+
+fn step_view(in views: ChunkSeq[EscrowView], key: u32, cursor: ViewCursor) -> Option[ViewCursor] {
+    let i = cursor.remaining -% 1;
+    if view_matches(in views, i, key) {
+        Option::None
+    } else {
+        Some(ViewCursor { remaining: i })
+    }
+}
+
+fn scan_views(
+    in views: ChunkSeq[EscrowView],
+    key: u32,
+    count: u64,
+    cursor: ViewCursor
+) -> ViewCursor {
+    if count == 0 {
+        cursor
+    } else {
+        match step_view(in views, key, cursor) {
+            Option::Some(next) => scan_views(in views, key, count -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+pub fn view_index(in views: ChunkSeq[EscrowView], key: u32) -> u64 {
+    let count = views.len();
+    let last = scan_views(in views, key, count, ViewCursor { remaining: count }).remaining;
+    if last == 0 { count } else { last -% 1 }
+}
+
+// The lexical scan returns the length on a miss. A shadow also carries no source.
+pub fn view_source(in views: ChunkSeq[EscrowView], index: u64, missing: u32) -> u32 {
+    match views.try_get(index) {
+        Some(row) => row.source,
+        None => missing,
+    }
+}
+
+pub fn call_place(method: bool, callee: u32, receiver: u32) -> u32 {
+    if method { receiver } else { callee }
+}
+
+pub fn escrow_overlap(direct: bool, alias: bool, source: u32, missing: u32) -> bool {
+    direct || (source != missing && alias)
+}
+
+pub fn ranges_overlap(lo: u64, hi: u64, start: u64, end: u64) -> bool {
+    lo < end && start < hi
+}
+
+pub copy struct ViewOrigin {
+    result: u32,
+    place: u32
+}
+
+pub fn matching_origin(row: ViewOrigin, result: u32, overlaps: bool) -> bool {
+    row.result == result && overlaps
+}
+
+// A dynamic endpoint may take any value. Pin each unknown endpoint to
+// the corresponding edge of the loan to test whether overlap is possible.
+pub fn possible_overlap(lo: u64, hi: u64, start: Option[u64], stop: Option[u64]) -> bool {
+    let first = start.unwrap_or(lo);
+    let last = stop.unwrap_or(hi);
+    first < last && ranges_overlap(lo, hi, first, last)
+}
+
+// A reaper receives each ordinary parameter by lexical name. Its loan may
+// nevertheless reach storage submitted under a different name.
+pub copy struct ReapCapture {
+    name: u32,
+    owner: u32,
+    place: u32,
+    exclusive: bool
+}
+
+pub fn reap_conflict(x: ReapCapture, y: ReapCapture, missing: u32, overlap: bool) -> bool {
+    (x.exclusive || y.exclusive)
+        && (x.name == y.name
+            || (x.owner == y.owner && (x.place == missing || y.place == missing || overlap)))
+}
+
+const LAST_SLICE_BOUND: u64 = 18446744073709551615;
+
+// Unknown or overflowing endpoints cannot certify separation.
+pub fn parent_bound(base: Option[u64], offset: Option[u64]) -> Option[u64] {
+    match base {
+        Some(start) => match offset {
+            Some(n) => {
+                let bound = start +% n;
+                if bound < start {
+                    Option::None
+                } else {
+                    Option::Some(bound)
+                }
+            },
+            None => Option::None,
+        },
+        None => Option::None,
+    }
+}
+
+// Neither ordinary capture need have literal bounds. Choose the widest
+// first interval admitted by its endpoints, then test the other against it.
+pub fn reap_ranges(
+    lower: Option[u64],
+    upper: Option[u64],
+    start: Option[u64],
+    stop: Option[u64]
+) -> bool {
+    let lo = lower.unwrap_or(0);
+    let hi = upper.unwrap_or(LAST_SLICE_BOUND);
+    lo < hi && possible_overlap(lo, hi, start, stop)
+}

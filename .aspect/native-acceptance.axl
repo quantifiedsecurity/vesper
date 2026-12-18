@@ -4,6 +4,7 @@ load("./expanded-verifier-coverage.axl", "CHECKER_UNIT")
 load("./lint-contexts.axl", "SIMD_SOURCE", "lint_context_source", "lint_fragment", "needs_lint_contexts", "stage_lint_contexts")
 load("./lib/bazel_exec.axl", "executable", "run_target", "VESPER")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./logos-sweep.axl", "check_fiber_image")
 
 def _native_cases(ctx: TaskContext, root: str) -> list[str]:
     relative = "/scripts/native-example-cases.txt"
@@ -81,6 +82,99 @@ test_aarch64 = task(
     group = ["acceptance"],
     summary = "Run emitted AArch64 examples and loop fixtures under QEMU",
     implementation = _aarch64,
+)
+
+_FIBER_IMAGE_INPUTS = ["X86_64_LIFECYCLE", "AARCH64_LIFECYCLE"]
+_FIBER_IMAGE_USAGE = "aspect acceptance test-fiber-images -- " + " ".join(_FIBER_IMAGE_INPUTS)
+
+def _fiber_images(ctx: TaskContext) -> int:
+    if len(ctx.args.tool_args) != len(_FIBER_IMAGE_INPUTS):
+        ctx.std.process.exit(2, _FIBER_IMAGE_USAGE)
+    x86, arm = [root_path(ctx.std.env.current_dir(), path) for path in ctx.args.tool_args]
+    work = scratch_dir(ctx, "vesper-fiber-images-")
+    check_fiber_image(ctx, work, x86, False)
+    check_fiber_image(ctx, work, arm, True)
+    return 0
+
+test_fiber_images = task(
+    kind = "test-fiber-images",
+    group = ["acceptance"],
+    summary = "Match the Linux lifecycle executables to both switch proof inputs",
+    implementation = _fiber_images,
+    args = {"tool_args": args.trailing_var_args(description = _FIBER_IMAGE_USAGE)},
+)
+
+# User-mode QEMU does not provide io_uring. Run the real Rust lifecycle
+# binary as a child of init in an isolated Linux VM. BusyBox starts each
+# native program directly. No guest shell or host file sharing is needed.
+_FIBER_GUEST_INPUTS = ["IMAGE", "BUSYBOX", "LIBDIR", "LIFECYCLE"]
+_FIBER_GUEST_USAGE = "aspect acceptance test-fiber-guest -- " + " ".join(_FIBER_GUEST_INPUTS)
+_FIBER_GUEST_LIBS = ["ld-linux-aarch64.so.1", "libc.so.6", "libm.so.6", "libgcc_s.so.1"]
+_FIBER_GUEST_TIMEOUT = "120"
+_FIBER_GUEST_MEMORY = "1536M"
+_FIBER_GUEST_CPUS = "2"
+_FIBER_GUEST_INIT = [
+    "::sysinit:/bin/busybox mount -t devtmpfs devtmpfs /dev",
+    "::sysinit:/bin/busybox mount -t proc proc /proc",
+    "::sysinit:/bin/busybox mount -t sysfs sysfs /sys",
+    "::sysinit:/lifecycle --test-threads 1 --nocapture",
+    "::once:/bin/busybox poweroff -f",
+]
+_FIBER_DRIVERS = ["io_uring", "epoll"]
+_FIBER_GUEST_RESULTS = [
+    "test kernel_cancellation_during_io_on_every_host_driver ... ok",
+    "test result: ok.",
+    "0 failed; 0 ignored; 0 measured; 0 filtered out;",
+    "Power down",
+] + [driver + " kernel cancellation during I/O validated" for driver in _FIBER_DRIVERS]
+_FIBER_GUEST_FAILURES = ["NOT validated", "Kernel panic", "test result: FAILED", "mount: mounting", "can't run"]
+
+def _fiber_guest(ctx: TaskContext) -> int:
+    if len(ctx.args.tool_args) != len(_FIBER_GUEST_INPUTS):
+        ctx.std.process.exit(2, _FIBER_GUEST_USAGE)
+    cwd = ctx.std.env.current_dir()
+    kernel, busybox, libdir, test = [root_path(cwd, path) for path in ctx.args.tool_args]
+    work = scratch_dir(ctx, "vesper-fiber-linux-")
+    guest = work + "/guest"
+    dirs = ["bin", "dev", "etc", "lib", "proc", "sys", "tmp"]
+    for name in dirs:
+        ctx.std.fs.create_dir_all(guest + "/" + name)
+    files = {"init": busybox, "bin/busybox": busybox, "lifecycle": test}
+    for lib in _FIBER_GUEST_LIBS:
+        files["lib/" + lib] = libdir + "/" + lib
+    for name, source in files.items():
+        ctx.std.fs.copy(source, guest + "/" + name)
+    check_fiber_image(ctx, work, guest + "/lifecycle", True)
+    ctx.std.fs.write(guest + "/etc/inittab", "\n".join(_FIBER_GUEST_INIT) + "\n")
+    manifest = bytes("\n".join(dirs + files.keys() + ["etc/inittab"]) + "\n")
+    archive = work + "/initramfs"
+    pack = command(ctx, "cpio", ["--create", "--format=newc", "--owner=0:0", "--file=" + archive], guest)
+    child = pack.stdin("piped").spawn()
+    stream = child.stdin()
+    written = stream.write(manifest)
+    stream.close()
+    if not child.wait().success or written != len(manifest):
+        ctx.std.process.exit(1, "Failed to pack fiber guest")
+    qemu = ctx.std.env.var("QEMU_SYSTEM_AARCH64") or "qemu-system-aarch64"
+    output = capture(ctx, "timeout", [
+        _FIBER_GUEST_TIMEOUT, qemu, "-M", "virt", "-cpu", "max", "-smp", _FIBER_GUEST_CPUS,
+        "-m", _FIBER_GUEST_MEMORY, "-nodefaults", "-no-reboot", "-display", "none",
+        "-serial", "stdio", "-nic", "none", "-kernel", kernel, "-initrd", archive,
+        "-append", "console=ttyAMA0 rdinit=/init panic=1",
+    ], work)
+    ctx.std.io.stdout.write(output)
+    missing = [s for s in _FIBER_GUEST_RESULTS if s not in output]
+    failures = [s for s in _FIBER_GUEST_FAILURES if s in output]
+    if missing or failures:
+        ctx.std.process.exit(1, "Incomplete guest run, missing %r, failures %r" % (missing, failures))
+    return 0
+
+test_fiber_guest = task(
+    kind = "test-fiber-guest",
+    group = ["acceptance"],
+    summary = "Validate fiber cancellation on both kernel drivers inside AArch64 Linux",
+    implementation = _fiber_guest,
+    args = {"tool_args": args.trailing_var_args(description = _FIBER_GUEST_USAGE)},
 )
 
 def _expansion(ctx: TaskContext) -> int:

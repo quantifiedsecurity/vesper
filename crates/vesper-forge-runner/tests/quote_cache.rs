@@ -105,6 +105,66 @@ fn expand(
     .unwrap()
 }
 #[test]
+fn quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs() {
+    use vesper_forge_runner::{RequestError, RunnerError, RunnerLimits, quote_runner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runner = runner(dir.path());
+    let base = request("capture");
+    let binding = ComponentBinding::new(DERIVE_MACRO, &base).unwrap();
+    let input_dir = tempfile::tempdir().unwrap();
+    let req = base.with_input(input_dir.path(), "/input");
+    let text = "fn main(){let x=1;keep!(x)}";
+    let accepted = expand(&runner, &req, &mut host(1), text, false, false);
+    assert!(accepted.accepted().is_some());
+    let mut current = host(2);
+    let mut budget = TypedBudget::new(TypedLimits::default()).unwrap();
+    let source = current.import_expr_source(APP, text, &mut budget).unwrap();
+    let arg = span(text, "x)").start;
+    let input = current
+        .expr_input(&source, arg..arg + 1, &mut budget)
+        .unwrap();
+    let result = quote_session::expand_fragment(
+        &runner,
+        &mut current,
+        QuoteCall {
+            binding: &binding,
+            request: &req,
+            site: InvocationSite::Source(APP),
+            source: &source,
+            body: span(text, "{let x=1;keep!(x)}"),
+            invocation: span(text, "keep!(x)"),
+            inputs: vec![input],
+            limits: q::Limits::default(),
+        },
+        &graph(false),
+        &policies(false),
+        &mut budget,
+        ExecOptions::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(quote_session::Error::Runner(quote_runner::Error::Legacy(
+            RunnerError::Request(RequestError::Mount { .. })
+        )))
+    ));
+    let prepared = runner
+        .prepare(&req, &invocation(&req), q::Limits::default())
+        .unwrap();
+    let tight = runner.with_runtime_caps(RunnerLimits {
+        max_fuel: req.limits.fuel - 1,
+        ..RunnerLimits::default()
+    });
+    assert!(matches!(
+        tight.execute(&prepared, ExecOptions::default()),
+        Err(quote_runner::Error::Legacy(RunnerError::Request(
+            RequestError::LimitAboveCap { field: "fuel", .. }
+        )))
+    ));
+    assert_eq!(tight.engine().executions(), 1);
+}
+
+#[test]
 fn actual_raw_miss_hit_rebinds_current_caller_locals_and_source() {
     let dir = tempfile::tempdir().unwrap();
     let runner = runner(dir.path());
@@ -163,6 +223,74 @@ fn cache_hit_rechecks_changed_policy_and_actual_graph_under_same_labels() {
     assert!(changed.accepted().is_none());
     assert_eq!(runner.engine().executions(), 1);
 }
+#[test]
+fn only_authorized_quotations_can_parent_nested_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = runner(dir.path());
+    let req = request("call-connect");
+    let text = "fn main(){let x=1;keep!(x)}";
+    let mut h = host(1);
+    for status in [CacheStatus::Miss, CacheStatus::Hit] {
+        let denied = expand(&runner, &req, &mut h, text, false, true);
+        assert_eq!(denied.execution().status, status);
+        let Some(quote_session::Rejection::Authority(rejection)) = denied.rejection() else {
+            panic!("expected an authority rejection");
+        };
+        let Violation::Exceeds { expansion, .. } = rejection.violations[0] else {
+            panic!("expected an operation exceeding the ceiling");
+        };
+        assert_eq!(
+            h.begin_expansion(DERIVE_MACRO, InvocationSite::Expansion(expansion), vec![]),
+            Err(ForgeError::ExpansionNotFinished(expansion))
+        );
+    }
+    let approved = expand(&runner, &req, &mut h, text, true, true);
+    assert_eq!(approved.execution().status, CacheStatus::Hit);
+    let parent = approved.accepted().unwrap().audit.policies[0].expansion;
+    let child = h
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Expansion(parent), vec![])
+        .unwrap();
+    h.abandon(child.id).unwrap();
+    assert_eq!(runner.engine().executions(), 1);
+}
+
+#[test]
+fn quotation_checks_the_caller_and_exact_source_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = runner(dir.path());
+    let req = request("capture");
+    let binding = ComponentBinding::new(DERIVE_MACRO, &req).unwrap();
+    let text = "fn main(){let x=1;keep!(x)}";
+    let mut h = host(1);
+    let mut budget = TypedBudget::new(TypedLimits::default()).unwrap();
+    let source = h.import_expr_source(APP, text, &mut budget).unwrap();
+    let duplicate = h.import_expr_source(APP, text, &mut budget).unwrap();
+    let arg = span(text, "x)").start;
+    let input = h.expr_input(&duplicate, arg..arg + 1, &mut budget).unwrap();
+    for (caller, inputs) in [(DERIVE, vec![]), (APP, vec![input])] {
+        let result = quote_session::expand_fragment(
+            &runner,
+            &mut h,
+            QuoteCall {
+                binding: &binding,
+                request: &req,
+                site: InvocationSite::Source(caller),
+                source: &source,
+                body: span(text, "{let x=1;keep!(x)}"),
+                invocation: span(text, "keep!(x)"),
+                inputs,
+                limits: q::Limits::default(),
+            },
+            &graph(false),
+            &policies(false),
+            &mut budget,
+            ExecOptions::default(),
+        );
+        assert!(matches!(result, Err(quote_session::Error::InputSource)));
+    }
+    assert_eq!(runner.engine().executions(), 0);
+}
+
 #[test]
 fn key_binds_structured_invocation_limits_determinism_and_declared_snapshot() {
     let dir = tempfile::tempdir().unwrap();

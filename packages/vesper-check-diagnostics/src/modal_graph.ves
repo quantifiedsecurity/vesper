@@ -1,4 +1,5 @@
 use @vesper/ast::{Ast, list_at, list_len, none, type_at, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE};
+use self::modal_rows::{nominal_row};
 use @vesper/front::parse::{MODE_LIFO_BIT, MODE_PINNED_BIT};
 use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
 use @vesper/check-data::util::{u32_at, u64_at, n32};
@@ -7,10 +8,14 @@ use self::unknown_types::{field_node, variant_node, adt_node};
 use @vesper/check-collect::{name_text, is_scalar_text};
 use @vesper/check-data::types::{TyMode, RESULT_NAME};
 use self::modes_4axis::{
-    CAPSULE, OPTION_NAME, STRING_NAME, SEQUENCE_NAME, BOX_NAME, EXTERNAL, ERASED, OWNED, RESTRICTED,
-    symbol, bound, base_type, annotation
+    CAPSULE, OPTION_NAME, STRING_NAME, SEQUENCE_NAME, BOX_NAME, EXTERNAL, OWNED, symbol, bound,
+    base_type, annotation
 };
-use self::modal_types::{conflict};
+use self::modal_types::{conflict, modal_bits};
+use self::modal_transfer::{
+    INVALID_FLOOR, annotation_facts, declaration_seed, join_argument, inherit_alias, inherit_field,
+    finish_aggregate
+};
 use @vesper/check-data::names::{region_handle_name};
 
 pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
@@ -20,10 +25,9 @@ pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
     if name == symbol(in a, CAPSULE) {
         return OWNED;
     }
-    for i in 0..a.adts.len() {
-        if adt_node(in a, i).name == name {
-            return u64_at(in graph, i);
-        }
+    let (index, hit) = nominal_row(in a.adts.items, in a.type_aliases.items, name);
+    if hit {
+        return u64_at(in graph, index);
     }
     let text = name_text(in a, name);
     let n = text.as_str();
@@ -42,15 +46,28 @@ pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
 }
 
 pub fn facts(in a: Ast, in graph: ChunkSeq[u64], t: u32) -> u64 {
-    field_facts(in a, in graph, t, none())
+    field_facts(in a, in graph, t, none(), none())
 }
 
 // During the declaration fixed point a type parameter is a hole. Its
 // restrictions come from the actual arguments at each use of the type.
-fn field_facts(in a: Ast, in graph: ChunkSeq[u64], t: u32, generics: u32) -> u64 {
+pub fn field_facts(
+    in a: Ast,
+    in graph: ChunkSeq[u64],
+    t: u32,
+    generics: u32,
+    alias_params: u32
+) -> u64 {
     let node = type_at(in a, base_type(in a, t));
-    let mut bits = annotation(in a, t) & (RESTRICTED | ERASED);
+    let layout = modal_bits();
+    let mut bits = annotation_facts(annotation(in a, t), layout);
     if node.kind == TYPE_NAMED {
+        // Alias parameters are symbol IDs. ADT parameters are generic rows.
+        for i in 0..list_len(in a, alias_params) {
+            if node.a == list_at(in a, alias_params, i) {
+                return bits;
+            }
+        }
         for i in 0..list_len(in a, generics) {
             if let Option::Some(p) = a.generics.at(widen_u64(list_at(in a, generics, i))) {
                 if p.name == node.a {
@@ -73,13 +90,16 @@ fn field_facts(in a: Ast, in graph: ChunkSeq[u64], t: u32, generics: u32) -> u64
         node.b
     };
     for i in 0..list_len(in a, args) {
-        bits = bits | field_facts(in a, in graph, list_at(in a, args, i), generics);
+        let arg = list_at(in a, args, i);
+        let child = field_facts(in a, in graph, arg, generics, alias_params);
+        bits = join_argument(bits, child, annotation(in a, arg), layout);
     }
     bits
 }
 
 pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64] {
     let mut graph = ChunkSeq::new[u64]();
+    let layout = modal_bits();
     for i in 0..a.m_bounds.len() {
         if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
             if b.owner != b.param && conflict(0, bound(in a, b.owner, b.param)) {
@@ -108,12 +128,40 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
     for i in 0..a.adts.len() {
         let adt = adt_node(in a, i);
         let bits = bound(in a, adt.name, adt.name);
-        let own: u64 = if adt.mode == TyMode::Copy { 0 } else { OWNED };
-        graph.push((bits & (RESTRICTED | ERASED)) | own);
+        graph.push(declaration_seed(bits, adt.mode == TyMode::Copy, layout));
+    }
+    // Alias rows follow the nominal rows. Preserve the conservative
+    // isolation policy for opaque aliases while propagating restrictions
+    // through chains and cycles without recursive alias expansion.
+    for _ in 0..a.type_aliases.len() {
+        graph.push(EXTERNAL);
     }
     let mut changed = true;
     while changed {
         changed = false;
+        for i in 0..a.type_aliases.len() {
+            if let Option::Some(alias) = a.type_aliases.at(i) {
+                let index = a.adts.len() +% i;
+                let old = u64_at(in graph, index);
+                let inherited = field_facts(in a, in graph, alias.ty, none(), alias.params);
+                if (inherited & INVALID_FLOOR) != 0
+                    || conflict(inherited, annotation(in a, alias.ty))
+                {
+                    reject_gate(
+                        inout error,
+                        GateReason::FieldMode,
+                        widen_u64(alias.start),
+                        widen_u64(alias.end)
+                    );
+                    return graph;
+                }
+                let bits = inherit_alias(old, inherited, layout);
+                if old != bits {
+                    graph.try_set(index, bits);
+                    changed = true;
+                }
+            }
+        }
         for i in 0..a.adts.len() {
             let adt = adt_node(in a, i);
             let old = u64_at(in graph, i);
@@ -124,8 +172,10 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                 for k in 0..list_len(in a, v.fields) {
                     empty = false;
                     let f = field_node(in a, list_at(in a, v.fields, k));
-                    let field = field_facts(in a, in graph, f.ty, adt.generics);
-                    if (field & MODE_LIFO_BIT) != 0 || conflict(field, annotation(in a, f.ty)) {
+                    let field = field_facts(in a, in graph, f.ty, adt.generics, none());
+                    if (field & (MODE_LIFO_BIT | INVALID_FLOOR)) != 0
+                        || conflict(field, annotation(in a, f.ty))
+                    {
                         reject_gate(
                             inout error,
                             GateReason::FieldMode,
@@ -134,15 +184,13 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                         );
                         return graph;
                     }
-                    bits = bits | (field & (RESTRICTED | EXTERNAL | OWNED));
+                    bits = inherit_field(bits, field, layout);
                 }
             }
             let declared = bound(in a, adt.name, adt.name);
             // A pinned opaque leaf might be thread-affine. A pinned owner
             // with a fully known representation can be sealed.
-            if empty && (declared & MODE_PINNED_BIT) != 0 {
-                bits = bits | EXTERNAL;
-            }
+            bits = finish_aggregate(bits, declared, empty, layout);
             if conflict(bits, declared) {
                 reject_gate(
                     inout error,
@@ -159,4 +207,41 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
         }
     }
     graph
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use self::gate_diagnostic::{gate_code};
+
+    const FIELD_MODE_ERROR: Str = "E0105";
+
+    fn blocked(in src: Str) -> bool {
+        let a = lower_source(in src).ast;
+        let mut err: Option[GateDiagnostic] = Option::None;
+        let _ = graph_of(in a, inout err);
+        match err {
+            Option::Some(d) => gate_code(d.reason) == FIELD_MODE_ERROR,
+            _ => false,
+        }
+    }
+
+    fn test_alias_fields_inherit_order_but_formal_names_are_local() -> bool {
+        blocked(in "linear + lifo struct G { id: u64 } linear struct W { g: G }")
+            && blocked(in "linear + lifo struct G { id: u64 } type A = G; linear struct W { g: A }")
+            && blocked(
+                in "linear + lifo struct G { id: u64 } type A = Option[G]; linear struct W { g: A }"
+            )
+            && !blocked(
+                in "linear + lifo struct G { id: u64 } type A = u64; linear struct W { g: A }"
+            )
+            && blocked(
+                in "linear + lifo struct G { id: u64 } type A = B; type B = G; linear struct W { g: A }"
+            )
+            && !blocked(
+                in "linear + lifo struct G { id: u64 } type A[G] = Option[G]; linear struct W { g: A[u64] }"
+            )
+            && blocked(
+                in "linear + lifo struct G { id: u64 } type A[T] = T; linear struct W { g: A[G] }"
+            )
+    }
 }

@@ -12,6 +12,47 @@ use self::build::{
     T_MATCH, T_NAT, T_PRODUCT, T_PROJECT, T_REF, T_TUPLE, T_UNARY, T_UPDATE, T_RECORD
 };
 
+pub const CLASS_SCAN_ARITY: u64 = 4;
+const CLASS_SCAN_LOW: u64 = 1;
+const CLASS_SCAN_UPPER: u64 = 2;
+const CLASS_SCAN_HIGH: u64 = 3;
+const CLASS_WORD_BITS: u64 = 64;
+const CLASS_HIGH_START: u64 = 128;
+const CLASS_BYTE_BINDER: Str = "$classByte";
+
+// Both extractors scan the receiver in order. List.findIdx? reduces in the
+// kernel even on concrete arrays. The upper word starts at byte 64 and
+// the caller's high flag covers every byte outside the two class words.
+pub fn class_scan(inout builder: B, in terms: ChunkSeq[T]) -> T {
+    if terms.len() != CLASS_SCAN_ARITY {
+        builder.fail(in "find_not_in requires a receiver, two class words and a high flag");
+        return unit(inout builder);
+    }
+    let sym = builder.intern(in CLASS_BYTE_BINDER);
+    let ty = global(inout builder, in "UInt8");
+    let mut binders = empty();
+    binders.push(explicit(inout builder, sym, ty));
+    let x = lref(inout builder, sym);
+    let byte = project_fixed(inout builder, x, in "toNat");
+    let bits = nat_u64(inout builder, CLASS_WORD_BITS);
+    let limit = nat_u64(inout builder, CLASS_HIGH_START);
+    let low = project_fixed(inout builder, get(in terms, CLASS_SCAN_LOW), in "toNat");
+    let upper = project_fixed(inout builder, get(in terms, CLASS_SCAN_UPPER), in "toNat");
+    let first = gapp2(inout builder, in "Nat", in "blt", byte, bits);
+    let ascii = gapp2(inout builder, in "Nat", in "blt", byte, limit);
+    let offset = gapp2(inout builder, in "Nat", in "sub", byte, bits);
+    let a = gapp2(inout builder, in "Nat", in "testBit", low, byte);
+    let b = gapp2(inout builder, in "Nat", in "testBit", upper, offset);
+    let tail = ite(inout builder, ascii, b, get(in terms, CLASS_SCAN_HIGH));
+    let member = ite(inout builder, first, a, tail);
+    let hit = gapp1(inout builder, in "Bool", in "not", member);
+    let predicate = lambda(inout builder, in binders, hit);
+    let bytes = gapp1(inout builder, in "Array", in "toList", get(in terms, 0));
+    let index = gapp2(inout builder, in "List", in "findIdx?", predicate, bytes);
+    let widen = global2(inout builder, in "Nat", in "toUInt64");
+    gapp2(inout builder, in "Option", in "map", widen, index)
+}
+
 pub fn empty() -> ChunkSeq[T] {
     ChunkSeq::new[T]()
 }

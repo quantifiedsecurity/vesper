@@ -9,15 +9,18 @@ use @vesper/codegen-calls::data::{read_calls};
 use @vesper/codegen-control::freshness::{check_words};
 use @vesper/codegen-control::session::{EffBinding, OpBinding, Planner, planner_new};
 use @vesper/place-ir::{read_program_sized};
-use @vesper/codegen-control-emit::{
-    SessionParkEmit, SessionParkPrep, emit_session_data_offset, emit_session_exit,
-    emit_session_park_emit, emit_session_park_prep, emit_session_violation
+pub use @vesper/codegen-control-emit::{
+    CTX_EVIDENCE, CTX_DATA_BASE, CTX_PARK, CTX_RESULT, EV_SLOTS, SLOT_SIZE, SLOT_ID, SLOT_FN,
+    SLOT_STATE, PARK_EVIDENCE, PARK_OP, PARK_FLAGS, PARK_ARG0, PARK_ARG1, RES_EVIDENCE, RES_KIND,
+    RES_VALUE, RES_DATA_BASE, KIND_VALUE, KIND_ERROR, KIND_CANCELLED, EXIT_FAILED,
+    session_park_prep_v2, session_park_emit_v2, session_data_addr_v2
 };
+use @vesper/codegen-control-emit::{emit_session_exit, emit_session_violation};
 use @vesper/codegen-scalar::{codegen_scalar_session_plan};
 use @vesper/codegen-scalar::body::{SessionOpSpec};
 use @vesper/codegen-scalar-emit::body::{SessionEmit, emit_session_body_words_why};
 use @vesper/cranelift-native::api::{
-    Block, Builder, FuncId, FuncRef, Module, SigId, Ty, Value, append_block_param,
+    Block, Builder, FuncId, Module, SigId, Value, append_block_param,
     append_block_params_for_function_params, block_param, builder_finalize, builder_free,
     builder_freshness_words, builder_new, call_conv_default, create_block, declare_function,
     define_function, import_data, ins_call, ins_func_addr, ins_iconst, ins_load, inst_result,
@@ -55,32 +58,9 @@ const ASCII_LOWER_Z: u8 = 122;
 const ASCII_UNDERSCORE: u8 = 95;
 const ASCII_CLOSE_PAREN: u8 = 41;
 
-// Fiber ABI v2 offsets and tags (`crates/vesper-fiber-abi/src/abi.rs`).
-pub const CTX_EVIDENCE: i32 = 48;
-pub const CTX_DATA_BASE: i32 = 56;
-pub const CTX_PARK: u64 = 72;
-pub const CTX_RESULT: i32 = 160;
-pub const EV_SLOTS: i32 = 8;
-pub const SLOT_SIZE: u64 = 32;
-pub const SLOT_ID: i32 = 0;
-pub const SLOT_FN: i32 = 16;
-pub const SLOT_STATE: i32 = 24;
-pub const PARK_EVIDENCE: u64 = 0;
-pub const PARK_OP: u64 = 8;
-pub const PARK_FLAGS: u64 = 12;
-pub const PARK_ARG0: u64 = 16;
-pub const PARK_ARG1: u64 = 24;
-pub const RES_EVIDENCE: i32 = 24;
-pub const RES_KIND: i32 = 0;
-pub const RES_VALUE: i32 = 8;
-pub const RES_DATA_BASE: i32 = 16;
 pub const OP_YIELD: i64 = 2;
 pub const OP_READ: i64 = 3;
-pub const KIND_VALUE: i64 = 0;
-pub const KIND_ERROR: i64 = 1;
-pub const KIND_CANCELLED: i64 = 2;
 pub const EXIT_COMPLETE: i64 = 0;
-pub const EXIT_FAILED: i64 = 1;
 pub const EXIT_ABI_VIOLATION: i64 = 3;
 
 fn bytes_eq(in a: Slice[u8], in b: Str) -> bool {
@@ -151,76 +131,6 @@ pub fn declare_session_entry(inout m: Module, in entry: Slice[u8]) -> FuncId {
     declare_function(inout m, in sym.as_slice(), linkage_export(), sig)
 }
 
-pub fn session_park_prep_v2(
-    inout b: Builder,
-    ptr: Ty,
-    ctx: Value,
-    depth: u64,
-    has_buffer: bool,
-    staging: i64
-) -> SessionParkPrep {
-    emit_session_park_prep(
-        inout b,
-        ptr,
-        ctx,
-        depth,
-        has_buffer,
-        staging,
-        CTX_EVIDENCE,
-        EV_SLOTS,
-        SLOT_SIZE,
-        SLOT_ID,
-        SLOT_FN,
-        SLOT_STATE,
-        CTX_DATA_BASE
-    )
-}
-
-pub fn session_park_emit_v2(
-    inout b: Builder,
-    ptr: Ty,
-    park_fn: FuncRef,
-    ctx: Value,
-    evidence: Value,
-    op_tag: i64,
-    arg0_imm: i64,
-    arg1_imm: i64,
-    violation: Block,
-    has_buffer: bool,
-    staging: i64
-) -> SessionParkEmit {
-    emit_session_park_emit(
-        inout b,
-        ptr,
-        park_fn,
-        ctx,
-        evidence,
-        op_tag,
-        arg0_imm,
-        arg1_imm,
-        violation,
-        has_buffer,
-        staging,
-        CTX_PARK,
-        PARK_EVIDENCE,
-        PARK_OP,
-        PARK_FLAGS,
-        PARK_ARG0,
-        PARK_ARG1,
-        RES_EVIDENCE,
-        RES_KIND,
-        RES_VALUE,
-        RES_DATA_BASE,
-        KIND_VALUE,
-        KIND_ERROR,
-        KIND_CANCELLED
-    )
-}
-
-pub fn session_data_addr_v2(inout b: Builder, ptr: Ty, ctx: Value, offset: i64) -> Value {
-    emit_session_data_offset(inout b, ptr, ctx, CTX_DATA_BASE, offset)
-}
-
 pub fn session_exit_v2(
     inout b: Builder,
     ctx: Value,
@@ -234,6 +144,23 @@ pub fn session_exit_v2(
 
 pub fn session_violation_v2(inout b: Builder, violation: Block) {
     emit_session_violation(inout b, violation, EXIT_ABI_VIOLATION);
+}
+
+fn session_complete(
+    inout b: Builder,
+    ctx: Value,
+    scalar: bool,
+    kind: u64,
+    val: Value,
+    violation: Block
+) {
+    if scalar {
+        session_exit_v2(inout b, ctx, EXIT_COMPLETE, kind, val, false);
+    } else {
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        session_exit_v2(inout b, ctx, EXIT_COMPLETE, 0, zero, false);
+    }
+    session_violation_v2(inout b, violation);
 }
 
 // Emit C `main() -> i32` calling `vesper_pulse_run_v2` or
@@ -628,12 +555,8 @@ pub fn define_session_entry(
             ins_store(inout b, 0, bv, dest, wrapping_i32(off));
             off = add(off, 1);
         }
-        let zero_v = ins_iconst(inout b, i64_ty, 0);
-        session_exit_v2(inout b, ctx, EXIT_COMPLETE, 0, zero_v, false);
-    } else {
-        session_exit_v2(inout b, ctx, EXIT_COMPLETE, res_kind, val, false);
     }
-    session_violation_v2(inout b, violation);
+    session_complete(inout b, ctx, scalar, res_kind, val, violation);
     seal_all_blocks(inout b);
     builder_finalize(inout b);
     let fresh_words = builder_freshness_words(inout b, ctx, park_fn);

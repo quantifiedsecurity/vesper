@@ -1,5 +1,6 @@
 import MetatheoryPlaces
 import RefinementPlaces
+import StrongUpdate
 
 /-!
 Connect snapshot refinements to the actual value writes of the mutable-place
@@ -323,6 +324,118 @@ theorem uninitialized_path_is_not_a_lawful_lens :
   constructor
   · trivial
   · decide
+
+/-! Value-tree representation in `StrongUpdate.Graph.Store`, deriving node
+    initializations (`initP`, `initQ`) from root representation and preserving
+    them across heap-published swaps. -/
+
+def pathIndices (p : Path) : List Nat :=
+  p.map fun second => if second then 1 else 0
+
+/-- A heap graph `h` represents a typed value tree `v` rooted at `addr` when
+    every node along the product tree stores `represent` of its subvalue and
+    each pair's fields `0` and `1` point to the representations of its children. -/
+def RepresentsVal (represent : Val → StrongUpdate.Graph.Node)
+    (h : StrongUpdate.Graph.Store) : Nat → Val → Prop
+  | addr, .pair a b =>
+    ∃ leftAddr rightAddr,
+      h addr = some (represent (.pair a b)) ∧
+      (represent (.pair a b)).field 0 = some leftAddr ∧
+      (represent (.pair a b)).field 1 = some rightAddr ∧
+      RepresentsVal represent h leftAddr a ∧
+      RepresentsVal represent h rightAddr b
+  | addr, v => h addr = some (represent v)
+
+theorem represents_root {represent : Val → StrongUpdate.Graph.Node}
+    {h : StrongUpdate.Graph.Store} {addr : Nat} {v : Val}
+    (rep : RepresentsVal represent h addr v) :
+    h addr = some (represent v) := by
+  cases v with
+  | pair a b =>
+    obtain ⟨_, _, atRoot, _, _, _, _⟩ := rep
+    exact atRoot
+  | nat _ | buf | hdl _ | undef => exact rep
+
+theorem represents_at {represent : Val → StrongUpdate.Graph.Node}
+    {h : StrongUpdate.Graph.Store} {root field : Ty} {v : Val} {p : Path}
+    {rootAddr addr : Nat}
+    (rep : RepresentsVal represent h rootAddr v)
+    (typed : VT v root) (valid : root.at p = some field)
+    (walk : StrongUpdate.Graph.StoreWalk h rootAddr (pathIndices p) addr) :
+    RepresentsVal represent h addr (v.at p) ∧ h addr = some (represent (v.at p)) := by
+  induction p generalizing root v rootAddr with
+  | nil =>
+    cases walk
+    simpa [Val.at] using And.intro rep (represents_root rep)
+  | cons head tail ih =>
+    cases head <;> cases root <;> simp [Ty.at] at valid <;>
+      cases v <;> simp [VT] at typed
+    · obtain ⟨leftAddr, _, atRoot, leftEdge, _, repLeft, _⟩ := rep
+      cases walk with
+      | step hNode hEdge restWalk =>
+        rw [atRoot] at hNode
+        cases hNode
+        simp only [Bool.false_eq_true, ↓reduceIte] at hEdge
+        rw [leftEdge] at hEdge
+        cases hEdge
+        simpa [Val.at] using ih repLeft typed.1 valid restWalk
+    · obtain ⟨_, rightAddr, atRoot, _, rightEdge, _, repRight⟩ := rep
+      cases walk with
+      | step hNode hEdge restWalk =>
+        rw [atRoot] at hNode
+        cases hNode
+        simp only [↓reduceIte] at hEdge
+        rw [rightEdge] at hEdge
+        cases hEdge
+        simpa [Val.at] using ih repRight typed.2 valid restWalk
+
+theorem represents_walk_exists {represent : Val → StrongUpdate.Graph.Node}
+    {h : StrongUpdate.Graph.Store} {root field : Ty} {v : Val} {p : Path}
+    {rootAddr : Nat}
+    (rep : RepresentsVal represent h rootAddr v)
+    (typed : VT v root) (valid : root.at p = some field) :
+    ∃ addr, StrongUpdate.Graph.StoreWalk h rootAddr (pathIndices p) addr ∧
+      RepresentsVal represent h addr (v.at p) ∧ h addr = some (represent (v.at p)) := by
+  induction p generalizing root v rootAddr with
+  | nil =>
+    exact ⟨rootAddr, .refl, by simpa [Val.at] using rep, by simpa [Val.at] using represents_root rep⟩
+  | cons head tail ih =>
+    cases head <;> cases root <;> simp [Ty.at] at valid <;>
+      cases v <;> simp [VT] at typed
+    · obtain ⟨leftAddr, _, atRoot, leftEdge, _, repLeft, _⟩ := rep
+      obtain ⟨addr, restWalk, repSub, atSub⟩ := ih repLeft typed.1 valid
+      exact ⟨addr, .step atRoot leftEdge restWalk, repSub, atSub⟩
+    · obtain ⟨_, rightAddr, atRoot, _, rightEdge, _, repRight⟩ := rep
+      obtain ⟨addr, restWalk, repSub, atSub⟩ := ih repRight typed.2 valid
+      exact ⟨addr, .step atRoot rightEdge restWalk, repSub, atSub⟩
+
+theorem represents_swap_preserved {represent : Val → StrongUpdate.Graph.Node}
+    {h : StrongUpdate.Graph.Store} {root field : Ty}
+    (p q : Path) (validP : root.at p = some field) (validQ : root.at q = some field)
+    (disjoint : ¬ Ovl p q) (before : TypedValue root)
+    {rootAddr i j : Nat} (rep : RepresentsVal represent h rootAddr before.val)
+    (walkP : StrongUpdate.Graph.StoreWalk h rootAddr (pathIndices p) i)
+    (walkQ : StrongUpdate.Graph.StoreWalk h rootAddr (pathIndices q) j)
+    (distinct : i ≠ j) :
+    let after := StrongUpdate.Graph.publish h
+      [⟨i, some (represent (before.val.at q))⟩, ⟨j, some (represent (before.val.at p))⟩]
+    let swapped := swapValues p q validP validQ before
+    after i = some (represent (swapped.val.at p)) ∧
+    after j = some (represent (swapped.val.at q)) ∧
+    (∀ k, k ≠ i → k ≠ j → after k = h k) := by
+  have _ := represents_at rep before.property validP walkP
+  have _ := represents_at rep before.property validQ walkQ
+  have pair := (paired_lens_lawful p q validP validQ disjoint).1 before
+    ((valueLens q validQ).1 before, (valueLens p validP).1 before)
+  have fst : (swapValues p q validP validQ before).val.at p = before.val.at q :=
+    congrArg (fun x => x.1.val) pair
+  have snd : (swapValues p q validP validQ before).val.at q = before.val.at p :=
+    congrArg (fun x => x.2.val) pair
+  refine ⟨?_, ?_, ?_⟩
+  · simp [StrongUpdate.Graph.publish, fst]
+  · simp [StrongUpdate.Graph.publish, distinct, snd]
+  · intro k neI neJ
+    simp [StrongUpdate.Graph.publish, neI.symm, neJ.symm]
 
 end Vesper.TypedPlaceRefinements
 

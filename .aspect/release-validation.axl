@@ -1,7 +1,10 @@
 """Attest that the exact release candidate passed all required validation."""
 
+load("@std//hash.axl", "sha256")
 load("./ci-gate.axl", "GATE_CONTEXT")
-load("./lib/process.axl", "capture")
+load("./lib/export-layout.axl", "ADDRESS_SPACE", "WORD_BYTES", "checked_layouts")
+load("./lib/kernel-replay.axl", "kernel_replay")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 
 # The CI gate passes only when every GitHub Actions run on the candidate
 # passed, Linux checks included (#6189, #6781).
@@ -91,7 +94,487 @@ attest_release_validation = task(
     implementation = _ready,
 )
 
+# A source interface alone has no target, field offsets or lowered calling
+# convention. Re-run the *same* library build for each object; its generated
+# interface and symbol table describe that object only if the bytes match.
+_OBJECT_FORMATS = {
+    "x86_64-unknown-linux-gnu": "elf64-x86-64",
+    "aarch64-unknown-linux-gnu": "elf64-littleaarch64",
+    "riscv64gc-unknown-linux-gnu": "elf64-littleriscv",
+    "x86_64-apple-darwin": "Mach-O 64-bit x86-64",
+    "aarch64-apple-darwin": "Mach-O arm64",
+    "x86_64-pc-windows-msvc": "COFF-x86-64",
+}
+_TARGET_DARWIN = "-apple-darwin"
+_TARGET_WINDOWS = "-pc-windows-msvc"
+_TARGET_RV64 = "riscv64gc-unknown-linux-gnu"
+_ADDRESS_SIZE = "64bit"
+_RELOCATABLE = "Relocatable (0x1)"
+_ELF_LITTLE_ENDIAN = "LittleEndian (0x1)"
+_COFF_OBJECT_HEADER_SIZE = "0"
+_RV64_DOUBLE_ABI = "EF_RISCV_FLOAT_ABI_DOUBLE (0x4)"
+_ABI_TAGS = ["vesper.native.export-abi/" + str(v) for v in [1, 2, 3, 4]]
+_SYMBOL_TYPE_TEXT = "T"
+_FORMAT_PREFIX = "Format: "
+_SYMBOL_COLUMNS = 4  # llvm-nm --format=posix prints name, type, value, size.
+_SYMBOL_NAME = 0
+_SYMBOL_TYPE = 1
+_COMPARE_USAGE = "aspect ci compare-export-builds -- [WASMTIME] COMPILER TARGET LIBRARY OLD_ROOT NEW_ROOT OLD_OBJECT NEW_OBJECT"
+_COMPARE_ARGUMENTS = 7
+_COMPARE_WASM_ARGUMENTS = _COMPARE_ARGUMENTS + 1
+_EXPORT_MODULE = "ExportEvidence"
+_EXPORT_RECEIPT_VERSION = 3
+_ABI_CRATE = "vesper_port_abi"
+_ABI_SOURCE = "crates/vesper-port-abi/src"
+_ABI_MODULES = ["lib.rs", "fnptr.rs", "host.rs", "mirror.rs", "seq.rs"]
+_RUSTC = "rustc"
+_RUST_EDITION = "2024"
+_PROOF_SOURCE = """import ReleaseContract
+
+namespace Vesper.ExportEvidence
+open ReleaseContract
+
+def baseline : Table := %s
+def candidate : Table := %s
+def layouts : List VariantLayout := %s
+
+theorem fields : ∀ v ∈ layouts, LayoutBounds v :=
+  layout_bounds layouts (by decide)
+
+abbrev wordBytes : Nat := %d
+abbrev addressSpace : Nat := %d
+
+theorem accesses : ∀ v ∈ layouts, FieldAccess wordBytes addressSpace v :=
+  field_access wordBytes addressSpace layouts fields (by decide)
+
+theorem valid : checkTable baseline candidate = true :=
+  ordered_extension baseline candidate (by decide) (by decide) rfl
+
+theorem preserved
+    (required : List Nat)
+    (known : ∀ key ∈ required, (baseline.lookup key).isSome)
+    (client : List (Option String) → Prop)
+    (validClient : client (required.map (baseline.lookup ·))) :
+    client (required.map (candidate.lookup ·)) :=
+  table_transport valid required known client validClient
+
+end Vesper.ExportEvidence
+"""
+
+def _lean_table(build, target, keys):
+    # Use complete JSON values, without reducing strings to hashes. Quote
+    # them again as data so that even quotes in ABI names stay in literals.
+    interface = build.interface
+    metadata = {k: v for k, v in interface.items() if k not in ["types", "functions"]}
+    entries = [("metadata", [target, WORD_BYTES, metadata])]
+    entries.extend([("type/" + key, [value, build.layouts[key]]) for key, value in interface["types"].items()])
+    entries.extend([("function/" + f["symbol"], f) for f in interface["functions"]])
+    # Intern each qualified key once across the two interfaces. The
+    # original string remains in the compared declaration. Natural keys
+    # avoid reducing repeated UTF-8 comparisons in Lean's kernel.
+    rows = []
+    for key, value in entries:
+        index = keys.setdefault(key, len(keys))
+        rows.append((index, json.encode(json.encode([key, value]))))
+    return "[\n" + ",\n".join(["  (%d, %s)" % row for row in sorted(rows)]) + "]"
+
+def _lean_layouts(old, new):
+    rows = []
+    for version, build in [("baseline", old), ("candidate", new)]:
+        for name, layout in build.layouts.items():
+            for case, fields in layout["variants"].items():
+                rows.append("  ⟨%s, %d, %d, [%s]⟩" % (
+                    json.encode("/".join([version, name, case])),
+                    layout["size"],
+                    layout["payload_start"],
+                    ", ".join(["(%d, %d)" % (offset, width) for offset, width in fields]),
+                ))
+    return "[\n" + ",\n".join(rows) + "]"
+
+def _prove_export_tables(ctx, root, work, target, old, new):
+    prefix = capture(ctx, "lean", ["--print-prefix"], root).strip()
+    lean = prefix + "/bin/lean"
+    ctx.std.fs.copy(root + "/tools/proof-audit/Audit.lean", work + "/Audit.lean")
+    ctx.std.fs.copy(root + "/lean/ReleaseContract.lean", work + "/ReleaseContract.lean")
+    source = work + "/" + _EXPORT_MODULE + ".lean"
+    keys = {}
+    ctx.std.fs.write(source, _PROOF_SOURCE % (
+        _lean_table(old, target, keys),
+        _lean_table(new, target, keys),
+        _lean_layouts(old, new),
+        WORD_BYTES,
+        ADDRESS_SPACE,
+    ))
+    for module in ["ReleaseContract", _EXPORT_MODULE]:
+        check(ctx, lean, ["-o", module + ".olean", module + ".lean"], work, {"LEAN_PATH": work})
+    required = {
+        "Vesper.ExportEvidence.fields": ["Vesper.ExportEvidence.layouts", "Vesper.ReleaseContract.layout_bounds"],
+        "Vesper.ExportEvidence.accesses": ["Vesper.ExportEvidence.fields", "Vesper.ReleaseContract.field_access"],
+        "Vesper.ExportEvidence.valid": ["Vesper.ReleaseContract.checkTable", "Vesper.ReleaseContract.ordered_extension", "Vesper.ExportEvidence.baseline", "Vesper.ExportEvidence.candidate"],
+        "Vesper.ExportEvidence.preserved": ["Vesper.ReleaseContract.table_transport", "Vesper.ExportEvidence.valid"],
+    }
+    return {
+        "axioms": kernel_replay(ctx, work, lean, prefix, _EXPORT_MODULE, required.keys(), required),
+        "source_sha256": _hash_file(ctx, source),
+        "contract_sha256": _hash_file(ctx, work + "/ReleaseContract.lean"),
+    }
+
+def _hash_file(ctx, path):
+    digest = sha256()
+    for chunk in ctx.std.fs.open(path):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+def _coverage_error(interface, target, header, symbols):
+    if interface.get("abi") not in _ABI_TAGS or not interface.get("library"):
+        return "unknown ABI or unnamed library"
+    formats = [line[len(_FORMAT_PREFIX):] for line in header.splitlines() if line.startswith(_FORMAT_PREFIX)]
+    if target not in _OBJECT_FORMATS or formats != [_OBJECT_FORMATS[target]]:
+        return "object format does not match " + target
+    arch = "riscv64" if target == _TARGET_RV64 else target.split("-")[0]
+    expected = {"Arch": arch, "AddressSize": _ADDRESS_SIZE}
+    if target.endswith(_TARGET_WINDOWS):
+        expected["OptionalHeaderSize"] = _COFF_OBJECT_HEADER_SIZE
+    elif target.endswith(_TARGET_DARWIN):
+        expected["FileType"] = _RELOCATABLE
+    else:
+        expected["Type"] = _RELOCATABLE
+        expected["DataEncoding"] = _ELF_LITTLE_ENDIAN
+    for field, value in expected.items():
+        prefix = field + ": "
+        if [line.strip()[len(prefix):] for line in header.splitlines() if line.strip().startswith(prefix)] != [value]:
+            return field + " does not match a relocatable object for " + target
+    if target == _TARGET_RV64 and _RV64_DOUBLE_ABI not in [line.strip() for line in header.splitlines()]:
+        return "missing RISC-V double-float calling convention"
+    names = [f["symbol"] for f in interface["functions"]]
+    names.extend(interface.get("runtime", {}).values())
+    names.extend([ty["drop_symbol"] for ty in interface["types"].values() if "drop_symbol" in ty])
+    if not names or not all(names) or len(names) != len({name: True for name in names}):
+        return "empty or duplicate interface symbol"
+    external = []
+    for line in symbols.splitlines():
+        words = line.split()
+        if len(words) != _SYMBOL_COLUMNS or words[_SYMBOL_TYPE] != _SYMBOL_TYPE_TEXT:
+            return "unexpected external definition: " + line
+        external.append(words[_SYMBOL_NAME])
+    prefix = "_" if target.endswith(_TARGET_DARWIN) else ""
+    if sorted(external) != sorted([prefix + name for name in names]):
+        return "external definitions differ from the interface"
+    return ""
+
+def _interface_errors(old, new):
+    # Include every field in a declaration, in particular the ordered
+    # variants, offsets, lowered pass modes, result words and failure ABI.
+    errors = []
+    for field in sorted({key: True for key in list(old) + list(new)}):
+        if field not in ["types", "functions"] and old.get(field) != new.get(field):
+            errors.append("changed " + field)
+    for name, declaration in old["types"].items():
+        if new["types"].get(name) != declaration:
+            errors.append("removed or changed type " + name)
+    functions = {f["symbol"]: f for f in new["functions"]}
+    for declaration in old["functions"]:
+        symbol = declaration["symbol"]
+        if functions.get(symbol) != declaration:
+            errors.append("removed or changed function " + symbol)
+    return errors
+
+_MIRROR_REPR = "repr_c"
+_MIRROR_CONVERTED = "converted"
+_BINDING_CRATE = "binding"
+_RUST_DIGITS = "0123456789"
+_RUST_INITIAL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+
+def _rust_ident(name, positional = False):
+    if not name:
+        return None
+    if positional and all([char in _RUST_DIGITS for char in name.elems()]):
+        return name if str(int(name)) == name else None
+    if name[0] not in _RUST_INITIAL or not all([char in _RUST_INITIAL + _RUST_DIGITS for char in name.elems()]):
+        return None
+    return "r#" + name
+
+def _mirror_consumer(types, layouts):
+    # Independent consumer of the public Rust types. Infer each field's
+    # actual type from a projection, even when adjacent fields have the
+    # same offset modulo alignment or the generator omits its own checks.
+    lines = []
+    for name, declaration in types.items():
+        mirror = declaration.get("mirror")
+        if mirror == None or mirror.get("kind") == _MIRROR_CONVERTED:
+            continue
+        record = _rust_ident(name)
+        if not record or mirror.get("kind") != _MIRROR_REPR or declaration["enum"]:
+            fail("Unexpected Rust mirror for " + name)
+        layout = layouts[name]
+        fields = declaration["variants"][0]["fields"]
+        spans = layout["variants"][name]
+        if len(fields) != len(spans):
+            fail("Incomplete field coverage for " + name)
+        lines.extend([
+            "const _: () = {",
+            "    const fn width<R, F>(_: fn(&R) -> &F) -> usize { core::mem::size_of::<F>() }",
+            "    type Row = " + _BINDING_CRATE + "::repr::" + record + ";",
+            "    assert!(core::mem::size_of::<Row>() == %d);" % layout["size"],
+            "    assert!(core::mem::align_of::<Row>() == %d);" % WORD_BYTES,
+        ])
+        for field, span in zip(fields, spans):
+            member = _rust_ident(field["name"], positional = True)
+            if not member:
+                fail("Invalid Rust member in " + name)
+            offset, width = span
+            lines.extend([
+                "    assert!(core::mem::offset_of!(Row, %s) == %d);" % (member, offset),
+                "    assert!(width::<Row, _>(|v| &v.%s) == %d);" % (member, width),
+            ])
+        lines.append("};")
+    return "\n".join(lines) + "\n"
+
+def _check_binding(ctx, work, rust, stem, binding, interface, layouts):
+    metadata = work + "/lib" + _BINDING_CRATE + ".rmeta"
+    check(ctx, _RUSTC, rust.args + ["--crate-name", _BINDING_CRATE, binding, "-o", metadata], work)
+    consumer = stem + "_consumer.rs"
+    ctx.std.fs.write(consumer, _mirror_consumer(interface["types"], layouts))
+    check(ctx, _RUSTC, rust.args + [
+        "-L", "dependency=" + work, "--extern", _BINDING_CRATE + "=" + metadata,
+        consumer, "-o", stem + "_consumer.rmeta",
+    ], work)
+    return _hash_file(ctx, consumer)
+
+def _binding_compiler(ctx, root, work, target):
+    # Evaluate the generated size, alignment and offset assertions for the
+    # object target, including when the release host has a different ABI.
+    args = ["--target", target, "--edition", _RUST_EDITION, "--crate-type", "lib", "--emit", "metadata"]
+    runtime = work + "/lib" + _ABI_CRATE + ".rmeta"
+    files = [_ABI_SOURCE + "/" + name for name in _ABI_MODULES]
+    hashes = {path: _hash_file(ctx, root + "/" + path) for path in files}
+    check(ctx, _RUSTC, args + ["--crate-name", _ABI_CRATE, _ABI_SOURCE + "/lib.rs", "-o", runtime], root)
+    if hashes != {path: _hash_file(ctx, root + "/" + path) for path in files}:
+        fail("Rust ABI runtime changed during compilation")
+    return struct(
+        args = args + ["--extern", _ABI_CRATE + "=" + runtime],
+        version = capture(ctx, _RUSTC, ["--version", "--verbose"], root).strip(),
+        sources = hashes,
+    )
+
+def _rebuild_export(ctx, root, compiler, target, library, source, candidate, work, name, wasmtime, rust):
+    stem = work + "/" + name
+    obj = stem + ".o"
+    manifest = stem + ".json"
+    binding = stem + ".rs"
+    argv = [
+        "build", "--lib", "--target", target, "--lib-name", library, source,
+        "-o", obj, "--interface", manifest, "--rust-binding", binding,
+    ]
+    if wasmtime:
+        capture(ctx, wasmtime, ["run", "--dir", source, "--dir", work, compiler] + argv, root)
+    else:
+        capture(ctx, compiler, argv, root)
+    digest = _hash_file(ctx, obj)
+    if digest != _hash_file(ctx, candidate):
+        fail("Supplied object differs from a fresh build: " + candidate)
+    interface = json.decode(ctx.std.fs.read_to_string(manifest))
+    if interface["library"] != library:
+        fail("Library name mismatch for " + candidate)
+    header = capture(ctx, "llvm-readobj", ["--file-header", obj], root)
+    symbols = capture(ctx, "llvm-nm", ["--defined-only", "--extern-only", "--format=posix", obj], root)
+    error = _coverage_error(interface, target, header, symbols)
+    if error:
+        fail(candidate + ": " + error)
+    layouts = checked_layouts(interface)
+    if type(layouts) == "string":
+        fail(candidate + ": " + layouts)
+    binding_hash = _hash_file(ctx, binding)
+    consumer_hash = _check_binding(ctx, work, rust, stem, binding, interface, layouts)
+    if binding_hash != _hash_file(ctx, binding):
+        fail("Generated binding changed during compilation")
+    return struct(interface = interface, layouts = layouts, receipt = {
+        "binding_sha256": binding_hash,
+        "consumer_sha256": consumer_hash,
+        "object_sha256": digest,
+        "interface_sha256": _hash_file(ctx, manifest),
+        "types": sorted(interface["types"]),
+        "byte_layouts": layouts,
+        "symbols": sorted([line.split()[_SYMBOL_NAME] for line in symbols.splitlines()]),
+    })
+
+def _compare_exports(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    root = ctx.std.env.aspect_root_dir()
+    wasmtime = None
+    if len(args) == _COMPARE_WASM_ARGUMENTS:
+        wasmtime = root_path(root, args[0])
+        args = args[1:]
+    if len(args) != _COMPARE_ARGUMENTS:
+        fail(_COMPARE_USAGE)
+    compiler, target, library, old_source, new_source, old_obj, new_obj = args
+    if target not in _OBJECT_FORMATS:
+        fail("Unrecognized native target: " + target)
+    compiler = root_path(root, compiler)
+    compiler_hash = _hash_file(ctx, compiler)
+    runtime_hash = _hash_file(ctx, wasmtime) if wasmtime else None
+    work = scratch_dir(ctx, "vesper-exports-")
+    rust = _binding_compiler(ctx, root, work, target)
+    old = _rebuild_export(ctx, root, compiler, target, library, root_path(root, old_source), root_path(root, old_obj), work, "old", wasmtime, rust)
+    new = _rebuild_export(ctx, root, compiler, target, library, root_path(root, new_source), root_path(root, new_obj), work, "new", wasmtime, rust)
+    errors = _interface_errors(old.interface, new.interface)
+    if errors:
+        fail("\n".join(errors))
+    if compiler_hash != _hash_file(ctx, compiler):
+        fail("Compiler changed during export comparison")
+    if wasmtime and runtime_hash != _hash_file(ctx, wasmtime):
+        fail("Wasmtime changed during export comparison")
+    ctx.std.io.stdout.write(json.encode({
+        "schema_version": _EXPORT_RECEIPT_VERSION,
+        "rustc": rust.version,
+        "rust_abi_sources": rust.sources,
+        "object_format": _OBJECT_FORMATS[target],
+        "word_bytes": WORD_BYTES,
+        "compiler_sha256": compiler_hash,
+        "wasmtime_sha256": runtime_hash,
+        "library": library,
+        "target": target,
+        "baseline": old.receipt,
+        "candidate": new.receipt,
+        "proof": _prove_export_tables(ctx, root, work, target, old, new),
+    }) + "\n")
+    return 0
+
+compare_export_builds = task(
+    kind = "compare-export-builds",
+    group = ["ci"],
+    summary = "Rebuild two native objects and check target Rust bindings, exported signatures, layouts and symbol coverage",
+    implementation = _compare_exports,
+    args = {"tool_args": args.trailing_var_args(description = _COMPARE_USAGE)},
+)
+
+def _test_mirror_consumer():
+    decl = {
+        "enum": False,
+        "mirror": {"kind": _MIRROR_REPR},
+        "variants": [{"fields": [{"name": "type"}, {"name": "next"}]}],
+    }
+    layout = {"size": 24, "variants": {"Pair": [(0, 16), (16, 8)]}}
+    generated = _mirror_consumer({"Pair": decl}, {"Pair": layout})
+    for expected in [
+        "size_of::<Row>() == 24", "align_of::<Row>() == 8",
+        "offset_of!(Row, r#type) == 0", "offset_of!(Row, r#next) == 16",
+        "width::<Row, _>(|v| &v.r#type) == 16", "width::<Row, _>(|v| &v.r#next) == 8",
+    ]:
+        if expected not in generated:
+            fail("Missing Rust layout assertion " + expected)
+    if _rust_ident("0", positional = True) != "0" or _rust_ident("01", positional = True) != None:
+        fail("Ambiguous positional Rust field")
+    for invalid in [
+        dict(decl, enum = True),
+        dict(decl, mirror = {"kind": "unknown"}),
+        dict(decl, variants = [{"fields": []}]),
+        dict(decl, variants = [{"fields": [{"name": "x.y"}, {"name": "next"}]}]),
+    ]:
+        error, _ = catch(_mirror_consumer, {"Pair": invalid}, {"Pair": layout})
+        if not error:
+            fail("Accepted a malformed mirror")
+    converted = dict(decl, mirror = {"kind": _MIRROR_CONVERTED})
+    if _mirror_consumer({"Pair": converted}, {}).strip():
+        fail("Treated a converted value as a C mirror")
+
+def _test_layouts():
+    _test_mirror_consumer()
+    scalar = {"kind": "scalar", "name": "u64"}
+    wide = dict(scalar, name = "i128")
+    pair = {"kind": "tuple", "items": [wide, scalar]}
+    value = {"kind": "named", "name": "Value", "args": []}
+    first = {"name": "pair", "offset": 1, "ty": pair}
+    last = {"name": "next", "offset": 4, "ty": {"kind": "box", "inner": value}}
+    empty = {"name": "Empty", "fields": []}
+    full = {"name": "Full", "fields": [first, last]}
+    decl = {"name": "Value", "enum": True, "words": 5, "variants": [empty, full]}
+    arg = {"ty": value, "pointer": True}
+    fn = {
+        "symbol": "f", "params": [arg],
+        "result": {"kind": "named", "name": "Result", "args": [scalar, value]},
+        "result_words": 6, "result_pointer": True, "errors": [pair], "fail_record_words": 4,
+    }
+    base = {"types": {"Value": decl}, "functions": [fn]}
+    layouts = checked_layouts(base)
+    if layouts != {"Value": {"size": 40, "payload_start": 8, "variants": {"Empty": [], "Full": [(8, 24), (32, 8)]}}}:
+        fail("Incorrect nested enum byte layout: %s" % layouts)
+    for invalid in [
+        dict(decl, words = 4), dict(decl, words = 6),
+        dict(decl, variants = [empty, full, full]),
+        dict(decl, variants = [dict(full, fields = [dict(first, offset = 0), last])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, offset = 3)])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, offset = 5)])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, name = "pair")])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, ty = dict(value, name = "Hidden"))])]),
+        dict(decl, enum = False, variants = [{"name": "Value", "fields": [dict(last, offset = 0, ty = value)]}]),
+    ]:
+        if type(checked_layouts(dict(base, types = {"Value": invalid}))) != "string":
+            fail("Accepted an invalid word layout: %s" % invalid)
+    singleton = dict(decl, words = 1, enum = False, variants = [
+        {"name": "Value", "fields": [{"name": "x", "ty": scalar, "offset": 0}]},
+    ])
+    direct = dict(fn, params = [arg], result = scalar, result_words = 1, result_pointer = False)
+    one_word = {"types": {"Value": singleton}, "functions": [direct]}
+    if type(checked_layouts(one_word)) != "dict":
+        fail("Rejected a one-word record parameter and a scalar result")
+    for invalid in [
+        dict(direct, result_pointer = True),
+        dict(direct, params = [dict(arg, pointer = False)]),
+        dict(direct, params = [dict(arg, ty = scalar)]),
+        dict(direct, params = [{"ty": scalar, "pointer": False, "pass": "inout"}]),
+    ]:
+        if type(checked_layouts(dict(one_word, functions = [invalid]))) != "string":
+            fail("Accepted an incorrect one-word call layout: %s" % invalid)
+    for invalid in [
+        dict(fn, result_words = 5), dict(fn, fail_record_words = 3),
+        dict(fn, result_pointer = False), dict(fn, params = [dict(arg, pointer = False)]),
+        dict(fn, errors = []), dict(fn, result = dict(fn["result"], args = [value])),
+    ]:
+        if type(checked_layouts(dict(base, functions = [invalid]))) != "string":
+            fail("Accepted an invalid call layout: %s" % invalid)
+
+def _test_exports():
+    fn = {"symbol": "entry", "result_words": 1}
+    layout = {"fields": [{"name": "a", "offset": 0}, {"name": "b", "offset": 1}]}
+    base = {"abi": _ABI_TAGS[-1], "library": "test", "types": {"Pair": layout}, "functions": [fn], "runtime": {"seq_new": "alloc"}}
+    symbols = "entry T 0 20\nalloc T 0 10\n"
+    target = "x86_64-unknown-linux-gnu"
+    header = _FORMAT_PREFIX + _OBJECT_FORMATS[target] + "\nArch: x86_64\nAddressSize: 64bit\n  Type: Relocatable (0x1)\n  DataEncoding: LittleEndian (0x1)"
+    if _coverage_error(base, target, header, symbols):
+        fail("Rejected an exact symbol inventory")
+    for invalid in ["", "entry T 0 1", symbols + "extra T 0 1", symbols + symbols, symbols.replace("T", "D")]:
+        if not _coverage_error(base, target, header, invalid):
+            fail("Accepted an incorrect symbol inventory")
+    if not _coverage_error(base, "aarch64-unknown-linux-gnu", header, symbols):
+        fail("Accepted a wrong-target object")
+    for invalid in [
+        header.replace("Arch: x86_64", "Arch: aarch64"),
+        header.replace("64bit", "32bit"),
+        header.replace("LittleEndian", "BigEndian"),
+        header.replace("Relocatable", "Executable"),
+        header + "\nArch: x86_64",
+    ]:
+        if not _coverage_error(base, target, invalid, symbols):
+            fail("Accepted a mismatched object header")
+    if not _coverage_error(dict(base, functions = [fn, fn]), target, header, symbols):
+        fail("Accepted two declarations for one symbol")
+    if _interface_errors(base, dict(base, functions = [fn, {"symbol": "added"}])):
+        fail("Rejected a compatible addition")
+    for changed in [
+        dict(base, types = {}),
+        dict(base, types = {"Pair": {"fields": [{"name": "a", "offset": 0}, {"name": "b", "offset": 2}]}}),
+        dict(base, functions = []),
+        dict(base, functions = [dict(fn, result_words = 2)]),
+        dict(base, abi = _ABI_TAGS[0]),
+        dict(base, runtime = {}),
+    ]:
+        if not _interface_errors(base, changed):
+            fail("Accepted a changed native export")
+
 def _test(ctx: TaskContext) -> int:
+    _test_layouts()
+    _test_exports()
     sha = "a" * 40
     for invalid in [None, "", "main", "v1.0.0", "a" * 39, "A" * 40, sha + ";bad"]:
         if valid_candidate(invalid) or candidate_receipt(invalid, invalid, "full"):
@@ -110,7 +593,7 @@ def _test(ctx: TaskContext) -> int:
             older = {"id": 0, "context": name, "state": state}
             if linux_checks([failed] + good).missing != [name] or linux_checks(good + [older]) != original:
                 fail("Did not use the latest status for " + name)
-    ctx.std.io.stdout.write("Passed exact-candidate and latest-Linux-status cases\n")
+    ctx.std.io.stdout.write("Passed release identity, Linux status, object header, symbol and layout cases\n")
     return 0
 
 test_release_validation = task(

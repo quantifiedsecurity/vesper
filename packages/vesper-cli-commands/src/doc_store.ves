@@ -11,7 +11,9 @@ use @vesper-std/fs::{
     read_nofollow_limit, symlink_metadata_path
 };
 use @vesper/proof-audit::strs::{Strs, byte, contains, count, get, push, put_str, strs_new};
-use self::{join, json_string, push_decimal, same};
+use @vesper/verify::extract::{Certificate};
+use @vesper/proof-audit::audit::{seq};
+use self::{join, json_bool, json_string, push_decimal, same};
 use self::doc_audit::Audit;
 use self::verification_store::default_store;
 use @vesper-std/env::{os, os_windows};
@@ -25,6 +27,11 @@ pub fn store_path(sink path: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdE
     Option::Some(path)
 }
 
+const SOURCE: u8 = 1;
+const SOURCE_OBJECTS: Str = "objects/v1/source/blob";
+const EXTRACT_BUILDER: Str = "vesper-verify-extract";
+const EXTRACT_VERSION: Str = "1";
+const EXTRACT_OPTIONS: u64 = 6;
 const ARTIFACT: u8 = 3;
 const BLOB: u8 = 1;
 const ID_PREFIX: Str = "b3v1:artifact:blob:";
@@ -137,8 +144,12 @@ fn blob(in data: Slice[u8]) -> Digest {
 }
 
 fn id(hash: Digest) -> ChunkSeq[u8] {
+    blob_id(ARTIFACT, hash)
+}
+
+fn blob_id(domain: u8, hash: Digest) -> ChunkSeq[u8] {
     let mut result = ChunkSeq::new[u8]();
-    result.push(ARTIFACT);
+    result.push(domain);
     result.push(BLOB);
     digest_bytes(hash, inout result);
     result
@@ -147,28 +158,149 @@ fn id(hash: Digest) -> ChunkSeq[u8] {
 // Create exclusively. A concurrent or repeated write is accepted only
 // after reading back the identical bytes.
 fn save(in store: Slice[u8], in rel: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match save_exact(in store, in rel, in data) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn identical(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match bounded(in path, data.len()) {
+        Option::Some(actual) => same(in data, in actual.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn save_exact(
+    in store: Slice[u8],
+    in rel: Slice[u8],
+    in data: Slice[u8]
+) -> Option[bool] eff [Ffi[StdFs]] {
     if !safe(in store, in rel, true) {
-        return false;
+        return Option::None;
     }
     let path = join(in store, in rel, false);
     let name = match String::from_utf8(in path.as_slice()) {
         Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let created = handle Fail[IoError] in {
+        create_new(in name.as_str(), in data);
+        Option::Some(true)
+    } with {
+        return v => v,
+        raise(e, _) => if e.kind == already_exists() {
+            Option::Some(false)
+        } else {
+            Option::None
+        },
+    };
+    if identical(in path.as_slice(), in data) {
+        created
+    } else {
+        Option::None
+    }
+}
+
+// Match Loom CAS v1's verify-extract derivation. A hit is a claim
+// about the exact source bundle and the already replayed module, never
+// an input to Lean. Missing objects on an existing record fail closed.
+fn matches_object(
+    in store: Slice[u8],
+    in rel: Slice[u8],
+    in data: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !safe(in store, in rel, false) {
+        return false;
+    }
+    let path = join(in store, in rel, false);
+    identical(in path.as_slice(), in data)
+}
+
+pub fn publish_extract(
+    in cert: Certificate,
+    inout result: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let store = match store_path(seq(in cert.path.as_slice())) {
+        Option::Some(v) => v,
         Option::None => return false,
     };
-    let ok = handle Fail[IoError] in {
-        create_new(in name.as_str(), in data);
+    if cert.artifact.is_empty() || cert.artifact.len() > MAX_OLEAN || cert.bundle.is_empty() {
+        return false;
+    }
+    let source = blake3_derive_key(in context(SOURCE, BLOB), in cert.bundle.as_slice());
+    let input = blob_id(SOURCE, source);
+    let mut fields = strs_new();
+    push(inout fields, in EXTRACT_BUILDER.as_bytes());
+    push(inout fields, in EXTRACT_VERSION.as_bytes());
+    for i in 0..count(in cert.options) {
+        let field = get(in cert.options, i);
+        push(inout fields, in field.as_slice());
+    }
+    push(inout fields, in "lean_bundle".as_bytes());
+    let enc = encode_fields(in fields, EXTRACT_OPTIONS, in input);
+    if enc.is_empty() {
+        return false;
+    }
+    let key = blake3_derive_key(in DERIVATION_CONTEXT, in enc.as_slice());
+    let rel = shard(in DERIVATIONS, key);
+    let object = blob(in cert.artifact.as_slice());
+    let data = record(object, in enc.as_slice());
+    let module = shard(in OBJECTS, object);
+    let bundle = shard(in SOURCE_OBJECTS, source);
+    let mut object_id = ChunkSeq::new[u8]();
+    put_str(inout object_id, in ID_PREFIX);
+    object_id.extend(in hex(object).as_bytes());
+    let ready = handle Fail[IoError] in {
+        create_dir_all_path(in store.as_slice());
         true
     } with {
         return v => v,
-        raise(e, _) => e.kind == already_exists(),
+        raise(_, _) => false,
     };
-    if !ok {
+    if !ready
+        || !directory(in store.as_slice(), false)
+        || !safe(in store.as_slice(), in rel.as_slice(), true)
+    {
         return false;
     }
-    match bounded(in path.as_slice(), data.len()) {
-        Option::Some(actual) => same(in data, in actual.as_slice()),
-        Option::None => false,
+    let dest = join(in store.as_slice(), in rel.as_slice(), false);
+    let hit = !absent(in dest.as_slice());
+    let mut created = false;
+    if hit {
+        if !identical(in dest.as_slice(), in data.as_slice())
+            || !matches_object(in store.as_slice(), in bundle.as_slice(), in cert.bundle.as_slice())
+            || !matches_object(
+                in store.as_slice(),
+                in module.as_slice(),
+                in cert.artifact.as_slice()
+            )
+        {
+            return false;
+        }
+    } else {
+        if !save(in store.as_slice(), in bundle.as_slice(), in cert.bundle.as_slice())
+            || !save(in store.as_slice(), in module.as_slice(), in cert.artifact.as_slice())
+        {
+            return false;
+        }
+        created = match save_exact(in store.as_slice(), in rel.as_slice(), in data.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
     }
+    if cert.json {
+        put_str(inout result, in ",\"olean_certificate\":{\"store\":");
+        json_string(inout result, in store.as_slice());
+        put_str(inout result, in ",\"object_id\":");
+        json_string(inout result, in object_id.as_slice());
+        put_str(inout result, in ",\"cache_hit\":");
+        json_bool(inout result, hit);
+        put_str(inout result, in ",\"newly_recorded\":");
+        json_bool(inout result, created);
+        put_str(inout result, in "}}\n");
+    }
+    true
 }
 
 fn encoding(
@@ -195,12 +327,16 @@ fn encoding(
     push(inout fields, in path);
     push(inout fields, in "proof_audit".as_bytes());
     let input = id(report);
+    encode_fields(in fields, OPTIONS, in input)
+}
+
+fn encode_fields(in fields: Strs, options: u64, in input: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let mut info = 0u64;
     handle Fail[DrvErr] in {
         drv_encode_into(
             ARTIFACT,
             false,
-            OPTIONS,
+            options,
             INPUTS,
             in fields.bytes.as_slice(),
             in fields.ends.as_slice(),

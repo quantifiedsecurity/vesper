@@ -560,61 +560,91 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-bench-facts",
-        "benchmark facts built into @vesper/cli",
+        "@vesper/cli builds the benchmark source checker in the compiler_packages CLI tests",
     ),
     (
         "vesper-bench-kernel",
-        "benchmark kernel exercised by crates/vesper-cli-tests/tests/bench_kernel_cli.rs",
+        "bench_kernel_cli in vesper-cli-tests builds the native image and timing harness",
     ),
     (
         "vesper-cert-writer",
-        "certificate writer built by the @vesper/coma dependency of the driver probe",
+        "@vesper/coma builds the certificate encoders used by the source prover",
     ),
     (
         "vesper-diagnostics",
-        "diagnostic rendering built by the @vesper/lsp-publish probe",
+        "the lsp-publish probe in COMPILER_PACKAGES builds the diagnostic renderer",
     ),
     (
         "vesper-disasm",
-        "disassembly built into @vesper/cli through @vesper/bench-facts",
+        "@vesper/bench-facts builds the machine code listing routines in the CLI",
     ),
     (
         "vesper-git-baseline",
-        "Git baseline archive tests in archive/src/golden.ves",
+        "bench_kernel_cli::native_bench_baseline_checks_revision_arguments builds the native revision parser",
     ),
     (
         "vesper-layout-runner",
-        "layout runner replay tests in src/golden.ves",
+        "compiler_packages::stage2_build_support_packages checks the child report prefix",
     ),
     (
         "vesper-lint",
-        "lint policy built into the CLI via @vesper/lint-engine",
+        "@vesper/lint-engine builds the analyzer as part of the CLI",
     ),
-    ("vesper-loom-btree", "B-tree tests in src/lib.ves"),
-    ("vesper-loom-quorum", "quorum tests in src/lib.ves"),
+    (
+        "vesper-loom-btree",
+        "compiler_packages::stage2_build_support_packages reopens a page snapshot",
+    ),
+    (
+        "vesper-loom-quorum",
+        "compiler_packages::stage2_build_support_packages registers and revokes a builder",
+    ),
     (
         "vesper-prologue",
-        "prologue analysis built by the @vesper/backend-checks probe",
+        "the backend-checks probe in COMPILER_PACKAGES builds the stack verifier",
     ),
     (
         "vesper-stage1-runner",
-        "the stage 1 bootstrap runner built by .aspect/bootstrap.axl",
+        "the Stage 1 evidence runner built by .aspect/bootstrap.axl",
     ),
     (
         "vesper-test-cli",
-        "CLI golden replay driver exercised by aspect acceptance test-goldens",
+        "aspect acceptance test-goldens runs the command-line replays in tests/cli/recorded",
     ),
     (
         "vesper-test-golden",
-        "golden reader exercised by aspect acceptance test-goldens",
+        "aspect acceptance test-goldens builds the replay readers used by @vesper-test/cli",
+    ),
+    (
+        "vesper-bench-compile",
+        "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
+    ),
+    (
+        "vesper-bench-run",
+        "bench_kernel_cli::native_tool_options builds the native measurement driver",
+    ),
+    (
+        "vesper-tool-answer",
+        "the native benchmark command reads compiler responses through @vesper/bench-compile",
+    ),
+    (
+        "vesper-tool-compiler",
+        "the native benchmark command builds the compiler process adapter through @vesper/bench-compile",
+    ),
+    (
+        "vesper-tool-migrate",
+        "bench_kernel_cli::native_tool_options runs the migration command's help and invalid option paths",
     ),
     (
         "vesper-tool-bench",
-        "benchmark runner exercised by crates/vesper-cli-tests/tests/bench_kernel_cli.rs",
+        "bench_kernel_cli::native_tool_options runs the benchmark command's help and invalid option paths",
+    ),
+    (
+        "vesper-tool-bench-kit",
+        "bench_kernel_cli builds the measurement loop through the timing harness",
     ),
     (
         "vesper-tool-proof",
-        "proof erasure tool for the bootstrap compiler",
+        "source_contracts_cli::native_proof_tool_checks_before_erasure exercises erasure and rejection. compiler_packages::stage2_build_support_packages checks WASI output failure",
     ),
     (
         "vesper-anvil",

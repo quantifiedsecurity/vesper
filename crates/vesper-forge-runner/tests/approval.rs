@@ -259,6 +259,97 @@ fn unbound_or_mismatched_components_are_rejected_before_execution() {
     assert_eq!(w.records(), 0);
 }
 
+#[test]
+fn approved_mounts_bind_host_and_guest_even_on_a_cache_hit() {
+    let w = World::new();
+    let first = w.template("first", "hash_into(1)");
+    let second = w.template("second", "hash_into(1)");
+    let req = w.template_request(&first);
+    let moved = w.template_request(&second);
+    let ctx = context(&req, vec![], vec![]);
+    let mut s = ctx.open_session(SessionId(1)).unwrap();
+    let ok = expand(&mut s, &w.runner, &req, "", "", rw()).unwrap();
+    assert!(ok.accepted().is_some());
+    // Identical contents make these the same raw execution. The approval
+    // must still distinguish the two host directories.
+    assert_ne!(ctx.id(), context(&moved, vec![], vec![]).id());
+    let mut renamed = req.clone();
+    renamed.inputs[0].guest_path = "/renamed".into();
+    for changed in [moved, renamed, req.clone().with_input(&second, "/extra")] {
+        assert!(matches!(
+            expand(&mut s, &w.runner, &changed, "", "", rw()),
+            Err(RunnerError::Request(RequestError::Mount { .. }))
+        ));
+    }
+    assert_eq!(w.executions(), 1);
+    assert_eq!(w.records(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeting_an_approved_input_symlink_does_not_transfer_the_grant() {
+    let w = World::new();
+    let first = w.template("first", "hash_into(1)");
+    let second = w.template("second", "hash_into(1)");
+    let link = w.dir.path().join("declared");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let req = w.template_request(&link);
+    let mut s = context(&req, vec![], vec![])
+        .open_session(SessionId(1))
+        .unwrap();
+    assert!(
+        expand(&mut s, &w.runner, &req, "", "", rw())
+            .unwrap()
+            .accepted()
+            .is_some()
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    assert!(matches!(
+        expand(&mut s, &w.runner, &req, "", "", rw()),
+        Err(RunnerError::Request(RequestError::Mount { .. }))
+    ));
+    assert_eq!(w.executions(), 1);
+    assert_eq!(w.records(), 1);
+}
+
+#[test]
+fn a_nested_component_cannot_widen_an_ancestor_mount_grant() {
+    let w = World::new();
+    let outer = w.template_request(&w.template("outer", "hash_into(1)"));
+    let inner = w.template_request(&w.template("inner", "hash_into(2)"));
+    let mut ctx = context(&outer, vec![], vec![]);
+    let mut binding = context(&inner, vec![], vec![]).bindings.remove(0);
+    binding.macro_def = OTHER_MACRO;
+    ctx.bindings.push(binding);
+    ctx.macro_policies.push(MacroPolicy {
+        macro_def: OTHER_MACRO,
+        version: 1,
+        emits: vec![],
+    });
+    let mut s = ctx.open_session(SessionId(1)).unwrap();
+    let parent = expand(&mut s, &w.runner, &outer, "", "", rw()).unwrap();
+    let call = |site| MacroCall {
+        macro_def: OTHER_MACRO,
+        site,
+        input: vec![],
+        before: vec![],
+        after: vec![],
+        request: &inner,
+    };
+    assert!(
+        s.expand(&w.runner, call(InvocationSite::Source(APP)), rw())
+            .unwrap()
+            .accepted()
+            .is_some()
+    );
+    let nested = InvocationSite::Expansion(parent.expansion.unwrap());
+    assert!(matches!(
+        s.expand(&w.runner, call(nested), rw()),
+        Err(RunnerError::Request(RequestError::Mount { .. }))
+    ));
+}
+
 /// The guest stamps the caller's module scope index, a caller span and
 /// claims on its output. None of it captures, exempts or authenticates, on
 /// the miss or on the hit.

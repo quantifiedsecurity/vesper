@@ -88,6 +88,117 @@ fn dev_null() -> File {
 }
 
 #[test]
+fn worker_barrier_covers_normal_failure_and_cancel_edges() {
+    use std::task::Poll;
+    const TICKETS: usize = 3;
+    const LAST: usize = TICKETS - 1;
+    const PAYLOAD: usize = 1;
+    const SLOTS: usize = 1;
+    const RUN_BUDGET: usize = 12;
+    const READ_ERROR: i32 = 5;
+    const FIRST_RESULT: u64 = 91;
+    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    for status in [exit::COMPLETE, exit::FAILED, exit::CANCELLED] {
+        let mut driver = FixtureDriver::new(&[0; 8]);
+        if status == exit::FAILED {
+            driver.error = Some(READ_ERROR);
+        }
+        let shard = PulseWorkerShard::admit_batch(PAYLOAD, SLOTS, PAYLOAD, TICKETS).unwrap();
+        let mut runtime = NativeRuntime::with_escrow(driver, shard);
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let mut owner = Some((fiber, Some(dev_null())));
+        assert!(
+            runtime
+                .spawn_with_escrow_batch(
+                    &mut owner,
+                    TICKETS + 1,
+                    |_, _| unreachable!(),
+                    |_, _| panic!("oversize batch prepared"),
+                )
+                .is_none()
+        );
+        assert!(owner.is_some());
+        let (id, token) = runtime
+            .spawn_with_escrow_batch(
+                &mut owner,
+                TICKETS,
+                |payload, first| {
+                    assert_eq!(first, FIRST_RESULT);
+                    // Cleanup itself suspends once. The next drain must resume it.
+                    if std::mem::replace(&mut payload[0], 1) == 0 {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                },
+                |_, bytes| bytes[0] = 0,
+            )
+            .unwrap();
+        assert!(owner.is_none());
+        assert_eq!(token.operations(), TICKETS);
+        assert!(!token.complete(0));
+        assert!(!token.complete_at(TICKETS, 0));
+        assert!(token.complete_at(LAST, 0));
+        assert!(!token.complete_at(LAST, 0));
+        runtime.tick(false).unwrap();
+        if status == exit::CANCELLED {
+            runtime.cancel().unwrap();
+        }
+        let retry = runtime.drain(RUN_BUDGET, false).unwrap_err();
+        assert!(retry.runtime.live().is_empty());
+        assert_eq!(retry.runtime.pending_reapers(), 1);
+        assert!(token.complete_at(0, FIRST_RESULT));
+        let retry = retry.runtime.drain(1, false).unwrap_err();
+        assert!(token.complete_at(1, 0));
+        let retry = retry.runtime.drain(1, false).unwrap_err();
+        assert_eq!(retry.runtime.pending_reapers(), 1);
+        let drained = retry.runtime.drain(1, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        assert_eq!(drained.records[0].fiber_id, id);
+        assert_eq!(drained.records[0].status, status);
+        assert_eq!(drained.failures.len(), usize::from(status == exit::FAILED));
+    }
+}
+
+#[test]
+fn worker_claims_complete_batches_without_compensation() {
+    const MAX_TICKETS: usize = 2;
+    const RUN_BUDGET: usize = 12;
+    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    let shard = PulseWorkerShard::admit_batch(1, 1, 1, MAX_TICKETS).unwrap();
+    let mut runtime = NativeRuntime::with_escrow(FixtureDriver::new(&[0; 8]), shard);
+    for count in 0..=MAX_TICKETS {
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let (_, token) = runtime
+            .spawn_with_escrow_batch(
+                &mut Some((fiber, Some(dev_null()))),
+                count,
+                |_, _| panic!("completed batch reaped"),
+                |_, _| {},
+            )
+            .unwrap();
+        for ticket in 0..count {
+            assert!(token.complete_at(ticket, 0));
+        }
+        for _ in 0..RUN_BUDGET {
+            if runtime.live().is_empty() {
+                break;
+            }
+            runtime.tick(false).unwrap();
+        }
+        assert!(runtime.live().is_empty());
+        assert_eq!(runtime.pending_reapers(), 0);
+    }
+    let drained = runtime.drain(0, false).unwrap();
+    assert_eq!(drained.records.len(), MAX_TICKETS + 1);
+    assert!(drained.records.iter().all(|r| r.status == exit::COMPLETE));
+}
+
+#[test]
 fn cancelled_worker_keeps_the_ring_through_retried_shutdown() {
     use std::task::Poll;
     const FIBERS: usize = 32;

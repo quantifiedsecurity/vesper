@@ -57,6 +57,26 @@ pub fn vesper() -> Command {
     command(&vesper_path())
 }
 
+/// Run a fixture with the composed component when supplied or the shipped CLI.
+pub fn fixture_command(root: &Path) -> Command {
+    const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
+    const WASMTIME: &str = "WASMTIME_BIN";
+    const EXPLAIN_DECLINES: &str = "VESPER_DECLINE_WHY";
+    let mut command = if let Some(component) = std::env::var_os(COMPOSED_CLI) {
+        let mut cmd = Command::new(
+            std::env::var_os(WASMTIME).expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
+        );
+        cmd.args(["run", "--env", EXPLAIN_DECLINES, "--dir"])
+            .arg(root)
+            .arg(component);
+        cmd
+    } else {
+        vesper()
+    };
+    command.env(EXPLAIN_DECLINES, "1");
+    command
+}
+
 /// A command for a compiler at `path`, started in the repository root.
 pub fn command(path: &Path) -> Command {
     let mut command = Command::new(path);

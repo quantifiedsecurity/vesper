@@ -211,13 +211,13 @@ fn changed_component_input_settings_or_host_invalidate_execution() {
     clock.determinism.wall_clock_ns = 5;
     assert_ne!(key(&clock, "a"), k0);
     let mut fuel = base.clone();
-    fuel.limits.fuel += 1;
+    fuel.limits.fuel -= 1;
     assert_ne!(key(&fuel, "a"), k0);
     let mut transport = base.clone();
     transport.limits.transport.max_tokens -= 1;
     assert_ne!(key(&transport, "a"), k0);
     let mut backstop = base.clone();
-    backstop.limits.wall_clock_backstop += std::time::Duration::from_nanos(1);
+    backstop.limits.wall_clock_backstop -= std::time::Duration::from_nanos(1);
     assert_ne!(key(&backstop, "a"), k0);
 
     // Host implementation identity.
@@ -354,6 +354,36 @@ fn quarantined(store: &Store) -> usize {
     std::fs::read_dir(store.root().join("quarantine"))
         .unwrap()
         .count()
+}
+
+#[test]
+fn metering_in_the_cache_cannot_exceed_the_request() {
+    let w = World::new();
+    let (mut req, _, _, raw) = published(&w);
+    let store = w.runner.store();
+    for (seed, fuel, memory, accepted) in [
+        (1, req.limits.fuel, req.limits.max_memory_bytes as u64, true),
+        (2, req.limits.fuel + 1, 0, false),
+        (3, 0, req.limits.max_memory_bytes as u64 + 1, false),
+    ] {
+        req.determinism.random_seed = seed;
+        let prepared = w.runner.prepare(&req, vec![]).unwrap();
+        let mut record = raw.record.clone();
+        record.key = prepared.key().0.0;
+        record.fuel_consumed = fuel;
+        record.peak_memory_bytes = memory;
+        let blob = store.put_blob(Domain::Artifact, &record.encode()).unwrap();
+        store
+            .publish_derivation(prepared.derivation_inputs(), blob.id)
+            .unwrap();
+        let result = w.runner.execute(&prepared, rw());
+        if accepted {
+            assert_eq!(result.unwrap().status, CacheStatus::Hit);
+        } else {
+            assert!(matches!(result, Err(RunnerError::CorruptCache { .. })));
+        }
+    }
+    assert_eq!(w.executions(), 1);
 }
 
 #[test]

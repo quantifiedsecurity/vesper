@@ -592,6 +592,19 @@ pub fn copy_artifacts(
     in root: Slice[u8],
     in output: Slice[u8]
 ) -> Files eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut ignored = ChunkSeq::new[u8]();
+    snapshot_artifacts(inout a, in root, in output, in "", inout ignored)
+}
+
+// Retain the bytes copied into the private audit snapshot. Reopening
+// the compilation directory later could observe a different file.
+fn snapshot_artifacts(
+    inout a: Au,
+    in root: Slice[u8],
+    in output: Slice[u8],
+    in retain: Str,
+    inout artifact: ChunkSeq[u8]
+) -> Files eff [Ffi[StdFs], Ffi[Blake3]] {
     let mut files = files_new();
     // The pending directories, a stack: paths and depths.
     let mut pending = strs_new();
@@ -670,6 +683,9 @@ pub fn copy_artifacts(
                 files.bytes.push(data.len());
                 let d = blake3_hex(in data.as_slice());
                 push(inout files.digests, in d.as_slice());
+                if same_str(in shown.as_slice(), in retain) {
+                    artifact = data;
+                }
             }
         }
     }
@@ -917,6 +933,18 @@ pub fn audit(
     in o: Options,
     pid: u64
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
+    let mut ignored = ChunkSeq::new[u8]();
+    audit_retaining(inout a, in o, pid, in "", inout ignored)
+}
+
+pub fn audit_retaining(
+    inout a: Au,
+    in o: Options,
+    pid: u64,
+    in retain: Str,
+    inout artifact: ChunkSeq[u8]
+) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
+    artifact.clear();
     let mut report = report_new();
     let launcher = if o.has_lean {
         seq(in o.lean.as_slice())
@@ -935,7 +963,7 @@ pub fn audit(
         stage_drop(in stage.as_slice());
         return report;
     }
-    audit_in(inout a, in o, in tc, in stage.as_slice(), inout report);
+    audit_in(inout a, in o, in tc, in stage.as_slice(), in retain, inout artifact, inout report);
     stage_drop(in stage.as_slice());
     report
 }
@@ -945,6 +973,8 @@ fn audit_in(
     in o: Options,
     in tc: Toolchain,
     in stage: Slice[u8],
+    in retain: Str,
+    inout artifact: ChunkSeq[u8],
     inout report: Report
 ) eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
     let snapshot = join_str(in stage, in "artifacts");
@@ -958,7 +988,13 @@ fn audit_in(
         refuse_io(inout a, in "artifact root: ", e);
         return;
     }
-    let files = copy_artifacts(inout a, in root.as_slice(), in snapshot.as_slice());
+    let files = snapshot_artifacts(
+        inout a,
+        in root.as_slice(),
+        in snapshot.as_slice(),
+        in retain,
+        inout artifact
+    );
     if a.failed {
         return;
     }

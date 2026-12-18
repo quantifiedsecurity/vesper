@@ -4,9 +4,10 @@
 use crate::{
     ExecOptions, MacroKind, MacroRequest,
     quote_key::PROFILE,
-    quote_runner::{MAX_COMPONENT_BYTES, QuoteRunner, RawExecution},
-    request::MAX_ENTRY_BYTES,
+    quote_runner::{QuoteRunner, RawExecution},
+    request::MountGrants,
 };
+use std::collections::BTreeMap;
 use std::ops::Range;
 use vesper_forge::quote_transport as adapter;
 use vesper_forge::typed_quote::{ExprInput, ExprSource, TypedBudget, TypedError};
@@ -23,25 +24,30 @@ pub struct ComponentBinding {
     kind: MacroKind,
     entry: String,
     profile: &'static str,
+    mounts: MountGrants,
+    ancestors: BTreeMap<DefId, MountGrants>,
 }
 impl ComponentBinding {
     /// A trusted host binding, not a guest-provided attestation. It is separate
     /// from flat bindings and permanently bound to the structured profile.
     pub fn new(macro_def: DefId, request: &MacroRequest) -> Result<Self, Error> {
-        if request.component.len() > MAX_COMPONENT_BYTES
-            || request.entry.is_empty()
-            || request.entry.len() > MAX_ENTRY_BYTES
-            || request.entry.chars().any(char::is_control)
-        {
-            return Err(Error::Binding);
-        }
+        request.validate_metadata().map_err(|_| Error::Binding)?;
         Ok(Self {
             macro_def,
             component: blob_id(Domain::Artifact, &request.component),
             kind: request.kind,
             entry: request.entry.clone(),
             profile: PROFILE,
+            mounts: MountGrants::capture(&request.inputs).map_err(|_| Error::Binding)?,
+            ancestors: BTreeMap::new(),
         })
+    }
+    /// A nested call requesting inputs needs the host binding of each
+    /// enclosing macro. The hygiene host determines which ancestors apply.
+    pub fn with_ancestor(mut self, ancestor: &Self) -> Self {
+        self.ancestors
+            .insert(ancestor.macro_def, ancestor.mounts.clone());
+        self
     }
     pub fn macro_def(&self) -> DefId {
         self.macro_def
@@ -50,8 +56,7 @@ impl ComponentBinding {
         self.profile
     }
     fn check(&self, request: &MacroRequest) -> Result<(), Error> {
-        if request.component.len() > MAX_COMPONENT_BYTES
-            || self.profile != PROFILE
+        if self.profile != PROFILE
             || self.kind != request.kind
             || self.entry != request.entry
             || self.component != blob_id(Domain::Artifact, &request.component)
@@ -140,7 +145,24 @@ pub fn expand_fragment(
     budget: &mut TypedBudget,
     options: ExecOptions,
 ) -> Result<FragmentOutcome, Error> {
+    call.request
+        .preflight(runner.runtime_caps())
+        .map_err(|error| Error::Runner(crate::RunnerError::from(error).into()))?;
     call.binding.check(call.request)?;
+    let mut grants = vec![&call.binding.mounts];
+    if !call.request.inputs.is_empty() {
+        let mut site = call.site;
+        while let InvocationSite::Expansion(parent) = site {
+            let record = host.expansion(parent).map_err(|_| Error::Binding)?;
+            grants.push(
+                call.binding
+                    .ancestors
+                    .get(&record.macro_def)
+                    .ok_or(Error::Binding)?,
+            );
+            site = record.site;
+        }
+    }
     if call
         .source
         .original_source()
@@ -156,14 +178,12 @@ pub fn expand_fragment(
     {
         return Err(Error::InputSource);
     }
-    for input in &call.inputs {
-        budget
-            .charge_work(call.source.original_source().len())
-            .map_err(Error::Typed)?;
-        if input.original_source() != call.source.original_source() {
-            return Err(Error::InputSource);
-        }
-    }
+    budget
+        .charge_work(call.inputs.len())
+        .map_err(Error::Typed)?;
+    call.source
+        .validate_invocation(host, call.site, &call.inputs)
+        .map_err(|_| Error::InputSource)?;
     let expansion = host
         .begin_expr_expansion(call.binding.macro_def, call.site, call.inputs, budget)
         .map_err(Error::Typed)?;
@@ -187,7 +207,7 @@ pub fn expand_fragment(
         }
     };
     let execution = match runner
-        .prepare(call.request, &invocation, call.limits)
+        .prepare_with_grants(call.request, &invocation, call.limits, &grants)
         .and_then(|p| runner.execute(&p, options))
     {
         Ok(v) => v,
@@ -196,6 +216,7 @@ pub fn expand_fragment(
             return Err(Error::Runner(error));
         }
     };
+    let id = expansion.id();
     let expanded = match adapter::finish_expr_outcome(
         host,
         expansion,
@@ -219,6 +240,7 @@ pub fn expand_fragment(
     ) {
         Ok(v) => v,
         Err(error) => {
+            host.reject_expr(id).map_err(|e| Error::Typed(e.into()))?;
             return Ok(FragmentOutcome {
                 execution,
                 verdict: Verdict::Rejected(Rejection::Body(error)),
@@ -227,7 +249,11 @@ pub fn expand_fragment(
     };
     let verdict = match check_authority(host.session(), body.into_fragment(), graph, policies) {
         Ok(v) => Verdict::Accepted(Box::new(v)),
-        Err(e) => Verdict::Rejected(Rejection::Authority(e)),
+        Err(e) => {
+            host.reject_expr(id)
+                .map_err(|error| Error::Typed(error.into()))?;
+            Verdict::Rejected(Rejection::Authority(e))
+        }
     };
     Ok(FragmentOutcome { execution, verdict })
 }

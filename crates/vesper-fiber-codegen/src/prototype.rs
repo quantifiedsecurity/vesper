@@ -128,9 +128,12 @@ impl Requirements {
             if slot.effect != *effect || slot.depth as usize != depth {
                 return Err(format!("evidence slot {depth} is not effect {effect}"));
             }
-        }
-        if slots[0].effect == EFFECT_CLOCK && slots[0].handler_fn.is_none() {
-            return Err("Clock evidence must be tail-resumptive".into());
+            if *effect == EFFECT_CLOCK && slot.handler_fn.is_none() {
+                return Err("Clock evidence must be tail-resumptive".into());
+            }
+            if *effect != EFFECT_CLOCK && slot.handler_fn.is_some() {
+                return Err(format!("evidence slot {depth} must park"));
+            }
         }
         Ok(())
     }

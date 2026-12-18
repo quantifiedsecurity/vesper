@@ -1,7 +1,6 @@
 //! Machine-verifiable normative LL(2) surface grammar for Vesper (Chapter 2.2, GRAM-01..06).
 //!
-//! This module encodes the complete left-factored, non-left-recursive context-free grammar
-//! corresponding to Section 2.2 of the Vesper manuscript and provides an exact LL(2)
+//! This module encodes a left-factored subset of Section 2.2 and provides an LL(2)
 //! `FIRST_2` / `FOLLOW_2` / `PREDICT_2` conflict verifier.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,9 +8,6 @@ use std::fmt;
 
 /// Maximum lookahead depth verified by this analyzer.
 pub const LOOKAHEAD_K: usize = 2;
-
-/// Upper bound on fixed-point iterations to guard against malformed inputs.
-const MAX_FIXPOINT_ITERS: usize = 2048;
 
 /// Sentinel terminal representing end-of-input (`$`).
 pub const EOF_TERMINAL: &str = "$";
@@ -131,6 +127,158 @@ pub struct Grammar {
     pub productions: Vec<Production>,
 }
 
+type Words = BTreeSet<Lookahead>;
+type Prefixes = BTreeMap<&'static str, Words>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Decision<'a> {
+    index: usize,
+    production: &'a Production,
+}
+
+/// A prediction table checked against every production of its grammar.
+#[derive(Debug)]
+pub struct Predictions<'a> {
+    start: &'static str,
+    rows: BTreeMap<&'static str, BTreeMap<Lookahead, Decision<'a>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TraceError {
+    Rejected,
+    /// The budget ended before the parser reached a decision.
+    Exhausted,
+}
+
+impl<'a> Predictions<'a> {
+    /// Select by grammar token classes, including EOF on a short final prefix.
+    pub fn select(&self, lhs: &str, prefix: &[&str]) -> Option<&'a Production> {
+        Some(self.rows.get(lhs)?.get(prefix)?.production)
+    }
+
+    /// Return the zero-based alternative at each leftmost expansion.
+    /// Charge one step per expansion or consumed terminal. EOF extends
+    /// lookahead only and is never implicitly consumed as a terminal.
+    pub fn parse_trace(
+        &self,
+        mut tokens: &[&str],
+        mut budget: usize,
+    ) -> Result<Vec<usize>, TraceError> {
+        let mut stack = vec![Symbol::NonTerminal(self.start)];
+        let mut trace = Vec::new();
+        while let Some(symbol) = stack.pop() {
+            budget = budget.checked_sub(1).ok_or(TraceError::Exhausted)?;
+            match symbol {
+                Symbol::Terminal(expected) => {
+                    tokens = tokens
+                        .strip_prefix(&[expected])
+                        .ok_or(TraceError::Rejected)?;
+                }
+                Symbol::NonTerminal(name) => {
+                    let mut prefix = [EOF_TERMINAL; LOOKAHEAD_K];
+                    let count = tokens.len().min(LOOKAHEAD_K);
+                    prefix[..count].copy_from_slice(&tokens[..count]);
+                    let key = &prefix[..(count + 1).min(LOOKAHEAD_K)];
+                    let choice = self
+                        .rows
+                        .get(name)
+                        .and_then(|row| row.get(key))
+                        .ok_or(TraceError::Rejected)?;
+                    trace.push(choice.index);
+                    stack.extend(choice.production.rhs.iter().rev().cloned());
+                }
+            }
+        }
+        tokens
+            .is_empty()
+            .then_some(trace)
+            .ok_or(TraceError::Rejected)
+    }
+}
+
+impl<'token> std::borrow::Borrow<[&'token str]> for Lookahead {
+    fn borrow(&self) -> &[&'token str] {
+        &self.0
+    }
+}
+
+// Replay from the right. In contrast to the production analyzer's forward
+// fold, each occurrence sees the entire suffix, including the caller's
+// context. A complete prefix needs no further symbols.
+fn prepend(prefixes: &Words, suffixes: &Words) -> Words {
+    let mut result = Words::new();
+    for prefix in prefixes {
+        match prefix.0.len() {
+            0 => result.extend(suffixes.iter().cloned()),
+            LOOKAHEAD_K => {
+                result.insert(prefix.clone());
+            }
+            _ => {
+                for suffix in suffixes {
+                    let tokens = prefix.0.iter().chain(&suffix.0).take(LOOKAHEAD_K);
+                    result.insert(Lookahead(tokens.copied().collect()));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn replay<'a>(
+    grammar: &'a Grammar,
+    first: &Prefixes,
+    follow: &Prefixes,
+) -> Option<Predictions<'a>> {
+    if !follow
+        .get(grammar.start)?
+        .contains(&Lookahead::single(EOF_TERMINAL))
+    {
+        return None;
+    }
+    let mut rows = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for prod in &grammar.productions {
+        let mut body = Words::from([Lookahead::epsilon()]);
+        let mut context = follow.get(prod.lhs)?.clone();
+        for symbol in prod.rhs.iter().rev() {
+            let terminal;
+            let prefixes = match symbol {
+                Symbol::Terminal(token) => {
+                    terminal = Words::from([Lookahead::single(token)]);
+                    &terminal
+                }
+                Symbol::NonTerminal(name) => {
+                    if !context.is_subset(follow.get(name)?) {
+                        return None;
+                    }
+                    first.get(name)?
+                }
+            };
+            body = prepend(prefixes, &body);
+            context = prepend(prefixes, &context);
+        }
+        if context.is_empty() || !body.is_subset(first.get(prod.lhs)?) {
+            return None;
+        }
+        let row = rows.entry(prod.lhs).or_insert_with(BTreeMap::new);
+        let index = counts.entry(prod.lhs).or_default();
+        let decision = Decision {
+            index: *index,
+            production: prod,
+        };
+        *index += 1;
+        for key in context {
+            if row.insert(key, decision).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(Predictions {
+        start: grammar.start,
+        rows,
+    })
+}
+
 impl Grammar {
     /// Returns all nonterminals defined on the left-hand side of at least one production.
     pub fn nonterminals(&self) -> BTreeSet<&'static str> {
@@ -139,10 +287,39 @@ impl Grammar {
 
     /// Verifies that the grammar is well-formed and unambiguously LL(2).
     pub fn verify_ll2(&self) -> Ll2Report {
+        self.analyze(|_, _, _| {}).0
+    }
+
+    /// Recheck FIRST and FOLLOW closure and each alternative's exact
+    /// prediction set before making parser decisions available to clients.
+    pub fn checked_predictions(&self) -> Option<Predictions<'_>> {
+        let mut forward = BTreeMap::new();
+        let (report, first, follow) = self.analyze(|index, production, set| {
+            let row = forward.entry(production.lhs).or_insert_with(BTreeMap::new);
+            let choice = Decision { index, production };
+            row.extend(set.iter().cloned().map(|word| (word, choice)));
+        });
+        if !report.is_valid_ll2() {
+            return None;
+        }
+        let replayed = replay(self, &first, &follow)?;
+        (forward == replayed.rows).then_some(replayed)
+    }
+
+    // Expose the actual prediction sets to the parser correspondence tests.
+    // All four fixed points only add elements to finite sets of grammar names
+    // or bounded terminal sequences. Stopping early can hide a conflict.
+    fn analyze<'a>(
+        &'a self,
+        mut predict: impl FnMut(usize, &'a Production, &Words),
+    ) -> (Ll2Report, Prefixes, Prefixes) {
         let defined = self.nonterminals();
 
         // 1. Check undefined nonterminals.
         let mut undefined = BTreeSet::new();
+        if !defined.contains(self.start) {
+            undefined.insert(self.start);
+        }
         for prod in &self.productions {
             for sym in &prod.rhs {
                 if let Symbol::NonTerminal(nt) = sym
@@ -158,7 +335,7 @@ impl Grammar {
         if defined.contains(self.start) {
             reachable.insert(self.start);
         }
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 if reachable.contains(prod.lhs) {
@@ -179,7 +356,7 @@ impl Grammar {
 
         // 3. Check productivity (derives at least one terminal string).
         let mut productive = BTreeSet::new();
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 if productive.contains(prod.lhs) {
@@ -204,7 +381,7 @@ impl Grammar {
         for &nt in &defined {
             first.insert(nt, BTreeSet::new());
         }
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 let rhs_first = first_of_seq(&prod.rhs, &first, LOOKAHEAD_K);
@@ -228,7 +405,7 @@ impl Grammar {
         if let Some(start_follow) = follow.get_mut(self.start) {
             start_follow.insert(Lookahead::single(EOF_TERMINAL));
         }
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 let lhs_follow = follow.get(prod.lhs).cloned().unwrap_or_default();
@@ -262,9 +439,12 @@ impl Grammar {
             let nt_follow = follow.get(nt).cloned().unwrap_or_default();
             let predict_sets: Vec<BTreeSet<Lookahead>> = alts
                 .iter()
-                .map(|prod| {
+                .enumerate()
+                .map(|(index, prod)| {
                     let rhs_first = first_of_seq(&prod.rhs, &first, LOOKAHEAD_K);
-                    concat_sets(&rhs_first, &nt_follow, LOOKAHEAD_K)
+                    let set = concat_sets(&rhs_first, &nt_follow, LOOKAHEAD_K);
+                    predict(index, prod, &set);
+                    set
                 })
                 .collect();
 
@@ -286,14 +466,15 @@ impl Grammar {
             }
         }
 
-        Ll2Report {
+        let report = Ll2Report {
             nonterminal_count: defined.len(),
             production_count: self.productions.len(),
             undefined_nonterminals: undefined.into_iter().collect(),
             unreachable_nonterminals: unreachable,
             unproductive_nonterminals: unproductive,
             conflicts,
-        }
+        };
+        (report, first, follow)
     }
 }
 
@@ -1101,8 +1282,22 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("TypeArg", vec![t("eff"), n("EffTypeArg")]),
         p("TypeArg", vec![t("@"), n("IndexArg")]),
         p("TypeArg", vec![n("Type")]),
+        p("TypeArg", vec![n("LabeledRowArg")]),
+        p(
+            "LabeledRowArg",
+            vec![
+                t("LowerIdent"),
+                t(":"),
+                t("UpperIdent"),
+                n("TypeArgsOpt"),
+                n("RowTailOpt"),
+            ],
+        ),
+        p("RowTailOpt", vec![t("|"), t("LowerIdent")]),
+        p("RowTailOpt", vec![]),
         p("EffTypeArg", vec![t("LowerIdent")]),
         p("EffTypeArg", vec![t("["), n("EffRowOpt"), t("]")]),
+        p("IndexArg", vec![t("("), n("Expr"), t(")")]),
         p("IndexArg", vec![t("IntLit")]),
         p("IndexArg", vec![t("LowerIdent")]),
         p("IndexArg", vec![t("UpperIdent")]),
@@ -1185,19 +1380,20 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("ExprOpt", vec![n("Expr")]),
         p("ExprOpt", vec![]),
-        p("Expr", vec![n("HandleExpr")]),
-        p("Expr", vec![n("ModelScopeExpr")]),
-        p("Expr", vec![n("IfExpr")]),
-        p("Expr", vec![n("LoopExpr")]),
-        p("Expr", vec![n("WhileExpr")]),
-        p("Expr", vec![n("ForExpr")]),
-        p("Expr", vec![n("ClosureExpr")]),
-        p("Expr", vec![n("ReturnExpr")]),
-        p("Expr", vec![n("BreakExpr")]),
-        p("Expr", vec![n("ContinueExpr")]),
-        p("Expr", vec![n("GhostExpr")]),
-        p("Expr", vec![n("GenExpr")]),
-        p("Expr", vec![n("YieldExpr")]),
+        p("Expr", vec![n("ControlExpr")]),
+        p("ControlExpr", vec![n("HandleExpr")]),
+        p("ControlExpr", vec![n("ModelScopeExpr")]),
+        p("ControlExpr", vec![n("IfExpr")]),
+        p("ControlExpr", vec![n("LoopExpr")]),
+        p("ControlExpr", vec![n("WhileExpr")]),
+        p("ControlExpr", vec![n("ForExpr")]),
+        p("ControlExpr", vec![n("ClosureExpr")]),
+        p("ControlExpr", vec![n("ReturnExpr")]),
+        p("ControlExpr", vec![n("BreakExpr")]),
+        p("ControlExpr", vec![n("ContinueExpr")]),
+        p("ControlExpr", vec![n("GhostExpr")]),
+        p("ControlExpr", vec![n("GenExpr")]),
+        p("ControlExpr", vec![n("YieldExpr")]),
         p("Expr", vec![n("AssignExpr")]),
         // HeaderExpr: expression in `if`/`while`/`match` headers (no bare struct literal before `{`).
         p("HeaderExpr", vec![n("HeaderBinaryExpr")]),
@@ -1511,9 +1707,10 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("BinOp", vec![t("%")]),
         p("BinOp", vec![t("*%")]),
         p("BinOp", vec![t("*|")]),
-        p("UnaryExpr", vec![t("!"), n("PostfixExpr")]),
-        p("UnaryExpr", vec![t("-"), n("PostfixExpr")]),
-        p("UnaryExpr", vec![t("~"), n("PostfixExpr")]),
+        p("PrefixExpr", vec![t("!"), n("PostfixExpr")]),
+        p("PrefixExpr", vec![t("-"), n("PostfixExpr")]),
+        p("PrefixExpr", vec![t("~"), n("PostfixExpr")]),
+        p("UnaryExpr", vec![n("PrefixExpr")]),
         p("UnaryExpr", vec![n("PostfixExpr")]),
         p("PostfixExpr", vec![n("PrimaryExpr"), n("PostfixOpList")]),
         p("PostfixOpList", vec![n("PostfixOp"), n("PostfixOpList")]),
@@ -1526,29 +1723,81 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("BracketPostfixTail", vec![t("?"), n("Expr"), t("]")]),
         p(
             "BracketPostfixTail",
+            vec![t("eff"), n("EffTypeArg"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![t("@"), n("IndexArg"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("PrimType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("LabeledRowArg"), n("GenericCallTail")],
+        ),
+        p(
+            "GenericCallTail",
             vec![
-                t("eff"),
-                n("EffTypeArg"),
                 n("TypeArgListTail"),
                 t("]"),
                 t("("),
                 n("ArgListOpt"),
                 t(")"),
+            ],
+        ),
+        // Generic arguments take precedence only at the first token of a
+        // postfix bracket. Keep the unrestricted Expr in parameter places,
+        // parenthesized expressions, later indices and right operands.
+        p(
+            "BracketPostfixTail",
+            vec![n("FnType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("DynType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("BracketType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![
+                t("UpperIdent"),
+                n("UpperPathTail"),
+                n("TypeArgsOpt"),
+                n("GenericCallTail"),
             ],
         ),
         p(
             "BracketPostfixTail",
             vec![
-                t("@"),
-                n("IndexArg"),
-                n("TypeArgListTail"),
-                t("]"),
-                t("("),
-                n("ArgListOpt"),
-                t(")"),
+                n("UseRoot"),
+                t("::"),
+                n("PathAfterRoot"),
+                n("TypeArgsOpt"),
+                n("GenericCallTail"),
             ],
         ),
-        p("BracketPostfixTail", vec![n("IndexSel"), t("]")]),
+        p("BracketPostfixTail", vec![n("PostfixIndex"), t("]")]),
+        p("PostfixIndex", vec![t(".."), n("ExprOpt")]),
+        p("PostfixIndex", vec![n("ControlExpr"), n("IndexSelTail")]),
+        p(
+            "PostfixIndex",
+            vec![
+                n("IndexHead"),
+                n("CastTail"),
+                n("BinaryTail"),
+                n("PipeTail"),
+                n("FallbackTailOpt"),
+                n("AssignTailOpt"),
+                n("IndexSelTail"),
+            ],
+        ),
+        p("IndexHead", vec![n("PrefixExpr")]),
+        p("IndexHead", vec![n("IndexPrimary"), n("PostfixOpList")]),
         p("ArgListOpt", vec![n("Arg"), n("ArgListTail")]),
         p("ArgListOpt", vec![]),
         p("ArgListTail", vec![t(","), n("ArgListOpt")]),
@@ -1566,19 +1815,20 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("ArgPlaceOpt", vec![]),
         // PrimaryExpr (LL(2) disambiguates `(` PassMode vs `(` Expr, and `LowerIdent ::` vs `LowerIdent`)
-        p("PrimaryExpr", vec![n("Literal")]),
-        p("PrimaryExpr", vec![n("TaggedDelimExpr")]),
-        p("PrimaryExpr", vec![n("FloatBitPath")]),
-        p("PrimaryExpr", vec![t("("), n("ParenExprTail")]),
+        p("PrimaryExpr", vec![n("IndexPrimary")]),
         p("PrimaryExpr", vec![n("ArrayExpr")]),
-        p("PrimaryExpr", vec![n("Block")]),
-        p("PrimaryExpr", vec![n("MatchExpr")]),
-        p("PrimaryExpr", vec![n("RegionExpr")]),
+        p("IndexPrimary", vec![n("Literal")]),
+        p("IndexPrimary", vec![n("TaggedDelimExpr")]),
+        p("IndexPrimary", vec![n("FloatBitPath")]),
+        p("IndexPrimary", vec![t("("), n("ParenExprTail")]),
+        p("IndexPrimary", vec![n("Block")]),
+        p("IndexPrimary", vec![n("MatchExpr")]),
+        p("IndexPrimary", vec![n("RegionExpr")]),
         p(
             "PrimaryExpr",
             vec![t("UpperIdent"), n("UpperPathTail"), n("StructInitOpt")],
         ),
-        p("PrimaryExpr", vec![t("LowerIdent"), n("LowerPrimaryTail")]),
+        p("IndexPrimary", vec![t("LowerIdent"), n("LowerPrimaryTail")]),
         p(
             "PrimaryExpr",
             vec![
@@ -1762,6 +2012,358 @@ mod tests {
     }
 
     #[test]
+    fn missing_start_is_not_an_empty_language_certificate() {
+        let report = Grammar {
+            start: START_SYMBOL,
+            productions: Vec::new(),
+        }
+        .verify_ll2();
+        assert_eq!(report.undefined_nonterminals, [START_SYMBOL]);
+        assert!(!report.is_valid_ll2());
+    }
+
+    #[test]
+    fn nullable_predictions_include_the_callers_suffix_and_eof() {
+        let grammar = Grammar {
+            start: "S",
+            productions: vec![
+                p("S", vec![n("Nested"), n("Tail")]),
+                p("Nested", vec![n("Prefix")]),
+                p("Prefix", vec![]),
+                p("Prefix", vec![t("a")]),
+                p("Tail", vec![]),
+                p("Tail", vec![t("b")]),
+            ],
+        };
+        let choices = grammar.checked_predictions().unwrap();
+        for prefix in [&[EOF_TERMINAL][..], &["b", EOF_TERMINAL]] {
+            assert!(choices.select("Prefix", prefix).unwrap().rhs.is_empty());
+        }
+        for prefix in [["a", "b"], ["a", EOF_TERMINAL]] {
+            assert_eq!(choices.select("Prefix", &prefix).unwrap().rhs, [t("a")]);
+        }
+        assert!(choices.select("Prefix", &["b"]).is_none());
+        assert!(
+            choices
+                .select("Prefix", &["a", "b", EOF_TERMINAL])
+                .is_none()
+        );
+        assert!(choices.select("Prefix", &[]).is_none());
+        assert!(choices.select("Missing", &[EOF_TERMINAL]).is_none());
+        for (tokens, expected) in [
+            (&[][..], [0, 0, 0, 0]),
+            (&["a"], [0, 0, 1, 0]),
+            (&["b"], [0, 0, 0, 1]),
+            (&["a", "b"], [0, 0, 1, 1]),
+        ] {
+            let cost = tokens.len() + expected.len();
+            assert_eq!(choices.parse_trace(tokens, cost), Ok(expected.to_vec()));
+            assert_eq!(
+                choices.parse_trace(tokens, cost - 1),
+                Err(TraceError::Exhausted)
+            );
+        }
+        for tokens in [
+            &["b", "a"][..],
+            &["a", "b", "b"],
+            &[EOF_TERMINAL],
+            &["a", EOF_TERMINAL],
+        ] {
+            assert_eq!(
+                choices.parse_trace(tokens, usize::MAX),
+                Err(TraceError::Rejected)
+            );
+        }
+    }
+
+    #[test]
+    fn complete_module_trace_matches_alternatives_in_declaration_order() {
+        let grammar = normative_ll2_grammar();
+        let table = grammar.checked_predictions().unwrap();
+        let tokens = ["test", "{", "test", "{", "}", "}"];
+        // Module, ModuleItem, TestBlock, then the nested module and three empty Modules.
+        let expected = vec![0, 0, 0, 0, 0, 0, 1, 1, 1];
+        let budget = tokens.len() + expected.len();
+        assert_eq!(table.parse_trace(&tokens, budget), Ok(expected));
+        assert_eq!(table.parse_trace(&[], 0), Err(TraceError::Exhausted));
+        for invalid in [
+            &tokens[..tokens.len() - 1],
+            &["test", "{", "}", "}"],
+            &["test", "{", ")", "}"],
+        ] {
+            assert_eq!(
+                table.parse_trace(invalid, budget),
+                Err(TraceError::Rejected)
+            );
+        }
+    }
+
+    /// Export actual analyzed facts, replayed decisions and stack outcomes
+    /// as data for the independent Lean checker. The ordinary Rust test
+    /// always checks the selected production references and trace boundaries.
+    #[test]
+    fn certificate_covers_every_decision_and_trace_boundary() {
+        use std::fmt::Write;
+
+        const OUTPUT: &str = "VESPER_GRAMMAR_CERTIFICATE";
+        const HEADER: &str = "grammar";
+        const RULE: &str = "rule";
+        const TERMINAL: &str = "t";
+        const REFERENCE: &str = "n";
+        const FIRST: &str = "first";
+        const FOLLOW: &str = "follow";
+        const PICK: &str = "pick";
+        const TRACE: &str = "trace";
+        const EXHAUSTED: &str = "exhausted";
+        const REJECTED: &str = "rejected";
+        const SEPARATOR: &str = "\t";
+        const NESTED: &[&str] = &["test", "{", "test", "{", "}", "}"];
+        const TRACE_BUDGET: usize = 16;
+
+        let grammar = normative_ll2_grammar();
+        let table = grammar.checked_predictions().unwrap();
+        let (report, first, follow) = grammar.analyze(|_, _, _| {});
+        assert!(report.is_valid_ll2());
+        let mut data = format!(
+            "{HEADER}\t{LOOKAHEAD_K}\t{}\t{EOF_TERMINAL}\n",
+            grammar.start
+        );
+        let mut rules = BTreeMap::new();
+        for production in &grammar.productions {
+            let name = production.lhs;
+            assert!(!name.contains(['\t', '\n', '\r']));
+            rules.entry(name).or_insert_with(Vec::new).push(production);
+            write!(data, "{RULE}\t{name}").unwrap();
+            for symbol in &production.rhs {
+                let (tag, text) = match symbol {
+                    Symbol::Terminal(text) => (TERMINAL, text),
+                    Symbol::NonTerminal(text) => (REFERENCE, text),
+                };
+                assert!(!text.contains(['\t', '\n', '\r']));
+                write!(data, "\t{tag}{text}").unwrap();
+            }
+            data.push('\n');
+        }
+        for (tag, facts) in [(FIRST, first), (FOLLOW, follow)] {
+            for (name, words) in facts {
+                for word in words {
+                    write!(data, "{tag}\t{name}").unwrap();
+                    for token in word.0 {
+                        write!(data, "\t{token}").unwrap();
+                    }
+                    data.push('\n');
+                }
+            }
+        }
+        for (&name, row) in &table.rows {
+            for (key, decision) in row {
+                let i = decision.index;
+                assert!(std::ptr::eq(rules[name][i], decision.production));
+                write!(data, "{PICK}\t{name}\t{i}").unwrap();
+                for token in &key.0 {
+                    write!(data, "\t{token}").unwrap();
+                }
+                data.push('\n');
+            }
+        }
+        let complete = table.parse_trace(NESTED, TRACE_BUDGET).unwrap();
+        let cost = NESTED.len() + complete.len();
+        assert_eq!(table.parse_trace(NESTED, cost), Ok(complete));
+        assert_eq!(
+            table.parse_trace(NESTED, cost - 1),
+            Err(TraceError::Exhausted)
+        );
+        let inputs = (0..=NESTED.len()).map(|end| &NESTED[..end]).chain([
+            &[EOF_TERMINAL][..],
+            &["test", "{", "}", "}"],
+            &["test", "{", ")", "}"],
+        ]);
+        for input in inputs {
+            for fuel in 0..=TRACE_BUDGET {
+                let expected = match table.parse_trace(input, fuel) {
+                    Ok(trace) => trace
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    Err(TraceError::Exhausted) => EXHAUSTED.into(),
+                    Err(TraceError::Rejected) => REJECTED.into(),
+                };
+                write!(data, "{TRACE}\t{fuel}\t{expected}").unwrap();
+                if !input.is_empty() {
+                    write!(data, "\t{}", input.join(SEPARATOR)).unwrap();
+                }
+                data.push('\n');
+            }
+        }
+        if let Some(path) = std::env::var_os(OUTPUT) {
+            std::fs::write(path, data).unwrap();
+        }
+    }
+
+    #[test]
+    fn prediction_replay_rejects_missing_closure_facts() {
+        let grammar = Grammar {
+            start: "S",
+            productions: vec![p("S", vec![n("A"), t("b"), t("c")]), p("A", vec![t("a")])],
+        };
+        let (_, first, follow) = grammar.analyze(|_, _, _| {});
+        let table = replay(&grammar, &first, &follow).unwrap();
+        assert!(table.select("A", &["a", "b"]).is_some());
+        let mut missing = first.clone();
+        missing.get_mut("S").unwrap().clear();
+        assert!(replay(&grammar, &missing, &follow).is_none());
+        for name in ["A", "S"] {
+            let mut missing = follow.clone();
+            missing.get_mut(name).unwrap().clear();
+            assert!(replay(&grammar, &first, &missing).is_none());
+        }
+    }
+
+    #[test]
+    fn nullable_and_nonempty_alternatives_can_conflict_at_the_call_site() {
+        let grammar = Grammar {
+            start: "S",
+            productions: vec![
+                p("S", vec![n("A"), t("x"), t("x")]),
+                p("A", vec![]),
+                p("A", vec![t("x")]),
+            ],
+        };
+        let (report, first, follow) = grammar.analyze(|_, _, _| {});
+        assert_eq!(report.conflicts[0].overlap, [Lookahead(vec!["x", "x"])]);
+        assert!(replay(&grammar, &first, &follow).is_none());
+        assert!(grammar.checked_predictions().is_none());
+    }
+
+    #[test]
+    fn bracket_predictions_agree_with_the_parser() {
+        use crate::ast::{ExprKind, Item, Statement};
+        use crate::lexer::{TokenKind, lex};
+        use crate::parser::parse;
+        const BRACKET: &str = "BracketPostfixTail";
+        const INDEX: &str = "PostfixIndex";
+        const PRIMITIVE: &str = "PrimType";
+        const UPPER: &str = "UpperIdent";
+        const DYN: &str = "dyn";
+        const LOWER: &str = "LowerIdent";
+        const INTEGER: &str = "IntLit";
+        const EFFECT: &str = "eff";
+        let grammar = normative_ll2_grammar();
+        let predictions = grammar.checked_predictions().expect("invalid LL(2) table");
+        for (operand, expected) in [
+            ("k", n(INDEX)),
+            ("eff", n(INDEX)),
+            ("r#eff", n(INDEX)),
+            ("1", n(INDEX)),
+            ("eff /* row */ k", t(EFFECT)),
+            ("eff [Log]", t(EFFECT)),
+            ("@k", t("@")),
+            ("@16", t("@")),
+            ("@(k + 1)", t("@")),
+            ("io: Log | k", n("LabeledRowArg")),
+            ("u8", n(PRIMITIVE)),
+            ("u16le", n(PRIMITIVE)),
+            ("u32le", n(PRIMITIVE)),
+            ("u64le", n(PRIMITIVE)),
+            ("u16be", n(PRIMITIVE)),
+            ("u32be", n(PRIMITIVE)),
+            ("u64be", n(PRIMITIVE)),
+            ("u8be", n(INDEX)),
+            ("f32", n(PRIMITIVE)),
+            ("f64", n(PRIMITIVE)),
+            ("f32::from_bits(1)", n(INDEX)),
+            ("f64 /* bits */ ::from_bits(2)", n(INDEX)),
+            ("dyn self::Trait", n("DynType")),
+            ("dyn m::Trait", n("DynType")),
+            ("u64, eff k", n(PRIMITIVE)),
+            ("T", t(UPPER)),
+            ("Box[T]", t(UPPER)),
+            ("[u8; 4]", n("BracketType")),
+            ("fn(u8) -> u8", n("FnType")),
+            ("linear fn() -> u64", n("FnType")),
+            ("self::m::T", n("UseRoot")),
+            ("dyn Trait", n("DynType")),
+            ("dyn", n(INDEX)),
+            ("(T)", n(INDEX)),
+            ("k + T", n(INDEX)),
+        ] {
+            let source = format!("fn test_case() {{ f[{operand}](x); }}");
+            let (tokens, errors) = lex(&source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+            let mut tokens = tokens.iter().filter(|token| !token.kind.trivia());
+            tokens
+                .find(|token| token.kind == TokenKind::LBracket)
+                .unwrap();
+            let look: Vec<_> = tokens.take(LOOKAHEAD_K + 1).collect();
+            let pair = &look[..LOOKAHEAD_K];
+            let mut names = Vec::new();
+            for (i, token) in pair.iter().enumerate() {
+                let spelling = &source[token.span.start..token.span.end];
+                let class = match token.kind {
+                    TokenKind::Upper => UPPER,
+                    TokenKind::Lower
+                        if spelling == DYN
+                            && i == 0
+                            && (pair[1].kind == TokenKind::Upper
+                                || (matches!(
+                                    pair[1].kind,
+                                    TokenKind::Lower | TokenKind::SelfKw
+                                ) && look
+                                    .get(LOOKAHEAD_K)
+                                    .is_some_and(|token| token.kind == TokenKind::ColonColon))) =>
+                    {
+                        DYN
+                    }
+                    TokenKind::Lower if crate::parser::argument_type_name(spelling) => spelling,
+                    TokenKind::Lower => LOWER,
+                    TokenKind::Int => INTEGER,
+                    TokenKind::Eff
+                        if i == 0
+                            && !matches!(pair[1].kind, TokenKind::LBracket | TokenKind::Lower) =>
+                    {
+                        LOWER
+                    }
+                    _ => spelling,
+                };
+                names.push(class);
+            }
+            let selected = predictions
+                .select(BRACKET, &names)
+                .and_then(|prod| prod.rhs.first());
+            assert_eq!(selected, Some(&expected), "{source}");
+            let parsed = parse(&source);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{source}: {:?}",
+                parsed.diagnostics
+            );
+            let Item::Function(function) = &parsed.module.items[0] else {
+                panic!("{source}")
+            };
+            let ExprKind::Block { statements, .. } = &function.body.as_ref().unwrap().kind else {
+                panic!("{source}")
+            };
+            let Statement::Expr(call) = &statements[0] else {
+                panic!("{source}")
+            };
+            let ExprKind::Call { callee, types, .. } = &call.kind else {
+                panic!("{source}")
+            };
+            if expected == n(PRIMITIVE) {
+                assert_eq!(types[0].name(), names[0], "{source}");
+            }
+            let indexed = expected == n(INDEX);
+            assert_eq!(
+                matches!(callee.kind, ExprKind::Index(..)),
+                indexed,
+                "{source}"
+            );
+            assert_eq!(types.is_empty(), indexed, "{source}");
+        }
+    }
+
+    #[test]
     fn ll2_verifier_detects_ambiguous_grammar() {
         let ambiguous = Grammar {
             start: "S",
@@ -1772,6 +2374,7 @@ mod tests {
         };
         let report = ambiguous.verify_ll2();
         assert!(!report.is_valid_ll2());
+        assert!(ambiguous.checked_predictions().is_none());
         assert_eq!(report.conflicts.len(), 1);
         assert_eq!(report.conflicts[0].nonterminal, "S");
     }

@@ -119,6 +119,25 @@ struct Keys {
     children: ChunkSeq[u64]
 }
 
+const KEY_SHIFT: u32 = 32;
+const KEY_MASK: u64 = 4294967295;
+
+fn key_pair(high: u32, low: u32) -> u64 {
+    (widen_u64(high) << KEY_SHIFT) | widen_u64(low)
+}
+
+// Read the old last entry before shortening the pending stack.
+fn pop_pending(inout pending: ChunkSeq[u32]) -> Option[u32] {
+    let count = pending.len();
+    if count == 0 {
+        return None;
+    }
+    let last = count -% 1;
+    let value = pending.try_get(last);
+    pending.truncate(last);
+    value
+}
+
 fn key_less(in keys: Keys, id_a: u32, id_b: u32) -> bool {
     let root_op_a = u64_at(in keys.root_op, widen_u64(id_a));
     let root_op_b = u64_at(in keys.root_op, widen_u64(id_b));
@@ -506,7 +525,7 @@ impl EGraph {
     fn process_unions(inout self) -> u64 {
         let mut unions: u64 = 0;
         loop {
-            let id = match self.pending.pop() {
+            let id = match pop_pending(inout self.pending) {
                 Option::Some(pending_id) => pending_id,
                 Option::None => break,
             };
@@ -558,10 +577,10 @@ impl EGraph {
             } else {
                 0
             };
-            keys.root_op.push(wrapping_shl_u64(widen_u64(class_root), 32) | widen_u64(op));
+            keys.root_op.push(key_pair(class_root, op));
             let data = self.raw_data(id);
             keys.data.push(data);
-            keys.children.push(wrapping_shl_u64(widen_u64(child0), 32) | widen_u64(child1));
+            keys.children.push(key_pair(child0, child1));
             order.push(id);
         }
         sort_ids(inout order, in keys);
@@ -579,7 +598,7 @@ impl EGraph {
             }
             prev_id = id;
             let root_op = u64_at(in keys.root_op, widen_u64(id));
-            let root = wrapping_u32(root_op >> 32);
+            let root = wrapping_u32(root_op >> KEY_SHIFT);
             if root != prev_root {
                 prev_root = root;
                 self.live_roots.push(root);
@@ -587,10 +606,10 @@ impl EGraph {
                 self.class_lens.try_set(widen_u64(root), 0);
             }
             let children = u64_at(in keys.children, widen_u64(id));
-            self.sorted_op.push(wrapping_u32(root_op & 4294967295));
+            self.sorted_op.push(wrapping_u32(root_op & KEY_MASK));
             self.sorted_data.push(i64_at(in keys.data, widen_u64(id)));
-            self.sorted_child0.push(wrapping_u32(children >> 32));
-            self.sorted_child1.push(wrapping_u32(children & 4294967295));
+            self.sorted_child0.push(wrapping_u32(children >> KEY_SHIFT));
+            self.sorted_child1.push(wrapping_u32(children & KEY_MASK));
             self.class_lens
                 .try_set(widen_u64(root), u32_at(in self.class_lens, widen_u64(root)) +% 1);
         }

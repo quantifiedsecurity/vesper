@@ -1,12 +1,19 @@
-use @vesper/ast::{Ast, list_at, list_len, none, FnNode, type_at, TYPE_NAMED, TYPE_TUPLE};
+use @vesper/ast::{
+    Ast, list_at, list_len, none, FnNode, type_at, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE
+};
+use self::modal_rows::{occurrence_window, occurrence_key};
 use @vesper/front::parse::{
     MODE_LIFO_BIT, MODE_CONTENDED_BIT, MODE_PORTABLE_BIT, MODE_PINNED_BIT, MODE_UNCONTENDED_BIT,
     MODE_UNORDERED_BIT
 };
 use self::modes_4axis::{
-    CAPSULE, RESTRICTED, USAGE, symbol, SLICE_NAME, bound, base_type, annotation
+    CAPSULE, USAGE, EXTERNAL, ERASED, OWNED, symbol, SLICE_NAME, bound, base_type, annotation
+};
+use self::modal_transfer::{
+    ModalBits, crossing_defaults, crossing_conflict, generic_restrictions, concrete_requirement
 };
 use self::index_equal::{index_equal};
+use self::ghost::{PAIR_WORDS};
 use self::modal_graph::{facts};
 use self::unknown_types::{TYPE_INFER};
 use self::index_binders::{index_type, generic_name, adt_generics};
@@ -14,35 +21,40 @@ use self::index_binders::{index_type, generic_name, adt_generics};
 // Preserve source contracts until checking is over. The ordinary type
 // checker sees the same signatures with the modal wrappers projected out.
 
+pub fn modal_bits() -> ModalBits {
+    ModalBits {
+        pinned: MODE_PINNED_BIT,
+        contended: MODE_CONTENDED_BIT,
+        lifo: MODE_LIFO_BIT,
+        portable: MODE_PORTABLE_BIT,
+        uncontended: MODE_UNCONTENDED_BIT,
+        unordered: MODE_UNORDERED_BIT,
+        usage: USAGE,
+        external: EXTERNAL,
+        erased: ERASED,
+        owned: OWNED
+    }
+}
+
 pub fn defaults(bits: u64) -> u64 {
-    let mut need: u64 = 0;
-    if (bits & MODE_PINNED_BIT) == 0 {
-        need = need | MODE_PORTABLE_BIT;
-    }
-    if (bits & MODE_CONTENDED_BIT) == 0 {
-        need = need | MODE_UNCONTENDED_BIT;
-    }
-    if (bits & MODE_LIFO_BIT) == 0 {
-        need = need | MODE_UNORDERED_BIT;
-    }
-    need
+    crossing_defaults(bits, modal_bits())
 }
 
 pub fn mentions(in a: Ast, ty: u32, name: u32) -> bool {
-    let t = type_at(in a, base_type(in a, ty));
-    if t.kind == TYPE_NAMED {
-        if t.a == name {
-            return true;
-        }
-        if t.a == symbol(in a, CAPSULE) {
-            return false;
-        }
-    } else if t.kind != TYPE_TUPLE {
-        return false;
+    let (found, start, count) = occurrence_window(
+        in a.types.items,
+        in a.lists.items,
+        base_type(in a, ty),
+        name,
+        symbol(in a, CAPSULE),
+        TYPE_NAMED,
+        TYPE_TUPLE
+    );
+    if found {
+        return true;
     }
-    let list = if t.kind == TYPE_TUPLE { t.a } else { t.b };
-    for i in 0..list_len(in a, list) {
-        if mentions(in a, list_at(in a, list, i), name) {
+    for i in 0..count {
+        if mentions(in a, occurrence_key(in a.pool, start +% i, none()), name) {
             return true;
         }
     }
@@ -55,13 +67,7 @@ pub fn abstract_bits(in a: Ast, f: FnNode, ty: u32) -> u64 {
         let name = generic_name(in a, f.generics, i);
         if index_type(in a, f.name, name) == none() && mentions(in a, ty, name) {
             let mask = bound(in a, f.name, name);
-            bits = bits | (mask & RESTRICTED);
-            if (mask & MODE_PORTABLE_BIT) == 0 {
-                bits = bits | MODE_PINNED_BIT;
-            }
-            if (mask & MODE_UNCONTENDED_BIT) == 0 {
-                bits = bits | MODE_CONTENDED_BIT;
-            }
+            bits = bits | generic_restrictions(mask, modal_bits());
         }
     }
     bits
@@ -75,12 +81,30 @@ pub fn requirements(in a: Ast, in g: ChunkSeq[u64], f: FnNode, ty: u32) -> u64 {
         if index_type(in a, f.name, name) == none() && mentions(in a, ty, name) {
             need = need | bound(in a, f.name, name);
             generic = true;
+        } else if index_type(in a, f.name, name) == none() && signature_mentions(in a, ty, name) {
+            generic = true;
         }
     }
-    if !generic && ty != none() && type_at(in a, ty).kind != TYPE_INFER {
+    if concrete_requirement(generic, ty, none(), type_at(in a, ty).kind, TYPE_INFER) {
         need = need | defaults(facts(in a, in g, ty));
     }
     need
+}
+
+// A function type whose parameters or result name a type parameter is as
+// abstract as that parameter: the callback runs at the caller's instance.
+fn signature_mentions(in a: Ast, ty: u32, name: u32) -> bool {
+    let t = type_at(in a, base_type(in a, ty));
+    if t.kind != TYPE_FUNCTION {
+        return false;
+    }
+    for i in 0..(list_len(in a, t.a) / PAIR_WORDS) {
+        let param = list_at(in a, t.a, (i *% PAIR_WORDS) +% 1);
+        if mentions(in a, param, name) || signature_mentions(in a, param, name) {
+            return true;
+        }
+    }
+    mentions(in a, t.b, name) || signature_mentions(in a, t.b, name)
 }
 
 pub fn compatible(in a: Ast, want: u32, actual: u32, f: FnNode, args: u32) -> bool {
@@ -107,10 +131,5 @@ pub fn compatible(in a: Ast, want: u32, actual: u32, f: FnNode, args: u32) -> bo
 }
 
 pub fn conflict(actual: u64, required: u64) -> bool {
-    let both = actual | required;
-    let usage = required & USAGE;
-    (usage != 0 && (usage & (usage -% 1)) != 0)
-        || ((required & MODE_PORTABLE_BIT) != 0 && (both & MODE_PINNED_BIT) != 0)
-        || ((required & MODE_UNCONTENDED_BIT) != 0 && (both & MODE_CONTENDED_BIT) != 0)
-        || ((required & MODE_UNORDERED_BIT) != 0 && (both & MODE_LIFO_BIT) != 0)
+    crossing_conflict(actual, required, modal_bits())
 }

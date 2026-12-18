@@ -4,10 +4,11 @@
 use @vesper/ast::{Ast, ExprNode, TYPE_FUNCTION, type_at, expr_at, list_at, list_len, none};
 use self::gate_diagnostic::{GateReason};
 use self::ghost::{PAIR_WORDS, erased};
-use self::unknown_types::{fn_node, param_node};
+use self::modal_rows::{function_signature, signature_argument};
 use self::modal_state::{Flow, Value, plain, fail};
 use self::modal_graph::{facts};
-use self::modal_types::{conflict, defaults};
+use self::modal_types::{modal_bits};
+use self::modal_transfer::{SignatureSource, signature_source, parameter_word, signature_conflict};
 use self::modes_4axis::{base_type};
 
 copy struct Signature {
@@ -18,36 +19,85 @@ copy struct Signature {
 }
 
 fn signature(in a: Ast, v: Value) -> Option[Signature] {
-    if v.closure != none() {
-        let c = expr_at(in a, v.closure);
-        return Option::Some(Signature {
-            params: c.a,
-            result: c.c,
-            inferred: v.payload_bits,
-            pairs: false
-        });
-    }
-    if v.callable != none() {
-        let f = fn_node(in a, v.callable);
-        return Option::Some(Signature {
-            params: f.params,
-            result: f.result,
-            inferred: 0,
-            pairs: false
-        });
-    }
     let t = type_at(in a, base_type(in a, v.ty));
-    if t.kind == TYPE_FUNCTION {
-        return Option::Some(Signature { params: t.a, result: t.b, inferred: 0, pairs: true });
+    match signature_source(v.closure, v.callable, none(), t.kind == TYPE_FUNCTION) {
+        SignatureSource::Closure => {
+            let c = expr_at(in a, v.closure);
+            Option::Some(Signature {
+                params: c.a,
+                result: c.c,
+                inferred: v.payload_bits,
+                pairs: false
+            })
+        },
+        SignatureSource::Declaration => {
+            let (params, result) = function_signature(in a.fns.items, v.callable, none());
+            Option::Some(Signature { params: params, result: result, inferred: 0, pairs: false })
+        },
+        SignatureSource::FunctionType =>
+            Option::Some(Signature { params: t.a, result: t.b, inferred: 0, pairs: true }),
+        SignatureSource::Missing => Option::None,
     }
-    Option::None
 }
 
 fn argument_type(in a: Ast, sig: Signature, i: u64) -> u32 {
+    let row = list_at(in a, sig.params, parameter_word(i, sig.pairs, PAIR_WORDS));
     if sig.pairs {
-        return list_at(in a, sig.params, (i *% PAIR_WORDS) +% 1);
+        row
+    } else {
+        signature_argument(in a.params.items, row, none())
     }
-    param_node(in a, list_at(in a, sig.params, i)).ty
+}
+
+fn parameter_count(in a: Ast, sig: Signature) -> u64 {
+    let words = list_len(in a, sig.params);
+    if sig.pairs { words / PAIR_WORDS } else { words }
+}
+
+pub fn signature_error(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    want: Value,
+    actual: Value
+) -> Option[GateReason] {
+    let expected = match signature(in a, want) {
+        Option::Some(sig) => sig,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let provided = match signature(in a, actual) {
+        Option::Some(sig) => sig,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    // list_at reads a word in the shared pool. Never read into the next
+    // declaration when the supplied function has fewer parameters.
+    let count = parameter_count(in a, expected);
+    if count != parameter_count(in a, provided) {
+        return Option::Some(GateReason::NotCallable);
+    }
+    if erased(in a, expected.result) != erased(in a, provided.result) {
+        return Option::Some(GateReason::GhostLeak);
+    }
+    let need = facts(in a, in g, expected.result) | expected.inferred;
+    let have = facts(in a, in g, provided.result) | provided.inferred;
+    let layout = modal_bits();
+    if signature_conflict(have, need, false, layout) {
+        return Option::Some(GateReason::ModeMismatch);
+    }
+    for i in 0..count {
+        let x = argument_type(in a, expected, i);
+        let y = argument_type(in a, provided, i);
+        if erased(in a, x) != erased(in a, y) {
+            return Option::Some(GateReason::GhostLeak);
+        }
+        if signature_conflict(facts(in a, in g, y), facts(in a, in g, x), true, layout) {
+            return Option::Some(GateReason::ModeMismatch);
+        }
+    }
+    Option::None
 }
 
 pub fn contract(
@@ -58,41 +108,8 @@ pub fn contract(
     actual: Value,
     site: ExprNode
 ) {
-    let expected = match signature(in a, want) {
-        Option::Some(sig) => sig,
-        Option::None => {
-            return;
-        },
-    };
-    let provided = match signature(in a, actual) {
-        Option::Some(sig) => sig,
-        Option::None => {
-            return;
-        },
-    };
-    if erased(in a, expected.result) != erased(in a, provided.result) {
-        fail(inout s, GateReason::GhostLeak, site);
-    }
-    let need = facts(in a, in g, expected.result) | expected.inferred;
-    let have = facts(in a, in g, provided.result) | provided.inferred;
-    if conflict(have, defaults(need)) {
-        fail(inout s, GateReason::ModeMismatch, site);
-    }
-    let words = list_len(in a, expected.params);
-    let count = if expected.pairs {
-        words / PAIR_WORDS
-    } else {
-        words
-    };
-    for i in 0..count {
-        let x = argument_type(in a, expected, i);
-        let y = argument_type(in a, provided, i);
-        if erased(in a, x) != erased(in a, y) {
-            fail(inout s, GateReason::GhostLeak, site);
-        }
-        if conflict(facts(in a, in g, x), defaults(facts(in a, in g, y))) {
-            fail(inout s, GateReason::ModeMismatch, site);
-        }
+    if let Option::Some(reason) = signature_error(in a, in g, want, actual) {
+        fail(inout s, reason, site);
     }
 }
 
@@ -108,5 +125,88 @@ pub fn typed_contract(
         let mut expected = plain(0);
         expected.ty = ty;
         contract(in a, in g, inout s, expected, actual, site);
+    }
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use self::gate_diagnostic::{gate_code, GateDiagnostic};
+    use self::modal_check::{check_modal};
+
+    const ACCEPTED: Str = "";
+    const CROSSING_ERROR: Str = "E1596";
+    const PARAMETER_ERROR: Str = "E0206";
+    const ORDER_ERROR: Str = "E0306";
+
+    fn modal_outcome(in src: Str, in expected: Str) -> bool {
+        let a = lower_source(in src).ast;
+        let mut err: Option[GateDiagnostic] = Option::None;
+        let mut ops = ChunkSeq::new[ExprNode]();
+        let rejected = check_modal(in a, inout err, inout ops);
+        match err {
+            Option::Some(d) => rejected && gate_code(d.reason) == expected,
+            Option::None => !rejected && expected == ACCEPTED,
+        }
+    }
+
+    fn test_signature_variance() -> bool {
+        modal_outcome(
+            in "fn plain(n: u64) -> u64 { n } fn ok() -> copy fn(u64) -> u64 { plain }",
+            in ACCEPTED
+        )
+            && modal_outcome(
+                in "fn plain(n: u64) -> u64 { n } fn bad() -> copy fn(u64 @ pinned) -> u64 { plain }",
+                in CROSSING_ERROR
+            )
+            && modal_outcome(
+                in "fn broad(n: u64 @ pinned) -> u64 { 1 } fn ok() -> copy fn(u64) -> u64 { broad }",
+                in ACCEPTED
+            )
+    }
+
+    fn test_higher_order_parameter_counts() -> bool {
+        modal_outcome(
+            in "fn plain() -> u64 { 1 } fn bad() -> copy fn(u64) -> u64 { plain }",
+            in PARAMETER_ERROR
+        )
+            && modal_outcome(
+                in "fn plain(n: u64) -> u64 { n } fn bad() -> copy fn() -> u64 { plain }",
+                in PARAMETER_ERROR
+            )
+    }
+
+    fn test_paired_result_and_argument_modes() -> bool {
+        modal_outcome(
+            in "fn ret() -> u64 @ pinned { 1 } fn bad() -> copy fn() -> u64 { ret }",
+            in CROSSING_ERROR
+        )
+            && modal_outcome(in "fn bad(f: copy fn(u64) -> u64) -> u64 { f() }", in PARAMETER_ERROR)
+            && modal_outcome(in "fn ok(f: copy fn(u64) -> u64) -> u64 { f(1) }", in ACCEPTED)
+    }
+
+    fn test_generic_bounds_select_demands() -> bool {
+        modal_outcome(
+            in "fn take[T: mod portable](n: T) {} fn bad(n: u64 @ pinned) { take(n); }",
+            in CROSSING_ERROR
+        )
+            && modal_outcome(
+                in "fn take[T](n: T) {} fn ok(n: u64 @ pinned) { take(n); }",
+                in ACCEPTED
+            )
+            && modal_outcome(
+                in "fn take[T: mod portable](n: T) {} fn ok(n: u64) { take(n); }",
+                in ACCEPTED
+            )
+    }
+
+    fn test_exclusive_and_move_guards() -> bool {
+        modal_outcome(
+            in "fn take[T](inout n: T) {} fn bad(n: u64 @ contended) { take(inout n); }",
+            in CROSSING_ERROR
+        )
+            && modal_outcome(
+                in "fn take[T](sink n: T) {} fn bad(n: u64 @ lifo) { take(sink n); }",
+                in ORDER_ERROR
+            )
     }
 }

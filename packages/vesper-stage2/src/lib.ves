@@ -100,6 +100,8 @@ use self::linear::{
 pub use self::memory_profile::{profile_heap, profile_peak_sites};
 use self::region_flow::{builtin_region, check_region_rewinds};
 use self::region_signatures::{check_region_signatures};
+use self::field_modes::{check_field_usage, check_package_fields, has_package_modes};
+use self::ghost::{check_package_ghosts, has_package_ghosts, next_optimizer_module};
 
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
@@ -1100,6 +1102,8 @@ fn lower_dir_with_modules(
 pub struct LibraryFront {
     assembly: Assembly,
     modules: ChunkSeq[AssembledModule],
+    ghost_error: Option[ChunkSeq[u8]],
+    had_ghosts: bool,
     declarations: Option[CollectedProgram],
     foreign: Foreign,
     scratch: u64,
@@ -1270,9 +1274,20 @@ fn assemble_front(
             Option::None => break,
         }
     }
+    let had_ghosts = has_package_ghosts(in mods);
+    let mut detail = ChunkSeq::new[u8]();
+    let ghost_error = if had_ghosts
+        && !check_package_ghosts(in a, in encoded, inout mods, inout detail)
+    {
+        Option::Some(detail)
+    } else {
+        Option::None
+    };
     LibraryFront {
         assembly: a,
         modules: mods,
+        ghost_error: ghost_error,
+        had_ghosts: had_ghosts,
         declarations: Option::None,
         foreign,
         scratch,
@@ -1378,6 +1393,8 @@ fn optimize_library_front_with(
     let LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
+        ghost_error: ghost_error,
+        had_ghosts: had_ghosts,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1388,6 +1405,8 @@ fn optimize_library_front_with(
     let unmarked = LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
+        ghost_error: ghost_error,
+        had_ghosts: had_ghosts,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1405,8 +1424,21 @@ fn optimize_library_front_with(
     let scratch = reserve_front_slab(retain);
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
+    let mut projected = ChunkSeq::new[AssembledModule]();
+    if had_ghosts {
+        loop {
+            match assemble_next_bytes(inout a, in encoded.as_slice()) {
+                Option::Some(m) => projected.push(sink m),
+                Option::None => break,
+            }
+        }
+        let mut why = ChunkSeq::new[u8]();
+        if !check_package_ghosts(in a, in encoded.as_slice(), inout projected, inout why) {
+            return (Option::None, why);
+        }
+    }
     loop {
-        match assemble_next_bytes(inout a, in encoded.as_slice()) {
+        match next_optimizer_module(inout a, in encoded.as_slice(), inout projected, mods.len()) {
             Option::Some(m) => {
                 let AssembledModule { ast: ast, file: file, base: base } = m;
                 // The checked world's spans are `module << 32 | offset`.
@@ -1456,7 +1488,7 @@ fn optimize_library_front_with(
             (first.foreign, scratch)
         },
     };
-    let declarations = if shared {
+    let declarations = if shared && !has_package_modes(in mods) {
         Option::Some(collect_program(in mods))
     } else {
         Option::None
@@ -1464,6 +1496,8 @@ fn optimize_library_front_with(
     let front = LibraryFront {
         assembly: a,
         modules: mods,
+        ghost_error: Option::None,
+        had_ghosts,
         declarations,
         foreign,
         scratch,
@@ -1509,6 +1543,9 @@ fn has_declarations(in front: LibraryFront) -> bool {
 }
 
 fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+    if !check_package_fields(inout mods, inout err) {
+        return false;
+    }
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get_mut(i) {
             if has_contracts(in m.ast) {
@@ -1774,6 +1811,8 @@ fn lower_assembled_with_modules(
     let LibraryFront {
         assembly: a0,
         modules: mods,
+        ghost_error: ghost_error,
+        had_ghosts: _had_ghosts,
         declarations: declarations,
         foreign: foreign,
         scratch: m_front,
@@ -1787,6 +1826,9 @@ fn lower_assembled_with_modules(
     if assembly_parse_errors(in a) != 0 {
         append_parse_diagnostics(in a, inout err);
         return (Option::None, err);
+    }
+    if let Option::Some(detail) = ghost_error {
+        return (Option::None, detail);
     }
     profile_heap(profile, in "read_module_policies");
     let mut policy_problem: Option[PolicyFailure] = Option::None;
@@ -2390,6 +2432,7 @@ fn front_with_traits(
     let types0 = types_new(inout names0);
     profile_heap(profile, in "collect_first_pass");
     let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
+    check_field_usage(in first, inout err);
     check_region_signatures(inout first, inout err);
     if !err.is_empty() {
         return Option::None;
@@ -2548,6 +2591,7 @@ fn plain_traits_front(
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     first.tr.active = true;
+    check_field_usage(in first, inout err);
     check_region_signatures(inout first, inout err);
     if !err.is_empty() {
         return Option::None;
@@ -2819,7 +2863,8 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
-    if !check_contracts(inout mods, inout detail)
+    if !check_package_ghosts(in a, in encoded.as_slice(), inout mods, inout detail)
+        || !check_contracts(inout mods, inout detail)
         || !prepare_modules(inout mods, prelude, inout detail)
     {
         build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());

@@ -151,6 +151,17 @@ fn chain(in x: Slice[u64], e: u64, inout c: ChunkSeq[u64]) {
     }
 }
 
+// Collects the authority keys from all successful requirement records.
+fn collect_keys(in reqs: ChunkSeq[u64], inout sorted: ChunkSeq[u64]) {
+    sorted.clear();
+    let count = sq(in reqs, ReqOut::Count);
+    let mut at = ReqOut::Records;
+    for _ in 0..count {
+        set_insert(inout sorted, 0, sq(in reqs, at +% Record::Authority));
+        at = next_record(in reqs, at);
+    }
+}
+
 // The offset in `reqs` of each requirement record, in sorted authority
 // order, given the sorted authorities in `sorted`.
 fn record_order(in reqs: ChunkSeq[u64], in sorted: ChunkSeq[u64], inout order: ChunkSeq[u64]) {
@@ -238,12 +249,43 @@ fn stamps(in x: Slice[u64], inout r#out: ChunkSeq[u64]) {
     }
 }
 
+// Checks the ordered requirements for every expansion origin of one
+// operation. The scratch buffers may contain the preceding operation's data.
+fn dispatch_requirements(
+    in x: Slice[u64],
+    in reqs: ChunkSeq[u64],
+    in order: ChunkSeq[u64],
+    op: u64,
+    row: u64,
+    n: u64,
+    inout c: ChunkSeq[u64],
+    inout denials: ChunkSeq[u64],
+    inout r#out: ChunkSeq[u64]
+) {
+    for j in 0..n {
+        let e = wd(in x, (row +% OpRow::First) +% j);
+        chain(in x, e, inout c);
+        for k in 0..order.len() {
+            check_requirement(
+                in x,
+                in reqs,
+                sq(in order, k),
+                op,
+                j,
+                in c,
+                inout denials,
+                inout r#out
+            );
+        }
+    }
+}
+
 // The scratch sequences of `gate`, reused across operations.
 struct Scratch {
     bfs: Bfs,
     sorted: ChunkSeq[u64],
     order: ChunkSeq[u64],
-    chain: ChunkSeq[u64],
+    ancestors: ChunkSeq[u64],
     denials: ChunkSeq[u64]
 }
 
@@ -280,30 +322,19 @@ fn operation(
         r#out.extend(in reqs.as_slice());
         return;
     }
-    s.sorted.clear();
-    let count = sq(in reqs, ReqOut::Count);
-    let mut at = ReqOut::Records;
-    for _ in 0..count {
-        set_insert(inout s.sorted, 0, sq(in reqs, at +% Record::Authority));
-        at = next_record(in reqs, at);
-    }
+    collect_keys(in reqs, inout s.sorted);
     record_order(in reqs, in s.sorted, inout s.order);
-    for j in 0..n {
-        let e = wd(in x, (row +% OpRow::First) +% j);
-        chain(in x, e, inout s.chain);
-        for k in 0..s.order.len() {
-            check_requirement(
-                in x,
-                in reqs,
-                sq(in s.order, k),
-                op,
-                j,
-                in s.chain,
-                inout s.denials,
-                inout r#out
-            );
-        }
-    }
+    dispatch_requirements(
+        in x,
+        in reqs,
+        in s.order,
+        op,
+        row,
+        n,
+        inout s.ancestors,
+        inout s.denials,
+        inout r#out
+    );
     r#out.push(Rec::Audit);
     r#out.push(op);
     r#out.push(s.sorted.len());
@@ -322,7 +353,7 @@ pub fn gate(in g: Slice[u64], in x: Slice[u64]) -> ChunkSeq[u64] {
         bfs: bfs_new(),
         sorted: ChunkSeq::new[u64](),
         order: ChunkSeq::new[u64](),
-        chain: ChunkSeq::new[u64](),
+        ancestors: ChunkSeq::new[u64](),
         denials: ChunkSeq::new[u64]()
     };
     let ops = wd(in x, X::Ops);

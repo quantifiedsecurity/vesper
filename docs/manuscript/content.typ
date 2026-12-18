@@ -136,136 +136,144 @@ Vesper explores how ownership modes, lexical borrowing, effects, and proof extra
 === 1.1 Scholarly Foundations in Systems Language Design
 <ch-1-1>
 
-Six research streams inform the calculus and compiler pipeline:
+Six research streams inform the calculus and compiler pipeline. Each row identifies an idea from the literature and the design decision it motivates.
 
 #figure(
   table(
-    columns: (23%, 24%, 53%),
+    columns: (22%, 25%, 53%),
     align: (left, left, left),
-    table.header([*Research Stream*], [*Representative Work*], [*Mechanism Informing the Vesper Design*]),
-    [*Modal & Substructural Ownership*],
-    [OxCaml Mode Crossing (ICFP 2026); _Data Race Freedom à la Mode_ (POPL 2025); _Ordered Adjoint Logic_ (IJCAR 2026)],
-    [Replaces syntactic lifetime annotations with orthogonal modal axes (`copy`/`affine`/`linear`, `portable`/`pinned`, `uncontended`/`contended`, `unordered`/`lifo`) and automatic structural mode strengthening.],
-    [*Mutable Value Semantics & PCGs*],
-    [Hylo & MVS (IWACO 2026); _Tree Borrows_ (PLDI 2025); _Place Capability Graphs_ & Verified Polonius (2026)],
-    [Enforces zero-GC, zero-ARC alias-XOR-mutability through second-class parameter projections (`in`, `inout`, `out`, `sink`) over trie-structured field trees and disjoint slice intervals.],
-    [*One-Shot Lexical Effects*],
-    [_Affect_ (POPL 2025); _Selection Monad_ (PLDI 2025); Lexical Effect Capabilities (OOPSLA 2025)],
-    [Reconciles algebraic effect handlers with linear ownership by bounding continuations to one-shot resumptions (`affine` or `linear`) and lowering handlers via register evidence-passing.],
-    [*Decidable Liquid Refinements*],
-    [_Flux_ Liquid Types (POPL 2025); RefinedRust 2.0 (OOPSLA 2026); Quantitative Type Theory (`@0`)],
-    [Unifies bounded interval facts and `QF_UFBV` bit-vector refinements with `@0` ghost tokens and prophecy-free strong updates (`~>`) on exclusive `inout` and `out` places.],
-    [*Prophecy-Free Proof Extraction*],
-    [Charon + Aeneas & Hax (#link("https://arxiv.org/abs/2605.30106")[CAV/AIMACS 2026]); #link("https://drops.dagstuhl.de/storage/00lipics/lipics-vol384-types2025/LIPIcs.TYPES.2025.2/LIPIcs.TYPES.2025.2.pdf")[Lean4Lean] (TYPES 2025); #link("https://eprint.iacr.org/2026/899")[VCVio] (2026)],
-    [Models admitted mutable and effectful code in Lean 4 using state tuples and Freer Interaction Trees (`EffM`).],
-    [*Effectful Equality Saturation*],
-    [_Effectful E-Graphs_ / `eggcc` (OOPSLA 2026); `egglog` Datalog Saturation],
-    [Threads state and capability tokens through e-graphs (`packages/vesper-egraph`) to fuse tail-resumptive handlers, elide proven arena bounds, and emit checkable equational rewrite witnesses.],
+    table.header([*Research stream*], [*Source*], [*Application in Vesper*]),
+    [Modal ownership],
+    [#link("https://oxcaml.org/documentation/modes/intro/")[OxCaml modes]],
+    [Separate usage, portability, contention and release order. Structural strengthening must respect field floors and any evidence required for isolation.],
+    [Mutable value semantics],
+    [#link("https://doi.org/10.1145/3735592")[_Tree Borrows_]],
+    [Track access to places. Vesper checks field paths and intervals at calls. Tree Borrows describes a dynamic aliasing model for Rust.],
+    [Lexical effects],
+    [#link("https://doi.org/10.1145/3704841")[_Affect_]],
+    [Restrict reuse of captured continuations. An affine continuation can be discarded, so its capture must also be safe to discard.],
+    [Liquid refinements],
+    [#link("https://doi.org/10.1145/3591283")[_Flux: Liquid Types for Rust_]],
+    [Use ownership facts to justify strong updates. A solver must establish the relevant path and alias premises before an old fact can be replaced.],
+    [Functional extraction],
+    [#link("https://doi.org/10.1145/3547647")[_Aeneas_]],
+    [Represent changed state in the function result. Second-class projections let a caller recover the updated place at the call boundary.],
+    [Equality saturation],
+    [#link("https://doi.org/10.1145/3434304")[_egg_]],
+    [Require evidence that a rewrite preserves observations. Removing an expression can remove an overflow failure even when its numerical result is unused.],
   ),
   kind: table,
 )
 
-Three technical results from this literature shape the core calculus:
+Three distinctions matter when applying these ideas.
 
-- _Tree Borrows_ (Villani, Hostert, Dreyer, and Jung, PLDI 2025) and _Place Capability Graphs_ track fine-grained field-path exclusivity over a place hierarchy without adding region variables to surface types. OxCaml's _Mode Crossing_ (ICFP 2026) strengthens modal bounds automatically from concrete component types without extra trait constraints.
-- Multi-shot algebraic effect handlers break linear ownership because invoking a captured continuation twice duplicates unique resources held on the suspended stack. _Affect: An Affine Type and Effect System_ (van Rooij and Krebbers, POPL 2025; see the #link("https://iris-project.org/pdfs/2025-popl-affect.pdf")[paper] and #link("https://www.youtube.com/watch?v=ftxm1NTmd_U")[presentation]) avoids that conflict by typing delimited continuations in the same substructural lattice as values.
-- Second-class mutable projections terminate at call return and never alias, so mutable systems code extracts directly to functional Lean 4 (`bv_decide`, `omega`, `grind`) without separation-logic frame boilerplate.
+- A field path identifies a location. To write through it, the checker also needs exclusive permission. Shared reads can overlap. For slices with unknown endpoints, the caller must establish disjointness before two exclusive loans can coexist.
+- Resuming a continuation twice could duplicate an owner. Resuming it zero times could lose one. A linear continuation rules out both outcomes in the typed model. Compiling it with register evidence requires a separate argument about captured frames, dispatch and unwind.
+- A quantifier-free verification condition in a supported logic can be decided without solving arbitrary invariant inference. A strong update must invalidate stale facts through aliases. An erased `@0` permission must have no observable influence on execution. Neither obligation follows from a successful arithmetic query.
 
 === 1.2 Structural Limitations of Prior Affine Systems Languages
 <ch-1-2>
 
-Affine destructors and first-class lifetime-indexed references introduce five recurring tradeoffs in systems code:
+Consider a log writer that owns a buffer until the device finishes reading it. Five design choices determine where the writer must supply evidence.
 
-+ In a purely affine type system, `mem::forget` is safe and implicit scope cleanup (`Drop`) is synchronous and infallible. The type system cannot require that a write-ahead log transaction be committed, an `io_uring` DMA buffer be harvested, a QUIC AEAD nonce ticket be retired, or a confidential-VM snapshot be reseeded on every control-flow and error path.
-+ Poll-based coroutine state machines split APIs into incompatible synchronous and `async` worlds. They require `Pin` wrappers to stabilize self-referential borrows across suspension points, and they silently drop partially mutated state when racing branches cancel a future at an arbitrary yield point.
-+ Reifying borrows as first-class pointer types (`&'a T`, `&'a mut T`) spreads lifetime parameters across structs, traits, closures, and parser combinators. A `&mut self` receiver borrow also blocks callers from reading sibling immutable fields.
-+ Giving transitive dependencies, procedural macros, and imperative build scripts ambient access to filesystem, network, clock, and global heap APIs turns routine package upgrades and editor workspace loads into supply-chain execution vectors.
-+ Extracting code with stored or returned `&'a mut T` pointers into a theorem prover requires reconstructing loan graphs and synthesizing backward prophecy functions to resolve deferred mutations when lifetimes expire.
++ *Finalization.* Rust permits #link("https://doc.rust-lang.org/std/mem/fn.forget.html")[forgetting a value]. A destructor has no ordinary error result and can panic. A consuming method can report an error, but even a call made exactly once needs a storage contract to establish completion.
++ *Suspension.* A self-referential future may require #link("https://doc.rust-lang.org/std/pin/")[pinning]. Dropping a pending future can leave earlier writes visible. A safe cancellation point needs either a restored invariant or a new owner responsible for completion.
++ *Borrowing.* Rust supports #link("https://doc.rust-lang.org/nomicon/borrow-splitting.html")[disjoint field borrows]. A method borrowing the entire receiver may hide that split from its caller. A projected parameter exposes the fields the method needs.
++ *Build authority.* An unrestricted build script can exercise the host process's permissions. A package ceiling must constrain transitive tools, generated code and editor invocations as well as the final executable.
++ *Extraction.* A returned mutable reference can delay the point at which an update becomes visible to its original owner. Aeneas uses backward functions to express such updates. Vesper's second-class projections restrict which borrows can escape, making that point explicit for supported calls.
 
 === 1.3 Core Architectural Pillars of Vesper
 <ch-1-3>
 
-The table below contrasts the lifetime/affine baseline with Vesper's design targets across six systems dimensions:
+The following contracts distinguish language requirements from the evidence currently available. Appendix A gives the premises of the mechanized results.
 
 #figure(
   table(
-    columns: (22%, 36%, 42%),
+    columns: (21%, 38%, 41%),
     align: (left, left, left),
-    table.header([*Systems Dimension*], [*Lifetime / Affine Baseline*], [*Normative Vesper Guarantee*]),
-    [*Resource Finalization*],
-    [Affine only; `Drop` is synchronous and infallible; obligations can be leaked or forgotten.],
-    [True `linear` usage axis: *Theorem 2* enforces exact-once consumption across all normal, `Fail`, and `Cancel` paths; cleanup is an ordinary effectful `sink` function.],
-    [*Borrowing & Aliasing*],
-    [First-class `&'a T` and `&'a mut T` propagate lifetime bounds through types, traits, and closures.],
-    [Second-class `in` / `inout` / `out` / `sink` projections over disjoint field trees (`inout x.{a, b.c}`) and verified slice ranges (`out buf[0..k]`) with zero lifetimes.],
-    [*Concurrency & Cancel Safety*],
-    [Colored `async fn`, `Pin` state machines, `Send`/`Sync` trait bounds, and cancel-unsafe `select!`.],
-    [Colorless `eff [...]` capabilities on pooled Zero-`Pin` fiber stacks; `[T-Let]` statically rejects `Fail` or `Cancel` while any `linear` obligation is live.],
-    [*Refinements & Ghost State*],
-    [Runtime bounds checks and `RefCell`/index panics; separate verification DSLs.],
-    [Decidable liquid refinements (`{ v: T | phi }`), `@0` ghost linear permissions (`0` runtime bits), and strong `~>` updates on `inout` and `out` places.],
-    [*Syntax & Metaprogramming*],
-    [`<T>` angle-bracket ambiguity (`::<T>` turbofish) and unsandboxed host `proc_macro` / `build.rs` code.],
-    [Deterministic LL(2) `[T]` square-bracket generics and fuel-metered `wasm32-wasip2` Wasmtime sandboxes governed by `[T-MacroConfinement]`.],
-    [*Supply Chain & Proofs*],
-    [Ambient `fs`/`net`/`GlobalAlloc` authority, manual SemVer, and prophecy-heavy proof extraction.],
-    [`Loom.toml` `capability_ceiling` (`Alloc` is explicit), `mif:blake3` SemVer solver, and 1-to-1 Lean 4 `.olean` proof certificates (`0 sorryAx`).],
+    table.header([*Dimension*], [*Design requirement*], [*Evidence and limits*]),
+    [Resource finalization],
+    [Discharge each owned linear obligation or transfer it in a permitted result.],
+    [Theorem 2 covers typed terminal runs with a copy result and no exposed user effects. The open model accounts for returned owners separately. Neither proves termination or device completion.],
+    [Borrowing and aliasing],
+    [Check `in`, `inout`, `out` and `sink` against initialized, disjoint places where exclusivity is required.],
+    [The frame model covers copy reads, ownership transfer and output initialization. General slice typing, source correspondence and race freedom across backends remain open.],
+    [Concurrency and cancellation],
+    [Under `[T-Let]`, an abortable effect cannot abandon an unprotected owned linear value. A stationary borrow leaves ownership with its caller.],
+    [A typed reaper can take responsibility on an abort edge (§6.3). The proof of a guard transition assumes its premises. Pooled fiber migration, cancellation and physical completion require runtime evidence.],
+    [Refinements and ghosts],
+    [Prove the transition `~>` on exclusive updates and erase proof-only state.],
+    [The models cover selected heap updates and ghost steps. Allocation, general dependent calls and erasure through machine code require additional proofs.],
+    [Syntax and macros],
+    [Use two-token lookahead for the encoded grammar and confine macro execution and emitted effects.],
+    [§2.2 checks grammar conflicts. Parser correspondence and end-to-end confinement require separate checks. Fuel bounds execution work alone.],
+    [Supply chain and proofs],
+    [Restrict authority through `capability_ceiling`, compare interfaces and bind Lean proofs to the code they describe.],
+    [A `mif:blake3` digest identifies bytes. §9.4 describes replay and axiom checks. ABI compatibility, proof transport and executable correspondence need their own evidence.],
   ),
   kind: table,
 )
 
+For example, `lean/RewriteWitness.lean` requires totality to simplify checked multiplication by zero. In `lean/HandlerGrades.lean`, `fuse_arena` proves that a tail-resuming handler for byte allocations can use direct cursor updates when the initial cursor plus the grade fits the arena. The grade covers every possible returned offset. The proof preserves the result or abort, final cursor and charged work. Without the bound, an exhausted arena can skip a continuation that the fused code would run. For a statically known request, `vesper-egraph` checks the selected handler and state token, rounds the absolute cursor up to the requested alignment and charges both padding and payload. Its linear operation computes the proposed address, next cursor and charge, and resumes with failure and the original cursor on exhaustion. It checks the operands again after extraction. The proof of `dispatch_exact` uses the generated handler code for all four input words. It includes zero alignment, which the operation rejects. `ArenaCorrespondence.emitted_fusion` relates the extracted Vesper check to the tail handler for any continuation. For a closed function with a single labelled allocation, `vesper-optimize` can replace the call and initial state with the address and next cursor. It requires explicit `u64` literals, byte alignment and a clause that tests `p +% n <= limit` and tail-resumes with `k(p, p +% n)`. It retains the return clause. `selected_clause` proves the guard and both arguments for any accepted byte bump. For finite sequences of checked bumps, later requests may depend on earlier addresses. The sequence proofs account for alignment padding and charge only the completed prefix on exhaustion. The extracted pattern and installation checks compare the binder identities, operators and operands read from the tree with the guard, returned address and replacement cursor. For the closed `allocate_once` export, Lean compares both extractions with the return instructions linked for Linux on x86-64 and AArch64. For the dynamic export `dispatch_arena`, `linked_sequence` decodes each call from the linked instructions on either architecture, given valid, separate stack and output storage. The next allocation may depend on the address returned by that call. For arbitrary expression stores, `reader_exact` checks which operator and operand nodes the optimizer reads from the supplied roots. `sites_exact` follows the branch and tail call from the clause body and selects the binders and resumption arguments by index. `installed_clause` composes the two checks. `installed_request` follows the operation and call from a recognized handler, including the literal payloads and their checked types. `checked_install` checks the enclosing binder, labelled effect, word markers and operator bytes together with the installed address and state. The emitted scan covers the supplied declaration count. `staged_indices` proves freshness and preservation of the existing rows. `commit_frame` limits the replacement to one handler and `rollback_rejected` restores both arrays on rejection. `stage_checked` recovers the two staged words through the actual expression and literal records, given the cursor marker and call type. The type search returns a matching row for each nonzero code. The decoder checks all four e-graph columns and the child order before using the selected plan. `decoded_linked` relates accepted values to the two linked allocator implementations. The remaining parser projections, construction of the type table and preservation of results and charges through general lowering remain open.
+
+The generated e-graph solver terminates even when every memo key hashes to the same slot. For every request and candidate, `search_generated` proves that the solver selects a five-node plan for the direct bump. `proposal_complete` proves that the optimizer rejects failed candidate checks and otherwise decodes that plan to the checked candidate. For an AST with a valid history of name insertions, `closed_sufficient` proves that the emitted traversal returns a fixed answer at all sufficiently large fuel depths for any encoded type table. These results cover the generated Lean fuel functions. Relating those functions to execution of the shipped optimizer remains open.
+
+Executable correspondence can be checked one export at a time. For the AArch64 examples in Appendix A.1, the checker takes the same Vesper definitions through Lean extraction and native library generation. It checks the exported parameter and result representations and compares each function’s instruction words before and after static linking. The proofs interpret those words on registers and, for `inout`, one exclusively borrowed word. This leaves the decoder, the calling convention and the mapping from source to extracted definitions as assumptions. The transaction below requires a separate argument for its whole call graph.
+
 === 1.4 Canonical Walkthrough: Linear Transactions and Disjoint Projections
 <ch-1-4>
 
-In the module below, `linear struct` enforces exact-once consumption, `sink self` makes cleanup an ordinary effectful method, `inout broker.{index, metrics}` projects disjoint mutable fields, and `[T-Let]` enforces cancel safety with no lifetime annotations or `Pin` wrappers:
+A writer must release its pinned page whether a batch is corrupt, the counter is full, the flush fails, or the write succeeds. The executable in `examples/wal/src/lib.ves` models a single slot and one byte per batch. Its `Storage` record exposes each cleanup action for testing. A failed flush means the write definitely did not commit. A device with an uncertain outcome would need a recovery protocol before retry.
+
+`begin_txn` reserves the configured slot and pins a page. The resulting `linear struct WriteTxn` owns a linear `BufferPoolSlice`. Both `abort` and `commit` take `sink self`. On a failed flush, `commit` calls `abort` before returning the error. On success it records the flush, closes the slot, releases the page and returns the slot number. Neither path can leave through `Fail` with the page still owned.
 
 ```vesper
-// A `linear` struct cannot go out of scope implicitly or be forgotten on any branch.
-linear struct WriteTxn {
-    wal_slot: u64,
-    dirty_pages: BufferPoolSlice,
-}
-
-impl WriteTxn {
-    // Cleanup is an ordinary consuming (`sink self`) method performing `Storage` and `Fail`:
-    pub fn commit(sink self) -> CommitReceipt eff [Storage, Fail[IoError]] {
-        let WriteTxn { wal_slot, dirty_pages } = self; // Linear destructuring discharges `self`
-        Storage::flush_wal(wal_slot, in dirty_pages)?;
-        Storage::release_slice(sink dirty_pages);
-        CommitReceipt { wal_slot }
-    }
-
-    pub fn abort(sink self) -> Unit eff [Storage] {
-        let WriteTxn { wal_slot, dirty_pages } = self;
-        Storage::discard_wal(wal_slot);
-        Storage::release_slice(sink dirty_pages);
-    }
-}
-
-// Mutates ONLY `broker.index` and `broker.metrics`; caller retains shared `in broker.config`!
-pub fn append_batch(
+fn append_batch(
     inout broker.{index, metrics}: Broker,
-    in config: BrokerConfig,
-    sink batch: RecordBatch,
-) -> CommitReceipt eff [Storage, Fail[IoError]] {
-    let tx: WriteTxn = Storage::begin_txn(config.max_batch_bytes);
-
-    // Writing `validate_crc(in batch)?;` here is rejected at compile time (E0402):
-    // `Fail` has resumption guarantee `affine`, and `[T-Let]` forbids `linear <= affine`.
-    match validate_crc(in batch) {
-        Ok(()) => {
-            broker.index.insert_in_place(sink batch);
-            broker.metrics.batches_written += 1;
-            tx.commit() // Consumed on the success branch
-        }
-        Err(err) => {
-            Storage::recycle_batch(sink batch);
-            tx.abort(); // Consumed on the error branch before raising `Fail`
-            Fail::raise(err)
+    in config: u64,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> Result[u64, IoError] {
+    let tx = begin_txn(inout store, config);
+    if !validate_crc(in batch) {
+        recycle_batch(inout store, sink batch);
+        tx.abort(inout store.binding);
+        Err(IoError::BadCrc)
+    } else if broker.metrics == max_count() {
+        recycle_batch(inout store, sink batch);
+        tx.abort(inout store.binding);
+        Err(IoError::Overflow)
+    } else {
+        match tx.commit(inout store.binding, inout store.flushed, in store.fail_flush) {
+            Err(err) => {
+                recycle_batch(inout store, sink batch);
+                Err(err)
+            },
+            Ok(slot) => {
+                broker.index = widen_u64(batch.payload);
+                broker.metrics = broker.metrics +% 1;
+                Ok(slot)
+            },
         }
     }
+}
+
+fn append_or_fail(
+    inout broker: Broker,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> u64 eff [Fail[IoError]] {
+    append_batch(inout broker, in broker.config, inout store, sink batch)?
 }
 ```
+
+The caller lends `broker.config` for reading alongside the exclusive projections of `index` and `metrics`. CRC-8 validation borrows the batch. A bad checksum takes precedence over overflow, and both checks precede any flush. The counter guard excludes the only input at which `+% 1` could wrap. After commit, both writes are total and there is no suspension point between them. This gives failure atomicity for the modeled calls. It gives no crash or concurrent visibility guarantee.
+
+A callback can also forward these loans. In the Stage 2 test `nested_projections_through_an_inferred_callback`, a closure takes `inout b: Broker` and passes `inout b` and `in b.config` to a pure function. That function calls a method that updates only `index` and `metrics.written`. The closure captures no owner. The checker can infer its function type from the annotated parameters and the forwarded call. Replacing the configuration argument with the whole `b.metrics` record would share the very field that the method writes.
+
+`append_or_fail` propagates the error only after `append_batch` has discharged its obligations. Compare `examples/rejected/error_unwind.ves`, where `validate()?` can bypass the final use of `tx`. Stage 2 reports `E0402` for that live owner. Overlapping projections instead produce `E0301`. A locally caught failure can preserve an owner outside the handler, provided the paths agree on its ownership when they rejoin.
+
+The executable checks seven cases, including competing failures and the last safe increment. #link(<ch-8-3>)[Section 9.3] gives the corresponding state contract. Both checks assume synchronous cleanup. Cancellation during physical I/O requires the separate completion evidence discussed in #link(<ch-fission>)[Chapter 6].
 
 == 2. Lexical Structure and Surface Grammar
 <ch-2>
@@ -279,16 +287,18 @@ Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 
 These six invariants govern the deterministic two-token lookahead of #link(<ch-2-2>)[Section 2.2], whose left-factored productions are machine-verified to have zero `FIRST_2`/`FOLLOW_2` conflicts by `crates/vesper-syntax/src/ll2_grammar.rs` and exercised by `crates/vesper-syntax/tests/chapter2_conformance.rs` and `crates/vesper-syntax/tests/chapter2_e2e_suite.rs`:
 
 + Type parameters and type arguments use `[...]` in place of `<...>`, and lexical rules partition `UpperIdent` (nominal types, traits, effects, enum variants, named models) from `LowerIdent` (values, functions, fields, lexical capability labels, effect-row variables, clock binders). Case alone does not separate lower-case effect-row or clock arguments from index expressions, so explicit markers handle that boundary.
-+ Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @(n + 1), @cap]`), separating refinement index expressions from `UpperIdent` type arguments and `LowerIdent` effect-row variables in *LL(1)*.
++ Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @len, @cap]`), separating refinement index expressions from `UpperIdent` type arguments and explicit `eff` row arguments in *LL(1)*.
 + Subset refinement types open with `'{' LowerIdent ':'` in type position (`{ v: u64 | v != 0 }`), avoiding collisions with nominal, tuple, or function types. Range and pattern refinements use `'is'` (`u64 is 1..=4096`).
 + Parameter projections specify `in` (default), `inout`, `out`, or `sink` over nested field trees (`inout broker.{index, metrics}`) or slice intervals (`out pkt[0..mid]`). Strong postcondition type transitions use `'~>'` (`inout v: Vec[T, @n] ~> Vec[T, @(n + 1)]`), distinct from function return `'->'`.
 + Effect declarations state whether handlers may abort (`effect Fail[E]`, binding `affine` continuations) or must resume (`linear effect Storage`, binding `linear` continuations). Clauses written `eff [...]` attach optional lexical labels and `@` pomonoid resource grades (`eff [scratch: Region @ <= 64 * count, Stack @ <= 512 | r]`).
 + User-defined syntactic sugar (`sugar`, #link(<ch-6-sugar>)[Section 7.5]) extends surface notation without changing parser tables on `import`. Stage 1 parses three *Phrase Skeleton* slots whose two-token lookahead sets (`FIRST_2`) stay disjoint from core expressions: clause, block-tail, and item forms (`LowerIdent` followed by `let`, a pass-mode keyword, a literal, another identifier, or a spaced `'{'`, avoiding `PostfixOp`'s `'(' | '[' | '.' | '?'`); lexically tiered operators (`'|>' | '|?>'` at pipeline precedence, and `.`-prefixed symbolic operators such as `.+`, `.*`, and `.==` whose precedence comes from the glyph after `.`); and tagged delimited literals (`TagIdent`, a `LowerIdent` touching `'"'` or `'{'` with no space, distinct from `UpperIdent '{'` struct literals). The disambiguation rules for these slots follow the grammar.
 
-=== 2.2 Normative LL(2) Surface Grammar
+=== 2.2 Surface Grammar and LL(2) Checks
 <ch-2-2>
 
 The expression `r.seq[T]()` uses the ordinary generic method call syntax. The receiver must resolve to a live region capability for the built-in constructor to apply. The result type `RegionSeq[r, T]` names that capability first. For a function declaring `[r: Region]`, the call `enqueue[scratch: Region](inout work, node)` supplies the actual capability explicitly. #link(<ch-12>)[Chapter 13] defines the lifetime and storage rules.
+
+`crates/vesper-syntax/src/ll2_grammar.rs` checks the encoded productions for undefined, unreachable and unproductive nonterminals and overlapping two-token prediction sets. It computes each set to a fixed point. `checked_predictions` then walks the productions from right to left. It checks the end marker, the prefix and suffix constraints at every occurrence and the choice of production for every predicted prefix. For any lookahead depth, `LL.verified_trace` proves that two complete leftmost derivations of the same token sequence choose identical alternatives when both sweeps have stabilized and the prediction sets are disjoint. `Predictions::parse_trace` records the local alternative number at each expansion. It charges one step per expansion or matched terminal, including a step for every empty production. An exhausted budget leaves the input undecided. For tables representing the stabilized prediction sets, `LL.verified_parser` proves that the Lean stack parser returns a trace exactly when it is a complete derivation within budget. The companion certificate checker verifies finite FIRST and FOLLOW facts directly. It checks every prediction against its production number and every recorded decision against its prediction. For every table it accepts, `certified_execution` proves that a reverse stack with the bounded EOF buffer returns a trace exactly when the input has that complete derivation within budget. `aspect manuscript grammar-evidence` exports the Rust tables for this check and compares selected Rust executions with the Lean stack. `Wire.accepted` connects the actual certificate text to the checked productions in source order, the recorded predictions and every tested trace or error. It proves a property of the received text. Establishing that Rust exports its entire internal state faithfully remains a separate obligation. The printed grammar below uses shorthand. The check does not establish equivalence to that shorthand or to either production parser. For bracket suffixes, the first token of an operand can determine whether the parser reads a type or an index. For example, `f[T](x)` instantiates a generic, while `f[(T)](x)` calls the value indexed by the parenthesized expression. The tests compare predictions with parsed calls, including `eff` and `dyn` used as variables. Endian wire spellings such as `u16be` begin type arguments. A bare `f32` or `f64` also begins a type argument, while a `from_bits` constructor qualified by that float kind begins an index expression. The extracted dispatcher checks the significant token kinds and contextual words. Resolving a qualified `dyn` path can inspect a third token. The two-token result for the encoded grammar alone does not justify this contextual classification.
 
 The EBNF below summarizes the normative surface grammar whose left-factored core BNF encoding is checked from start symbol `ScriptFile` (covering optional UTF-8 BOM, shebang, inner doc comments, and `Module`, with zero `FIRST_2`/`FOLLOW_2` conflicts across core productions; the production parser in `packages/vesper-front` additionally uses bounded bracket lookahead `bracket_type_ahead` to distinguish nested tensor shape lists `Tensor[DType, [D1, D2]]` from array types `[T; N]` and associated-type projections `[T as Trait]::Assoc`). Key disambiguations include: `PackageRoot` (`@pkg/sub`) as a single root token disjoint from `@index`; `NonEffType` in return positions so trailing `eff [...]` attaches to the enclosing function; `HeaderExpr` excluding bare struct literals before `{`; `LetInitExpr` excluding bare `if` before `let ... else`; comma-separated `MatchArm`/`OpClause` lists; `RefinePat` in `is` refinements; and requiring a `Block` body when a closure specifies `-> T` or `eff [...]`.
 
@@ -440,7 +450,8 @@ ArrayType      ::= '[' Type ';' IntLit ']' ;            (* fixed-size array [T; 
 ShapeType      ::= '[' ShapeDim ( ',' ShapeDim )* ']' ; (* tensor shape list [D1, D2] *)
 ShapeDim       ::= IntLit | UpperIdent ( '*' UpperIdent )* ;
 TypeArgs       ::= '[' TypeArg ( ',' TypeArg )* ','? ']' ;
-TypeArg        ::= Type | IntLit | EffRow | 'eff' ( LowerIdent | '[' EffRow? ']' )
+TypeArg        ::= Type | IntLit | 'eff' ( LowerIdent | '[' EffRow? ']' )
+                 | LowerIdent ':' UpperIdent TypeArgs? ( '|' LowerIdent )?
                  | '@' ( IntLit | LowerIdent | UpperIdent | '(' Expr ')' ) ;
 TypeList       ::= Type ( ',' Type )* ','? ;
 PrimType       ::= 'u8' | 'u16' | 'u32' | 'u64' | 'usize' | 'u128'
@@ -517,11 +528,11 @@ DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
 PostfixExpr    ::= ( PrimaryExpr | ReceiverCall ) PostfixOp* ;
-ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent ( '[' TypeArgs ']' )?
+ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent TypeArgs?
                    '(' ArgList? ')' ;
 PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *)
                  | '!' '(' ArgList? ')'                (* declarative macro invocation *)
-                 | '[' TypeArgs ']' '(' ArgList? ')'   (* LL(2) generic instantiation *)
+                 | TypeArgs '(' ArgList? ')'           (* generic instantiation *)
                  | '[' '?' Expr ']'                    (* total sequence index *)
                  | '[' IndexSel ']'                    (* LL(2) slice or tile projection *)
                  | '.' LowerIdent                      (* field access or method receiver *)
@@ -816,6 +827,10 @@ Every type $tau$ has a modal kind bound $Delta tack.r tau : upright("mod ") bold
 
 In `[K-Adt]`, an unannotated field contributes its intrinsic kind, $bold(m)_i = bold(k)_i$. An annotation `f_i: tau_i @@ m_i` raises the field's mode floor only when its intrinsic kind under $Delta$ satisfies $bold(k)_i subset.eq.sq bold(m)_i$; otherwise the checker reports `E0105`. Thus `@@ copy` accepts only provably `copy` components, and `@@ affine` accepts only components at most `affine`. The checker rejects `Ticket @@ copy` when `Ticket` is linear, preventing a copyable wrapper from weakening that obligation. Enum kinding joins contributions from every variant. Aggregate fields must have effective order `unordered`; a nominally `lifo` guard may still contain unordered scalar representation fields.
 
+The modal checker propagates restrictions through alias definitions and nominal fields until no entry changes. For example, if `G` has order `lifo`, declaring `type A = G` cannot make an `A` field unordered. A formal parameter named `G` in a generic alias instead takes its restrictions from the argument. In `lean/MetatheoryUnified.lean`, `aggregate_le_iff` characterizes the join over all variants and `inherited_restrictions` propagates each axis along a finite dependency path. The latter assumes the computed graph is stable and that the path represents a real dependency.
+
+A projected move consumes only the selected path. For example, if two fields carry linear obligations, moving one leaves the other live. `FieldMoves.projected_floor_cannot_exit` covers nested moves and branch joins for one binding between whole-value operations. It assumes resolved fields and valid usage floors. The indexed model uses natural numbers for table indices.
+
 Mode crossing specializes polymorphic containers without duplicating traits. For `copy enum Option[T] { None, Some(T) }`, $bold(m)_(upright("decl")) = bot$, so `[K-Adt]` evaluates to $bot union.sq bold(k)_T = bold(k)_T$:
 - `Option[u64]` has kind `mod copy` (freely copied and implicitly dropped);
 - `Option[BufferPoolSlice]` has kind `mod affine` (implicitly droppable, non-copyable);
@@ -835,7 +850,7 @@ Hardware interrupt masks (`linear + lifo + pinned struct IrqGuard`, #link(<ch-24
 === 3.4 Quantitative `@0` Ghost Linearity and Erasure Non-Interference
 <ch-3-4>
 
-*Relevance requirements:* Runtime control flow and runtime values cannot observe ghost data. Erased computations must terminate without runtime effects; ghost linear obligations remain checked before erasure. `lean/GhostErasure.lean` proves these properties for an annotated extension of the Appendix A operational fragment, including closed ghost resource computations; it does not establish a production compiler erasure pass or the full surface calculus. The current compiler AST has no ghost-binding representation.
+*Relevance requirements.* Runtime control flow and runtime values cannot observe ghost data. Erased computations must terminate without runtime effects. The checker must discharge ghost linear obligations before erasure. `lean/GhostErasure.lean` proves these properties for an annotated extension of the Appendix A operational fragment, including closed ghost resource computations; it does not establish a production compiler erasure pass or the full surface calculus. The current compiler AST has no ghost-binding representation: it represents `@0`/`ghost` constructs via synthetic `$ghost*` AST markers (`packages/vesper-ast`) checked and erased by dual proof/runtime AST projection (`packages/vesper-check-diagnostics/src/ghost.ves`), rather than dedicated typed ghost-binding HIR nodes; Stage 2 checks the resolved package with its proof terms before projecting runtime code (rejecting, for example, a branch on a ghost value). A proof that all compiled traces agree with erasure remains open.
 
 Refinement type indices (`Slice[u8, @len]`) and zero-sized Iris-style capability witnesses (`ghost linear struct DmaSlotPerm[@slot: u32]`) share quantitative presence $rho = 0$. A ghost context may observe runtime values through read-only logical views without consuming their owned permissions; existing `@0 linear` obligations keep their usage restrictions, and `@1` runtime control flow (`if`, `match`, pointer arithmetic, I/O) can *never* inspect a `@0` binding.
 
@@ -944,7 +959,7 @@ The call contract records each parameter's pre-type and normal-return post-type,
 
 The abortive rule depends only on $upright("res")(epsilon)$, never on an effect's name: `Fail` and `Cancel` behave alike, and an open row variable is treated as abortable. Roll-back (copy-in/copy-out) is rejected: it cannot snapshot `affine`, `linear` or `pinned` places and it copies on every call. A caller that wants roll-back for a `copy` place writes it out (`let mut s = x; f(inout s)?; x = s`). A sibling argument that aborts before $f$ is entered (`f(inout x, g()?)`) has written nothing, and `E0410` still protects a `linear` `sink` sibling.
 
-_Current implementation:_ the production checker has no `~>` typestate transitions, `out` parameters, or parameter refinements yet, so every `inout` is stationary and `E0402` keeps only the moved-out-hole condition for `inout` places. Handler clauses capture snapshots taken when the handler is entered, so their facts stay valid; after an abortable handler, the code that follows joins the normal and the abort edges, so the checker drops path facts (integer values, non-zero facts) about every place the handled body wrote. The evaluator, the Cranelift backend and the Lean extraction (#link(<ch-8-2>)[§9.2]) all keep writes.
+The source checker supports scalar refinements and selected `inout` transitions, including updates of disjoint fields and fixed array elements. A proved normal postcondition does not establish stationarity on an abort edge. Checking every transition and `out` initialization through arbitrary handlers remains open. The `E0402` check for moved-out holes still applies. Handler clauses capture snapshots taken when the handler is entered, so their facts stay valid; after an abortable handler, the code that follows joins the normal and the abort edges, so the checker drops path facts (integer values, non-zero facts) about every place the handled body wrote. The evaluator, the Cranelift backend and the Lean extraction (#link(<ch-8-2>)[§9.2]) all keep writes.
 
 #_infer(
   "[T-CallProj]",
@@ -995,6 +1010,10 @@ The intended Bitwuzla verification boundary is quantifier-free bit-vectors with 
 
 Invariant inference must be separate from individual validity queries: a finite, explicitly bounded qualifier set may generate candidate predicates, but unrestricted Horn inference is not a decidable admission rule. Query encoding and inference need deterministic work limits. Timeout, unknown, unsupported logic, or exhausted limits must reject verification rather than prove an obligation. No uniform sub-2-millisecond bound follows from decidability. The standalone interval helper evaluates only its bounded arithmetic syntax; it does not implement this solver pipeline.
 
+The source checker uses Sundance for scalar word queries. It assigns a fresh result to each direct call. For a function whose body contains only scalar input parameters, literals and supported binary operations, it also records a consistency condition. If two calls to that function both execute and all corresponding inputs agree, their results must agree. This rule leaves different functions independent. It excludes calls through mutable parameters and bodies without a checked expression. `lean/GroundCalls.lean` proves that the pairwise conditions on a finite list of calls are equivalent to the existence of a function matching every reached call. The proof starts with the interpreted argument tuples. Translating source expressions into those tuples remains a separate obligation.
+
+For checked addition, subtraction and multiplication, the source checker asks whether the operation can overflow before it assumes success on the continuing path. A postcondition that holds only after a successful operation cannot discharge the failure effect. When every visit to an expression proves it safe, the ordinary effect check can use its wrapping counterpart on a scratch copy. `lean/WordOverflow.lean` proves that the overflow tests imply exact arithmetic for arbitrary bit-vector widths. Connecting the solver wires to those words remains a separate obligation.
+
 Quantified protocol theorems belong in checked Lean proofs. The integer heap model in `lean/StrongUpdate.lean` establishes its stated snapshot properties, not equivalence to machine bit-vectors or an implemented SMT pipeline. Three rules specify the intended refinement boundary:
 
 #_infer(
@@ -1022,7 +1041,9 @@ Here $phi.alt$ includes path facts and dependent sibling refinements from the en
 
 Refined scalars such as `type NonZeroU64 = { v: u64 | v != 0 }` (`u64 is 1..=u64::MAX`) pack `Option[NonZeroU64]` into 8 bytes and synthesize constant-time `ForeignVal[T]` ingress checks at *Vesper Bridge* boundaries (#link(<ch-15>)[Chapter 16]).
 
-For `[T-StrongUpdate]` post-state facts, introduce a fresh logical snapshot $x_(upright("old"))$, set $Phi' = Phi[x_(upright("old")) \/ x]$, and rename references to the old root throughout dependent sibling refinements in $Gamma$. Replace the root binding with its post-type, interpreting the callee's pre-state binder through the same snapshot. The snapshot is a logical value, not a duplicable resource or runtime pointer; a concrete implementation must account for every alias and modified sub-place. `lean/StrongUpdate.lean` proves assignment, sequencing, and branch soundness for scalar stores and integer heap fields, including multiple names for the same object. Its postcondition matches the reachable post-states by substituting old values through both path facts and dependent sibling predicates. `lean/RefinementPlaces.lean` connects that contract to the lawful lenses and `patch` operation in `EffectPlaces.lean`, including composed field projections. These proofs do not cover allocation, pointer-valued fields, linear payload ownership, or the production extraction pass.
+For `[T-StrongUpdate]` post-state facts, introduce a fresh logical snapshot $x_(upright("old"))$, set $Phi' = Phi[x_(upright("old")) \/ x]$, and rename references to the old root throughout dependent sibling refinements in $Gamma$. Replace the root binding with its post-type, interpreting the callee's pre-state binder through the same snapshot. The snapshot is a logical value, not a duplicable resource or runtime pointer; a concrete implementation must account for every alias and modified sub-place. `lean/StrongUpdate.lean` proves assignment, sequencing, and branch soundness for scalar stores and integer heap fields, including multiple names for the same object. Its postcondition matches the reachable post-states by substituting old values through both path facts and dependent sibling predicates. `lean/RefinementPlaces.lean` connects that contract to the lawful lenses and `patch` operation in `EffectPlaces.lean`, including composed field projections.
+
+The graph model in `StrongUpdate.Graph` represents a pointer field as an optional address. A field may constrain the payload at its target. For example, replacing a target with a smaller value could invalidate a lower bound required by an unchanged sibling. `update_iff` proves that a replacement in a valid heap preserves validity exactly when its outgoing fields and the unchanged incoming references satisfy their predicates. Fresh allocation permits a self-reference because the new node is present when those checks run. Redirecting a pointer requires a live, compatible target. The proof does not supply an ownership permission, derive these predicates from source types or verify the extractor.
 
 At a sharing boundary, `[M-ContendStrip]` retains only consequences justified under every allowed mutable-state replacement. That is a semantic proof obligation; the production checker does not yet implement the full heap-refinement calculus.
 
@@ -1123,7 +1144,7 @@ The ungraded handler rule requires state-frame safety and lexical discharge in a
 === 5.2 Worked Derivation: Rejecting an Unconsumed Obligation Across `?`
 <ch-5-2>
 
-The compiler statically rejects an unguarded `?` propagation while a `linear` handle is live:
+Here the illustrative validator returns `Result[Unit, IoError]`. Propagating its error would abandon the owned transaction.
 
 ```vesper
 let tx: WriteTxn = Storage::begin_txn(max_bytes); // q(Storage) = linear
@@ -1134,7 +1155,7 @@ tx.commit()
 + Binding `tx` introduces $t x :_((1, upright("linear")))^(upright("own")) upright("WriteTxn")$ into the environment.
 + Desugaring `validate_crc(in batch)?; tx.commit()` produces `let _ = e_crc in tx.commit()`, where $e_(upright("crc"))$ has effect row $epsilon_1 = { l_(upright("fail")) : upright("Fail")[upright("IoError")]^(upright("affine")) }$.
 + Context splitting (`⊛`) places `tx` into $Gamma_2$ because `tx.commit()` consumes it in the continuation expression.
-+ `[T-Let]` checks $u(bold(m)_(t x)) subset.eq.sq upright("res")(epsilon_1)$, which reduces to $upright("linear") subset.eq.sq upright("affine")$: *false*. Compilation fails with diagnostic `E0402` pointing to both the minting span of `tx` and the abortable `?` site. The same scope rule applies to every frame: a helper `fn append(inout tx: WriteTxn, ...) eff [Fail[IoError]]` may borrow and mutate `tx` across `?`, since unwinding `append` leaves the one `WriteTxn` whole in the caller's slot (keep-writes, #link(<ch-4-3>)[§4.3]); the owning caller must then `handle` the failure and consume `tx` on both arms. Inside `WriteTxn::commit`, destructuring `WriteTxn` first transfers linearity to `dirty_pages` and handles `Fail` only after or alongside explicit cleanup.
++ `[T-Let]` checks $u(bold(m)_(t x)) subset.eq.sq upright("res")(epsilon_1)$, which reduces to $upright("linear") subset.eq.sq upright("affine")$: *false*. Compilation fails with diagnostic `E0402` identifying the live owner `tx`. The same scope rule applies to every frame: a helper `fn append(inout tx: WriteTxn, ...) eff [Fail[IoError]]` may borrow and mutate `tx` across `?`, since unwinding `append` leaves the one `WriteTxn` whole in the caller's slot (keep-writes, #link(<ch-4-3>)[§4.3]); the owning caller must then `handle` the failure and consume `tx` on both arms. Inside `WriteTxn::commit`, destructuring `WriteTxn` first transfers linearity to `dirty_pages` and handles `Fail` only after or alongside explicit cleanup.
 
 === 5.3 Ordered Pomonoid Resource Grades (`eff [E @ g]`)
 <ch-5-3>
@@ -1689,7 +1710,67 @@ Every CST identifier carries `(Symbol, Span, ScopeSet, Option[PreResolvedDefId])
   $upright("caps")(d) subset.eq upright("macro_emits_effects")(M) inter upright("capability_ceiling")(P_(upright("caller")))$,
 )
 
-Auditing every `DefId` newly introduced by expansion—whether pre-resolved inside `M` or referring to standard-library or third-party functions (`@vesper-std/fs`, `@vesper-std/process`)—prevents confused-deputy capability smuggling. Macro packages default to `macro_emits_effects = []` in `Loom.toml`: even inside a server binary holding `Net` and `Storage`, a pure `@derive` macro cannot inject network, filesystem, or FFI calls.
+Auditing every `DefId` newly introduced by expansion—whether pre-resolved inside `M` or referring to standard-library or third-party functions (`@vesper-std/fs`, `@vesper-std/process`)—prevents confused-deputy capability smuggling. The design defaults `macro_emits_effects` to an empty set. In the Stage 2 declarative expression checker, the policy file names the two inputs `macro_emits` and `caller_ceiling`. Suppose a macro expands to `middle()`, which calls `hidden()`, which performs `Log`. The checker follows both calls. If either input omits `Log`, it rejects the expansion with `FORGE-A001`.
+
+In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement` checks the corresponding policy model for finite paths. Each step must justify its emissions against both sets and pass only a subset of its caller's rights to the next step. The theorem assumes complete effect inventories and decoded policy names. A host that runs components must also restrict imports and preopened directories. The declarative check runs without a WASI guest.
+
+For typed quotations, the runner checks the source package against the outermost caller before component execution. Every input must come from the same imported source. A failed parse, body resolution or authority check retires the expansion, so it cannot be the parent of a later call. The parent check requires a finished expansion in the same session.
+
+Forge stores each grant as a tag and an index. An exact grant names one authority, including its arguments. An argument-independent grant names an effect. Given a correctly encoded grant table, the extracted scan succeeds precisely when it finds one of these matches. The host must still supply the correct effect index and the complete grants of each caller and macro.
+
+The expansion table records a parent, a macro policy and a caller ceiling for each expansion. The extracted traversal starts at the innermost expansion and follows parents until the chain ends or it reaches the table's expansion count. For a complete chain within that bound, testing all its selected macro grants and the original caller's ceiling accepts exactly their intersection.
+
+Before checking the operations, Forge checks the declarations in every expansion row. The extracted `stamps` loop emits a stamp when both the policy and ceiling are present. It reports each missing declaration separately, even for a quotation with no authority requirements.
+
+Each requirement carries a witness path. Forge builds a fresh list of authority keys from the records and searches for the first matching record for each key. The extracted insertion and collection loops preserve exactly the authorities in the records, including when a key moves to make room for another one.
+
+An operation may have more than one expansion origin. For instance, one expansion can supply a callee and another can add the call. Forge checks every selected requirement at each origin. Each denial lengthens the report, so later checks cannot erase a denial. Given correctly encoded origins, requirements and grant tables, and complete parent chains, the extracted collection, ordering and dispatch leave the report unchanged exactly when every origin permits every requirement.
+
+For each requirement presented to `check_requirement`, the extracted code leaves the output buffer unchanged exactly when the caller ceiling and every macro policy on the chain permit that authority. A denial adds a report even if the previous requirement left scratch data behind. The proof assumes a complete encoded path within the expansion count and present grant tables. The host must supply those tables and present all requirements.
+
+A rejection identifies the operation, the origin within that operation and the authority. The witness follows as a step count and a sequence of package and item pairs. The denial count then precedes the policy and ceiling references, in order from the innermost macro to the caller. The proof checks the emitted words against the Rust host's declared tags and field offsets.
+
+The host numbers the distinct authorities in node and rule requirements, then numbers their distinct effects. An exact grant identifies one authority, including its typed arguments. A grant for any arguments identifies an effect. A grant for an absent key uses the absence marker. This cannot equal the index of a known key when the table stays below the marker.
+
+The gate indexes the graph by recording each node and handler rule in input order. Each entry pairs the package and item with the position of its direct requirement count. The indexer skips calls, handlers and unresolved edges according to their different widths. For packed graphs shorter than the word address space, the proof establishes all six columns of the index.
+
+The same lookup searches node, rule and visited tables. A definition matches only if the package and item match in the same row. The search returns the first such index or the absence marker. The proof requires paired columns with every index below the marker.
+
+The first visit assigns a queue position and a parent together. A later visit changes neither. Starting from cleared scratch space, the extracted insertion routine visits each reachable definition once when supplied all its successors in queue order. The proof requires a finite set containing the root and all targets, with room below the absence marker for every index.
+
+To recover a witness, Forge follows parent indices back to the root. It reverses the package and item columns separately. The path proof shows that these columns describe the same walk in root-first order. Each successive pair of definitions follows a graph edge.
+
+When a handler rule is missing, the collector returns failure without changing its records. An empty rule succeeds. For a present rule, it adds the authorities of the first matching row in order. Repeated authorities keep their original witnesses. A new authority records the current path, its offset and its length.
+
+On success Forge writes the authority count and then the records in collection order. Each record contains the authority, its path length and the package and item for each step. The gate reads these records to check permissions and include the witness in any rejection. A graph fault instead carries the information for its particular case, including the note index on an unresolved edge.
+
+Forge numbers unresolved notes in node and edge order, including notes in unreachable definitions. An unresolved edge's index selects its own text even when a different path faults first. For the graph routines a failure carries an indirect-call marker, the identity of a missing node or rule, or a note from the selected definition. In each case the fault decoder consumes the whole report. The gate appends those same words after the operation index and report length.
+
+Each queue iteration looks up the next definition and reads its direct requirements before its edges. A call queues its target. A handler edge applies the construction rule before queuing its handler. Thus a fault on the current definition can stop traversal before Forge visits an earlier edge's target.
+
+On a packed graph, a use succeeds exactly when every reachable definition is present, all its edges are resolved and each handler edge has a rule. A handler operation also requires its initial rule. An indirect call fails. Success reports each required authority once, collecting the initial rule, the direct requirements of reachable definitions and the rules of their handler edges. A cycle contributes no extra copies. An unreachable fault cannot invalidate a use.
+
+The traversal proof covers arbitrary finite graphs whose node, rule and visit indices stay below the absence marker. It assumes that the packed graph, record additions and worst-case output fit the word address space. It allows a full simple path for each authority. One iteration per possible definition and one final queue check suffice. The proof establishes agreement with the fuelled graph routines for all sufficiently large fuel values.
+
+The gate writes declaration records before walking the operation directory. An operation with no expansion origins gets a source marker. A failed graph lookup adds a fault record and processing continues with the next operation. A successful lookup leads to the authority checks and an audit listing the collected keys.
+
+The host places a directory of offsets before each sequence of variable-length rows. For operations the offset points to the kind and definition words, then a count and a list of expansion indices. Selecting expansion tokens from the origins preserves their order. An operation contributed entirely by source tokens has an empty list. The proof derives the directory reads and permission lookups from the packed host rows.
+
+For a finite chain of expansions ending at source, following the parent relation cannot revisit an expansion. At a successful graph lookup with declared policies and caller ceilings, the check writes only the audit exactly when every collected authority is covered for every expansion origin. Each origin needs its caller's grant and the grants of its own macro and every enclosing macro. The proof assumes that the host supplies the actual expansion records and applicable declarations, and that the tables and graph fit their index and capacity bounds. Whether the graph captures every effect of the program remains open.
+
+An expansion may name a parent only if it already exists in the same session and has finished. The host allocates each new expansion a strictly increasing identifier. A failed construction can leave an unused identifier. For each generated token, the resolver inserts the expansion and follows its parents up to source or an entry already collected. For these creation and resolution steps, every generated operation whose origins come from those tokens has a finite chain in the fragment. The proof checks the emitted mint and parent decisions. It assumes the host records, origin selection and map operations reflect the source.
+
+The resolver writes an operation's kind, definition fields and token position, then copies the selected suffix of its origin pool after a count. It removes that suffix from the pool. The host looks up the indices in the sorted, deduplicated table of token origins and collects the resulting origins in order without repetitions. The gate ignores source origins when selecting expansions. The proof relates these steps for each emitted operation, assuming valid pool bounds, representable lengths, successful lookups and the collection contracts. It does not establish that the resolver chose all operations and indices required by the program.
+
+On a successful resolution the host skips the header, then reads binder, reference and operation records in sequence. A binder carries a count of following scopes. A reference has fixed width. Starting from the emitted header, any sequence of these writers preserves the operation order and positions through host decoding, provided the records satisfy their local bounds and intervening steps preserve the output buffer. Updates confined to the header cannot change the records. This checks cursor movement across binders and references. It leaves the correctness of name resolution itself open.
+
+For uses and handler constructions the graph proof also relates each successful record to the original authority. The decoder reads exactly the output length. Its insertions have distinct keys and preserve the recorded path with package and item converted to the host's 32-bit fields. This correspondence assumes distinct keys, correct library searches, the graph's packed edge and definition numbers, and counts and positions representable on the host. Source checks cover the Rust calls and cursor reads. Rust collection implementations and the native calling convention remain outside the proof.
+
+The gate report has no separators. A declaration or source record occupies two words. A graph fault or audit carries a count before its payload. A rejection uses both a step count and a denial count. Given finite source-rooted expansion paths and the table and graph bounds, reading these records in sequence reaches the end of the emitted report and writing the decoded records back reproduces every word. This holds even when a policy or ceiling is missing. Its absence produces a declaration record. Only a present declaration can contribute a grant reference to an operation's denial list.
+
+The host resolves each rejection against the original operation, its expansion origins and the authority and grant tables. For every expansion in the fragment, a missing macro policy or caller ceiling forces rejection with the corresponding violation, even if the expansion generated no operation. A graph fault supplies one violation for each expansion origin. The host returns the distinct violations in key order if any occur. Otherwise it returns one stamp per expansion in key order and keeps the original order of the audits and source operations. On success it returns the original fragment with the supplied session and graph version and the audit schema version from the host declaration. Each stamp names its own expansion, macro and caller with both matching registry versions. The proof assumes the registry versions, one token position per operation, valid note numbering and the host key orders. It establishes these results for the decoded records. Checking that compiled Rust implements the source operations remains separate.
+
+The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
 ```vesper
 // Defined in `@vesper/serde-derive` (`wasm32-wasip2`, `macro_emits_effects = []`)
@@ -2593,78 +2674,39 @@ inductive EffM : EffRowSig -> Type -> Type 1 where
 === 9.3 End-to-End Verification Showcase: `WriteTxn` and `append_batch`
 <ch-8-3>
 
-The listing below sketches the proposed extraction of the WAL transaction from #link(<ch-1-4>)[Section 1.4]. The checked theorem underneath uses the separate reference storage model in `lean/WalSafety.lean`.
+The single-slot model in `lean/WalSafety.lean` follows #link(<ch-1-4>)[§1.4]. It represents the broker and storage observations together in `SingleSlot.State`. The input `fail` selects a definite flush failure. The theorem below covers every payload byte, CRC tag, initial counter and failure flag. It relates each result to the final state and specifies the successful increment in natural numbers, ruling out wraparound.
 
 ```lean
--- Auto-generated by vesper-verify-lean from src/wal_txn.ves
--- Interface MIF: mif:blake3:9f84c2e1...
-import VesperStd.Prelude
-
-namespace KrabkaWal
-
-structure WriteTxn where
-  walSlot    : UInt64
-  dirtyPages : BufferPoolSlice
-
-structure CommitReceipt where
-  walSlot : UInt64
-
-structure BrokerIndexMetricsProj where
-  index          : SegmentedIndex
-  batchesWritten : UInt64
-
--- Synthesized lawful disjoint lens for `inout broker.{index, metrics}`
-@[simp] def Broker.getIndexMetrics (b : Broker) : BrokerIndexMetricsProj :=
-  { index := b.index, batchesWritten := b.metrics.batchesWritten }
-
-@[simp] def Broker.setIndexMetrics (b : Broker) (p : BrokerIndexMetricsProj) : Broker :=
-  { b with index := p.index, metrics := { b.metrics with batchesWritten := p.batchesWritten } }
-
-@[simp] theorem Broker.config_preserved_by_setIndexMetrics (b : Broker) (p : BrokerIndexMetricsProj) :
-    (b.setIndexMetrics p).config = b.config := rfl
-
-inductive StorageOp where
-  | beginTxn     (maxBytes : UInt64)
-  | flushWal     (slot : UInt64) (pages : BufferPoolSlice)
-  | discardWal   (slot : UInt64)
-  | releaseSlice (pages : BufferPoolSlice)
-  | recycleBatch (batch : RecordBatch)
-
-def WriteTxn.commit (self : WriteTxn) : EffM [StorageEff, FailEff IoError] CommitReceipt := do
-  let { walSlot, dirtyPages } := self
-  Storage.flushWal walSlot dirtyPages
-  Storage.releaseSlice dirtyPages
-  pure { walSlot }
-
-def WriteTxn.abort (self : WriteTxn) : EffM [StorageEff] Unit := do
-  let { walSlot, dirtyPages } := self
-  Storage.discardWal walSlot
-  Storage.releaseSlice dirtyPages
-
-def appendBatch
-    (brokerProj : BrokerIndexMetricsProj)
-    (config     : BrokerConfig)
-    (batch      : RecordBatch)
-    : EffM [StorageEff, FailEff IoError] (CommitReceipt × BrokerIndexMetricsProj) := do
-  let tx <- liftLinear (Storage.beginTxn config.maxBatchBytes)
-  match validateCrc batch with
-  | .ok () =>
-    match checkedAddU64 brokerProj.batchesWritten 1 with
-    | .ok written' =>
-      let index' := SegmentedIndex.insertInPlace brokerProj.index batch
-      let receipt <- WriteTxn.commit tx
-      pure (receipt, { index := index', batchesWritten := written' })
-    | .error overflowErr =>
-      liftLinear (Storage.recycleBatch batch)
-      liftLinear (WriteTxn.abort tx)
-      Fail.raise overflowErr
-  | .error err =>
-    liftLinear (Storage.recycleBatch batch)
-    liftLinear (WriteTxn.abort tx)
-    Fail.raise err
-
-end KrabkaWal
+-- lean/WalSafety.lean
+theorem append_contract (s : State) (p tag : UInt8) (fail : Bool) :
+    let (t, result) := append s p tag fail
+    t.active = false ∧ t.pinned = false ∧ t.releasedPage = s.config ∧
+    t.config = s.config ∧
+    (if crc p ≠ tag then result = .badCrc
+     else if s.metrics = UInt64.ofNat (UInt64.size - 1) then result = .overflow
+     else if fail then result = .flush else result = .ok s.config) ∧
+    match result with
+    | .ok slot => slot = s.config ∧ t.flushed = true ∧ t.recycled = s.recycled ∧
+        t.index = p.toUInt64 ∧ t.metrics.toNat = s.metrics.toNat + 1
+    | _ => t.index = s.index ∧ t.metrics = s.metrics ∧ t.flushed = s.flushed ∧
+        t.recycled = true ∧ t.recycledPayload = p.toUInt64 := by
+  unfold append
+  generalize crc p = checksum
+  by_cases h : checksum = tag
+  · by_cases m : s.metrics = UInt64.ofNat (UInt64.size - 1)
+    · simp [release, recycle, h, m]
+    · simp at m
+      cases fail <;> simp [commit, release, recycle, h, m]
+      have bound := s.metrics.toNat_lt
+      have ne := mt UInt64.toNat_inj.mp m
+      simp at ne
+      omega
+  · simp [release, recycle, h]
 ```
+
+The executable uses a widened CRC accumulator masked to a byte. `SingleSlot.crc_correspondence` proves that eight widened steps agree with the byte-shift model on every payload and tag. The publication check extracts Lean from the same source as the §1.4 listing. In `examples/wal/WalCorrespondence.lean`, `emitted_append` equates the extracted function’s result, broker and storage to the model for all inputs. `emitted_handler` includes the state observed when the failure handler discards its continuation. `emitted_examples` checks the seven calls in the extracted entry point. These theorems cover the Lean output. The Stage 2 gate executes the same cases in Wasm. A general proof of machine-code generation remains open.
+
+The earlier `RefStorageModel` below abstracts validation, counts committed slots as active and assumes a successful flush. Its CRC theorem has a narrower scope.
 
 In the reference storage model, a CRC validation error returns that error and restores the active WAL slot and pinned slice counts to their pre-call values.
 
@@ -3002,6 +3044,26 @@ pub fn audit_ddc_bootstrap_quorum(
 + *Dual-Engine Resolution (CDCL Fast Path + Weighted Policy Optimizer):* Routine resolution runs Vesper's CDCL/PubGrub solver (`packages/vesper-loom-solver`) with incompatibility proofs explaining modal, effect-ceiling, and version conflicts. Policy-driven upgrades (`vesper resolve --optimize`) minimize lexicographic CVE, capability-weight, duplicate-major, and staleness objectives over the finite candidate lattice (`Bitwuzla` handles fixed-width `QF_UFBV` bit-vector obligations rather than unbounded Max-SMT).
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
+
+Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `validated_packages` proves last occurrence in the supplied order and correct package numbering for valid candidates and a fresh table. The generated manifest checker can append reports and bytes to the pool. It leaves the candidate and package tables unchanged. Its spelling scan, the name and path scans and both binary searches terminate and agree with their fuel companions.
+
+Given a table of manifest winners indexed by name, Loom assigns consecutive package numbers in increasing name ID order. `package_indices` verifies this scan. `package_selected` connects each package to its manifest when the table entries refer to manifests of the corresponding names.
+
+The capability pass marks manifest ceilings, dependency effects and feature effects. The feature pass marks default requests, dependency requests, feature names, subfeatures and root requests. Given valid packed intervals, in-range feature names and fresh indices, `prepare_indices` verifies the generated initializer through both traversals and row setup.
+
+Loom assigns capability and feature columns separately. Each pass visits string IDs in increasing order, gives each marked ID the next column and clears that mark. `dense_indices` proves both passes for a fresh destination list and maps and marks of the declared size. `numbered_features` supplies the lookup guarantees for requests whose IDs were marked.
+
+Before processing roots, Loom clears both feature matrices, the required capability rows, the reachability and queue flags and the previous edge ranges. `LoomCorrespondence.initial_rows` establishes their initial values for representable dimensions. A selected root adds its requested features to the corresponding package row and enqueues that package. A visit adds the selected manifest’s default features to the same row. `root_request` and `default_request` verify these updates given valid packed intervals and dense feature indices.
+
+Within one package, Loom follows nested feature references until no new request remains. A name enters the queue only once. An undeclared target remains requested and produces a diagnostic. For a selected manifest with strictly increasing feature names, valid table indices and dense feature columns, `visit_features` proves that the final row contains exactly the names reachable from earlier requests or defaults. Cycles need no special case.
+
+A visit marks the package reached. It reuses a previous node only on a repeat visit with a cached node and an unchanged feature row. Otherwise Loom saves the expanded features, clears the package’s requirement row and adds its declared capabilities. `visit_start` proves the saved row agrees with the feature closure in either case. On a refresh, only declared features present in the saved row contribute dependency names, capabilities and system requirements. `visit_requirements` proves the resulting capability row is the union of the package ceiling and the effects of those reachable features.
+
+On a refreshed visit, Loom records mandatory dependencies and the optional dependencies named by reachable features. `visit_dependencies` proves that these indices retain input order, including parallel occurrences. A missing package produces a diagnostic. A version mismatch also produces a diagnostic and still forwards requested features. A transfer to a selected dependency takes the union of the target request row and the dependency’s requested features. `transfer_features` proves that the transfer appends the target to the queue exactly when the package is unreached or its request row grows. `dispatch_rows` and `dispatch_queue` extend these results to the complete dependency list. After dispatch, Loom clears marks for every dependency name in the manifest's features. Repeated names leave the marks clear. Loom sorts the native edge indices by name ID and then requirement text ID. It retains one request per ID pair, checks the selected native versions and reports missing or mismatched versions. `visit_complete` covers one call with valid input tables and enough storage. The final block records the start and length of each of the package's two edge spans.
+
+The generated prerelease comparison terminates for any pair of IDs. `prerelease_order` relates equal IDs, absence and the identifier comparison to the generated fuel companion. The emitted version matcher requires all comparators to pass. For a prerelease it also requires a comparator with the same major, minor and patch and a nonempty prerelease. `requirement_match` proves both conditions using the generated identifier order. For valid source intervals and representable pool growth, `mismatch_report` proves the exact bytes and interval of the version mismatch report.
+
+The Loom worklist starts from the declared capabilities of each active package and the effects of its selected features. Loom counts the parents of each target, assigns them a contiguous interval and then fills those intervals. A changed row can cause an earlier package to be visited again. Each requeue requires at least one previously absent bit, so even a cycle needs at most `np + np * nc` queue entries for `np` packages and `nc` capability columns. `LoomCorrespondence.checked_reports` derives the reverse index, the exact finite-path requirements and the ceiling and budget decision from the packed forward dependency records, initial rows and package and dependency selections. Every live occurrence of a dependency must satisfy its own budget. The emitted scans restore all marks for reuse and collect missing IDs in column order. Before snapshot sorting, the new diagnostics contain no package or edge escalation exactly when the graph admits a checked solution. Foreign authority warnings are separate. Given valid initial capability spellings, `LoomCorrespondence.checked_foreign` shows that a package forbidding foreign authority receives one warning before sorting exactly when a required capability has head `Ffi` or `UnsafeFfi`. The head ends at the first opening bracket or the end of the spelling. For any diagnostic array and range supplied to snapshot commit, `LoomCorrespondence.checked_snapshot` shows that reading each new node’s requirement interval yields exactly the IDs of the capabilities it uses along finite paths. The snapshot records a graph when the supplied diagnostic count is zero. The generated finish call sorts the diagnostic indices, removes duplicates and writes the snapshot. Given space for the index buffers, `LoomCorrespondence.checked_finish` proves that the committed range retains exactly the codes in the earlier suffix and the new reports. An empty range enables the graph. `LoomCorrespondence.checked_complete` establishes the same results at one generated entry, from the return of feature selection through snapshot commit. The proof assumes valid, representable inputs. Initial packing, feature selection, diagnostic order and text, and the compiler’s authority audit remain open.
 
 === 11.3 Declarative Manifest (`Loom.toml`) and Lockfile (`Loom.lock`)
 <ch-10-3>
@@ -3776,7 +3838,11 @@ theorem revisions_preserve_reservations {hist next : DescriptorHistory}
 <ch-11>
 #chapter-deck[Source Compatibility Across Ownership, Effects, Refinements, and Resource Bounds]
 
-`vesper semver` (`packages/vesper-semver`, porting the transitional `crates/vesper-semver` to Vesper) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
+`vesper semver` (`packages/vesper-tool-semver`, using `packages/vesper-semver`) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
+
+The separate `@vesper/semver` function `abi::export_compatible` compares a matched pair of exports given canonical target signatures, ordered fields, model identities, layouts and resource grades. It rejects a changed identity, a raised upper bound or a changed exact grade. For representable slice lengths, `ExportCorrespondence.comparison` relates the emitted decision to the compatibility relation, including checks for missing names, zero alignment and offsets past the payload. An offset at the end can denote a zero-width field. Checking field widths requires separate layout evidence. In `ReleaseContract.client_transport`, a client predicate over identity and observed cost survives a compatible upgrade if it holds for all costs allowed by the old contract. This assumes faithful descriptions and a new implementation that respects its bound. The release command does not yet derive these descriptions from binaries or check every export.
+
+For two supplied library builds, `aspect ci compare-export-builds` rebuilds the objects, checks external symbols and compiles both generated Rust bindings for the selected target. A separate Rust consumer checks each public C mirror's size, alignment, field offsets and field widths against the interface. In particular, a signed or unsigned 128-bit integer occupies two eight-byte words in the mirror. Converted values have no C mirror to measure. These checks do not prove that the machine instructions implement the advertised argument and result conventions.
 
 === 12.1 Modal, Effect-Row, and Field-Tree Subtyping Orders
 <ch-11-1>
@@ -4108,7 +4174,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
   - *Disjoint element borrows:* A call argument `s[i]` lent `in` or `inout` borrows the place of element `i` of the sequence place `s` (`[T-CallProj]` with an element segment). It overlaps `s` itself and any other element of `s` that may be the same one, and is disjoint from an element `s[j]` when `i` and `j` are distinct integer literals, so `swap(inout s[0], inout s[1])` and `f(inout s[0], in s[1])` are accepted. When the indices are not distinct literals and one of the borrows is `inout`, the call checks them at run time: those indices are evaluated first, in argument order, and if two of them are equal the call raises `Fail[RuntimeError]` `IndexOutOfBounds` before any argument is lent, as an index past the end does, so `f(inout s[i], in s[j])` means "two different elements". `s.swap(i, j)` on an `inout` sequence or slice exchanges two elements in place (`swap(inout s[i], inout s[j])` when `i != j`); it raises `IndexOutOfBounds` when either index is out of range and is a no-op when `i == j < s.len()`. _Paths through an element:_ a field path through an element, `s[i].f.g`, is a place: `s[i].f.g = v` (and compound assignment) writes the field in place, `f(inout s[i].f)` and `f(in s[i].f)` lend it, `s[i].f.m()` borrows it as a receiver, and `s[i].f` reads a copy field of a non-copy element. Each means the element view `match s.try_get_mut(i) { Some(x) => .., None => raise }` (`try_get` for an `in` borrow or a read) around the assignment, call or read with `x.f.g` in place of the path, where `raise` is `Fail::raise(RuntimeError::IndexOutOfBounds)`: one bounds check, then the element's address. The index, and any value operand that mentions `s`, is evaluated before the view lends `s`; other operands are evaluated inside it, so they may not use `s` (`E0301`), and two paths through elements of one sequence in one call are refused (`E0301`). A path through an element needs the effect `Fail[RuntimeError]` even where bounds facts would prove the index in range. _A field of a lent receiver:_ `f(in st, inout st.err)` stays refused (`E0301`): an `in` borrow of `st` reaches every field, so the callee could read `st.err` while it is written. Pass the fields the callee reads instead of `st`, or a struct that does not contain `err`.
   - *Byte scans:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.sum_be16()`, the sum modulo $2^64$ of its big-endian 16-bit words `s[2k] << 8 | s[2k + 1]`, where an odd last byte counts as `s[n - 1] << 8` (folding the sum gives the RFC 1071 one's-complement checksum); `s.eq(in t)`, whether the byte slice `t` has the same length and bytes as `s`; `s.cmp(in t)`, the three-way lexicographic order of the bytes of `s` and `t` as an `i32` that is `-1`, `0` or `1`, where a proper prefix orders first (C `memcmp` over the shorter length, then the lengths); and `s.find_byte(b)`, the index of the first byte equal to `b` as an `Option[u64]`. All four are total and only read, so `t` may be a view of `s`'s own sequence. Byte slices have no `<` operators: `s.cmp(in t)` answers a three-way question with one scan.
   - *Byte classes and ASCII case:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.find_either(a, b)`, the index of the first byte equal to `a` or to `b`; `s.find_not_in(lo, hi, high)`, the index of the first byte outside a byte class, where a byte `x < 64` is in the class when bit `x` of the `u64` `lo` is set, a byte `64 <= x < 128` when bit `x - 64` of the `u64` `hi` is set, and a byte `x >= 128` when the `bool` `high` holds (so `s.find_not_in(lo, hi, high)` is `None` exactly when every byte is in the class; optimized code on x86-64 without SSSE3 tests one byte at a time but skips a run of one repeated class byte 16 bytes per step, so `s.find_not_in(1, 0, false)`, the all-zero test, reads 16 bytes per step on every native target); and `s.eq_ignore_ascii_case(in t)`, whether `t` has the same length and the same bytes as `s` once ASCII `A`-`Z` are mapped to `a`-`z` (no other byte changes). The two searches return an `Option[u64]`. A `ChunkSeq[u8]` `out` has `out.extend_ascii_lowercase(in src)`, which appends the bytes of the slice `src` with `A`-`Z` mapped to `a`-`z`. All four are total; `t` may be a view of `s`'s own sequence, while `src` may not be a view of `out`'s (`E0301`), as for `extend`. A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.make_ascii_lowercase(lo, hi)`, which maps `A`-`Z` to `a`-`z` in `s[lo..hi]` where they are (lowercasing part of a sequence in place); it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_make_ascii_lowercase` is its total form (`false`, nothing written).
-- *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction refuses the string operations for now.
+- *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
 - *Standard library packages (implemented in Vesper, `packages/vesper-std/`):* `@vesper-std/core` (`min`, `max`, `clamp`, `swap`, ordering helpers; modules `option` and `result` with the usual combinators), `@vesper-std/collections` (modules `btree`, `btree_cursor`, `btree_edit`, `flat_table`, `sets`, `radix_seq`), `@vesper-std/fmt` (integer formatting into `ChunkSeq[u8]`, integer parsing with `ParseIntError`, FNV-1a 64), `@vesper-std/bytes` (little- and big-endian integer reads, appends and in-place writes over `Slice[u8]`/`ChunkSeq[u8]`; module `ct` with `all_zero` and `ct_eq`, a comparison whose time depends only on the lengths) and `@vesper-std/sort` (module `unstable`: the in-place introsort `sort` and `is_sorted`, allocation free; `stable`: the merge sort `stable_sort`, which allocates one scratch sequence; `keyed`: `sort_by_key(in keys, inout order)`, which orders a `Slice[u32]` of indices by a parallel key slice with ties broken by index, and `sort_pairs`, a stable sort of two parallel slices by the first; `floats`: `sort_f64`, `stable_sort_f64` and `is_sorted_f64` under the IEEE 754 total order through the named model `TotalOrderF64`, and `sort_f32_bits` over `f32` bit patterns). Every sort takes an `inout Slice[T]` of a copy `T: Ord` and is total and `O(n log n)`. `@vesper-std/core` also has module `saturating`: `saturating_add_k`, `saturating_sub_k` and `saturating_mul_k` for `k` in `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Each declares `capability_ceiling = ["Fail", "Alloc"]` and is pure Vesper over `ChunkSeq`. Current revision: `CacheBTree[K, V]` is a B+tree with 16 keys per node in flat `u64`-indexed arenas (SIMD rank search and the `B` parameter are future work), and removal leaves underfull or empty leaves in place rather than merging them; `FlatTable[K, V]` stores entries densely in insertion order (removal moves the last entry into the hole) behind a linear-probing index keyed by the builtin `Hash`, so no public result depends on hash values; keys are copy, while values need not be: `insert` moves the value in and returns the one it replaced, `remove` moves the value out, `position(k)` names the value's slot in the dense `vals` sequence (the absent position `u64::MAX` for a missing key), and a non-copy value is read in place through an element view of `vals` (`match t.vals.try_get(t.position(k))`), while `get`, `entry` and the other copying reads need a copy value type; `OrderedSet[K]` and `FlatSet[K]` wrap them; `RadixSeq[T]` is the 32-way radix sequence with `O(1)` `freeze` snapshots (`SeqSnapshot`), `thaw`, and path-copying edits, whose nodes are reclaimed only with the sequence. The Strata conformance traces of #847 regenerate byte for byte from these implementations.
 - *Standard I/O packages (`@vesper-std/fs`, `@vesper-std/process`, `@vesper-std/env`):* the operating-system edge a compiler driver needs, written in Vesper over one `.vsys` library each (`StdFs`, `StdProcess`, `StdEnv`, #link(<ch-15-3>)[Section 16.3]) that imports the operating system's own C API: the C library on Linux and macOS, `kernel32` on Windows, and WASI 0.2 on `wasm32-wasip2`. _Effects:_ every operation performs the Bridge capability of its library, `Ffi[StdFs]`, `Ffi[StdProcess]` or `Ffi[StdEnv]`. There is no separate `Fs` or `Process` effect because a `.vsys` capability already names one library and Loom confines it, so a package that touches files declares `"Ffi[StdFs]"` in its `capability_ceiling` and pure code cannot reach them. A failure raises `Fail[IoError]`, a copy struct of a stable `kind` code (`not_found`, `permission_denied`, `already_exists`, `not_a_directory`, `is_a_directory`, `directory_not_empty`, `invalid_input`, `interrupted`, `unexpected_eof`, `write_zero`, `unsupported`, `out_of_memory`, `other`) and the raw OS error. `@vesper-std/fs` reads and writes whole files (`read` to a `ChunkSeq[u8]`, `read_string`, `write`, `append`, `create_new`), replaces a file atomically (`replace`: a temporary file in the same directory, flushed, renamed over the target, then the directory flushed), creates and removes directories, renames, and reports `metadata` (size, modification time, kind); module `walk` lists a directory (`list_dir`) or a whole tree (`walk`) as `Entries`, one byte arena of `/`-separated relative paths sorted by their bytes, so the order is identical on every platform. Open files and directory listings are `linear extern type` handles that never leave the package. `@vesper-std/process` builds a command (program, arguments, environment, directory, standard streams), spawns it, waits, captures stdout and stderr, and `exit`s; the command and the child are linear handles, a child released without a wait is killed and reaped, and functions that take a live handle return a `Result` instead of raising, since a linear handle may not stay live across an unhandled `Fail`. `@vesper-std/env` reads arguments, variables and the current directory. Paths, arguments and names cross the boundary as byte slices, never NUL-terminated strings: any bytes but NUL on Unix, UTF-8 on Windows. Text results use a copy-out protocol (the host returns the length and copies only into a large enough buffer).
 - *CPU instructions (`@vesper-std/cpu`):* instructions Cranelift has no instruction for, over the `.vsys` library `StdCpu` (`cpu.vsys`). `x86_cpuid(leaf, subleaf)` (the four registers, with `x86_has_rdrand`), `x86_rdtsc` (`lfence; rdtsc`), `x86_rdpmc(index)` (`lfence; rdpmc; lfence`), `x86_rdrand64`, the protection-key register `x86_rdpkru`/`x86_wrpkru(value)` (with `x86_has_pku`, CPUID `OSPKE`) and the fences `x86_lfence`, `x86_mfence` and `x86_sfence` on `x86_64`; `aarch64_cntvct` (`isb; mrs cntvct_el0`), `aarch64_pmccntr`, `aarch64_pmevcntr(index)` (through `PMSELR_EL0`), `aarch64_rndr`, the permission-overlay register `aarch64_rdpor`/`aarch64_wrpor(value)` (`POR_EL0`, FEAT_S1POE; the write ends with `isb`) and the barriers `aarch64_isb`, `aarch64_dmb_ish` and `aarch64_dsb_sy` on `AArch64`. The random reads return `None` when the generator had no word ready. _Effects:_ every operation performs `Ffi[StdCpu]`, so only a package whose `capability_ceiling` lists it reaches the CPU. No library provides the symbols: the native backend defines each `vstd_cpu_*` function it calls as a local leaf function of machine code for the object's target (System V convention on every `x86_64` system), so the JIT, objects and executables link nothing for it. A function of the other architecture is a compile error, and the evaluator refuses them. The performance-counter, protection-key and permission-overlay accesses trap unless hardware and the operating system enable user-space access (`CR4.PCE` for `RDPMC`, `PMUSERENR_EL0` on `AArch64`, `x86_has_pku` for `PKRU`, and OS `FEAT_S1POE` / `HWCAP2_POE` for `POR_EL0`); callers check that first.
@@ -4343,7 +4409,7 @@ impl[B] InFlightRead[B] {
 
 === 15.4 Structured Concurrency, Disjoint Place Projections, and Linear Channels
 <ch-14-4>
-Pulse replaces detached `'static` task spawning with structured nurseries (`Pulse::scope`), linear join handles, and linear channels.
+The scoped pair in `@vesper-std/core` borrows its captures until both children finish. Stage 2 can execute the pair serially. The following nursery, join-handle and channel APIs describe the wider design.
 
 `JoinHandle[T]` is a `linear struct` whose obligation is discharged only by `.join()`. Because every child fiber spawned in `Pulse::scope` completes before the scope exits, `[T-CallProj]` lets sibling fibers mutably borrow disjoint projections of the parent stack (`inout broker.repl_stream` in one fiber, `sink tx` in a second fiber, and shared `in config` across both) without `'a` lifetime annotations, `Arc`, or `Mutex`.
 
@@ -4395,7 +4461,7 @@ fn replicate_and_commit(
 
 ==== Source Atomics (`Atomic[T]`, `MemoryOrder`)
 <ch-14-4-atomics>
-Plain fields stay race-free by the borrow rules above: a place that one worker mutates through `inout` is disjoint from every place another worker reads, so no ordinary load or store ever races. Shared counters, flags, latches and ring indices are the exception, and `Atomic[T]` is the only source type that may be updated through a shared `in` borrow.
+For ordinary memory, a worker's write must be disjoint from all sibling reads and writes. `ScopedMemory.serializable` proves that every interleaving of two finite byte traces gives the same final memory and per-worker read results as serial execution when the traces have independent accesses. `ScopedMemory.covered` derives independence from checked half-open intervals covering every access. `ScopedMemory.Workers.reschedule` permits any number of workers. Each worker chooses its next byte operation from private state, which may include earlier load results. For a checked execution on bounded slices, every permutation preserving the number of steps per worker is also checked and reaches the same state. Showing that the compiler preserves this coverage through layout, lowering and scheduling remains open. Shared counters, flags, latches and ring indices require synchronization. The design permits updates through shared `in` borrows only for `Atomic[T]`.
 
 - *Cell kinds:* `T` is `bool` or an integer kind (`u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`); any other `T` is rejected at the first operation (`E0821`). `Atomic::new(v)` allocates the cell like `ChunkSeq::new` and `into_inner(sink self)` consumes it and returns its contents.
 - *Mode:* `Atomic[T]` is `affine`, never `copy`, so a cell has one owner, which frees it. Workers share it only through `in` borrows (`in counter` in a spawned body, or an `in` parameter), and every operation takes the cell by `in`. Its contents are private to the operations (`E0822`): no other read, projection or constructor reaches the stored value.
@@ -4448,11 +4514,15 @@ fn total(in job: Job) -> u64 {
 
 === 15.5 Cranelift Stack-Switching Fiber ABI and Evidence-Passing Lowering
 <ch-14-5>
-Stage 4 (`packages/vesper-egraph`) and Stage 5 (`packages/vesper-codegen-*`, driving Cranelift through `vesper-cranelift-sys` until SH7) compile Pulse capabilities without state-machine bloat using three tiers:
+The direct-fiber prototype in `crates/vesper-fiber-abi` separates handler selection, suspension and ownership of pending operations.
 
-1. *Pinned Lexical Evidence Vector (`r15` on `x86_64` / `x28` on `AArch64`).* Every effectful Vesper function receives a dedicated register pointing to the active `EvidenceVector` (active `Region` bump-arena state is reached through its `EvidenceVector` slot rather than a competing pinned register), a cache-line-aligned array of `(handler_fn_ptr, state_ptr, scheduler_sp)` slots indexed by static lexical capability depth in `Σ`. Looking up `Storage`, `Net`, or `Fail` is one `O(1)` base+offset load with no hash-map lookup.
-2. *0 ns Tail-Resumptive Fast Path (`@vesper/egraph` Fusion).* When an effect operation completes synchronously (such as `Clock::now_ns()`, `Cancel::check()` when uncancelled, or `Net::read_some` satisfied from an in-memory read buffer), evidence-passing rewrite rules fuse the handler inline into a direct register check and branch, with no continuation allocation and no stack switch.
-3. *One-Shot Pooled Fiber Stack Switching (`vesper_fiber_yield` / `vesper_fiber_resume`).* Suspension is permitted only when the fiber's thread-affine `@ lifo` guard stack (`IrqGuard`, spinlocks) is empty. Each spawned fiber runs on a pooled virtual-memory stack slab (64 KiB default virtual reservation with a hardware guard page). At suspension, codegen calls the naked assembly trampoline `vesper_fiber_yield` supplied by `vesper-fiber-abi` as package assembly objects. On System V `x86_64` (`rbx, rbp, r12–r15, rsp, rip`) and `AArch64` (`x19–x29, lr, sp, d8–d15`), the frame saves 64--160 bytes; on Windows `x86_64` MSVC, it additionally saves `rsi`, `rdi`, `xmm6`--`xmm15`, and the `NT_TIB` (`gs:[0x08]`/`gs:[0x10]`/`gs:[0x1478]`) stack-limit fields (~256--320 bytes). Across any fiber switch or work-steal migration, the trampoline updates `EvidenceSlot.scheduler_sp` to the resuming worker's stack and restores per-fiber `PKRU` / `POR_EL0` and `PSTATE.DIT` state. Suspended stacks retain fixed virtual addresses and return to the pool only after the fiber terminates and all kernel/DMA operations referencing the stack have reached terminal completion.
+1. *Evidence.* Each slot carries an installation identity, an effect tag, a lexical depth, an optional inline function and its state. A known depth indexes the vector directly. The reverse lookup `depth_of` scans for the installation identity. Nesting the same effect twice creates distinct identities. The ABI leaves register allocation to the backend. A proof of lexical selection through spills and unwinding is still required.
+2. *Suspension.* An inline handler can answer without a stack switch. Otherwise `vesper_fiber_park` saves the continuation on a guarded stack. The default usable stack size is 256 KiB. A worker caches up to four eligible idle mappings. Safe Rust keeps a parked continuation on its originating thread. Its stack stays at the same address while parked. Relocating logical frame identifiers in a model does not justify moving native stack pointers.
+3. *Cancellation.* The driver owns the continuation, file and buffer during a read. A cancellation acknowledgement leaves those owners outstanding. The original completion returns them, even if a successful read won the race. A cancelled scope then takes the cancellation edge without copying the read into the frame. Cleanup may park again. A mismatched yield cannot discharge a read. Recovering a faulted task with an escrow lease restores its binding to the worker so that a drain still accounts for it.
+
+`lean/FiberLease.lean` checks these rules for a single modeled lease. Every run preserves the worker, stack base and fiber identity. Exiting after a read requires completion of its generation. The separate escrow barrier requires one terminal completion per outstanding ticket, in any order. Lean reads the three guards in `escrow/policy.rs` and uses them in a model of cancellation, detachment, polling and release. `cleanup_history` also reads the Rust methods that record a cancellation and route the returned status. `validated_history` checks the dispatch rules in `resume.rs` before applying that result. For any number of cancellation wrappers, a fresh task accepts only a start. A parked task accepts a yield or read completion only for the corresponding pending operation. A mismatch faults without recording a cancellation. The proof takes the pending operation and scope flag at each arrival as inputs. It still requires correspondence between those inputs and the running scheduler. The compiler must still connect every exit to the worker. The drain theorem assumes that no task or reaper still holds a lease. The proof does not establish that the scheduler reaches this state. For partially updated state the publication proof requires a private draft and an invariant checked at commit. Cancellation preserves the published value under those premises. It cannot undo arbitrary writes made through shared references. The model assumes truthful driver completions and gives no scheduling or device progress guarantee.
+
+The two Linux switch proofs in Appendix A.1 start at the entry to `vesper_fiber_switch`. They require valid, aligned, nonoverlapping frames and a separate writable slot for the saved stack pointer. The instruction models cover the words used by the AArch64 and System V x86-64 implementations. Checking those words alone cannot establish that the scheduler supplies valid frames or that a driver has completed an operation.
 
 === 15.6 SimPulse Deterministic Simulator and vesper top Live Telemetry
 <ch-14-6>
@@ -5658,28 +5728,16 @@ wire struct ChromaTokenSpanWire {
     hover_sym_id: u32le,   // Optional index into Twoslash inferred-type / byte-offset hover table
 }
 
-// Website showcase snippet rendered via: vesper shot examples/wal_txn.ves -o site/cards/wal_txn.png
-@shot(title = 'wal_txn.ves — Disjoint Projections & Linear Exhaustion', theme = 'vesper-dusk', dpi = 4)
-fn append_verified_batch(
-    inout broker.{index, metrics}: Broker,
-    in config: BrokerConfig,
-    sink batch: RecordBatch,
-) -> CommitReceipt eff [Storage, Fail[IoError]] {
-    let tx: WriteTxn = Storage::begin_txn(config.max_batch_bytes);
-    //  ^? WriteTxn : mod linear (underlined in solar-amber until commit or abort)
-
-    match validate_crc(in batch) {
-        Ok(()) => {
-            broker.index.insert_in_place(sink batch);
-            broker.metrics.batches_written += 1;
-            tx.commit() //^! Discharges linear tx across uncancellable Storage + Fail
-        }
-        Err(err) => {
-            Storage::recycle_batch(sink batch);
-            tx.abort(); //^! Mandatory linear cleanup on Err branch (enforced by [T-Let])
-            Fail::raise(err)
-        }
-    }
+// Illustrative shot annotations on the Chapter 1 transaction.
+@shot(title = 'WriteTxn — Disjoint Projections', theme = 'vesper-dusk', dpi = 4)
+fn append_or_fail(
+    inout broker: Broker,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> u64 eff [Fail[IoError]] {
+    append_batch(inout broker, in broker.config, inout store, sink batch)?
+    //           ^? exclusive index and metrics, shared config
+    //                                                                 ^! no live WriteTxn
 }
 ```
 
@@ -10240,9 +10298,9 @@ The matrix below describes local properties of the listed models, not proofs of 
 
 The first column identifies each proof by its module under `lean/`. *A.2* refers to `MetatheoryAppendix.lean`, *A.3* to `VesperUnifiedTypeTheory.lean`, *MU* to `MetatheoryUnified.lean`, and *MO* to its open-row extension `MetatheoryOpen.lean` (disambiguated from surface `U` / `O` notation). Only MU and MO concern the unified runtime.
 
-#let _matrix-citations(mark, module, ns, ..names) = {
+#let _matrix-citations(mark, module, ns, chapter: none, ..names) = {
   let proofs = names.pos()
-  metadata((module: module, theorems: proofs.map(name => ns + "." + name)))
+  metadata((module: module, theorems: proofs.map(name => ns + "." + name), chapter: chapter))
   let label = text(fill: _accent, weight: "bold", mark)
   let citations = proofs.map(name => text(
     font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
@@ -10293,13 +10351,13 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [#_core("call_proj_axm_exclusivity", "semver_narrowing_preserves_disjoint") #_unified("Exchange.frame_snapshot", "Output.initialize_disjoint_outputs")],
     [#link(<ch-4-3>)[4.3], #link(<ch-11-1>)[12.1]],
     [Exclusive projections stay disjoint under narrowing. A typed exchange preserves loans under the overlap premise. Initializing disjoint moved outputs preserves initialized loan observations and accounts for incoming owners.],
-    [#_unified("FrameSlice.checked_borrow_read", "FrameSlice.checked_sink_arguments", "FrameSlice.checked_output")],
+    [#_unified("FrameSlice.checked_borrow_read", "FrameSlice.checked_sink_arguments", "FrameSlice.checked_output", chapter: 1)],
     [#link(<ch-4-3>)[4.3], #link(<ch-4-4>)[4.4]],
     [Under the frame and ownership bounds, a borrowed copy read through an older frame takes one tick. Disjoint `sink` moves conserve owners. An `out` write initializes a moved projection with the incoming value.],
-    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion") #_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store")],
+    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion", chapter: 1) #_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store", chapter: 1)],
     [#link(<ch-5-5>)[5.5], #link(<ch-7-5>)[8.5]],
     [Successful joins of nonpoisoned inputs agree on live linear bindings. For a copy result with no exposed user effects, runs ending in a value or abort release initial and new linear owners exactly once and empty the guard stack (*Theorem 2*).],
-    [#_open("prefix_balance", "terminal_per_kind", "unified_exhaustion", "returned_owners", "clocked_return")],
+    [#_open("prefix_balance", "terminal_per_kind", "unified_exhaustion", "returned_owners", "clocked_return", chapter: 1)],
     [#link(<ch-3-3>)[3.3], #link(<ch-5-5>)[5.5]],
     [With a fresh counter, each prefix balances ticks, owners and guards. At any effect row, a typed run ending in abort or a discardable value consumes each linear handle and resumes each linear continuation once. A returned value owns exactly the unreleased linear obligations.],
     [#_modal("modevec_le_trans", "capsule_seal_produces_portable_uncontended")],
@@ -10331,6 +10389,1653 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [The pass table permits only shared uses of an `in` hole and only `out` uses of an `out` hole. Actual rule expansion remains outside this model.],
   ),
   kind: table,
+)
+
+*Evidence for Chapter 1.* The following results have separate hypotheses. In particular, a byte trace must account for every machine access, and the lease model assumes a driver that implements its transition rules. The publication check also extracts the transaction from source and replays its correspondence proof.
+
+#let _evidence(module, ..names) = [
+  #text(weight: "bold", size: 8pt, module)
+  #linebreak()
+  #_matrix-citations("", module, "Vesper." + module, chapter: 1, ..names.pos())
+]
+
+#table(
+  columns: (46%, 54%),
+  align: (left, left),
+  inset: (x: 7pt, y: 5pt),
+  table.header([*Module and theorem*], [*Scope of the result*]),
+  [#_matrix-citations("", "StateExports", "VesperProofs.AArch64", "increment_refines", "saturating_add_refines", "changed_instruction_refuted", chapter: 1)],
+  [For every pair of input words, the decoded AArch64 exports agree with the extracted increment and saturating addition. Changing the increment instruction breaks the result.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.ArenaReturn", "independent", "verified_result", "emitted_result", "altered_return_rejected", chapter: 1)],
+  [For the closed allocation export, linked scalar returns agree with both extractions. The AArch64 result is independent of the incoming register. A partial update or an extra x86-64 return fails the check.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.Memory", "replace_refines", "add_if_refines", "guarded_refines", "lost_store_refuted", "wrong_guard_refuted", chapter: 1)],
+  [With one valid, aligned and exclusive word, the decoded exports return the old value and implement the extracted store or conditional update. Removing stores or reversing the guard changes the observation.],
+  [#_evidence("WalSafety", "SingleSlot.crc_correspondence", "SingleSlot.append_contract")],
+  [One slot closes on success or definite failure. CRC and counter checks precede publication. Crash recovery is outside the model.],
+  [#_matrix-citations("", "WalCorrespondence", "Vesper.WalSafety.SingleSlot", "emitted_append", "emitted_handler", "emitted_examples", chapter: 1)],
+  [The extracted transaction and its failure handler agree with the slot model. The extracted entry passes its cases.],
+  [#_evidence("MetatheoryUnified", "join_le_iff", "aggregate_le_iff", "inherited_restrictions", "ordered_dependency_rejected")],
+  [Variant joins bound the field modes. Restrictions propagate along finite paths in a stable graph.],
+  [#_matrix-citations("", "MetatheoryUnified", "Vesper.MetatheoryUnified.FieldMoves", "tracked_iff_floor", "required_of_tracked", "rebuild_owed", "move_preserves_sibling", "move_selected", "move_preserves_path", "prepend_correct", "field_correct", chapter: 1)],
+  [Usage floors and the cached obligation bit agree on rebuilt fields. Indexed lookup and interning preserve the represented tree. Disjoint paths keep their outstanding obligations.],
+  [#_matrix-citations("", "MetatheoryUnified", "Vesper.MetatheoryUnified.FieldMoves", "move_correct", "mismatch_rejected", "merge_retains", "run_retains", "projected_floor_cannot_exit", "take_once", "mixed_record_rejected", chapter: 1)],
+  [A resource can move once. A continuing branch cannot lose an untouched linear sibling at a join or leave its scope with that sibling outstanding. The algorithm is transcribed by hand.],
+  [#_evidence("LinearCorrespondence", "tracked_exact", "debt_exact", "whole_exact", "whole_exhaustion", "split_reused", "exit_exact", "join_exact", "move_exact", "checks_exact", "projected_rejected", "failure_accounting", "projected_failure_rejected")],
+  [Stage 2's extracted field, debt, whole-use and branch checks agree with the corresponding state transitions. A whole binding can be borrowed repeatedly and must be consumed exactly once at the end. For resolved paths, a known failure snapshot retains the obligation for an untouched linear sibling through an accepted catch.],
+  [#_evidence("ModalCorrespondence", "emitted_merge", "converges", "exact_restrictions", "stable_solution", "solution_paths", "crossing_paths", "crossing_chain", "conflict_paths", "default_crossing", "signature_paths", "row_sweep", "row_convergence")],
+  [With the extracted bit update, repeated sweeps reach exactly the restrictions justified by paths in the supplied graph. Crossing checks include conflict masks and higher-order variance.],
+  [#_evidence("ModalCorrespondence", "emitted_masks", "emitted_seed", "emitted_conflict", "emitted_defaults", "argument_bit", "field_inputs", "transfer_field", "source_commit", "source_sweep", "source_convergence", "change_flag", "graph_acceptance")],
+  [On decoded declarations, the extracted transfer functions determine masks, field restrictions and argument conflicts. The sweep stops at a fixed point and reports conflicts there.],
+  [#_evidence("ModalCorrespondence", "source_paths", "type_paths", "source_conflict", "source_crossing", "source_signature", "module_seeds", "module_order", "module_acceptance")],
+  [Paths from declarations determine crossing and signature checks for the supplied types. The proof covers module order and initial restrictions.],
+  [#_evidence("ModalCorrespondence", "emitted_wrapper", "wrapper_decode", "bound_decode", "demand_selection", "generic_axes", "call_origins", "call_selection")],
+  [On supplied type and bound arenas, the extracted checks select restrictions on arguments and trace conflicts to their origins.],
+  [#_evidence("ModalCorrespondence", "parameter_offset", "signature_selection", "parameter_decode", "signature_count", "packed_signature", "selected_signature")],
+  [The signature checks use the parameter offsets and callable selected from packed entries. Connecting all entries to the parser and name resolver remains open.],
+  [#_evidence("ModalCorrespondence", "appended_read", "list_from_reads", "mode_mask_bits", "lowering_wrappers", "lowering_parameters", "listed_values", "nominal_scan", "lowering_traversal")],
+  [For representable appends, the arena model recovers wrapper, parameter and child entries by index. It traces nominal types through interned declaration keys.],
+  [#_evidence("ModalCorrespondence", "decode_unique", "traversal_unique", "traversal_iff", "traversal_origins", "lowering_trait", "lowering_bounds", "lowered_peel", "lowering_mentions", "lowered_call")],
+  [The traversal model determines decoded arguments and the restrictions that reach a resolved call. The proof assumes fresh symbol and declaration keys and successful module assembly.],
+  [#_evidence("ModalCorrespondence", "first_match_exact", "row_matches_exact", "row_scan", "emitted_lookup", "lookup_exact", "matching_spelling", "module_indices", "nominal_position", "lookup_nominal")],
+  [Given unique interned spellings and matching declaration rows, the extracted lookup for ordinary names selects the first aggregate before any alias. A miss supplies no graph index.],
+  [#_evidence("ModalCorrespondence", "emitted_free_function", "function_entry_exact", "top_entry_iff", "free_function_exact", "free_signature")],
+  [After lexical lookup excludes a local binding, the extracted scan follows the module item list. A matching free function supplies its stored signature for variance checks. Parser invariants, method resolution and coverage of every crossing remain open.],
+  [#_evidence("ModalCorrespondence", "adt_hit_exact", "alias_hit_exact", "item_entry_exact", "typed_nominal", "function_signature_exact", "signature_argument_exact", "stored_argument", "typed_signature")],
+  [The extracted getters read the declaration names, item tags, function signatures and parameter types from the compiler's concrete record arrays. The proof assumes that assembly supplies the corresponding arrays and list spans.],
+  [#_evidence("ModalCorrespondence", "direct_table_scan", "adt_scan_exact", "alias_scan_exact", "item_scan_exact", "nominal_row_exact", "function_row_exact")],
+  [Direct scans of declaration and item arrays select the same first match as the predicate search, including the fallback to aliases and the sentinel for missing functions.],
+  [#_evidence("ModalCorrespondence", "local_hit_project", "local_scan_cursor", "local_row_spec", "local_row_exact")],
+  [The direct reverse scan of local bindings agrees with the last matching index on every array, returning the array length on a miss.],
+  [#_evidence("ModalCorrespondence", "emitted_last", "last_match_exact", "local_hit_exact", "innermost", "may_resolve_free")],
+  [For any stack of local bindings, reverse lookup finds the innermost matching name. Its absence sentinel permits lookup in the module exactly when no local binds that name.],
+  [#_evidence("ModalCorrespondence", "name_target_exact", "spelled_entry_exact", "spelled_first_exact")],
+  [The emitted resolver first searches the local stack, then follows the module item order. For unique interned names and representable indices, the first matching free function has the queried UTF-8 spelling.],
+  [#_evidence("ModalCorrespondence", "target_local", "target_unshadowed", "target_missing", "target_signature")],
+  [An innermost local shadows every free function with the same name. Without a local, dispatch selects the first matching declaration or reports absence. Variance uses the selected signature and assumes the supplied graph and lexical stack.],
+  [#_evidence("ModalCorrespondence", "push_local_exact", "record_alias_exact", "close_exact", "alias_resolution", "binding_installed", "binding_shadows", "scope_restored")],
+  [Pushing a binding shadows an earlier binding or function of that name. An immutable alias uses the innermost row, including its absent marker. Closing a scope restores the prefix saved at entry when the stack has only grown and its lengths fit in 64 bits.],
+  [#_evidence("ModalCorrespondence", "escrow_scan", "escrow_loop", "escrow_range_guard", "escrow_dynamic_bounds")],
+  [The direct lexical scan returns the latest binding or the stack length. With an unknown lower or upper slice bound, the checker rejects possible overlap exactly when some endpoints consistent with the known literals give a common index with the loan.],
+  [#_evidence("ModalCorrespondence", "escrow_receiver", "escrow_match_exact", "escrow_lookup_exact", "escrow_overlap_exact", "escrow_disjoint_access", "escrow_interval_overlap")],
+  [The extracted check selects the method receiver and excludes overlap with its innermost recorded view source. Two nonempty static intervals overlap exactly when they share an index. This assumes the checker supplies complete view rows and the correct place overlap predicate.],
+  [#_evidence("ModalCorrespondence", "escrow_rebind")],
+  [Replacing the innermost lexical binding's source preserves its priority over earlier bindings of the same name. The proof assumes the checker selected the correct binding and that the assignment is unconditional on the subsequent path.],
+  [#_evidence("ModalCorrespondence", "escrow_origin_exact", "escrow_branch_exact", "escrow_all_origins")],
+  [For a shared view returned by a block or choice, the extracted search considers every recorded source of the selected binding. An accepted receiver is disjoint from every such source. Completeness of source collection across arbitrary programs remains open.],
+  [#_evidence("ModalCorrespondence", "path_steps", "path_location", "path_separation")],
+  [On each finite path to a non-slice base, the emitted loop equations and their fuel companion return that base and the translated endpoints. Given consistent AST reads, the conflict test separates accepted exclusive slices on the same owner.],
+  [#_evidence("ModalCorrespondence", "parent_exact", "chain_exact", "chain_allows", "nested_reap_disjoint")],
+  [For supplied chains of parent slices, the extracted addition reports an endpoint exactly when every offset is known and the mathematical sum fits. Accepted exclusive captures on a common base remain disjoint for every consistent realization of the bounds. The chain must describe the actual projections.],
+  [#_evidence("ModalCorrespondence", "reap_pair_exact", "reap_separation", "reap_disjoint", "reap_range_guard", "reap_dynamic_bounds")],
+  [For supplied capture origins, the reaper rejects a potential overlap with an exclusive capture. An accepted pair of slices on the same owner has no shared byte when either capture is exclusive. The proof accounts for unknown endpoints.],
+  [#_evidence("ModalCorrespondence", "emitted_generic_result", "shared_bits", "generic_result_axis", "preserves_result", "contract_transitive", "projected_axis")],
+  [When several arguments may supply a generic result, the extracted join retains restrictions from each source. Two direct alternatives contribute ownership only if both own the value. Selecting a common callable signature preserves the joined restrictions.],
+  [#_evidence("ModalCorrespondence", "generic_steps", "generic_order", "result_sources", "lowered_result_sources", "generic_crossing")],
+  [Given the call's argument and binder lists and their decoded type occurrences, the result inherits each shared restriction independently of argument order. The proof identifies the conflicts at a subsequent call, assuming the supplied masks and occurrence checks.],
+  [#_evidence("ModalCorrespondence", "occurrence_key_exact", "occurrence_range", "emitted_occurrence", "mention_range_exact", "probe_exact")],
+  [The extracted scan checks names and reads each exposed child from the type, list and word arrays. Tuple components and named arguments are visible. A function signature or a sealed capsule hides its children.],
+  [#_evidence("ModalCorrespondence", "visits_exact", "visits_total", "visits_unique", "occurrence_answer", "occurrence_crossing")],
+  [For every lowered type in matching arrays, recursive calls to the scan have a unique answer. This derives the occurrence checks used above from the decoded wrappers and exposed children. The recursive dispatch and the call's argument and binder lists still require correspondence to the parser and checker.],
+  [#_evidence("ModalCorrespondence", "source_bits", "explicit_axis", "explicit_sources", "explicit_crossing")],
+  [An explicit type argument can add a restriction to a direct generic result. The extracted transfer uses the matching binder position. The proof takes the supplied type masks and root names as inputs.],
+  [#_evidence("ModalCorrespondence", "scoped_origins", "scoped_call")],
+  [With the caller's and callee's type parameters in scope, a parameter hides any nominal type with the same name. For lowered argument and formal types, the proof derives occurrence decisions, default requirements and order checks from the supplied arenas and the accepted declaration graph. It assumes the resolved call, type parameter lists and additional flow facts.],
+  [#_matrix-citations("", "GrammarNonMalleability", "Vesper.GrammarNonMalleability.LL", "concat_prefix", "first_sound", "follow_sound", "predict_sound", "prediction_unique", "trace_unique", "sweep_closed", "verified_trace", chapter: 1)],
+  [Once the FIRST and FOLLOW sweeps stabilize, disjoint predictions determine every production in a complete leftmost derivation.],
+  [#_matrix-citations("", "GrammarNonMalleability", "Vesper.GrammarNonMalleability.LL", "parse_sound", "parse_exact", "lookup_complete", "verified_parser", chapter: 1)],
+  [Any successful trace derives the entire input. With exact prediction entries and conflict freedom, terminals plus expansions give the exact budget. Token classification, parser recovery and correspondence to the Rust sets require separate checks.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate", "concat_iff", "body_iff", "included", "predictions_iff", "occurrence_checked", "rule_checked", chapter: 1)],
+  [The finite checker computes every predicted prefix and checks the suffix constraint after each occurrence against the exported facts.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate", "closed", "selected", "disjoint", "complete", "checked_parser", "decision_iff", chapter: 1)],
+  [Acceptance implies closure, conflict freedom and an exact decision for each predicted word. This does not require the submitted facts to be least fixed points.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate", "prefix_eq", "execute_eq", "checked_execution", "certified_execution", chapter: 1)],
+  [The bounded lookahead and reverse-stack execution agree with the derivation parser on successful traces for arbitrary inputs and budgets. The Rust exporter and executable comparison are separate checks.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate", "execute_extend", "short_derivation", "rejection_sound", chapter: 1)],
+  [More fuel preserves completed outcomes. A derivable input with too little fuel always exhausts the budget. Rejection rules out any complete leftmost derivation.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate.Wire", "symbols_roundtrip", "indices_roundtrip", "outcome_roundtrip", "fields_roundtrip", "same_outcome", chapter: 1)],
+  [Decoding preserves each tag and decimal index. An empty successful trace, rejection and exhaustion have distinct encodings.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate.Wire", "record_exact", "read_iff", "rows_iff", "file_exact", chapter: 1)],
+  [The reader returns a record list exactly when its fields exclude the delimiters and the input equals its canonical serialization. This includes the final line ending.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate.Wire", "put_eq", "add_choice", "add_rows", "add_facts", "loaded", chapter: 1)],
+  [Loading preserves rule and trace order, all FIRST and FOLLOW memberships and every recorded decision at its exact key.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate.Wire", "accepted", chapter: 1)],
+  [For any file accepted by these checks, the recorded decisions match exactly the predictions for the decoded grammar and facts. Each recorded outcome matches execution. For every input and budget, successful executions correspond exactly to complete derivations within budget.],
+  [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate.Casts", "cast_choices", "cast_prediction", "cast_execution", chapter: 1)],
+  [The replay checks the three `CastTail` alternatives beginning with `as%`, `as?` and `as|`. Their second-token choices are exactly the twelve integer targets. The proof relates these decisions to predictions and gives the execution step for every continuation, stack, trace and positive fuel budget.],
+  [#_evidence("BracketCorrespondence", "pass_markers")],
+  [The emitted parameter marker predicate shared by the ordinary and macro parsers accepts exactly the five explicit modes. The span tests separately check parameter names after comments and mode markers.],
+  [#_evidence("BracketCorrespondence", "wire_spellings", "wire_tag", "argument_word", "wire_argument")],
+  [The emitted contextual-word check recognizes exactly the packed spellings of the six endian wire types. With a lower-case token these spellings select a type argument.],
+  [#_evidence("BracketCorrespondence", "lower_head", "other_head", "dynamic_head", "dynamic_path", "float_index", "float_argument")],
+  [The extracted call decision distinguishes type arguments from indices using the supplied token kinds and contextual words. A qualified dynamic trait can depend on the third token. This assumes the lexer and significant-token selection supplied the correct input.],
+  [#_evidence("GroundCalls", "congruence", "extend", "reduction_exact")],
+  [A finite set of reachable calls admits a total interpretation exactly when equal inputs agree for each symbol.],
+  [#_matrix-citations("", "GroundCalls", "Vesper.LoopQualifiers", "infer_terminates", "greatest_inductive_subset", "trace_sound", "infinite_trace", "exit_sound", "encoded_trace_sound", "encoded_greatest", chapter: 1)],
+  [A sound partial solver preserves retained loop qualifiers. Total exact queries find the greatest inductive subset of the candidates. The encoding theorems require coverage and, for maximality, precision.],
+  [#_evidence("WordOverflow", "unsigned_add", "unsigned_sub", "signed_add", "signed_sub", "unsigned_product", "signed_product", "unsigned_quotient")],
+  [The unsigned order, signed sign-bit, widened product and quotient tests justify exact arithmetic on the interpreted words.],
+  [#_evidence("TypedPlaceRefinements", "value_lenses_disjoint", "swap_refinement_and_ownership")],
+  [Exchanging valid disjoint fields preserves the refinement and the multiplicities of owned identities.],
+  [#_evidence("UpdateCorrespondence", "version_iff", "prefix_check", "separate_iff", "check_iff", "authorized_unique", "has_owner", "licensed_compatible", "call_permissions")],
+  [The extracted version and overlap checks derive call permissions from authorized loans on resolved paths.],
+  [#_evidence("UpdateCorrespondence", "unchanged_iff", "frame_preserved", "applied", "obligations_iff", "dependent_call")],
+  [For a normal return, dependent obligations cover the new values and incoming edges from unchanged cells.],
+  [#_evidence("UpdateCorrespondence", "stored_word", "pooled_check", "pooled_loans", "path_certificate", "loan_certificate", "checked_call", "snapshot_havoc", "stale_alias_rejected", "overlapping_write_rejected")],
+  [Accurate path certificates connect pooled loan checks to graph updates. Stale aliases and conflicting writes fail the checks.],
+  [#_evidence("UpdateCorrespondence", "path_prefix", "typed_separation", "swap_permission", "checked_heap_swap", "checked_swap_step")],
+  [Given matching value representations, a checked swap of separate paths implements the typed step, preserves identities and leaves the other heap cells unchanged.],
+  [#_evidence("StrongUpdate", "Graph.update_iff", "Graph.allocate", "Graph.redirect_valid", "Graph.incoming_required", "Graph.alias_rejected", "Graph.call_result", "Graph.call_valid_iff")],
+  [Simultaneous updates check incoming dependencies and exclude conflicting permissions at resolved addresses.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.NestedAllocation", "encoded", "nested_calls", "lexical_nested", "captured", "Arm.saved_identity", "SysV.saved_identity", chapter: 1)],
+  [For the generated two-park prototype, the register assignments carry both lexical identities. On AArch64 and System V x86-64 these registers are preserved in the switch image.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.EvidenceUnwind", "trace_exact", "spills_separate", "lexical_unwind", "Arm.image", "Arm.lexical_park", "SysV.image", "SysV.lexical_park", chapter: 1)],
+  [With an allocated environment and correct register or stack-offset unwind rows, the linked AArch64 and System V switches preserve lexical evidence through a park.],
+  [#_evidence("HandlerEvidence", "depth_in_bounds", "lexical_load", "untouched", "spill_round_trip", "unwound_rejected", "checked_slot", "load_bounds")],
+  [Entry checks cover mode, depth and effect. The modeled slot displacement fits the ABI and a signed 64-bit immediate. Spills require disjoint writes.],
+  [#_evidence("HandlerGrades", "evaluator_matches_cps", "fuse_arena", "unguarded_fusion_changes_result")],
+  [Evaluation agrees with continuation passing for finite clauses. Arena fusion needs both a grade and enough space.],
+  [#_evidence("GhostCorrespondence", "emitted_target", "shadowed_call", "emitted_entry", "memo_sound", "checked_budget")],
+  [The totality walk checks lexical call targets. A shadowed name cannot justify erasure by matching the spelling of an intrinsic.],
+  [#_evidence("GhostCorrespondence", "append_budget", "sublist_budget", "perm_budget", "expand_decreases", "budget_accessible", "checked_termination", "scheduled_budget", "expand_progress")],
+  [For checked call records, expanding a pending ghost call decreases a finite budget, even when branches skip or reorder callees.],
+  [#_evidence("GhostCorrespondence", "emitted_slot", "keep_slot", "aligned", "relevance", "arguments", "drain", "no_silent_divergence", "trace_equivalence")],
+  [With matching formal and actual slots, the call projection preserves retained arguments and traces. No infinite sequence of ghost expansions intervenes.],
+  [#_evidence("OperationalGhostBridge", "erasure_trace_equivalence")],
+  [Checked ghost annotations preserve the traces of the polymorphic machine.],
+  [#_evidence("ArenaCorrespondence", "emitted_instance", "emitted_lift", "emitted_cps", "emitted_evaluator", "prelude_fusion")],
+  [The extracted continuation monad agrees with the model. Lifting respects sequencing in a lawful base monad. The graded evaluator and arena rewrite agree with the generated prelude on the stated program language.],
+  [#_evidence("ArenaCorrespondence", "check_exact", "candidate_exact", "aligned", "emitted_fusion", "selected_clause", "rejected_exhaustion")],
+  [The extracted checker validates handler, token, aligned address, cursor and charge. A candidate with nonzero alignment passes exactly when it fits. An accepted byte bump preserves the guarded clause. The modeled arena aborts on exhaustion.],
+  [#_evidence("ArenaCorrespondence", "dispatch_exact", "dispatched_bump", "dynamic_sequence")],
+  [The extracted linear operation agrees with the bump check for arbitrary machine words. Folding the operation over address-dependent requests with positive alignments preserves the modeled result, cursor and charge through exhaustion.],
+  [#_evidence("ArenaCorrespondence", "pattern_exact", "matched_source", "install_exact", "installed_source", "installed_work", "reader_exact", "installed_tree", "sites_exact", "installed_clause")],
+  [From the operation clause the extracted reader checks the binder positions, branch, tail block, arguments and expression edges. Given the AST accessors, operator names and decoded literals, a successful rewrite has the same address, cursor and byte charge as the guarded operation.],
+  [#_evidence("ArenaCorrespondence", "linked_refusal", "prefix_layout", "linked_total")],
+  [On either target, an allocation fails exactly when its alignment is zero or its padded end exceeds capacity in unbounded arithmetic. For every finite schedule, the linked calls either complete or stop at the first such request. The failed call leaves the cursor unchanged. The earlier reservations are disjoint and their total charge equals the cursor advance.],
+  [#_evidence("ArenaCorrespondence", "linked_dispatch", "linked_run", "linked_sequence")],
+  [Decoding either linked result at each request preserves the handler result, cursor and charge along finite schedules with positive alignments. The next request can depend on all earlier addresses.],
+  [#_evidence("ArenaCorrespondence", "unwrap_exact", "index_widen", "row_exact", "value_exact", "span_exact", "triple_exact", "u64_name_exact", "marker_exact", "suffix_exact")],
+  [Array reads and interned spans identify the exact bytes of the word type and parser marker. A source conversion with a nonempty operand span cannot supply this marker.],
+  [#_evidence("ArenaCorrespondence", "step_empty", "step_get", "midpoint_bounds", "hit_result", "span_binary_equation", "binary_lookup_exact")],
+  [The extracted type lookup follows the binary search equations for every 64-bit row count. Each miss at least halves the search interval or ends the search at a missing row. The result preserves the choice of midpoint even when duplicate spans disagree.],
+  [#_evidence("ArenaCorrespondence", "stored_span_step_exact", "stored_span_search_exact")],
+  [For every array, query, initial interval and 64-bit search budget, the direct array lookup and the generic lookup with the array reader return the same interval and type code.],
+  [#_evidence("ArenaCorrespondence", "span_code_exact", "span_entry_exact", "type_code_reader", "type_code_binary", "span_rows_exact", "stored_type_sound", "stored_type_exact")],
+  [The optimizer’s `type_code` reads the actual `TypeRow` array. A nonzero result comes from a matching row. The converse holds when the array length fits in 64 bits, the rows are sorted by span and matching rows agree on the code.],
+  [#_evidence("ArenaCorrespondence", "stored_word_type", "typed_operand")],
+  [A successful word read with nonzero syntax and type tags identifies the suffix operator, the zero-width operand, the exact literal bits and a matching checker row for the operator’s source span. This direction needs no sorting assumption.],
+  [#_evidence("ArenaCorrespondence", "ordered_row_exact", "append_type_exact", "type_rows_ready_exact", "append_checked", "table_prefix", "complete_table", "table_accepts", "table_ready_iff")],
+  [For any input whose word count fits in 64 bits, the extracted append operation and final guard accept exactly the complete tables with ordered span endpoints, lossless field conversions, sorted spans and consistent types for duplicate spans.],
+  [#_evidence("ArenaCorrespondence", "table_sorted", "table_consistent", "row_raw_iff", "type_code_source", "typed_operand_source")],
+  [For these tables a nonzero lookup result is equivalent to a matching triple in the original 64-bit input. A successful operand read identifies the matching words for the operator’s span in addition to the syntax and literal evidence.],
+  [#_evidence("ArenaCorrespondence", "table_loop_exact", "checked_type_rows_exact", "table_build_exact", "appended_size", "counted_rows", "checked_rows_count")],
+  [The total companion of the extracted table-building loop uses three control-flow blocks per complete triple and four more for entry, initialization, the last bound check and return. The proof covers every fuel value. Every completed run appends one row per complete triple, including for malformed input.],
+  [#_evidence("ArenaCorrespondence", "checked_rows_iff", "checked_lookup_iff")],
+  [For a word count that fits in 64 bits, the loop accepts a given table exactly when fuel is sufficient and the input encodes that entire ordered, lossless table. A nonzero lookup on an accepted table is equivalent to a matching input triple. The audit compares the proof definitions with the executable extraction and replays the total companions of the loop blocks.],
+  [#_evidence("ArenaCorrespondence", "block_run_iff", "block_run_unique", "table_step_fuel", "table_run_iff")],
+  [For control-flow graphs with distinguishable results, the proof assumes that the fuelled interpreter stops at zero fuel and that each positive step agrees with an executable return or transfer to one successor. Success is then equivalent to a finite execution within the fuel budget, with a unique result and step count. The table proof establishes these conditions from the emitted blocks and their total companions at every program point.],
+  [#_evidence("ArenaCorrespondence", "executable_table_trace", "executable_table_iff", "executable_table_lookup", "executable_operand")],
+  [The emitted table builder takes three steps per complete triple plus four steps, including for malformed input. For every representable input length, acceptance gives exact lookup of nonzero codes in the original words. A successful operand read then identifies the operator, literal, spelling and encoded type at its source span.],
+  [#_evidence("ArenaCorrespondence", "start_step_fuel", "start_run_iff", "start_halves", "start_trace", "start_cut", "start_companion")],
+  [For every table whose length fits in 64 bits, the emitted search for the first row at or beyond a lower bound finishes within 64 halvings. If row starts are ordered, the result separates all earlier starts from all later or equal ones, including duplicate starts.],
+  [#_evidence("ArenaCorrespondence", "window_exists", "window_exact", "window_complete", "window_word", "world_lookup_word")],
+  [With the caller’s two bounds or unbounded upper sentinel, a sorted table and ordered module endpoints, the scan covers exactly the world rows starting in the module. For ordered query offsets with a representable absolute end and a valid optimizer table, word lookup is equivalent to an unmasked matching world row ending within the module and carrying the named word type.],
+  [#_evidence("ArenaCorrespondence", "checker_word_iff", "reject_aliased_words", "reject_missing_type", "emit_one_exact")],
+  [The checker emits the word code precisely for an existing named type with no arguments whose symbol matches its registered `u64` and neither of the two smaller unsigned names. Each input row is filtered by the module bounds and the supplied intrinsic mask.],
+  [#_evidence("ArenaCorrespondence", "checker_step_fuel", "checker_run_iff", "checker_trace", "checker_completion")],
+  [Across the nine emitted program points, a successful scan takes five steps per input row plus four fixed steps. Such a scan exists exactly when every requested position has a row, including positions filtered out later.],
+  [#_evidence("ArenaCorrespondence", "extend_word_iff", "emit_word_iff", "checker_provenance", "checker_absolute")],
+  [Starting with an empty output, a word triple occurs exactly when some retained row carries that code and those offsets. If the input index range and queried absolute end fit in 64 bits, the equalities hold at the unwrapped world index and byte offsets.],
+  [#_evidence("ArenaCorrespondence", "checked_lookup_word", "checked_operand_source", "selected_checker_words")],
+  [When the emitted checker and optimizer table scans succeed, the word lookup has this same provenance. For the word tag 3, selecting a request requires such type rows for the call, cursor, amount and limit. The proof takes the checker’s type and expression tables, window, name IDs and intrinsic mask as inputs.],
+  [#_evidence("ArenaCorrespondence", "checked_word_exact", "checked_word_read", "stored_word_exact", "checked_words", "pair_exact", "operators_exact", "clause_operators", "checked_install")],
+  [The installation proof checks three typed words and the spellings of the comparison and both wrapping additions. It uses the same labelled effect and state binder as the selected handler.],
+  [#_evidence("ArenaCorrespondence", "length_exact", "entry_exact", "adjacent_rejected", "binding_exact", "argument_exact")],
+  [A list read checks its own length even when the next index exists in the shared pool. The projected binder and positional argument checks reject missing rows.],
+  [#_evidence("ArenaCorrespondence", "indexWord_exact", "space_exact", "append_word_exact", "append_block_exact", "staged_exact", "staged_indices")],
+  [With room below the missing-index marker, staging appends five expression rows and two literals. Both new roots have fresh indices and all earlier rows retain their values.],
+  [#_evidence("ArenaCorrespondence", "commit_exact", "commit_frame", "commit_rejected", "committed_work")],
+  [A rejected commit leaves the staged expression array intact. An accepted commit replaces only the selected handler row, and its checked address and state preserve the dispatch charge.],
+  [#_evidence("ArenaCorrespondence", "stage_tail", "commit_ready", "typed_install")],
+  [Given a checked call, a typed cursor, a valid bump and room in both arrays, the two replacement reads succeed. The commit updates the selected handler and preserves the dispatch charge.],
+  [#_evidence("ArenaCorrespondence", "term_exact", "decode_exact", "signed_bits", "row_present", "plan_present", "decoded_linked")],
+  [A decoded plan must supply all five rows in its operation, signed data and child columns. Every parent follows its children. The checked values agree with either linked allocator leaf on the address, alignment, next cursor and work.],
+  [#_evidence("ArenaCorrespondence", "stored_word_eq", "tail_at_exact", "stage_result_exact", "install_exactly", "install_atomic")],
+  [The optimizer reads the two new words through the same marker and type checks as the original request. On any refusal, both arrays equal their original contents.],
+  [#_evidence("ArenaCorrespondence", "result_ok", "install_dispatch", "decoded_install")],
+  [With room for the fresh rows and a checked call and cursor, an accepted plan leads to a successful installation. The installed state and address agree with the linked result and the charge is preserved.],
+  [#_evidence("ArenaCorrespondence", "span_size_exact", "span_item_exact", "effect_at_exact", "operation_at_exact", "parameter_at_exact", "declaration_at_exact")],
+  [List reads use the declared span in the shared pool. Effects, operations, parameters and declarations come from the selected rows.],
+  [#_evidence("ArenaCorrespondence", "clause_at_exact", "pattern_kind_exact", "binding_at_exact", "argument_at_exact", "word_type_exact", "eligible_exact")],
+  [The optimizer reads the clause and binders from the syntax tree. It selects a function body only after reading the function and its closed effect row. Missing lists have length zero, as in the AST library.],
+  [#_evidence("ArenaCorrespondence", "concrete_signature", "concrete_handler")],
+  [The handler and signature checks relate the actual pattern, effect, function, parameter and type arrays to the operator name, literal type spelling and declaration shape.],
+  [#_evidence("ArenaCorrespondence", "read_eligible", "body_step_fuel", "body_run_iff", "executable_next_eligible", "next_eligible_fuel")],
+  [The emitted module scan returns the first eligible function body in the requested half-open interval and advances past its item, or reports exhaustion. For all bounds, including reversed intervals, the nine emitted control-flow equations agree with their total companions. Five steps per item in the interval plus five fixed steps suffice.],
+  [#_evidence("ArenaCorrespondence", "body_trace_total", "body_trace_exact", "ast_body_frame", "ast_body_trace")],
+  [Repeated scans from the first item at the returned cursors visit every eligible position once in source order, provided the item count fits in 64 bits. Different positions may share a body. Writes to expression and literal tables leave this eligibility test and the bound unchanged.],
+  [#_evidence("ArenaCorrespondence", "clause_limit_exact", "select_exact")],
+  [The extracted selector checks the operator spellings, handler, declaration, call, clause and all three input words. A successful selection determines the request using those reads.],
+  [#_evidence("ArenaCorrespondence", "selected_source", "selected_install", "successful_install")],
+  [Using the checked accessors, selection and a valid bump determine the branch, continuation arguments and byte charge. With space and a decoded plan, installation succeeds and agrees with the linked allocator. Every successful installation also implies that the candidate passes the bump check and that both staged reads agree with it. These results assume the supplied callbacks implement the indicated reads.],
+  [#_evidence("ArenaCorrespondence", "fresh_edges", "word_frame", "published_reads")],
+  [The new operands lie beyond the original handler index. Reading the published tree after the handler write yields the same address and cursor as reading the staged arrays.],
+  [#_evidence("ArenaCorrespondence", "node_projection", "value_projection", "ast_signature_exact", "ast_declaration_exact", "ast_scan_exact", "ast_allocator_exact")],
+  [The direct expression and literal reads agree with their projections. For every starting index and unsigned budget, the declaration scan over the AST agrees with the generic scan, including missing, duplicate and incompatible declarations.],
+  [#_evidence("ArenaCorrespondence", "ast_handler_exact", "ast_call_exact", "ast_sites_exact", "ast_read_exact", "ast_limit_exact", "ast_request_exact")],
+  [For the supplied text, tags and type rows, the direct selector on the compiler's AST returns exactly the same optional request as the selector parameterized by reads from that AST. This includes rejection.],
+  [#_evidence("ArenaCorrespondence", "ast_rewrite")],
+  [Successful direct selection and installation imply the source continuation, published reads, aligned address, charge and linked reply under the same size and handler-tag hypotheses. The proof assumes the supplied interner bytes and inferred types. It does not establish their provenance.],
+  [#_evidence("ArenaCorrespondence", "interner_request_exact", "interner_install_exact", "interner_install_frame")],
+  [The selector and installer wrappers both read the UTF-8 bytes of the compiler’s own interned text. The installer writes only expression and literal tables. The interner, item order, eligibility and traversal bound remain unchanged.],
+  [#_evidence("ArenaCorrespondence", "interner_spelling", "interner_operators", "reject_interner_operator")],
+  [Each selected comparison and both wrapping additions have actual start and stop offsets whose UTF-8 slices decode to the required operators. If either proposed operator identifier fails that test, the selector rejects the request. This soundness result does not require a correct hash index.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "visit_exact", "visit_covers", "first_empty", "indexed_available", chapter: 1)],
+  [A linear probe visits every slot of a power-of-two table. A free slot exists under the table occupancy bound.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "preserve_slots", "indexed_extend", "empty_indexed", "index_has_target", "indexed_insert", "reindexed", "rebuild_total", chapter: 1)],
+  [Writing the first empty slot preserves reachability of earlier symbols. Repeated writes can rebuild an index for every fitting hash array, including collisions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "grow_inner_empty", "grow_inner_busy", "grow_outer_read", "grow_outer_done", "grow_over_chain", chapter: 1)],
+  [The emitted inner rehash loop walks the occupied prefix of a probe chain and writes the current ID at the first empty slot. The outer loop reads each stored hash in order.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "grow_rebuild", "grow_start", "grow_exact", chapter: 1)],
+  [Given a power-of-two table with room for the hashes, doubling its representable capacity and reinserting each hash establishes the index invariant and preserves all spellings. Both loops agree with their fuel companions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "free_slot", "text_append", "spelled_at", "row_before", "row_last", "appended_rows", "appended_fits", "appended_active", chapter: 1)],
+  [Appending fresh UTF-8 text extends the offsets and hashes by one row. Old spellings stay unchanged. The new row spells precisely the inserted text, even if it is empty.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "locate", "planned", "intern_hit", "finished", "intern_new", chapter: 1)],
+  [The emitted insertion probe either reuses an existing identifier or reaches the first vacancy. In the latter case the compiler writes the new slot and tests whether it needs to grow.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "expand_iff", "insert_slots", "intern_exact", chapter: 1)],
+  [With space in the integer representations for an extra symbol, the next word read and the appended text, insertion preserves all old identifiers, the hash and spelling invariants, and a load factor at most one half.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "capacity_run", "blank_active", "empty_slots_exact", "initialize_exact", "new_exact", chapter: 1)],
+  [For every unsigned capacity request, the emitted initializer computes a power-of-two slot count and initializes the empty table invariant in the extracted array semantics.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "added_total", "added_exact", chapter: 1)],
+  [Every finite list that fits the symbol and byte bounds can be interned. Each such insertion history retains earlier symbols, establishes the table invariants and represents every input string.],
+  [#_evidence("ArenaCorrespondence", "active_ready", "built_operator_ids", "built_selected_ids")],
+  [A table built from a fitting list containing both operators yields identifiers accepted by the selector. For an AST with an emitted insertion history, a successful selection uses exactly the identifiers returned by lookup. Linking all parser histories to these calls and establishing physical memory availability remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "initialized_empty", "registered_rank", "registered_step", "registered_history", chapter: 1)],
+  [The identifier returned by each insertion is the zero-based position of the spelling in the list of distinct names in order of first occurrence. Repetition and index growth preserve these positions.],
+  [#_evidence("ArenaCorrespondence", "registered_lookup", "registered_operators", "missing_registration", "selected_registration")],
+  [For a representable insertion history from the emitted initializer, lookup of each fitting string returns precisely that position or reports absence. The operator pair is absent exactly when the history lacks `<=` or `+%`. A selected request uses the positions of both names.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fold_stop", "fold_next", "fold_run", "folding_exact", "fold_total", chapter: 1)],
+  [When the AST lowerer builds its constant-folding operator table, the generated loop interns the emitted spelling at each index and writes the corresponding first-occurrence identifier. This holds for any initial history and sufficient symbol and byte space.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fold_members", "wrap_spelling", "added_append", "folded_history", chapter: 1)],
+  [The folding table includes `+%` and omits `<=`. Its insertion sequence composes with earlier and later registrations.],
+  [#_evidence("ArenaCorrespondence", "folded_operators")],
+  [After that loop and any subsequent registrations, a successful pair lookup returns the very same wrapping-add identifier as the folding table. Lookup fails exactly when no other registration supplied `<=`. This does not establish which programs invoke the loop.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "at_exact", "wide_exact", "token_dispatch", "range_exact", "pushed_span", chapter: 1)],
+  [The emitted name dispatch masks the contextual word from the token's symbol. It reuses a mapped identifier or selects the range between adjacent token starts. The range proof requires representable indices and offsets.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "slice_exact", "mapped_skip", "source_boundaries", chapter: 1)],
+  [For any three consecutive strings the middle UTF-8 byte interval has valid boundaries and decodes to the middle string. The source-call relation requires valid byte bounds and excludes a mapped token.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "register_text_exact", "source_call", "call_history", chapter: 1)],
+  [The emitted registration function returns the identifier from interning the supplied view. Given adjacent token offsets for a source word, no symbol tag and sufficient table space, the source arm registers exactly that word.],
+  [#_evidence("ArenaCorrespondence", "token_lookup", "token_and_fold")],
+  [Later insertions preserve this identifier. A source call for `<=` followed by creation of the folding table determines both operator identifiers across intervening and later insertions. This assumes the enclosing parser follows the specified dispatch and its runtime view agrees with the byte interval.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "utf8_byte_bound", "source_byte_bound", "leader_exact", "emitted_boundary", "string_boundary", chapter: 1)],
+  [For every UTF-8 string whose length fits in a machine word, the emitted `Str` and `String` boundary checks agree with Lean's valid byte positions at every index.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "accepted_iff", "rejected_no_call", "slice_bytes", "accepted_registration", chapter: 1)],
+  [An ordered pair of accepted positions determines the exact bytes and length of a valid slice. For a dispatched source range within the interner's capacity bounds, these checks characterize the source-call relation and the registered symbol names those bytes. This assumes the runtime view implements the slice operation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "memory_boundary", "slice_ir_exact", "memory_view", "memory_accepts", "memory_registration", chapter: 1)],
+  [The native string-view builder's word operations and branches select the source bytes and zero capacity on success. Invalid ranges and non-boundaries select distinct fault codes. The hosted handler terminates. The empty view describes the continuation only if a handler returns. Under the header, address and memory assumptions, successful token registration names exactly those bytes. The translation checks the emitter's block structure and interprets its instructions. Machine instruction selection and runtime fault handling remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "read_plus", "read_le", "read_mask", "field_exact", "lane", "head_mask", chapter: 1)],
+  [The emitted lexer table and indexed access yield the packed entries for `+` and `<`. The proof relates the masked index and each byte of a little-endian word to its position.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lead_le", "lead_add", "le_scan", "add_scan", "window_byte", "window_start", "le_bytes", "add_bytes", chapter: 1)],
+  [Starting at either operator, a zero-padded word determines the bytes tested by the emitted punctuation classifier. Both operators have non-identifier kinds.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "update_scan", "arithmetic_scan", "pushed_registration", "scanned_registration", chapter: 1)],
+  [The punctuation branch selects `+%=` before `+%`. For `<=` and non-assignment `+%`, two consecutive token writes determine the registered source bytes and identifier. The result assumes the lexer reaches that branch with the specified word and enough capacity, and that the caller uses the resulting source span.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "octet_or", "octet_shift", "packed_lane", "packed_window", "little_endian", chapter: 1)],
+  [Each byte of the packed word is its source byte or zero beyond the end. For a full eight-byte interval the packed value is exactly Lean's little-endian read.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "offset_shift", "append_byte", "read_step", "read_loop", "slow_window", "read_eight", "loaded_window", chapter: 1)],
+  [Both the opened executable blocks and their fuel companions give this result on the fast and short-tail paths when the last byte index fits.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "header_exact", "not_header", "route_operators", "operator_profile", chapter: 1)],
+  [The emitted byte-order-mark and shebang checks leave both operators to punctuation handling. Profile-specific error recovery preserves both token kinds.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "symbol_write", "pair_writes", "dispatch_pair", "lexer_registration", chapter: 1)],
+  [At a reached source offset the classified and raw paths both give the source range for `<=` or non-assignment `+%`. Composing that range with registration requires two successful token writes, aligned columns and sufficient space. Given the original string in memory, the emitted view addresses exactly the registered bytes. Deriving the cursor from the outer loop and checking the linked instructions remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "observed_exact", "entered", "cursor_stop", "cursor_eof", chapter: 1)],
+  [The loop projection uses the emitted initializers and EOF write. Both unfolded readers converge to the same input as the fuelized definitions for every cursor in a source smaller than $2^32$ bytes.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cursor_frame", "cursor_guards", "columns_step", "operator_at", "narrow_back", "prior_row", "cursor_step", chapter: 1)],
+  [The token and diagnostic limits exclude the corresponding failure paths. On a successful step, columns stay aligned and a later write closes the preceding range without changing earlier ones.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cursor_pass", "cursor_trace", "cursor_reached", "completed_row", "completed_registration", chapter: 1)],
+  [For each non-EOF row in a successful finite pass of the projected control flow, its recorded start witnesses an actual cursor visit. At a `<=` or non-assignment `+%` start the final kind, range, addressed bytes and registration agree. The projection checks the emitted control flow in both optimization modes and permits arbitrary unrelated scanner results, diagnostic counts and identifier payloads. It does not prove those recognizers, whole-lexer termination, the IR decoder or subsequent parser decisions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "tk_exact", "index_step", "index_rows", "index_exact", "parser_input", chapter: 1)],
+  [For arbitrary tables the emitted parser initializer and the full indexing loop agree with their fuel companions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "sig_bound", "same_rank", "ranked_rows", "significant_index", "skip_row", "skip_rows", "bump_index", chapter: 1)],
+  [The shared rank lookup and the event-producing token consumer select the same non-EOF row across any trivia gap when token indices fit.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "visible_split", "visible_count", "visible_rows", "rank_at", "lookahead_exact", chapter: 1)],
+  [At any in-bounds cursor, including the table end, raw token rows filtered for trivia give exactly the same lookahead as the emitted rank and index tables. The final-row fallback agrees when the offset exceeds the available rows. Table size and offset must fit in 32 bits.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "token_bits", "arguments_at", "bracket_lookahead", "parsed_bracket", "argument_decision", chapter: 1)],
+  [For every such position the emitted generic-call test on the initialized parser reads the specified significant kinds and high word bytes. The open and fuelized forms agree with the argument predicate at sufficient fuel, including the float-constructor exception.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "member_kind", "member_open", "member_fuel", "member_runs", "member_exact", chapter: 1)],
+  [For arbitrary start and end indices, the emitted associated-member scan and its fuel companion compute the same decision. Sixteen control-flow blocks per remaining token plus one such allowance for termination suffice at the loop header.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "member_trivia", "member_depth", "member_natural", "member_opening", chapter: 1)],
+  [At an opening bracket the scan ignores trivia and counts nested brackets without overflow. The next significant kind after the matching close must be a double colon. Missing or unbalanced input ending before the match gives a negative decision.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "member_call", "member_call_exact", "raw_decision", "indexed_call", "parsed_call", chapter: 1)],
+  [The emitted postfix decision combines that scan with the expression head, the previous raw token kind and the generic-call predicate. Both generated forms agree on the initialized parser at every in-bounds position with 32-bit token indices. This does not prove parser reachability, recovery or construction of the resulting syntax tree.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "position_step", "position_rows", "positions_exact", "position_frame", "position_hit", chapter: 1)],
+  [The lowering pass records the last event position for each represented token in range. Resizing and writing the table preserve the parser state and cursor.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "ahead_step", "ahead_rows", "ahead_exact", "positioned_offset", "indexed_ahead", chapter: 1)],
+  [For every event array whose length fits in a machine word, the generated index test and its fuel companion read the suffix at the recorded offset. A last occurrence with a 32-bit event position gives the exact suffix after the token.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "marker_words", "event_choice", "reads_index_iff", "marker_choice", "appended_ahead", "trace_index", "bracket_stream", chapter: 1)],
+  [The front end emits the bracket token event after any intervening trivia. For 31-bit token indices and an event stream shorter than $2^32$ entries whose later events do not repeat the bracket token, the lowering test succeeds exactly when the next non-trivia event opens an expression or denotes the range operator. This characterizes the test on its input stream. A proof that every parser branch constructs the required stream is still open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "replace_event", "shift_step", "shift_done", "shift_all", "checkpoint_exact", chapter: 1)],
+  [For every valid checkpoint and every representable original event count, the emitted backward copy inserts the node marker at that checkpoint. It preserves both the prefix and suffix, including insertion at either end.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "indexed_frame", "ordered_parser", "advance_order", "path_order", "marker_bound", "emitted_order", "checkpoint_order", "checkpoint_emits", "bump_emits", chapter: 1)],
+  [The initialized parser has an empty token sequence. A successful token consumption across trivia extends it in order. Appending node starts and finishes or inserting a start at a valid checkpoint does not change the token sequence. Token and node codes must fit the event representation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "event_fresh", "event_exists", "ordered_ahead", chapter: 1)],
+  [When token events enumerate the consumed rows in order, every consumed token has a unique event. For an in-range lowering cursor on such a token, the event table and index decision need no separate occurrence or uniqueness hypothesis. Preservation across the full parser remains to be checked.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "drain_done", "drain_one", "next_pos", "drain_reaches", "drain_bounds", "drain_cost", "drain_exact", chapter: 1)],
+  [The emitted exhaustion loop and its fuel companion stop at the first end-of-file row or the table bound. They terminate even for an empty or truncated table. Each consumed token costs five control-flow blocks, with four more to stop and two to enter.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "drain_frame", "drain_order", "drain_last", "flat_module", "limited_parser", chapter: 1)],
+  [Only the cursor and the event array change during this loop. For 31-bit token indices, its writes preserve token order. The limited-input path composes the initializer, module markers and loop to produce exactly the consumed leaves between the markers. A sole final end-of-file sentinel is excluded. The surrounding profile and diagnostic branches still need a proof.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "trivia_done", "trivia_terminal", "trivia_walk", "trivia_total", "bump_after", "bump_total", chapter: 1)],
+  [At any valid cursor in an ordered stream of at most $2^31$ token rows, trivia skipping and the ordinary token writer preserve order and keep the cursor within bounds. They also terminate on all-trivia input, at end of file and with no sentinel.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "restore_done", "restore_one", "restore_prefix", "restore_suffix", "restore_all", "restore_exact", chapter: 1)],
+  [Both scope restoration loops terminate for every mark and every trail length representable in a machine word. They retain the prefix up to the mark and leave the other scope and the parser and event fields unchanged.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "names_top", "names_lower", "names_test", "names_next", "names_brace", "names_skip", "names_function", "names_name", "names_head", chapter: 1)],
+  [The contextual name scan detects a top-level test block on significant rows and checks for a lowercase name after the function keyword. It respects the test inclusion setting.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "names_control", "names_for", "names_loop", "relay_names", "names_insert", "names_control_word", "names_braces", "names_step", "names_all", chapter: 1)],
+  [For every row, the emitted scan and its fuel companion agree on the four contextual control words, the existing-binding check, brace depth and the end of a skipped test block.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "name_frame", "scan_frame", "item_names_exact", "contextual_exact", chapter: 1)],
+  [The complete contextual scan can change only the value counts and their trail. The rank, significant rows, cursor and prior events survive the scan.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "editor_exact", "indexed_editor", "diagnostics_empty", "editor_parser", chapter: 1)],
+  [On replacing the editor’s token table, the emitted reset restores both scopes, clears diagnostics and events, and rebuilds the significant rows. With representable trails and fewer than $2^32$ token rows, every in-bounds cursor and 32-bit lookahead agrees with the raw replacement table, including the end-of-file default. This result covers reset before item recovery.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "range_split", "range_finished", "range_one", "range_rows", "ranged_exact", chapter: 1)],
+  [The generated range copier terminates after copying each row in the half-open interval once. It appends an end-of-file row even when the interval is empty or reversed.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "copied_columns", "copied_sizes", "copied_end", "copied_at", "read_u8", "copied_values", chapter: 1)],
+  [Every copied row retains its kind, start, contextual word and symbol for source ranges within the token table. The three output columns have equal lengths.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "end_at_next", "sentinel_offset", "copied_span", "copied_name", chapter: 1)],
+  [For a valid source interval ending before a recorded row, setting the sentinel offset to the end of the last copied token preserves each token’s source span and name dispatch for every symbol map.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "prepare_exact", "reset_exact", "runs_range", "post_lookahead", "range_lookahead", chapter: 1)],
+  [The emitted editor and batch initializers, range copier and reset functions compose to give exact raw lookahead at every valid cursor. The resulting table and the lookahead offset must fit 32 bits.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "copied_operator", "range_dispatch", "range_registered", chapter: 1)],
+  [Given a completed lexer trace and an identified `<=` or `+%` row in the copied interval, both reset profiles preserve its binding power, decision at every minimum precedence, source range and interner registration. This includes the final copied row. The surrounding declaration parse and general lexer trace construction remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "attempt_exact", "attempt_write", "rejection_columns", "finish_rows", chapter: 1)],
+  [With a positive token budget, token exhaustion replaces the last kind and clears its symbol when classified. Diagnostic exhaustion appends an error row. Both exits keep the active columns aligned through the final end-of-file write.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lex_rows_total", "unlimited_writes", "lex_table_total", "lex_table_read", "transfer_rows", "lex_table_exact", chapter: 1)],
+  [For source lengths below $2^32$ the extracted outer lexer loop makes at most one back edge per permitted token, even if a recognizer repeats a position. The executable and fuel word readers give the same table at sufficient depth. Every unlimited result supplies a completed trace and the exact source name for each arithmetic operator at a recorded row boundary. Other token recognizers and identifier updates still supply their results at the checked control-flow joins.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "valid_limits", "emitted_preflight", "rejection_facts", "emitted_bounded", "entry_arguments", "default_arguments", chapter: 1)],
+  [The preflight check selects the first failed bound in order. A rejected source gets an empty table and one additional E0003 at the start of the source. The four bounded calls and both default calls forward their exact profile, symbol policy and limits. The report formatter supplies the message bytes.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "scan_present", "projected_table", "default_tables", "entry_tables", "entry_read", chapter: 1)],
+  [For source lengths below $2^32$, the extracted public calls use the same outer loop and initial diagnostic count. Every permitted input with an unlimited table retains each recognized arithmetic operator at a recorded byte offset.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "attempt_preserves_rejection", "rows_preserve_rejection", "entry_accepted_iff", "entry_execution", chapter: 1)],
+  [The bounded calls reject exactly when preflight fails. A later token or diagnostic overflow keeps the source accepted. For every accepted result the executable and fuel word readers yield the same token table at sufficient depth, subject to the outer loop’s recognizer and identifier inputs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "label_step", "label_progress", "labels_clear", "cleared_frame", "label_execution", chapter: 1)],
+  [Removing an obsolete diagnostic label strictly shortens the label array. Each emitted iteration keeps all diagnostic rows while trimming both label columns. The executable and fuel equations terminate with the same replacement diagnostic.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "label_index", "dropped_label", "cleared_labels", chapter: 1)],
+  [With a representable label count, the removed suffix consists exactly of the trailing labels at or above the cutoff. Each removal truncates the label text at the corresponding offset.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "push_full", "push_room", "push_exact", "retained_code", chapter: 1)],
+  [When the positive diagnostic cap is full, the limit diagnostic replaces the final row. Otherwise it appends a row. This count assumes the incoming table is within budget.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "halt_call", "exhaust_exact", "depth_call", "depth_exact", "exhaustion_frame", chapter: 1)],
+  [Entering at the depth limit and recording a taller expression trigger the same exhaustion procedure. It marks the parser halted, emits E0003 at the current token start and drains the unconsumed leaves. A repeated halt preserves the state. For an ordered input with at most $2^31$ token rows, the resulting token events stay ordered. Message formatting and the full recursive parser remain outside the proof.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "expr_caller", "expr_fuel", "refused_call", "accepted_call", "wrapper_total", chapter: 1)],
+  [The expression, primary, postfix and binary operand entry points apply the same depth check. Refusal skips the inner operation. On admission the caller passes the original precedence and pipeline arguments, restores the previous depth and checks the returned expression height.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "halt_depth", "wrapper_depth", "unit_caller", "unit_fuel", "unit_total", chapter: 1)],
+  [All four callers restore the incoming depth on every return, including exhaustion. The type argument and pattern entry points also restore it for arbitrary inner results.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "header_caller", "header_fuel", "header_total", "binary_entry", "halt_order", "wrapper_order", chapter: 1)],
+  [Restricted expressions set the header flag. Delimited expressions clear it for the surface profile. Both restore it afterwards. The binary entry passes its minimum precedence with pipeline mode off. Given ordered token events, an unchanged token table and count through the inner operation, and at most $2^31$ token rows, the four expression callers preserve order. The inner grammar operations still need their own preservation proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "select_option", "select_cast", "select_power", "select_guard", "guard_split", "infix_dispatch", chapter: 1)],
+  [At each iteration the generated parser reads the token and any surface extension. A nonzero extension wins, then casts, option operators and the ordinary precedence table. A zero power or a power below the minimum returns the unchanged left operand and parser. Otherwise both extracted executions pass the same metadata to the height check.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "core_operator", "arithmetic_guard", "arithmetic_dispatch", "infix_height", "infix_gate_exact", "infix_kind", chapter: 1)],
+  [For every shared minimum the core decision to continue on `<=` or `+%` equals the AST lowerer's decision. The next check exhausts on left height at or above the cap before trying recursion. The proof executes the diagnostic and trivia paths and identifies the cast and ordinary successors.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lower_flags", "lower_power", "lower_decision", "power_slots", "floor_power", "power_guard", "binary_core", "unknown_operator", chapter: 1)],
+  [The core parser and AST lowerer agree for every byte-sized token kind and minimum binding power. The result includes operator flags, enabled state, associativity, the next minimum and the AST node tag. Kinds outside the 128-slot table now have zero binding power and cannot alias an operator.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "infix_place", "infix_consume", "infix_direction", "infix_read", "infix_read_total", "infix_operand", "infix_operand_total", chapter: 1)],
+  [The ordinary path checks a wrapping update's left side, consumes the extension or skips trivia and bumps the token, then selects a full expression, an equal floor for option operators or a tighter floor for ordinary operands. The proof uses the generated recursive wrappers with typed imports for their inner bodies.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "rhs_entry", "core_dispatch", "core_operand", "core_iteration", chapter: 1)],
+  [From the core loop head the proof identifies the exact return, cast entry or state after the right operand. It supplies sufficient fuel independently of the continuation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "infix_result_kind", "infix_height_value", "infix_purity", "result_fields", "infix_insert", "infix_assemble", "marker_frame", "surface_assemble", chapter: 1)],
+  [The loop reconstructs a binary, assignment or checked write with the original source span, computed purity and exact height increment. For a valid surface checkpoint in a representable event array, the generated insertion places the pipeline or dotted marker before the expression and appends its finish. This preserves ordered token events.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "bump_ready", "infix_record", "record_exact", "record_order", "infix_return", "cast_step", "cast_total", chapter: 1)],
+  [A valid cast consumes its target. An invalid target runs the error handler and consumes a remaining lower or upper identifier. Cast and ordinary result paths return to the loop through the generated height check. The height check preserves ordered leaves for token counts at most $2^31$.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "loop_reply", "loop_cost", "core_step", chapter: 1)],
+  [A complete core iteration stops or advances to the same value and parser state in the open and fuel-indexed equations. The fuel calculation follows both back edges, including error recovery.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "room_halt", "room_skip", "room_operand", "room_record", "height_max", "widened_nat", "result_grows", chapter: 1)],
+  [For a core parser whose depth cap leaves room for the largest three-level increment in a 32-bit height, trivia, exhaustion and height checks preserve that condition. Recursive wrappers also preserve it when their imported bodies do.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cast_grows", "combine_grows", "iteration_progress", "trace_exists", "trace_replay", "trace_unique", "loop_total", chapter: 1)],
+  [On every live back edge the left height strictly increases. A halted parser has rank zero. These facts give termination, a unique result and sufficient fuel for the actual core infix loop from any left operand and shared minimum, provided error and recursive callbacks preserve the core profile and height condition. The remaining parser, including the imported bodies, still needs verification.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "prefix_decision", "prefix_split", "prefix_postfix", "prefix_unary", "prefix_exact", "start_shape", chapter: 1)],
+  [The generated parser saves the event checkpoint before testing the four unary starts. A unary start consumes its token and calls binary parsing at power 24. Otherwise the postfix wrapper receives the incoming pipeline flag. The proof checks source span, height and purity, including folding a negated integer.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "room_wrapper", "prefix_room", "trace_room", "binary_inner_total", "inner_unique", "binary_return_depth", "binary_operand_total", chapter: 1)],
+  [The inner binary program reaches a unique result from its opening token. The operand wrapper restores depth and agrees with the generated fuel equations when supplied that program. This uses a shared byte-sized minimum and the core and height conditions above for all imported inner bodies, including postfix. The recursive imports still need correspondence to their concrete bodies.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "error_call", "error_exact", "error_frame", "error_room", "error_handler", "error_bound", "binary_with_errors", chapter: 1)],
+  [The generated parser error handler leaves a halted parser untouched. A live parser with room appends E0002 at the current token with the supplied UTF-8 message. A full parser enters diagnostic exhaustion. The executable equations and the fuel definitions agree on this behavior for all caps. This supplies the error callback in the binary proof. The recursive parser bodies still require their own correspondence proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "decimal_step", "decimal_bound", "decimal_exact", "decimal_ready", "digit_code", "decimal_read", chapter: 1)],
+  [For every unsigned 64-bit value, twenty recursive layers suffice for the extracted decimal writer to append the canonical digits. They read back to the original number, and only zero starts with zero.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "render_exact", "render_handler", "parser_limit", "lexer_limit", "emitted_diagnostic", "binary_diagnostics", chapter: 1)],
+  [The generated formatter appends the resource name, limit, observed amount and retained byte count. The lexer preflight supplies the observed count. Parser exhaustion uses the wrapping successor of the limit, and its diagnostic stores the exact bytes after any retained messages. Both diagnostic callbacks now have generated witnesses for the core binary loop.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "place_language", "place_open", "place_fuel", "place_predecessor", "place_rows", "place_runs", "place_exact", "place_recognized", chapter: 1)],
+  [The generated backwards scan skips trivia and recognizes exactly a root name followed by zero or more dot and field pairs. The name test includes contextual keywords. Only the root can be `self`.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "place_table", "place_decision", "lower_place", "binary_places", chapter: 1)],
+  [The core parser and lowerer agree on wrapping updates when their token and index columns, token count, cursor and left span start agree. The parser reports an error for a wrapping update to an invalid path. The shared state and recursive body invariants remain to be proved for the whole pipeline.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fixed_factor", "fixed_byte", "fixed_mark", "bom_bytes", "fixed_source", chapter: 1)],
+  [At the start of the source, bytes `ef bb bf` form the three-byte UTF-8 mark. The scanner takes `??` and `!?` in two bytes. A missing second byte cannot complete either pair. These choices follow the generated route, byte table and end-position arithmetic.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "transport_rows", "fixed_observed", "fixed_table", chapter: 1)],
+  [For every bounded run, the projected loop with these choices agrees at sufficient depth with the executable reader equations and their fuel companions. Other recognizers, including strings and identifiers, still supply their own results.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "line_step", "line_total", "line_exact", "shebang_route", "shebang_bytes", "shebang_factor", chapter: 1)],
+  [The generated scanner takes `#!` only at the start of the source or immediately after the initial UTF-8 mark. The line loop stops before the first carriage return or line feed, or at EOF. Its remaining byte count plus one bounds the required iterations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "recognizer_observed", "shebang_source", "shebang_end", "shebang_observed", "shebang_table", chapter: 1)],
+  [The two-byte marker and the line end determine the shebang token and its range. The bounded scanner with this recognizer agrees with both generated reader forms at sufficient depth.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cast_factor", "cast_letters", "cast_lead", "cast_route", "cast_source", "cast_scan", "cast_observed", "cast_table", chapter: 1)],
+  [The three-byte cast spellings agree with the emitted lower-case dispatch. Each consumes exactly its three source bytes. At sufficient depth each bounded scanner run agrees with both generated reader forms.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "target_complete", "target_sound", "target_codes", "cast_flags", "cast_dispatch", "cast_word", chapter: 1)],
+  [For every packed word the emitted classifier accepts a target of one of these casts exactly when that word encodes an integer terminal selected by the grammar. The parser assigns these tokens cast precedence on the core path.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cast_trace", "cast_row", "cast_index", "cast_linked", chapter: 1)],
+  [The scanner token and exact range survive the profile choice and row writes. The indexed parser reads the same kind. For arbitrary target states the accepted contextual codes are precisely the image of the grammar choices. Correspondence of whole traces still requires identifying the target spelling and parse context at every occurrence.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "tag_number", "row_tag", "lanes_ext", "masked_lane", "target_prefix", chapter: 1)],
+  [Plain lower-case names pass their first eight bytes, or the entire shorter name, to the interner as a packed word. The token stores the identifier and the contextual byte in separate fields of one word.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "symbol_call", "stored_tag", "plain_spelling", "symbol_tword", "lower_write", chapter: 1)],
+  [The emitted scanner chooses the spelling range and prefix for the interner, accounting for escaped names. With classification enabled, the plain lower-case token stores the returned tag.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "symbol_preserved", "symbol_suffix", "lower_read", "key_length", "key_matches", "target_read", chapter: 1)],
+  [After successful suffix scanning, the parser at that slot reads the contextual byte returned by interning. Its cast test agrees with the grammar decision for that byte. The next rows analyze that result.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "targets_short", "short_lane", "short_injective", "short_decision", chapter: 1)],
+  [Zero padding preserves distinctions between names of at most eight bytes with no embedded zero. Every permitted integer target has this property.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lower_short", "lower_long", "span_size", "lower_target", chapter: 1)],
+  [The emitted lower-case classifier recognizes exactly those spellings as integer targets. Even for long names whose packed prefixes agree, no long-name comparison can select an integer target.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "code_widen", "fresh_code", "fresh_call", "fresh_fuel", "fresh_target", chapter: 1)],
+  [A miss allocates an identifier, appends the span and hash and packs the contextual byte. For identifiers fitting the low 32 bits, that byte survives either outcome of the table growth test.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fresh_length", "fresh_context", "reused_target", chapter: 1)],
+  [The new tag stores enough length information to decide the cast predicate. A matching key and prefix in a slot with this property yield the same decision on reuse.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "symbol_step", "symbol_probe", "symbol_free", chapter: 1)],
+  [The emitted probe loop checks for an empty slot, a matching entry or a collision. With a power of two logical slots and at least one free slot, a complete probe cycle reaches a free slot.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "probe_target", "intern_target", "source_target", chapter: 1)],
+  [For plain lower-case names with a zero-free prefix and a consistent table with room, the parser at the stored slot accepts exactly the grammar's integer targets. Preservation of the table invariants and arrival at the correct slot throughout a parse remain obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "slot_word", "pair_offsets", "write_size", "pair_read", "write_context", chapter: 1)],
+  [A logical slot consists of the tag word followed by the prefix word. A paired write preserves the contextual predicate on every other slot and installs it on the updated slot.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "find_vacancy", "offset_inside", "use_bound", "layout_room", "pair_update", chapter: 1)],
+  [A paired write increases the occupied count by at most one. A count below capacity witnesses a free slot.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "slot_step", "slot_continue", "slot_resolves", "slot_inserted", chapter: 1)],
+  [On a table with room, insertion terminates. The emitted insertion blocks and their fuel companions choose the same empty slot at all sufficient depths.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "move_done", "move_empty", "move_used", "move_index", chapter: 1)],
+  [Rebuilding visits old slots in order by pairs. It skips zero tags and passes each occupied pair with its saved hash to insertion.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "use_capacity", "move_one", "move_all", chapter: 1)],
+  [Each intermediate table has room for the next pair. The count in the rebuilt table cannot exceed the number of occupied old slots visited.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "grow_entry", "zero_slots", "empty_slots_valid", "slots_grown", chapter: 1)],
+  [Growth starts from a zeroed table of twice the capacity. With representable doubled size, both emitted forms finish with consistent contextual codes and room for insertion.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "ready_room", "staged_layout", "load_threshold", "fresh_ready", "fresh_stable", chapter: 1)],
+  [A table ready for another name has at most one occupied slot per symbol and at least two slots per symbol. A fresh lower-case insertion restores these bounds by growing exactly when the new symbol count exceeds half the capacity.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "symbol_stable", "initial_slots", "same_slots", "stored_slots", "lower_stable", chapter: 1)],
+  [Both initial sizes satisfy these bounds. With room for the identifier and doubled table size, escaped and ordinary lower-case rows preserve them.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "table_bits", "live_row", "stable_target", chapter: 1)],
+  [The current table size determines sufficient probe and growth depths. At the stored position, the ordinary lower-case row with a zero-free prefix has the checked integer target decision and leaves a ready table. This step uses the table invariant before the row and the parser's position after the operator.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lane_difference", "octet_sub", "octet_and", "octet_xor", "high_octets", chapter: 1)],
+  [The packed comparison operates on eight independent bytes when subtraction borrows from no adjacent byte.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "class_subtract", "range_flag", "identifier_flags", "non_ident_lane", chapter: 1)],
+  [The emitted parallel comparator and scalar masks select exactly ASCII letters, digits and underscore for identifier continuation. Bytes above ASCII always stop the scan.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "check_masks", "flag_table", "first_flag", chapter: 1)],
+  [The trailing-zero count selects the first nonmember for every nonempty mask. The kernel checks all combinations of lane flags.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "run_end_call", "run_end_exact", "continuation_class", "run_from_call", chapter: 1)],
+  [The scalar search ends at the first byte outside the supplied class or at end of input. The packed scan delegates to this search only after a full word of members.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "earlier_bytes", "identifier_end", "unescaped", "name_nonzero", chapter: 1)],
+  [For every in-bounds start and representable input size, the returned span is maximal. Zero padding cannot extend the span, and a hash inside an escape cannot be part of an ordinary name.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lower_call", "keyword_target", "keyword_guard", "classified_target", chapter: 1)],
+  [The emitted lower-case recognizer assigns no checked integer target to a reserved keyword. Given a successful classified row, a ready table with room to grow and the parser at that row, a lower-case token with the integer target decision is equivalent to a target spelling in the grammar.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lower_class_cover", "lower_class", "lower_route", chapter: 1)],
+  [Among all 256 initial bytes, exactly underscore and lower-case ASCII letters enter the lower-case route. A file marker or shebang cannot hide such a byte.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "identifier_factor", "ordinary_live", "ordinary_scan", chapter: 1)],
+  [The ordinary recognizer starts before end of input. The emitted loop calls it after excluding byte and raw prefixes and the three checked cast operators. This is independent of the raw-prefix table lookup.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "target_start", "identifier_observed", "scanned_target", chapter: 1)],
+  [Every target spelling in the checked grammar enters this branch. At a successful classified row, with the same table and parser conditions as above, the scanner and contextual decision together accept exactly the grammar targets. Both generated source readers converge to the same scan.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "kind_prefix", "kind_trans", "kind_suffix", "earlier_index", chapter: 1)],
+  [A successful scanner suffix preserves the token kinds and therefore preserves any earlier significant-token selection.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "bumped_lookup", "saved_lookup", "indexed_pair", chapter: 1)],
+  [Given the parser's retained index, the generated bump and fuel companion agree on the operator and put the next significant row in lookahead, including trivia on both sides.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "accepted_row", "appended_index", "grammar_kind", "cast_context", chapter: 1)],
+  [If the previous significant row is a cast, the parser's new lookahead selects the scanned lower-case row. Its contextual test and ordinary spelling agree with the grammar under the table invariants. No target index is supplied to the proof.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "identifier_source", "identifier_table", "recorded_position", chapter: 1)],
+  [The source selector and emitted identifier branch agree for all offsets. Both generated readers yield the same complete table, including limit exits. A successful write retains its source offset and kind.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "row_execution", "table_execution", "emitted_cast", chapter: 1)],
+  [For every row before the final sentinel in an unlimited execution, the exact loop prefix reaches that row. Its read, write and successful suffix recover the cast kind from the source spelling.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "profile_lower", "lower_count", "preceding_cast", chapter: 1)],
+  [No profile can map a different kind to an ordinary lower-case identifier. Writing that kind leaves the diagnostic count unchanged. Earlier token kinds recover the preceding cast and intervening trivia.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "saved_entry", "saved_transition", "table_cast", chapter: 1)],
+  [Parser entry establishes the index and a trivia run followed by a bump retains it. Given the index and source positions separated by trivia, the completed table supplies both generated calls and the parser's operator lookup. The target decision requires the interner invariant only at the reached prefix.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fresh_any", "symbol_preserves", "upper_other", "fresh_any_context", chapter: 1)],
+  [On a successful probe the table is unchanged. On insertion, the emitted code selects the lower or upper contextual classifier or zero. No upper contextual code names an integer cast target.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "target_lead", "read_head", "target_route", "prefix_forces", chapter: 1)],
+  [A masked prefix that spells a cast target forces the ordinary lower-case branch and kind, independently of all unrelated recognizer results. Each slot therefore retains the correct contextual test.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "managed_id", "fresh_managed", "live_managed", "managed_frame", chapter: 1)],
+  [Each row adds at most one symbol. A 32-bit row count and the half-full policy imply at most 33 slot index bits. The next fresh identifier and any necessary growth therefore fit.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "managed_symbol", "managed_row", "prefix_managed", "classified_cast", chapter: 1)],
+  [All classified prefixes of a successful table within the row bound preserve the slot invariant. Given the retained index, cast spelling, maximal identifier span and intervening trivia, the ordinary kind and parser test agree with the grammar targets without any slot or tag assumptions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "probe_walk", "probe_fresh_step", "probe_miss", "probe_compare", chapter: 1)],
+  [The finite slot walk covers every collision path. The emitted fuel program distinguishes empty cells, mismatching keys and prefixes, short hits and full spelling comparisons.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_shift", "probe_settles", "fresh_any_fuel", "insertion_settles", chapter: 1)],
+  [The fuel companion follows the same calls, growth and backedges as the extracted traversal once spelling comparisons and contextual classification have settled.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "probe_entry", "intern_settles", "short_intern", chapter: 1)],
+  [The interner entry computes the same hash and first slot. Under the table and kind invariants, names up to eight bytes need no further imports. Longer names require the hash, comparison and lower-case classifier to converge.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "read_partial", "slow_partial", "read_any", chapter: 1)],
+  [The generated reader converges at arbitrary offsets and lengths, including the slow byte loop for a partial final word.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "spelling_settles", "spelling_read", "lower_settles", chapter: 1)],
+  [The generated spelling loop and lower-case classifier agree with the terminating calls on arbitrary input, including all three long spellings.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "scan_progress", "hash_settles", "hash_read", chapter: 1)],
+  [With room for the last word stride, the emitted identifier hash converges on every suffix. Each step advances by the scanner width.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "compare_settles", "compare_read", "symbol_compare", chapter: 1)],
+  [The emitted comparison agrees through the first mismatch or the end. Skipping the initial word supplies the stride bound for every long symbol.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "intern_complete", "intern_independent", "symbol_settles", chapter: 1)],
+  [Given a managed table, space for another row, a consistent kind and room for the last stride, the emitted interner converges independently of all initial callbacks. The result covers both escaped and plain names.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "reached_symbol", "ordinary_symbol", "emitted_cast_context", chapter: 1)],
+  [The classified prefix supplies the table and kind conditions. Every ordinary name in a successful bounded table supplies the stride bound too. At a saved parser index the cast equivalence includes the emitted symbol computation for each accepted target.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "saved_halt", "saved_bump", "saved_error", "saved_record", "saved_enter", chapter: 1)],
+  [Exhaustion drains, trivia and token bumps, emitted error reports, height checks and depth gates preserve the indexed token table, rank and significant-row columns.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "saved_wrap", "saved_first", "saved_after_cast", "saved_after_rhs", chapter: 1)],
+  [Expression wrappers preserve the index when their body does. This covers unary and postfix entry, accepted and malformed casts, and ordinary right operands given the corresponding expression, binary and postfix body invariants.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "saved_step", "saved_trace", "saved_binary", chapter: 1)],
+  [The step invariant extends through every finite trace and complete core binary result under these body conditions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "bump_position", "selected_bump", "cast_path_grammar", chapter: 1)],
+  [The generated bump reaches the first significant row. For the classified source and spelling conditions above, the cast branch agrees with the certified decision. Acceptance consumes the second significant row and passes its successor state to the emitted height check.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cast_branch", "saved_prefix", "saved_parser", "loop_cast", chapter: 1)],
+  [From the parser initializer, any prefix of these gates, bumps, reports and binary calls retains the index. Every returning cast iteration in that prefix selects the same target and certified continuation under the stated conditions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cleared_unique", "drains_unique", "halt_unique", "wrapper_same", chapter: 1)],
+  [Trimming diagnostics, draining tokens and exhausting the parser are deterministic. Wrappers agree whenever the bodies agree at admitted depths.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "body_deeper", "bump_depth", "first_depth", "first_same", chapter: 1)],
+  [A live nested operand enters at a strictly greater depth. Unary and postfix results agree whenever the binary callbacks agree on deeper core inputs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "error_depth", "record_depth", "cast_depth", "cast_same", chapter: 1)],
+  [Reports, height checks and cast iterations preserve their input depth. Both generated cast bumps fix the resulting path independently of recursive binary calls.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "place_depth", "rhs_depth", "rhs_same", "deeper_mono", chapter: 1)],
+  [Ordinary right operands retain the generated bump, preserve the depth at entry to that operand, and depend only on deeper binary calls.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "gate_depth", "step_depth", "step_same", "trace_same", "binary_same", chapter: 1)],
+  [The loop never decreases depth. The initial operand and every iteration, including a terminating iteration, agree under equality of the binary callbacks on deeper core inputs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "imported_frame", "next_body", "depth_room", "depth_decreases", chapter: 1)],
+  [Given the generated error handler and preservation by the expression and postfix bodies, one unfolding preserves the index and height bound. Each recursive binary call decreases the remaining depth range.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "layers_exist", "layer_same", "layers_same", "layers_close", chapter: 1)],
+  [All sequences of unfoldings agree once their length covers the remaining depth range. Selecting the stabilized body at every depth gives a fixed point of the generated inner program.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "recursive_binary", "recursive_unique", "recursive_operand", "recursive_loop_cast", chapter: 1)],
+  [For core inputs with height headroom and a byte precedence floor, this binary body exists and is unique among bodies with the stated invariants. The generated operand wrapper and the repeated cast proof use the same recursive function. Expression and postfix preservation remain hypotheses.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "expr_tail", "expr_jump", "expr_cycle", chapter: 1)],
+  [The emitted expression dispatch selects loops, jumps, yield, return, closures, surface sugar or the default binary call. Binding and lookahead tests govern break and continue.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "expr_region", "expr_first", "expression_dispatch", chapter: 1)],
+  [All 82 generated blocks agree with the ordered dispatch, including generator-state restoration around handlers, scoped items, regions, matches and conditionals. The expression node opens before dispatch and closes after it.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "frame_chain", "frame_fields", "tail_frame", "jump_frame", chapter: 1)],
+  [Preservation of the parser index and height bound composes through the selected jump and tail branches under the subparser invariants.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "region_frame", "first_frame", "dispatch_frame", chapter: 1)],
+  [The region, loop and leading alternatives also preserve these fields under the branch contracts. This includes the scoped-item start adjustment and both bumps.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "dispatch_links", "linked_frames", "linked_expression", chapter: 1)],
+  [The actual bump and binary entry fuel programs supply the corresponding operations. The other expression variants still require preservation proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "parser_operator", "update_distinct", "indexed_dispatch", "completed_dispatch", chapter: 1)],
+  [The front-end precedence and AST decision for `<=` and `+%` agree for every minimum binding power on the core path. The decision and exact registered source range use the same row. The update `+%=` follows a separate path. This proves the index, consume and decision functions at an operator cursor. The complete parser and surface operators remain outside this result.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "allocate_exact", "read_expr_exact", "narrow_wide", "store_expr_exact", "append_binary_exact", "append_binary_full", chapter: 1)],
+  [The emitted expression helpers use the generic arena's allocator and reader. With one free index, allocation appends the exact operator, children and span. At capacity it returns the absent index without changing the table.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "site_choice", "site_register", "grows_trans", "grows_registered", "stored_live", "stored_grows", chapter: 1)],
+  [Each witnessed source site determines its binding decision and every successful registration names its two source bytes. Further interner calls and row-preserving allocation keep the earlier tree valid.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "enabled_exact", "stopped_binding", "iteration_tree", "parsed_tree", "stored_words", chapter: 1)],
+  [For every successful finite trace of the core arithmetic loop, induction over the recursive operand and the continuation yields exactly the input operator order, with strictly tighter binding on the right. This assumes that other operands preserve earlier rows and uses witnessed cursors. Lifting the full recursive parser and its depth and cursor checks to these traces remains open.],
+  [#_evidence("ArenaCorrespondence", "stored_ast_read", "stored_seen", "parsed_operators")],
+  [For a trace containing both operators, the optimizer reads every binary row with the identifiers returned by its emitted lookup, including after further row-preserving growth.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "ast_token", "sync_total", "sync_fields", "sync_empty", "sync_match", "sync_wrong", "sync_marker", "sync_trivia", "sync_tail", "sync_result", "sync_exact", chapter: 1)],
+  [The emitted AST synchronizer terminates on every event array of representable length. Both back edges, a missing or wrong token, and a successful match have the same result in the executable block equations and the fuel interpreter. Only the event cursor and mismatch counter can change.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "ast_eof", "ast_advance", "ast_bump_total", "ast_append", "site_index", "lower_site", "lower_bump", chapter: 1)],
+  [The actual AST consumer preserves the input at EOF. At an indexed arithmetic site it returns the token row, advances the cursor and records the byte end. The two emitted span readers feed the allocation proved above.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "to_operator", "trace_skip", "trace_bump", "trace_events", "event_code", "trace_sync", "site_event", "matched_bumps", "consumed_call", chapter: 1)],
+  [At the production token limit, the CST token consumer emits exactly the trivia and operator events the AST consumes with no mismatch, provided their starting cursors and token tables agree and the events remain in the input. Registration after the AST bump still uses the same source bytes. The full grammar traversal must establish these entry conditions at every site.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "bump_unique", "operator_call", "operator_total", "emit_frame", "run_sound", chapter: 1)],
+  [Every successful core operator trace on the full lowering state projects to the table-level trace when the operand parser preserves earlier entries, returns a live child and reaches the next site.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "single_cost", "operator_cost", "space_split", "space_emit", "run_progress", "root_progress", chapter: 1)],
+  [Given a successful operand parser with resource bounds at each site, the recursive loop can finish any finite stream fitting those bounds. It reserves one parent row per pending call and accounts for at most one new symbol and two UTF-8 bytes per operator.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "call_unique", "reads_unique", "run_unique", chapter: 1)],
+  [Deterministic operand parsing fixes the resulting cursor, tree index and complete lowering state.],
+  [#_evidence("ArenaCorrespondence", "lowered_operators", "lowering_total")],
+  [With those contracts every root trace consumes the full operator stream, and if both spellings occur they agree with optimizer lookup.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "forwarding", "unroll_sync", "plain_entry", "iteration_end", "iteration_take", chapter: 1)],
+  [The emitted recursive binary parser, with external calls passed as typed parameters, enters its loop after an unprefixed primary. The core branch either stops or consumes the operator, calls the parser at the next binding power, writes the node and resumes the loop. The proof checks both generated equations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "source_read", "start_loop", "primary_unique", "loop_agrees", "binary_exact", "binary_unique", chapter: 1)],
+  [For every finite successful trace of the two operators the executable and fuel equations converge on the same index and full parser state. The token read uses UTF-8 source boundaries and both generated versions of symbol registration.],
+  [#_evidence("ArenaCorrespondence", "binary_total")],
+  [With successful unprefixed operands, the stated capacity bounds and a valid core cursor, the generated recursion realizes the full precedence tree and the optimizer’s operator IDs. Proving the operand contracts for the complete grammar and the external calls in the linked compiler remains open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "recorded_sound", chapter: 1)],
+  [A record of each operand call identifies its live child, prior data retained and next token. These facts suffice for the operand contract at that call site.],
+  [#_evidence("ArenaCorrespondence", "binary_trace")],
+  [For a successful parse the records of just the calls that occurred yield the same unique state and tree without a global allocation estimate.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "call_output", "expanded_store", "attest_call", "attested_store", chapter: 1)],
+  [Separate successful parser invocations can be nested at operand indices. Each call keeps its own binding powers. The two generated interpretations converge to the same result for each invocation and the stored rows survive later table growth.],
+  [#_evidence("ArenaCorrespondence", "attested_seen", "opaque_operand", "sum_site", "clause_sites")],
+  [When the two parse trees expose the checked operators, a successful clause read requires a guard beginning with `+%`, `<=` and a single `+%` update. Both additions read the designated position and amount. The limit may contain further operators.],
+  [#_evidence("ArenaCorrespondence", "located_unique", "locate_selected", "parsed_selection", "reject_parsed_order")],
+  [Following the request’s handler, call and clause determines a unique set of sites. With both recorded parses tied to its expression and symbol tables and the name tag distinct from the binary tag, a different visible operator order forces rejection.],
+  [#_evidence("ArenaCorrespondence", "parsed_rewrite")],
+  [For these witnessed calls, successful selection and installation agree on the operator occurrences, both published words, linked leaf, continuation and byte charge. This requires parser records through the guard and update roots and the guard’s left operand. The whole front end still has to supply these records.],
+  [#_evidence("ArenaCorrespondence", "keep_trans", "keep_rows", "stage_old", "install_keeps", "publish_keeps")],
+  [Publication retains every old binary row and both span endpoints of every older node. A handler can itself be an operand because changing its cursor and body preserves its span.],
+  [#_evidence("ArenaCorrespondence", "step_keeps", "drive_keeps", "selected_tags", "visit_sites", "visit_result")],
+  [These properties compose across rejections and successful writes with the production handler tag. A later visit can use the original guard and update parse records even though earlier visits changed the expression arena.],
+  [#_evidence("ArenaCorrespondence", "closed_parses")],
+  [For a changed closed traversal, each successful visit relates the original witnessed operators to its own request, installed words, linked result, continuation and charge. This uses the actual remaining fuel at that visit and retains the obligations to supply parser records and relate the initial tables.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "access", "no_slot", "skip_slot", "found_slot", "slot_loop", "resolve_exact", chapter: 1)],
+  [The generated continuation search and its fuel equations agree for every representable stack size, independently of the starting values at the loop back edges.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "latest_slot", "active_slot", "unbound", "mismatched_shadow", chapter: 1)],
+  [The innermost binding determines the arity check. A mismatched shadow cannot fall through to a matching outer binding. Missing names and zero operands are refused.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "operands_loop", "operand_order", "args_loop", "pack_exact", "dest_exact", chapter: 1)],
+  [The emitter skips the callee and preserves the remaining SSA identifiers in order. The native function builder appends that vector to its argument table and creates the destination at the old end of the destination table.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "narrow", "header_exact", "bind_state", "state_transfer", "widen", "observe_exact", "transfer_exact", chapter: 1)],
+  [For a stateful tail call with matching table lengths and representable indices, reading back the new destination recovers the intended block, arity, operation result and next state in both generated interpretations. The composition assumes that the frame has been pushed and the jump passes builder checks.],
+  [#_evidence("ArenaCorrespondence", "resume_linked", "routed_linked", "routed_total")],
+  [Given the two typed SSA inputs at each site, the transferred result and state yield the same answer and cumulative byte charge as the linked allocator for address-dependent schedules through success or first refusal. The inputs must still be related to compiled clause execution, and execution of the emitted jump remains to be proved.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "fresh_ids", "set_last", "fresh_first", "offset_index", "fresh_second", "fresh_pair", chapter: 1)],
+  [With space for a fresh block and two parameters, both generated interpretations of the two consecutive insertions assign distinct new SSA identifiers. They preserve previous rows and never take the relocation loop.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "preserved_pair", "row_reads", "param_types", "read_param", "parameters", "new_counts", chapter: 1)],
+  [The new value rows record the requested types, destination and ordinals. The first and second parameter reads return the allocated identifiers and a third read returns the invalid sentinel.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "enter_exact", "jump_pair", chapter: 1)],
+  [The two destination arguments pair the resumed result and state with their respective parameter identifiers. The intervening clause must keep the parameter coordinates and the value and parameter table prefixes through those two identifiers.],
+  [#_evidence("ArenaCorrespondence", "parameter_link", "routed_agree", "blocks_total")],
+  [The same linked result, first refusal and cumulative charge hold for schedules with these block records. The proof takes the initial SSA values, requested types and intervening clause preservation as inputs. It still requires a proof of the builder checks and execution of the jumps.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "ready_iff", "valid_index", "accepted_value", "accepted_block", "rejected_value", "rejected_block", chapter: 1)],
+  [The native builder is ready exactly when no error has been recorded and finalization has not occurred. Its generated value and block checks exclude both the invalid sentinel and indices outside their tables, assuming representable lengths.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "argument_loop", "all_checked", "arguments_iff", "jump_checked", chapter: 1)],
+  [For an arbitrary argument vector, generated validation accepts exactly when every value is in range. Success leaves the builder untouched. Both interpretations of the jump checks combine this result with readiness and block bounds.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "declared", "declare_step", "declare_one", "no_error", "create", "append", "allocated_range", "builder_pair", chapter: 1)],
+  [Given a ready builder, capacity and one predecessor row per existing block, allocating the entry adds exactly one SSA row to each per-block table. The two checked parameter insertions return the same fresh identifiers.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "live_range", "builder_param", "builder_read", "checked_jump", chapter: 1)],
+  [Keeping the entry coordinates through the clause suffices for the two parameter reads and the generated jump checks when the builder is ready and its two input identifiers are valid.],
+  [#_evidence("ArenaCorrespondence", "guarded_link", "guarded_total")],
+  [Composing these checks and reads preserves the linked allocator’s answer and total work through success or the first refusal. The proof assumes the intervening clause preserves the parameter records and supplies the indicated typed inputs. The compiler must still establish these properties and connect the builder operations to encoded jumps and their execution.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "forward_jump", "blocked_jump", "invalid_operand", chapter: 1)],
+  [For every representable vector of valid inputs and a ready builder with a valid target, the generated jump passes one destination, no result types and the appended argument table to instruction construction. A failed readiness, block or value check prevents that call.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "state_jump", "pending_operands", chapter: 1)],
+  [For a stateful resumption, the submitted jump names the entry block and carries both parameter values in the required order.],
+  [#_evidence("ArenaCorrespondence", "submitted_link", "submissions_total")],
+  [The operands in these submitted instructions give the linked allocator’s result and cumulative work for arbitrary schedules with the indicated builder and SSA records. Submission alone does not establish successful instruction insertion or execution.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "mark_fields", "mark_done", "mark_more", "status_loop", "set_status", "mark_set", "marked_size", "ensure_layout", chapter: 1)],
+  [Given a current block that can accept instructions and a status array whose length fits the counter, the generated layout check terminates. It appends the block if needed, grows the array and writes the requested status.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "move_done", "move_more", "move_preds", "list_exact", "declaration_loop", "predecessor", chapter: 1)],
+  [The predecessor update grows missing rows. Both emitted interpretations agree on the resulting pool for empty lists, contiguous lists and lists copied from the middle of the pool.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "no_results", "build_run", "build_fuel", "build_jump", "build_denied", chapter: 1)],
+  [With representable counter lengths, the generated instruction builder completes a jump with no result types in an open block. An absent position or an already filled block leaves the supplied function and SSA tables unchanged.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer.Kept", "self", "trans", chapter: 1)],
+  [Preservation of argument, destination, parameter and value tables, block count and parameter ranges composes through the builder updates.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "kept_write", "linked_block", "ensured", "put_inst_reads", "put_blk_reads", "append_write", "append_read", "placed", chapter: 1)],
+  [For an in-range source block and room for another instruction, the emitted append operation records the fresh instruction identifier in that block, including when an earlier instruction or layout link needs updating.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "kept_param", "kept_enter", "inserted_jump", "stored_operands", chapter: 1)],
+  [The block is marked filled. Reading the resulting jump from the instruction table recovers the submitted arguments and the destination’s parameter bindings.],
+  [#_evidence("ArenaCorrespondence", "insertion_link", "insertions_total")],
+  [Across arbitrary schedules of these builder sites, the stored jumps and the fuel companion agree on the allocator’s result, cursor and total work, including first refusal. The supplied SSA values, construction of each site and execution of the resulting machine branches remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "access_at", "old_read", "new_read", "copied_count", "copied_prefix", "copied_value", chapter: 1)],
+  [Moving a predecessor list of any valid length preserves the earlier pool and copies each original predecessor in order.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "pred_suffix", "pred_add", "pred_read", "registered", "registration_row", "registered_jump", chapter: 1)],
+  [For a valid predecessor range and representable row length and pool start, the generated count increases by one. Reading each old predecessor returns its original identifier. The final predecessor is the fresh instruction stored by the jump.],
+  [#_evidence("ArenaCorrespondence", "direct_fits", "reply_slots", "direct_bounds", "direct_preds")],
+  [A direct site starts with two distinct live value identifiers and a writable source block. Allocating a continuation provides the entry, both parameters and an empty predecessor list. The semantic transfer of the linked leaf’s reply updates only those two incoming identifiers.],
+  [#_evidence("ArenaCorrespondence", "direct_registration", "direct_link", "direct_total")],
+  [Without any intervening clause instructions, the new block has exactly one predecessor, the stored jump. For arbitrary schedules of these direct sites the result, cursor and work agree with linked execution under the stated calling convention. This uses a semantic transfer from the reply to SSA. The machine implementation of that transfer remains to be proved.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "one_result", "straight_run", "straight_report", "straight_build", chapter: 1)],
+  [For an open block, the generated single-result path creates one value and appends the defining instruction. This covers arbitrary non-terminating instruction data outside the branch classes, with or without a recorded source location.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "single_run", "single_report", "single_exact", "binary_exact", chapter: 1)],
+  [The emitted one-result and binary builders validate and pack the arguments before creating a result. The generated fuel functions agree for every valid argument vector and every supported binary opcode.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "append_results", "allocated_one", "result_reads", "result_type", "mark_ready", "ensure_ready", chapter: 1)],
+  [With space in the instruction, result and value tables, reading the result gives the fresh value identifier, its requested type and the identifier of its defining instruction. The layout check leaves the block open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer.Extends", "trans", "live", chapter: 1)],
+  [Extending the table of values while preserving parameter ranges and earlier definitions keeps the continuation’s entry and both parameter identifiers valid.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "typed_one", "generated_operand", "generated_pair", "binary_stored", chapter: 1)],
+  [For representable table sizes the actual generated operand reader recovers every argument in order. Binary emission preserves the opcode, uses the left operand’s type and links the result to the instruction in the source block.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "clause_exact", "clause_frame", chapter: 1)],
+  [Any finite sequence of these straight-line operations preserves the continuation’s parameters. Each argument is checked against the values available at its own step, including earlier results.],
+  [#_evidence("ArenaCorrespondence", "clause_bounds", "clause_link", "clauses_total")],
+  [For these intervening clauses, allocation of the entry block, instruction generation and stored continuation jump compose across schedules under the stated bounds. This still requires the two SSA values at the call site to denote the allocator result and next cursor.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "choose_word", "read_word", "zero_remainder", chapter: 1)],
+  [The generated machine selectors classify the stored 64-bit arithmetic instruction as addition, subtraction or unsigned remainder. The SSA interpretation reads both argument identifiers and rejects remainder by zero.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "finishes_yield", "finishes_then", "available_step", "available_less", "previous_value", "available_next", chapter: 1)],
+  [The compiler’s executable equations and fuel functions compose at a common sufficient depth. Each operation uses one instruction, one result and two operands. The new value keeps the earlier typed SSA inputs readable.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "word_step", "align_word", "bump_words", chapter: 1)],
+  [For live operands and enough table space the generated instructions compute the remainder, any required padding, address and new cursor. These facts hold for all nonzero alignments, including values that are not powers of two.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer.Preserved", "trans", chapter: 1)],
+  [The builder and earlier SSA values stay valid throughout successive emissions.],
+  [#_evidence("ArenaCorrespondence", "computed_dispatch", "dynamic_words", "dynamic_link", "computed_layout", "computed_total")],
+  [With five instruction slots available and live 64-bit inputs, including a zero value, the interpreted operations agree with the emitted linear handler and linked leaf on arbitrary finite schedules. The result includes padding and charge on success and the exact prefix on refusal. This uses semantic branch decisions, option construction and integer operations after instruction selection. Their encoding and the connection between this emission order and the compiler’s clause traversal remain to be proved.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaClif", "symbolic", "emitted_result", "linked_words", chapter: 1)],
+  [For every input and initial frame, the emitted optimized allocator CLIF returns the same status, tag and three payload words as both linked symbols. Replay checks the division guard, jump arguments, aligned stack accesses, refusal path and output stores. It assumes disjoint stack slots and a writable four-word destination.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaClif", "reply", "scheduled", "charged_schedule", chapter: 1)],
+  [With sufficient fuel at each request, scheduling the emitted CLIF reproduces the linked result and the sum of successful charges through completion or the first refusal. Later requests may depend on earlier addresses.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaClif", "invalid_payload", "charge_mutation", "sharp_fuel", chapter: 1)],
+  [The refusal branch still reads the ignored payload. Shortening its slot fails. Changing subtraction to addition corrupts the success charge. A limit failure needs all eleven blocks of fuel. The CLIF decoder and the mapping from concrete frames to disjoint slots remain trust boundaries.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86.Flat", "exact_offset", "stack_offset", "out_offset", "aligned", "fits_info", "stack_info", "out_info", "separate", "ret_outside", chapter: 1)],
+  [A valid x86-64 placement gives nonwrapping 64-bit addresses, word alignment, separation of the result and scratch frame, and a saved return address outside both writable ranges. The caller supplies accessible memory and separate code.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86.Flat.Rel", "write", "flags_set", "alu", "load", "write_stack", "write_result", "store", chapter: 1)],
+  [A single memory of aligned words indexed by byte address represents the stack and output regions. Each store preserves all other words, including the saved return address.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86.Flat", "nested", "valid_before", "advance_step", "valid_block", "ret_valid", "valid_entry", chapter: 1)],
+  [Effective addresses compose and successful returns require a valid execution prefix.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86.Flat.Rel", "compare", "setcc", "arith", "divide", "step", "block", "execute", "contract", chapter: 1)],
+  [Erasing pointer tags preserves each decoded instruction and block on a successful path. The return reads the saved PC from memory and advances the stack pointer.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86.Flat", "entry", "flat_result", "live_return", "changed_code", "overwritten_pc", chapter: 1)],
+  [For arbitrary initial registers and words, the linked bytes restore the callee’s saved registers and return the status and four words computed by the emitted CLIF. Code changes fail decoding. Overlapping the result with the saved PC can redirect the return.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86.Flat", "flat_sequence", "flat_total", chapter: 1)],
+  [Repeated calls reuse the frame and pass the actual returned registers and memory to the next invocation. The linked x86-64 allocator preserves external memory and the complete charge through the first refusal or successful completion.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaArm.Flat", "frame_cell", "result_cell", "separate", "add_cell", "stack_aligned", chapter: 1)],
+  [The AArch64 frame and result occupy disjoint aligned word ranges with nonwrapping addresses. The caller provides access, separate executable code and a valid return link.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaArm.Flat.Rel", "set", "data", "compare", "read", "store_stack", "store_out", "execute", "finish", chapter: 1)],
+  [The instruction simulation replaces register tags and separate region views with 64-bit registers and one memory indexed by byte address. It preserves the branch decisions, status word, payload and memory outside both ranges.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaArm.Flat", "clobbered_link", "body_allowed", "set_intact", "intact", "preserved", "entry_rel", "enter_saved", chapter: 1)],
+  [The checked instruction sequence leaves x18 through x30 intact. A direct immediate write to the link register fails the register check.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaArm.Flat", "flat_execution", "flat_result", "live_return", "changed_code", chapter: 1)],
+  [The linked allocator restores SP, returns to the original link address and produces the exact emitted CLIF result on arbitrary inputs. Any changed instruction sequence fails the encoding check.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaArm.Flat", "invoke_result", "flat_sequence", "both_total", chapter: 1)],
+  [With independent valid frames and arbitrary initial registers and words, the two linked machines agree on the complete result and charge of every finite schedule. Both reuse the memory and registers returned on each call and preserve the memory outside their frames and output buffers.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "compare_exact", "compare_bad_code", "choose_guard", "read_guard", chapter: 1)],
+  [The emitted comparison builder records the condition code, both argument identifiers and the byte result type, and rejects an unknown condition. The proof reads the stored row and both operand types, then checks the 64-bit register and immediate selectors.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "guard_step", "safe_remainder", "checked_padding", "checked_bounds", chapter: 1)],
+  [Equality instructions test alignment before division and select padding. Unsigned comparisons detect overflow of the address and the cursor and enforce the limit in short-circuit order. Each step preserves the earlier live SSA values.],
+  [#_evidence("ArenaCorrespondence", "guarded_words", "comparisons_link", "guarded_layout", "comparisons_total")],
+  [With eleven instruction slots and live inputs, the comparison and arithmetic emissions agree with the extracted handler and linked leaf for arbitrary finite schedules, including the first refusal and accumulated charge. This interprets the selected operations, branches and option construction. The proof still needs to derive this order from the compiler’s clause traversal and relate the allocated locations to these identifiers.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "forward_branch", "branch_run", "branch_fuel", "register_size", "branch_build", "branch_exact", chapter: 1)],
+  [The emitted conditional branch builder validates the condition, both targets and both argument vectors. Its executable blocks and fuel functions agree on insertion and register a shared destination once.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "branch_placed", "branch_stored", "branch_rows", "branch_condition", "branch_inputs", "branch_registered", chapter: 1)],
+  [For representable offsets and a writable block, the stored terminator links to its source and preserves both destinations, operand lists and predecessor registrations. The proof reads every argument by index, including when the two lists have different lengths.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "branch_denied", "invalid_condition", "branch_selected", chapter: 1)],
+  [A failed builder or invalid condition prevents branch insertion. For a stored conditional branch, the condition identifier and both destination rows determine the selected target.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "emitter_condition", "branch_after_guard", "conditional_exact", chapter: 1)],
+  [When a comparison feeds a branch directly, the scalar condition mapping, emitted comparison and argument-free branch select the equality or unsigned bound target on arbitrary live 64-bit operands. This result requires existing target blocks and space for both instructions. Paths that first extend the comparison to a word, place it in a temporary or merge successor values need further proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "conversion_exact", "conversion_denied", "unsigned_byte", "extended_value", chapter: 1)],
+  [The conversion builder accepts the defined opcode range and rejects codes outside it. For an unsigned extension of an eight-bit value, the generated unary and conversion tests recognize the stored operand and its 64-bit result.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "comparison_bit", "extend_guard", "comparison_word", "branch_word", "extended_branch", chapter: 1)],
+  [With three instruction slots and live input identifiers, equality and unsigned bound tests extend their byte result to a word. The emitted branch reads the new identifier and selects the corresponding destination. This starts after reading the operand temporaries and assumes no intervening coercion or change of the condition before the branch.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "order", "violation", "trace_iff", "violation_path", chapter: 1)],
+  [The two generated session exits have distinct traces. A normal exit stores the packed result before it returns the status. A violation returns the supplied status from the violation block.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "store_path", "return_path", "status_path", "cast_path", "extend_path", "block_path", chapter: 1)],
+  [The public calls pass the context address, result offset, flags, width and status bits to the corresponding raw builder calls.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "raw_exit", "shapes", "executable", "fuel_shapes", chapter: 1)],
+  [The executable equations and fuel companion expose a store, a status constant and a return in order. A 32-bit floating result goes through a bitcast and unsigned extension. A 64-bit floating result needs only a bitcast. These statements identify calls, including calls on an erroneous builder.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "arguments", "rejected", "accepted", chapter: 1)],
+  [With sufficient fuel the no-result builder rejects a failed state. After successful operand validation it attaches the argument range and builds a row with no result types.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "read_back", chapter: 1)],
+  [The instruction appended at the old table length is the new block tail. Its opcode, arguments, flags, immediate, offset and destination range survive source-location updates.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "local_run", "local_fuel", "insertion", "no_values", "record", chapter: 1)],
+  [For a row without successor edges or results, the executable and its fuel companion agree on insertion for sufficiently large fuel. The row consumes the supplied operands and preserves the value and result tables.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "after_store", "capacity", "emission", "emitted_exit", chapter: 1)],
+  [Given a valid packed result and context, a writable block and sufficient table space, the store leaves the block writable for the status constant and the return. The proof reads each instruction at its insertion step.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "Capacity.space", "converted", "pack_result", "all_results", chapter: 1)],
+  [The input kind determines the extra capacity needed before insertion. Each bitcast or unsigned extension consumes one instruction, operand, value and result slot. With that capacity and valid input identifiers, the result of packing remains in range and the context identifier stays valid.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "Aligned.extend", "packing_aligned", "committed", "body_aligned", chapter: 1)],
+  [Value conversions, the store, the constant and the return preserve agreement between block count and predecessor-table length. The final builder remains free of errors.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "create_empty", chapter: 1)],
+  [A fresh empty block with a representable index extends the block and SSA tables together. No parameter or result slots are needed.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "switched", "finish_block", "session_exit", "native_pack", "place_exact", "exit_exact", chapter: 1)],
+  [For all status codes, offsets and result kinds, unfolding the executable exit equations and running their fuel companion agree at sufficient depth. Both require a writable block, valid input identifiers and the stated table capacity. Only the path requesting a fresh block needs an available block identifier and synchronized predecessor table. This result concerns construction of the instruction sequence. It does not establish machine execution.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "put_other", "link_other", "append_other", "make_other", "append_payload", chapter: 1)],
+  [Appending an instruction can change the old tail’s next link. Every other field in an earlier instruction survives the table writes, including its source location and result range.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "previous", "retains", "status_position", "preserve_store", "preserve_status", chapter: 1)],
+  [Inserting a result or a no-result instruction preserves the earlier instruction data. The new constant occupies the former table length.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "layout", "layout_fresh", "final_table", "exit_rows", chapter: 1)],
+  [The exit’s final table contains the store, status constant and return at consecutive indices following any conversions. The store addresses the context at the supplied offset, the constant carries the status bits, and the return consumes that value. The old block ends with the return even when the builder selects a fresh block.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "violation_room", "violation_target", "status_return", "violation_calls", "violation_exact", chapter: 1)],
+  [An ABI violation selects the designated writable block and emits a status constant followed by a return, with no payload store. For a valid builder with space for those rows, the executable equations and every sufficiently deep fuel evaluation agree on the resulting builder.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "status_bound", "status_commit", "status_code", "status_pipeline", "writable_fresh", chapter: 1)],
+  [When the builder has no status entry beyond its block table, installing the constant, store and return preserves that bound. The next block starts writable.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "tag_room", "slack", "after_room", "return_room", "spare_room", "zero_room", "failure_room", chapter: 1)],
+  [With aligned block and predecessor counts, sufficient capacity and a valid context, the instance constant leaves room for the failure exit. A final zero can be emitted in the new block.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "literal_exact", "failure_calls", "failure_path", "failure_exact", chapter: 1)],
+  [The scalar and aggregate failure paths share #raw("session_failure"). For any instance index its emitted equations and sufficiently deep fuel evaluation agree. The stored code uses wrapping addition of one to the index. The result offset is 160 and the failure status is 1. This covers the tail after cleanup. The choice of the raise, error storage and execution of drops remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "retains_pipeline", "instance_bits", "tag_retained", "status_read", "written_at", "zero_preserves", chapter: 1)],
+  [The failure tag keeps its 64 bits across signed conversion and all remaining edits, including insertion of the final zero in the new block. The tag for the largest unsigned index wraps to zero.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "final_store", "final_tag", "failure_data", "reported_zero", "failure_reported", chapter: 1)],
+  [In the completed builder, the emitted instruction accessors recover the tag, its result identifier and the store of that result to the context slot. This agreement concerns the instruction table before machine lowering.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "complete_calls", "complete_path", "completed_input", "completed_choice", "complete_exact", chapter: 1)],
+  [At the successful join, the native entry emitter passes the scalar result or supplies zero after an aggregate copy. Both paths return success and then build the separate ABI violation block. The proof follows the generated API wrappers in both executable and fuel equations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "different_mark", "other_status", "open_target", "target_single", "target_commit", chapter: 1)],
+  [Writing in one block keeps a distinct unfilled block available. This includes extension of the status array and marking a block as filled.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "violation_ready", "target_pipeline", "target_convert", "target_pack", "reduce_capacity", "aggregate_ready", chapter: 1)],
+  [The conversions, result store and success return preserve enough space for the violation block under the stated instruction and table bounds.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "entry_input", "entry_data", "packed_space", "entry_target", "entry_exact", chapter: 1)],
+  [The complete tail follows from the initial builder conditions, including aligned block and predecessor tables and a distinct, valid, unfilled target. The earlier aggregate copy, establishment of these conditions by body emission and final machine translation remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "address_calls", "address_path", "preparation_calls", "preparation_path", chapter: 1)],
+  [The native wrappers supply the evidence, slot and data offsets. The slot displacement uses wrapping multiplication for every depth. The unbuffered branch omits the last load and addition.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "read_calls", "read_path", "plus_calls", "plus_path", "Produced.retain", "unary_exact", chapter: 1)],
+  [A trusted load and an immediate addition each allocate one SSA result and preserve live input identifiers in a writable builder with room for the new rows.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "load_exact", "add_exact", "read_step", "add_step", "address_exact", "park_exact", chapter: 1)],
+  [The generated preparation path emits six instructions, or eight with a staging buffer. Both paths preserve the identity result through the handler and state loads. The separate data address helper emits the same final two operations. These are instruction construction results. Memory validity, the subsequent park call and scheduler delivery remain to be proved.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "park_calls", "pair_return", "park_path", "emitted_park", chapter: 1)],
+  [The shared park emitter writes the five request fields, calls the imported function, checks the returned pointer and identity and tests the three response kinds in order. The generated fuel equation decomposes at the call and the response loads. The decomposition assumes agreement at each stage. The park emitter proof below derives it from the initial builder and import conditions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "return_loop", "call_entry", "invoke_calls", "return_path_one", "invoke_path", chapter: 1)],
+  [For a one-result import the signature loop reads the ABI type and builds the call with the supplied function reference and context.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "invoke_exact", "fetch_result", "received", chapter: 1)],
+  [With room for the call, a valid context and that signature, the emitted call and its fuel companion agree. The builder reports one result and retrieves the fresh SSA identifier. Linking the import to the runtime is a separate obligation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "constant_path", "make_constant", "save_call", "write_field", chapter: 1)],
+  [Immediate values use the lane mask of the requested type. Each trusted field store consumes two argument slots and preserves the earlier SSA values.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "link_tables", "ready_tables", "append_tables", "locate_tables", "build_tables", "place_tables", chapter: 1)],
+  [Block insertion, instruction placement and source location updates leave the external function, signature and ABI tables unchanged.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "constant_tables", "store_tables", "transfer_signature", "request_ready", chapter: 1)],
+  [Given a writable builder with sufficient capacity, valid context and evidence identifiers and a one-result import, all four literals and five stores preserve the call signature. For sufficiently large fuel the request stage agrees with the emitted builder through retrieval of that result.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "park_block", "split_calls", "split_path", "split_exact", chapter: 1)],
+  [The branch emitter allocates a block and supplies two empty argument lists to the checked SSA branch.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "echo_path", "echo_exact", "tag_calls", "tag_path", "tag_exact", chapter: 1)],
+  [The identity comparison uses two SSA values. The three kind tests compare one SSA value with the immediate bit pattern using equality.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "seal_empty", "seal_empty_path", "no_additions", "effects_clear", "close_calls", "close_path", chapter: 1)],
+  [Sealing an unsealed block without pending parameters records a unique predecessor when one exists. The side effect loop has no added instructions to process.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "register_rows", "record_rows", "Waiting.move", "awaiting", "fork_ready", chapter: 1)],
+  [Registering these branch targets preserves the sealed flags and unresolved parameter lists. A newly allocated destination starts unsealed with no pending parameters.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "switch_result", "can_switch", "can_select", "guard_ready", "close_exact", "guard_exact", chapter: 1)],
+  [Under the builder capacity, row alignment and identifier bounds, the generated guard agrees with the branch, switch and seal operations for every sufficiently large fuel value.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "branch_results", "fork_results", "fork_status", "declared_rows", "fork_shapes", chapter: 1)],
+  [The two-target branch records its destinations and condition without consuming result slots. The predecessor lists change while the unresolved parameter lists and sealed flags stay intact.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "guard_inputs", "budget_guard", "end_guard", "split_rows", "grow_rows", chapter: 1)],
+  [The next guard block is writable and its status index fits the enlarged block table.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "guard_change", "guard_next", "single_headroom", "read_next", "compare_next", chapter: 1)],
+  [Each guard consumes one instruction, one argument and two destinations. The bounds track both guards, the comparison and all four loads.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "checked_guard", "checked_read", "checked_echo", "decode_ready", chapter: 1)],
+  [For a live response, evidence and violation target with sufficient capacity, the emitted decoder checks the pointer and echoed identity before loading kind, value and base. This proves builder execution. Runtime memory validity and delivery remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "store_state", "stored_headroom", "immediate_headroom", "stored_step", "immediate_step", chapter: 1)],
+  [The instruction and operand bounds account for register constants and stores while preserving prior identifiers and the block tables.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "before_space", "issued_signal", "through_response", chapter: 1)],
+  [From the initial signature, identifier and capacity conditions, request emission and response decoding leave the same live values in both executions. The remaining fuel computation is the response-kind dispatch.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "next_block", "still_waiting", "new_index", "add_destination", chapter: 1)],
+  [Adding a block preserves capacity and keeps earlier unsealed rows free of pending parameters.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "allocate_ready", chapter: 1)],
+  [The executable and fuel computations allocate the same six dispatch destinations. The two test blocks remain ready for sealing, and all prior values survive.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "fork_available", "route_inputs", "route_space", "selected_ready", chapter: 1)],
+  [A conditional branch preserves the availability of every other open destination. Switching to one of them leaves space for subsequent instructions and preserves the value table and pending rows.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "untouched_row", "waiting_after", "sealed_space", chapter: 1)],
+  [Sealing a block leaves other waiting rows unsealed and free of pending parameters. It preserves the remaining capacity.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "tested", "turn_state", "turn_ready", "advance_ready", chapter: 1)],
+  [The generated immediate comparison, branch and switch agree with their fuel equations. Closing the selected continuation preserves the other waiting rows and all live identifiers.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "route_calls", "route_path", "delivery_exact", chapter: 1)],
+  [The emitted dispatcher separates allocation, branch selection and delivery. Buffered delivery emits the staging offset and direct delivery returns the unadjusted state.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "entries_ready", "following_target", "choice_ready", chapter: 1)],
+  [The six allocated destinations satisfy the input conditions for the value, error and cancellation tests. Each test preserves the base for delivery.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "route_ready", "park_returns", "park_ready", chapter: 1)],
+  [Given the park ABI, initial headroom and valid identifiers, the complete park emitter and its fuel equations agree for all sufficiently large fuel. This establishes emission, leaving the execution of the generated program and scheduler delivery open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "preparation_step", "prep_read", "prep_add", "PreservedInput.chain", "prepare_preserves", chapter: 1)],
+  [The preparation loads and pointer additions preserve the block count, imported function tables and builder capacity needed for the call.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "prepared_call", "direct_ready", chapter: 1)],
+  [Preparation returns a live identity and a matching buffer mode. For an unbuffered request the two emitted helpers compose directly, using the returned identity and zero arguments. Buffered staging still needs a proof of the intervening local read and copy.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "Headroom.rebase", "Staged.chain", chapter: 1)],
+  [A live address can serve as the context for a store. Successive stages preserve all earlier live values, the import tables and block count.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "stage_write", "stage_read", "staged_request", chapter: 1)],
+  [Plain loads and stores agree with the generated fuel equations for any offset and valid operands. Staging that preserves these invariants supplies the park emitter with a live identity and the original import signature. The full buffer copy still needs a loop proof.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "byte_copy", "word_copy", "copy_ready", chapter: 1)],
+  [For live source and destination identifiers with headroom for one load and store per word and trailing byte, the extracted buffer copy and fuel equations stabilize at the same builder. Capacity rules out unsigned loop wraparound. This preserves the staged input invariants. The argument concerns emitted operations and does not establish the effects of executing native memory accesses.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "use_staged", "local_stage", "buffered_ready", chapter: 1)],
+  [A live local binding at the prepared call suffices to resolve the source, stage either a scalar or a buffer and emit the park request. The argument preserves the declared length and the staged destination. It assumes the local binding at that point and does not cover native response handling.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "LocalInput.unary", "LocalInput.load", "LocalInput.plus", "prepare_local", "prepared_binding", chapter: 1)],
+  [The preparation loads and additions preserve a live local binding, its declared type and the current SSA lookup through the staged address calculation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "request_steps", "no_buffer_steps", "buffered_path", "direct_path", "request_calls", "direct_calls", chapter: 1)],
+  [The production request method supplies the preparation identity and the actual buffer arguments to emission. Its scalar branch stores the local value and its buffer branch retains the source address for copy-back.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "buffer_copyback", chapter: 1)],
+  [For a live byte-buffer binding with the park ABI and sufficient builder capacity, emitting the request preserves the original address and produces a live staging address. The join allocation and copy back to the original buffer agree with the generated fuel equations and preserve the requested capacity. This covers emission through the byte copy. Scalar writeback and execution remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "direct_emission", "buffered_emission", chapter: 1)],
+  [Given a valid import, context, violation target and builder capacity, the extracted request agrees with its fuel equations for all sufficiently large fuel. Buffered calls also require a live binding before preparation. The result includes the returned address and builder. Response execution remains open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "argument_at", "pair_at", "exit_operands", "observed_exit", chapter: 1)],
+  [On the resulting function, the generated argument reader retrieves the packed value and context from the store. The generated result reader retrieves the same status identifier that the return uses. The three opcodes, store flags and displacement, status bits and block tail are checked together.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "key_value", "key_identity", "sentinel", "no_more", "free_slot", "match_slot", "probe_next", "bounded_lookup", "lookup_exact", chapter: 1)],
+  [The generated SSA table packs a variable and block into distinct 32-bit lanes. Its read loop stops on an empty slot, a key match or exhaustion of the table length.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "edit_existing", "edit_new", "edit_next", "edit_exact", "table_capacity", "table_mask", "advance_slot", "seek_total", "find_total", chapter: 1)],
+  [The executable insertion loop and its fuel functions follow the same probe order. A power-of-two table with a vacancy always provides a stopping point, including across a wrap to the first slot.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "seek_target", "install_capacity", "install_at", "install_other", "installed", "retained", "set_key", "set_lengths", "set_indexed", "set_count", chapter: 1)],
+  [Updating or inserting a binding makes it readable, retains every other live binding and keeps the key and value arrays aligned.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "empty_slot", "copy_start", "copy_skip", "copy_fresh", "copy_add", "probe_place", "probe_pass", "probe_exact", chapter: 1)],
+  [Rehashing starts with an empty table twice the original size. Each old key occurs at most once, and the new linear search reaches a vacancy before placing the old value there.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "row_end", "row_skip", "row_copy", "seek_keys", "same_index", "copy_end", "rows_exact", "fill_complete", "fill_step", "fill_exact", "grow_exact", chapter: 1)],
+  [The emitted fill, scan and collision loops for growth finish with all occupied old rows represented. The result includes every loop’s executable and fuel equations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "value_read", "value_source", "preserved_growth", "prep", "fresh_path", "resized_path", "define_exact", "define_read", "defined_again", chapter: 1)],
+  [The production load check selects the insertion path with or without growth. For an indexed table with aligned arrays, a vacancy and representable growth, either path preserves existing live definitions and installs the new value.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "declaration", "assign", "undeclared", "bind_operand", "temporary_pair", chapter: 1)],
+  [For two live operands and a valid current block, the generated builder allocates consecutive temporary identifiers. SSA lookup reads both operands back, even for aliasing inputs. This assumes space for two variables, at least two empty slots and capacity below 2#super[62]. The connection to the nonlocal variable resolver and the surrounding clause traversal remains open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "operand_type", "temp_stored", "api_pair", chapter: 1)],
+  [Under the same bounds, the scalar emitter's public #raw("temp") reads the live operand's type, declares the corresponding variable and defines it at the current block. Two such calls preserve the helper table and function, and the generated local SSA lookup recovers both inputs. This covers the API wrappers through local lookup.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "local_hit", "read_last", "pop_local", "local_resolver", "cleared_read", "effects_none", chapter: 1)],
+  [When a block already defines the variable, the emitted resolver pushes the stored value and pops it back without disturbing the previous results. This assumes no pending SSA calls and room to address the extra stack element. The nonlocal search and predecessor back edges remain arbitrary on this path.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "marked_types", "ensured_types", "builder_read", "still_local", "use_local", chapter: 1)],
+  [Opening a writable block preserves the variable types and position. The builder clears old side effects before looking up a defined variable. The API reads its value and keeps every other local definition available.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "saved_stacks", "read_two", "after_metadata", "two_accesses", "resolved_pair", chapter: 1)],
+  [Composing two emitted #raw("temp") calls and two #raw("use_var") calls recovers both live values and preserves their new bindings under the preceding bounds. This includes a pristine block and aliased inputs. It does not prove the miss path, the construction of all initial builder invariants or the surrounding clause traversal.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "local_declarations", chapter: 1)],
+  [Preparing two typed temporaries keeps the original function and block position. Both names remain local in the resulting SSA table.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "coerce_identity", "operand_word", "KeptWords.trans", "kept_after", "kept_room", "kept_value", "inputs_ready", "inputs_exact", chapter: 1)],
+  [On a zero coercion word, the emitted operand reads leave live I64 values intact. Opening the block preserves their indices, words and types, and the space available for new instructions. This covers both optimizer settings under the preceding SSA bounds and instruction-table capacity assumptions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "binary_path", "comparison_path", "reported_binary", "reported_compare", "reported_tail", "binary_done", "planned_binary", "compare_done", "planned_compare", chapter: 1)],
+  [The emitted #raw("planned") branches and their fuel companions call the corresponding native operations on those operands. This checks the distinct operation numbers used by the scalar plan, the instruction builder and the machine selector.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "planned_word", "planned_guard", "zero_modulus", chapter: 1)],
+  [Reading the stored instructions gives word addition, subtraction, unsigned remainder, equality and unsigned less-than-or-equal. Remainder at zero has no successful word interpretation. Each comparison extends its byte result to an I64 word. The theorems assume the input request and live words. They do not derive a whole clause's plan or the native translation of every such computation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "packet_open", "packet_exact", "packet_stable", "cursor_after", chapter: 1)],
+  [The emitted #raw("planned_packet") reads the request, immediate and packed coercion word in order, narrows the request to 32 bits and returns the plan's result and updated builder. The fuel companion spends one step before the plan call. At any representable three-word boundary the reader points just past those words.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "packet_word", "packet_guard", "packet_exhausted", chapter: 1)],
+  [For the preceding I64 operations, both optimization settings yield a valid result identifier and the expected stored computation, with arbitrary words before and after the request. A missing request code yields an invalid identifier. Missing immediates read as zero and need not cause rejection. The caller's choice of operands and construction of the packet remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "producer_word", "producer_guard", "unknown_symbol", "signed_difference", chapter: 1)],
+  [After the checker's eligibility tests, the planner selects the expected unsigned requests for addition, subtraction, remainder, equality and less-than-or-equal. The symbol must differ from earlier competing entries. An unrecognized symbol leaves the table unchanged, and the signed ordering request differs from the unsigned one.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "append_exact", "write_exact", "write_word", "write_guard", chapter: 1)],
+  [The emitted writer preserves earlier rows and appends the function, block and instruction indices followed by the request, immediate and coercion word. This layout proof allows any packed coercion word.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "copy_exact", "copy_stable", "copy_record", "transfer_word", "transfer_guard", chapter: 1)],
+  [Given the row offset, the emitted loop transfers just its three payload words into the body stream, even with later rows in the table. The proof requires room for the indices in 64 bits. It checks the emitted loop and the fuel companion.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "dispatch", "emit_word", "emit_guard", chapter: 1)],
+  [For live I64 operands, zero coercions and the preceding builder and capacity hypotheses, the emitted selector, writer, copy loop, packet reader and scalar emitter compose through to the stored computation. Deriving eligibility, symbol identities, operand and row indices from a complete clause, and translating the entire result into native instructions remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "table_read", "grow_exact", "grow_keeps", "write_slot", chapter: 1)],
+  [The sparse index grows by appending zeroes. A representable write changes just its slot. The proof also accounts for wrapping at the largest 64-bit index, where no new slot can be allocated.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "next_row", "index_loop", "records_exact", "record_bound", "untouched", "last_record", chapter: 1)],
+  [Over any finite interval of complete records with representable endpoints, both emitted traversals build the same index. A key absent from a suffix retains its earlier value. A repeated instruction uses the last matching record.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "offset_exact", "locate_record", "locate_miss", "locate_hit", chapter: 1)],
+  [Reading the index distinguishes an absent instruction from a record at word zero. For a matching record with room for the slot, lookup recovers the original word offset unless a later record replaces it.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "stored_site", "record_key", "Positioned.room", "Positioned.fits", "selected_index", chapter: 1)],
+  [The emitted block lookup and the coordinates written by the planner determine the instruction index. The proof assumes aligned function boundaries, an ordered block containing that instruction, representable instruction bounds and no later row replacing the selected key.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "indexed_dispatch", "indexed_word", "indexed_guard", chapter: 1)],
+  [Under those hypotheses, the emitted map construction and lookup supply the offset used by the copy loop, packet reader and scalar emitter. The word and comparison results follow for both optimization settings. Deriving these inputs and the live operands from an entire clause, and translation to native code, remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "operand_index", "operand_pair", "operand_write", "operand_decode", "operand_roundtrip", chapter: 1)],
+  [The emitted header lookup resolves the two operand cells after the operator symbol and rejects either missing value. For any preceding words and suffix with a representable cursor, the decoder returns the stored indices in order and advances to the plan.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tag_scan", "tag_latest", "read_local", "tags_finite", chapter: 1)],
+  [A backward search of complete tag pairs returns the latest match. A live local read refreshes the SSA value and carries its previous tag only when the replacement has no tag.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "walk_step", "walk_exact", "refresh_exact", "walk_table", "walk_value", "refreshed_value", chapter: 1)],
+  [Both emitted walks refresh the addressed slots, including repeated indices. The proof requires local SSA definitions for all visited registers, paired tag records and room for the possible tag updates.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "receiver_loop", "receiver_exact", "entry_exact", "override_step", "override_pair", "refreshed_operand", chapter: 1)],
+  [Entry receivers override the refreshed operands when present and valid. Missing and invalid entries preserve the refreshed value. These conclusions cover both distinct and aliased indices.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "pair_at_row", "stream_exact", "staged_dispatch", "staged_word", "staged_guard", chapter: 1)],
+  [For a selected instruction row, emitted table reads, indexed record copy, operand decoding and normal refresh feed the word and comparison emitters. The proof assumes the caller reaches these arms without an intervening source location update, live local definitions, typed SSA values after receiver selection and the emitter capacity bounds. The outer dispatch, nonlocal reads and native translation remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "load_row", "resolve_read", "resolve_skipped", "projected_pair", "resolve_values", chapter: 1)],
+  [The emitted instruction fetch selects the indexed row. With register reads enabled, the emitter refreshes values before applying entry receivers. When the flag suppresses reads, it preserves the supplied current values and still applies receivers.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "data_arguments", "mark_drop", "set_location", "selected_values", chapter: 1)],
+  [For any operand count the first three positions yield the indexed values or invalid sentinels. The proof tracks the abort destination, the current location and the builder's source location, including disabled and missing locations and a failed builder.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "walk_mode", "receiver_mode", "relayed_mode", "packet_inputs", "resolved_dispatch", chapter: 1)],
+  [The refresh loops and receiver updates preserve the optimization and location flags. The two actual operands, metadata and builder state feed the packet decoder at its next word.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "cleared_slots", "read_space", "unchanged", "walk_preserves", "location_preserves", "packet_preserves", chapter: 1)],
+  [Local reads and location changes preserve the builder's index invariants, existing SSA values and capacity to emit the planned instructions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "resolved_word", "resolved_guard", chapter: 1)],
+  [For both read modes and any location, the emitted word and comparison results follow from the initial builder's typed operands and capacity. The caller must supply the planned instruction arm, metadata, valid row, complete index interval and current values or live local definitions. Deriving those facts from whole clauses and translating the resulting graph to native code remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "select_binary", "selected_kind", "missing_kind", chapter: 1)],
+  [At the binary planner's final lane test, a matching plan offset selects the word instruction. An absent record or a different lane leaves the previous kind unchanged. The proof includes a hit at offset zero.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "source_clamp", "source_available", "write_header", "read_header", chapter: 1)],
+  [An absent span leaves the source location unset. Every other span clamps below the builder's reserved value. The four-word instruction header round trips for any kind bits, destination, coercion, location and surrounding stream with a representable cursor.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "planned_header", "destination_index", "header_position", "header_inputs", "instruction_trace", chapter: 1)],
+  [The header on the actual packet stream preserves its index coordinates and locates the first operand word. An ordinary planned binary carries its destination index, post-coercion and source location, with the replay, refresh-only and never-call flags clear.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "planned_read", "instruction_word", "instruction_guard", chapter: 1)],
+  [With a valid destination and room for the complete header, operands and request, the decoded header supplies the metadata for the planned operation. The proof requires the ordinary binary path to reach the lane test, a checked word lane and symbol, the indexed plan and live typed local operands. It stops before final coercion and destination publication.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "word_index", "home_scan", "home_exact", "listed_iff", "listed_scan", "placed_exact", chapter: 1)],
+  [The field lookup stops at the first matching record. The placement test is membership in the full list. Both loops agree with the emitted fuel equations when their final cursors fit, including a partial last field record.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "word_post", "local_write", "rejected_field", "publish_effect", "cache_read", "replay_cache", chapter: 1)],
+  [An unplaced field rejects without updating either state. A word result passes through post-coercion unchanged. Replay updates the cache in bounds and skips the register definition.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "ordinary_write", "delivered_read", "two_remaining", "walk_destination", "packet_destination", "after_read", chapter: 1)],
+  [A typed ordinary write can be read back through the register and the cache. The body read includes tag handling for a paired tag table. Operand refresh and location changes preserve the destination declaration and capacity for three definitions.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "result_unique", "declared_next", "result_remaining", "prepared_inputs", "emitted_names", "generated_write", "word_ready", "guard_ready", chapter: 1)],
+  [Two temporary declarations preserve a previously declared word register. With three free table entries and room for growth, the binary and comparison builders produce live values of the declared type and leave space to define that register.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "walk_state", "receiver_state", "publication_state", "placed_write", "dispatch_write", "complete_write", chapter: 1)],
+  [Refreshing operands and applying entry receivers preserve the destination map, cache size and placement data. The assignment uses the operand state and builder returned by the same selected instruction.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "published_word", "published_guard", chapter: 1)],
+  [For the ordinary planned path with word post-coercion, the cached result observes the requested operation or widened guard and the register reads back the same value. This requires a declared, in-bounds destination that passes the placement gate, live inputs and builder capacity. It composes the emitted helpers at their guarded call sites and does not establish reachability of that path for an arbitrary handler.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "growth_iff", "reservation", "reserved_next", chapter: 1)],
+  [The exact growth test reduces to half occupancy under the counter bounds. An indexed table with spare space and the stated occupancy invariant preserves capacity through repeated register definitions, including growth and reinsertion.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "constant_row", "constant_run", "integer_path", "integer_zero", "float_path", "float_zero", "double_path", "double_zero", chapter: 1)],
+  [The emitted integer and floating-point constant constructors produce a fresh result of the selected type with zero immediate and no operands. They preserve the register declarations and SSA table.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "concat_zero", "wide_steps", "preserved_low", "wide_zero", "lane_zeros", chapter: 1)],
+  [Wide initialization emits two word constants and concatenates them. The lower word remains a valid operand across the second insertion. The lane dispatcher initializes all four machine types and uses the word path for the remaining lane codes.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "initialize_one", "initialize_register", "lane_count", "register_loop", "declare_exact", chapter: 1)],
+  [Each decoded lane declares a fresh variable, emits its initializer and defines the variable at the current block. The register loop appends invalid parameter and value entries, consumes the decoded count and sets the full-refresh flag according to optimization and the count limit.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "next_lane", "lane_slice", "register_header", "first_cell", "next_cell", "keep_cell", "indexed_register", "register_shape", chapter: 1)],
+  [With a complete lane vector at a representable cursor, the loop reads every lane in order and stops at the following word. Later declarations preserve all earlier register bindings, including across rehash.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "actual_index", "declared_cells", "lane_valid", "initial_layout", "register_stream", chapter: 1)],
+  [Starting with empty register caches and room for initializers and the following instruction, the emitted setup builds the declared register layout, returns the lane vector and supplies local SSA names at all indices.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "registered_inputs", "registered_destination", "registered_capacity", "registered_word", "registered_guard", chapter: 1)],
+  [At a site retaining this layout, in-range operands and a permitted word destination supply the live-read and assignment conditions for ordinary arithmetic and comparison emission. Operand valuations, plan placement and preservation through intervening block and parameter lowering remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "fill_row", "init_rows", "table_initial", "ready_empty", "initialized_table", chapter: 1)],
+  [The emitted SSA constructor fills every key and definition slot with its empty sentinel. At zero occupancy the table is indexed and satisfies the growth and reserve invariant for the bounded number of declarations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "abi_read", "abi_length", "abi_preserves", "abi_item", "owned_signature", chapter: 1)],
+  [The function owns the indicated parameter slice followed by the indicated return slice. The second copy preserves the first, missing entries take the default pair of zeros and the source indices fit the widened cursor.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "result_rows", "param_rows", "function_initial", "builder_initial", chapter: 1)],
+  [The two emitted signature loops agree with this copy for arbitrary ABI tables and signature offsets. The emitted builder contains that function and the initial SSA table.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "initial_block", "first_capacity", "first_registers", chapter: 1)],
+  [Creating and selecting the first block supplies the capacity needed for bounded register initialization. With empty caches and a complete lane vector, composing these calls yields the initialized register layout. Applying this result after additional graph setup still requires preservation through those steps.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "fresh_number", "fresh_graph_block", "graph_jump", "branch_results", "branch_fields", "branch_target", chapter: 1)],
+  [For a ready builder with synchronized block and predecessor arrays and enough unused indices, the emitted allocation returns the next block number. The jump to it carries no arguments, preserves the result and variable tables and cannot mark the fresh entry as filled.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "empty_predecessor", "beyond_status", "table_frame", "branch_predecessor", "entry_facts", "branch_length", chapter: 1)],
+  [The new entry initially has no predecessors. The jump from the enclosing block adds exactly one, naming its last instruction, and preserves the SSA table reservation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "moved_capacity", "entry_capacity", "enter_graph", "graph_loop", "reserve_block", "graph_fill", chapter: 1)],
+  [Selecting this entry and appending any further blocks in the count preserves permission to emit register initializers. The loop keeps the earlier block identifiers, instruction rows and predecessor lists.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "graph_exact", "empty_destination", "entry_link", "graph_layout", "graph_word", "graph_stream", "graph_registers", chapter: 1)],
+  [Given a writable enclosing block, space for the jump, aligned tables and bounded indices, the emitted graph prefix consumes one count word. It appends consecutive identifiers, always including the entry even for a missing or zero count. The register theorem applies at the returned state with empty caches and a complete lane vector.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "append_path", "path_loop", "place_loop", "field_loop", "homes_exact", chapter: 1)],
+  [The emitted nested graph reader traverses the field words and then the places, including every step of each path. The equations cover arbitrary initial arrays, empty paths, missing words and wrapping arithmetic.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "home_cons", "place_tables", "field_tables", "home_tables", "place_shape", "field_width", chapter: 1)],
+  [The reader appends the raw fields, the place triples and paths, and the leading keys in order. The number of field words is the record count times the stride modulo the word range.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "word_cons", "word_split", "read_places", "read_homes", "packed_homes", "packed_lookup", chapter: 1)],
+  [For a complete packet with accurate counts, bounded cursor and initially empty field table, the emitted lookup returns the offset of the first matching field key or the absent sentinel. The next unread word follows the last path.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tables_preserve_graph", "graph_homes", "graph_home_lookup", chapter: 1)],
+  [These calls consume adjacent block-count and home records. The block layout and register capacity survive the home updates. The nested local declarations and preheader views before register setup still require separate proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_unique", "word_eq", "byte_suffix", "word_suffix", "spells_exact", "hash_total", chapter: 1)],
+  [With valid offsets and enough index width for the next eight-byte read, hashing terminates and the word and byte comparisons test the exact UTF-8 slice. Opening the emitted loops at arbitrary depth gives the same eventual result as their fuel companions, independently of the values supplied at depth zero.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "widen_nat", "probe_empty", "probe_item", "hit_named", "lookup_finish", "lookup_complete", "lookup_missing", chapter: 1)],
+  [For a coherent table with unique spellings, consistent hashes and a free slot, lookup finds a stored symbol or returns an absence for missing bytes. Equal hashes still require equal text.],
+  [#_evidence("ArenaCorrespondence", "bytes_match", "lookup_named", "lookup_id_iff", "operator_lookup_iff", "selected_lookup_ids", "lookup_total")],
+  [The two operator spellings in an accepted selector request have the same identifiers as lookup on the AST interner, assuming the table invariants and representable counts.],
+  [#_evidence("ArenaCorrespondence", "paired_lookup", "operator_ids_total", "operator_ids_exact", "selected_operator_ids", "operator_ids_missing", "rebuilt_operator_ids")],
+  [The emitted operator lookup returns exactly the pair accepted by the spelling checks. It returns no pair if either operator is absent. Rebuilding the slots discharges the index requirement for a fitting table with valid offsets, hashes and distinct spellings.],
+  [#_evidence("ArenaCorrespondence", "publish_exact", "publish_selected", "publish_atomic", "publish_frame")],
+  [The optimizer checks each proposed bump against the current function body. It preserves module eligibility and interned names. With representable array lengths a refusal leaves the entire AST unchanged.],
+  [#_evidence("ArenaCorrespondence", "install_growth", "publish_width", "publish_rewrite")],
+  [An accepted installation adds five expression rows and two literals. Representable lengths stay representable. With a nonzero handler tag, success implies a matching source clause and agreement of the published words with the continuation, work and linked allocator reply for that request. This covers one publication given the supplied type rows.],
+  [#_evidence("ArenaCorrespondence", "attempt_exact", "iteration_exact", "attempt_frame")],
+  [At each eligible body, the optimizer reads the current AST and checks the proposed bump before publishing it. The attempt preserves the rows that determine eligibility.],
+  [#_evidence("ArenaCorrespondence", "pass_next", "pass_done", "pass_apply", "pass_latch", "pass_hit", "scan_result")],
+  [The emitted scan, exit, update and loop edges agree with one traversal step. A successful update keeps the change flag set.],
+  [#_evidence("ArenaCorrespondence", "pass_budget", "executable_iteration", "module_entry", "module_exact")],
+  [The traversal has an exact fuel requirement for each ordered scan. Its entry and loop blocks thread the current AST and the same tags and type rows through successive visits.],
+  [#_evidence("ArenaCorrespondence", "trace_execution", "execution_trace", "module_execution")],
+  [For representable module lengths, the executable traversal visits every eligible body in order. Its fuel companion succeeds exactly when the budget suffices and it returns the same result.],
+  [#_evidence("ArenaCorrespondence", "attempt_result", "module_invariant")],
+  [Each successful publication preserves representable table lengths. Any invariant preserved by successful publications holds at exit. If the change flag stays false, the final AST equals the original.],
+  [#_evidence("ArenaCorrespondence", "syntax_ids", "tag_ids", "specialize_call", "specialize_fuel", "specialization_execution", "operator_selection")],
+  [The caller supplies the AST tags and the two interned operators to the traversal. With a consistent index, missing operators prevent publication and every selected request uses the pair returned by lookup. The proposal function remains a parameter.],
+  [#_evidence("ArenaCorrespondence", "entry_equation", "entry_fuel", "entry_rejected", "entry_changed", "entry_agrees", "entry_linked")],
+  [The optimizer entry returns the original tree on a rejected table. For representable sizes, each successful rewrite uses complete, sorted type rows. The emitted entry agrees with its fuel program when the calls it makes agree. Each successful visit inherits the linked allocator result under the same ABI assumptions.],
+  [#_evidence("ArenaCorrespondence", "candidate_guard", "plan_result", "proposal_source")],
+  [The first-order optimizer distinguishes solver search from a supplied proposal. It checks the candidate before search and decodes exactly the returned plan. A supplied proposal still passes through the AST publication checks.],
+  [#_evidence("ArenaCorrespondence", "proposal_exact", "proposal_accepted", "proposal_linked", "plans_call", "plans_fuel", "plans_linked")],
+  [The emitted entry selects search. For any solver, each successful visit has a matching plan and agrees with the linked address, cursor and charge under the ABI assumptions. The solver may return no plan.],
+  [#_evidence("ArenaCorrespondence", "history_lookup", "history_selection", "history_no_change")],
+  [At sufficient depth the generated lookup equations and the fuel program agree on the identifiers from the insertion history. With either spelling unregistered, the module entry preserves the AST after every completed type table read.],
+  [#_evidence("ArenaCorrespondence", "drive_names", "history_plans")],
+  [For a representable AST and table, successful specializations using that lookup callback preserve the original name table at every visit. The identifiers used by the linked allocator proof have their exact first-occurrence positions. Here the plan search is a parameter.],
+  [#_evidence("ArenaCorrespondence", "pending_pop", "key_unpack", "solver_arity", "solver_operands")],
+  [For a representable pending stack, the generated pop returns its last element and shortens it when present. Packed pairs preserve both 32-bit keys. The emitted arena search uses the nine operator arities and builds the graph from the request and candidate in order, then calls union, rebuild and extraction on the source class.],
+  [#_evidence("ArenaCorrespondence", "solver_binding", "solver_dispatch", "solver_outcome")],
+  [The first-order search branch checks the candidate before calling the graph builder. It decodes exactly the selected plan. The fuel program distinguishes exhaustion from completed rejection.],
+  [#_evidence("ArenaCorrespondence", "bound_proposal", "emitted_result", "solver_history")],
+  [With the emitted search and a sufficient lookup depth, every successful visit in the traversal has a successful first-order proposal on that visit's request. The selected plan agrees with the linked allocator under its ABI assumptions. This traversal takes search as an argument.],
+  [#_evidence("ArenaCorrespondence", "bound_attempt", "bound_choice", "bound_next", "bound_visit")],
+  [The separately extracted first-order traversal calls the production proposal directly. Each completed attempt agrees with a step using the proposal at that attempt's own remaining depth. A successful choice identifies the graph plan and its decoded operands.],
+  [#_evidence("ArenaCorrespondence", "bound_trace", "bound_drive", "bound_frame", "bound_at")],
+  [Every completed scan runs the attempts in row order, including rejections. Each prefix of this run determines the exact AST and fuel available at the next attempt. Representable sizes and the name table are preserved.],
+  [#_evidence("ArenaCorrespondence", "bound_entry", "bound_changed", "bound_select", "bound_history")],
+  [With sufficient depth for the emitted operator lookup, every changed first-order traversal has complete type rows and visits every eligible body in order. Each successful visit has the linked allocator result and decoded graph plan for the current AST request. Equivalence to the shipped optimizer remains open.],
+  [#_evidence("ArenaCorrespondence", "memo_append", "memo_replay", "build_arena_at")],
+  [The nine additions use distinct operation numbers. In the emitted graph, a new key reaches an empty slot and an existing one reaches its own entry, even if every hash collides. Each insertion preserves the probe paths.],
+  [#_evidence("ArenaCorrespondence", "drain_pending", "rebuild_plan")],
+  [After joining the two roots, replay of every pending node leaves its equivalence class unchanged. Rebuilding places the two alternatives in one class and materializes the sorted operands for extraction.],
+  [#_evidence("ArenaCorrespondence", "search_complete", "search_generated", "plan_decoded", "proposal_complete")],
+  [For every request and candidate the emitted search succeeds with at least 1,026 fuel layers. The selected plan has five nodes and decodes every valid candidate exactly, including words with the high bit set. At 1,031 layers or more the production proposal returns exactly the checked candidate or a completed rejection. These bounds concern the search and proposal alone.],
+  [#_evidence("ArenaCorrespondence", "count_zero", "count_visits", "count_selection", "closed_growth")],
+  [At every fuel depth where the closed optimizer returns, a false change flag leaves the entire AST unchanged. A true flag adds five expression rows and two literal rows per successful publication. The input expression and literal counts must fit in 64 bits. The proof needs no valid type encoding or interner history.],
+  [#_evidence("ArenaCorrespondence", "linked_candidate", "generated_linked", "closed_linked")],
+  [For every request the emitted solver with sufficient fuel and the linked allocator give the same refusal or the same address, cursor and charge. With a valid insertion history, substituting the decoded leaf for the proposal function preserves the whole traversal at sufficient depth. The choice of architecture can depend on the request. This does not prove that the shipped compiler implements the traversal.],
+  [#_evidence("ArenaCorrespondence", "traversal_budget", "operators_budget", "closed_sufficient")],
+  [For each AST with a valid insertion history and every encoded type table, the closed traversal returns one fixed result at all sufficiently large depths. It agrees with the emitted higher-order checker using the registered operators and the checked candidate. Its bound accounts for the scan cost and the remaining depth at every visit. This includes malformed tables, missing operators, and rejected attempts.],
+  [#_evidence("ArenaCorrespondence", "hash_transfer", "range_transfer", "spells_transfer", "probe_transfer", "view_transfer", "ids_extend", "ids_transfer")],
+  [The optimizer and interner proof modules use separately emitted types. At every fuel depth their hash, spelling, probe, symbol and two-operator lookup results agree after copying the five interner fields. This includes collisions, misses and exhaustion. Raising the lookup depth preserves each completed result.],
+  [#_evidence("ArenaCorrespondence", "closed_run", "closed_entry", "closed_lookup", "closed_depth", "closed_history")],
+  [The closed traversal takes only the input AST and encoded rows. It looks up the operators in the AST and calls the graph search directly. With a valid insertion history, every changed traversal at any depth satisfies the ordered-visit, decoded-plan and linked allocator conclusions above. Neither import requires a supplied callback.],
+  [#_evidence("ArenaCorrespondence", "drive_prefix", "attempt_linked", "module_linked")],
+  [At any visit, the preceding visits determine the current AST. On success the installed words agree with the two linked allocator implementations, the continuation, alignment and work. On rejection the next visit receives the unchanged AST.],
+  [#_evidence("ArenaCorrespondence", "bounds_equations", "searches_exist", "bounds_fuel")],
+  [The executable range calculation and its fuel companion use the same lower-bound searches. The maximum upper bound bypasses the second search.],
+  [#_evidence("ArenaCorrespondence", "bounds_order", "bounds_checked", "emitted_bounds")],
+  [For sorted rows with representable length, the emitted calculation rejects reversed bounds. It selects exactly the rows whose starts lie in the inclusive interval, with no wrap in the row count.],
+  [#_evidence("ArenaCorrespondence", "emitted_rewrite")],
+  [For any candidate that passes selection and installation, the published reads agree with the source continuation, both linked allocator implementations and the extracted handler result, including the aligned address and work. The proof takes the declared table accessors, a nonzero handler tag and a representable array length. It does not assume that the search finds a candidate.],
+  [#_evidence("ArenaCorrespondence", "rollback_exact", "rollback_staged", "rollback_rejected")],
+  [Truncating the staged arrays to their saved lengths restores both original arrays after a failed read or rejected commit.],
+  [#_evidence("ArenaCorrespondence", "projected_exact", "expression_exact", "expression_roundtrip", "literal_exact", "node_at_exact", "value_at_exact")],
+  [The projections use the compiler’s complete expression and literal records. Writing and reading an expression recovers its kind, both span endpoints and all five operands.],
+  [#_evidence("ArenaCorrespondence", "stage_exact", "commit_typed", "typed_word", "fresh_node", "fresh_literal", "stage_reads", "stage_checked")],
+  [For the typed storage operations, following the new cursor and block edges reaches the next state and address in the fresh literal rows. A successful root write leaves every other expression unchanged.],
+  [#_evidence("ArenaCorrespondence", "scan_rows", "emitted_declarations", "allocator_unique")],
+  [The emitted scan decreases the number of remaining declarations. Success requires exactly one compatible declaration and no missing row.],
+  [#_evidence("ArenaCorrespondence", "handler_exact", "signature_exact", "declaration_exact", "scan_seen", "scan_exact", "resolved_handler")],
+  [The extracted decisions select a labelled handler and a state binder. A complete scan of the supplied declaration rows accepts exactly one matching linear effect with the required unary word signature.],
+  [#_evidence("ArenaCorrespondence", "isolated_dispatch")],
+  [The exported allocator suffix and the complete module extract to the same operation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaArm", "encoded", "trace", "remainder", "reject_mutation", "emitted_result", chapter: 1)],
+  [With separate aligned stack and output regions, the linked AArch64 leaf returns the extracted result for every input, including zero alignment and either addition wrapping.],
+  [#_matrix-citations("", "ArenaCorrespondence", "VesperProofs.ArenaX86", "decode_linked", "layout_complete", "verified_unique", "reject_mutation", "execute_blocks", "isZeroBit_eq", "emitted_result", chapter: 1)],
+  [Under the corresponding System V calling convention the linked x86-64 leaf returns the same result and restores saved registers. Both certificates reject any changed instruction sequence.],
+  [#_evidence("ArenaCorrespondence", "call_exact", "word_exact", "request_exact", "installed_request")],
+  [From a recognized handler, the extracted reader selects the call and operation clause. Given the suffix checks and AST accessors, it uses the literal payloads at the selected indices and the types at their source spans.],
+  [#_evidence("ArenaCorrespondence", "sequence_exact", "sequence_layout", "sequence_work", "sequence_fusion", "sequence_clauses", "sequence_exhaustion")],
+  [For address-dependent sequences, selection requires space for payloads and padding. Successful steps preserve alignment and nonoverlap. The generated continuation prelude agrees with the fused execution. With positive alignment, exhaustion charges the completed prefix.],
+  [#_evidence("AnvilIntegrationSafety", "permits_iff", "transitive_confinement", "empty_grant_blocks_emission", "mount_chain_exact", "resource_limits_exact", "admitted_usage_bounded")],
+  [Finite expansion chains stay within the modeled grant. Mount agreement and numerical limits assume faithful host enforcement.],
+  [#_evidence("ForgeCorrespondence", "emitted_limits")],
+  [The extracted Forge limit check accepts precisely the allowed seven pairs of bounds and required nonzero inputs.],
+  [#_evidence("ForgeCorrespondence", "emitted_growth")],
+  [A growth request succeeds exactly when the previous charge fits the aggregate, the allocation does not shrink, and the new aggregate equals the mathematical sum within the cap.],
+  [#_evidence("ForgeCorrespondence", "emitted_begin")],
+  [The extracted entry point requires a known macro. A direct call requires a known package, while a nested call requires the same session and a finished parent. The host supplies these facts.],
+  [#_evidence("ForgeCorrespondence", "grant_loop_step", "fuel_step", "index_next", "fuel_scan", "scan_exact", "emitted_permitted", "grant_exact")],
+  [The executable grant scan and its fuel equations agree for every table with sufficient fuel. The scan checks all entries up to the first match and rejects an empty run.],
+  [#_evidence("ForgeCorrespondence", "word_present", "encoded_effect", "encoded_size", "encoded_match", "packed_grants")],
+  [Given the host layout, the packed scan accepts exactly a matching authority index or an argument-independent grant for its effect. The layout uses mathematical offsets and the proof rules out address wrap for the reads.],
+  [#_evidence("ForgeCorrespondence", "chain_step", "chain_loop", "emitted_chain", "expansion_size", "expansion_field", "recorded_path")],
+  [The emitted parent traversal clears its scratch buffer and follows at most the declared number of links. It returns every expansion in order for an encoded path that ends within this bound.],
+  [#_evidence("ForgeCorrespondence", "selected_table", "chain_grants")],
+  [Given complete table entries, the extracted searches for each recorded macro and the original ceiling succeed together exactly when every corresponding grant set permits the requested authority.],
+  [#_evidence("ForgeCorrespondence", "denial_copy", "witness_copy", "no_denials", "ready_permission", "policy_step", "root_step")],
+  [The extracted copy loops preserve the denial buffer on success. The policy and caller steps record their respective decisions with sufficient fuel for each grant lookup.],
+  [#_evidence("ForgeCorrespondence", "clear_record", "policies_exact", "emitted_requirement", "checked_location", "complete_requirement")],
+  [For a complete recorded path with present grants, the extracted requirement check returns an empty denial buffer and unchanged output exactly when every selected permission holds.],
+  [#_evidence("ForgeCorrespondence", "denial_state", "finish_denials_state", "witness_state", "finish_witness_state", "decision_clean")],
+  [Both copy loops preserve denials and never shorten the report. A clean result requires an empty denial buffer.],
+  [#_evidence("ForgeCorrespondence", "executable_root", "executable_step", "policy_agreement", "requirement_agreement", "all_grants_fit", "authority_for_path")],
+  [The extracted blocks and their fuelled versions agree on a clean result. The grant scan bound covers every machine-word count.],
+  [#_evidence("ForgeCorrespondence", "reported_denial", "denial_bound", "visible_denials", "unchanged_output")],
+  [The expansion table bounds the number of denial words, ruling out count wrap. Under the same path and grant assumptions, the output alone records whether any check denied the requirement.],
+  [#_evidence("ForgeCorrespondence", "stamp_step", "stamp_loop", "emitted_stamps")],
+  [Given an encoded expansion table, both the executable blocks and the fuelled check append the same ordered records for all rows, including both missing declarations when neither is present.],
+  [#_evidence("ForgeCorrespondence", "search_records", "order_loop", "emitted_order")],
+  [For each key the executable and fuelled loops select the first matching offset, skipping missing keys and clearing the old order before the search.],
+  [#_evidence("ForgeCorrespondence", "selected_authorities", "packed_offsets", "order_coverage")],
+  [Given a packed record stream with a correct count and representable lengths, the selected authorities are exactly the intersection of the keys and the records. The offset calculation accounts for each witness length without wrapping.],
+  [#_evidence("ForgeCorrespondence", "denial_fuel", "denial_complete", "witness_fuel", "witness_complete", "decision_fuel", "policy_fuel", "requirement_fuel")],
+  [For nonempty chains of representable length, sufficient fuel gives the same result as the executable blocks through the entire check, including witness and denial copies on rejection.],
+  [#_evidence("ForgeCorrespondence", "marks_then", "decision_grows", "policy_grows", "marks_record", "all_records", "all_origins")],
+  [Each ordered check either preserves the report or increases its length. The checks compose over all selected requirements and recorded origins.],
+  [#_evidence("ForgeCorrespondence", "records_fuel", "origins_fuel", "dispatch_authorities")],
+  [Under the encoded path, grant, record, origin and key coverage hypotheses, the fuelled and executable dispatch agree. An unchanged report is equivalent to permission for every requirement at every origin.],
+  [#_evidence("ForgeCorrespondence", "fill_slot", "move_slot", "push_slot", "previous_key", "shift_keys")],
+  [Shifting keys preserves the entries outside the vacant slot. Filling it adds the new key. Each backward step stays within the buffer.],
+  [#_evidence("ForgeCorrespondence", "insert_shift", "insert_keys", "emitted_insert", "key_loop", "emitted_keys", "collected_dispatch")],
+  [The actual key collection supplies exactly the authorities in a packed stream, removing the key coverage hypothesis from dispatch. Both extracted versions agree on all three calls. This establishes membership, leaving the order of the audit list to be verified separately.],
+  [#_evidence("ForgeCorrespondence", "host_fields", "host_tags", "denial_words", "denial_payload")],
+  [The host declarations agree with the field positions and tags used in the proofs. The denial loop copies every word in order for a buffer of representable length.],
+  [#_evidence("ForgeCorrespondence", "witness_words", "witness_payload", "rejection_payload")],
+  [For a packed witness the report preserves the preceding output, the host rejection tag, operation and origin indices, authority, witness and denial data.],
+  [#_evidence("ForgeCorrespondence", "pair_count", "pair_bound", "pair_record", "pair_denied", "policy_pairs", "emitted_rejection")],
+  [Given a nonempty chain with room for its denials and an encoded witness, the executable and fuelled checks agree on the exact payload. Each present grant contributes a denial pair exactly when it rejects the authority.],
+  [#_evidence("ForgeCorrespondence", "audit_loop", "operation_branch", "audited_check", "audit_injective", "operation_permission")],
+  [An operation takes the source, fault or successful lookup branch. Given a valid success response, the gate emits just the audit for this operation exactly when all permissions hold.],
+  [#_evidence("ForgeCorrespondence", "operation_loop", "gate_directory", "trace_operations")],
+  [The executable gate emits the declaration records and then handles each encoded operation in directory order. The trace accounts for the output and scratch state after each branch.],
+  [#_evidence("ForgeCorrespondence", "keys_ready", "check_ready", "operation_ready", "walk_ready", "emitted_gate")],
+  [For encoded tables and valid successful responses, the exported gate agrees with its fuelled form once both graph routines supply the stated results with sufficient fuel.],
+  [#_evidence("ForgeCorrespondence", "rule_loop", "edge_loop", "node_loop", "emitted_index")],
+  [On any word array the extracted graph indexer agrees with the fuelled code for all sufficiently large fuel values.],
+  [#_evidence("ForgeCorrespondence", "segment_split", "segment_bound", "segment_head", "segment_tail", "edge_offsets", "direct_offsets", "node_offsets")],
+  [In a packed graph fitting in the word address space, the direct requirements and all three edge forms advance the cursor by their encoded lengths.],
+  [#_evidence("ForgeCorrespondence", "packed_rules", "packed_nodes", "packed_index", "indexed_gate")],
+  [The index records the package, item and body position of each node and rule in order. This discharges the index assumption in the gate proof. The requirement lookup assumptions remain.],
+  [#_evidence("ForgeCorrespondence", "find_loop", "emitted_find", "scan_first", "find_first")],
+  [The executable and fuelled search agree for arbitrary input arrays given sufficient fuel. On paired columns with representable length they encode the first matching definition.],
+  [#_evidence("ForgeCorrespondence", "same_definition", "first_missing", "first_present", "definition_search", "indexed_search")],
+  [When all indices are below the absence marker, the search distinguishes absence from every first match. This applies to both sets of columns produced by the graph indexer.],
+  [#_evidence("ForgeCorrespondence", "emitted_enqueue", "empty_queue", "extend_queue", "enqueue_first")],
+  [The emitted insertion routine and its fuelled form agree. A new visit extends all identity, parent and queue columns together. A repeat leaves the entire state unchanged.],
+  [#_evidence("ForgeCorrespondence", "discovery_order", "discovery_sound", "root_visit", "next_visit", "queue_head")],
+  [Starting at the root and following edges maintains unique entries and earlier parents. Reading the queue recovers the recorded definition at each position.],
+  [#_evidence("ForgeCorrespondence", "discovery_closed", "discovery_bound", "visit_children", "process_head", "queue_complete", "visit_closure")],
+  [Given complete successors in a finite domain, processing an entry preserves coverage and decreases the remaining bound. At exhaustion the queue contains exactly the reachable definitions.],
+  [#_evidence("ForgeCorrespondence", "children_ready", "queue_ready", "enqueue_closure", "graph_visits")],
+  [For the supplied successor lists a common fuel suffices for every emitted insertion. The graph instance uses call and handler targets. Reading these lists and stopping on graph faults remain separate obligations.],
+  [#_evidence("ForgeCorrespondence", "swap_ends", "reversal_done", "reverse_loop", "emitted_reverse")],
+  [The extracted reversal and its fuelled form reverse every array of representable length, leaving any middle word in place.],
+  [#_evidence("ForgeCorrespondence", "keep_path", "discovery_path", "path_loop", "emitted_path", "queue_witnesses")],
+  [Every reachable definition in the completed visit queue has a recorded parent path. The extracted builder and its fuelled form return its two columns in root-first order.],
+  [#_evidence("ForgeCorrespondence", "copy_witness", "scan_witness", "emitted_add", "witness_size", "witness_member", "collected_member")],
+  [The extracted collector scans all previously seen authorities until a match. A miss adds one record with the supplied witness. Repeating this step yields exactly the union of prior and supplied authorities.],
+  [#_evidence("ForgeCorrespondence", "collect_rule", "omitted_rule", "emitted_rule", "rule_body", "packed_rule_body", "packed_handler")],
+  [On packed graphs with representable counts and rule indices below the sentinel, handler lookup fails exactly for missing rules. A match reads the first matching row's requirements. Both results agree with the fuelled code.],
+  [#_evidence("ForgeCorrespondence", "offsets_append", "stored_append", "stored_first", "first_witnesses", "handler_witnesses")],
+  [When prior records have distinct authorities, adding a rule preserves every earlier record and keeps authorities distinct. The proof accounts for the path columns and word-sized offsets.],
+  [#_evidence("ForgeCorrespondence", "step_count", "step_append", "push_loop", "emitted_push")],
+  [The emitted path writer appends the step count and then paired package and item words without disturbing the preceding output.],
+  [#_evidence("ForgeCorrespondence", "report_steps", "stored_report", "report_tail", "report_rows", "emitted_success")],
+  [The success branch writes every stored witness in order, with its exact authority and step count. The executable and fuelled forms agree for representable counts and aggregate path length.],
+  [#_evidence("ForgeCorrespondence", "segment_read", "packed_witness", "packed_result", "report_size", "success_records")],
+  [If the full output fits in the word address space, its records satisfy the gate's layout requirements and each stored witness occurs at a valid record position.],
+  [#_evidence("ForgeCorrespondence", "initial_faults", "missing_node", "missing_handler", "unresolved_edge")],
+  [The five fault branches agree with their fuelled forms on the exact fault words supplied to the gate. Selecting the branch and supplying its inputs are separate obligations.],
+  [#_evidence("ForgeCorrespondence", "reported_permission", "reported_rejection")],
+  [Given encoded origins, paths and grants, the operation checks the reported authorities. For each stored witness a record position supplies the exact path to the rejection writer.],
+  [#_evidence("ForgeCorrespondence", "direct_loop", "read_offset", "edge_done", "enqueue_edge", "call_edge", "unknown_edge")],
+  [The emitted loops read a packed direct list before the edges. A call passes its target to the insertion routine. An unresolved edge ends the walk with its recorded note. These steps compose with the following iteration when one is needed.],
+  [#_evidence("ForgeCorrespondence", "handler_edge", "handler_fault", "handler_found")],
+  [For encoded handler edges, failure of the selected rule writes the fault. Success carries the updated records into queue insertion.],
+  [#_evidence("ForgeCorrespondence", "queue_exit", "node_direct", "queue_visit")],
+  [The queue exits with the stored records. A live entry selects the missing-node or direct-list branch from the search result and the supplied witness, assuming the subsequent computation agrees with its fuelled form.],
+  [#_evidence("ForgeCorrespondence", "lookup_indirect", "lookup_use", "lookup_missing", "lookup_handler", "emitted_requirements")],
+  [An indirect call immediately fails. A use seeds the root. A handler first applies its rule. The entry and wrapper proofs compose the selected branch and the remaining queue computation.],
+  [#_evidence("ForgeCorrespondence", "select_row", "selected_unique", "selected_member", "selected_iff", "node_selected", "node_missing", "node_body", "selected_body")],
+  [The first matching row determines the exact direct list and packed edges. Lookup reports absence for a missing definition.],
+  [#_evidence("ForgeCorrespondence", "stored_size", "stored_room", "stored_extend", "rule_selected", "rule_missing", "update_records", "update_path", "update_target", "prefix_keeps")],
+  [Visits, parent links and authority records stay within their bounds through path updates, rule lookups and insertions.],
+  [#_evidence("ForgeCorrespondence", "call_needs", "handler_needs", "handler_absent", "call_tail", "handler_tail", "fault_bad", "unresolved_bad", "process_edges", "process_node")],
+  [Each selected node either faults on an invalid edge or supplies all its targets and precisely its direct and handler requirements to the next queue iteration.],
+  [#_evidence("ForgeCorrespondence", "progress_advance", "progress_exit", "walk_complete", "cleared_storage", "walk_start", "walk_outcome")],
+  [Under the index and capacity bounds, induction over the queue gives the complete reachable set of requirements or a fault from a reachable definition.],
+  [#_evidence("ForgeCorrespondence", "lookup_complete", "emitted_graph", "row_outcome", "graph_gate")],
+  [The emitted graph routines and gate agree with their fuelled versions for sufficiently large fuel. The gate trace uses the resulting records for operations with encoded origins and applicable grants.],
+  [#_evidence("ForgeCorrespondence", "search_hit", "search_absent", "search_exact", "search_position", "interned_keys", "interned_effect", "interned_grants")],
+  [Under the collection contracts, indices distinguish all known keys from each other and from absence. Exact and effect grants preserve their typed meaning.],
+  [#_evidence("ForgeCorrespondence", "selected_map", "packed_step", "packed_valid", "host_direct", "host_rule", "packed_direct", "packed_complete", "packed_needs")],
+  [Numbering the node and handler requirements preserves first-match selection, reachability, graph validity and the required authorities.],
+  [#_evidence("ForgeCorrespondence", "decode_steps", "decode_trail", "decode_rows", "decode_success", "decoded_numbering")],
+  [The success decoder consumes every word once and yields the authority and converted path for each stored record.],
+  [#_evidence("ForgeCorrespondence", "host_known", "decoded_exact", "host_success", "host_use", "host_handler")],
+  [For uses and handlers under the collection, encoding and capacity assumptions, the emitted graph routines succeed exactly for complete inputs. Successful insertions have distinct keys and cover exactly the typed requirements.],
+  [#_evidence("ForgeCorrespondence", "run_count", "run_position", "run_table", "segment_end", "gate_segments", "gate_field", "packed_operations", "fixed_rows", "packed_expansions")],
+  [The packed gate contains the expected expansion columns and every operation offset points to its own payload, including after variable-length rows.],
+  [#_evidence("ForgeCorrespondence", "grant_encoding", "packed_directory", "packed_location", "packed_references", "packed_operation", "packed_request", "packed_gate")],
+  [The packed grant and effect rows, expansion links and operation origins supply the metadata used by the emitted gate.],
+  [#_evidence("ForgeCorrespondence", "projected_origins", "origin_read", "invocation_members", "invocation_shrinks", "invocation_unique", "invocation_simple", "invocation_indices")],
+  [Source tokens drop out of the expansion list. A source-rooted invocation chain is unique and contains no repeated expansion. Its numbered parent links match the host records.],
+  [#_evidence("ForgeCorrespondence", "origin_policy", "origin_caller", "origin_references", "host_coverage", "needed_key", "request_spec", "host_request", "host_gate")],
+  [Under the collection, capacity and declaration assumptions, the host rows supply a gate trace and agreement with the fuelled export.],
+  [#_evidence("ForgeCorrespondence", "typed_permission", "typed_operation", "host_dispatch")],
+  [For a successful generated operation the gate writes only the audit exactly when the typed callers and macro chains permit all collected keys.],
+  [#_evidence("ForgeCorrespondence", "note_edge", "note_node", "packed_notes")],
+  [Numbering unresolved edges across successive definitions assigns a valid index into the notes, with the corresponding text at that position.],
+  [#_evidence("ForgeCorrespondence", "fault_trail", "fault_read", "emitted_fault", "gate_fault")],
+  [An invalid lookup produces a complete, decodable graph fault under the note directory and graph bounds. A generated operation appends the fault unchanged to the gate report.],
+  [#_evidence("ForgeCorrespondence", "read_pairs", "read_record", "read_positive", "read_more", "delta_none", "delta_single", "delta_then", "read_delta")],
+  [A well-formed sequence of records determines its own boundaries. The decoder consumes the entire sequence and retains its fields.],
+  [#_evidence("ForgeCorrespondence", "delta_stamps", "fault_room", "fault_size", "delta_fault", "advance_record", "offset_witness", "ordered_witness")],
+  [Declaration and fault records are self-delimiting. Every position selected by the ordered requirement scan points to a complete witness.],
+  [#_evidence("ForgeCorrespondence", "delta_record", "delta_records", "delta_origins", "delta_check", "delta_operations")],
+  [Each iteration appends complete records, including any number of consecutive rejections before the audit.],
+  [#_evidence("ForgeCorrespondence", "host_report", "report_faults")],
+  [The entire emitted gate report round-trips under the host gate assumptions. Each embedded fault decodes to a graph fault given the note directory.],
+  [#_evidence("ForgeCorrespondence", "index_real", "report_indices", "denial_index", "denials_indexed", "spec_key", "indexed_operations")],
+  [The cursor proof tracks operation, expansion, grant and authority indices through the emitted report. Every access is within the corresponding table.],
+  [#_evidence("ForgeCorrespondence", "dispatch_ready", "gate_ready", "path_row", "routed_origin", "host_traversal", "traversal_ready")],
+  [The emitted gate has enough fuel and its report remains readable when an origin or ancestor lacks a declaration. The permission equivalence for declared grants still requires the declarations.],
+  [#_evidence("ForgeCorrespondence", "resolve_path", "resolve_list", "resolve_denial", "resolve_record", "host_events")],
+  [With token positions, versions and note numbering supplied, the host decoder resolves every field in each emitted record.],
+  [#_evidence("ForgeCorrespondence", "read_exact", "stamp_head", "stamp_cover", "resolved_member", "absence_event", "absence_rejected")],
+  [Missing declarations survive the report cursor and host collection. Each affected expansion identifies its missing policy and each affected caller identifies its missing ceiling.],
+  [#_evidence("ForgeCorrespondence", "last_values", "collection_keys", "collection_set", "collected_events", "decoded_gate")],
+  [The result contains exactly the distinct violations in key order or, in their absence, the final policy stamps in key order and the two ordered audit lists.],
+  [#_evidence("ForgeCorrespondence", "resolved_preimage", "stamp_source", "final_key", "accepted_stamps", "host_result")],
+  [Every accepted audit has exactly the registry stamps of the fragment expansions, keeps the session and graph version and uses the declared schema. The accepted fragment is unchanged.],
+  [#_evidence("ForgeCorrespondence", "emitted_mint", "minted_next", "prior_parent", "created_ids", "follow_created")],
+  [The counter stops at its limit. Successful allocation and registration put every parent earlier than its child in the same session.],
+  [#_evidence("ForgeCorrespondence", "collect_parent", "collect_tokens", "visit_unique", "visits_unique", "resolved_ancestry", "resolved_result")],
+  [The resolver visits the parent chain up to an existing entry or source. Given the recorded operations' token origins, the proof derives finite ancestry for the decoded gate result.],
+  [#_evidence("ForgeCorrespondence", "ordered_keys", "decoded_origins", "generated_origins")],
+  [The decoded expansions are exactly the generated token origins at the selected indices. Repeated indices and source origins add no further expansion.],
+  [#_evidence("ForgeCorrespondence", "origin_loop", "emitted_operation", "read_operation", "operation_cursor", "operation_result")],
+  [The emitted resolver operation consumes the selected suffix of the pool. Reading its words recovers the operation and leaves the following words intact. This supplies operation origins and token positions to the gate.],
+  [#_evidence("ForgeCorrespondence", "binder_loop", "emitted_binder", "emitted_reference", "writer_output", "header_width", "writes_layout")],
+  [The three emitted resolver writers append their record words after the host's fixed header.],
+  [#_evidence("ForgeCorrespondence", "binder_cursor", "reference_cursor", "skip_operation", "resolver_cursor", "stream_cursor", "header_updates", "stream_result")],
+  [The decoder crosses each record boundary in a valid mixed stream. Its operation list supplies the generated origins and token positions for the gate.],
+  [#_evidence("ExportCorrespondence", "identity_exact", "layout_exact", "read_at", "opened", "fueled", "scan", "matches_all", "offsets")],
+  [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
+  [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],
+  [Given canonical descriptions, acceptance implies compatibility and transports the client predicate to a new implementation that respects its cost contract.],
+  [#_evidence("LoomCorrespondence", "Step.before", "enter", "seed_step", "seeded", "done", "pop")],
+  [At each queue boundary, the extracted executable equations and fuel companion advance to the same next state or return the exhausted queue.],
+  [#_evidence("LoomCorrespondence", "visit", "visited", "bit_step", "next_parent")],
+  [The emitted inner loops select the parent row, install only its missing bits and use the growth and queued flags to decide insertion.],
+  [#_evidence("LoomCorrespondence", "successor", "bit_read", "word_read", "set_read", "set_size", "set_grows")],
+  [The emitted readers, writer and word increments agree with array operations in bounds. Installing an absent bit increases the true-bit count.],
+  [#_evidence("LoomCorrespondence", "cell_bound", "address", "distinct")],
+  [All active dense coordinates have in-range, pairwise distinct word addresses under the worklist capacity bound.],
+  [#_evidence("LoomCorrespondence", "union_zero", "missing", "update_cell", "union_step", "union_run")],
+  [A full row scan produces the union, preserves the other rows and records strict growth whenever the queue update can append a parent.],
+  [#_evidence("LoomCorrespondence", "Good.length", "pending_push", "fresh_push", "items_push", "pop_good", "pop_debt")],
+  [Dequeuing passes outstanding propagation obligations to the reverse-edge interval. Every marked package still has a pending entry.],
+  [#_evidence("LoomCorrespondence", "schedule_bits", "preserved", "rescheduled", "propagate_good", "propagate_debt", "parent_run")],
+  [Visiting all parents pays each obligation or leaves a pending row. Each requeue consumes at least one new bit.],
+  [#_evidence("LoomCorrespondence", "queue_length", "exhausted", "worklist", "begin_queue")],
+  [On bounded inputs the head reaches the queue end, including on cycles. No unsatisfied reverse edge remains.],
+  [#_evidence("LoomCorrespondence", "extend_queue", "init_run", "emitted_closure")],
+  [Seeding visits every active package. Both emitted executions compute exactly the inductive requirements, without assuming closure.],
+  [#_evidence("LoomCorrespondence", "bit_allowed", "allowed_iff", "worklist_ceiling")],
+  [With accurate ceiling and budget bits, all emitted missing-bit comparisons succeed exactly when a checked row assignment exists.],
+  [#_evidence("LoomCorrespondence", "mask_entry", "mark_step", "mark_done", "compare_step", "compare_done", "clear_step", "clear_done")],
+  [The production package and edge checks share a scan. Both emitted executions agree on marking, collecting and clearing at the three loop boundaries.],
+  [#_evidence("LoomCorrespondence", "span_id", "span_next", "span_bit", "marked_bit", "cleared_bit", "restored")],
+  [For every in-range declaration interval, marks identify exactly the IDs in its prefix. Clearing the full interval restores the original empty array even for repeated IDs.],
+  [#_evidence("LoomCorrespondence", "mark_run", "clear_run", "excess_next", "compare_run", "emitted_mask")],
+  [The emitted scan returns every missing ID in capability-column order, discarding any previous report and restoring the mark storage.],
+  [#_evidence("LoomCorrespondence", "no_excess", "Runs.unique", "mask_exact", "checked_span", "packed_ceiling")],
+  [With accurate package and dependency spans, the emitted worklist followed by these scans accepts exactly when a checked assignment exists.],
+  [#_evidence("LoomCorrespondence", "fill_loop", "fill_run", "Advances.before")],
+  [The emitted fill loop resets scratch storage to exactly the requested count. Each region advances both the opened equations and the fuel companion.],
+  [#_evidence("LoomCorrespondence", "scan_step", "node_step", "skip_node", "scan_done", "write_link", "skip_link", "links_done")],
+  [Both index passes skip inactive rows and absent targets. The writing pass stores the parent in the selected cursor slot before advancing.],
+  [#_evidence("LoomCorrespondence", "replay_append", "replay_preserves", "replay_starts", "same_target", "row_scan", "all_rows", "edge_pass")],
+  [The source dependency columns survive each traversal. Both passes execute the same sequence of active edges.],
+  [#_evidence("LoomCorrespondence", "parents_append", "parents_mem", "offset_zero", "offset_bound", "offset_mono", "offset_step", "offset_end")],
+  [Each target’s offset counts all earlier targets. Adjacent offsets differ by exactly the number of parents, counting repeated edges.],
+  [#_evidence("LoomCorrespondence", "setw_size", "setw_get", "setw_read", "increment", "record_cursors", "count_pass")],
+  [A representable traversal produces exact nonwrapping per-target counts in the first pass.],
+  [#_evidence("LoomCorrespondence", "start_step", "reset_step", "reset_done", "start_done", "build_start")],
+  [The extracted builder connects the count, prefix sum, cursor reset and write passes. The two allocation calls discard old storage.],
+  [#_evidence("LoomCorrespondence", "starts_push", "ranges_run", "start_read", "reset_run", "index_ready")],
+  [The emitted prefix sum and cursor reset produce a terminal offset equal to the active edge count and a disjoint interval for each target.],
+  [#_evidence("LoomCorrespondence", "location", "separate_slots", "saved_next", "stored", "emitted_index")],
+  [Writing the second pass retains every parent in source order, including duplicate edges, and leaves the other target intervals intact.],
+  [#_evidence("LoomCorrespondence", "ranges_bounds", "ranges_mem", "same_active", "same_row", "indexed_input")],
+  [The reverse intervals recover exactly the active forward edge relation and discharge the worklist’s index premises.],
+  [#_evidence("LoomCorrespondence", "targets_mem", "visits_mem", "edges_mem", "resolve_child", "active_child")],
+  [The traversal visits each selected active target and skips absent or inactive targets.],
+  [#_evidence("LoomCorrespondence", "span_fields", "slot_read", "actual_edges", "targets_size", "visit_size", "table_fits")],
+  [The emitted dependency and target lookups match the packed forward records. Their extent bounds the traversal length.],
+  [#_evidence("LoomCorrespondence", "forward_input", "scratch_index", "span_index", "indexed_ceiling")],
+  [From valid forward records, initial rows and declaration spans, the emitted reverse index, worklist and scans recover finite-path uses and the ceiling and budget decision.],
+  [#_evidence("LoomCorrespondence", "inactive_node", "inactive_edge", "node_call", "edge_call", "NodeRun.unique", "EdgeRun.unique")],
+  [At the report boundary, inactive checks leave the state unchanged and live checks invoke the collector with the selected row and span. Each result is unique.],
+  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "live_name", "selected_dependency", "live_link")],
+  [For valid packed records, the emitted selectors recover each chosen manifest and every live occurrence of a dependency.],
+  [#_evidence("LoomCorrespondence", "view_span", "view_scratch", "view_active", "view_accept")],
+  [Indexing and propagation preserve the declaration data, scratch space and meaning of a successful scan.],
+  [#_evidence("LoomCorrespondence", "selected_ceiling", "selected_budget", "decisions_iff", "table_decision")],
+  [The package and edge scans all return empty reports exactly when the packed graph admits a checked solution. Parallel dependencies impose every selected budget.],
+  [#_evidence("LoomCorrespondence", "range_loop", "put_loop", "write_text", "write_id", "Both.bound")],
+  [The emitted pool writers agree with their fuel companions on the resulting state. They preserve every other field.],
+  [#_evidence("LoomCorrespondence", "report_loop", "empty_report", "nonempty_report", "warning_report")],
+  [An empty report emits nothing. The writers append one diagnostic with the supplied code, package and subject when an excess exists or a literal warning is requested.],
+  [#_evidence("LoomCorrespondence", "literal_loop", "literal_call", "foreign_loop", "foreign_call")],
+  [The foreign capability search and literal comparisons terminate and agree with their fuel companions.],
+  [#_evidence("LoomCorrespondence", "same_bytes_next", "literal_loop_exact", "literal_exact")],
+  [The emitted literal test checks the byte length and each byte of the UTF-8 encoding.],
+  [#_evidence("LoomCorrespondence", "compare_head", "foreign_loop_exact", "spelling_length", "spelling_byte")],
+  [The scan compares both foreign heads at the first opening bracket or the end of the spelling. Valid pool intervals give each byte read by the scan.],
+  [#_evidence("LoomCorrespondence", "literal_bytes", "first_bracket", "foreign_exact")],
+  [On any valid pool interval the generated detector accepts exactly the heads `Ffi` and `UnsafeFfi`.],
+  [#_evidence("LoomCorrespondence", "warning_push", "foreign_test", "foreign_skipped")],
+  [The warning scan tests only required columns. Skipping a nonmatch preserves the decision on the remaining columns.],
+  [#_evidence("LoomCorrespondence", "unchanged", "Observed.iff", "Observed.thenRun", "report_result", "warning_result", "report_size", "scan_result")],
+  [Diagnostic suffixes compose. The scan length fits a word, and an escalation appears exactly when the scan has excess entries.],
+  [#_evidence("LoomCorrespondence", "live_report", "edge_report", "remaining_step", "remaining_done", "edge_reports")],
+  [The emitted edge loop checks every slot in the package interval. A missing target leaves the state unchanged.],
+  [#_evidence("LoomCorrespondence", "edge_bounds", "ffi_reports", "after_report", "active_report", "node_report")],
+  [The emitted package check preserves every edge obligation and issues exactly one warning when a package requires foreign authority despite its prohibition, given valid capability spellings at the scan.],
+  [#_evidence("LoomCorrespondence", "node_reports", "all_reports", "checked_reports")],
+  [The full traversal preserves the finite-path closure. Its new diagnostics contain no package or edge escalation exactly when a checked solution exists.],
+  [#_evidence("LoomCorrespondence", "native_copy", "dependency_copy", "addIds_cons", "feature_copy", "required_copy", "store_node")],
+  [The node writer visits every column, copies set capability and feature IDs in order, processes both edge tables and emits the node record.],
+  [#_evidence("LoomCorrespondence", "save_systems", "save_unused", "save_root", "save_rest", "save_nodes", "save_snapshot")],
+  [The emitted commit traverses all package slots, writes the remaining snapshot tables and sets the graph flag from the supplied diagnostic count.],
+  [#_evidence("LoomCorrespondence", "kept_step", "kept_member", "picked_range", "picked_length", "selected_nodes", "required_member", "word_gap")],
+  [Selection in column order preserves exactly the required IDs. The extracted interval arithmetic recovers the starting offset and length when they fit.],
+  [#_evidence("LoomCorrespondence", "store_frame", "edge_frame", "supplies_append", "active_store")],
+  [Edge writes preserve the capability and feature lists. Each active package appends a record whose requirement interval ends before the features.],
+  [#_evidence("LoomCorrespondence", "many_store", "saved_count", "committed_rows")],
+  [Repeated writes preserve earlier intervals and snapshots. The new node count is exactly the number of active packages.],
+  [#_evidence("LoomCorrespondence", "read_stored", "snapshot_exact", "checked_snapshot")],
+  [Reading each new requirement interval returns exactly the capability IDs from finite-path uses, for any supplied diagnostic array and range.],
+  [#_evidence("LoomCorrespondence", "compare_loop", "compare_bytes", "order_eq", "compare_diags", "dispatch")],
+  [For arbitrary diagnostic indices the comparator dispatch reaches the diagnostic branch. Equal results imply equal codes.],
+  [#_evidence("LoomCorrespondence", "portion_next", "portion_empty", "portion_complete", "emit_left", "emit_right")],
+  [Each merge step takes an item from one input interval while preserving the multiset of pending and emitted indices.],
+  [#_evidence("LoomCorrespondence", "merge_compared", "merge_loop", "width_exact", "endpoint_exact", "segment_loop")],
+  [Merging adjacent runs visits every index once, and the next interval advances within the representable range.],
+  [#_evidence("LoomCorrespondence", "allocated_index_fits", "pass_loop", "sort_indices")],
+  [Given capacity for the scratch indices under the native byte limit or Wasm capacity limit, successive merge passes produce a permutation.],
+  [#_evidence("LoomCorrespondence", "native_dispatch", "ord_lt", "ord_gt", "native_ordered", "diagnostics_ordered", "sort_dispatch", "SortLane.trans")],
+  [The comparison branch for native edges orders first by name ID and then by requirement text ID. The diagnostic branch respects code order. Both relations are transitive.],
+  [#_evidence("LoomCorrespondence", "first_of_two", "sorted_emit", "single_chunks", "chunks_tail", "chunks_cons")],
+  [The head chosen during a merge precedes every remaining item. Runs begin with width one, and appending a final short run preserves the width invariant.],
+  [#_evidence("LoomCorrespondence", "clipped_drop", "clipped_portion", "double_chunks", "sort_lane")],
+  [For representable index buffers, the emitted merge sort and fuel companion agree on a permutation ordered by the selected relation, including incomplete runs.],
+  [#_evidence("LoomCorrespondence", "system_budget_next", "live_bound", "started_frame", "visit_space", "edge_length")],
+  [The sums of the declared system counts and the dependency count bound the two additions. Adequate storage before a visit supplies the sort capacity and span lengths.],
+  [#_evidence("LoomCorrespondence", "build_native_indices", "sedge_read", "native_positions", "native_contents", "visit_native_order")],
+  [The visit initializes indices from zero. After sorting, reading the indices returns all native requests with multiplicity, ordered by name and requirement text IDs.],
+  [#_evidence("LoomCorrespondence", "native_sublist", "native_keys", "passed_native_key", "native_unique", "selected_native")],
+  [Suppressing adjacent duplicate keys in this order retains one actual request for each key, with no additional keys.],
+  [#_evidence("LoomCorrespondence", "distinct_skip", "distinct_take", "valid_native_indices", "remaining_native_step", "selected_take", "selected_skip", "distinct_loop", "visit_native_edges")],
+  [The emitted loop appends the name, text and requirement of every retained request. Its count equals the length of that list.],
+  [#_evidence("LoomCorrespondence", "native_words_len", "packed_native_start", "packed_native_next", "packed_native_read")],
+  [With representable offsets, each iteration reads the corresponding triple from the appended interval, including after a nonempty prefix.],
+  [#_evidence("LoomCorrespondence", "missing_system_report", "system_frame", "systems_frame", "check_system", "check_systems", "visit_systems")],
+  [The next loop checks each retained native request against the supplied system table. Missing entries and version mismatches append the corresponding diagnostic.],
+  [#_evidence("LoomCorrespondence", "installed_visit", "native_keys_for", "visit_complete")],
+  [For one reachable package with valid inputs and room for the visit, the emitted entry and its fuel companion agree through return. A refresh installs the actual edge spans and preserves the other packages' span words.],
+  [#_evidence("LoomCorrespondence", "diag_read", "restore_loop", "codes_next", "codes_skip", "unique_step", "unique_loop")],
+  [Restoring the retained diagnostics appends them to the untouched prefix. Dropping a duplicate preserves the set of codes.],
+  [#_evidence("LoomCorrespondence", "positions_read", "prepare_loop", "display_unique", "sort_diagnostics")],
+  [The generated index loop covers the entire requested suffix. Its sorted and deduplicated output retains exactly the original diagnostic codes.],
+  [#_evidence("LoomCorrespondence", "keep_diags", "commit_diags", "finish_both")],
+  [Writing the snapshot preserves the diagnostic array. The emitted finish call passes the retained count into commit.],
+  [#_evidence("LoomCorrespondence", "no_codes", "empty_codes", "display_result", "sorted_frame", "sorted_snapshot", "checked_finish")],
+  [A snapshot records a graph exactly when its input suffix and new reports are both empty. The visible range is free of escalation codes exactly when the earlier suffix was free of them and a checked solution exists.],
+  [#_evidence("LoomCorrespondence", "complete_both", "checked_complete")],
+  [The executable blocks and fuel companion of the generated post-selection entry agree on the full result, including the node requirements and diagnostic range.],
+  [#_evidence("LoomCorrespondence", "spelling_stable", "column_names", "package_names", "combine_names")],
+  [A diagnostic append preserves earlier pool intervals. Each selected package’s foreign authority check therefore reads the original capability spelling.],
+  [#_evidence("LoomCorrespondence", "warning_iff", "warning_coverage", "warned_code", "checked_foreign")],
+  [From valid post-selection tables, the generated suffix adds warnings for exactly the packages whose policies forbid a foreign capability used along a finite path. The committed range contains the warning code if it was present earlier or one of those packages exists.],
+  [#_evidence("LoomCorrespondence", "clear_loop", "clear_bits", "initialize_rows")],
+  [The emitted initializer replaces both feature matrices, the capability matrix, flags and span words and clears the previous queue and edges.],
+  [#_evidence("LoomCorrespondence", "cell_exact", "empty_matrix", "initial_rows")],
+  [Each valid cell of a representable matrix is in bounds and initially false. Every span word is initially zero, including when prior runs left nonzero entries.],
+  [#_evidence("LoomCorrespondence", "feature_slot_eq", "feature_cell", "requested_next")],
+  [Distinct package and feature pairs address distinct cells. Each iteration adds the next requested feature without changing other rows.],
+  [#_evidence("LoomCorrespondence", "request_loop", "feature_request", "root_request", "default_request")],
+  [For valid packed intervals and dense indices, roots and selected manifest defaults add exactly the requested IDs. A root enqueues its package once even for an empty interval.],
+  [#_evidence("LoomCorrespondence", "numbered_member", "numbered_size", "numbered_start", "mark_prefix", "numbered_skip", "numbered_add")],
+  [Each prefix lists exactly its marked IDs in increasing order. Unmarked entries keep their old map values.],
+  [#_evidence("LoomCorrespondence", "dense_loop", "dense_indices", "numbered_target", "numbered_inverse", "numbered_cleared")],
+  [With matching array lengths and an empty destination list, the generated loop terminates, clears the marks and assigns consecutive columns in either mode. Forward and reverse lookups agree.],
+  [#_evidence("LoomCorrespondence", "numbered_caps", "numbered_features")],
+  [The capability pass leaves clean scratch space. After row initialization each valid packed feature interval with marked targets satisfies the request preconditions for an existing package and representable dimensions.],
+  [#_evidence("LoomCorrespondence", "range_next", "mark_range_loop", "range_union", "gathered_zero", "gathered_next")],
+  [The emitted range loop adds the IDs of a valid interval to existing marks. Each traversal prefix includes exactly the IDs of records visited so far.],
+  [#_evidence("LoomCorrespondence", "with_feature", "feature_union", "feat_marks_read", "feature_marks", "dep_marks_read", "dependency_marks")],
+  [Feature names and subfeatures belong to the feature pass. Feature and dependency effects belong to the capability pass. Dependency feature requests belong to the feature pass.],
+  [#_evidence("LoomCorrespondence", "man_marks_read", "manifest_marks", "root_marks", "selection_end", "selection_marks", "universe_marks")],
+  [For valid packed intervals and feature name indices the generated traversal adds manifest ceilings or default requests, includes dependencies and features and visits root requests only in the feature pass.],
+  [#_evidence("LoomCorrespondence", "capped_state", "capped_span", "capped_inputs", "prepare_both", "prepare_indices")],
+  [Given fresh indices and valid inputs, the generated initializer builds capability columns, reuses cleared marks for feature columns and initializes the rows.],
+  [#_evidence("LoomCorrespondence", "prepared_span", "prepared_root", "prepared_default", "prepared_columns", "prepared_scratch")],
+  [The columns contain exactly the in-range IDs from the corresponding traversal. Marks are clear. Root and default requests for live packages with representable feature matrices satisfy the lookup preconditions.],
+  [#_evidence("LoomCorrespondence", "winner_entry", "package_start", "package_entry", "package_skip", "package_add")],
+  [At each name the scan reads the original winner. It either skips an absent name or appends the name and its manifest index together.],
+  [#_evidence("LoomCorrespondence", "package_loop", "package_indices", "winner_names", "package_lookup", "package_missing")],
+  [Given a winner table of the declared size, the generated scan terminates, preserves absence and assigns consecutive package numbers in increasing name order.],
+  [#_evidence("LoomCorrespondence", "package_slot", "package_selected")],
+  [If every present winner refers to a manifest of that name, every assigned package has the selected manifest and its name maps back to the package.],
+  [#_evidence("LoomCorrespondence", "candidate_table", "winners_start", "candidate_read", "winners_next", "selected_winners")],
+  [Each table entry refers to the last occurrence of that name in the processed prefix. Absent names retain the sentinel.],
+  [#_evidence("LoomCorrespondence", "identity_report", "winners_after_report", "winner_first", "winner_repeat")],
+  [The generated traversal tests the current winner after validating a manifest. On a repeat it emits a duplicate package report before recording the new winner.],
+  [#_evidence("LoomCorrespondence", "winner_loop", "ordered_winners", "ordered_packages")],
+  [Given a valid candidate sequence, a fresh table and corresponding manifest checks that change only diagnostics and pool bytes, the winner scan followed by numbering produces a selected manifest for each package.],
+  [#_evidence("LoomCorrespondence", "featureName_loop_total", "featureName_total", "systemName_loop_total", "systemName_total")],
+  [Feature and system name scans in the generated executable Lean blocks and their fuel companions terminate with identical decisions.],
+  [#_evidence("LoomCorrespondence", "capText_loop_total", "capText_total", "pathText_loop_total", "pathText_total")],
+  [The same agreement holds for capability and relative path scans, including early rejections and the final bracket or component check.],
+  [#_evidence("LoomCorrespondence", "search_bounds", "findDep_loop_total", "findDep_total", "findFeat_loop_total", "findFeat_total")],
+  [Both binary searches strictly shrink a nonempty interval. Termination and agreement hold independently of table order. Search completeness still requires sorted inputs.],
+  [#_evidence("LoomCorrespondence", "quote_report", "cap_loop_total", "cap_total")],
+  [Quoted reports append to the pool and diagnostic array. The generated capability checker and its companion agree and leave all other state unchanged.],
+  [#_evidence("LoomCorrespondence", "checked_systems", "checked_nested", "checked_dependencies", "checked_features")],
+  [Checking a feature returns to the next feature after processing its capabilities, dependency references, nested features and system requirements. The executable Lean blocks and fuel companions agree.],
+  [#_evidence("LoomCorrespondence", "checked_dep_caps", "checked_paths", "manifest_total")],
+  [The manifest scan terminates for all states and indices. Both generated paths agree and all fields except the pool and diagnostics are preserved.],
+  [#_evidence("LoomCorrespondence", "manifest_validates", "validated_packages")],
+  [The manifest scan discharges the checker premise of the winner proof. Valid candidates and a fresh table suffice for the selected manifest and package index correspondence.],
+  [#_evidence("LoomCorrespondence", "seed_loop", "seeded_features", "feature_seeded", "kept_distinct", "feature_list_start")],
+  [The initial work list contains exactly the names with set feature bits, once each, in column order.],
+  [#_evidence("LoomCorrespondence", "feature_order", "feature_search", "feature_lookup")],
+  [Given strictly increasing feature names and table positions distinct from the absent sentinel, the generated binary search finds exactly the declared name or returns the sentinel.],
+  [#_evidence("LoomCorrespondence", "feature_marked", "feature_list_push", "feature_tables", "nested_loop", "nested_members")],
+  [The nested scan sets each previously clear bit and appends the name once. The queue keeps its existing prefix and other packages retain their rows.],
+  [#_evidence("LoomCorrespondence", "feature_list_bound", "feature_work_length", "feature_read", "feature_advance", "feature_complete")],
+  [The queue length never exceeds the number of columns. Every processed name has all its successors in the queue. At exhaustion membership coincides with finite-path reachability.],
+  [#_evidence("LoomCorrespondence", "feature_children", "feature_missing", "expansion_loop", "adjusted_inputs", "expanded_features")],
+  [A declared name adds its nested requests and an undeclared name produces a report. The generated traversal terminates and agrees with its fuel companion, including on cycles.],
+  [#_evidence("LoomCorrespondence", "paths_after_defaults", "visit_features", "prepared_expansion")],
+  [For a selected package and a valid feature table, its resulting request bits are exactly the names reachable from its earlier requests and manifest defaults. Universe preparation supplies the interval mappings for this step.],
+  [#_evidence("LoomCorrespondence", "cell_unique", "row_start", "row_step", "save_loop", "save_row", "clearCaps_loop", "clearCaps_row")],
+  [Distinct live coordinates in a representable matrix have distinct indices. Saving the chosen feature row and clearing the corresponding requirement row leave all other rows intact.],
+  [#_evidence("LoomCorrespondence", "required_start", "required_step", "require_loop", "require_row", "prepared_capability", "prepared_refresh")],
+  [A packed interval adds exactly its capability names. A prepared universe supplies the column map for the selected manifest’s ceiling.],
+  [#_evidence("LoomCorrespondence", "refresh_rows_written", "refresh_compare", "refresh_rows_exact")],
+  [The scan skips a write exactly when this is a repeated visit, a cached node exists and all requested features agree with the saved row. Otherwise it saves the row and installs the manifest ceiling.],
+  [#_evidence("LoomCorrespondence", "expansion_on_reach", "after_expansion", "visit_start_rows", "visit_start")],
+  [The generated visit prefix marks the package reached and leaves the saved row equal to the closure of earlier requests and defaults in both branches.],
+  [#_evidence("LoomCorrespondence", "system_name_frame", "system_name_result", "exists_step", "system_range_step", "system_skip", "system_push")],
+  [System name decisions depend on the spelling bytes, offsets and lengths. An accepted system item records the name, requirement text and requirement index.],
+  [#_evidence("LoomCorrespondence", "system_read", "system_scan", "system_append")],
+  [The generated scan adds exactly the system items whose parsed requirements and names pass their checks. The result concerns membership.],
+  [#_evidence("LoomCorrespondence", "chosen_next", "effects_empty", "effects_skip", "effects_add")],
+  [Only saved features contribute dependency marks, requirement bits and system items. Existing marks and required capabilities persist.],
+  [#_evidence("LoomCorrespondence", "effect_activation", "effect_feature", "effects_loop", "selected_effects")],
+  [The generated traversal and its fuel companion agree. The visit clears earlier system items and scans every declared feature.],
+  [#_evidence("LoomCorrespondence", "prepared_feature_names", "prepared_effect_inputs", "effects_after_refresh")],
+  [The prepared tables supply the feature name and capability indices. Valid dependency intervals remain valid across a refreshed visit.],
+  [#_evidence("LoomCorrespondence", "direct_requirements", "selected_requirements", "visit_requirements")],
+  [On a refresh, the resulting requirement row is the union of the declared ceiling and effects of all features reachable from incoming requests or defaults.],
+  [#_evidence("LoomCorrespondence", "transfer_start", "transfer_present", "transfer_missing", "transfer_growth")],
+  [A forwarded request sets each previously missing bit once. Growth means that some requested feature was absent from the target row on entry.],
+  [#_evidence("LoomCorrespondence", "prepared_transfer", "transfer_loop", "transfer_queue", "transfer_features")],
+  [The emitted transfer and its fuel companion preserve all other rows. They append the package exactly when it is unreached or its request row grows.],
+  [#_evidence("LoomCorrespondence", "boundary_more", "dotScan_loop", "dotScan_total", "zeroScan_loop", "zeroScan_total")],
+  [The generated segment and leading zero scans stop at the first separator or nonzero byte respectively, or at the interval end for a valid start.],
+  [#_evidence("LoomCorrespondence", "digitScan_loop", "digitScan_total")],
+  [The decimal scan succeeds exactly when every byte in its range is an ASCII digit.],
+  [#_evidence("LoomCorrespondence", "identifier_tail", "build_segment", "numeric_segment", "text_segment")],
+  [The build, numeric and text comparison branches agree with their generated fuel companions for every continuing segment.],
+  [#_evidence("LoomCorrespondence", "identifier_branch", "identifier_test", "identifier_loop", "identifier_total", "prerelease_order")],
+  [The identifier loop terminates, including when only one side has a segment left. Equal IDs compare equal. An empty prerelease sorts after a nonempty one.],
+  [#_evidence("LoomCorrespondence", "greater_version", "less_version", "tilde_version", "caret_version", "exact_version")],
+  [Given the prerelease order, each generated comparison implements its major, minor, patch and prerelease decision, including omitted version components.],
+  [#_evidence("LoomCorrespondence", "comparator_decision", "pre_unique", "comparator_result")],
+  [The generated dispatch agrees with the eight comparator rules and rejects unrecognized operations. The prerelease order used for that decision is unique.],
+  [#_evidence("LoomCorrespondence", "pre_compatible_exact", "compatible_loop", "compatible_release")],
+  [The second scan accepts a prerelease only with a comparator for the same full version triple and a nonempty prerelease component. A stable version needs no such witness.],
+  [#_evidence("LoomCorrespondence", "requirement_loop", "requirement_match")],
+  [The emitted requirement matcher and its fuel companion accept exactly when all comparator decisions succeed and the prerelease gate accepts.],
+  [#_evidence("LoomCorrespondence", "decimal_width", "decimal_address", "decimal_store", "fill_decimal")],
+  [The width pass divides by ten. Each digit overwrites its own reserved byte from right to left without disturbing the prefix or completed suffix.],
+  [#_evidence("LoomCorrespondence", "resized_pool", "resize_decimal", "width_loop", "write_decimal")],
+  [When the enlarged pool fits, the generated decimal writer appends exactly the digits of the input, including zero.],
+  [#_evidence("LoomCorrespondence", "literal_bytes_loop", "append_literal_bytes", "source_read", "source_bytes_loop", "append_source_bytes")],
+  [The literal writer appends the UTF-8 bytes of a representable string. A valid original spelling remains readable as the pool grows.],
+  [#_evidence("LoomCorrespondence", "digit_bytes_length", "version_core", "version_part", "slen_pool", "write_version")],
+  [The generated version writer emits decimal components separated by dots and inserts the prerelease and build separators exactly when those parts are present.],
+  [#_evidence("LoomCorrespondence", "mismatch_size", "mismatch_bytes", "mismatch_report")],
+  [The version diagnostic preserves prior records and appends one mismatch. Valid input intervals and enough room give the exact message bytes, start and length.],
+  [#_evidence("LoomCorrespondence", "frame_ready", "frame_follow", "send_requests", "target_requests")],
+  [The scan preserves lookup and row bounds. A resolved target receives the request even if its version causes a mismatch diagnostic.],
+  [#_evidence("LoomCorrespondence", "missing_report", "dispatch_dependency", "dispatched_frame")],
+  [Every enabled dependency appends its index. An absent target appends one missing package diagnostic and receives no feature request.],
+  [#_evidence("LoomCorrespondence", "dispatch_skip", "dispatch_take", "dispatch_loop", "frame_live", "dispatch_indices")],
+  [The emitted scan retains enabled occurrences in their original order, including parallel dependencies, and skips disabled optional dependencies.],
+  [#_evidence("LoomCorrespondence", "active_from_next", "dispatch_row", "dispatch_rows")],
+  [A requested bit after the scan was set before it or came from an enabled dependency resolved to that package. Both directions hold.],
+  [#_evidence("LoomCorrespondence", "dispatch_enqueue", "wake_after", "wake_tail", "dispatch_queue")],
+  [A target occurs in the appended queue precisely when an enabled dependency resolves to it and the package was unreached or gained a requested feature.],
+  [#_evidence("LoomCorrespondence", "selected_dependencies", "prepared_dependencies", "refreshed_dependencies", "enabled_after_effects", "visit_dependencies")],
+  [On a refreshed visit with clear scratch, an optional dependency is enabled precisely when a reachable feature names it. The scan preserves direct capabilities.],
+  [#_evidence("LoomCorrespondence", "left_initial", "left_clear", "left_feature", "left_restored")],
+  [After clearing a prefix of dependency requests, a mark remains exactly when it was set before cleanup and the prefix did not name it.],
+  [#_evidence("LoomCorrespondence", "clear_inner", "clear_outer", "cleanup_ready")],
+  [The two generated cleanup loops restore the original scratch array after dependency dispatch, including repeated names.],
+  [#_evidence("LoomCorrespondence", "visit_cached", "visit_changed", "visit_prefix")],
+  [A cached visit returns directly. A refreshed visit reaches native selection with the dependency results and restored marks, for any matching continuation.],
+  [#_evidence("LoomCorrespondence", "initialized_nodes", "first_cell", "write_cell", "saved_nodes", "visit_save")],
+  [The generated final block sets the visited package's presence bit and writes all four supplied span words. Other packages retain their bits and words.],
+  [#_evidence("Exchange", "steps", "exchange", "insufficient")],
+  [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
+  [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
+  [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. At every aligned base where the object fits, each checked field starts on a word boundary and each of its bytes lies inside the payload before every later field in the variant.],
+  [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],
+  [Common inequalities survive joins. In bounded address space, accesses to ordered slices serialize if every byte lies in its slice and the layout fits. Wraparound can invalidate separation.],
+  [#_evidence("CutCorrespondence", "comparisons", "both_truths", "continuation", "guard_valid", "graph_valid", "follow_exact", "QueueOK.size", "scan_safe", "search_total", "ordered_sound")],
+  [With stable bounds, extracted comparison and branch decisions imply true inequalities. The queue model terminates and its positive results have paths using the extracted edge check.],
+  [#_evidence("CutCorrespondence", "scan_miss", "search_miss", "ordered_exact")],
+  [An unsuccessful search exhausts a set of reachable slots closed under every outgoing edge. On bounded graphs the search reports precisely the reachable pairs.],
+  [#_evidence("CutCorrespondence", "retain_exact", "candidate_bounds", "retained_orders", "merged_valid", "candidate_complete", "retain_complete", "merge_complete", "merge_query", "merge_exact", "merged_serializable")],
+  [For two continuing arms with the same incoming facts, the join preserves exactly the orders that both can prove. The arms can use different paths. After a direct return, only the surviving arm contributes. The extracted decision and the transcribed loops over both graphs yield a successor graph that suffices to serialize bounded accesses.],
+  [#_evidence("CutCorrespondence", "walk_valid", "walk_holds", "accepted_path", "loan_order", "accepted_access", "joined_serializable", "checked_common", "sibling_acceptance")],
+  [Given resolved slots, complete write information and bounded layouts, checked paths separate accesses. When every predecessor supplies the order, interleaved traces have the same final state as serial execution.],
+  [#_evidence("CutCorrespondence", "emitted_before", "emitted_same", "emitted_range", "emitted_projection", "endpoint_sound", "before_sound", "same_sound", "paths_disjoint")],
+  [The extracted step comparison separates different fields and ordered intervals. Descending into both children requires matching coordinates. An element consumes an index while a slice shifts the origin of the next index.],
+  [#_evidence("CutCorrespondence", "emitted_composition", "compose_selected", "selected_prefix", "push_selected", "normalize_selected")],
+  [Composing a bounded literal view with a following element or view preserves all selected addresses. The endpoint additions fit in the machine word.],
+  [#_evidence("CutCorrespondence", "located_unique", "projected_bytes", "projected_serializable")],
+  [Disjoint projected loans separate bytes and serialize their access traces given unique field and index slots, ordered physical offsets, checked access coverage and no address wrap. These premises still need verification for the generated layouts and instructions.],
+  [#_evidence("CutCorrespondence", "emitted_loan_scan", "emitted_loan_overlap", "missing_order", "emitted_loan_step", "stored_step", "scan_decided", "project_codes")],
+  [The extracted checker visits successive pairs of loan rows until the first decisive projection or until one path ends. The first decision remains final.],
+  [#_evidence("CutCorrespondence", "prefix_scan", "prefix_limit", "stored_overlap", "missing_row", "empty_prefix", "packed_overlap", "stored_serializable")],
+  [The overlap test on two stored paths agrees with the projection rules at every representable starting offset. Missing rows and address overflow cannot justify separation. The resulting traces serialize given correct path storage, coverage and layout.],
+  [#_evidence("CutCorrespondence", "emitted_store_loan", "emitted_push_projection", "push_bound", "emitted_path", "path_rows", "registered_loan", "registered_overlap", "registered_serializable")],
+  [The extracted array updates replace the final projection or append a new one. The inserted record points to the normalized path even after further rows are appended. The scan of that record therefore gives the same serialization guarantee for representable paths and storage sizes.],
+  [#_evidence("CutCorrespondence", "indexed_step_exact", "sequence_prefix_exact")],
+  [For a representable projection path the emitted scan finds the first index or slice, or the end if every step is a field. The preceding fields identify the sequence receiver given a resolved base binding and the supplied projection path.],
+  [#_evidence("CutCorrespondence", "emitted_match_read", "match_read_accepted", "match_serializable")],
+  [The extracted read scan checks all live exclusive element matches of the same binding. Given a registered receiver path, stable bounds and covered accesses, an accepted read and the exclusive match have the same outcome under arbitrary interleaving as in sequence.],
+  [#_evidence("CutCorrespondence", "emitted_loan_conflict", "missing_flag", "emitted_find_loan", "emitted_first_conflict", "no_conflict", "checked_loans", "reported_loan", "checked_serializable")],
+  [The extracted search returns the first conflicting active loan at or after the caller’s start index. For ordinary argument checks, success separates a previously registered loan on the same binding when either loan is exclusive. Serialization still requires correct registration scope, guard facts, access coverage and layout.],
+  [#_evidence("CutCorrespondence", "emitted_place_link", "emitted_loan_field", "emitted_literal_index", "emitted_loan_position", "missing_position", "emitted_read_link", "collect_loop", "emitted_loan_chain", "apply_loop", "emitted_apply_chain", "collected_source", "source_complete", "emitted_index_link", "collect_size", "source_result", "source_path", "source_serializable")],
+  [The extracted traversal follows names, fields and indices in the Place IR expression array. A successful named result corresponds to a finite path from an actual name. An exhausted budget returns no name. The two loops have exact step counts for every available budget.],
+  [#_evidence("CutCorrespondence", "collect_step_fuel", "collect_run_iff", "apply_step_fuel", "apply_run_iff", "executable_result", "executable_source", "executable_serializable")],
+  [Executable block equations and their total companions agree at each of the twenty program points. The resulting path arrays feed registration and conflict checking. The trace result assumes resolved bindings, complete write information, correct range and bound lookup, and coverage of the actual accesses by the source grants.],
+  [#_matrix-citations("", "ElementCorrespondence", "Vesper.ViewCorrespondence", "guard_emission", "inline_emission", "descriptor_emission", "passes_iff", "subSlice_iff", "mask_decoded", "mask_value", "inline_decoded", chapter: 1)],
+  [Decoding the emitted guards checks index and interval bounds. The inline address mask keeps the one-past pointer of an empty suffix out of the length field.],
+  [#_matrix-citations("", "ElementCorrespondence", "Vesper.ViewCorrespondence", "combined_value", "read_value", "descriptor_decoded", "offset_decoded", "tag_value", "resolve_inline", "resolve_descriptor", "resolve_exact", "Decoded.exact", "empty_rejected", chapter: 1)],
+  [Both inline and indirect representations recover the logical slice, given a stable descriptor. An empty view admits no index.],
+  [#_matrix-citations("", "ElementCorrespondence", "Vesper.ViewCorrespondence", "Buffer.fits", "Buffer.inside", "Nested.exact", "guarded_access", "guarded_coverage", "guarded_issue", "emitted_run", "reschedule_guarded", chapter: 1)],
+  [For valid backing storage, granted slices and correctly supplied operands, checked nested views yield covered requests and preserve outcomes under worker permutations.],
+  [#_evidence("ElementCorrespondence", "stride_exact", "address_emission", "memory_emission", "address_decoded", "memory_decoded", "stride_positive", "valid_offset", "View.bounds", "View.exact", "indexed")],
+  [Decoding the emitted Wasm address and memory instructions yields the expected byte or word access for an in-bounds index in nested views of a fitting allocation.],
+  [#_evidence("ElementCorrespondence", "binding_roundtrip", "binding_lookup", "binding_loaded", "binding_access", "binding_coverage")],
+  [The element binding records a Wasm local and the stride. The packed entry round-trips even at the largest local number. If the local holds the checked element address, rereading the current element and writing back at that address issue exactly the original byte accesses on either memory width. The proof assumes that the binding remains live and that the backing allocation stays in place.],
+  [#_evidence("ElementCorrespondence", "write_step_fuel", "write_run_iff", "write_terminates", "write_exact", "updated_size", "updated_slot", "updated_frame")],
+  [For a representable table length and any 32-bit key, the executable blocks of `set64` terminate. Its fuel companion returns the same table exactly when the budget covers five blocks plus three for each zero appended.],
+  [#_evidence("ElementCorrespondence", "write_clears", "write_preserves", "write_installs", "written_access", "read_installed", "transferred_access")],
+  [Clearing a slot removes its binding. Writes to other slots preserve the lookup, even across table growth. Copying an indexed value’s entry to the resolved name slot preserves the original byte accesses, given the correct slot, value identifier and saved address.],
+  [#_evidence("ElementCorrespondence", "leb_step_fuel", "leb_run_iff", "leb_digits", "leb_loop", "leb_run", "leb_exact", "immediate_exact")],
+  [The executable unsigned LEB128 loop terminates for every 64-bit input. Decoding recovers the operand and leaves any following bytes intact. The fuel companion yields the same instruction given sufficient steps.],
+  [#_evidence("ElementCorrespondence", "address_value", "local_matches", "local_exact", "local_fuel", "extension_exact", "decoded_address_prefix")],
+  [The extracted local reads and writes encode every 32-bit local number in at most five operand bytes. The address conversion zero-extends a 32-bit result and preserves a 64-bit result.],
+  [#_evidence("ElementCorrespondence", "save_sequence", "element_fuel", "save_fuel")],
+  [The address and save methods used by the Wasm backend emit the proved sequence. Their executable equations agree with their total companions for every local number given sufficient fuel.],
+  [#_evidence("ElementCorrespondence", "save_emission", "saved_value", "saved_access")],
+  [Composing the two local reads, address calculation, conversion and local write saves the computed address and preserves every other local. The table transfer therefore recovers the same byte accesses, assuming the dispatcher selects this sequence with the correct operands and binding.],
+  [#_evidence("ElementCorrespondence", "direct_dispatch", "optional_dispatch", "word_read", "view_dispatch", "pattern_decoded", "truncated_bind")],
+  [Given a decoded operation, the extracted tests classify direct and optional reads. Only an optional sequence read with an inout receiver records a mutable view in the successful arm. A truncated binding row cannot select a name.],
+  [#_evidence("ElementCorrespondence", "slot_step_fuel", "slot_run_iff", "slot_loop", "slot_executable", "slot_correct", "resolve_present")],
+  [The executable name scan returns the first matching slot or the missing sentinel. Its fuel cost follows the number of preceding rows.],
+  [#_evidence("ElementCorrespondence", "record_executable", "record_fuel", "bind_executable", "bind_fuel", "unary_recorded", "save_bind_access")],
+  [For a complete unary binding of the recorded value with a matching name, the two extracted calls transfer the saved address to that slot. Every subsequent lane request through it uses the computed address given representable tables, sufficient fuel and unchanged locals and storage. The proof assumes the correct calls and operands.],
+  [#_evidence("ElementCorrespondence", "stride_value", "request_exact", "request_covered", "Layout.fits", "issue_covered", "checked_run", "reschedule_emitted")],
+  [For both memory widths, given resolved grants and one run of the emitted requests, permuting worker steps preserves the outcome.],
+  [#_evidence("ScopedMemory", "Workers.projection", "Workers.untouched", "Workers.schedule_independent", "Workers.joined_separation", "Workers.checked_execution", "Workers.machine_schedules", "Workers.reschedule")],
+  [With checked grants and bounds, every permutation of a valid worker schedule reaches the same private states and memory, including when later requests depend on earlier reads.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FiberSwitch", "decoded_switch", "switch_refines", "changed_instruction_refuted", "short_release_refuted", "round_trip", chapter: 1)],
+  [On valid disjoint frames, the AArch64 switch saves and restores the register banks, stack pointer and floating-point environment. Exchanging control and status or releasing too little space breaks the contract.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FiberSwitchX86", "decode_switch", "accesses_safe", "switch_correct", "resume_saved", "missing_ret", "wrong_spill_detected", "missing_argument_detected", chapter: 1)],
+  [On System V x86-64 an intact saved frame supports resumption after intervening work. The switch preserves callee saves and returns the new argument. A truncated return, wrong spill or missing argument transfer is detected.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame", "layout", "wrong_context", "wrong_link", chapter: 1)],
+  [The decoder reads the Rust initializer, including the x86-64 array, its two zero terminators and the ordered AArch64 stores. A misplaced context or return address changes the decoded frame.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame.SysV", "size_eq", "word_at", "outside", "contents", "valid", "launch", chapter: 1)],
+  [Given disjoint accessible stacks, a distinct save slot and legal floating-point images, the Linux x86-64 switch reaches the start routine with the entry and context in RBX and R12. Its stack pointer is two words below the top.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame.Arm", "position", "valid", "take_words", "contents", "launch", chapter: 1)],
+  [Under the AArch64 placement and access assumptions, the switch reaches the start routine with the entry and context in x19 and x20 and restores SP to the top. Proving all runtime placements remains open.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame", "SysV.no_call", "SysV.enter", "Arm.swapped_moves", "Arm.enter", chapter: 1)],
+  [The Linux start routines pass the context and first argument to the entry address. Given space for the return PC and nonwrapping code, x86-64 pushes the address of the invalid instruction and AArch64 puts the breakpoint address in x30. The proof ends at entry to the Rust function.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame.Reservation", "decoded", "changed_rounding", "exact_layout", "rounded", "bounds", chapter: 1)],
+  [For every accepted 64-bit reservation, whole-page rounding supplies the requested space and less than one additional page of usable storage. The guard and optional context page fit in the checked total.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame.Reservation", "separated", "window", "split", "armPlacement", "sysvPlacement", "armEntry", "sysvEntry", chapter: 1)],
+  [Given a page-aligned live mapping, a disjoint scheduler stack, valid context storage and the specified call registers, the initial frame fits on both Linux targets. The save slot stays separate from the signal and the frame. Establishing these inputs for every caller and operating system remains open.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame.Reservation.Startup", "read_actual", "first_switch", "wrong_restore", "wrong_return", chapter: 1)],
+  [The constructor writes the new stack pointer to the saved field. The switch reads that field and saves the caller pointer in a distinct scheduler field. The exit path selects the scheduler field if it still holds that pointer.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FirstFrame.Reservation.Startup", "addresses", "armStart", "sysvStart", chapter: 1)],
+  [For a fresh reservation under the stack and host conditions above, assigning the decoded arguments according to each Linux ABI reaches the supplied fiber main address with the context and resume pointers. This assumes the runtime symbols, memory permissions and ABI assignment. It does not verify the compilation of the Rust caller.],
+  [#_evidence("FiberLease", "stable_lease", "publication_safe", "cancellation_preserves_publication", "reading_requires_completion", "no_resume_after_exit", "stale_completion", "repeated_completion", "barrier_exact", "barrier_ready", "complete_at", "batch_barrier")],
+  [A lease persists through suspension. Cancelled runs preserve publication. The slot counter reaches zero exactly when each admitted index has a terminal result for this generation.],
+  [#_matrix-citations("", "FiberLease", "Vesper.FiberLease.Worker", "decoded", "worker_policy", "ledger", "drain_complete", "reuse", "suffix_hidden", chapter: 1)],
+  [Lean reads the Rust completion, claim and poll conditions. In the worker model, draining all tasks and reapers releases each lease once after every admitted ticket has a terminal result. Stale slots beyond the new count are invisible.],
+  [#_matrix-citations("", "FiberLease", "Vesper.FiberLease.Worker", "task_decoded", "finish_decoded", "cleanup_decoded", "delivery_once", "delivery_history", "method_exit", "project_terminals", "cleanup_history", chapter: 1)],
+  [For an admitted task, Lean reads the Rust cancellation and exit methods. Among validated resumptions only the first cancellation request is delivered. The exit path claims a lease exactly on an uncancelled success after all tickets return. All other statuses transfer it to the reaper.],
+  [#_matrix-citations("", "FiberLease", "Vesper.FiberLease.Worker", "dispatch_decoded", "dispatch_strict", "interrupted", "validates_exactly", "fault_iff", "validated_attempts", "validated_history", chapter: 1)],
+  [Lean reads the Rust dispatch guards and rejects both a truncated import and an appended return. After any number of cancellation wrappers, exactly the events matching the supplied task state reach the cancellation check. All others fault.],
+  [#_evidence("QueueCorrespondence", "initial", "push", "spawn", "yielded", "io", "read", "narrow", "empty", "pop")],
+  [The emitted scheduler appends fresh, yielded and completed slots in order. Pop returns the first live slot and resets an exhausted queue. Array lengths, including the result of each push, must fit in a word.],
+  [#_evidence("QueueCorrespondence", "mark_head", "advance", "finish", "cancel_suffix", "cancel_all", "short_suffix", "cancel_short")],
+  [Cancellation marks exactly the live suffix. For $n$ pending entries the emitted fuel equation succeeds precisely at depths of at least $3 n + 4$.],
+  [#_evidence("QueueCorrespondence", "round_more", "round_done", "executable_suffix", "cancel_exact")],
+  [Opening the emitted loop at its back edge gives the same count and entire scheduler state after $n+1$ loop tests, independently of the residual function.],
+  [#_evidence("QueueCorrespondence", "dispatch_owner", "enqueue_owner", "cancel_owners", "pop_owner")],
+  [Given matching pending operations, cancellation preserves the interrupted event for Rust validation.],
+  [#_evidence("QueueCorrespondence", "slab_decoded", "port_decoded", "reject_stale_slot", "reject_wrong_head", "reject_nested_cancel")],
+  [Lean checks the ready-queue methods and slab operations against words extracted from Rust. The checks reject copying a removed value, always reading slot zero and reversing the cancellation guard.],
+  [#_evidence("QueueCorrespondence", "start_tracking", "free_disjoint", "remove_slot", "cancel_slots", "append_slot", "insert_slot")],
+  [Under vector and option semantics, free slots are disjoint from live owners. Removal returns the stored continuation and event. Both growth and last-freed slot reuse preserve unique ownership.],
+  [#_evidence("QueueCorrespondence", "start_joined", "enqueue_joined", "cancel_joined", "pop_joined", "tag_agrees", "cancel_machine")],
+  [The emitted queue and decoded storage steps stay in agreement, including the event tag checked by the Rust debug assertion. Cancellation leaves the original payload intact.],
+  [#_evidence("QueueCorrespondence", "act_refines", "decoded_act", "decoded_step", "replay_queue", "ready_history")],
+  [Starting empty, every sequence of ready operations with representable pushes returns exactly the answers of a FIFO with cancellation. This source-level result assumes successful allocation. Driver arrival, pending-operation identity and machine-code refinement remain open.],
+  [#_evidence("QueueCorrespondence", "request_decoded", "reversed_id", "reject_copied_owner", "production_take", "reject_mismatch")],
+  [The Rust request slab checks the ID before releasing a token. Lean reads that comparison and checks the moves of the owner fields. It distinguishes a reversed comparison and rejects a copied continuation.],
+  [#_evidence("QueueCorrespondence", "inserted_token", "inserted_read", "take_iff", "take_once", "taken_read")],
+  [For the slab operations on a live driver, a successful take requires the stored ID at the indicated index. The slot cannot be taken again until refilled. The returned owner keeps its pending read.],
+  [#_evidence("QueueCorrespondence", "valid_arrival", "keep_matching", "all_replies", "issue_valid", "drive_valid")],
+  [For the task transitions considered here, admission checks the operation before issuing a yield or a read. A submission error returns the original task. Cancellation preserves the pending operation and the reference to its scope.],
+  [#_evidence("QueueCorrespondence", "issued_history", "terminal_owner", "stale_completion")],
+  [For every such history, dispatch receives a matching event for every answer, with the current cancellation state of its own scope. A stale ID at a reused slot leaves all later answers unchanged. Deriving the input transitions from each driver and proving the actual storage and executable mappings remain open.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "project_holder", "available", "retained_waits", chapter: 1)],
+  [For the projected history, the last unresolved fault keeps the lease with the recovery owner. Terminal reports and cancellation acknowledgements cannot recover it.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "handler_decoded", "missing_record", "missing_cancel", "distinct_codes", chapter: 1)],
+  [The adapter checks cover the shared exit branch and the fresh cancellation path. Removing the recording call or the fresh cancellation handoff breaks decoding. The three exit codes come from the Rust ABI.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "routes", "exit_history", "cancelled_or_failed", chapter: 1)],
+  [Whenever the task holds the lease at exit, a successful status permits a claim only after the batch drains and without delivered cancellation. A typed failure or cancellation completes the join but detaches the lease. Connecting all generated paths to this handler remains open.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "answers_agree", "terminals_keep", "answers_live", "scheduled_exit", chapter: 1)],
+  [For every representable queue history from the projected transitions, any selection by owner gives the same resume notices as reading the answers directly. Scope state may vary at each answer and terminal reports may arrive between any two answers. The resulting cancellation and drain conditions determine the exit action.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "return_decoded", "missing_status", "returned", "mismatch", "wrong_projection", "scheduled_return", chapter: 1)],
+  [On a start or a matching resume that returns from the entry, the Rust field assignments carry its status and result separately into the scheduler’s exit decision. A mismatched resume is rejected independently of the entry. The argument assumes that switching back and releasing retired data preserve the projected context. The proof does not establish which status the generated entry returns.],
+  [#_matrix-citations("", "Fission", "VesperProofs.Fission", "reaches", "posted_step", "outstanding", "handoff", "corrupt_return", chapter: 1)],
+  [For the linked AArch64 batch worker, Lean checks normal return and both cancellation cuts. The worker either runs cleanup inline or posts a packet with one or two tickets. Given an admitted packet on the ring, the poll guard permits the linked step only once every ticket has a terminal result.],
 )
 
 === A.2 Core Substructural Calculus and PCG Disjointness (`lean/MetatheoryAppendix.lean`)

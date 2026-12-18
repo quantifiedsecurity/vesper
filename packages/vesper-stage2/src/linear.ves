@@ -1,7 +1,7 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
 // that names a source linear type, region handle, or generated linear
 // frame or yielded linear item (including through an aggregate), or lives in
-// a function with Option propagation, is
+// a function with Option or Result propagation, is
 // consumed exactly once on every returning path, as src/check.rs requires:
 //
 // - E0302: an owned linear binding is still live where its scope ends, at
@@ -10,42 +10,57 @@
 //   iteration of the loop that moved it);
 // - E0309: the branches of an `if` or `match` leave a linear binding
 //   consumed on some paths and live on others.
+// - E0402: a Result ?, Fail operation or declared Fail effect can abandon
+//   an owned linear value on failure.
 //
 // The pass walks each function body of the typed IR AST after
 // `typecheck_ast`, reading binding types from the spans it records. A
 // binding is consumed by a by-value use: a `sink` (bare) call argument, a
 // `let` or field initializer, a returned or block-tail value, or a `match`
 // that binds its payload. `in` and `inout` arguments, field reads and
-// method receivers only borrow. Where the walk cannot follow ownership (a
-// handler, captures from an enclosing scope, a move out of a field) the
-// bindings involved are no longer checked.
+// shared method receivers only borrow. A move out of a record splits its
+// obligations by field. A typed linear closure takes its free owners at
+// creation and its lifted body checks their uses in a fresh scope.
+// Opaque handlers can still leave the bindings involved unchecked.
 
 use @vesper/check-data::input::{Ctx};
+use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
 use @vesper/ast::generators::{
     GENERATOR_SHELL, GENERATOR_YIELD, GENERATOR_DELEGATE, INLINE_GENERATOR_PREFIX
 };
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
-    EffNode, FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
+    EffNode, FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, RESULT_ARITY, RESULT_ERROR_ARG, TyKind,
+    TyMode, TyPass, Types, substitute
 };
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
 };
 use @vesper/place-ir::codes::{Lit, Pat};
-use @vesper/place-ir-lower::ast::{Ast, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Cl, Ex, FnR, Hd};
+use @vesper/place-ir-lower::ast::{Ast, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Cl, Ef, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
-    STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, linear_generator_cursor, owned_stream,
-    resolve_seq_call, stream_item, stream_method, stream_target
+    STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, is_slice_type,
+    linear_generator_cursor, owned_stream, resolve_seq_call, stream_item, stream_method,
+    stream_target
 };
 use @vesper/place-ir-lower::lower::{
     FreeNames, closure_free_names, expression_free_names, expression_nodes, free_names_new, min_u64
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
+use self::cut_transfer::{
+    ArgumentLoan, CutRelation, CutStep, LoanKind, LoanOrder, LoanStep, LoanStepKind, PlaceLink,
+    apply_chain, both_tests, cut_edges, first_conflict, follow_cut, index_link, indexed_step,
+    loan_chain, loan_conflict, loan_field, loan_overlap, match_read_conflict, new_order,
+    push_projection, remaining_arm, sequence_prefix, store_loan
+};
 use self::facts::{children};
 use self::ffi::{EFFECT_PREFIX, name_before};
 use self::handler_facts::{region_block};
 use self::handler_rows::{is_capability_effect};
+use self::linear_transfer::{
+    FIELD_MODALITY_LINEAR, Own, incompatible_exit, join_states, state_debt, tracked_field, use_whole
+};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
@@ -90,6 +105,11 @@ const SET_OPERATION: Str = "set";
 const GET_OPERATION: Str = "get";
 const REWIND_OPERATION: Str = "rewind";
 const LEN_OPERATION: Str = "len";
+const IS_EMPTY_OPERATION: Str = "is_empty";
+// The prefix of the binder a checked write gives its borrowed element.
+const CHECKED_WRITE_BINDER: Str = "$element";
+const TRY_GET_OPERATION: Str = "try_get";
+const TRY_GET_MUT_OPERATION: Str = "try_get_mut";
 const TRY_SET_OPERATION: Str = "try_set";
 // Capabilities the checker declares itself: rows may name them, but they have
 // no operations to perform.
@@ -104,14 +124,15 @@ const HALF_WORD_MASK: u64 = 4294967295;
 const PASS_UNRESOLVED: u8 = 255;
 // Deeper types are not searched for handles.
 const MAX_TYPE_DEPTH: u64 = 64;
-const OPTION: Str = "Option";
 const POLL_FAILURE_OPERATION: Str = "raise";
-// A binding's ownership state.
-enum Own: _ {
-    Live = 0,
-    Moved = 1,
-    // Not followed (see the module comment): never reported.
-    Unknown = 2,
+
+// Immutable field lists in declaration order. The empty tail is Moved
+// (no more fields owed). Retain moved children to reject repeated reads.
+copy struct Part {
+    name: u32,
+    child: u64,
+    tail: u64,
+    owed: bool,
 }
 
 // What a fault reports.
@@ -138,8 +159,13 @@ pub enum LinearCode: _ {
     OpaquePushGeneratorLoan = 16,
     BorrowedBox = 17,
     ScopeAbort = 18,
+    PropagationAbort = 19,
+    Discarded = 20,
+    BorrowedField = 21,
+    CaptureMode = 22,
+    MatchLoan = 23,
     // E0402: an abortable checkpoint with an owned linear value live.
-    AbortLive = 19,
+    AbortLive = 24,
 }
 
 copy struct Lb {
@@ -155,7 +181,7 @@ copy struct Lb {
     ty: u32,
     // Whether a pattern over this binding binds owned values.
     owned: bool,
-    state: u8,
+    state: u64,
     s0: u64,
     s1: u64,
 }
@@ -173,24 +199,10 @@ pub copy struct LinearFault {
 // states at its head, and the joined states of its `break`s.
 struct Lp {
     outer: u64,
-    head: ChunkSeq[u8],
-    exit: ChunkSeq[u8],
+    head: ChunkSeq[u64],
+    exit: ChunkSeq[u64],
     has_exit: bool,
     must_exhaust: bool,
-}
-
-copy struct ArgumentLoan {
-    binding: u64,
-    start: u64,
-    count: u64,
-    exclusive: bool,
-    kind: u8,
-}
-
-enum LoanKind: _ {
-    Argument = 0,
-    SequenceIteration = 1,
-    PushGenerator = 2,
 }
 
 pub copy struct SequenceLoop {
@@ -198,28 +210,11 @@ pub copy struct SequenceLoop {
     pub end: u64,
 }
 
-enum LoanStepKind: _ {
-    Field = 0,
-    Interval = 1,
-    UnknownIndex = 2,
-    // A range whose bounds are not both literals; names shared between one
-    // range's end and another's start still prove the two disjoint (§13).
-    NamedInterval = 3,
-}
-
-copy struct LoanStep {
-    kind: u8,
-    start: u64,
-    end: u64,
-    // For `NamedInterval`: the name symbol of each bound, or NONE64 when the
-    // bound is not a bare name. `start`/`end` hold literal bounds or NONE64.
-    start_name: u64,
-    end_name: u64,
-}
-
 copy struct CatchFrame {
     handler: Hd,
     first_clause: u64,
+    first_local: u64,
+    exit_start: u64,
     // The bindings bound before the handled body (env[..floor]) outlive an
     // abort it catches.
     floor: u64,
@@ -271,15 +266,21 @@ struct Lc {
     pure: bool,
     region_labels: ChunkSeq[u32],
     region_active: bool,
-    track_option_exits: bool,
+    track_propagation_exits: bool,
     guard_limit: u64,
     loans: ChunkSeq[ArgumentLoan],
     loan_steps: ChunkSeq[LoanStep],
     cut_order: ChunkSeq[CutOrder],
+    cut_writes: ChunkSeq[u32],
+    cuts_scanned: bool,
     free_names: FreeNames,
     locating_projection: u64,
+    exclusive_match: bool,
     catches: ChunkSeq[CatchFrame],
     reached_clauses: ChunkSeq[bool],
+    // Saved ownership of outer bindings at locally caught Result exits.
+    failure_states: ChunkSeq[u64],
+    parts: ChunkSeq[Part],
     sequence_probe: bool,
     sequence_loops: ChunkSeq[SequenceLoop],
 }
@@ -299,7 +300,8 @@ fn report(inout lc.{fault, func, sequence_probe}: Lc, code: u8, b: Lb) {
 
 fn is_linear(in c.{types, names, world}: Ctx, in lc: Lc, ty: u32) -> bool {
     ty != NONE32
-        && (lc.track_option_exits
+        && (lc.track_propagation_exits
+            || c.types.kind(ty) == TyKind::Fn
             || (lc.handles.len() > 0 && mentions_handle(in c.types, in lc.handles, ty, 0)))
         && mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
 }
@@ -432,28 +434,166 @@ fn binding(in lc: Lc, i: u64) -> Lb {
     }
 }
 
-fn set_state(inout lc: Lc, i: u64, state: u8) {
+fn set_state(inout lc: Lc, i: u64, state: u64) {
     let mut b = binding(in lc, i);
     b.state = state;
     let _ = lc.env.try_set(i, b);
 }
 
-fn snapshot(in lc: Lc, n: u64) -> ChunkSeq[u8] {
-    let mut states = ChunkSeq::new[u8]();
+fn owed(in lc: Lc, state: u64) -> bool {
+    let mut cached = true;
+    if state >= Own::FirstSplit {
+        if let Option::Some(part) = lc.parts.try_get(state -% Own::FirstSplit) {
+            cached = part.owed;
+        }
+    }
+    state_debt(state, cached)
+}
+
+// Intern the immutable lists so a snapshot consists of one word per
+// binding. Branches moving the same places in different orders agree.
+fn prepend_part(inout lc: Lc, name: u32, child: u64, tail: u64) -> u64 {
+    for i in 0..lc.parts.len() {
+        if let Option::Some(p) = lc.parts.try_get(i) {
+            if p.name == name && p.child == child && p.tail == tail {
+                return add(Own::FirstSplit, i);
+            }
+        }
+    }
+    let live = owed(in lc, child) || owed(in lc, tail);
+    let state = add(Own::FirstSplit, lc.parts.len());
+    lc.parts.push(Part { name, child, tail, owed: live });
+    state
+}
+
+fn field_state(in lc: Lc, state: u64, field: u32) -> u64 {
+    if state < Own::FirstSplit {
+        return state;
+    }
+    let mut current = state;
+    while current >= Own::FirstSplit {
+        match lc.parts.try_get(current -% Own::FirstSplit) {
+            Option::Some(p) => {
+                if p.name == field {
+                    return p.child;
+                }
+                current = p.tail;
+            },
+            Option::None => return Own::Moved,
+        }
+    }
+    // A field with no linear obligation was never moved by this walk.
+    Own::Live
+}
+
+// Split only the records along the projection being moved. The path
+// contains field symbols from the outermost record to the selected leaf.
+fn move_field(
+    inout c: Ctx,
+    inout lc: Lc,
+    ty: u32,
+    state: u64,
+    in path: ChunkSeq[LoanStep],
+    depth: u64
+) -> u64 {
+    if depth == path.len() {
+        return Own::Moved;
+    }
+    let index = c.world.lookup(c.types.name(ty));
+    let adt = c.world.adt(index);
+    if index == NONE32 || adt.is_enum || adt.vn != 1 {
+        return Own::Unknown;
+    }
+    let mut selected = NONE32;
+    if let Option::Some(step) = path.try_get(depth) {
+        selected = n32(step.start);
+    }
+    let vars = c.world.vars_of(in c.types, adt, ty);
+    let variant = c.world.variant(w(adt.va));
+    let mut tail = Own::Moved;
+    let mut found = false;
+    let mut i = w(variant.fc);
+    while i > 0 {
+        i = i -% 1;
+        let field = c.world.field(add(w(variant.fa), i));
+        let part = substitute(inout c.types, field.ty, in vars);
+        // A projection consumes only the selected place. Sibling floors
+        // still constrain the aggregate until it is destructured.
+        let mode = mode_of(in c.types, in c.names, in c.world, part, in lc.bounds);
+        if !tracked_field(field.modality, mode == TyMode::Linear) {
+            continue;
+        }
+        let mut child = field_state(in lc, state, field.name);
+        if field.name == selected {
+            child = move_field(inout c, inout lc, part, child, in path, inc(depth));
+            if child == Own::Unknown {
+                return Own::Unknown;
+            }
+            found = true;
+        }
+        tail = prepend_part(inout lc, field.name, child, tail);
+    }
+    if found { tail } else { Own::Unknown }
+}
+
+fn walk_record_field(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    id: u64,
+    root: u32,
+    take: bool
+) -> bool {
+    let i = find(in lc, root);
+    if i == NONE64 {
+        return false;
+    }
+    let b = binding(in lc, i);
+    if b.strict_linear || (!take && b.state < Own::FirstSplit) {
+        return false;
+    }
+    if !b.owned && take {
+        report(inout lc, LinearCode::BorrowedField, b);
+        return true;
+    }
+    if !b.required || b.state == Own::Unknown {
+        return false;
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let _ = argument_place(in c.names, inout lc, in a, id, inout path);
+    let mut state = b.state;
+    for step in path {
+        state = field_state(in lc, state, n32(step.start));
+    }
+    if state != Own::Live {
+        report(inout lc, LinearCode::Reused, b);
+    } else if take {
+        let next = move_field(inout c, inout lc, b.ty, b.state, in path, 0);
+        if next == Own::Unknown {
+            report(inout lc, LinearCode::Leaked, b);
+        } else {
+            set_state(inout lc, i, next);
+        }
+    }
+    true
+}
+
+fn snapshot(in lc: Lc, n: u64) -> ChunkSeq[u64] {
+    let mut states = ChunkSeq::new[u64]();
     for i in 0..n {
         states.push(binding(in lc, i).state);
     }
     states
 }
 
-fn restore(inout lc: Lc, in states: Slice[u8]) {
+fn restore(inout lc: Lc, in states: Slice[u64]) {
     for i in 0..states.len() {
         set_state(inout lc, i, states.try_get(i).unwrap_or(Own::Unknown));
     }
 }
 
 // Joins `other` into `into` over the bindings both cover.
-fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: Slice[u8]) {
+fn join_into(inout lc: Lc, inout into: ChunkSeq[u64], in other: Slice[u64]) {
     for i in 0..into.len() {
         let a = into.try_get(i).unwrap_or(Own::Unknown);
         let b = other.try_get(i).unwrap_or(Own::Unknown);
@@ -461,20 +601,10 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: Slice[u8]) {
             continue;
         }
         let lb = binding(in lc, i);
-        let joined = if lb.stream && !lb.required && (a == Own::Moved || b == Own::Moved) {
-            Own::Moved
-        } else if a == Own::Unknown || b == Own::Unknown {
-            Own::Unknown
-        } else {
-            if lb.required {
-                report(inout lc, LinearCode::Merged, lb);
-                Own::Unknown
-            } else if lb.tracked {
-                Own::Moved
-            } else {
-                Own::Unknown
-            }
-        };
+        let (joined, mismatch) = join_states(a, b, lb.stream, lb.required, lb.tracked);
+        if mismatch {
+            report(inout lc, LinearCode::Merged, lb);
+        }
         let _ = into.try_set(i, joined);
     }
 }
@@ -483,10 +613,19 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: Slice[u8]) {
 fn check_live(inout lc: Lc, from: u64) {
     for i in from..lc.env.len() {
         let b = binding(in lc, i);
-        if b.required && b.state == Own::Live {
+        if b.required && owed(in lc, b.state) {
             report(inout lc, LinearCode::Leaked, b);
         }
     }
+}
+
+fn has_obligation(in lc: Lc) -> bool {
+    for b in lc.env {
+        if b.required {
+            return true;
+        }
+    }
+    false
 }
 
 // Leaves a scope that began at env[mark].
@@ -618,7 +757,9 @@ fn preserves_generator_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
 
 // `ty` supplies the types of wildcards and fields the pattern omits.
 fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty: u32) -> bool {
-    if !strict_linear_resource(in c, in lc, ty) {
+    if ty == lc.never_ty
+        || (!strict_linear_resource(in c, in lc, ty) && !is_linear(in c, in lc, ty))
+    {
         return true;
     }
     if pid == NONE64 {
@@ -700,10 +841,11 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         report_stream_move(inout lc, e);
         return;
     }
-    if !b.tracked || b.state == Own::Unknown {
+    if !b.tracked {
         return;
     }
-    if b.state == Own::Moved {
+    let (next, reused) = use_whole(b.state, moving);
+    if reused {
         if b.region || !b.required {
             b.s0 = e.s0;
             b.s1 = e.s1;
@@ -711,11 +853,9 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         } else {
             report(inout lc, LinearCode::Reused, b);
         }
-        set_state(inout lc, i, Own::Unknown);
-        return;
     }
-    if moving {
-        set_state(inout lc, i, Own::Moved);
+    if next != b.state {
+        set_state(inout lc, i, next);
     }
 }
 
@@ -836,96 +976,148 @@ fn place_root(in a: Ast, id: u64) -> u32 {
     }
 }
 
-fn loan_field(symbol: u32) -> LoanStep {
-    LoanStep {
-        kind: LoanStepKind::Field,
-        start: w(symbol),
-        end: 0,
-        start_name: NONE64,
-        end_name: NONE64
+// Even a shared scalar parameter can be assigned locally. Reject stale
+// comparisons across calls, loops, and writes between argument evaluations.
+// A write through a shadow is conservatively counted against either binding.
+fn cut_writes(in a: Ast, id: u64, inout written: ChunkSeq[u32]) {
+    let e = a.ex(id);
+    if e.kind == X_ASSIGN {
+        note_written(inout written, place_root(in a, e.b));
+    } else if e.kind == X_CALL {
+        let target = a.ex(e.a);
+        let func = if target.kind == X_NAME {
+            a.fn_index(n32(target.a))
+        } else {
+            NONE64
+        };
+        if target.kind == X_FIELD {
+            note_written(inout written, place_root(in a, target.a));
+        }
+        for i in 0..e.n {
+            let at = add(e.b, i *% PAIR_WORDS);
+            let pass = wrapping_u8(a.x(at));
+            let arg = a.ex(a.x(inc(at)));
+            if arg.kind != X_NAME {
+                continue;
+            }
+            // check_argument_mode requires an explicit inout for ordinary
+            // arguments. A method receiver can supply it implicitly. Scalar
+            // operands of intrinsics like wrapping_add are copies.
+            if pass == TyPass::Inout || pass == TyPass::Out {
+                note_written(inout written, n32(arg.a));
+            } else if func != NONE64 && i < a.function(func).param_count {
+                let pm = a.param(add(a.function(func).param_start, i));
+                if pm.pass == TyPass::Inout || pm.pass == TyPass::Out {
+                    note_written(inout written, n32(arg.a));
+                }
+            }
+        }
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for child in kids {
+        cut_writes(in a, child, inout written);
     }
 }
 
-fn literal_index(value: Ex) -> u64 {
-    if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 {
-        value.b
-    } else {
+fn scan_cut_writes(inout lc: Lc, in a: Ast) {
+    if lc.cuts_scanned {
+        return;
+    }
+    let func = a.fn_index(lc.func);
+    if func != NONE64 && a.function(func).body != NONE64 {
+        cut_writes(in a, a.function(func).body, inout lc.cut_writes);
+        lc.cuts_scanned = true;
+    }
+}
+
+fn known_cut(in lc: Lc, name: u32) -> u64 {
+    let index = find(in lc, name);
+    if !lc.cuts_scanned || index > HALF_WORD_MASK || contains_name(in lc.cut_writes, name) {
         NONE64
+    } else {
+        index
     }
 }
 
-// The name a slice bound is spelled with: a binding, or a named constant,
-// which is a call of a zero-parameter function (`s[lo..LIMIT]`).
-fn bound_name(in a: Ast, value: Ex) -> u64 {
+fn stable_cut(inout lc: Lc, in a: Ast, name: u32) -> u64 {
+    scan_cut_writes(inout lc, in a);
+    known_cut(in lc, name)
+}
+
+// Keep constants outside the index range. The same spelling in a nested
+// scope must never retroactively change the identity of an earlier bound.
+fn bound_name(in lc: Lc, in a: Ast, value: Ex) -> u64 {
     if value.kind == X_NAME {
-        return w(n32(value.a));
+        let cut = known_cut(in lc, n32(value.a));
+        // A named constant is spelled as a bare name too (`s[MID..END]`).
+        if cut == NONE64 && a.is_constant(n32(value.a)) {
+            return constant_cut(n32(value.a));
+        }
+        return cut;
     }
     if value.kind == X_CALL && value.n == 0 {
         let callee = a.ex(value.a);
         if callee.kind == X_NAME && a.is_constant(n32(callee.a)) {
-            return w(n32(callee.a));
+            return constant_cut(n32(callee.a));
         }
     }
     NONE64
 }
 
-fn loan_index(in names: Names, in a: Ast, value: Ex) -> LoanStep {
-    if value.kind == X_BINARY && names.spells(n32(value.a), in "..".as_bytes()) {
-        let low = a.ex(value.b);
-        let high = a.ex(value.c);
-        let start = literal_index(low);
-        let end = literal_index(high);
-        if start < end && end != NONE64 {
-            return LoanStep {
-                kind: LoanStepKind::Interval,
-                start,
-                end,
-                start_name: NONE64,
-                end_name: NONE64
-            };
-        }
-        let start_name = bound_name(in a, low);
-        let end_name = bound_name(in a, high);
-        if start_name != NONE64 || end_name != NONE64 {
-            return LoanStep { kind: LoanStepKind::NamedInterval, start, end, start_name, end_name };
-        }
-    } else {
-        let index = literal_index(value);
-        if index != NONE64 {
-            return LoanStep {
-                kind: LoanStepKind::Interval,
-                start: index,
-                end: inc(index),
-                start_name: NONE64,
-                end_name: NONE64
-            };
-        }
-    }
-    LoanStep {
-        kind: LoanStepKind::UnknownIndex,
-        start: 0,
-        end: 0,
-        start_name: NONE64,
-        end_name: NONE64
-    }
+// A constant's bound identity, tagged above every binding index.
+fn constant_cut(name: u32) -> u64 {
+    add(inc(HALF_WORD_MASK), w(name))
 }
 
-fn argument_place(in names: Names, in a: Ast, id: u64, inout path: ChunkSeq[LoanStep]) -> u32 {
-    let expr = a.ex(id);
-    if expr.kind == X_NAME {
-        return n32(expr.a);
+const SLICE_RANGE: Str = "..";
+
+fn resolved_index(in names: Names, in lc: Lc, in a: Ast, id: u64) -> LoanStep {
+    let value = a.ex(id);
+    if value.kind == X_BINARY && names.spells(n32(value.a), in SLICE_RANGE.as_bytes()) {
+        let lower = bound_name(in lc, in a, a.ex(value.b));
+        let upper = bound_name(in lc, in a, a.ex(value.c));
+        return index_link(in a.exs, true, lower, upper, id, NONE64);
     }
-    if expr.kind == X_FIELD || expr.kind == X_INDEX {
-        let root = argument_place(in names, in a, expr.a, inout path);
-        let step = if expr.kind == X_FIELD {
-            loan_field(n32(expr.b))
+    index_link(in a.exs, false, NONE64, NONE64, id, NONE64)
+}
+
+fn loan_index(in names: Names, inout lc: Lc, in a: Ast, id: u64) -> LoanStep {
+    if a.ex(id).kind == X_BINARY {
+        scan_cut_writes(inout lc, in a);
+    }
+    resolved_index(in names, in lc, in a, id)
+}
+
+fn argument_place(
+    in names: Names,
+    inout lc: Lc,
+    in a: Ast,
+    id: u64,
+    inout path: ChunkSeq[LoanStep]
+) -> u32 {
+    let mut links = ChunkSeq::new[PlaceLink]();
+    let root = loan_chain(in a.exs, id, NONE64, inout links);
+    // Prime the function's write set only if an index might be a range.
+    if !lc.cuts_scanned {
+        for link in links {
+            if !link.field && a.ex(link.operand).kind == X_BINARY {
+                scan_cut_writes(inout lc, in a);
+                break;
+            }
+        }
+    }
+    let mut positions = ChunkSeq::with_capacity[LoanStep](links.len());
+    for link in links {
+        let step = if link.field {
+            loan_field(n32(link.operand), NONE64)
         } else {
-            loan_index(in names, in a, a.ex(expr.b))
+            resolved_index(in names, in lc, in a, link.operand)
         };
-        path.push(step);
-        return root;
+        positions.push(step);
     }
-    NONE32
+    apply_chain(in links, in positions, NONE64, inout path);
+    root
 }
 
 fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write_index: u64) {
@@ -933,38 +1125,94 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
         return;
     }
     let mut path = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in names, in a, id, inout path);
+    let root = argument_place(in names, inout lc, in a, id, inout path);
     let index = find(in lc, root);
     if index != NONE64 {
         if write_index != NONE64 {
-            path.push(loan_index(in names, in a, a.ex(write_index)));
+            push_projection(inout path, loan_index(in names, inout lc, in a, write_index));
         }
         check_argument_path(inout lc, index, in path, a.ex(id), true);
     }
 }
 
-// Whether `first` ends where `second` starts or before: a shared bound name
-// (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
-fn named_ends_before(in lc: Lc, first: LoanStep, second: LoanStep) -> bool {
-    if first.end != NONE64 && second.start != NONE64 {
-        return first.end <= second.start;
-    }
-    if first.end_name == NONE64 || second.start_name == NONE64 {
-        return false;
-    }
-    if first.end_name == second.start_name {
+fn ordered_cuts(in graph: ChunkSeq[CutOrder], slots: u64, lower: u64, upper: u64) -> bool {
+    if lower == upper {
         return true;
     }
-    if !lc.cut_order.is_empty() {
-        let lower = find(in lc, n32(first.end_name));
-        let upper = find(in lc, n32(second.start_name));
-        for fact in lc.cut_order {
-            if lower == fact.lower && upper == fact.upper {
-                return true;
+    if !graph.is_empty() {
+        if lower >= slots || upper >= slots {
+            return false;
+        }
+        // Edges are indexed by stable parameter bindings. Walk only
+        // the current branch's facts, in either declaration order. A
+        // visited set handles equality cycles and bounds the queue.
+        let mut seen = ChunkSeq::new[bool]();
+        seen.resize(slots, false);
+        let mut pending = ChunkSeq::new[u64]();
+        pending.push(lower);
+        seen.try_set(lower, true);
+        let mut head: u64 = 0;
+        while head < pending.len() {
+            if let Option::Some(current) = pending.try_get(head) {
+                for fact in graph {
+                    let visited = seen.try_get(fact.upper) != Option::Some(false);
+                    let step = follow_cut(current, upper, fact.lower, fact.upper, visited);
+                    if step == CutStep::Reach {
+                        return true;
+                    }
+                    if step == CutStep::Enqueue {
+                        seen.try_set(fact.upper, true);
+                        pending.push(fact.upper);
+                    }
+                }
             }
+            head = inc(head);
         }
     }
     false
+}
+
+// Only a statement or a selected arm can pass facts to its successor.
+// Each nonempty common path starts and ends on some edges in yes.
+// Retain a generating set, omitting pairs already implied by it.
+fn join_cuts(
+    inout lc: Lc,
+    mark: u64,
+    in yes: ChunkSeq[CutOrder],
+    yes_returns: bool,
+    no_returns: bool
+) {
+    let (known, truth) = remaining_arm(yes_returns, no_returns);
+    if known {
+        if truth {
+            // The caller drops its branch snapshot after the join. Keep
+            // the checker's own storage and restore the surviving facts.
+            lc.cut_order.truncate(0);
+            for edge in yes {
+                lc.cut_order.push(edge);
+            }
+        }
+        return;
+    }
+    if yes.len() == mark || lc.cut_order.len() == mark {
+        lc.cut_order.truncate(mark);
+        return;
+    }
+    let no = copy_seq(in lc.cut_order);
+    lc.cut_order.truncate(mark);
+    let slots = lc.env.len();
+    for first in yes {
+        for last in yes {
+            let x = first.lower;
+            let y = last.upper;
+            let prior = ordered_cuts(in lc.cut_order, slots, x, y);
+            let left = !prior && ordered_cuts(in yes, slots, x, y);
+            let right = left && ordered_cuts(in no, slots, x, y);
+            if new_order(prior, left, right) {
+                lc.cut_order.push(CutOrder { lower: x, upper: y });
+            }
+        }
+    }
 }
 
 const CUT_EQ: Str = "==";
@@ -973,8 +1221,27 @@ const CUT_LT: Str = "<";
 const CUT_LE: Str = "<=";
 const CUT_GT: Str = ">";
 const CUT_GE: Str = ">=";
+const CUT_NOT: Str = "!";
 
-fn shared_cut(in a: Ast, in lc: Lc, f: FnR, name: u32) -> u64 {
+fn cut_relation(in names: Names, op: u32) -> u8 {
+    if names.spells(op, in CUT_EQ.as_bytes()) {
+        CutRelation::Equal
+    } else if names.spells(op, in CUT_NE.as_bytes()) {
+        CutRelation::Different
+    } else if names.spells(op, in CUT_LT.as_bytes()) {
+        CutRelation::Less
+    } else if names.spells(op, in CUT_LE.as_bytes()) {
+        CutRelation::AtMost
+    } else if names.spells(op, in CUT_GT.as_bytes()) {
+        CutRelation::Greater
+    } else if names.spells(op, in CUT_GE.as_bytes()) {
+        CutRelation::AtLeast
+    } else {
+        CutRelation::Other
+    }
+}
+
+fn shared_cut(in a: Ast, inout lc: Lc, f: FnR, name: u32) -> u64 {
     let index = find(in lc, name);
     if index == NONE64 || f.body == NONE64 {
         return NONE64;
@@ -991,27 +1258,36 @@ fn shared_cut(in a: Ast, in lc: Lc, f: FnR, name: u32) -> u64 {
     if !shared {
         return NONE64;
     }
-    index
+    stable_cut(inout lc, in a, name)
 }
 
 // Only strengthen the order inside the arm where the comparison holds.
 // This uses machine comparison directly, without subtracting unsigned cuts.
 fn refine_slice_order(in names: Names, inout lc: Lc, in a: Ast, test: Ex, truth: bool) {
+    if test.kind == X_UNARY && names.spells(n32(test.a), in CUT_NOT.as_bytes()) {
+        refine_slice_order(in names, inout lc, in a, a.ex(test.b), !truth);
+        return;
+    }
     if test.kind != X_BINARY {
         return;
     }
     let x = a.ex(test.b);
     let y = a.ex(test.c);
+    let op = n32(test.a);
+    if both_tests(
+        names.spells(op, in SHORT_AND.as_bytes()),
+        names.spells(op, in SHORT_OR.as_bytes()),
+        truth
+    ) {
+        refine_slice_order(in names, inout lc, in a, x, truth);
+        refine_slice_order(in names, inout lc, in a, y, truth);
+        return;
+    }
     if x.kind != X_NAME || y.kind != X_NAME {
         return;
     }
-    let op = n32(test.a);
-    let equal = names.spells(op, in CUT_EQ.as_bytes());
-    let unequal = names.spells(op, in CUT_NE.as_bytes());
-    let less = names.spells(op, in CUT_LT.as_bytes()) || names.spells(op, in CUT_LE.as_bytes());
-    let greater = names.spells(op, in CUT_GT.as_bytes()) || names.spells(op, in CUT_GE.as_bytes());
-    let same = (equal && truth) || (unequal && !truth);
-    if !same && !less && !greater {
+    let (forward, reverse) = cut_edges(cut_relation(in names, op), truth);
+    if !forward && !reverse {
         return;
     }
     let id = a.fn_index(lc.func);
@@ -1019,85 +1295,64 @@ fn refine_slice_order(in names: Names, inout lc: Lc, in a: Ast, test: Ex, truth:
         return;
     }
     let f = a.function(id);
-    let left = shared_cut(in a, in lc, f, n32(x.a));
+    let left = shared_cut(in a, inout lc, f, n32(x.a));
     if left == NONE64 {
         return;
     }
-    let right = shared_cut(in a, in lc, f, n32(y.a));
+    let right = shared_cut(in a, inout lc, f, n32(y.a));
     if right == NONE64 {
         return;
     }
-    if same || (less && truth) || (greater && !truth) {
+    if forward {
         lc.cut_order.push(CutOrder { lower: left, upper: right });
     }
-    if same || (greater && truth) || (less && !truth) {
+    if reverse {
         lc.cut_order.push(CutOrder { lower: right, upper: left });
     }
 }
 
-// The same range: each bound is known (a literal or a name) and equal.
-fn same_named_interval(left: LoanStep, right: LoanStep) -> bool {
-    let known = (left.start != NONE64 || left.start_name != NONE64)
-        && (left.end != NONE64 || left.end_name != NONE64);
-    known
-        && left.start == right.start
-        && left.end == right.end
-        && left.start_name == right.start_name
-        && left.end_name == right.end_name
+fn direct_return(in a: Ast, id: u64) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let branch = a.ex(id);
+    if branch.kind != X_BLOCK {
+        return branch.kind == X_RETURN;
+    }
+    if branch.b != NONE64 {
+        return a.ex(branch.b).kind == X_RETURN;
+    }
+    let end = add(branch.a, branch.n *% STATEMENT_WORDS);
+    branch.n != 0 && a.ex(a.x(end -% 1)).kind == X_RETURN
 }
 
-// Whether `step` is a slice interval, literal or with a named bound.
-fn is_range_step(step: LoanStep) -> bool {
-    step.kind == LoanStepKind::Interval || step.kind == LoanStepKind::NamedInterval
-}
-
-fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: Slice[LoanStep]) -> bool {
-    let count = if path.len() < loan.count {
-        path.len()
-    } else {
-        loan.count
-    };
-    for i in 0..count {
-        if let (Option::Some(left), Option::Some(right)) = (
-            path.try_get(i),
-            lc.loan_steps.try_get(add(loan.start, i))
-        ) {
-            if is_range_step(left)
-                && is_range_step(right)
-                && left.kind != right.kind
-                && (named_ends_before(in lc, left, right) || named_ends_before(in lc, right, left))
-            {
-                // A literal range beside a bound-named one (`s[lo..4]` and
-                // `s[4..8]`) is ordered by its literal bounds, as in Rust.
-                return false;
-            }
-            if left.kind != right.kind || left.kind == LoanStepKind::UnknownIndex {
-                return true;
-            }
-            if left.kind == LoanStepKind::Field {
-                if left.start != right.start {
-                    return false;
-                }
-            } else if left.kind == LoanStepKind::NamedInterval {
-                if named_ends_before(in lc, left, right) || named_ends_before(in lc, right, left) {
-                    return false;
-                }
-                if !same_named_interval(left, right) {
-                    return true;
-                }
-            } else {
-                if left.end <= right.start || right.end <= left.start {
-                    return false;
-                }
-                // Overlapping slices with different origins may index the
-                // same element at different offsets further down the path.
-                if left.start != right.start || left.end != right.end {
-                    return true;
-                }
+fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
+    let mut orders = ChunkSeq::with_capacity[LoanOrder](path.len());
+    let slots = lc.env.len();
+    for i in 0..path.len() {
+        let slot = loan.start +% i;
+        let mut order = LoanOrder { forward: false, backward: false };
+        if let Some(left) = path.try_get(i) {
+            if let Some(right) = lc.loan_steps.try_get(slot) {
+                order
+                    .forward = ordered_cuts(
+                        in lc.cut_order,
+                        slots,
+                        left.end_name,
+                        right.start_name
+                    );
+                order
+                    .backward = ordered_cuts(
+                        in lc.cut_order,
+                        slots,
+                        right.end_name,
+                        left.start_name
+                    );
             }
         }
+        orders.push(order);
     }
-    true
+    loan_overlap(in path, in lc.loan_steps, in orders, loan.start, NONE64, path.len(), loan.count)
 }
 
 fn check_argument_path(
@@ -1107,26 +1362,43 @@ fn check_argument_path(
     expr: Ex,
     exclusive: bool
 ) {
+    check_argument_path_from(inout lc, 0, index, in path, expr, exclusive);
+}
+
+fn check_argument_path_from(
+    inout lc: Lc,
+    first: u64,
+    index: u64,
+    in path: ChunkSeq[LoanStep],
+    expr: Ex,
+    exclusive: bool
+) {
+    if first >= lc.loans.len() {
+        return;
+    }
+    let mut hits = ChunkSeq::with_capacity[bool](lc.loans.len());
     for i in 0..lc.loans.len() {
-        if let Option::Some(loan) = lc.loans.try_get(i) {
-            if loan.binding == index
-                && (!lc.sequence_probe || loan.kind != LoanKind::Argument)
-                && (exclusive || loan.exclusive)
-                && loan_paths_overlap(in lc, loan, in path.as_slice())
-            {
-                let mut entry = binding(in lc, index);
-                entry.s0 = expr.s0;
-                entry.s1 = expr.s1;
-                report(inout lc, loan_fault_code(loan.kind), entry);
-                return;
-            }
+        let mut hit = false;
+        if let Some(loan) = lc.loans.try_get(i) {
+            let overlaps = loan.binding == index && loan_paths_overlap(in lc, loan, in path);
+            hit = loan_conflict(in lc.loans, overlaps, index, exclusive, lc.sequence_probe, i);
         }
+        hits.push(hit);
+    }
+    let conflict = first_conflict(in lc.loans, in hits, first);
+    if let Some(loan) = conflict {
+        let mut entry = binding(in lc, index);
+        entry.s0 = expr.s0;
+        entry.s1 = expr.s1;
+        report(inout lc, loan_fault_code(loan.kind), entry);
     }
 }
 
 fn loan_fault_code(kind: u8) -> u8 {
     if kind == LoanKind::SequenceIteration {
         LinearCode::IterationLoan
+    } else if kind == LoanKind::ElementMatch {
+        LinearCode::MatchLoan
     } else if kind == LoanKind::PushGenerator {
         LinearCode::PushGeneratorLoan
     } else {
@@ -1141,9 +1413,7 @@ fn add_loan(
     exclusive: bool,
     kind: u8
 ) {
-    let start = lc.loan_steps.len();
-    lc.loan_steps.extend(in path.as_slice());
-    lc.loans.push(ArgumentLoan { binding: index, start, count: path.len(), exclusive, kind });
+    store_loan(inout lc.loan_steps, inout lc.loans, index, in path, exclusive, kind);
 }
 
 fn add_argument_loan(
@@ -1153,6 +1423,76 @@ fn add_argument_loan(
     exclusive: bool
 ) {
     add_loan(inout lc, index, in path, exclusive, LoanKind::Argument);
+}
+
+// A match on try_get_mut holds its receiver exclusively throughout all
+// guards and bodies, even for copy elements. A shared try_get borrows
+// only non-copy elements. The index has already been evaluated.
+fn reserve_match_view(inout c: Ctx, inout lc: Lc, in a: Ast, value: Ex) {
+    if lc.sequence_probe || value.kind != X_CALL || value.n != 1 {
+        return;
+    }
+    let callee = a.ex(value.a);
+    if callee.kind != X_FIELD {
+        return;
+    }
+    let name = n32(callee.b);
+    let exclusive = c.names.spells(name, in TRY_GET_MUT_OPERATION.as_bytes());
+    if !exclusive && !c.names.spells(name, in TRY_GET_OPERATION.as_bytes()) {
+        return;
+    }
+    let source = a.ex(callee.a);
+    let ty = c.world.expr_type(source.s0, source.s1);
+    if !is_seq_type(in c, ty) && !is_slice_type(in c, ty) {
+        return;
+    }
+    if !exclusive {
+        let item = c.types.arg(ty, 0);
+        if mode_of(in c.types, in c.names, in c.world, item, in lc.bounds) == TyMode::Copy {
+            return;
+        }
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in c.names, inout lc, in a, callee.a, inout path);
+    let index = find(in lc, root);
+    if index != NONE64 {
+        check_argument_path(inout lc, index, in path, source, exclusive);
+        add_loan(inout lc, index, in path, exclusive, LoanKind::ElementMatch);
+        lc.exclusive_match = lc.exclusive_match || exclusive;
+    }
+}
+
+fn check_match_read(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], e: Ex) {
+    if index == NONE64 || lc.fault.code != LinearCode::None {
+        return;
+    }
+    let mut hits = ChunkSeq::with_capacity[bool](lc.loans.len());
+    for i in 0..lc.loans.len() {
+        let mut conflict = false;
+        if let Some(loan) = lc.loans.try_get(i) {
+            let overlaps = loan.binding == index && loan_paths_overlap(in lc, loan, in path);
+            conflict = match_read_conflict(in lc.loans, overlaps, index, i);
+        }
+        hits.push(conflict);
+    }
+    let hit = first_conflict(in lc.loans, in hits, 0);
+    if hit.is_some() {
+        let mut entry = binding(in lc, index);
+        entry.s0 = e.s0;
+        entry.s1 = e.s1;
+        report(inout lc, LinearCode::MatchLoan, entry);
+    }
+}
+
+// Visit index expressions as usual. Locating a base to project a
+// disjoint field is not a read of the containing record.
+fn walk_place_base(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    let previous = lc.locating_projection;
+    if lc.exclusive_match {
+        lc.locating_projection = id;
+    }
+    walk(inout c, inout lc, in a, id, false);
+    lc.locating_projection = previous;
 }
 
 fn check_scoped_loan_root(inout lc: Lc, root: u32, e: Ex) {
@@ -1168,7 +1508,7 @@ fn check_scoped_loan_place(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
         return;
     }
     let mut path = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in c.names, in a, id, inout path);
+    let root = argument_place(in c.names, inout lc, in a, id, inout path);
     check_scoped_path(inout lc, root, in path, a.ex(id));
 }
 
@@ -1181,8 +1521,8 @@ fn check_scoped_path(inout lc: Lc, root: u32, in path: ChunkSeq[LoanStep], e: Ex
         if let Option::Some(loan) = lc.loans.try_get(i) {
             if loan.kind != LoanKind::Argument
                 && loan.binding == index
-                && (loan.kind != LoanKind::SequenceIteration
-                    || loan_paths_overlap(in lc, loan, in path.as_slice()))
+                && (loan.kind == LoanKind::PushGenerator
+                    || loan_paths_overlap(in lc, loan, in path))
             {
                 let mut entry = binding(in lc, index);
                 entry.s0 = e.s0;
@@ -1217,7 +1557,7 @@ fn reserve_push_loans(in names: Names, inout lc: Lc, in a: Ast, block: Ex) {
     for i in 0..block.m {
         let site = a.x(add(block.x, i));
         let mut path = ChunkSeq::new[LoanStep]();
-        let root = argument_place(in names, in a, site, inout path);
+        let root = argument_place(in names, inout lc, in a, site, inout path);
         let index = find(in lc, root);
         if index == NONE64 {
             report_opaque_push_loan(inout lc, in a, block);
@@ -1239,12 +1579,29 @@ fn report_opaque_push_loan(inout lc: Lc, in a: Ast, block: Ex) {
     report(inout lc, LinearCode::OpaquePushGeneratorLoan, entry);
 }
 
-fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64, exclusive: bool) {
+// A read in a nested call may finish before an outer exclusive
+// reservation activates. The shared and exclusive arguments of this
+// same call stay live together, in either evaluation order.
+fn reserve_call_loan(
+    inout lc: Lc,
+    first: u64,
+    index: u64,
+    in path: ChunkSeq[LoanStep],
+    expr: Ex,
+    exclusive: bool
+) {
+    if !exclusive {
+        check_argument_path_from(inout lc, first, index, in path, expr, false);
+    }
+    add_argument_loan(inout lc, index, in path, exclusive);
+}
+
+fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64, exclusive: bool, first: u64) {
     let mut path = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in names, in a, id, inout path);
+    let root = argument_place(in names, inout lc, in a, id, inout path);
     let index = find(in lc, root);
     if index != NONE64 {
-        add_argument_loan(inout lc, index, in path, exclusive);
+        reserve_call_loan(inout lc, first, index, in path, a.ex(id), exclusive);
     }
 }
 
@@ -1253,7 +1610,7 @@ fn is_scalar_argument(in c: Ctx, expr: Ex) -> bool {
     c.types.kind(ty) == TyKind::Named && c.world.k.is_scalar(c.types.name(ty))
 }
 
-fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
+fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, first: u64) {
     if lc.dead {
         return;
     }
@@ -1264,14 +1621,21 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
         return;
     }
     let mut prefix = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in c.names, in a, id, inout prefix);
+    let root = argument_place(in c.names, inout lc, in a, id, inout prefix);
     let index = find(in lc, root);
     if index == NONE64 {
         return;
     }
     if pm.proj_count == 0 {
         if pm.pass != TyPass::Sink {
-            add_argument_loan(inout lc, index, in prefix, pm.pass == TyPass::Inout);
+            reserve_call_loan(
+                inout lc,
+                first,
+                index,
+                in prefix,
+                a.ex(id),
+                pm.pass == TyPass::Inout
+            );
         }
         return;
     }
@@ -1281,20 +1645,22 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
         let suffix = a.path(a.proj(branch));
         let mut fields = copy_seq[LoanStep](in prefix);
         for j in 0..suffix.n {
-            fields.push(loan_field(a.psym(add(suffix.a, j))));
+            fields.push(loan_field(a.psym(add(suffix.a, j)), NONE64));
         }
         if pass == TyPass::Inout {
             check_argument_path(inout lc, index, in fields, a.ex(id), true);
+        } else if lc.exclusive_match {
+            check_match_read(inout lc, index, in fields, a.ex(id));
         }
         if pass != TyPass::Sink {
-            add_argument_loan(inout lc, index, in fields, pass == TyPass::Inout);
+            reserve_call_loan(inout lc, first, index, in fields, a.ex(id), pass == TyPass::Inout);
         }
     }
 }
 
 fn reserve_mutating_receiver(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex) {
     let mut path = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in c.names, in a, callee.a, inout path);
+    let root = argument_place(in c.names, inout lc, in a, callee.a, inout path);
     let index = find(in lc, root);
     if index == NONE64 {
         return;
@@ -1304,7 +1670,7 @@ fn reserve_mutating_receiver(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, calle
         && (c.names.spells(name, in SET_OPERATION.as_bytes())
             || c.names.spells(name, in TRY_SET_OPERATION.as_bytes()))
     {
-        path.push(loan_index(in c.names, in a, a.ex(a.x(inc(call.b)))));
+        push_projection(inout path, loan_index(in c.names, inout lc, in a, a.x(inc(call.b))));
     }
     check_argument_path(inout lc, index, in path, a.ex(callee.a), true);
     add_argument_loan(inout lc, index, in path, true);
@@ -1565,6 +1931,25 @@ pub fn scope_declaration(in a: Ast, f: FnR) -> bool {
     true
 }
 
+// An unconditional final return has the same control flow as the tail
+// expression. Earlier returns and propagation still need a child frame.
+pub fn final_return(in a: Ast, block: Ex) -> u64 {
+    if block.kind != X_BLOCK {
+        return NONE64;
+    }
+    let mut tail = block.b;
+    if tail == NONE64 && block.n > 0 {
+        let last = add(block.a, (block.n -% 1) *% STATEMENT_WORDS);
+        if a.x(last) == 0 {
+            tail = a.x(add(last, PAIR_WORDS));
+        }
+    }
+    if tail != NONE64 && a.ex(tail).kind == X_RETURN && a.ex(tail).a != NONE64 {
+        return tail;
+    }
+    NONE64
+}
+
 pub fn scope_blocks(inout a: Ast, in c: Ctx) {
     let scope = c.names.lookup(in PULSE_SCOPE.as_bytes());
     let decl = a.fn_index(scope);
@@ -1591,12 +1976,14 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
             if literal.kind != X_CLOSURE || literal.n != 0 || literal.m != 0 {
                 break;
             }
-            let child = a.ex(literal.c);
+            let mut child = a.ex(literal.c);
+            let tail = final_return(in a, child);
             let mut local_control = false;
             for k in 0..a.exs.len() {
                 let access = a.ex(k);
                 if access.s0 >= child.s0
                     && access.s1 <= child.s1
+                    && k != tail
                     && (access.kind == X_RETURN || access.kind == X_TRY)
                 {
                     local_control = true;
@@ -1606,7 +1993,16 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
             if local_control {
                 break;
             }
-            blocks.push(literal.c);
+            if tail == NONE64 {
+                blocks.push(literal.c);
+            } else {
+                if child.b == NONE64 {
+                    child.n = child.n -% 1;
+                }
+                child.b = a.ex(tail).a;
+                blocks.push(a.exs.len());
+                a.exs.push(child);
+            }
         }
         if blocks.len() == PULSE_ARMS {
             e.kind = X_TUPLE;
@@ -1620,7 +2016,7 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
 
 // Resolve shadowing at the child that uses the bound. Do this only for
 // actual scoped interval loans, never by scanning all patterns on each if.
-fn child_cuts(in a: Ast, child: Ex, inout path: ChunkSeq[LoanStep]) {
+fn child_cuts(in lc: Lc, in a: Ast, child: Ex, inout path: ChunkSeq[LoanStep]) {
     for i in 0..path.len() {
         if let Option::Some(original) = path.try_get(i) {
             if original.kind != LoanStepKind::NamedInterval {
@@ -1632,10 +2028,12 @@ fn child_cuts(in a: Ast, child: Ex, inout path: ChunkSeq[LoanStep]) {
                 if p.kind != Pat::Bind || p.s0 < child.s0 || p.s1 > child.s1 {
                     continue;
                 }
-                if step.start_name == p.a {
+                if step.start_name < lc.env.len()
+                    && w(binding(in lc, step.start_name).name) == p.a
+                {
                     step.start_name = NONE64;
                 }
-                if step.end_name == p.a {
+                if step.end_name < lc.env.len() && w(binding(in lc, step.end_name).name) == p.a {
                     step.end_name = NONE64;
                 }
             }
@@ -1649,16 +2047,16 @@ fn child_cuts(in a: Ast, child: Ex, inout path: ChunkSeq[LoanStep]) {
 // argument loan calculus, including its interval and index proofs.
 const SLICE_LENGTH: Str = "len";
 
-fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
     // The first result remains live until the second child completes.
     // The generic helper alone cannot establish this conditional
     // obligation. Check the concrete first result and second body.
-    let first = a.ex(a.x(e.a));
+    let first = a.ex(left);
     let ty = c.world.expr_type(first.s0, first.s1);
     if ty != NONE32
         && mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
     {
-        let second = a.x(inc(e.a));
+        let second = right;
         let mut checked = ChunkSeq::new[u32]();
         if !resumptive_expression(inout c, in a, second, inout checked, 0, NONE32, NONE32, NONE32) {
             report_stream_control(inout lc, LinearCode::ScopeAbort, a.ex(second));
@@ -1668,7 +2066,7 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     let loan_mark = lc.loans.len();
     let step_mark = lc.loan_steps.len();
     for arm in 0..PULSE_ARMS {
-        let child = a.ex(a.x(add(e.a, arm)));
+        let child = if arm == 0 { a.ex(left) } else { a.ex(right) };
         let mut bases = ChunkSeq::new[u64]();
         let mut changed = ChunkSeq::new[u64]();
         let mut places = ChunkSeq::new[u64]();
@@ -1746,7 +2144,7 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
                 continue;
             }
             let mut path = ChunkSeq::new[LoanStep]();
-            let root = argument_place(in c.names, in a, id, inout path);
+            let root = argument_place(in c.names, inout lc, in a, id, inout path);
             for method in methods {
                 if id == method && !path.is_empty() {
                     path.truncate(path.len() -% 1);
@@ -1764,7 +2162,7 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
                     break;
                 }
             }
-            child_cuts(in a, child, inout path);
+            child_cuts(in lc, in a, child, inout path);
             if arm == 0 {
                 add_argument_loan(inout lc, index, in path, write);
             } else {
@@ -1777,6 +2175,10 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
 }
 
 fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
+    walk_flow(inout c, inout lc, in a, id, moving, false);
+}
+
+fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry: bool) {
     if id == NONE64 || lc.dead {
         return;
     }
@@ -1822,6 +2224,15 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     {
         report_stream_abort(inout lc, e);
     }
+    if lc.exclusive_match
+        && id != lc.locating_projection
+        && (k == X_NAME || k == X_FIELD || k == X_INDEX)
+    {
+        let mut path = ChunkSeq::new[LoanStep]();
+        let root = argument_place(in c.names, inout lc, in a, id, inout path);
+        let index = find(in lc, root);
+        check_match_read(inout lc, index, in path, e);
+    }
     if moving && (k == X_NAME || k == X_FIELD || k == X_INDEX) {
         guard_access(in c, inout lc, in a, id, false);
         if k == X_NAME {
@@ -1842,7 +2253,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         use_name(inout lc, n32(e.a), moving, e);
     } else if k == X_TUPLE {
         if e.b == SCOPED_PAIR {
-            scope_loans(inout c, inout lc, in a, e);
+            scope_loans(inout c, inout lc, in a, a.x(e.a), a.x(inc(e.a)));
         }
         for i in 0..e.n {
             walk(inout c, inout lc, in a, a.x(add(e.a, i)), true);
@@ -1852,13 +2263,17 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             walk(inout c, inout lc, in a, a.x(add(e.b, inc(i *% PAIR_WORDS))), true);
         }
     } else if k == X_FIELD {
-        walk(inout c, inout lc, in a, e.a, false);
         let ty = c.world.expr_type(e.s0, e.s1);
         let root = place_root(in a, id);
+        let take = moving && is_linear(in c, in lc, ty);
+        if root != NONE32 && walk_record_field(inout c, inout lc, in a, id, root, take) {
+            return;
+        }
+        walk_place_base(inout c, inout lc, in a, e.a);
         if moving
             && root != NONE32
             && (strict_linear_resource(in c, in lc, ty)
-                || is_linear(in c, in lc, ty)
+                || take
                 || moves_affine_spill_field(in c, in lc, root, ty))
         {
             // A move out of a field: not followed.
@@ -1871,7 +2286,11 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
         }
-        walk(inout c, inout lc, in a, e.a, false);
+        if k == X_INDEX {
+            walk_place_base(inout c, inout lc, in a, e.a);
+        } else {
+            walk(inout c, inout lc, in a, e.a, false);
+        }
         walk(inout c, inout lc, in a, e.b, false);
     } else if k == X_UNARY {
         let generator_move = lc.sequence_probe
@@ -1881,11 +2300,11 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         check_operator_resume_abort(in c, inout lc, e);
     } else if k == X_BINARY {
         walk(inout c, inout lc, in a, e.b, false);
-        if lc.resume != NONE64
-            && !lc.dead
+        if !lc.dead
             && (c.names.spells(n32(e.a), in SHORT_AND.as_bytes())
                 || c.names.spells(n32(e.a), in SHORT_OR.as_bytes())
                 || c.names.spells(n32(e.a), in SHORT_DEFAULT.as_bytes()))
+            && (lc.resume != NONE64 || has_obligation(in lc))
         {
             let mut skipped = snapshot(in lc, lc.env.len());
             walk(inout c, inout lc, in a, e.c, false);
@@ -1912,14 +2331,19 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
-                if old.strict_linear && (!old.owned || old.state == Own::Live) {
+                if (!old.owned && (old.strict_linear || is_linear(in c, in lc, old.ty)))
+                    || (old.required && owed(in lc, old.state))
+                {
                     report(inout lc, LinearCode::Leaked, old);
                 }
                 set_state(inout lc, i, Own::Live);
             }
         } else {
-            if strict_linear_item(in c, in lc, c.world.expr_type(target.s0, target.s1)) {
+            let ty = c.world.expr_type(target.s0, target.s1);
+            if strict_linear_item(in c, in lc, ty) {
                 report_stream_control(inout lc, LinearCode::StreamExit, target);
+            } else if ty != lc.never_ty && is_linear(in c, in lc, ty) {
+                report_stream_control(inout lc, LinearCode::Discarded, target);
             }
             walk(inout c, inout lc, in a, e.b, false);
         }
@@ -1927,6 +2351,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let mark = lc.env.len();
         let loan_mark = lc.loans.len();
         let loan_steps = lc.loan_steps.len();
+        let cut_mark = lc.cut_order.len();
         reserve_push_loans(in c.names, inout lc, in a, e);
         for i in 0..e.n {
             let at = add(e.a, i *% STATEMENT_WORDS);
@@ -1943,23 +2368,33 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 if (owned || generator_resource(in c, in lc, ty))
                     && !consumes_linear_item_pattern(inout c, in lc, in a, pat, ty)
                 {
-                    report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
+                    let code = if strict_linear_resource(in c, in lc, ty) {
+                        LinearCode::StreamExit
+                    } else {
+                        LinearCode::Discarded
+                    };
+                    report_stream_control(inout lc, code, value_expr);
                 }
                 walk(inout c, inout lc, in a, value, true);
                 bind_pattern(inout c, inout lc, in a, pat, owned);
             } else {
                 let value_expr = a.ex(value);
-                if strict_linear_resource(
-                    in c,
-                    in lc,
-                    c.world.expr_type(value_expr.s0, value_expr.s1)
-                ) {
+                let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
+                if strict_linear_resource(in c, in lc, ty) {
                     report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
+                } else if ty != lc.never_ty
+                    && owned_value(in lc, in a, value)
+                    && is_linear(in c, in lc, ty)
+                {
+                    report_stream_control(inout lc, LinearCode::Discarded, value_expr);
                 }
-                walk(inout c, inout lc, in a, value, false);
+                walk_flow(inout c, inout lc, in a, value, false, true);
             }
         }
-        walk(inout c, inout lc, in a, e.b, moving);
+        walk_flow(inout c, inout lc, in a, e.b, moving, carry);
+        if !carry {
+            lc.cut_order.truncate(cut_mark);
+        }
         lc.loans.truncate(loan_mark);
         lc.loan_steps.truncate(loan_steps);
         pop_to(inout lc, mark);
@@ -1979,6 +2414,8 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         walk(inout c, inout lc, in a, e.a, true);
         if e.b != 0 && !lc.dead {
             check_live(inout lc, 0);
+        } else if !lc.dead {
+            check_failure_exit(in c, inout lc, in a, a.ex(e.a));
         }
     } else if k == X_IF {
         walk(inout c, inout lc, in a, e.a, false);
@@ -1986,15 +2423,24 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let before = snapshot(in lc, n);
         let mark = lc.cut_order.len();
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), true);
-        walk(inout c, inout lc, in a, e.b, moving);
+        walk_flow(inout c, inout lc, in a, e.b, moving, carry);
+        let yes = if carry {
+            copy_seq(in lc.cut_order)
+        } else {
+            ChunkSeq::new[CutOrder]()
+        };
         lc.cut_order.truncate(mark);
         let then_dead = lc.dead;
         let mut joined = snapshot(in lc, n);
         restore(inout lc, in before.as_slice());
         lc.dead = false;
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), false);
-        walk(inout c, inout lc, in a, e.c, moving);
-        lc.cut_order.truncate(mark);
+        walk_flow(inout c, inout lc, in a, e.c, moving, carry);
+        if carry {
+            join_cuts(inout lc, mark, in yes, direct_return(in a, e.b), direct_return(in a, e.c));
+        } else {
+            lc.cut_order.truncate(mark);
+        }
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);
@@ -2002,6 +2448,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
         let consumes_item = owned && strict_linear_item(in c, in lc, value_ty);
+        let owned_linear = owned && is_linear(in c, in lc, value_ty);
         let mut binding_arms = false;
         for i in 0..e.n {
             if binds(in a, a.x(add(e.b, i *% PAIR_WORDS))) {
@@ -2010,13 +2457,18 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
         // A constructor producing an owned container has no binding to keep
         // it alive. Check even a nullary arm (e.g. taking an empty slot).
-        let temporary_cursor = linear && place_root(in a, e.a) == NONE32;
-        if (linear && binding_arms) || temporary_cursor || consumes_item {
+        let temporary_cursor = (linear || owned_linear) && place_root(in a, e.a) == NONE32;
+        if ((linear || owned_linear) && binding_arms) || temporary_cursor || consumes_item {
             for i in 0..e.n {
                 if a.first_match_row(e, i) {
                     let pat = a.match_pattern(e, i);
                     if !consumes_linear_item_pattern(inout c, in lc, in a, pat, value_ty) {
-                        report_stream_control(inout lc, LinearCode::StreamExit, value);
+                        let code = if linear || consumes_item {
+                            LinearCode::StreamExit
+                        } else {
+                            LinearCode::Discarded
+                        };
+                        report_stream_control(inout lc, code, value);
                     }
                 }
             }
@@ -2042,6 +2494,10 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let before = snapshot(in lc, n);
         let mut joined = snapshot(in lc, n);
         let mut all_dead = true;
+        let loan_mark = lc.loans.len();
+        let step_mark = lc.loan_steps.len();
+        let outer_match = lc.exclusive_match;
+        reserve_match_view(inout c, inout lc, in a, value);
         for i in 0..e.n {
             if !a.first_match_row(e, i) {
                 continue;
@@ -2078,6 +2534,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             }
         }
         restore(inout lc, in joined.as_slice());
+        lc.loans.truncate(loan_mark);
+        lc.loan_steps.truncate(step_mark);
+        lc.exclusive_match = outer_match;
         lc.dead = all_dead && e.n > 0;
     } else if k == X_LOOP {
         walk_loop(inout c, inout lc, in a, NONE64, e.a, false, false, false);
@@ -2129,7 +2588,8 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             && place_root(in a, e.b) != NONE32
             && (is_seq_type(in c, iter_ty) || c.types.kind(iter_ty) == TyKind::Tuple)
         {
-            find(in lc, argument_place(in c.names, in a, e.b, inout sequence_path))
+            let root = argument_place(in c.names, inout lc, in a, e.b, inout sequence_path);
+            find(in lc, root)
         } else {
             NONE64
         };
@@ -2157,6 +2617,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
         lc.dead = true;
     } else if k == X_CLOSURE {
+        if walk_owned_closure(inout c, inout lc, in a, e) {
+            return;
+        }
         // Captured moves leave the bindings; the body is a function of its
         // own.
         for i in 0..e.m {
@@ -2184,7 +2647,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             walk(inout c, inout lc, in a, handler.body, true);
             let _ = lc.region_labels.pop();
         } else if !lc.catches.is_empty()
-            || (lc.track_option_exits && has_option_exit(in a, in c, handler.body))
+            || (!lc.handles.is_empty()
+                && handler.eff_name == c.names.lookup(in FAIL_NAME.as_bytes()))
+            || (lc.track_propagation_exits && has_propagation_exit(in a, handler.body))
         {
             // A propagation exit in the handled body returns to the same
             // lexical function or closure and can leave owned places live.
@@ -2657,10 +3122,33 @@ fn observe_clause(inout c: Ctx, inout lc: Lc, in a: Ast, clause: Cl) -> bool {
 
 fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex) {
     let first = lc.reached_clauses.len();
+    let start = lc.failure_states.len();
+    let outer = lc.env.len();
+    lc.failure_states.resize(add(start, outer), Own::Unknown);
     lc.reached_clauses.resize(add(first, handler.op_count), false);
-    lc.catches.push(CatchFrame { handler, first_clause: first, floor: lc.env.len() });
+    lc.catches.push(CatchFrame {
+        handler,
+        first_clause: first,
+        first_local: outer,
+        exit_start: start,
+        floor: lc.env.len()
+    });
     walk(inout c, inout lc, in a, handler.body, true);
     let _ = lc.catches.pop();
+    // A catch can skip the tail of the body. A move only in that tail
+    // cannot discharge an obligation on the failure branch.
+    for i in 0..outer {
+        let saved = lc.failure_states.try_get(add(start, i)).unwrap_or(Own::Unknown);
+        if saved != Own::Unknown {
+            let b = binding(in lc, i);
+            if lc.dead {
+                set_state(inout lc, i, saved);
+            } else if b.required && incompatible_exit(saved, b.state) {
+                report(inout lc, LinearCode::Merged, b);
+            }
+        }
+    }
+    lc.failure_states.truncate(start);
     if !lc.dead && !lc.catches.is_empty() {
         let _ = observe_clause(inout c, inout lc, in a, a.clause(handler.return_clause));
     }
@@ -2785,8 +3273,9 @@ fn record_caught_operation(
     }
 }
 
-fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32) {
-    if lc.dead || lc.catches.is_empty() {
+fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex, name: u32) {
+    let observe = !lc.catches.is_empty() || has_obligation(in lc);
+    if lc.dead || !observe {
         return;
     }
     let function = if name == NONE32 {
@@ -2799,6 +3288,14 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
     } else {
         if name != NONE32 {
             let (effect, op) = split_path(in c.names, name);
+            if call.n == 1
+                && c.names.spells(effect, in FAIL_NAME.as_bytes())
+                && c.names.spells(op, in POLL_FAILURE_OPERATION.as_bytes())
+            {
+                let value = a.ex(a.x(inc(call.b)));
+                check_failure_edge(in c, inout lc, in a, c.world.expr_type(value.s0, value.s1));
+                return;
+            }
             if effect != NONE32 && a.effect_index(effect) != NONE64 {
                 record_caught_operation(inout lc, in a, effect, 0, op);
             }
@@ -2818,7 +3315,14 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
     let row = c.types.row(row);
     for i in 0..w(row.n) {
         let effect = c.types.effect_at(add(w(row.a), i));
-        record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
+        if effect.label == 0
+            && effect.n == 1
+            && c.names.spells(effect.name, in FAIL_NAME.as_bytes())
+        {
+            check_failure_edge(in c, inout lc, in a, u32_at(in c.types.items, w(effect.a)));
+        } else {
+            record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
+        }
     }
 }
 
@@ -3067,8 +3571,70 @@ fn track_capture(in c.{types, names, world}: Ctx, inout lc: Lc, source: Ex, ty: 
     }
 }
 
+// Check the implicit element views around a call separately from
+// ordinary argument loans. Two field paths through one sequence require
+// nested views even when their final fields or literal indices differ.
+fn reserve_element_path(in names: Names, inout lc: Lc, in a: Ast, id: u64, first: u64) {
+    let expr = a.ex(id);
+    if expr.kind != X_FIELD || place_root(in a, id) != NONE32 {
+        return;
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in names, inout lc, in a, id, inout path);
+    let index = find(in lc, root);
+    if index == NONE64 {
+        return;
+    }
+    let mut indexed = ChunkSeq::with_capacity[bool](path.len());
+    for i in 0..path.len() {
+        indexed.push(indexed_step(in path, i));
+    }
+    let prefix = sequence_prefix(in path, in indexed);
+    if prefix < path.len() {
+        path.truncate(prefix);
+        check_argument_path_from(inout lc, first, index, in path, expr, true);
+        add_argument_loan(inout lc, index, in path, true);
+    }
+}
+
+fn check_element_paths(in names: Names, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) {
+    if lc.sequence_probe || e.n == 0 || (e.n == 1 && callee.kind != X_FIELD) {
+        return;
+    }
+    let first = lc.loans.len();
+    let steps = lc.loan_steps.len();
+    if callee.kind == X_FIELD {
+        reserve_element_path(in names, inout lc, in a, callee.a, first);
+    }
+    for j in 0..e.n {
+        let value = a.x(inc(add(e.b, j *% PAIR_WORDS)));
+        reserve_element_path(in names, inout lc, in a, value, first);
+    }
+    lc.loans.truncate(first);
+    lc.loan_steps.truncate(steps);
+}
+
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
+    check_element_paths(in c.names, inout lc, in a, e, callee);
+    // A child with an early exit stays a closure. Its loans still span
+    // the other child even though scope_blocks could not inline it.
+    if e.n == PULSE_ARMS
+        && callee.kind == X_NAME
+        && c.names.has_prefix(n32(callee.a), in PULSE_SCOPE.as_bytes())
+        && c.names.lookup(in PULSE_SCOPE.as_bytes()) == n32(callee.a)
+    {
+        let decl = a.fn_index(n32(callee.a));
+        let left = a.ex(a.x(inc(e.b)));
+        let right = a.ex(a.x(inc(add(e.b, PAIR_WORDS))));
+        if decl != NONE64
+            && scope_declaration(in a, a.function(decl))
+            && left.kind == X_CLOSURE
+            && right.kind == X_CLOSURE
+        {
+            scope_loans(inout c, inout lc, in a, left.c, right.c);
+        }
+    }
     if lc.resume != NONE64 && callee.kind == X_NAME {
         let i = find(in lc, n32(callee.a));
         if i != NONE64 && binding(in lc, i).continuation {
@@ -3112,7 +3678,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
     let mut i: u64 = 0;
     if receiver != NONE64 {
         if param_count > 0 {
-            walk_parameter(inout c, inout lc, in a, receiver, param_start);
+            walk_parameter(inout c, inout lc, in a, receiver, param_start, loan_mark);
         } else {
             walk_arg(inout c, inout lc, in a, receiver, TyPass::In);
         }
@@ -3128,12 +3694,27 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
                 check_scoped_loan_place(in c, inout lc, in a, callee.a);
             }
         }
+        // A checked write evaluates its value under the element loan, but a
+        // sequence's length lives in its descriptor, not in the element
+        // (`words[? i] = words.len()`). A written-out match keeps the read.
+        let previous = lc.locating_projection;
+        if !writes
+            && e.n == 0
+            && in_checked_write(in c, in lc)
+            && descriptor_read(in c, in a, callee)
+        {
+            lc.locating_projection = callee.a;
+        }
         walk(inout c, inout lc, in a, callee.a, false);
+        lc.locating_projection = previous;
         if writes && !lc.dead {
             reserve_mutating_receiver(in c, inout lc, in a, e, callee);
         }
     } else if name == NONE32 {
-        walk(inout c, inout lc, in a, e.a, false);
+        let take = value_call
+            && c.types.node(value_type).mode == TyMode::Linear
+            && owned_value(in lc, in a, e.a);
+        walk(inout c, inout lc, in a, e.a, take);
     }
     for j in 0..e.n {
         let at = add(e.b, j *% PAIR_WORDS);
@@ -3154,7 +3735,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
                 let param = a.param(add(param_start, i));
                 track_capture(in c, inout lc, a.ex(value), param.ty);
             }
-            walk_parameter(inout c, inout lc, in a, value, add(param_start, i));
+            walk_parameter(inout c, inout lc, in a, value, add(param_start, i), loan_mark);
         } else if !value_call
             || j >= c.types.arity(value_type)
             || !walk_lent_closure(inout c, inout lc, in a, value, pass, c.types.arg(value_type, j))
@@ -3164,7 +3745,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
                 && (pass == TyPass::Inout
                     || (pass == TyPass::In && !is_scalar_argument(in c, a.ex(value))))
             {
-                reserve_place(in c.names, inout lc, in a, value, pass == TyPass::Inout);
+                reserve_place(in c.names, inout lc, in a, value, pass == TyPass::Inout, loan_mark);
             }
         }
         i = inc(i);
@@ -3197,7 +3778,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         report_stream_abort(inout lc, e);
     }
     if !handled_generator_call {
-        record_call_effects(in c, inout lc, in a, callee, name);
+        record_call_effects(in c, inout lc, in a, e, callee, name);
         check_call_abort(in c, inout lc, in a, e, callee, name);
     }
 }
@@ -3427,6 +4008,37 @@ fn resumptive_function(
     )
 }
 
+// Native .vsys declarations are installed as linear, closed effects by
+// add_foreign_decls. The internal prefix cannot occur in source names.
+fn linear_import(in names: Names, decl: Ef) -> bool {
+    decl.linear && decl.generic_count == 0
+        && names.has_prefix(decl.name, in EFFECT_PREFIX.as_bytes())
+}
+
+// A helper may perform synchronous imports in its declared row. Resolve
+// the operation too, so that a user effect or an opaque call cannot get
+// this classification by sharing an operation name.
+fn resumptive_import(inout c: Ctx, in a: Ast, row: u32, name: u32, arity: u64) -> bool {
+    if row == NONE32 || row == c.types.empty_row {
+        return false;
+    }
+    let (decl, op) = match find_eop(in a, inout c.names, name) {
+        Option::Some(pair) => pair,
+        Option::None => return false,
+    };
+    if !linear_import(in c.names, decl) || op.param_count != arity {
+        return false;
+    }
+    let effects = c.types.row(row);
+    for i in 0..w(effects.n) {
+        let effect = c.types.effect_at(add(w(effects.a), i));
+        if effect.name == decl.name && effect.label == 0 && effect.n == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 // Marker capabilities constrain code generation and have no operations
 // to perform. The body and every named callee still need verification.
 fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
@@ -3460,13 +4072,10 @@ fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
         if decl != NONE64 {
             // An effect declared without operations is a marker: a call under it
             // performs nothing, so it cannot abandon a continuation.
-            let declared = a.effect_decl(decl);
             // Bridge creates a closed linear effect per imported library.
             // Its operations are checked individually in the body below.
-            if declared.op_count == 0
-                || (declared.linear && declared.generic_count == 0
-                    && effect.n == 0
-                    && c.names.has_prefix(effect.name, in EFFECT_PREFIX.as_bytes()))
+            if a.effect_decl(decl).op_count == 0
+                || (effect.n == 0 && linear_import(in c.names, a.effect_decl(decl)))
             {
                 continue;
             }
@@ -3617,6 +4226,7 @@ fn resumptive_expression(
                     return false;
                 }
             } else if !is_constructor(in c, name)
+                && !resumptive_import(inout c, in a, ambient_row, name, e.n)
                 && !direct_foreign_resumption(inout c, in a, name, e.n)
                 && !direct_generator_failure(in c, in a, e, name, caught_failure)
                 && !direct_generator_resumption(inout c, in a, name, handled_row)
@@ -3940,6 +4550,27 @@ fn total_stream_call(
     e.x != 0 || resolve_seq_call(inout c, in a, e, callee, false).matched
 }
 
+// Whether the innermost binding is a checked write's borrowed element.
+fn in_checked_write(in c: Ctx, in lc: Lc) -> bool {
+    match lc.env.try_get(lc.env.len() -% 1) {
+        Option::Some(b) => c.names.has_prefix(b.name, in CHECKED_WRITE_BINDER.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Whether `callee` reads only a sequence or slice descriptor: `len`, `is_empty`.
+fn descriptor_read(in c: Ctx, in a: Ast, callee: Ex) -> bool {
+    let operation = n32(callee.b);
+    if !c.names.spells(operation, in LEN_OPERATION.as_bytes())
+        && !c.names.spells(operation, in IS_EMPTY_OPERATION.as_bytes())
+    {
+        return false;
+    }
+    let source = a.ex(callee.a);
+    let ty = c.world.expr_type(source.s0, source.s1);
+    is_seq_type(in c, ty) || is_slice_type(in c, ty)
+}
+
 fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> bool {
     let name = n32(callee.b);
     let receiver = a.ex(callee.a);
@@ -3954,7 +4585,7 @@ fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> b
     seq.matched
         && seq.has_receiver
         && (seq.receiver_pass == TyPass::Inout
-            || c.names.spells(name, in "try_get_mut".as_bytes())
+            || c.names.spells(name, in TRY_GET_MUT_OPERATION.as_bytes())
             || c.names.spells(name, in "as_slice_mut".as_bytes()))
 }
 
@@ -3974,8 +4605,8 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
     if !known {
         return false;
     }
-    let root = ChunkSeq::new[LoanStep]();
     let written = lent_written_names(inout c, in lc, in a, closure);
+    let places = lent_places(in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
         let index = find(in lc, name);
@@ -3984,11 +4615,105 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
             let exclusive = name_in(in written, name);
             check_scoped_loan_root(inout lc, name, closure);
             use_name(inout lc, name, false, closure);
-            check_argument_path(inout lc, index, in root, closure, exclusive);
-            add_argument_loan(inout lc, index, in root, exclusive);
+            // Lend the places the body uses (`p.a`, not all of `p`), so
+            // closures over disjoint fields can run side by side. Check
+            // them all before adding any: they never conflict with each
+            // other.
+            let mut used = ChunkSeq::new[u64]();
+            if !rebinds(in a, closure, name) {
+                for k in 0..places.len() {
+                    let id = places.try_get(k).unwrap_or(NONE64);
+                    if lent_written_root(in a, id) == name {
+                        used.push(id);
+                    }
+                }
+            }
+            if used.is_empty() {
+                let root = ChunkSeq::new[LoanStep]();
+                check_argument_path(inout lc, index, in root, closure, exclusive);
+                add_argument_loan(inout lc, index, in root, exclusive);
+                continue;
+            }
+            for k in 0..used.len() {
+                let id = used.try_get(k).unwrap_or(NONE64);
+                let mut path = ChunkSeq::new[LoanStep]();
+                let _ = argument_place(in c.names, inout lc, in a, id, inout path);
+                check_argument_path(inout lc, index, in path, closure, exclusive);
+            }
+            for k in 0..used.len() {
+                let id = used.try_get(k).unwrap_or(NONE64);
+                let mut path = ChunkSeq::new[LoanStep]();
+                let _ = argument_place(in c.names, inout lc, in a, id, inout path);
+                add_argument_loan(inout lc, index, in path, exclusive);
+            }
         }
     }
     true
+}
+
+// The maximal places a closure body spells: names and field or index
+// projections that are not the base of a longer one. A method's receiver
+// is the place, not the method selector.
+fn lent_places(in a: Ast, closure: Ex) -> ChunkSeq[u64] {
+    let mut bases = ChunkSeq::new[u64]();
+    let mut selectors = ChunkSeq::new[u64]();
+    let mut candidates = ChunkSeq::new[u64]();
+    for k in 0..a.exs.len() {
+        let e = a.ex(k);
+        if e.s0 < closure.s0 || e.s1 > closure.s1 {
+            continue;
+        }
+        if e.kind == X_FIELD || e.kind == X_INDEX {
+            bases.push(e.a);
+            candidates.push(k);
+        } else if e.kind == X_NAME {
+            candidates.push(k);
+        } else if e.kind == X_CALL && a.ex(e.a).kind == X_FIELD {
+            selectors.push(e.a);
+            bases.push(a.ex(e.a).a);
+            candidates.push(a.ex(e.a).a);
+        }
+    }
+    let mut places = ChunkSeq::new[u64]();
+    for k in 0..candidates.len() {
+        let id = candidates.try_get(k).unwrap_or(NONE64);
+        let is_receiver = a.ex(id).kind != X_FIELD || !id_in(in selectors, id);
+        let maximal = !id_in(in bases, id) || is_method_receiver(in a, in selectors, id);
+        if is_receiver && maximal && !id_in(in places, id) {
+            places.push(id);
+        }
+    }
+    places
+}
+
+// Whether `id` is the receiver of a method call in `selectors`.
+fn is_method_receiver(in a: Ast, in selectors: ChunkSeq[u64], id: u64) -> bool {
+    for k in 0..selectors.len() {
+        if a.ex(selectors.try_get(k).unwrap_or(NONE64)).a == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn id_in(in ids: ChunkSeq[u64], id: u64) -> bool {
+    for k in 0..ids.len() {
+        if ids.try_get(k) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the closure body binds `name` again, which hides the captured one.
+fn rebinds(in a: Ast, closure: Ex, name: u32) -> bool {
+    for j in 0..a.pts.len() {
+        let p = a.pt(j);
+        if p.kind == Pat::Bind && p.s0 >= closure.s0 && p.s1 <= closure.s1 && p.a == w(name) {
+            return true;
+        }
+    }
+    false
 }
 
 fn name_in(in names: ChunkSeq[u32], name: u32) -> bool {
@@ -4099,7 +4824,7 @@ fn lent_written_names(inout c: Ctx, in lc: Lc, in a: Ast, closure: Ex) -> ChunkS
     written
 }
 
-fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
+fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, first: u64) {
     if lc.dead {
         return;
     }
@@ -4120,7 +4845,7 @@ fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
         walk(inout c, inout lc, in a, id, pm.pass == TyPass::Sink);
         lc.locating_projection = previous;
     }
-    reserve_argument(in c, inout lc, in a, id, param);
+    reserve_argument(in c, inout lc, in a, id, param, first);
 }
 
 fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
@@ -4145,7 +4870,7 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
 
 // Joins the current states (after the second branch) with `joined` (after
 // the first, dead when `first_dead`) over env[..n].
-fn merge(inout lc: Lc, inout joined: ChunkSeq[u8], first_dead: bool, n: u64) {
+fn merge(inout lc: Lc, inout joined: ChunkSeq[u64], first_dead: bool, n: u64) {
     let second_dead = lc.dead;
     if second_dead && first_dead {
         return;
@@ -4238,9 +4963,12 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
             } else {
                 for i in 0..frame.outer {
                     let b = binding(in lc, i);
+                    let entry = frame.head.try_get(i).unwrap_or(Own::Unknown);
+                    let exit = now.try_get(i).unwrap_or(Own::Unknown);
                     if b.tracked
-                        && frame.head.try_get(i).unwrap_or(Own::Unknown) == Own::Live
-                        && now.try_get(i).unwrap_or(Own::Unknown) == Own::Moved
+                        && entry != exit
+                        && entry != Own::Unknown
+                        && (exit == Own::Moved || exit >= Own::FirstSplit)
                     {
                         report(
                             inout lc,
@@ -4261,17 +4989,62 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
     lc.dead = true;
 }
 
-fn option_exit(in c: Ctx, expr: Ex) -> bool {
-    if expr.kind != X_TRY || expr.b == 0 {
-        return false;
-    }
-    let result = n32(expr.b -% 1);
-    c.names.spells(c.types.name(result), in OPTION.as_bytes())
+// An effectful Result ? abandons the continuation up to the matching
+// Fail handler. The operand has already moved any arguments it consumes.
+fn check_failure_exit(in c: Ctx, inout lc: Lc, in a: Ast, operand: Ex) {
+    let ty = c.world.expr_type(operand.s0, operand.s1);
+    let error = if ty != NONE32 && c.types.arity(ty) == RESULT_ARITY {
+        c.types.arg(ty, RESULT_ERROR_ARG)
+    } else {
+        NONE32
+    };
+    check_failure_edge(in c, inout lc, in a, error);
 }
 
-fn has_option_exit(in a: Ast, in c: Ctx, id: u64) -> bool {
+// Record the post-argument state. The catcher can bypass subsequent
+// moves in the body and any owned locals below it must already be gone.
+fn check_failure_edge(in c: Ctx, inout lc: Lc, in a: Ast, error: u32) {
+    let mut first: u64 = 0;
+    if error != NONE32 {
+        let mut i = lc.catches.len();
+        while i > 0 {
+            i = i -% 1;
+            if let Option::Some(frame) = lc.catches.try_get(i) {
+                let h = frame.handler;
+                if h.label == 0
+                    && h.eff_name == c.names.lookup(in FAIL_NAME.as_bytes())
+                    && h.arg_ty_count == 1
+                    && n32(a.x(h.arg_ty_start)) == error
+                {
+                    first = frame.first_local;
+                    for j in 0..first {
+                        let b = binding(in lc, j);
+                        if b.required {
+                            let at = add(frame.exit_start, j);
+                            let old = lc.failure_states.try_get(at).unwrap_or(Own::Unknown);
+                            if incompatible_exit(old, b.state) {
+                                report(inout lc, LinearCode::Merged, b);
+                            }
+                            let _ = lc.failure_states.try_set(at, b.state);
+                        }
+                    }
+                    let _ = lc.reached_clauses.try_set(frame.first_clause, true);
+                    break;
+                }
+            }
+        }
+    }
+    for i in first..lc.env.len() {
+        let b = binding(in lc, i);
+        if b.required && owed(in lc, b.state) {
+            report(inout lc, LinearCode::PropagationAbort, b);
+        }
+    }
+}
+
+fn has_propagation_exit(in a: Ast, id: u64) -> bool {
     let expr = a.ex(id);
-    if option_exit(in c, expr) {
+    if expr.kind == X_TRY {
         return true;
     }
     if expr.kind == X_CLOSURE {
@@ -4281,7 +5054,7 @@ fn has_option_exit(in a: Ast, in c: Ctx, id: u64) -> bool {
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
-            if has_option_exit(in a, in c, child) {
+            if has_propagation_exit(in a, child) {
                 return true;
             }
         }
@@ -4323,7 +5096,7 @@ fn ownership_context(
     func: FnR,
     in handles: ChunkSeq[u32],
     region_active: bool,
-    track_option_exits: bool,
+    track_propagation_exits: bool,
     in moves: StreamMoves
 ) -> Lc {
     let mut bounds = bounds_new();
@@ -4357,15 +5130,20 @@ fn ownership_context(
         pure: func.effects == c.types.empty_row,
         region_labels: ChunkSeq::new[u32](),
         region_active,
-        track_option_exits,
+        track_propagation_exits,
         guard_limit: NONE64,
         loans: ChunkSeq::new[ArgumentLoan](),
         loan_steps: ChunkSeq::new[LoanStep](),
         cut_order: ChunkSeq::new[CutOrder](),
+        cut_writes: ChunkSeq::new[u32](),
+        cuts_scanned: false,
         free_names: free_names_new(),
         locating_projection: NONE64,
+        exclusive_match: false,
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
+        failure_states: ChunkSeq::new[u64](),
+        parts: ChunkSeq::new[Part](),
         sequence_probe: false,
         sequence_loops: ChunkSeq::new[SequenceLoop](),
     };
@@ -4395,7 +5173,7 @@ fn check_fn(
     func: FnR,
     in handles: ChunkSeq[u32],
     region_active: bool,
-    track_option_exits: bool,
+    track_propagation_exits: bool,
     in moves: StreamMoves
 ) -> LinearFault {
     let mut lc = ownership_context(
@@ -4404,7 +5182,7 @@ fn check_fn(
         func,
         in handles,
         region_active,
-        track_option_exits,
+        track_propagation_exits,
         in moves
     );
     for i in 0..func.param_count {
@@ -4414,7 +5192,77 @@ fn check_fn(
     finish_body(inout c, inout lc, in a, func.body)
 }
 
-fn check_option_closures(
+// Use the same free-name computation as prepare_closure in PlaceIR. The
+// lifted body has its own return, loop and failure targets. It must not
+// discharge unrelated bindings in the creator, even under shadowing.
+fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
+    let ty = c.world.expr_type(expr.s0, expr.s1);
+    let linear = c.types.kind(ty) == TyKind::Fn && c.types.node(ty).mode == TyMode::Linear;
+    if !linear && !has_obligation(in lc) {
+        return false;
+    }
+    let (names, known) = closure_free_names(in a, in c.names, inout lc.free_names, expr);
+    if !known {
+        report_stream_control(inout lc, LinearCode::CaptureMode, expr);
+        return true;
+    }
+    let mut captured = ChunkSeq::new[Lb]();
+    for i in 0..names.len() {
+        let name = u32_at(in names, i);
+        let index = find(in lc, name);
+        if index == NONE64 {
+            continue;
+        }
+        let b = binding(in lc, index);
+        check_scoped_loan_root(inout lc, name, expr);
+        if b.required {
+            if b.continuation || b.strict_linear {
+                forget_name(inout lc, name);
+                return true;
+            }
+            if !linear {
+                report(inout lc, LinearCode::CaptureMode, b);
+                return true;
+            }
+            use_name(inout lc, name, true, expr);
+            captured.push(b);
+        } else if is_linear(in c, in lc, b.ty) && !b.owned {
+            report(inout lc, LinearCode::CaptureMode, b);
+            return true;
+        } else if b.tracked {
+            forget_name(inout lc, name);
+        }
+    }
+    if !linear || lc.fault.code != LinearCode::None {
+        return true;
+    }
+    let moves = StreamMoves {
+        types: copy_u32s(in lc.stream_types),
+        linear_frames: copy_u32s(in lc.linear_frames),
+        linear_items: copy_u32s(in lc.linear_items),
+        sites: copy_seq(in lc.stream_sites)
+    };
+    let mut child = ownership_context(
+        inout c,
+        in a,
+        a.function(a.fn_index(lc.func)),
+        in lc.handles,
+        lc.region_active,
+        has_propagation_exit(in a, expr.c),
+        in moves
+    );
+    child.env = captured;
+    for i in 0..expr.n {
+        let pm = a.param(add(expr.b, i));
+        let param_ty = c.types.arg(ty, i);
+        let owned = c.types.param_pass(ty, i) == TyPass::Sink;
+        bind(in c, inout child, pm.name, param_ty, owned, pm.s0, pm.s1);
+    }
+    lc.fault = finish_body(inout c, inout child, in a, expr.c);
+    true
+}
+
+fn check_propagating_closures(
     in a: Ast,
     inout c: Ctx,
     owner: FnR,
@@ -4422,7 +5270,7 @@ fn check_option_closures(
     in moves: StreamMoves
 ) -> LinearFault {
     let expr = a.ex(id);
-    if expr.kind == X_CLOSURE && has_option_exit(in a, in c, expr.c) {
+    if expr.kind == X_CLOSURE && has_propagation_exit(in a, expr.c) {
         let empty = ChunkSeq::new[u32]();
         let mut lc = ownership_context(inout c, in a, owner, in empty, false, true, in moves);
         let ty = c.world.expr_type(expr.s0, expr.s1);
@@ -4444,7 +5292,7 @@ fn check_option_closures(
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
-            let fault = check_option_closures(in a, inout c, owner, child, in moves);
+            let fault = check_propagating_closures(in a, inout c, owner, child, in moves);
             if fault.code != LinearCode::None {
                 return fault;
             }
@@ -4566,6 +5414,45 @@ fn check_linear_handlers(
     no_fault()
 }
 
+// The cheap name filter must include wrappers, even when a field's type
+// is absent from the wrapper's generic arguments. Revisit earlier entries
+// after a discovery. Each successful pass adds a distinct declared name.
+// mode_of still decides the actual usage for each instantiated binding.
+fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
+    // An explicit field floor can be the program's only source of
+    // linearity.
+    loop {
+        let previous = handles.len();
+        for i in 0..c.world.adts.len() {
+            let adt = c.world.adt(n32(i));
+            if has_name(in handles, adt.name) {
+                continue;
+            }
+            let mut found = false;
+            for vi in 0..w(adt.vn) {
+                let variant = c.world.variant(add(w(adt.va), vi));
+                for fi in 0..w(variant.fc) {
+                    let field = c.world.field(add(w(variant.fa), fi));
+                    if field.modality == FIELD_MODALITY_LINEAR
+                        || (field.ty != NONE32
+                            && mentions_handle(in c.types, in handles, field.ty, 0))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    handles.push(adt.name);
+                    break;
+                }
+            }
+        }
+        if handles.len() == previous {
+            break;
+        }
+    }
+}
+
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     let mut handles = ChunkSeq::new[u32]();
@@ -4578,6 +5465,7 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
             handles.push(adt.name);
         }
     }
+    include_linear_containers(in c, inout handles);
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
     check_functions(in a, inout c, in handles, region_active)
 }
@@ -4792,11 +5680,11 @@ fn check_functions(
             }
         }
     }
-    let mut option_exits = false;
+    let mut propagation_exits = false;
     let mut argument_loans = false;
     for i in 0..a.exs.len() {
         let expr = a.ex(i);
-        option_exits = option_exits || option_exit(in c, expr);
+        propagation_exits = propagation_exits || expr.kind == X_TRY;
         argument_loans = argument_loans
             || has_push_loans(expr)
             || (expr.kind == X_TUPLE && expr.b == SCOPED_PAIR)
@@ -4805,7 +5693,7 @@ fn check_functions(
                     || (expr.n == 1
                         && (a.ex(expr.a).kind == X_FIELD
                             || inline_constructor(in c, a.ex(expr.a))))));
-        if option_exits && argument_loans {
+        if propagation_exits && argument_loans {
             break;
         }
     }
@@ -4822,7 +5710,7 @@ fn check_functions(
                 break;
             }
         }
-        if !guarded && !option_exits && !argument_loans {
+        if !guarded && !propagation_exits && !argument_loans {
             return no_fault();
         }
     }
@@ -4831,21 +5719,21 @@ fn check_functions(
         if func.body == NONE64 {
             continue;
         }
-        let track_option_exits = option_exits && has_option_exit(in a, in c, func.body);
+        let track_propagation_exits = propagation_exits && has_propagation_exit(in a, func.body);
         let fault = check_fn(
             inout c,
             in a,
             func,
             in handles,
             region_active,
-            track_option_exits,
+            track_propagation_exits,
             in moves
         );
         if fault.code != LinearCode::None {
             return fault;
         }
-        if option_exits {
-            let fault = check_option_closures(in a, inout c, func, func.body, in moves);
+        if propagation_exits {
+            let fault = check_propagating_closures(in a, inout c, func, func.body, in moves);
             if fault.code != LinearCode::None {
                 return fault;
             }
@@ -4856,7 +5744,17 @@ fn check_functions(
 
 // The fault as `E0302: ...` text.
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: ChunkSeq[u8]) {
-    if fault.code == LinearCode::BorrowedBox {
+    if fault.code == LinearCode::Discarded {
+        r#out.extend(
+            in "E0302: discarded linear value must be destructured or consumed".as_bytes()
+        );
+    } else if fault.code == LinearCode::CaptureMode {
+        r#out.extend(in "E0310: a linear capture requires an owned linear closure".as_bytes());
+    } else if fault.code == LinearCode::BorrowedField {
+        r#out.extend(in "E0305: cannot move a linear field out of borrowed binding '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::BorrowedBox {
         r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
@@ -4866,6 +5764,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::UnsafeStreamMove {
         r#out.extend(in "E0305: cannot move stream from an unverified owned binding '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::PropagationAbort {
+        r#out.extend(in "E0402: failure propagation would abandon linear binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::AbortLive {
@@ -4893,6 +5795,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::ArgumentLoan {
         r#out.extend(in "E0301 a write or move in an argument overlaps a loan of '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::MatchLoan {
+        r#out.extend(in "E0301 access overlaps the match loan of '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::IterationLoan {
@@ -5050,6 +5956,43 @@ test {
             && !callback_contract(true, false, false)
             && !callback_contract(false, true, false)
             && !callback_contract(false, false, true)
+    }
+
+    fn test_resumptive_import_requires_the_declared_linear_operation() -> bool {
+        let mut c = ctx_new();
+        let mut a = ast_empty();
+        let library = c.names.intern(in "Ffi$Image".as_bytes());
+        let foreign = c.names.intern(in "Ffi$Image::read".as_bytes());
+        let missing = c.names.intern(in "Ffi$Image::write".as_bytes());
+        let mut decl = a.effect_decl(NONE64);
+        decl.name = library;
+        decl.linear = true;
+        decl.op_count = 1;
+        let mut op = a.eop(NONE64);
+        op.name = c.names.intern(in "read".as_bytes());
+        op.param_count = 1;
+        a.eops.push(op);
+        a.effs.push(decl);
+        set_by_symbol(inout a.eff_by_name, library, 1);
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { label: 0, name: library, a: 0, n: 0 });
+        let row = c.types.mk_row(in effects, in ChunkSeq::new[u32](), 0);
+        let empty = c.types.empty_row;
+        if !resumptive_import(inout c, in a, row, foreign, 1)
+            || resumptive_import(inout c, in a, empty, foreign, 1)
+            || resumptive_import(inout c, in a, row, foreign, 0)
+            || resumptive_import(inout c, in a, row, missing, 1)
+        {
+            return false;
+        }
+        decl.linear = false;
+        a.effs.try_set(0, decl);
+        if resumptive_import(inout c, in a, row, foreign, 1) {
+            return false;
+        }
+        decl.linear = true;
+        decl.name = c.names.intern(in "Image".as_bytes());
+        !linear_import(in c.names, decl)
     }
 
     fn test_linear_region_needs_a_checked_operation() -> bool {

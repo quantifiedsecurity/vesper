@@ -2,7 +2,7 @@
 //! and the fresh import/resolve/authority gate run on every use of a raw
 //! execution, hit or miss.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -16,11 +16,11 @@ use vesper_loom_cas::{DerivationKey, Domain, ObjectId, blob_id};
 use vesper_loom_sandbox::Diagnostic;
 
 use crate::error::RunnerError;
-use crate::request::{MacroKind, MacroRequest};
+use crate::request::{InputSpec, MacroKind, MacroRequest, MountGrants};
 use crate::runner::{CacheStatus, ExecOptions, MacroRunner};
 
 /// Version of the canonical approval-context encoding.
-pub const APPROVAL_CONTEXT_SCHEMA_VERSION: u32 = 1;
+pub const APPROVAL_CONTEXT_SCHEMA_VERSION: u32 = 2;
 
 /// BLAKE3 derive-key context of an [`ApprovalContextId`].
 const APPROVAL_CONTEXT_ID_CONTEXT: &str = "vesper-forge-runner 2026-11 approval-context";
@@ -46,6 +46,8 @@ pub struct MacroBinding {
     pub component: String,
     pub kind: MacroKind,
     pub entry: String,
+    #[serde(default)]
+    inputs: MountGrants,
 }
 
 impl MacroBinding {
@@ -60,7 +62,16 @@ impl MacroBinding {
             component: blob_id(Domain::Artifact, component).to_string(),
             kind,
             entry: entry.into(),
+            inputs: MountGrants::default(),
         }
+    }
+
+    /// Grant the named host directories at these guest paths. Without this
+    /// call a component has no read-only input mounts. The host must supply
+    /// its trusted declarations here, independently of the call being checked.
+    pub fn with_inputs(mut self, inputs: &[InputSpec]) -> std::io::Result<Self> {
+        self.inputs = MountGrants::capture(inputs)?;
+        Ok(self)
     }
 }
 
@@ -226,6 +237,7 @@ impl ApprovalContext {
         }
         Ok(ForgeSession {
             host,
+            approved: BTreeSet::new(),
             graph: self.graph.clone(),
             policies,
             bindings: self
@@ -335,6 +347,9 @@ impl MacroOutcome {
 #[derive(Debug)]
 pub struct ForgeSession {
     host: HygieneHost,
+    // Finishing the flat import makes tokens resolvable. A macro may
+    // delegate only after both resolution and authority checking succeed.
+    approved: BTreeSet<ExpansionId>,
     graph: AuthorityGraph,
     policies: PolicySet,
     bindings: BTreeMap<DefId, MacroBinding>,
@@ -406,10 +421,17 @@ impl ForgeSession {
         options: ExecOptions,
     ) -> Result<MacroOutcome, RunnerError> {
         let req = call.request;
+        req.preflight(runner.caps())?;
         let expected =
             MacroBinding::for_component(call.macro_def, &req.component, req.kind, &req.entry);
-        match self.bindings.get(&call.macro_def) {
-            Some(b) if *b == expected => {}
+        let binding = match self.bindings.get(&call.macro_def) {
+            Some(b)
+                if b.component == expected.component
+                    && b.kind == expected.kind
+                    && b.entry == expected.entry =>
+            {
+                b
+            }
             found => {
                 let reason = match found {
                     None => "no component is bound to this macro".to_owned(),
@@ -432,8 +454,18 @@ impl ForgeSession {
                     }),
                 ));
             }
-        }
+        };
 
+        if let InvocationSite::Expansion(parent) = call.site
+            && !self.approved.contains(&parent)
+        {
+            let error = self
+                .host
+                .expansion(parent)
+                .err()
+                .unwrap_or(ForgeError::ExpansionNotFinished(parent));
+            return Ok(self.outcome(None, None, Verdict::Rejected(Rejection::Hygiene(error))));
+        }
         let expansion =
             match self
                 .host
@@ -445,11 +477,32 @@ impl ForgeSession {
                 }
             };
         let id = expansion.id;
+        // Walk only host-minted parent records. A narrower grant anywhere
+        // along the chain bounds every mount, even on a cache hit.
+        let mut grants = vec![&binding.inputs];
+        let mut site = call.site;
+        while let InvocationSite::Expansion(parent) = site {
+            let record = match self.host.expansion(parent) {
+                Ok(record) => record,
+                Err(error) => {
+                    let _ = self.host.abandon(id);
+                    return Ok(self.outcome(
+                        Some(id),
+                        None,
+                        Verdict::Rejected(Rejection::Hygiene(error)),
+                    ));
+                }
+            };
+            // All successful expansions on this private host passed the
+            // immutable binding check above.
+            grants.push(&self.bindings[&record.macro_def].inputs);
+            site = record.site;
+        }
         let invocation = self
             .host
             .invocation_for(req.kind.step(), &req.entry, &call.input);
         let raw = match runner
-            .prepare(req, invocation.tokens)
+            .prepare_with_grants(req, invocation.tokens, &grants)
             .and_then(|p| runner.execute(&p, options))
         {
             Ok(r) => r,
@@ -499,7 +552,10 @@ impl ForgeSession {
             }
         };
         let verdict = match check_authority(self.session(), fragment, &self.graph, &self.policies) {
-            Ok(accepted) => Verdict::Accepted(Box::new(FreshApproval { tokens, accepted })),
+            Ok(accepted) => {
+                self.approved.insert(id);
+                Verdict::Accepted(Box::new(FreshApproval { tokens, accepted }))
+            }
             Err(r) => Verdict::Rejected(Rejection::Authority(r)),
         };
         Ok(self.outcome(Some(id), Some(summary), verdict))

@@ -1,0 +1,550 @@
+use @vesper/place-ir::codes::{Lit};
+use @vesper/place-ir-lower::ast::{Ex, X_BINARY, X_FIELD, X_INDEX, X_LITERAL, X_NAME};
+
+// Extract these decisions with vesper emit --emit lean for
+// proofs/CutCorrespondence.lean.
+pub enum CutRelation: u8 {
+    Equal = 0,
+    Different = 1,
+    Less = 2,
+    AtMost = 3,
+    Greater = 4,
+    AtLeast = 5,
+    Other = 6,
+}
+
+// A true conjunction or false disjunction evaluates both operands
+// and proves the same truth value for each.
+pub fn both_tests(conjunction: bool, disjunction: bool, truth: bool) -> bool {
+    (conjunction && truth) || (disjunction && !truth)
+}
+
+// A direct return prevents that arm from reaching the next statement.
+// The second component is meaningful only when the first is true.
+pub fn remaining_arm(yes_returns: bool, no_returns: bool) -> (bool, bool) {
+    (yes_returns != no_returns, no_returns)
+}
+
+// Store non-strict order only. In particular, a false equality gives
+// no ordering, and the reverse of a strict comparison includes equality.
+pub fn cut_edges(relation: u8, truth: bool) -> (bool, bool) {
+    if relation == CutRelation::Equal {
+        (truth, truth)
+    } else if relation == CutRelation::Different {
+        (!truth, !truth)
+    } else if relation == CutRelation::Less || relation == CutRelation::AtMost {
+        (truth, !truth)
+    } else if relation == CutRelation::Greater || relation == CutRelation::AtLeast {
+        (!truth, truth)
+    } else {
+        (false, false)
+    }
+}
+
+pub enum CutStep: u8 {
+    Skip = 0,
+    Reach = 1,
+    Enqueue = 2,
+}
+
+pub fn follow_cut(current: u64, goal: u64, lower: u64, upper: u64, visited: bool) -> u8 {
+    if current != lower {
+        CutStep::Skip
+    } else if upper == goal {
+        CutStep::Reach
+    } else if !visited {
+        CutStep::Enqueue
+    } else {
+        CutStep::Skip
+    }
+}
+
+// Adding an edge can change the accumulated graph. Query that graph
+// before checking both predecessors, which stay fixed during the join.
+pub fn new_order(prior: bool, yes: bool, no: bool) -> bool {
+    !prior && yes && no
+}
+
+pub enum LoanStepKind: u8 {
+    Field = 0,
+    Interval = 1,
+    UnknownIndex = 2,
+    // A range whose bounds are not both literals; names shared between one
+    // range's end and another's start still prove the two disjoint (§13).
+    NamedInterval = 3,
+    Element = 4,
+}
+
+pub copy struct LoanStep {
+    kind: u8,
+    start: u64,
+    end: u64,
+    // A bound's binding index at loan creation, or a tagged constant symbol.
+    // Unstable or unresolved bounds are NONE64. Literal bounds use start/end.
+    start_name: u64,
+    end_name: u64,
+}
+
+pub enum Project: u8 {
+    Continue = 0,
+    Separate = 1,
+    Overlap = 2,
+}
+
+// Whether `first` ends where `second` starts or before: a shared bound name
+// (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
+fn named_ends_before(ordered: bool, first: LoanStep, second: LoanStep, absent: u64) -> bool {
+    if first.end != absent && second.start != absent {
+        return first.end <= second.start;
+    }
+    if first.end_name == absent || second.start_name == absent {
+        return false;
+    }
+    ordered
+}
+
+// The same range: each bound is known (a literal or a name) and equal.
+fn same_named_interval(left: LoanStep, right: LoanStep, absent: u64) -> bool {
+    let known = (left.start != absent || left.start_name != absent)
+        && (left.end != absent || left.end_name != absent);
+    known
+        && left.start == right.start
+        && left.end == right.end
+        && left.start_name == right.start_name
+        && left.end_name == right.end_name
+}
+
+// Whether `step` is a slice interval, literal or with a named bound.
+fn is_range_step(step: LoanStep) -> bool {
+    step.kind == LoanStepKind::Element
+        || step.kind == LoanStepKind::Interval
+        || step.kind == LoanStepKind::NamedInterval
+}
+
+// Compare deeper projections only when the enclosing views have the
+// same origin. Two overlapping views may index the same byte at
+// different relative offsets.
+pub copy struct LoanOrder {
+    forward: bool,
+    backward: bool
+}
+
+pub fn project(order: LoanOrder, left: LoanStep, right: LoanStep, absent: u64) -> u8 {
+    if left.kind == LoanStepKind::Field && right.kind == LoanStepKind::Field {
+        if left.start == right.start {
+            Project::Continue
+        } else {
+            Project::Separate
+        }
+    } else if !is_range_step(left) || !is_range_step(right) {
+        Project::Overlap
+    } else if named_ends_before(order.forward, left, right, absent)
+        || named_ends_before(order.backward, right, left, absent)
+    {
+        Project::Separate
+    } else if left.kind == right.kind && same_named_interval(left, right, absent) {
+        Project::Continue
+    } else {
+        Project::Overlap
+    }
+}
+
+// An element and a one-element slice cover the same bytes but have
+// different child coordinates. Compose a bounded literal subview or
+// element with its parent slice before comparing sibling projections.
+pub fn compose_projection(view: LoanStep, step: LoanStep) -> Option[LoanStep] {
+    if view.kind == LoanStepKind::Interval
+        && (step.kind == LoanStepKind::Element || step.kind == LoanStepKind::Interval)
+        && view.start < view.end
+        && step.start < step.end
+        && step.end <= view.end -% view.start
+    {
+        let mut joined = step;
+        joined.start = view.start +% step.start;
+        joined.end = view.start +% step.end;
+        Some(joined)
+    } else {
+        None
+    }
+}
+
+// The AST stores the base in a and the field symbol or index expression
+// in b. Only a name supplies a root binding. An unavailable or non-place
+// expression terminates the path with an absent root.
+pub copy struct PlaceLink {
+    parent: u64,
+    operand: u64,
+    root: u32,
+    field: bool
+}
+
+pub fn place_link(in rows: ChunkSeq[Ex], id: u64, absent: u64) -> PlaceLink {
+    if let Some(row) = rows.try_get(id) {
+        if row.kind == X_FIELD || row.kind == X_INDEX {
+            return PlaceLink {
+                parent: row.a,
+                operand: row.b,
+                root: wrapping_u32(absent),
+                field: row.kind == X_FIELD
+            };
+        }
+        if row.kind == X_NAME {
+            return PlaceLink {
+                parent: absent,
+                operand: absent,
+                root: wrapping_u32(row.a),
+                field: false
+            };
+        }
+    }
+    PlaceLink { parent: absent, operand: absent, root: wrapping_u32(absent), field: false }
+}
+
+pub fn loan_field(symbol: u32, absent: u64) -> LoanStep {
+    LoanStep {
+        kind: LoanStepKind::Field,
+        start: widen_u64(symbol),
+        end: 0,
+        start_name: absent,
+        end_name: absent
+    }
+}
+
+fn literal_index(in rows: ChunkSeq[Ex], id: u64, absent: u64) -> u64 {
+    match rows.try_get(id) {
+        Some(value) => if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 {
+            value.b
+        } else {
+            absent
+        },
+        None => absent,
+    }
+}
+
+pub fn loan_position(
+    in rows: ChunkSeq[Ex],
+    id: u64,
+    range: bool,
+    start_name: u64,
+    end_name: u64,
+    absent: u64
+) -> LoanStep {
+    if let Some(value) = rows.try_get(id) {
+        if value.kind == X_BINARY && range {
+            let start = literal_index(in rows, value.b, absent);
+            let end = literal_index(in rows, value.c, absent);
+            if start < end && end != absent {
+                return LoanStep {
+                    kind: LoanStepKind::Interval,
+                    start: start,
+                    end: end,
+                    start_name: absent,
+                    end_name: absent
+                };
+            }
+            if start_name != absent || end_name != absent {
+                return LoanStep {
+                    kind: LoanStepKind::NamedInterval,
+                    start: start,
+                    end: end,
+                    start_name: start_name,
+                    end_name: end_name
+                };
+            }
+        } else {
+            let index = literal_index(in rows, id, absent);
+            if index != absent {
+                return LoanStep {
+                    kind: LoanStepKind::Element,
+                    start: index,
+                    end: index +% 1,
+                    start_name: absent,
+                    end_name: absent
+                };
+            }
+        }
+    }
+    LoanStep {
+        kind: LoanStepKind::UnknownIndex,
+        start: 0,
+        end: 0,
+        start_name: absent,
+        end_name: absent
+    }
+}
+
+// Stop at the first decisive projection. A shorter equal path aliases
+// the longer one. A missing or wrapped row cannot justify separation.
+pub copy struct LoanCursor {
+    index: u64,
+    decision: u8
+}
+
+fn order_at(in orders: ChunkSeq[LoanOrder], i: u64) -> LoanOrder {
+    match orders.try_get(i) {
+        Some(order) => order,
+        None => LoanOrder { forward: false, backward: false },
+    }
+}
+
+pub fn loan_step(
+    in path: ChunkSeq[LoanStep],
+    in stored: ChunkSeq[LoanStep],
+    in orders: ChunkSeq[LoanOrder],
+    base: u64,
+    absent: u64,
+    cursor: LoanCursor
+) -> Option[LoanCursor] {
+    if cursor.decision != Project::Continue {
+        return None;
+    }
+    let slot = base +% cursor.index;
+    if slot < base {
+        return None;
+    }
+    match path.try_get(cursor.index) {
+        None => None,
+        Some(left) => match stored.try_get(slot) {
+            None => None,
+            Some(right) => Some(LoanCursor {
+                index: cursor.index +% 1,
+                decision: project(order_at(in orders, cursor.index), left, right, absent)
+            }),
+        },
+    }
+}
+
+fn loan_scan(
+    in path: ChunkSeq[LoanStep],
+    in stored: ChunkSeq[LoanStep],
+    in orders: ChunkSeq[LoanOrder],
+    base: u64,
+    absent: u64,
+    n: u64,
+    state: LoanCursor
+) -> LoanCursor {
+    if n == 0 {
+        state
+    } else {
+        match loan_step(in path, in stored, in orders, base, absent, state) {
+            Option::Some(updated) =>
+                loan_scan(in path, in stored, in orders, base, absent, n -% 1, updated),
+            Option::None => state,
+        }
+    }
+}
+
+pub fn loan_overlap(
+    in path: ChunkSeq[LoanStep],
+    in stored: ChunkSeq[LoanStep],
+    in orders: ChunkSeq[LoanOrder],
+    base: u64,
+    absent: u64,
+    depth: u64,
+    count: u64
+) -> bool {
+    let n = if depth < count { depth } else { count };
+    let init = LoanCursor { index: 0, decision: Project::Continue };
+    let result = loan_scan(in path, in stored, in orders, base, absent, n, init);
+    result.decision != Project::Separate
+}
+
+pub copy struct ArgumentLoan {
+    binding: u64,
+    start: u64,
+    count: u64,
+    exclusive: bool,
+    kind: u8,
+}
+
+pub fn push_projection(inout path: ChunkSeq[LoanStep], step: LoanStep) {
+    let replacement = match path.last() {
+        Some(parent) => compose_projection(parent, step),
+        None => None,
+    };
+    match replacement {
+        Some(joined) => {
+            let last = path.len() -% 1;
+            let _ = path.try_set(last, joined);
+        },
+        None => path.push(step),
+    }
+}
+
+pub fn store_loan(
+    inout stored: ChunkSeq[LoanStep],
+    inout loans: ChunkSeq[ArgumentLoan],
+    index: u64,
+    in path: ChunkSeq[LoanStep],
+    exclusive: bool,
+    kind: u8
+) {
+    let start = stored.len();
+    stored.extend(in path.as_slice());
+    loans.push(ArgumentLoan {
+        binding: index,
+        start: start,
+        count: path.len(),
+        exclusive: exclusive,
+        kind
+    });
+}
+
+pub enum LoanKind: u8 {
+    Argument = 0,
+    SequenceIteration = 1,
+    PushGenerator = 2,
+    ElementMatch = 3,
+}
+
+pub fn loan_conflict(
+    in loans: ChunkSeq[ArgumentLoan],
+    overlaps: bool,
+    binding: u64,
+    exclusive: bool,
+    probe: bool,
+    i: u64
+) -> bool {
+    match loans.try_get(i) {
+        None => false,
+        Some(loan) =>
+            loan.binding == binding
+                && (!probe || loan.kind != LoanKind::Argument)
+                && (exclusive || loan.exclusive)
+                && overlaps,
+    }
+}
+
+fn next_loan(in hits: ChunkSeq[bool], i: u64) -> Option[u64] {
+    match hits.try_get(i) {
+        Some(hit) => if hit { None } else { Some(i +% 1) },
+        None => None,
+    }
+}
+
+fn find_loan(in hits: ChunkSeq[bool], n: u64, i: u64) -> u64 {
+    if n == 0 {
+        i
+    } else {
+        match next_loan(in hits, i) {
+            Option::Some(next) => find_loan(in hits, n -% 1, next),
+            Option::None => i,
+        }
+    }
+}
+
+pub fn indexed_step(in path: ChunkSeq[LoanStep], i: u64) -> bool {
+    match path.try_get(i) {
+        Some(step) => step.kind != LoanStepKind::Field,
+        None => false,
+    }
+}
+
+// A field path through an element borrows the sequence before its
+// first index. Only the preceding fields can separate two receivers.
+pub fn sequence_prefix(in path: ChunkSeq[LoanStep], in indexed: ChunkSeq[bool]) -> u64 {
+    find_loan(in indexed, path.len(), 0)
+}
+
+pub fn first_conflict(
+    in loans: ChunkSeq[ArgumentLoan],
+    in hit: ChunkSeq[bool],
+    first: u64
+) -> Option[ArgumentLoan] {
+    let count = loans.len();
+    if first < count {
+        loans.try_get(find_loan(in hit, count -% first, first))
+    } else {
+        None
+    }
+}
+
+// Only exclusive element matches bar an ordinary read. Shared matches
+// still bar writes through loan_conflict for the whole receiver path.
+pub fn match_read_conflict(
+    in loans: ChunkSeq[ArgumentLoan],
+    overlaps: bool,
+    binding: u64,
+    i: u64
+) -> bool {
+    match loans.try_get(i) {
+        None => false,
+        Some(loan) =>
+            loan.kind == LoanKind::ElementMatch
+                && loan.exclusive
+                && loan.binding == binding
+                && overlaps,
+    }
+}
+
+// Walk towards the base and apply projections in the opposite order.
+// A finite tree has at most one visit per expression. Bound traversal
+// even if malformed links form a cycle.
+pub fn loan_chain(
+    in rows: ChunkSeq[Ex],
+    id: u64,
+    absent: u64,
+    inout links: ChunkSeq[PlaceLink]
+) -> u32 {
+    let mut cur = id;
+    let mut budget = rows.len();
+    while budget > 0 {
+        let link = place_link(in rows, cur, absent);
+        if link.parent == absent {
+            return link.root;
+        }
+        links.push(link);
+        cur = link.parent;
+        budget = budget -% 1;
+    }
+    wrapping_u32(absent)
+}
+
+fn read_link(in position: ChunkSeq[LoanStep], link: PlaceLink, i: u64, absent: u64) -> LoanStep {
+    if link.field {
+        loan_field(wrapping_u32(link.operand), absent)
+    } else {
+        match position.try_get(i) {
+            Some(step) => step,
+            None => LoanStep {
+                kind: LoanStepKind::UnknownIndex,
+                start: 0,
+                end: 0,
+                start_name: absent,
+                end_name: absent
+            },
+        }
+    }
+}
+
+pub fn apply_chain(
+    in links: ChunkSeq[PlaceLink],
+    in position: ChunkSeq[LoanStep],
+    absent: u64,
+    inout path: ChunkSeq[LoanStep]
+) {
+    let mut i = links.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Some(link) = links.try_get(i) {
+            let step = read_link(in position, link, i, absent);
+            push_projection(inout path, step);
+        }
+    }
+}
+
+pub fn index_link(
+    in rows: ChunkSeq[Ex],
+    is_range: bool,
+    lower: u64,
+    upper: u64,
+    id: u64,
+    absent: u64
+) -> LoanStep {
+    if let Some(value) = rows.try_get(id) {
+        if value.kind == X_BINARY && is_range {
+            return loan_position(in rows, id, true, lower, upper, absent);
+        }
+    }
+    loan_position(in rows, id, false, absent, absent, absent)
+}

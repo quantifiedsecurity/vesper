@@ -23,8 +23,9 @@ use self::input::{
 };
 use self::search::{Builder, Proposal, builder_new, proposal_new, propose};
 use self::ast_pass::{InferredType, optimize_module};
+use self::tail_arena::{specialize_tail_arenas};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words};
-use self::input::{ProofRow, TermRow};
+use self::input::{CHECKED_ROW_WORDS, ROW_END, ROW_PAYLOAD, ProofRow, TermRow};
 use self::witness::{
     Bound, Ops, bind_source, bound_new, build_candidate, ops_new, rust_sizes, scratch_new, verify
 };
@@ -551,13 +552,6 @@ const CAPACITY_GROWTH: u64 = 2;
 const KIND_NAME: u8 = 2;
 const KIND_CALL: u8 = 6;
 const KIND_BINARY: u8 = 11;
-// The words per row of the `types` and `inferred` columns of
-// `optimize_checked`: start, end and the code or the AST type.
-const CHECKED_ROW_WORDS: u64 = 3;
-// The offsets of a row's end span and of its code or AST type.
-const ROW_END: u64 = 1;
-const ROW_PAYLOAD: u64 = 2;
-
 pub fn default_budget() -> Budget {
     Budget {
         max_terms: DEFAULT_MAX_TERMS,
@@ -604,6 +598,8 @@ pub fn optimize_checked(
     in codes: ChunkSeq[u64],
     in inferred: ChunkSeq[u64]
 ) -> (Ast, bool) {
+    let mut ast = ast;
+    let (specialized, types) = specialize_tail_arenas(inout ast, in codes);
     let count = ast.exprs.len();
     let mut primary = ChunkSeq::with_capacity[u64](count);
     let mut args = ChunkSeq::with_capacity[u64](count);
@@ -626,15 +622,6 @@ pub fn optimize_checked(
             args.push(0);
         }
     }
-    let mut types: ChunkSeq[TypeRow] = ChunkSeq::new[TypeRow]();
-    for i in 0..(codes.len() / CHECKED_ROW_WORDS) {
-        let at = i *% CHECKED_ROW_WORDS;
-        types.push(TypeRow {
-            start: wrapping_u32(codes.try_get(at).unwrap_or(0)),
-            end: wrapping_u32(codes.try_get(at +% ROW_END).unwrap_or(0)),
-            code: wrapping_u8(codes.try_get(at +% ROW_PAYLOAD).unwrap_or(0))
-        });
-    }
     let mut known: ChunkSeq[InferredType] = ChunkSeq::new[InferredType]();
     for i in 0..(inferred.len() / CHECKED_ROW_WORDS) {
         let at = i *% CHECKED_ROW_WORDS;
@@ -652,5 +639,5 @@ pub fn optimize_checked(
         sink args,
         default_budget()
     );
-    (ast, changed)
+    (ast, changed || specialized)
 }

@@ -43,7 +43,7 @@ use self::{
     BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR,
     GHOST_ARG_OPERATOR, GHOST_TYPE_NAME, GHOST_DECL_NAME, GHOST_MEASURE_TYPE_NAME,
     GHOST_INDEX_BOUND_NAME, GHOST_INDEX_EXPR_NAME, MODE_SPEC_TYPE_NAME, EX_FIELD, EX_UNARY,
-    EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH, ABSENT_CHILD
 };
 use self::text::{float_literal, decode_string};
 use self::{OUT_RECEIVER_MARKER, OUT_STORAGE};
@@ -53,15 +53,15 @@ use self::generators::{
     generator_call_result, generator_inferred_call_result, generator_function, generator_method,
     generator_yield, inline_generator, single_payload_pattern, GeneratorSource,
     GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE, EX_STRUCT, capture_constructor_type,
-    EX_ASSIGN
+    EX_ASSIGN, EX_INDEX
 };
-use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/arena::{Arena, idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
 use self::generator_graph::{name_at_least};
-use @vesper/front::{P};
+use @vesper/front::{P, Tokens};
 use @vesper/front::lex::{
-    lex, lex_raw, max_diagnostics, max_source_bytes, max_tokens, token_end, token_sym, token_word,
-    trivia_kind
+    lex, lex_raw, max_diagnostics, max_source_bytes, max_tokens, token_end, token_start, token_sym,
+    token_word, trivia_kind
 };
 use @vesper/front::diag::{diags_new, diag_push_limit, oversize_diag};
 use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
@@ -70,10 +70,10 @@ use @vesper/front::parse::{
     MUST_INSPECT, TRUSTED_ATTRIBUTE, bracket_member_at, bracket_type_at, dyn_trait_start,
     value_type_arg, hard_depth, head_word, parse_surface_tokens, parse_template_tokens,
     parse_test_tokens, parse_tokens, sugar_operator_at, integer_word, integer_wide, operand_end,
-    mode_axis_bit_at, wrapping_place_at, wrapping_update_kind
+    mode_axis_bit_at, wrapping_place_at, wrapping_update_kind, token_index
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
-use @vesper/front::tree::{NodeKind};
+use @vesper/front::tree::{Event, NodeKind};
 use @vesper/front::kinds::{
     k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl, k_fn, k_let,
     k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_escrow, k_reap, k_self_kw, k_handle,
@@ -91,7 +91,7 @@ use @vesper/front::kinds::{
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
     w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
-    w_continue, w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits,
+    w_continue, w_underscore, w_super, w_const, is_argument_word, w_while, w_from_bits,
     is_float_kind_word, w_alias, w_derive, derive_bit, w_export, is_cast_target_word, w_mod,
     w_Region
 };
@@ -314,12 +314,7 @@ fn tend(in l: L, i: u64) -> u64 {
 
 // `Parser::index`.
 fn idx(in l: L, n: u64) -> u64 {
-    let j = w(u32_at(in l.p.rank, l.pos)) +% n;
-    if j < l.p.sig.len() {
-        w(u32_at(in l.p.sig, j))
-    } else {
-        l.p.ntok -% 1
-    }
+    token_index(in l.p, l.pos, n)
 }
 
 pub fn kind(in l: L) -> u8 {
@@ -354,7 +349,7 @@ fn sync(inout l: L, i: u64) {
             },
         };
         l.evc = inc(l.evc);
-        if e < 2147483648 {
+        if e < Event::NodeStartBase {
             let t = w(e);
             if t == i {
                 return;
@@ -393,6 +388,17 @@ fn expect(inout l: L, k: u8) {
     eat(inout l, k);
 }
 
+// Record the last event position for each token before lowering begins.
+fn index_events(inout l: L) {
+    l.evpos.resize(l.p.ntok, 0);
+    for e in 0..l.p.ev.len() {
+        let v = u32_at(in l.p.ev, e);
+        if v < Event::NodeStartBase {
+            l.evpos.try_set(w(v), n32(e));
+        }
+    }
+}
+
 // Whether the `[` at the cursor opens an index (the CST holds an EXPR node
 // or `..` after it) rather than generic arguments.
 fn index_ahead(in l: L) -> bool {
@@ -403,11 +409,11 @@ fn index_ahead(in l: L) -> bool {
             Option::Some(v) => v,
             Option::None => return false,
         };
-        if v == 4294967295 {
+        if v == Event::NodeFinish {
             return false;
         }
-        if v >= 2147483648 {
-            return v == 2147483850;
+        if v >= Event::NodeStartBase {
+            return v == Event::NodeStartBase +% NodeKind::Expr;
         }
         let k = tk(in l, w(v));
         if !trivia_kind(k) {
@@ -424,23 +430,38 @@ pub fn intern_buf(inout l.{ast.names, buf}: L) -> u32 {
     s.id()
 }
 
+// A mapped identifier reuses its AST symbol. Punctuation and uncached
+// identifiers must be interned from the original source span.
+copy enum TokenName {
+    MappedTokenSymbol(u32),
+    TokenSourceRange(u64, u64)
+}
+
+fn token_name(in tokens: Tokens, in symmap: ChunkSeq[u32], i: u64) -> TokenName {
+    let fs = w(token_sym(in tokens, i));
+    if fs != 0 {
+        let m = u32_at(in symmap, fs);
+        if m != 0 {
+            return TokenName::MappedTokenSymbol(m -% 1);
+        }
+    }
+    TokenName::TokenSourceRange(token_start(in tokens, i), token_end(in tokens, i))
+}
+
+fn register_text(inout names: Interner, in text: Str) -> u32 {
+    names.intern(in text).id()
+}
+
 fn intern_text(inout l.{ast.names, text}: L, a: u64, b: u64) -> u32 {
-    let s = l.ast.names.intern(in l.text[a..b]);
-    s.id()
+    register_text(inout l.ast.names, in l.text[a..b])
 }
 
 // The AST symbol of token `i`'s text.
 fn tok_name(inout l: L, i: u64) -> u32 {
-    let fs = w(token_sym(in l.p.t, i));
-    if fs != 0 {
-        let m = u32_at(in l.symmap, fs);
-        if m != 0 {
-            return m -% 1;
-        }
+    match token_name(in l.p.t, in l.symmap, i) {
+        TokenName::MappedTokenSymbol(sym) => sym,
+        TokenName::TokenSourceRange(a, b) => intern_text(inout l, a, b),
     }
-    let a = tstart(in l, i);
-    let b = tend(in l, i);
-    intern_text(inout l, a, b)
 }
 
 pub fn push_name(inout l.{buf, ast.names}: L, sym: u32) {
@@ -789,9 +810,28 @@ pub fn mk(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) ->
     if kind == EX_NAME {
         note_inline_reference(inout l, a);
     }
-    let i = l.ast
-        .exprs
-        .alloc(ExprNode { kind, start: n32(start), end: n32(end), a, b, c, d: none(), e: none() });
+    store_expr(inout l.ast.exprs, kind, start, end, a, b, c)
+}
+
+fn store_expr(
+    inout exprs: Arena[ExprNode],
+    kind: u8,
+    start: u64,
+    end: u64,
+    a: u32,
+    b: u32,
+    c: u32
+) -> u32 {
+    let i = exprs.alloc(ExprNode {
+        kind,
+        start: n32(start),
+        end: n32(end),
+        a,
+        b,
+        c,
+        d: ABSENT_CHILD,
+        e: ABSENT_CHILD
+    });
     i.raw()
 }
 
@@ -3124,6 +3164,9 @@ pub const FOLD_WRAP_SHR: u64 = 23;
 pub const FOLD_UNKNOWN: u64 = 24;
 const INTEGER_LITERAL_PREFIX: Str = "widen_";
 const CAST_FALLBACK_TARGET: Str = "i64";
+const WRAPPING_CAST_PREFIX: Str = "wrapping_";
+const CHECKED_CAST_PREFIX: Str = "narrow_";
+const SATURATING_CAST_PREFIX: Str = "saturating$";
 
 // A suffix fixes the kind of a parser-generated literal. Source casts
 // use the same operator with the original nonempty operand span.
@@ -4411,7 +4454,7 @@ fn type_args(inout l: L) -> u32 {
             let t = mkt(inout l, 4, effs, 0, 0, 0);
             push(inout l, t);
         } else if at(in l, k_lower())
-            && !is_primitive_word(tword(in l, cur))
+            && !is_argument_word(tword(in l, cur))
             && !at_path_root(in l)
             && !(tword(in l, cur) == w_dyn() && dyn_trait_start(nth(in l, 1), nth(in l, 2)))
         {
@@ -6015,9 +6058,52 @@ fn region(inout l: L) -> u32 {
     mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
 }
 
+fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
+    bump(inout l);
+    // `Parser::binary`: an invalid target is skipped when it is a name and
+    // the cast falls back to `i64`.
+    let valid = is_cast_target_word(tword(in l, idx(in l, 0)), k == k_cast_widen());
+    l.buf.clear();
+    if k == k_cast_widen() {
+        l.buf.push_str(in INTEGER_LITERAL_PREFIX);
+    } else if k == k_cast_wrap() {
+        l.buf.push_str(in WRAPPING_CAST_PREFIX);
+    } else if k == k_cast_check() {
+        l.buf.push_str(in CHECKED_CAST_PREFIX);
+    } else {
+        l.buf.push_str(in SATURATING_CAST_PREFIX);
+    }
+    if valid {
+        let target_token = bump(inout l);
+        let target = tok_name(inout l, target_token);
+        push_name(inout l, target);
+    } else {
+        if at(in l, k_lower()) || at(in l, k_upper()) {
+            bump(inout l);
+        }
+        l.buf.push_str(in CAST_FALLBACK_TARGET);
+    }
+    let op = intern_buf(inout l);
+    let start = espan_start(in l, lhs);
+    mk(inout l, EX_UNARY, start, l.last, op, lhs, none())
+}
+
+const BIND_NONE: u8 = 0;
+const BIND_ASSIGNMENT: u8 = 1;
+const BIND_OR: u8 = 2;
+const BIND_AND: u8 = 3;
+const BIND_EQUALITY: u8 = 4;
+const BIND_COMPARISON: u8 = 5;
+const BIND_BIT_OR: u8 = 6;
+const BIND_BIT_XOR: u8 = 7;
+const BIND_BIT_AND: u8 = 8;
+const BIND_SHIFT: u8 = 9;
+const BIND_ADDITIVE: u8 = 10;
+const BIND_MULTIPLICATIVE: u8 = 11;
+
 // The binding power of the operator at the cursor (0 for none) and
 // whether it is an assignment.
-fn precedence(k: u8) -> (u8, bool) {
+fn lower_precedence(k: u8) -> (u8, bool) {
     if k == k_eq()
         || k == k_plus_eq()
         || k == k_minus_eq()
@@ -6031,15 +6117,15 @@ fn precedence(k: u8) -> (u8, bool) {
         || k == k_shr_eq()
         || wrapping_update_kind(k)
     {
-        (1, true)
+        (BIND_ASSIGNMENT, true)
     } else if k == k_or() {
-        (2, false)
+        (BIND_OR, false)
     } else if k == k_and() {
-        (3, false)
+        (BIND_AND, false)
     } else if k == k_eq_eq() || k == k_ne() {
-        (4, false)
+        (BIND_EQUALITY, false)
     } else if k == k_lt() || k == k_le() || k == k_gt() || k == k_ge() {
-        (5, false)
+        (BIND_COMPARISON, false)
     } else {
         precedence_bits(k)
     }
@@ -6047,13 +6133,13 @@ fn precedence(k: u8) -> (u8, bool) {
 
 fn precedence_bits(k: u8) -> (u8, bool) {
     if k == k_pipe() {
-        (6, false)
+        (BIND_BIT_OR, false)
     } else if k == k_caret() {
-        (7, false)
+        (BIND_BIT_XOR, false)
     } else if k == k_amp() {
-        (8, false)
+        (BIND_BIT_AND, false)
     } else if k == k_shl() || k == k_shr() || k == k_wrap_shl() || k == k_wrap_shr() {
-        (9, false)
+        (BIND_SHIFT, false)
     } else if k == k_plus()
         || k == k_minus()
         || k == k_wrap_add()
@@ -6061,16 +6147,16 @@ fn precedence_bits(k: u8) -> (u8, bool) {
         || k == k_sat_add()
         || k == k_sat_sub()
     {
-        (10, false)
+        (BIND_ADDITIVE, false)
     } else if k == k_star()
         || k == k_slash()
         || k == k_percent()
         || k == k_wrap_mul()
         || k == k_sat_mul()
     {
-        (11, false)
+        (BIND_MULTIPLICATIVE, false)
     } else {
-        (0, false)
+        (BIND_NONE, false)
     }
 }
 
@@ -6080,6 +6166,49 @@ const CAST_PRECEDENCE: u8 = 23;
 const OPTION_PRECEDENCE: u8 = 3;
 // Match the CST parser so an unparenthesized `|` starts the row tail.
 const EFFECT_GRADE_PRECEDENCE: u8 = 14;
+
+// Preserve the binding powers of surface and core operators, including
+// the right-associative option operators and assignment expressions.
+copy struct BinaryStep {
+    enabled: bool,
+    cast: bool,
+    option_operator: bool,
+    wrapping: bool,
+    assignment: bool,
+    right_expr: bool,
+    next_min: u8,
+    node_kind: u8
+}
+
+const PRECEDENCE_SCALE: u64 = 2;
+
+fn binary_step(k: u8, custom: u64, min: u8) -> BinaryStep {
+    let option_operator = k == k_coalesce() || k == k_require_some();
+    let cast = k == k_cast_widen()
+        || k == k_cast_wrap()
+        || k == k_cast_check()
+        || k == k_cast_saturating();
+    let (core, right) = lower_precedence(k);
+    let prec: u8 = if custom != 0 {
+        wrapping_u8(custom)
+    } else if cast {
+        CAST_PRECEDENCE
+    } else if option_operator {
+        OPTION_PRECEDENCE
+    } else {
+        wrapping_u8(widen_u64(core) *% PRECEDENCE_SCALE)
+    };
+    BinaryStep {
+        enabled: prec != 0 && prec >= min,
+        cast: cast,
+        option_operator: option_operator,
+        wrapping: custom == 0 && wrapping_update_kind(k),
+        assignment: custom == 0 && k == k_eq(),
+        right_expr: right && custom == 0,
+        next_min: if option_operator { prec } else { prec +% 1 },
+        node_kind: if right { EX_ASSIGN } else { EX_BINARY }
+    }
+}
 
 fn binary(inout l: L, min: u8) -> u32 {
     let k = kind(in l);
@@ -6118,58 +6247,17 @@ fn binary(inout l: L, min: u8) -> u32 {
             (0, 0)
         };
         let k = kind(in l);
-        let option_operator = k == k_coalesce() || k == k_require_some();
-        let cast = k == k_cast_widen()
-            || k == k_cast_wrap()
-            || k == k_cast_check()
-            || k == k_cast_saturating();
-        let (core, right) = precedence(k);
-        let prec: u8 = if custom != 0 {
-            wrapping_u8(custom)
-        } else if cast {
-            CAST_PRECEDENCE
-        } else if option_operator {
-            OPTION_PRECEDENCE
-        } else {
-            wrapping_u8(widen_u64(core) *% 2)
-        };
-        if prec == 0 || prec < min {
+        let step = binary_step(k, custom, min);
+        if !step.enabled {
             break;
         }
-        if cast {
-            bump(inout l);
-            // `Parser::binary`: an invalid target is skipped when it is a name and
-            // the cast falls back to `i64`.
-            let valid = is_cast_target_word(tword(in l, idx(in l, 0)), k == k_cast_widen());
-            l.buf.clear();
-            if k == k_cast_widen() {
-                l.buf.push_str(in "widen_");
-            } else if k == k_cast_wrap() {
-                l.buf.push_str(in "wrapping_");
-            } else if k == k_cast_check() {
-                l.buf.push_str(in "narrow_");
-            } else {
-                l.buf.push_str(in "saturating$");
-            }
-            if valid {
-                let target_token = bump(inout l);
-                let target = tok_name(inout l, target_token);
-                push_name(inout l, target);
-            } else {
-                if at(in l, k_lower()) || at(in l, k_upper()) {
-                    bump(inout l);
-                }
-                l.buf.push_str(in CAST_FALLBACK_TARGET);
-            }
-            let op = intern_buf(inout l);
-            let start = espan_start(in l, lhs);
-            lhs = mk(inout l, 10, start, l.last, op, lhs, none());
+        if step.cast {
+            lhs = cast_operand(inout l, k, lhs);
             continue;
         }
         let operator_start = cur_start(in l);
         let operator_end = tend(in l, idx(in l, 0));
-        let wrapping = custom == 0
-            && wrapping_update_kind(k)
+        let wrapping = step.wrapping
             && wrapping_place_at(in l.p, idx(in l, 0), espan_start(in l, lhs));
         let op = if custom != 0 {
             // `consume_sugar_operator`: the operator's text.
@@ -6186,23 +6274,21 @@ fn binary(inout l: L, min: u8) -> u32 {
             let oi = bump(inout l);
             tok_name(inout l, oi)
         };
-        let rhs = if right && custom == 0 {
+        let rhs = if step.right_expr {
             expr(inout l)
-        } else if option_operator {
-            binary(inout l, prec)
         } else {
-            binary(inout l, prec +% 1)
+            binary(inout l, step.next_min)
         };
         let s = espan_start(in l, lhs);
         let e = espan_end(in l, rhs);
-        lhs = if option_operator {
+        lhs = if step.option_operator {
             option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
         } else if wrapping {
             wrapping_update(inout l, lhs, rhs, k)
-        } else if k == k_eq() && custom == 0 {
+        } else if step.assignment {
             assignment(inout l, lhs, rhs, op, operator_start, operator_end)
         } else {
-            mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs)
+            mk(inout l, step.node_kind, s, e, op, lhs, rhs)
         };
     }
     lhs
@@ -6450,7 +6536,7 @@ fn postfix(inout l: L) -> u32 {
                 };
                 expect(inout l, k_r_bracket());
                 let end = l.last;
-                e = mk(inout l, 8, start, end, e, index, none());
+                e = mk(inout l, EX_INDEX, start, end, e, index, none());
             } else {
                 let types = type_args(inout l);
                 expect(inout l, k_l_paren());
@@ -7494,31 +7580,202 @@ pub fn lower_source(in source: Str) -> L {
 }
 
 test {
-    fn test_declaration_keeps_each_public_item_identity() -> bool {
-        let lowered = lower_source(
-            in "pub copy struct Limits {} pub copy struct Position {} pub fn locate() {}"
-        );
-        if !lowered.p.d.code.is_empty()
-            || lowered.ast.m_items.len() != 3
-            || lowered.ast.m_public.len() != 3
-        {
+    fn operator_occurrences(in source: Str, in spelling: Str, expected: u64) -> bool {
+        let lowered = lower_source(in source);
+        if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
             return false;
         }
-        for i in 0..lowered.ast.m_items.len() {
-            let id = u32_at(in lowered.ast.m_items, i);
-            let name = item_name(in lowered, id);
-            let expected = if i == 0 {
-                "Limits"
-            } else if i == 1 {
-                "Position"
-            } else {
-                "locate"
-            };
-            if !lowered.ast.names.symbol_eq(symbol_from_id(name), in expected) {
-                return false;
+        let mut found: u64 = 0;
+        for i in 0..lowered.ast.exprs.len() {
+            let node = expr_at(in lowered.ast, n32(i));
+            if node.kind == EX_BINARY
+                && lowered.ast.names.symbol_eq(symbol_from_id(node.a), in spelling)
+            {
+                found = found +% 1;
             }
         }
-        true
+        found == expected
+    }
+
+    fn test_binary_operator_spans_preserve_spelling() -> bool {
+        let comparison = "fn cmp(x: u64, y: u64) -> bool { x /* é */ +% y <= 42 }";
+        let repeated = "fn sum(x: u64, y: u64) -> u64 { x +% y +% x }";
+        let plain = "fn less(x: u64, y: u64) -> bool { x + y < 42 }";
+        operator_occurrences(in comparison, in "<=", 1)
+            && operator_occurrences(in comparison, in "+%", 1)
+            && operator_occurrences(in repeated, in "+%", 2)
+            && operator_occurrences(in plain, in "<=", 0)
+            && operator_occurrences(in plain, in "+%", 0)
+    }
+
+    // @case compare_equal(k_le(), 10, 11, true)
+    // @case compare_tighter(k_le(), 11, 11, false)
+    // @case sum_equal(k_wrap_add(), 20, 21, true)
+    // @case sum_tighter(k_wrap_add(), 21, 21, false)
+    // @case sum_inside_compare(k_wrap_add(), 11, 21, true)
+    fn test_binary_step(kind: u8, min: u8, expected_rhs: u8, enabled: bool) -> bool {
+        let step = binary_step(kind, 0, min);
+        step.enabled == enabled
+            && step.next_min == expected_rhs
+            && step.node_kind == EX_BINARY
+            && !step.right_expr
+            && !step.cast
+            && !step.wrapping
+            && !step.option_operator
+            && !step.assignment
+    }
+
+    fn nested_operator(in source: Str, in outer: Str, in inner: Str, left: bool) -> bool {
+        let l = lower_source(in source);
+        if !l.p.d.code.is_empty() || l.desync != 0 {
+            return false;
+        }
+        let mut i = l.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_BINARY {
+                let child = expr_at(in l.ast, if left { node.b } else { node.c });
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in outer)
+                    && child.kind == EX_BINARY
+                    && l.ast.names.symbol_eq(symbol_from_id(child.a), in inner);
+            }
+        }
+        false
+    }
+
+    fn test_binary_grouping() -> bool {
+        nested_operator(in "fn f() { x +% y /* café */ <= z }", in "<=", in "+%", true)
+            && nested_operator(in "fn f() { x <= y +% z }", in "<=", in "+%", false)
+            && nested_operator(in "fn f() { x +% y +% z }", in "+%", in "+%", true)
+            && nested_operator(in "fn f() { x +% (y +% z) }", in "+%", in "+%", false)
+            && !nested_operator(in "fn f() { x +%= y }", in "+%", in "+%", true)
+    }
+
+    fn cast_spelling(in source: Str, in spelling: Str, valid: bool) -> bool {
+        let l = lower_source(in source);
+        if l.p.d.code.is_empty() != valid || l.desync != 0 {
+            return false;
+        }
+        for i in 0..l.ast.exprs.len() {
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_UNARY {
+                let child = expr_at(in l.ast, node.b);
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in spelling)
+                    && node.start == child.start
+                    && node.end > child.end
+                    && node.c == none();
+            }
+        }
+        false
+    }
+
+    fn test_cast_operand() -> bool {
+        cast_spelling(in "fn f() { x :> u64 +% y }", in "widen_u64", true)
+            && cast_spelling(in "fn f() { x as% u8 }", in "wrapping_u8", true)
+            && cast_spelling(in "fn f() { x as? i32 }", in "narrow_i32", true)
+            && cast_spelling(in "fn f() { x as| u16 }", in "saturating$u16", true)
+            && cast_spelling(in "fn f() { x as% bad }", in "wrapping_i64", false)
+    }
+
+    fn test_binary_children() -> bool {
+        let source = "fn f() { x +% y /* café */ <= z +% w +% u }";
+        let l = lower_source(in source);
+        if !l.p.d.code.is_empty() || l.desync != 0 {
+            return false;
+        }
+        let mut i = l.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_BINARY {
+                let lhs = expr_at(in l.ast, node.b);
+                let rhs = expr_at(in l.ast, node.c);
+                let inner = expr_at(in l.ast, rhs.b);
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in "<=")
+                    && l.ast.names.symbol_eq(symbol_from_id(lhs.a), in "+%")
+                    && lhs.kind == EX_BINARY
+                    && rhs.kind == EX_BINARY
+                    && inner.kind == EX_BINARY
+                    && lhs.a == rhs.a
+                    && inner.a == rhs.a
+                    && node.b < rhs.b
+                    && rhs.b < node.c
+                    && node.c < n32(i)
+                    && node.start == lhs.start
+                    && node.end == rhs.end
+                    && rhs.start == inner.start
+                    && node.d == none()
+                    && node.e == none();
+            }
+        }
+        false
+    }
+
+    fn call_shape(in source: Str, expected: u8, type_count: u64) -> bool {
+        let lowered = lower_source(in source);
+        if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
+            return false;
+        }
+        // The outer call follows calls inside an index operand.
+        let mut i = lowered.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in lowered.ast, n32(i));
+            if node.kind == EX_CALL {
+                return expr_at(in lowered.ast, node.a).kind == expected
+                    && list_len(in lowered.ast, node.b) == type_count;
+            }
+        }
+        false
+    }
+
+    // Mirror the prediction witnesses in vesper-syntax/src/ll2_grammar.rs.
+    fn test_bracket_predictions() -> bool {
+        call_shape(in "fn test_case() { f[k](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[eff](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[r#eff](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[1](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[eff /* row */ k](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[eff [Log]](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[@k](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[@16](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[@(k + 1)](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[io: Log | k](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u8](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u16le](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u32le](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u64le](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u16be](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u32be](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u64be](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u8be](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[f32](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[f64](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[f32::from_bits(1)](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[f64 /* bits */ ::from_bits(2)](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[dyn self::Trait](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[dyn m::Trait](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[u64, eff k](x); }", EX_NAME, 2)
+            && call_shape(in "fn test_case() { f[T](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[Box[T]](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[[u8; 4]](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[fn(u8) -> u8](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[linear fn() -> u64](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[self::m::T](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[dyn Trait](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { f[dyn](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[(T)](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[k + T](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { Box[T]::make(x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { Box[Box[T]] /* gap */ ::make[U](x); }", EX_NAME, 2)
+            && call_shape(in "fn test_case() { Box[Box[T]](x); }", EX_NAME, 1)
+            && call_shape(in "fn test_case() { Box[k](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[..](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[ /* gap */ ..k](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[k..](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[k..j](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[ /* type */ Box[T]](x); }", EX_NAME, 1)
     }
 
     fn test_reap_and_escrow_lower_without_losing_the_pass() -> bool {
@@ -7619,6 +7876,33 @@ test {
             && constructor.result != step.result
             && type_name(in lowered.ast, constructor.result) == state.name
             && list_len(in lowered.ast, step.params) == 1
+    }
+
+    fn test_declaration_keeps_each_public_item_identity() -> bool {
+        let lowered = lower_source(
+            in "pub copy struct Limits {} pub copy struct Position {} pub fn locate() {}"
+        );
+        if !lowered.p.d.code.is_empty()
+            || lowered.ast.m_items.len() != 3
+            || lowered.ast.m_public.len() != 3
+        {
+            return false;
+        }
+        for i in 0..lowered.ast.m_items.len() {
+            let id = u32_at(in lowered.ast.m_items, i);
+            let name = item_name(in lowered, id);
+            let expected = if i == 0 {
+                "Limits"
+            } else if i == 1 {
+                "Position"
+            } else {
+                "locate"
+            };
+            if !lowered.ast.names.symbol_eq(symbol_from_id(name), in expected) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -7935,14 +8219,7 @@ fn run(inout l: L) {
         let s = intern_text(inout l, a, b);
         l.symmap.try_set(inc(k), s +% 1);
     }
-    // Token event positions, for `index_ahead`.
-    l.evpos.resize(l.p.ntok, 0);
-    for e in 0..l.p.ev.len() {
-        let v = u32_at(in l.p.ev, e);
-        if v < 2147483648 {
-            l.evpos.try_set(w(v), n32(e));
-        }
-    }
+    index_events(inout l);
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;
@@ -8036,10 +8313,10 @@ pub fn node_ahead(in l: L, kind: u32) -> bool {
             Option::Some(v) => v,
             Option::None => return false,
         };
-        if v == 4294967295 {
+        if v == Event::NodeFinish {
             // A node closing.
-        } else if v >= 2147483648 {
-            if (v -% 2147483648) == kind {
+        } else if v >= Event::NodeStartBase {
+            if (v -% Event::NodeStartBase) == kind {
                 return true;
             }
         } else if !trivia_kind(tk(in l, w(v))) {
@@ -8063,15 +8340,15 @@ fn skip_node(inout l: L, kind: u32) {
             },
         };
         e = inc(e);
-        if v == 4294967295 {
+        if v == Event::NodeFinish {
             if depth > 0 {
                 depth = depth -% 1;
                 if depth == 0 {
                     break;
                 }
             }
-        } else if v >= 2147483648 {
-            if depth > 0 || (v -% 2147483648) == kind {
+        } else if v >= Event::NodeStartBase {
+            if depth > 0 || (v -% Event::NodeStartBase) == kind {
                 depth = inc(depth);
             }
         } else if depth > 0 && !trivia_kind(tk(in l, w(v))) {

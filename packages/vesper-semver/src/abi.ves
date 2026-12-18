@@ -1,0 +1,178 @@
+use self::util::{sw};
+
+// Resource use is measured in the same unit for both versions.
+pub copy struct Layout {
+    pub size: u64,
+    pub alignment: u64,
+    pub bound: u64,
+    pub exact: bool
+}
+
+fn same_identity(in old: Str, in new: Str) -> bool {
+    old != "" && old == new
+}
+
+fn compatible_layout(old: Layout, new: Layout) -> bool {
+    if old.size != new.size || old.alignment == 0 || old.alignment != new.alignment {
+        return false;
+    }
+    if new.bound > old.bound || old.exact != new.exact || (old.exact && new.bound != old.bound) {
+        return false;
+    }
+    true
+}
+
+fn compatible_offsets(in old_offsets: Slice[u64], in new_offsets: Slice[u64], size: u64) -> bool {
+    if old_offsets.len() != new_offsets.len() {
+        return false;
+    }
+    for i in 0..old_offsets.len() {
+        let offset = sw(in old_offsets, i);
+        if offset > size || offset != sw(in new_offsets, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Compare one matched export after source comparison. The producer supplies
+// canonical, nonempty identities for the target, symbol and lowered signature
+// (including the calling convention), for the ordered field names and types,
+// and for the model including its wire and dynamic identities. An unbranded
+// type requires an explicit identity too. Missing evidence fails closed.
+pub fn export_compatible(
+    in old_signature: Str,
+    in new_signature: Str,
+    in old_fields: Str,
+    in new_fields: Str,
+    in old_model: Str,
+    in new_model: Str,
+    old: Layout,
+    new: Layout,
+    in old_offsets: Slice[u64],
+    in new_offsets: Slice[u64]
+) -> bool {
+    same_identity(in old_signature, in new_signature)
+        && same_identity(in old_fields, in new_fields)
+        && same_identity(in old_model, in new_model)
+        && compatible_layout(old, new)
+        && compatible_offsets(in old_offsets, in new_offsets, old.size)
+}
+
+test {
+    fn self_compatible(in fields: Str, layout: Layout, in offsets: Slice[u64]) -> bool {
+        export_compatible(
+            in "x64/C/f",
+            in "x64/C/f",
+            in fields,
+            in fields,
+            in "V1",
+            in "V1",
+            layout,
+            layout,
+            in offsets,
+            in offsets
+        )
+    }
+
+    fn test_export_boundaries() -> bool {
+        let mut offsets: ChunkSeq[u64] = ChunkSeq::new();
+        let mut layout = Layout { size: 0, alignment: 1, bound: 0, exact: true };
+        if !self_compatible(in "()", layout, in offsets.as_slice())
+            || self_compatible(in "", layout, in offsets.as_slice())
+        {
+            return false;
+        }
+        layout.alignment = 0;
+        if self_compatible(in "()", layout, in offsets.as_slice()) {
+            return false;
+        }
+        layout.alignment = 1;
+        layout.size = 8;
+        offsets.push(0);
+        offsets.push(8);
+        if !self_compatible(in "data,unit", layout, in offsets.as_slice()) {
+            return false;
+        }
+        offsets.push(9);
+        !self_compatible(in "data,unit,extra", layout, in offsets.as_slice())
+    }
+
+    fn matches_old(
+        in signature: Str,
+        in fields: Str,
+        in model: Str,
+        updated: Layout,
+        in offsets: Slice[u64],
+        exact: bool
+    ) -> bool {
+        let mut original: ChunkSeq[u64] = ChunkSeq::new();
+        original.push(0);
+        original.push(8);
+        let old = Layout { size: 16, alignment: 8, bound: 10, exact: exact };
+        export_compatible(
+            in "x64/C/f",
+            in signature,
+            in "a,b",
+            in fields,
+            in "V1",
+            in model,
+            old,
+            updated,
+            in original.as_slice(),
+            in offsets
+        )
+    }
+
+    fn test_export_compatibility() -> bool {
+        let mut offsets: ChunkSeq[u64] = ChunkSeq::new();
+        offsets.push(0);
+        offsets.push(8);
+        let mut next = Layout { size: 16, alignment: 8, bound: 9, exact: false };
+        if !matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), false)
+            || matches_old(in "arm/C/f", in "a,b", in "V1", next, in offsets.as_slice(), false)
+            || matches_old(in "x64/C/f", in "b,a", in "V1", next, in offsets.as_slice(), false)
+            || matches_old(in "x64/C/f", in "a,b", in "V2", next, in offsets.as_slice(), false)
+            || matches_old(in "x64/C/f", in "a,b", in "", next, in offsets.as_slice(), false)
+        {
+            return false;
+        }
+        next.size = 32;
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), false) {
+            return false;
+        }
+        next.size = 16;
+        next.alignment = 4;
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), false) {
+            return false;
+        }
+        next.alignment = 8;
+        next.bound = 11;
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), false) {
+            return false;
+        }
+        next.bound = 10;
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), true) {
+            return false;
+        }
+        next.exact = true;
+        if !matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), true) {
+            return false;
+        }
+        next.bound = 9;
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), true) {
+            return false;
+        }
+        next.bound = 10;
+        offsets.clear();
+        offsets.push(0);
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), true) {
+            return false;
+        }
+        offsets.push(4);
+        if matches_old(in "x64/C/f", in "a,b", in "V1", next, in offsets.as_slice(), true) {
+            return false;
+        }
+        true
+    }
+}

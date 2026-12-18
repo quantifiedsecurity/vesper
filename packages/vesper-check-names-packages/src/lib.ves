@@ -17,7 +17,8 @@
 
 use @vesper/ast::{
     Ast, BoundNode, EX_BLOCK, EX_LITERAL, GenericNode, ImplNode, ItemNode, ModelUseNode,
-    VariantNode, expr_at, list_at, list_len, none as ast_none, type_name as ast_type_name
+    VariantNode, GHOST_DECL_NAME, MODE_SPEC_TYPE_NAME, expr_at, list_at, list_len, none as ast_none,
+    type_name as ast_type_name
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::dump::{dump_ast};
@@ -776,7 +777,24 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
         }
         let new_owner = owner(inout loader, owner_sym);
         if new_owner != owner_sym {
+            // The modal bound on a declaration is keyed by (owner, owner).
+            // A generic bound keeps the local spelling of its parameter.
+            let self_bound = bound.owner == bound.param;
             bound.owner = back(inout loader, inout ast, new_owner);
+            if self_bound {
+                if let Option::Some(t) = ast.trait_refs.at(w(bound.trait_ref)) {
+                    if let Option::Some(s) = ast.names.lookup(in MODE_SPEC_TYPE_NAME) {
+                        if t.name == s.id() {
+                            bound.param = bound.owner;
+                        }
+                    }
+                    if let Option::Some(s) = ast.names.lookup(in GHOST_DECL_NAME) {
+                        if t.name == s.id() {
+                            bound.param = bound.owner;
+                        }
+                    }
+                }
+            }
         }
         trait_ref(inout loader, inout ast, bound.trait_ref);
         loader.types.truncate(mark);
@@ -1287,6 +1305,39 @@ pub fn assembly_source_size(in assembly: Assembly, module: u64) -> Option[u64] {
     } else {
         Option::Some(end -% start)
     }
+}
+
+// The resolver shifts spans by file base. File order may differ from load
+// order, so joining the source texts in load order would misplace diagnostics.
+const SOURCE_SEPARATOR: u8 = 10;
+
+pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[String] {
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..assembly_module_count(in assembly) {
+        let (start, end) = text_range(in assembly.loader, i);
+        let file = assembly.loader.mod_file.try_get(i)?;
+        let base = assembly.loader.file_base.try_get(w(file))?;
+        if start > end || end > input.len() || base > input.len() {
+            return Option::None;
+        }
+        while text.len() < base {
+            text.push(SOURCE_SEPARATOR);
+        }
+        if text.len() == base {
+            text.extend(in input[start..end]);
+        } else {
+            for j in start..end {
+                let offset = base +% (j -% start);
+                let byte = input.try_get(j)?;
+                if offset == text.len() {
+                    text.push(byte);
+                } else {
+                    text.try_set(offset, byte);
+                }
+            }
+        }
+    }
+    String::from_utf8(in text.as_slice())
 }
 
 // Resolve the synthetic signature's effect row without adding the signature

@@ -22,7 +22,7 @@ use @vesper/check-data::names::{
 use self::unknown_types::{EX_HANDLE, effect_at};
 use self::pact_ast::{NO_BUILTINS};
 use self::source_proof::{
-    prove_module, refinements_placed, nonzero_reserved_ok, resolve, refined_type, same_storage,
+    prove_and_project, refinements_placed, nonzero_reserved_ok, resolve, refined_type, same_storage,
     option_payload, result_arg, RESULT_ARGS, box_payload
 };
 use @vesper/check-data::util::{n32};
@@ -496,10 +496,22 @@ fn call(in a: Ast, inout frame: Frame, e: ExprNode, depth: u64, inout fuel: u64)
     if callee.kind == EX_FIELD && frame.region != none() {
         return marker_call(in a, in frame, e, callee);
     }
-    if callee.kind != EX_NAME {
+    if callee.kind != EX_NAME || slot(in frame, callee.a) != frame.locals.len() {
+        return unknown();
+    }
+    let mut matches = 0u64;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name == callee.a {
+                matches = matches +% 1;
+            }
+        }
+    }
+    if matches > 1 {
         return unknown();
     }
     if list_len(in a, e.c) == BINARY_ARGS
+        && matches == 0
         && (named(in a, callee.a, in WRAP_ADD) || named(in a, callee.a, in WRAP_SUB))
     {
         let mut values = ChunkSeq::new[Word]();
@@ -846,7 +858,7 @@ pub fn verify_contracts(
     }
     // Symbolic proofs first. They bind to the module only when every
     // function Rust would verify is covered.
-    match prove_module(in a, builtin_from, user_end) {
+    match prove_and_project(in a, builtin_from, user_end, inout erased) {
         Decision::ContractVerified => return erase_signatures(in a, inout erased),
         Decision::ContractUnsupported => {},
         other => return other,
@@ -1004,20 +1016,25 @@ fn unrefined_type(in a: Ast, ty: u32) -> u32 {
     base(in a, resolve(in a, base(in a, ty)))
 }
 
-// A refinement wrapper, and the ones an `Option` or `Result` payload carries: the proof covers them.
+// A refinement wrapper, its alias resolution, and the ones an `Option` or
+// `Result` payload carries: the proof covers them.
 fn erase_type(in a: Ast, inout erased: Ast, ty: u32) {
-    erase_subset(in a, inout erased, ty);
-    let payload = option_payload(in a, ty);
+    let resolved = resolve(in a, ty);
+    erase_subset(in a, inout erased, resolved);
+    if resolved != ty && base(in a, resolved) != resolved {
+        erased.types.set(idx_from_raw[TypeNode](ty), type_at(in a, base(in a, resolved)));
+    }
+    let payload = option_payload(in a, resolved);
     if payload != none() {
         erase_subset(in a, inout erased, payload);
     }
     for side in 0..RESULT_ARGS {
-        let arg = result_arg(in a, ty, side);
+        let arg = result_arg(in a, resolved, side);
         if arg != none() {
             erase_subset(in a, inout erased, arg);
         }
     }
-    let boxed = box_payload(in a, ty);
+    let boxed = box_payload(in a, resolved);
     if boxed != none() {
         erase_subset(in a, inout erased, boxed);
     }
@@ -1055,7 +1072,9 @@ pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
             erase_type(in a, inout erased, pre);
             if pre != p.ty {
                 erase_type(in a, inout erased, post);
-                erased.types.set(idx_from_raw[TypeNode](p.ty), type_at(in a, base(in a, pre)));
+                erased
+                    .types
+                    .set(idx_from_raw[TypeNode](p.ty), type_at(in a, unrefined_type(in a, pre)));
             }
             p.ty = base(in a, pre);
             erased.params.set(slot, p);

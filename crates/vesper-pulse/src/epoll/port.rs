@@ -82,8 +82,9 @@ impl<T> CompletionDriver<T> for EpollDriver<T> {
             Ok(id) => id,
             Err(e) => return Err((io_error(e.errno), request)),
         };
-        self.slab.insert(request);
-        Ok(RequestId(id))
+        let id = RequestId(id);
+        self.slab.insert(id, request);
+        Ok(id)
     }
     fn cancel(&mut self, id: RequestId) -> io::Result<bool> {
         port::epoll_cancel(&mut self.inner, id.get()).map_err(|e| io_error(e.errno))
@@ -100,10 +101,9 @@ impl<T> CompletionDriver<T> for EpollDriver<T> {
         let data = view.data();
         let data = data.as_slice();
         let completions = view.completions();
-        let mut completed = Vec::with_capacity(completions.len());
-        for i in 0..completions.len() {
+        let batch = (0..completions.len()).map(|i| {
             let c = completions.get(i).expect("index below the length");
-            completed.push(self.slab.finish(Finished {
+            Finished {
                 id: c.id.bits,
                 token: c.token,
                 ok: c.ok,
@@ -111,15 +111,11 @@ impl<T> CompletionDriver<T> for EpollDriver<T> {
                 start: c.start,
                 error: (!c.ok).then(|| io_error(c.errno)),
                 data,
-            }));
-        }
-        match view.error() {
-            0 => Ok(completed),
-            code => Err(PollError {
-                error: io_error(code),
-                completed,
-            }),
-        }
+            }
+        });
+        let code = view.error();
+        self.slab
+            .collect(batch, (code != 0).then(|| io_error(code)))
     }
     fn pollable_fd(&self) -> io::Result<BorrowedFd<'_>> {
         // SAFETY: `fd` is the epoll instance the Vesper driver owns until this

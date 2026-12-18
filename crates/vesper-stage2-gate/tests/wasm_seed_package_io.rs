@@ -41,6 +41,2533 @@ fn with_base(src: &str, base: &str) -> String {
     src.replace("BASE", base)
 }
 
+// Exercise the real parser and interner. The supplied type always says
+// u64 so a source cast, another suffix or a wide magnitude has to fail
+// the optimizer's independent marker and literal checks.
+#[test]
+fn tail_arena_reads_only_parser_generated_word_literals() {
+    const PROBE: &str = r#"
+use @vesper/ast::{
+    ExprNode, Lit, ListRef, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
+};
+use @vesper/ast::lower::{lower_source, fold_integer_suffix_kind};
+use @vesper/egraph::arena::{
+    ArenaRequest, ArenaBump, ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
+};
+use @vesper/optimize::input::{TypeRow};
+use @vesper/optimize::arena_storage::{node_at, value_at, install, eligible_body, next_eligible};
+
+const EX_HANDLE: u8 = 16;
+const U64_CODE: u8 = 3;
+const MAX_WORD: u64 = 18446744073709551615;
+
+fn installation(token: u64, code: u8, absent: u32, work: u64, in marker: Str, expected: bool) -> bool {
+    let mut nodes = ChunkSeq::new[ExprNode]();
+    let mut values = ChunkSeq::new[Lit]();
+    let mut lists = ChunkSeq::new[ListRef]();
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let mut offsets = ChunkSeq::new[u64]();
+    let root = ExprNode { kind: EX_HANDLE, start: 0, end: 10, a: 0, b: 7, c: 1, d: 3, e: 0 };
+    nodes.push(root);
+    nodes.push(ExprNode { kind: EX_UNARY, start: 1, end: 2, a: 0, b: 2, c: 0, d: 0, e: 0 });
+    nodes.push(ExprNode { kind: EX_LITERAL, start: 1, end: 1, a: 0, b: 0, c: 0, d: 0, e: 0 });
+    nodes.push(ExprNode { kind: EX_BLOCK, start: 3, end: 9, a: 0, b: 4, c: 0, d: absent, e: 0 });
+    nodes.push(ExprNode { kind: EX_CALL, start: 4, end: 8, a: 0, b: 0, c: 0, d: 0, e: 0 });
+    values.push(Lit { kind: LIT_INT, neg: false, bits: 5, hi: 0 });
+    lists.push(ListRef { first: 0, len: 0 });
+    rows.push(TypeRow { start: 1, end: 2, code: U64_CODE });
+    rows.push(TypeRow { start: 4, end: 8, code });
+    offsets.push(0);
+    offsets.push(9);
+    let tags = ArenaSyntax {
+        absent, block_kind: EX_BLOCK, call_kind: EX_CALL, field_kind: EX_FIELD,
+        word_type: U64_CODE, integer_kind: LIT_INT
+    };
+    let request = ArenaRequest { handler: 0, token, cursor: 5, limit: 8, alignment: 1, bytes: 3 };
+    let bump = ArenaBump { handler: 0, token, address: 5, next: 8, work };
+    let installed = install(
+        inout nodes, inout values, in rows, in lists, in tags, in offsets, in marker.as_bytes(),
+        1, 0, EX_UNARY, EX_LITERAL, in request, in bump
+    );
+    let h = node_at(in nodes, 0);
+    if installed != expected || h.b != 7 || value_at(in values, 0).bits != 5 {
+        return false;
+    }
+    if !expected {
+        return nodes.len() == 5 && values.len() == 1 && h.c == 1 && h.d == 3;
+    }
+    nodes.len() == 10 && values.len() == 3 && h.c == 6 && h.d == 9
+        && node_at(in nodes, 9).b == 8 && node_at(in nodes, 8).start == 4
+        && value_at(in values, 1).bits == 8 && value_at(in values, 2).bits == 5
+}
+
+fn installs() -> bool {
+    installation(7, U64_CODE, 10, 3, "widen_u64", true)
+        && installation(7, U64_CODE, 9, 3, "widen_u64", false)
+        && installation(8, U64_CODE, 10, 3, "widen_u64", false)
+        && installation(7, 0, 10, 3, "widen_u64", false)
+        && installation(7, U64_CODE, 10, 3, "widen_i64", false)
+        && installation(7, U64_CODE, 10, 2, "widen_u64", false)
+        && installation(7, U64_CODE, 10, MAX_WORD, "widen_u64", false)
+}
+
+const FUNCTION_KIND: u8 = 2;
+
+fn eligible(in source: Str, index: u64, kind: u8) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    let body = eligible_body(
+        in a.m_items, in a.items.items, in a.fns.items, in a.effects.items,
+        in a.lists.items, kind, none(), index
+    );
+    match body {
+        Some(id) => id != none() && id == fn_node_at(in a, item_at(in a, index).node).body,
+        None => false,
+    }
+}
+
+fn scan_matches(in source: Str, start: u64, limit: u64, expected: u64) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    let (next, body) = next_eligible(
+        in a.m_items, in a.items.items, in a.fns.items, in a.effects.items,
+        in a.lists.items, FUNCTION_KIND, none(), start, limit
+    );
+    match body {
+        Some(id) => expected != MAX_WORD && next == expected +% 1
+            && id == fn_node_at(in a, item_at(in a, expected).node).body,
+        None => expected == MAX_WORD && next == limit,
+    }
+}
+
+fn traversal() -> bool {
+    let source = "fn p(x: u64) -> u64 { x } fn f() -> u64 { 1u64 } fn g[T]() -> u64 { 0u64 } fn h() -> u64 { 2u64 }";
+    scan_matches(in source, 0, 4, 1)
+        && scan_matches(in source, 2, 4, 3)
+        && scan_matches(in source, 0, 1, MAX_WORD)
+        && scan_matches(in source, 0, 0, MAX_WORD)
+        && scan_matches(in source, 1, 1, MAX_WORD)
+        && scan_matches(in source, 4, 1, MAX_WORD)
+        && scan_matches(in source, MAX_WORD -% 1, MAX_WORD, MAX_WORD)
+        && scan_matches(in source, MAX_WORD, MAX_WORD, MAX_WORD)
+}
+
+fn eligibility() -> bool {
+    let local = "fn f() -> u64 { 1u64 }";
+    eligible(in local, 0, FUNCTION_KIND)
+        && !eligible(in local, 1, FUNCTION_KIND)
+        && !eligible(in local, MAX_WORD, FUNCTION_KIND)
+        && !eligible(in local, 0, 0)
+        && !eligible("fn f(x: u64) -> u64 { x }", 0, FUNCTION_KIND)
+        && !eligible("fn f[T]() -> u64 { 0u64 }", 0, FUNCTION_KIND)
+        && !eligible("fn f() -> u64 eff [Clock] { 1u64 }", 0, FUNCTION_KIND)
+}
+
+fn projections() -> bool {
+    let mut nodes = ChunkSeq::new[ExprNode]();
+    nodes.push(ExprNode { kind: 1, start: 2, end: 3, a: 4, b: 5, c: 6, d: 7, e: 8 });
+    let mut values = ChunkSeq::new[Lit]();
+    values.push(Lit { kind: 9, neg: true, bits: MAX_WORD, hi: 10 });
+    let n = node_at(in nodes, 0);
+    let v = value_at(in values, 0);
+    n.kind == 1 && n.start == 2 && n.end == 3 && n.a == 4 && n.b == 5
+        && n.c == 6 && n.d == 7 && n.e == 8
+        && v.kind == 9 && v.neg && v.bits == MAX_WORD && v.hi == 10
+        && node_at(in nodes, 1).kind == 0 && value_at(in values, 1).bits == 0
+}
+
+fn test_value(in source: Str, expected: bool, bits: u64) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    if node_at(in a.exprs.items, none()).kind != 0 || value_at(in a.lits.items, none()).kind != 0 {
+        return false;
+    }
+    if arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), none()) {
+        return false;
+    }
+    let f = fn_node_at(in a, item_at(in a, 0).node);
+    let id = expr_at(in a, f.body).b;
+    let suffix = arena_suffix(
+        in |i| node_at(in a.exprs.items, i), in a.names.starts,
+        in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
+    );
+    let parsed_suffix = match fold_integer_suffix_kind(in a, id) {
+        Some(kind) => arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), kind),
+        None => false,
+    };
+    let tags = ArenaSyntax {
+        absent: none(), block_kind: EX_BLOCK, call_kind: EX_CALL, field_kind: EX_FIELD,
+        word_type: U64_CODE, integer_kind: LIT_INT
+    };
+    let read = arena_checked_word(
+        in |i| node_at(in a.exprs.items, i),
+        in |i| value_at(in a.lits.items, i),
+        in |lo, hi| U64_CODE,
+        in tags,
+        in a.names.starts, in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
+    );
+    if parsed_suffix != suffix { return false; }
+    match read {
+        Some(v) => expected && bits == v,
+        None => !expected,
+    }
+}
+
+pub fn main() -> u64 {
+    if !test_value("fn f() -> u64 { 0u64 }", true, 0) { return 1; }
+    if !test_value("fn f() -> u64 { 18446744073709551615u64 }", true, MAX_WORD) { return 2; }
+    if !test_value("fn f() -> u64 { 18446744073709551616u64 }", false, 0) { return 3; }
+    if !test_value("fn f() -> u64 { 42 }", false, 0) { return 4; }
+    if !test_value("fn f() -> u64 { widen_u64(42) }", false, 0) { return 5; }
+    if !test_value("fn f() -> u64 { 42u32 }", false, 0) { return 6; }
+    if !test_value("fn f() -> u64 { -42i64 }", false, 0) { return 7; }
+    if !test_value("fn f() -> u64 { 0x2Au64 }", true, 42) { return 8; }
+    if !projections() { return 9; }
+    if !installs() { return 10; }
+    if !eligibility() { return 11; }
+    if !traversal() { return 12; }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena-word";
+        let component = build(
+            stem,
+            &manifest(stem, &[], &["ast", "egraph", "optimize"]),
+            PROBE,
+        )
+        .unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
+#[test]
+fn tail_arena_type_rows_refuse_narrowing_and_conflicts() {
+    const PROBE: &str = r#"
+use @vesper/optimize::input::{TypeRow, type_code, append_type_row, type_rows_ready, checked_type_rows};
+
+const TRIAL_ROWS: u64 = 4097;
+
+fn check(first: u64, last: u64, code: u64, valid: bool) -> bool {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(2);
+    words.push(3);
+    words.push(first);
+    words.push(last);
+    words.push(code);
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let first_ok = append_type_row(inout rows, in words, true);
+    if !first_ok || type_rows_ready(in rows, in words, first_ok) { return false; }
+    let second_ok = append_type_row(inout rows, in words, first_ok);
+    if type_rows_ready(in rows, in words, second_ok) != valid { return false; }
+    let (accepted, result) = checked_type_rows(in words);
+    if accepted != valid || result.len() != rows.len() { return false; }
+    words.push(0);
+    let (unchecked, truncated) = checked_type_rows(in words);
+    !unchecked && truncated.len() == rows.len() && !type_rows_ready(in rows, in words, true)
+}
+
+pub fn main() -> u64 {
+    if !check(1, 2, 3, true) { return 1; }
+    if !check(1, 2, 4, false) { return 2; }
+    if !check(1, 1, 3, false) { return 3; }
+    if !check(0, 2, 3, false) { return 4; }
+    if !check(4, 2, 3, false) { return 5; }
+    if !check(3, 4, 259, false) { return 6; }
+    if !check(4294967296, 4294967297, 3, false) { return 7; }
+    if !check(3, 4294967296, 3, false) { return 8; }
+    if !check(4294967295, 4294967295, 255, true) { return 9; }
+    if !check(1, 3, 1, true) { return 10; }
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let words = ChunkSeq::new[u64]();
+    if !type_rows_ready(in rows, in words, true) { return 11; }
+    if append_type_row(inout rows, in words, true) { return 12; }
+    let (empty, none) = checked_type_rows(in words);
+    if !empty || none.len() != 0 { return 13; }
+    let mut data = ChunkSeq::new[u64]();
+    for i in 0..TRIAL_ROWS {
+        data.push(i);
+        data.push(i +% 1);
+        data.push(3);
+    }
+    let (ready, table) = checked_type_rows(in data);
+    if !ready || table.len() != TRIAL_ROWS { return 14; }
+    if type_code(in table, wrapping_u32(TRIAL_ROWS -% 1), wrapping_u32(TRIAL_ROWS)) != 3 { return 15; }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena-rows";
+        let component = build(stem, &manifest(stem, &[], &["optimize"]), PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
+#[test]
+fn tail_arena_checker_window_checks_bounds_before_allocating() {
+    const STEM: &str = "arena-window";
+    const PROBE: &str = r#"
+use @vesper/check-data::world::{SpanRow};
+use @vesper/check-lower-input::{optimizer_window, NO_SPAN_LIMIT};
+
+fn selected(in rows: ChunkSeq[SpanRow], lo: u64, hi: u64, start: u64, end: u64) -> bool {
+    let answer = match optimizer_window(in rows, lo, hi) {
+        None => return false,
+        Some(value) => value,
+    };
+    let (first, last, count) = answer;
+    first == start && last == end && count == end -% start
+}
+
+pub fn main() -> u64 {
+    let mut rows = ChunkSeq::new[SpanRow]();
+    if !selected(in rows, 0, NO_SPAN_LIMIT, 0, 0) { return 1; }
+    rows.push(SpanRow { start: 0, end: 1, ty: 1 });
+    rows.push(SpanRow { start: 5, end: 6, ty: 2 });
+    rows.push(SpanRow { start: 5, end: 7, ty: 3 });
+    rows.push(SpanRow { start: NO_SPAN_LIMIT, end: NO_SPAN_LIMIT, ty: 4 });
+    if !selected(in rows, 5, 5, 1, 3) { return 2; }
+    if !selected(in rows, 1, 4, 1, 1) { return 3; }
+    if !selected(in rows, NO_SPAN_LIMIT, NO_SPAN_LIMIT, 3, 4) { return 4; }
+    if !selected(in rows, 0, NO_SPAN_LIMIT -% 1, 0, 3) { return 5; }
+    if let Some(_) = optimizer_window(in rows, NO_SPAN_LIMIT, 0) { return 6; }
+    if let Some(_) = optimizer_window(in rows, 4, 3) { return 7; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["check-data", "check-lower-input"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries() {
+    const PROBE: &str = r#"
+use @vesper/optimize::input::{TypeRow, type_code, span_code};
+
+pub fn main() -> u64 {
+    let mut rows = ChunkSeq::new[TypeRow]();
+    if type_code(in rows, 1, 3) != 0 { return 1; }
+    rows.push(TypeRow { start: 1, end: 2, code: 2 });
+    rows.push(TypeRow { start: 1, end: 3, code: 3 });
+    rows.push(TypeRow { start: 1, end: 3, code: 4 });
+    rows.push(TypeRow { start: 4, end: 5, code: 5 });
+    // The old binary search reads the upper middle of this even-sized
+    // interval first. Conflicting duplicates expose a change in that rule.
+    if type_code(in rows, 1, 2) != 2 || type_code(in rows, 1, 3) != 4
+        || type_code(in rows, 4, 5) != 5 || type_code(in rows, 1, 4) != 0
+        || type_code(in rows, 0, 1) != 0 || type_code(in rows, 5, 6) != 0
+    { return 2; }
+    let max: u64 = 18446744073709551615;
+    let last = span_code(
+        in |in _rows, i| Some(TypeRow { start: if i == max -% 1 { 1 } else { 0 }, end: 1, code: 42 }),
+        in rows, max, 1, 1
+    );
+    let first = span_code(
+        in |in _rows, i| Some(TypeRow { start: if i == 0 { 0 } else { 1 }, end: 1, code: 42 }),
+        in rows, max, 0, 1
+    );
+    if last != 42 || first != 42 { return 3; }
+    let hole = span_code(in |in _rows, i| if i == 1 { None } else {
+        Some(TypeRow { start: 0, end: 1, code: 42 })
+    }, in rows, 2, 0, 1);
+    if hole != 0 { return 4; }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena-spans";
+        let component = build(stem, &manifest(stem, &[], &["optimize"]), PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
+#[test]
+fn tail_arena_witness_checks_the_extracted_bump() {
+    const PROBE: &str = r#"
+use @vesper/egraph::arena::{
+    ArenaRequest, ArenaBump, ArenaPattern, ArenaNode, ArenaLiteral, ArenaSyntax, BYTE_ALIGNMENT,
+    CAPABILITY, STATE, WORK, ADDRESS, BUMP, decode_arena,
+    arena_space, arena_stage, arena_rollback, arena_commit,
+    ArenaList, ArenaArgument, ArenaBinder, arena_length, arena_entry, arena_argument, arena_binding,
+    ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
+    arena_declarations, arena_word, check_arena_bump, check_arena_install, check_arena_pattern
+};
+use @vesper/egraph::tail_arena::{checked_candidate, checked_proposal, fuse_tail_arena, search_arena};
+use @vesper/egraph::graph::{egraph_new};
+
+// Congruence makes new work during rebuilding. Merging two leaves
+// merges equal unary parents and their parents on the same pending stack.
+fn graph_rebuild() -> bool {
+    let mut arity = ChunkSeq::new[u8]();
+    arity.push(0);
+    arity.push(1);
+    arity.push(2);
+    let mut graph = egraph_new(in arity);
+    if graph.rebuild() != 0 || graph.live_count() != 0 { return false; }
+    let left = graph.add(0, -1, 0, 0);
+    let right = graph.add(0, 1, 0, 0);
+    let a = graph.add(1, 0, left, 0);
+    let b = graph.add(1, 0, right, 0);
+    let p = graph.add(2, 0, a, left);
+    let q = graph.add(2, 0, b, right);
+    let other = graph.add(2, 0, left, a);
+    if !graph.union(left, right) || graph.rebuild() != 2 { return false; }
+    if graph.find(a) != graph.find(b) || graph.find(p) != graph.find(q)
+        || graph.find(p) == graph.find(other) || graph.live_count() != 4 {
+        return false;
+    }
+    let edge = graph.class_start(graph.find(p));
+    graph.node_op(edge) == 2 && graph.node_child(edge, 0) == graph.find(a)
+        && graph.node_child(edge, 1) == graph.find(left)
+        && graph.rebuild() == 0
+}
+
+fn matches_handler(kind: u8, binder: u8, present: bool, label: u32, args: u64) -> bool {
+    let selected = arena_handler(
+        in |i| ArenaNode {
+            kind, a: i +% 1, b: i +% 2, c: 0, d: 0, e: 0, start: 0, end: 0
+        },
+        in |i| if i == 9 { binder } else { 0 },
+        in |i| if i == 8 && present {
+            Some(ArenaEffect { name: 4, label, args: 3 })
+        } else { None },
+        in |i| if i == 3 { args } else { 1 },
+        16, 2, 0, 7
+    );
+    match selected {
+        Some(e) => e.name == 4 && e.label == 5,
+        None => false,
+    }
+}
+
+fn resolution(decl: ArenaDecl, seen: bool, operation: u32, input: u32, result: u32) -> bool {
+    let valid = arena_signature(
+        in |i| if i == 2 || i == 3 { 1 } else { 0 },
+        in |list, i| if i == 0 { list +% 10 } else { 0 },
+        in |i| if i == 12 {
+            Some(ArenaOp { name: operation, generics: 0, params: 3, result })
+        } else { None },
+        in |i| if i == 13 { Some(input) } else { None },
+        in |i| i == 6,
+        in decl, 8
+    );
+    match arena_declaration(in |d| valid && d.name == 4, 4, seen, Some(decl)) {
+        Some(next) => next,
+        None => false,
+    }
+}
+
+fn decoded(
+    in r: ArenaRequest, in ops: ChunkSeq[u32], in data: ChunkSeq[i64],
+    in lhs: ChunkSeq[u32], in rhs: ChunkSeq[u32]
+) -> bool {
+    match decode_arena(in r, in ops, in data, in lhs, in rhs) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn plan_probe() -> bool {
+    if !graph_rebuild() { return false; }
+    let mut ops = ChunkSeq::new[u32]();
+    let mut data = ChunkSeq::new[i64]();
+    let mut lhs = ChunkSeq::new[u32]();
+    let mut rhs = ChunkSeq::new[u32]();
+    let r = ArenaRequest {
+        handler: 0, token: 9223372036854775808, cursor: 5, limit: 11, alignment: 4, bytes: 3
+    };
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    if checked_proposal(in r, sink None).is_some() { return false; }
+    let candidate = match checked_candidate(in r) {
+        Some(value) => value,
+        None => return false,
+    };
+    let mut plan = match search_arena(in r, in candidate) {
+        Some(found) => found,
+        None => return false,
+    };
+    plan.expr_child1.clear();
+    if checked_proposal(in r, sink Some(plan)).is_some() { return false; }
+    // Actual extractor postorder. High-bit tokens use signed storage.
+    ops.push(WORK);
+    ops.push(ADDRESS);
+    ops.push(CAPABILITY);
+    ops.push(STATE);
+    ops.push(BUMP);
+    data.push(6);
+    data.push(8);
+    data.push(0);
+    data.push(wrapping_i64(r.token));
+    data.push(11);
+    lhs.push(0);
+    lhs.push(0);
+    lhs.push(0);
+    lhs.push(2);
+    lhs.push(3);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(1);
+    match decode_arena(in r, in ops, in data, in lhs, in rhs) {
+        Some(b) => {
+            if b.token != r.token || b.address != 8 || b.next != 11 || b.work != 6 {
+                return false;
+            }
+        },
+        None => return false,
+    }
+    for i in 0..ops.len() {
+        let old = ops.try_get(i).unwrap_or(0);
+        ops.try_set(i, 99);
+        if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+        ops.try_set(i, old);
+        let word = data.try_get(i).unwrap_or(0);
+        data.try_set(i, 1);
+        if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+        data.try_set(i, word);
+    }
+    // An invalid index must never synthesize a zero-valued capability.
+    lhs.try_set(3, 4294967295);
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    lhs.try_set(3, 2);
+    rhs.try_set(4, 4);
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    rhs.try_set(4, 1);
+    if !decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    rhs.truncate(4);
+    !decoded(in r, in ops, in data, in lhs, in rhs)
+}
+
+fn update_probe() -> bool {
+    let mut nodes = ChunkSeq::new[ArenaNode]();
+    let mut values = ChunkSeq::new[ArenaLiteral]();
+    let head = ArenaNode {
+        kind: 16, a: 1, b: 2, c: 3, d: 4, e: 5, start: 6, end: 7
+    };
+    nodes.push(head);
+    nodes.push(head);
+    let absent: u32 = 4294967295;
+    if !arena_space(4294967290, 4294967293, absent)
+        || arena_space(4294967291, 0, absent)
+        || arena_space(0, 4294967294, absent)
+        || arena_space(18446744073709551615, 0, absent)
+        || arena_space(0, 18446744073709551615, absent)
+    {
+        return false;
+    }
+    let request = ArenaRequest {
+        handler: 0, token: 2, cursor: 10, limit: 13, alignment: 1, bytes: 3
+    };
+    let bump = match fuse_tail_arena(in request) {
+        Some(b) => b,
+        None => return false,
+    };
+    let (state, body) = arena_stage[ArenaNode, ArenaLiteral](
+        inout nodes, inout values, in |e| e, in |lit| lit, head, head, head, head, 1, in bump
+    );
+    let answer: u32 = 5;
+    let wrong_id = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 1, state, body, in request, in bump, 10, 13
+    );
+    let wrong_state = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 0, state, body, in request, in bump, 10, 14
+    );
+    arena_rollback[ArenaNode, ArenaLiteral](inout nodes, inout values, 2, 0);
+    let unchanged = nodes.len() == 2 && nodes.try_get(0).unwrap_or(head).d == 4
+        && values.len() == 0;
+    let (next_state, next_body) = arena_stage[ArenaNode, ArenaLiteral](
+        inout nodes, inout values, in |e| e, in |lit| lit, head, head, head, head, 1, in bump
+    );
+    if next_state != state || next_body != body { return false; }
+    let accepted = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 0, state, body, in request, in bump, 10, 13
+    );
+    let now = nodes.try_get(0).unwrap_or(head);
+    let missing = ArenaLiteral { kind: 0, neg: true, bits: 0, hi: 1 };
+    !wrong_id && !wrong_state && unchanged && accepted
+        && nodes.len() == 7 && values.len() == 2
+        && state == 3 && body == 6
+        && now.c == state && now.d == body && now.b == 2 && now.e == 5
+        && nodes.try_get(1).unwrap_or(head).d == 4
+        && nodes.try_get(2).unwrap_or(head).a == 0
+        && nodes.try_get(3).unwrap_or(head).b == 2
+        && nodes.try_get(4).unwrap_or(head).a == 1
+        && nodes.try_get(5).unwrap_or(head).b == 4
+        && nodes.try_get(6).unwrap_or(head).b == answer
+        && values.try_get(0).unwrap_or(missing).bits == 13
+        && values.try_get(1).unwrap_or(missing).bits == 10
+}
+
+fn list_probe() -> bool {
+    let mut spans = ChunkSeq::new[ArenaList]();
+    spans.push(ArenaList { first: 0, len: 1 });
+    spans.push(ArenaList { first: 1, len: 1 });
+    spans.push(ArenaList { first: 4294967295, len: 2 });
+    let mut pool = ChunkSeq::new[u32]();
+    pool.push(10);
+    pool.push(11);
+    let absent: u32 = 4294967295;
+    let mut args = ChunkSeq::new[ArenaArgument]();
+    args.push(ArenaArgument { explicit: false, projections: 0, expr: 7 });
+    args.push(ArenaArgument { explicit: true, projections: 0, expr: 8 });
+    args.push(ArenaArgument { explicit: false, projections: 1, expr: 9 });
+    let mut names = ChunkSeq::new[ArenaBinder]();
+    names.push(ArenaBinder { kind: 2, name: 19 });
+    arena_length[ArenaList](in spans, in |r| r, 1) == 1
+        && arena_length[ArenaList](in spans, in |r| r, 3) == 0
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 0, 0) == 10
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 0, 1) == absent
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 1, 0) == 11
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 2, 1) == absent
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 1, 18446744073709551615) == absent
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 0) == 7
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 1) == absent
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 2) == absent
+        && arena_binding[ArenaBinder](in names, in |r| r, 2, absent, 0) == 19
+        && arena_binding[ArenaBinder](in names, in |r| r, 3, absent, 0) == absent
+        && arena_binding[ArenaBinder](in names, in |r| r, 2, absent, 1) == absent
+}
+
+fn scan_row(i: u64, hit: u64, extra: u64, invalid: u64, unavailable: u64) -> Option[ArenaDecl] {
+    if i == unavailable {
+        None
+    } else {
+        let name = if i == hit || i == extra { 1u32 } else { 0u32 };
+        Some(ArenaDecl { name, linear: i != invalid, generics: 0, ops: 0 })
+    }
+}
+
+fn declaration_scan(n: u64, hit: u64, extra: u64, invalid: u64, unavailable: u64) -> bool {
+    arena_declarations(
+        in |i| scan_row(i, hit, extra, invalid, unavailable),
+        in |d| d.linear,
+        1,
+        n
+    )
+}
+
+fn scan_probe() -> bool {
+    declaration_scan(1, 0, 1, 1, 1)
+        && !declaration_scan(0, 0, 0, 0, 0)
+        && !declaration_scan(1, 0, 1, 0, 1)
+        && !declaration_scan(3, 1, 2, 3, 3)
+        && !declaration_scan(3, 1, 3, 3, 2)
+        && !declaration_scan(3, 1, 3, 3, 0)
+        && !declaration_scan(3, 3, 3, 3, 3)
+        && declaration_scan(3, 1, 3, 3, 3)
+        && declaration_scan(1000000, 999999, 1000000, 1000000, 1000000)
+}
+
+fn operator_probe() -> bool {
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    offsets.push(2);
+    offsets.push(4);
+    let valid = "<=+%";
+    let wrong = ">=+%";
+    let short = "<=+";
+    let plain = "<=+ ";
+    arena_operators(in offsets, in valid.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in valid.as_bytes(), 1, 0, 1)
+        && !arena_operators(in offsets, in valid.as_bytes(), 2, 1, 0)
+        && !arena_operators(in offsets, in wrong.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in short.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in plain.as_bytes(), 2, 0, 1)
+}
+
+fn handler_probe() -> bool {
+    let decl = ArenaDecl { name: 4, linear: true, generics: 0, ops: 2 };
+    let unrelated = ArenaDecl { name: 1, linear: false, generics: 2, ops: 0 };
+    let mut changed = decl;
+    changed.linear = false;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    changed = decl;
+    changed.generics = 2;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    changed = decl;
+    changed.ops = 3;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    matches_handler(16, 2, true, 5, 0)
+        && !matches_handler(0, 2, true, 5, 0)
+        && !matches_handler(16, 0, true, 5, 0)
+        && !matches_handler(16, 2, false, 5, 0)
+        && !matches_handler(16, 2, true, 0, 0)
+        && !matches_handler(16, 2, true, 5, 1)
+        && resolution(decl, false, 8, 6, 6)
+        && !resolution(decl, true, 8, 6, 6)
+        && !resolution(decl, false, 7, 6, 6)
+        && !resolution(decl, false, 8, 0, 6)
+        && !resolution(decl, false, 8, 6, 0)
+        && resolution(unrelated, true, 8, 6, 6)
+        && !resolution(unrelated, false, 8, 6, 6)
+}
+
+fn word_probe(negative: bool, high: u64, ty: u8, kind: u8) -> bool {
+    let syntax = ArenaSyntax {
+        absent: 0, block_kind: 5, call_kind: 6, field_kind: 7, word_type: 3, integer_kind: 1
+    };
+    let (bits, valid) = arena_word(
+        in |id| ArenaNode {
+            kind: 0, a: id +% 3, b: id +% 1, c: 0, d: 0, e: 0, start: id, end: id +% 2
+        },
+        in |id| ArenaLiteral {
+            kind, neg: negative, bits: widen_u64(id), hi: high
+        },
+        in |start, end| if start == 5 && end == 7 { ty } else { 0 },
+        in syntax,
+        5
+    );
+    valid && bits == 9
+}
+
+fn bindings() -> bool {
+    let base = ArenaPattern {
+        label: 1, receiver: 1, operation: 2, clause: 2,
+        amount: 3, position: 4, continuation: 5, le: 6, add: 7,
+        comparison: 6, guard_op: 7, guard_left: 4, guard_right: 3,
+        callee: 5, answer: 4, update_op: 7, update_left: 4, update_right: 3
+    };
+    if !check_arena_pattern(in base) { return false; }
+    let mut m = base;
+    m.receiver = 2;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.operation = 1;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.amount = 4;
+    m.guard_right = 4;
+    m.update_right = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.continuation = 4;
+    m.callee = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.continuation = 3;
+    m.callee = 3;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.callee = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.comparison = 7;
+    m.le = 7;
+    !check_arena_pattern(in m)
+}
+
+fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, address: u64, next: u64) -> bool {
+    let request = ArenaRequest { handler: 7, token: 9, cursor, limit, alignment, bytes };
+    match fuse_tail_arena(in request) {
+        None => !accept,
+        Some(bump) => {
+            let mut changed = bump;
+            changed.handler = 8;
+            let wrong_handler = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.token = 8;
+            let stale = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.address = bump.address +% 1;
+            let shifted = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.work = bump.work +% 1;
+            let mischarged = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.next = bump.next -% 1;
+            let installed = check_arena_install(in request, in bump, address, next);
+            accept && bump.address == address && bump.next == next
+                && installed == (alignment == BYTE_ALIGNMENT)
+                && !check_arena_install(in request, in bump, address +% 1, next)
+                && !check_arena_install(in request, in bump, address, next +% 1)
+                && !check_arena_install(in request, in changed, address, changed.next)
+                && !mischarged && bump.work == next -% cursor
+                && check_arena_bump(in request, in bump)
+                && !wrong_handler && !stale && !shifted && !check_arena_bump(in request, in changed)
+        },
+    }
+}
+
+pub fn main() -> u64 {
+    let last: u64 = 18446744073709551615;
+    if bindings() && handler_probe() && operator_probe() && list_probe() && scan_probe() && update_probe() && plan_probe()
+        && word_probe(false, 0, 3, 1)
+        && !word_probe(true, 0, 3, 1)
+        && !word_probe(false, 1, 3, 1)
+        && !word_probe(false, 0, 2, 1)
+        && !word_probe(false, 0, 3, 2)
+        && case(5, 11, 4, 3, true, 8, 11)
+        && case(8, 12, 1, 4, true, 8, 12)
+        && case(6, 12, 3, 6, true, 6, 12)
+        && case(last, last, 1, 0, true, last, last)
+        && case(0, last, last, last, true, 0, last)
+        && case(1, last, last, 2, false, 0, 0)
+        && case(5, 10, 4, 3, false, 0, 0)
+        && case(1, 8, 0, 1, false, 0, 0)
+        && case(last, last, 2, 0, false, 0, 0)
+        && case(last, last, 1, 1, false, 0, 0)
+    { 0 } else { 1 }
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena";
+        let component = build(stem, &manifest(stem, &[], &["egraph"]), PROBE).unwrap();
+        // Include the million-row declaration scan with its indirect callback.
+        const SCAN_ROWS: u64 = 1_000_000;
+        const FUEL_PER_ROW: u64 = 1_500;
+        let ctx = Ctx {
+            fuel: Some(SCAN_ROWS * FUEL_PER_ROW),
+            ..Ctx::default()
+        };
+        assert_eq!(run(&component, &ctx).unwrap(), 0);
+    });
+}
+
+#[test]
+fn tail_arena_checked_source_specialization_preserves_both_observables() {
+    const PROBE: &str = r#"
+use @vesper/ast::{
+    Ast, EX_CALL, EX_UNARY, expr_at, fn_node_at, item_at, lit_at
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{optimizer_types};
+use @vesper/optimize::{optimize_checked};
+use @vesper/optimize::input::{checked_type_rows};
+use @vesper/optimize::arena_match::{ArenaPlans, interner_request, publish_body, rewrite_module};
+use @vesper/optimize::tail_arena::{
+    arena_syntax, arena_tags, arena_operator_ids, match_kinds, specialize_operators,
+    specialize_tail_arenas
+};
+use @vesper/egraph::tail_arena::{fuse_tail_arena};
+use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-lower-input::{run_lowering_of};
+use @vesper/place-ir-lower::ast::{read_ast};
+use @vesper/place-ir-lower::lower::{l_new, lower_all};
+use @vesper/run-input::{run_checked};
+use @vesper/run::{RUN_OK};
+
+const WORD_CODE: u64 = 3;
+const ALIASED_WORD_CODE: u64 = 259;
+const EXPRS_PER_INSTALL: u64 = 5;
+const LITS_PER_INSTALL: u64 = 2;
+const INPUT_PRODUCED: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const TEST_FUEL: u64 = 100000;
+const ENTRY: Str = "check";
+const TRUE: Str = "true";
+
+fn evaluate(in text: Str, in a: Ast) -> bool {
+    let words = run_lowering_of(in text, in a).words;
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 1..words.len() {
+        let mut rest = words.try_get(i).unwrap_or(0);
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(rest));
+            rest = wrapping_shr_u64(rest, BYTE_BITS);
+        }
+    }
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 { return false; }
+    let answer = run_checked(in text, inout l, in ENTRY, TEST_FUEL);
+    if answer.status != RUN_OK || answer.message.len() != TRUE.len() { return false; }
+    for i in 0..TRUE.len() {
+        if answer.message.try_get(i).unwrap_or(0) != TRUE.as_bytes().try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+const ALLOCATOR_ITEM: u64 = 1;
+const BUMP: Str = "k(p, p +% n)";
+const CHECK: Str = "p +% n <= 12u64";
+const REQUEST: Str = "h.allocate(4u64)";
+const INITIAL: Str = "8u64";
+
+fn selected(in a: Ast, expected: bool, address: u64, next: u64) -> bool {
+    let item = item_at(in a, ALLOCATOR_ITEM);
+    let entry = fn_node_at(in a, item.node);
+    let handler = expr_at(in a, expr_at(in a, entry.body).b);
+    let state = expr_at(in a, handler.c);
+    let body = expr_at(in a, expr_at(in a, handler.d).b);
+    if state.kind != EX_UNARY || lit_at(in a, expr_at(in a, state.b).a).bits != next {
+        return false;
+    }
+    if !expected {
+        return body.kind == EX_CALL;
+    }
+    body.kind == EX_UNARY && lit_at(in a, expr_at(in a, body.b).a).bits == address
+}
+
+fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
+    let parsed = lower_source(in text);
+    let mut checked = optimizer_types(in text, sink parsed.ast)?;
+    let (valid, types) = checked_type_rows(in checked.codes);
+    if !valid { return Some(false); }
+    let item = item_at(in checked.ast, ALLOCATOR_ITEM);
+    let body = fn_node_at(in checked.ast, item.node).body;
+    let id = expr_at(in checked.ast, body).b;
+    let syntax = arena_syntax();
+    let kinds = match_kinds(in syntax);
+    let tags = arena_tags(in checked.ast)?;
+    let r = interner_request(in checked.ast, in kinds, in types, in syntax, in tags, id)?;
+    let b = fuse_tail_arena(in r)?;
+    let nodes = checked.ast.exprs.len();
+    let lits = checked.ast.lits.len();
+    let (le, add) = arena_operator_ids(in checked.ast.names)?;
+    if le != tags.le || add != tags.add || le == add { return Some(false); }
+    // A valid prefix followed by an incomplete row must leave both the
+    // original body and the complete rows available to later passes.
+    checked.codes.push(0);
+    let (changed, prefix) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    if changed || prefix.len() != types.len() ||
+        !selected(in checked.ast, false, address, address) { return Some(false); }
+    // A missing or swapped pair must never authorize this valid proposal.
+    if specialize_operators(inout checked.ast, in types, None, in ArenaPlans::Supplied(Some(b))) {
+        return Some(false);
+    }
+    if specialize_operators(inout checked.ast, in types, Some((add, le)), in ArenaPlans::Supplied(Some(b))) {
+        return Some(false);
+    }
+    let mut bad = b;
+    bad.work = b.work +% 1;
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
+        return Some(false);
+    }
+    bad = b;
+    bad.handler = b.handler +% 1;
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
+        return Some(false);
+    }
+    // The traversal itself must reject missing and forged proposals.
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in ArenaPlans::Supplied(None)) { return Some(false); }
+    let forged = bad;
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in ArenaPlans::Supplied(Some(forged))) { return Some(false); }
+    if nodes != checked.ast.exprs.len() || lits != checked.ast.lits.len() ||
+        !selected(in checked.ast, false, address, address) { return Some(false); }
+    if !publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
+        return Some(false);
+    }
+    // No stale replay, including zero-length requests that leave the cursor unchanged.
+    let count = checked.ast.exprs.len();
+    let words = checked.ast.lits.len();
+    if count != nodes +% EXPRS_PER_INSTALL || words != lits +% LITS_PER_INSTALL {
+        return Some(false);
+    }
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
+        return Some(false);
+    }
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in ArenaPlans::Supplied(Some(b))) { return Some(false); }
+    Some(count == checked.ast.exprs.len() && words == checked.ast.lits.len() &&
+        selected(in checked.ast, true, address, next))
+}
+
+fn sample(
+    in state: Str, in call: Str, in guard: Str, in success: Str, in result: Str,
+    expected: bool, address: u64, next: u64
+) -> bool {
+    let mut source = String::new();
+    source.push_str("linear effect Heap { fn allocate(size: u64) -> u64; } ");
+    source.push_str("pub fn main() -> u64 { handle h: Heap state cursor = ");
+    source.push_str(in state);
+    source.push_str(" in { ");
+    source.push_str(in call);
+    source.push_str(" } with { return (x, s) => x +% s, allocate(n, p, k) => if ");
+    source.push_str(in guard);
+    source.push_str(" { ");
+    source.push_str(in success);
+    source.push_str(" } else { k(p, p) }, } } fn check() -> bool { main() == ");
+    source.push_str(in result);
+    source.push_str(" }");
+    if expected {
+        if !publication(source.as_str(), address, next).unwrap_or(false) { return false; }
+        // An untyped parse has the same spelling but supplies no operand evidence.
+        let parsed = lower_source(source.as_str());
+        let absent = ChunkSeq::new[u64]();
+        let (untyped, _) = optimize_checked(sink parsed.ast, in absent, in absent);
+        if !selected(in untyped, false, address, address) { return false; }
+    }
+    if expected && address != next {
+        // Every word operand would still appear to have type u64 after
+        // narrowing an out-of-range code with the same low byte.
+        let parsed = lower_source(source.as_str());
+        let mut forged = match optimizer_types(source.as_str(), sink parsed.ast) {
+            Some(r) => r,
+            None => return false,
+        };
+        let mut changed = false;
+        for i in 0..(forged.codes.len() / CHECKED_ROW_WORDS) {
+            let at = i *% CHECKED_ROW_WORDS +% ROW_PAYLOAD;
+            if forged.codes.try_get(at).unwrap_or(0) == WORD_CODE {
+                if !forged.codes.try_set(at, ALIASED_WORD_CODE) { return false; }
+                changed = true;
+            }
+        }
+        let (discarded, _) = optimize_checked(sink forged.ast, in forged.codes, in forged.inferred);
+        if !changed || !selected(in discarded, false, address, address) { return false; }
+    }
+    let parsed = lower_source(source.as_str());
+    let rows = match optimizer_types(source.as_str(), sink parsed.ast) {
+        Some(r) => r,
+        None => return false,
+    };
+    if !evaluate(source.as_str(), in rows.ast) { return false; }
+    let (a, changed) = optimize_checked(sink rows.ast, in rows.codes, in rows.inferred);
+    (!expected || changed) && selected(in a, expected, address, next) && evaluate(source.as_str(), in a)
+}
+
+fn push_handler(inout source: String, in name: Str, in request: Str) {
+    source.push_str("fn ");
+    source.push_str(in name);
+    source.push_str("() -> u64 { handle h: Heap state cursor = 8u64 in { ");
+    source.push_str(in request);
+    source.push_str(" } with { return (x, s) => x +% s, allocate(n, p, k) => if ");
+    source.push_str(in CHECK);
+    source.push_str(" { k(p, p +% n) } else { k(p, p) }, } } ");
+}
+
+// Two accepted bodies separated by a refusal. Replaying the whole module
+// must not append rows for the rewritten bodies or the rejected middle one.
+fn mixed_visits() -> bool {
+    let mut source = String::new();
+    source.push_str("linear effect Heap { fn allocate(size: u64) -> u64; } ");
+    push_handler(inout source, "first", in REQUEST);
+    push_handler(inout source, "refused", "h.allocate(5u64)");
+    push_handler(inout source, "last", in REQUEST);
+    source.push_str("fn check() -> bool { first() == 20 && refused() == 16 && last() == 20 }");
+    let parsed = lower_source(source.as_str());
+    let mut checked = match optimizer_types(source.as_str(), sink parsed.ast) {
+        Some(r) => r,
+        None => return false,
+    };
+    let nodes = checked.ast.exprs.len();
+    let lits = checked.ast.lits.len();
+    let (changed, _) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    if !changed { return false; }
+    let (again, _) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    !again && checked.ast.exprs.len() == nodes +% 2 *% EXPRS_PER_INSTALL &&
+        checked.ast.lits.len() == lits +% 2 *% LITS_PER_INSTALL && evaluate(source.as_str(), in checked.ast)
+}
+
+pub fn main() -> u64 {
+    if !sample(in INITIAL, in REQUEST, in CHECK, in BUMP, "20", true, 8, 12) { return 1; }
+    if !sample(in INITIAL, "h.allocate(0u64)", in CHECK, in BUMP, "16", true, 8, 8) { return 2; }
+    if !sample(in INITIAL, "h.allocate(5u64)", in CHECK, in BUMP, "16", false, 8, 8) { return 3; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% p)", "24", false, 8, 8) { return 4; }
+    if !sample(in INITIAL, in REQUEST, "p +% n < 12u64", in BUMP, "16", false, 8, 8) { return 5; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(n, p +% n)", "16", false, 8, 8) { return 6; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% n) +% 1u64", "21", false, 8, 8) { return 7; }
+    if !sample(in INITIAL, "h.allocate(18446744073709551615u64)", in CHECK, in BUMP,
+        "15", false, 8, 8) { return 8; }
+    if !sample(in INITIAL, "let n = 4u64; h.allocate(n)", in CHECK, in BUMP,
+        "20", false, 8, 8) { return 9; }
+    if !sample(in INITIAL, in REQUEST, "p -% n <= 12u64", in BUMP, "20", false, 8, 8) { return 10; }
+    if !sample(in INITIAL, in REQUEST, "n +% p <= 12u64", in BUMP, "20", false, 8, 8) { return 11; }
+    if !sample(in INITIAL, in REQUEST, "p +% p <= 12u64", in BUMP, "16", false, 8, 8) { return 12; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p -% n)", "12", false, 8, 8) { return 13; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, n +% n)", "16", false, 8, 8) { return 14; }
+    if !sample("18446744073709551615u64", "h.allocate(0u64)", "p +% n <= 18446744073709551615u64",
+        in BUMP, "18446744073709551614u64", true, 18446744073709551615, 18446744073709551615) { return 15; }
+    if !sample(in INITIAL, in REQUEST, "p +% 4u64 <= 12u64", in BUMP, "20", false, 8, 8) { return 16; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% 4u64)", "20", false, 8, 8) { return 17; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(8u64, p +% n)", "20", false, 8, 8) { return 18; }
+    if !sample(in INITIAL, in REQUEST, "p +% n <= 11u64", in BUMP, "16", false, 8, 8) { return 19; }
+    if !sample("0u64", "h.allocate(0u64)", "p +% n <= 0u64", in BUMP, "0", true, 0, 0) { return 20; }
+    if !mixed_visits() { return 21; }
+    0
+}
+"#;
+    const PACKAGES: &[&str] = &[
+        "optimize",
+        "egraph",
+        "ast",
+        "check-lower-input",
+        "check-data",
+        "place-ir-lower",
+        "run-input",
+        "run",
+    ];
+    with_large_stack(|| {
+        // This guest runs the checker, optimizer and both IR evaluations
+        // for each sample. Keep the inner evaluator separately bounded.
+        const SAMPLE_COUNT: u64 = 21;
+        // Each positive case also parses and checks a fresh AST for the
+        // rejection, installation and replay assertions in publication.
+        const PUBLICATION_CASES: u64 = 4;
+        const FUEL_PER_SAMPLE: u64 = 65_000_000;
+        const CHECKED_PIPELINE_FUEL: u64 = (SAMPLE_COUNT + PUBLICATION_CASES) * FUEL_PER_SAMPLE;
+        let stem = "tail-arena-checked-source";
+        let component = build(stem, &manifest(stem, &[], PACKAGES), PROBE).unwrap();
+        let ctx = Ctx {
+            fuel: Some(CHECKED_PIPELINE_FUEL),
+            ..Ctx::default()
+        };
+        assert_eq!(run(&component, &ctx).unwrap(), 0);
+    });
+}
+
+#[test]
+fn nested_call_owners_preserve_the_first_enclosing_graph() {
+    const PROBE: &str = r#"
+use @vesper/native-walk::calls::{instruction_owners};
+use @vesper/place-ir::{program_new, Program, FnRow, BlockRow, InstRow};
+
+fn graph(inout p: Program, at: u64, count: u64) {
+    p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: at, bc: count, ta: 0, tn: 0 });
+}
+
+fn block(inout p: Program, at: u64, count: u64) {
+    p.blocks.push(BlockRow { ha: 0, hn: 0, i0: at, ic: count, term: 0, ta: 0, tn: 0 });
+}
+
+// Reference the previous lookup, including graph order and half-open bounds.
+fn scan(in p: Program, i: u64) -> u64 {
+    for j in 0..p.fn_count() {
+        let f = p.function(j);
+        for k in f.b0..(f.b0 +% f.bc) {
+            let b = p.block(k);
+            if b.i0 <= i && i < b.i0 +% b.ic { return j; }
+        }
+    }
+    p.fn_count()
+}
+
+pub fn main() -> u64 {
+    let mut p = program_new();
+    if !instruction_owners(in p, true).is_empty() { return 1; }
+    let row = InstRow { dest: 0, ty: 0, s0: 0, s1: 0, has_token: 0,
+        tin: 0, tout: 0, fallible: 0, op: 0, a: 0, n: 0 };
+    p.insts.resize(12, row);
+    block(inout p, 8, 2);
+    block(inout p, 2, 3);
+    block(inout p, 0, 3);
+    block(inout p, 5, 0);
+    block(inout p, 9, 4);
+    block(inout p, 18446744073709551615, 2);
+    graph(inout p, 0, 2);
+    graph(inout p, 2, 0);
+    graph(inout p, 2, 4);
+    if !instruction_owners(in p, false).is_empty() { return 2; }
+    let owners = instruction_owners(in p, true);
+    if owners.len() != p.insts.len() { return 3; }
+    for i in 0..p.insts.len() {
+        if owners.try_get(i) != Some(scan(in p, i)) { return 4; }
+    }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let stem = "nested-call-owners";
+        let mut package = manifest(stem, &[], &["place-ir"]);
+        package.push_str(
+            "\"@vesper/native-walk\" = { version = \"^0.1\", path = \"/repo/packages/vesper-codegen-walk\" }\n",
+        );
+        let component = build(stem, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 42);
+    });
+}
+
+#[test]
+fn chapter_one_wal_exits_preserve_ownership() {
+    with_large_stack(|| {
+        let examples = repo().join("examples");
+        let wal = std::fs::read_to_string(examples.join("wal/src/lib.ves")).unwrap();
+        let component = build_std("wal-exits", &[], &wal);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+
+        let mut bad = std::fs::read_to_string(examples.join("rejected/error_unwind.ves")).unwrap();
+        bad.push_str(
+            r#"
+pub fn main() -> u64 {
+    handle Fail[i64] in { bad(); 0 } with {
+        return value => value,
+        raise(err, _) => 1,
+    }
+}
+"#,
+        );
+        let stem = "wal-unwind";
+        let error = build(stem, &manifest(stem, &[], &[]), &bad).unwrap_err();
+        assert!(error.contains("E0402") && error.contains("tx"), "{error}");
+    });
+}
+
+#[test]
+fn scope_checks_both_children_across_return_boundaries() {
+    const PAIR: &str = r#"
+use @vesper-std/core::pulse::{Pulse};
+copy struct Pair { a: u64, b: u64 }
+pub fn main() -> u64 {
+    let mut p = Pair { a: 0, b: 1 };
+    let (x, y) = Pulse::scope(|| { LEFT }, || { p.b });
+    x +% y
+}
+"#;
+    with_large_stack(|| {
+        for (stem, left) in [
+            ("scope-tail", "p.a = 41; p.a"),
+            ("scope-return", "p.a = 41; return p.a;"),
+            ("scope-early", "p.a = 41; if p.a == 41 { return 41; } p.a"),
+        ] {
+            let source = PAIR.replace("LEFT", left);
+            let overlap = source.replace("p.b", "p.a");
+            let error = build(stem, &manifest(stem, &["core"], &[]), &overlap).unwrap_err();
+            assert!(error.contains("E0301"), "{stem}: {error}");
+            let component = build_std(stem, &["core"], &source);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+    });
+}
+
+// Place a sequence at the logical heap limit using the compiler's heap
+// intrinsics. Only the final page needs to be touched. In both layouts
+// the first bit above a valid address is bit zero of an inline length.
+#[test]
+fn empty_views_at_heap_end_reject_writes() {
+    const ROOT: &str = r#"
+fn stage2_heap_limit() -> u64 { 0 }
+fn stage2_heap_reset(mark: u64) { }
+fn inspect(in empty: Slice[u64]) -> u64 {
+    empty.len()
+}
+pub fn main() -> u64 {
+    let header_bytes: u64 = 8;
+    stage2_heap_reset(stage2_heap_limit() -% header_bytes);
+    let words = ChunkSeq::new[u64]();
+    inspect(in words.as_slice())
+}
+"#;
+    const SUFFIX: &str = r#"
+fn stage2_heap_limit() -> u64 { 0 }
+fn stage2_heap_reset(mark: u64) { }
+fn inspect(inout empty: Slice[u64]) -> u64 {
+    if empty.try_set(0, 42) { 99 } else { empty.len() }
+}
+pub fn main() -> u64 {
+    let mut words = ChunkSeq::new[u64]();
+    let block_bytes: u64 = 40;
+    stage2_heap_reset(stage2_heap_limit() -% block_bytes);
+    words.push(1);
+    words.push(2);
+    words.push(3);
+    words.push(4);
+    inspect(inout words[4..4])
+}
+"#;
+    with_large_stack(|| {
+        let live = SUFFIX.replace("4..4", "3..4");
+        for (stem, source, expected) in [
+            ("empty-root", ROOT, 0),
+            ("empty-suffix", SUFFIX, 0),
+            ("last-word", &live, 99),
+        ] {
+            let manifest = manifest(stem, &[], &[]);
+            let narrow = build(stem, &manifest, source).unwrap();
+            let wide = support::programs::build_wide(stem, &manifest, source).unwrap();
+            for (layout, component) in [("memory32", narrow), ("memory64", wide)] {
+                assert_eq!(
+                    run(&component, &Ctx::default()).unwrap(),
+                    expected,
+                    "{stem} {layout}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn scoped_slice_access_preserves_sibling_and_frame_bytes() {
+    const PROGRAM: &str = r#"
+use @vesper-std/core::pulse::{Pulse};
+
+fn update(inout part: Slice[ITEM], value: ITEM) -> u64 {
+    let _ = part.try_set(0, value);
+    let _ = part.try_set(part.len(), 0);
+    let _ = part.try_set(18446744073709551615, 0);
+    let got = part.try_get(0).unwrap_or(0);
+    AS_WORD
+}
+
+fn split(inout s: Slice[ITEM], in mid: u64) -> u64 {
+    let (left, right) = Pulse::scope(
+        || { update(inout s[0..mid], 19) },
+        || { update(inout s[mid..2], 23) }
+    );
+    left +% right
+}
+
+pub fn main() -> u64 {
+    let mut s = ChunkSeq::new[ITEM]();
+    s.push(99);
+    s.push(0);
+    s.push(0);
+    s.push(99);
+    let result = split(inout s[1..3], 1);
+    if s.try_get(0).unwrap_or(0) != 99 || s.try_get(3).unwrap_or(0) != 99 {
+        return 0;
+    }
+    if s.try_get(1).unwrap_or(0) != 19 || s.try_get(2).unwrap_or(0) != 23 {
+        return 0;
+    }
+    result
+}
+"#;
+    with_large_stack(|| {
+        for (item, as_word) in [("u8", "widen_u64(got)"), ("u64", "got")] {
+            let stem = format!("scoped-slice-{item}");
+            let manifest = manifest(&stem, &["core"], &[]);
+            let source = PROGRAM.replace("ITEM", item).replace("AS_WORD", as_word);
+            let empty = source
+                .replace("1..3], 1", "1..3], 2")
+                .replace("!= 23", "!= 0");
+            for (case, expected) in [(&source, 42), (&empty, 19)] {
+                let narrow = build(&stem, &manifest, case).unwrap();
+                let wide = support::programs::build_wide(&stem, &manifest, case).unwrap();
+                for (layout, component) in [("memory32", narrow), ("memory64", wide)] {
+                    assert_eq!(
+                        run(&component, &Ctx::default()).unwrap(),
+                        expected,
+                        "{stem} {layout}"
+                    );
+                }
+            }
+            let overlap = source.replace("s[mid..2]", "s[0..2]");
+            let error = build(&stem, &manifest, &overlap).unwrap_err();
+            assert!(error.contains("E0301"), "{stem}: {error}");
+        }
+    });
+}
+
+const LOAN_CONFLICT: &str = "E0301";
+
+#[test]
+fn swap_loop_exchanges_pre_update_values_and_rejects_invalid_places() {
+    const FIXTURE: &str = include_str!("../../../tests/fixtures/lean_extract/swap_loop.ves");
+    const STEM: &str = "swap-loop";
+    const TYPE_MISMATCH: &str = "E0200";
+    // Compile each case as ordinary source so the package builder must
+    // check negative cases even when the CLI declines the test block.
+    let (definitions, tests) = FIXTURE.split_once("\ntest {").unwrap();
+    let case = move |name: &str| {
+        let header = format!("fn {name}(");
+        let start = tests.find(&header).unwrap();
+        let (body, _) = tests[start..].split_once("\n    }").unwrap();
+        format!("{definitions}\n{body}\n}}\n")
+    };
+    with_large_stack(move || {
+        let positive = case("empty_and_repeated")
+            + "pub fn main() -> u64 { if empty_and_repeated() { 42 } else { 0 } }";
+        let component = build_std(STEM, &[], &positive);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        for (name, code, args) in [
+            ("same_place", LOAN_CONFLICT, "inout columns"),
+            (
+                "different_types",
+                TYPE_MISMATCH,
+                "inout columns, inout count",
+            ),
+        ] {
+            let negative = format!(
+                "{}pub fn main() -> u64 {{
+                    let mut columns = Columns {{ left: ChunkSeq::new[u64](), right: ChunkSeq::new[u64]() }};
+                    let mut count: u64 = 0;
+                    {name}({args});
+                    count
+                }}", case(name)
+            );
+            let Err(error) = build(STEM, &manifest(STEM, &[], &[]), &negative) else {
+                panic!("accepted the reachable invalid swap {name}");
+            };
+            assert!(error.contains(code), "{name}: {error}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_use_the_parent_coordinates() {
+    const STEM: &str = "nested-slice-loans";
+    const SOURCE: &str = r#"
+fn patch(inout a: u64, inout b: u64) -> u64 {
+    a = 40;
+    b = 2;
+    a +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    xs.push(0);
+    s.push(sink xs);
+    patch(inout s[0..1][0][1], inout s[0][1])
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let wider = SOURCE
+            .replace(
+                "s.push(sink xs)",
+                "s.push(ChunkSeq::new[u64]()); s.push(sink xs)",
+            )
+            .replace(
+                "s[0..1][0][1], inout s[0][1]",
+                "s[0..2][1][1], inout s[1][1]",
+            );
+        let nested = wider.replace("[0..2][1][1]", "[0..2][1..2][0][1]");
+        for src in [
+            SOURCE.to_owned(),
+            SOURCE.replace(
+                "s[0..1][0][1], inout s[0][1]",
+                "s[0][1], inout s[0..1][0][1]",
+            ),
+            SOURCE.replace("s[0..1][0]", "s[0]"),
+            SOURCE.replace(
+                "patch(inout s[0..1][0]",
+                "let k: u64 = 0; patch(inout s[0..1][k]",
+            ),
+            wider.clone(),
+            nested.clone(),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [
+            SOURCE.replace("[0..1][0][1]", "[0..1][0][0]"),
+            wider.replace("[0..2][1][1]", "[0..2][1][0]"),
+            nested.replace("[1..2][0][1]", "[1..2][0][0]"),
+        ] {
+            let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_check_prefixes_at_each_stored_offset() {
+    const STEM: &str = "nested-loan-prefix";
+    const SOURCE: &str = r#"
+fn patch(inout a: ChunkSeq[u64], inout b: u64) -> u64 {
+    let _ = a.try_set(0, 40);
+    b = 2;
+    a.try_get(0).unwrap_or(0) +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut row = ChunkSeq::new[u64]();
+    row.push(0);
+    s.push(sink row);
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    xs.push(0);
+    s.push(sink xs);
+    patch(inout s[0], inout s[1][1])
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let parent = SOURCE.replace("inout s[0]", "inout s[1]");
+        let child = parent
+            .replace(
+                "inout a: ChunkSeq[u64], inout b: u64",
+                "inout b: u64, inout a: ChunkSeq[u64]",
+            )
+            .replace("inout s[1], inout s[1][1]", "inout s[1][1], inout s[1]");
+        let three = SOURCE
+            .replace("inout b: u64", "inout c: u64, inout b: u64")
+            .replace("inout s[1][1]", "inout s[1][0], inout s[1][1]");
+        // Keep loan indices absolute when an unrelated binding occupies
+        // the middle row. Either earlier projection can still conflict.
+        let interleaved = three
+            .replace("inout c: u64", "inout other: u64, inout c: u64")
+            .replace(
+                "    patch(inout s[0],",
+                "    let mut other = 0;\n    patch(inout s[0], inout other,",
+            );
+        for src in [
+            parent,
+            child,
+            interleaved.replace("inout s[1][1]", "inout s[1][0]"),
+            interleaved.replace("inout s[1][1]", "inout s[0][0]"),
+            three.replace("inout s[1][1]", "inout s[1][0]"),
+            three.replace("inout s[1][1]", "inout s[0..2][1][0..2][0]"),
+            three.replace("inout s[1][1]", "inout s[0..2][0][0..1][0]"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        let offsets = three.replace("inout s[1][1]", "inout s[1..2][0][1..2][0]");
+        for src in [SOURCE, &three, &offsets, &interleaved] {
+            let component = build_std(STEM, &[], src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_respect_call_boundaries_and_shared_reads() {
+    const STEM: &str = "nested-loan-conflict";
+    const CALL: &str = "CALL";
+    const SOURCE: &str = r#"
+fn get(in item: ChunkSeq[u64]) -> u64 {
+    item.try_get(0).unwrap_or(0)
+}
+fn add(inout a: ChunkSeq[u64], n: u64) -> u64 {
+    let _ = a.try_set(0, n +% 2);
+    a.try_get(0).unwrap_or(0)
+}
+fn patch(inout a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> u64 {
+    let _ = a.try_set(0, 40);
+    a.try_get(0).unwrap_or(0) +% b.try_get(0).unwrap_or(0)
+}
+fn pair(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> u64 {
+    get(in a) +% get(in b) +% 38
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(40);
+    s.push(sink xs);
+    let mut ys = ChunkSeq::new[u64]();
+    ys.push(2);
+    s.push(sink ys);
+    CALL
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let reversed = SOURCE.replace(
+            "inout a: ChunkSeq[u64], in b: ChunkSeq[u64]",
+            "in b: ChunkSeq[u64], inout a: ChunkSeq[u64]",
+        );
+        for src in [
+            SOURCE.replace(CALL, "patch(inout s[1], in s[1])"),
+            SOURCE.replace(CALL, "add(inout s[1], patch(inout s[0], in s[0]))"),
+            SOURCE.replace(CALL, "add(inout s[0], patch(inout s[0], in s[1]))"),
+            reversed.replace(CALL, "patch(in s[1], inout s[1])"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [
+            SOURCE.replace(CALL, "patch(inout s[0], in s[1])"),
+            SOURCE.replace(CALL, "pair(in s[1], in s[1])"),
+            SOURCE.replace(CALL, "add(inout s[0], get(in s[0]))"),
+            reversed.replace(CALL, "patch(in s[1], inout s[0])"),
+        ] {
+            let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_keep_field_and_element_order() {
+    const STEM: &str = "nested-loan-source";
+    const RECORD: &str = r#"
+copy struct Pair { left: u64, right: u64 }
+copy struct Bundle { p: Pair, q: Pair }
+fn patch(inout a: u64, inout b: u64) -> u64 {
+    a = 40;
+    b = 2;
+    a +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = Bundle { p: Pair { left: 0, right: 0 }, q: Pair { left: 0, right: 0 } };
+    patch(inout s.p.left, inout s.p.right)
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    const INDEXED: &str = r#"
+struct Bundle { values: ChunkSeq[u64] }
+fn patch(inout a: u64, inout b: u64) -> u64 {
+    a = 40;
+    b = 2;
+    a +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    xs.push(0);
+    let mut s = Bundle { values: xs };
+    patch(inout s.values[0..2][1], inout s.values[0])
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        for src in [
+            RECORD.replace("s.p.right", "s.p.left"),
+            INDEXED.replace("s.values[0]", "s.values[1]"),
+            INDEXED.replace("s.values[0..2][1]", "s.values[0]"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [
+            RECORD.to_owned(),
+            RECORD.replace("s.p.right", "s.q.left"),
+            INDEXED.to_owned(),
+            INDEXED.replace("s.values[0..2][1]", "s.values[1]"),
+        ] {
+            let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_write_back_current_element_fields() {
+    const STEM: &str = "nested-loan-writeback";
+    const UNCHANGED: u64 = 16;
+    const DIRECT: &str = "patch(inout s[1].inner.left, inout s[1].inner.right)";
+    const SOURCE: &str = r#"
+copy struct Pair { left: u64, right: u64 }
+copy struct Item { inner: Pair, tag: u64 }
+
+fn patch(inout a: u64, inout b: u64) {
+    a = 40;
+    b = 2;
+}
+
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[Item]();
+    s.push(Item { inner: Pair { left: 13, right: 14 }, tag: 15 });
+    s.push(Item { inner: Pair { left: 7, right: 9 }, tag: 11 });
+    let snapshot = s[1];
+    patch(inout s[1].inner.left, inout s[1].inner.right);
+    if snapshot.inner.left != 7 || snapshot.inner.right != 9 || snapshot.tag != 11 {
+        return 1;
+    }
+    if s[0].inner.left != 13 || s[0].inner.right != 14 || s[0].tag != 15 {
+        return 2;
+    }
+    if s[1].tag != 11 {
+        return 3;
+    }
+    if s[1].inner.left == 7 && s[1].inner.right == 9 {
+        return s[1].inner.left +% s[1].inner.right;
+    }
+    if s[1].inner.left != 40 || s[1].inner.right != 2 {
+        return 5;
+    }
+    s[1].inner.left +% s[1].inner.right
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let manifest = manifest(STEM, &[], &[]);
+        // One explicit view or two successive calls may update siblings.
+        // Preserve the other element and the copy taken before the calls.
+        for (call, expected) in [
+            (
+                "let mut t: u64 = 0; patch(inout s[1].inner.left, inout t); patch(inout t, inout s[1].inner.right)",
+                PROBE_OK,
+            ),
+            (
+                "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.right), None => return 4, }",
+                PROBE_OK,
+            ),
+            (
+                "match s.try_get_mut(2) { Some(_) => return 4, None => {}, }",
+                UNCHANGED,
+            ),
+            (
+                "match s.try_get(1) { Some(item) => patch(inout item.inner.left, inout item.inner.right), None => return 4, }",
+                UNCHANGED,
+            ),
+            (
+                "let mut t: u64 = 0; patch(inout s[0..2][1].inner.left, inout t); patch(inout t, inout s[1].inner.right)",
+                PROBE_OK,
+            ),
+            (
+                "let mut t: u64 = 0; patch(inout s[1..2][0..1][0].inner.left, inout t); patch(inout t, inout s[0..2][1].inner.right)",
+                PROBE_OK,
+            ),
+            (
+                "let mut t: u64 = 0; patch(inout s[1..2][1].inner.left, inout t)",
+                0,
+            ),
+        ] {
+            let source = SOURCE.replace(DIRECT, call);
+            let narrow = build(STEM, &manifest, &source).unwrap();
+            let wide = support::programs::build_wide(STEM, &manifest, &source).unwrap();
+            for component in [narrow, wide] {
+                assert_eq!(
+                    run(&component, &Ctx::default()).unwrap(),
+                    expected,
+                    "{call}"
+                );
+            }
+        }
+        for alias in [
+            DIRECT,
+            "patch(inout s[1].inner.left, inout s[0].inner.right)",
+            "patch(inout s[0..2][1].inner.left, inout s[1].inner.right)",
+            "patch(inout s[1..2][0..1][0].inner.left, inout s[0..2][1].inner.right)",
+            "patch(inout s[1..2][1].inner.left, inout s[0].inner.right)",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.left), None => return 4, }",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[1].inner.right), None => return 4, }",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[1].inner.left), None => return 4, }",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[0].inner.right), None => return 4, }",
+            "patch(inout s[1].inner.left, inout s[1].inner.left)",
+            "patch(inout s[1..2][0..1][0].inner.left, inout s[1].inner.left)",
+        ] {
+            let source = SOURCE.replace(DIRECT, alias);
+            for error in [
+                build(STEM, &manifest, &source).unwrap_err(),
+                support::programs::build_wide(STEM, &manifest, &source).unwrap_err(),
+            ] {
+                assert!(error.contains(LOAN_CONFLICT), "{alias}: {error}");
+            }
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_hold_the_match_receiver_until_exit() {
+    const STEM: &str = "match-receiver-loans";
+    const UPDATE: &str = "plus(inout x, d.other.try_get(0).unwrap_or(0) +% d.tag);";
+    const SOURCE: &str = r#"
+struct Data { xs: ChunkSeq[u64], other: ChunkSeq[u64], tag: u64 }
+
+fn plus(inout x: u64, delta: u64) {
+    x = x +% delta;
+}
+
+pub fn main() -> u64 {
+    let mut d = Data { xs: ChunkSeq::new[u64](), other: ChunkSeq::new[u64](), tag: 1 };
+    d.xs.push(40);
+    d.xs.push(0);
+    d.other.push(1);
+    match d.xs.try_get_mut(0) {
+        Some(x) => { plus(inout x, d.other.try_get(0).unwrap_or(0) +% d.tag); },
+        None => return 1,
+    }
+    if d.xs.len() != 2 || d.xs.try_get(1).unwrap_or(1) != 0 { return 2; }
+    d.xs.try_get(0).unwrap_or(0)
+}
+"#;
+    const SHARED: &str = r#"
+struct Item { v: u64 }
+pub fn main() -> u64 {
+    let mut s = ChunkSeq::new[Item]();
+    s.push(Item { v: 41 });
+    match s.try_get(0) {
+        Some(x) => { return x.v +% s.len(); },
+        None => return 1,
+    }
+    2
+}
+"#;
+    with_large_stack(|| {
+        let manifest = manifest(STEM, &[], &[]);
+        // Sibling fields and shadowed names are independent. A copied
+        // payload does not keep its receiver borrowed.
+        for source in [
+            SOURCE.to_owned(),
+            SOURCE.replace(UPDATE, "let d = 2; plus(inout x, d);"),
+            SOURCE.replace(UPDATE, "match d.other.try_get_mut(0) { Some(y) => plus(inout x, y +% d.tag), None => return 3, }"),
+            SOURCE.replace(UPDATE, "d.tag = 2; plus(inout x, d.tag);"),
+            SOURCE.replace("try_get_mut(0)", "try_get_mut(d.xs.len() -% 2)"),
+            SOURCE
+                .replace("try_get_mut(0)", "try_get(0)")
+                .replace(UPDATE, "let _ = x; let _ = d.xs.try_set(0, 42);"),
+            SHARED.to_owned(),
+        ] {
+            let component = build(STEM, &manifest, &source).unwrap();
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{source}");
+        }
+        for source in [
+            SOURCE.replace(UPDATE, "plus(inout x, d.xs.len());"),
+            SOURCE.replace(UPDATE, "plus(inout x, d.xs.try_get(1).unwrap_or(1));"),
+            SOURCE.replace(UPDATE, "let _ = d.xs.try_set(1, 2);"),
+            SOURCE.replace(UPDATE, "d.xs.push(0);"),
+            SOURCE.replace(
+                UPDATE,
+                "match d.xs.try_get_mut(1) { Some(y) => plus(inout y, x), None => return 3, }",
+            ),
+            SOURCE.replace(UPDATE, "let _ = d.other.try_get(d.xs.len());"),
+            SOURCE.replace(UPDATE, "let old = d.xs; let _ = old.len();"),
+            SOURCE.replace("None => return 1", "None => return d.xs.len()"),
+            SOURCE
+                .replace("Some(x) =>", "Some(x) if d.xs.len() != 0 =>")
+                .replace("None => return 1", "_ => return 1"),
+            SHARED.replace("return x.v", "s.push(Item { v: 1 }); return x.v"),
+        ] {
+            let error = build(STEM, &manifest, &source).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{source}: {error}");
+        }
+    });
+}
+
+#[test]
+fn dynamic_slice_order_stays_in_the_proving_branch() {
+    const SOURCE: &str = r#"
+fn fill(inout low: Slice[u64], inout high: Slice[u64]) {
+    let _ = low.try_set(0, 40);
+    let _ = high.try_set(0, 2);
+}
+fn partition(in a: u64, in b: u64, in c: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(0);
+    s.push(0);
+    s.push(0);
+    if b <= c {
+        if a <= b {
+            fill(inout s[0..a], inout s[c..3]);
+        }
+    }
+    s[0] +% s[2]
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { partition(in 1, in 1, in 2) } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let read_high = SOURCE
+            .replace("inout high", "in high")
+            .replace(
+                "let _ = high.try_set(0, 2);",
+                "let _ = low.try_set(0, high.try_get(0).unwrap_or(0) +% 42);",
+            )
+            .replace("inout s[c..3]", "in s[c..3]");
+        let read_first = read_high
+            .replace(
+                "inout low: Slice[u64], in high: Slice[u64]",
+                "in high: Slice[u64], inout low: Slice[u64]",
+            )
+            .replace("inout s[0..a], in s[c..3]", "in s[c..3], inout s[0..a]");
+        let after_branches = |branches: &str| {
+            let (before, tail) = SOURCE.split_once("    if b <= c {").unwrap();
+            let (_, after) = tail.split_once("    s[0] +%").unwrap();
+            format!(
+                "{before}{branches}\n    fill(inout s[0..a], inout s[c..3]);\n    s[0] +%{after}"
+            )
+        };
+        let common_order = after_branches(
+            r#"    if b == 1 {
+        if a > b || b > c { return 0; }
+    } else {
+        if a > c { return 0; }
+    }"#,
+        );
+        for (stem, src) in [
+            ("ordered-cuts", SOURCE.to_owned()),
+            ("both-branches-order", common_order.clone()),
+            (
+                "alternate-branch-order",
+                common_order.replace("b == 1", "b == 0"),
+            ),
+            (
+                "both-branches-statement",
+                common_order.replace("return 0; }", "return 0; } let _ = 42;"),
+            ),
+            (
+                "only-surviving-order",
+                after_branches("if b == 1 { if a > c { return 0; } } else { return 0; }"),
+            ),
+            ("equal-cuts", SOURCE.replace("a <= b", "a == b")),
+            ("ordered-mixed-cuts", read_high.clone()),
+            ("ordered-read-first", read_first.clone()),
+            (
+                "read-only-cut",
+                SOURCE.replace(
+                    "fill(inout s",
+                    "let _ = wrapping_add(c, 1); let _ = s.try_get(c); fill(inout s",
+                ),
+            ),
+            (
+                "read-during-reservation",
+                SOURCE
+                    .replace(
+                        "fn fill",
+                        "fn size(in s: Slice[u64]) -> u64 { s.len() } fn fill",
+                    )
+                    .replace("inout low: Slice[u64],", "inout low: Slice[u64], x: u64,")
+                    .replace("s[0..a], inout", "s[0..a], size(in s[0..a]), inout"),
+            ),
+            ("negated-cut", SOURCE.replace("b <= c", "!(b > c)")),
+            (
+                "conjoined-cuts",
+                SOURCE
+                    .replace("b <= c", "a <= b && b <= c")
+                    .replace("if a <= b {", "if true {"),
+            ),
+            (
+                "early-return-cuts",
+                SOURCE
+                    .replace("if b <= c {", "if a > b || b > c { return 0; } if true {")
+                    .replace("if a <= b {", "if true {"),
+            ),
+            (
+                "else-return-cut",
+                SOURCE.replace("if b <= c {", "if c >= b {} else { return 0; } if true {"),
+            ),
+            (
+                "repeated-surviving-cut-snapshots",
+                after_branches(
+                    "if a <= b {} else { return 0; } if b <= c {} else { return 0; } if a == b {}",
+                ),
+            ),
+        ] {
+            let component = build_std(stem, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+        for (stem, src) in [
+            ("unordered-cuts", SOURCE.replace("b <= c", "c <= b")),
+            (
+                "surviving-cut-disposes-rejected-arm",
+                after_branches("if a <= b {} else { return 0; } if c < b {} else { return 0; }"),
+            ),
+            (
+                "only-one-branch-orders",
+                after_branches("if b == 1 { if a > c { return 0; } }"),
+            ),
+            (
+                "contrary-branch-orders",
+                common_order.replace("if a > c", "if c > a"),
+            ),
+            (
+                "shadow-before-join",
+                common_order.replace("if a > c", "let a: u64 = 0; if a > c"),
+            ),
+            (
+                "write-after-join",
+                common_order.replace("fill(inout s", "c = 0; fill(inout s"),
+            ),
+            (
+                "skipped-branch-order",
+                after_branches("let _ = true || { if a > c { return 0; } true };"),
+            ),
+            (
+                "unordered-mixed-cuts",
+                read_high.replace("b <= c", "c <= b"),
+            ),
+            (
+                "reassigned-read-first",
+                read_first.replace("fill(in s", "c = 0; fill(in s"),
+            ),
+            (
+                "reassigned-mixed-cut",
+                read_high.replace("fill(inout s", "c = 0; fill(inout s"),
+            ),
+            (
+                "literal-mixed-overlap",
+                read_high
+                    .replace("s[0..a]", "s[0..2]")
+                    .replace("s[c..3]", "s[1..3]"),
+            ),
+            ("one-sided-or", SOURCE.replace("b <= c", "b <= c || true")),
+            (
+                "one-sided-and",
+                SOURCE.replace("if b <= c {", "if b > c && false { return 0; } if true {"),
+            ),
+            (
+                "returned-cut-out-of-scope",
+                SOURCE.replace(
+                    "if b <= c {",
+                    "if a == b { if b > c { return 0; } } if true {",
+                ),
+            ),
+            (
+                "reassigned-cut",
+                SOURCE.replace("fill(inout s", "c = 0; fill(inout s"),
+            ),
+            (
+                "call-mutates-cut",
+                SOURCE
+                    .replace("fn fill", "fn zero(inout x: u64) { x = 0; } fn fill")
+                    .replace("fill(inout s", "zero(inout c); fill(inout s"),
+            ),
+            (
+                "reassigned-intermediate",
+                SOURCE.replace("if a <= b", "b = 3; if a <= b"),
+            ),
+            (
+                "bound-changes-between-loans",
+                SOURCE
+                    .replace("inout low: Slice[u64],", "inout low: Slice[u64], x: u64,")
+                    .replace(
+                        "fill(inout s[0..a], inout s[c..3])",
+                        "let mut i: u64 = 1; fill(inout s[0..i], { i = 0; 0 }, inout s[i..3])",
+                    ),
+            ),
+            (
+                "shadow-during-reservation",
+                SOURCE
+                    .replace("inout low: Slice[u64],", "inout low: Slice[u64], x: u64,")
+                    .replace(
+                        "s[0..a], inout",
+                        "s[0..a], { let a: u64 = 0; let _ = s[a..3].try_set(0, 0); 0 }, inout",
+                    ),
+            ),
+            (
+                "cyclic-cuts",
+                SOURCE
+                    .replace("b <= c", "b == c")
+                    .replace("a <= b", "a >= b"),
+            ),
+            (
+                "shadowed-cut",
+                SOURCE.replace("fill(inout s", "let c: u64 = 0; fill(inout s"),
+            ),
+            (
+                "joined-cuts",
+                SOURCE.replace(
+                    "    s[0] +%",
+                    "    fill(inout s[0..a], inout s[c..3]);\n    s[0] +%",
+                ),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &src).unwrap_err();
+            assert!(error.contains("E0301"), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
+fn linear_temporaries_must_be_consumed() {
+    fn program(body: &str) -> String {
+        format!("linear struct Ticket {{ n: u64 }}\npub fn main() -> u64 {{ {body} }}")
+    }
+    with_large_stack(|| {
+        for (stem, body) in [
+            ("linear-wildcard", "let _ = Ticket { n: 42 }; 1"),
+            ("linear-statement", "Ticket { n: 42 }; 1"),
+            ("linear-aggregate", "let _ = (Ticket { n: 42 }, 0); 1"),
+            ("linear-moved", "let t = Ticket { n: 42 }; let _ = t; 1"),
+            (
+                "linear-tuple-field",
+                "let (_, n) = (Ticket { n: 42 }, 1); n",
+            ),
+            (
+                "linear-match",
+                "let pair = (Ticket { n: 42 }, 1); match pair { (_, n) => n, }",
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &program(body)).unwrap_err();
+            assert!(error.contains("E0302"), "{stem}: {error}");
+        }
+        for (stem, body) in [
+            ("linear-open", "let Ticket { n } = Ticket { n: 42 }; n"),
+            (
+                "linear-open-pair",
+                "let (Ticket { n }, _) = (Ticket { n: 42 }, 1); n",
+            ),
+            (
+                "linear-discard-copy",
+                "let Ticket { n: _ } = Ticket { n: 42 }; 42",
+            ),
+        ] {
+            let component = build_std(stem, &[], &program(body));
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+    });
+}
+
+#[test]
+fn tracked_containers_and_overwrites_preserve_obligations() {
+    const WRAPPER: &str = "struct Outer { inner: Inner } struct Inner { t: Ticket }";
+    const VALUE: &str = "Outer { inner: Inner { t: Ticket { n: 42 } } }";
+    fn source(defs: &str, body: &str) -> String {
+        format!("linear struct Ticket {{ n: u64 }}\n{defs}\npub fn main() -> u64 {{ {body} }}")
+    }
+    with_large_stack(|| {
+        for (stem, src) in [
+            (
+                "linear-nested-drop",
+                source(WRAPPER, &format!("let _ = {VALUE}; 0")),
+            ),
+            (
+                "linear-overwrite",
+                source(
+                    "",
+                    "let mut t = Ticket { n: 1 }; t = Ticket { n: 42 }; let Ticket { n } = t; n",
+                ),
+            ),
+            (
+                "linear-inout",
+                source(
+                    "fn overwrite(inout t: Ticket) { t = Ticket { n: 2 }; }",
+                    "let mut t = Ticket { n: 1 }; overwrite(inout t); let Ticket { n } = t; n",
+                ),
+            ),
+            (
+                "linear-field",
+                source(
+                    "struct Outer { t: Ticket }",
+                    "let mut outer = Outer { t: Ticket { n: 1 } }; outer.t = Ticket { n: 42 }; let Outer { t: Ticket { n } } = outer; n",
+                ),
+            ),
+            (
+                "linear-temporary-match",
+                source(
+                    "fn issue() -> Ticket { Ticket { n: 42 } }",
+                    "match issue() { _ => 42, }",
+                ),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &src).unwrap_err();
+            assert!(error.contains("E0302"), "{stem}: {error}");
+        }
+        let unpack = source(
+            WRAPPER,
+            &format!("let Outer {{ inner: Inner {{ t: Ticket {{ n }} }} }} = {VALUE}; n"),
+        );
+        let replace = source(
+            "",
+            "let mut t = Ticket { n: 1 }; let Ticket { n: old } = t; t = Ticket { n: 42 }; let Ticket { n } = t; n",
+        );
+        for (stem, src) in [("linear-unpack", unpack), ("linear-replace", replace)] {
+            let component = build_std(stem, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+    });
+}
+
+#[test]
+fn linear_field_floor_requires_consuming_the_aggregate() {
+    const PROGRAM: &str = r#"
+copy struct Container { ticket: Ticket }
+copy struct Ticket { n: u64 @@ linear }
+pub fn main() -> u64 {
+    let t = Ticket { n: 42 };
+    BODY
+}
+"#;
+    with_large_stack(|| {
+        for (stem, body, code) in [
+            ("floor-drop", "42", "E0302"),
+            ("floor-read", "t.n", "E0302"),
+            (
+                "floor-wrapper",
+                "let _ = Container { ticket: t }; 42",
+                "E0302",
+            ),
+            ("floor-reuse", "let Ticket { n } = t; t.n", "E0303"),
+        ] {
+            let source = PROGRAM.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: ignored an explicit field floor"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+        let source = PROGRAM.replace("BODY", "let Ticket { n } = t; let _ = n; n");
+        let component = build_std("floor-open", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn linear_field_moves_account_for_the_remaining_places() {
+    const PROGRAM: &str = r#"
+linear struct Ticket { n: u64 }
+struct Pair { left: Ticket, right: Ticket }
+struct Bag { pair: Pair, tag: u64 }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn unpack(sink p: Pair) -> u64 {
+    let Pair { left, right } = p;
+    redeem(sink left) +% redeem(sink right)
+}
+pub fn main() -> u64 {
+    let bag = Bag { pair: Pair { left: Ticket { n: 20 }, right: Ticket { n: 21 } }, tag: 1 };
+    BODY
+}
+"#;
+    with_large_stack(|| {
+        for (stem, body, code) in [
+            ("lost-sibling", "redeem(sink bag.pair.left)", "E0302"),
+            (
+                "lost-short-circuit",
+                "let _ = bag.tag == 0 && redeem(sink bag.pair.left) == 20; redeem(sink bag.pair.right)",
+                "E0309",
+            ),
+            (
+                "reuse-field",
+                "redeem(sink bag.pair.left) +% redeem(sink bag.pair.left)",
+                "E0303",
+            ),
+            (
+                "reuse-root",
+                "redeem(sink bag.pair.left) +% unpack(sink bag.pair)",
+                "E0303",
+            ),
+            (
+                "read-moved",
+                "redeem(sink bag.pair.left) +% bag.pair.left.n",
+                "E0303",
+            ),
+            (
+                "different-paths",
+                "if bag.tag == 1 { redeem(sink bag.pair.left) } else { redeem(sink bag.pair.right) }",
+                "E0309",
+            ),
+        ] {
+            let source = PROGRAM.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: accepted invalid field move"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+        for (stem, body) in [
+            (
+                "move-siblings",
+                "redeem(sink bag.pair.left) +% redeem(sink bag.pair.right) +% bag.tag",
+            ),
+            ("move-parent", "unpack(sink bag.pair) +% bag.tag"),
+            (
+                "move-both-orders",
+                "let n = if bag.tag == 1 { redeem(sink bag.pair.left) +% redeem(sink bag.pair.right) } else { redeem(sink bag.pair.right) +% redeem(sink bag.pair.left) }; n +% bag.tag",
+            ),
+            (
+                "same-paths",
+                "let n = if bag.tag == 1 { redeem(sink bag.pair.left) } else { redeem(sink bag.pair.left) }; n +% redeem(sink bag.pair.right) +% bag.tag",
+            ),
+        ] {
+            let component = build_std(stem, &[], &PROGRAM.replace("BODY", body));
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+
+        // A scalar sibling with a linear floor remains owed after the
+        // resource fields move, even when both branches agree.
+        let floored = PROGRAM.replace("tag: u64", "tag: u64 @@ linear");
+        for (stem, body) in [
+            ("lost-floor-parent", "unpack(sink bag.pair) +% bag.tag"),
+            (
+                "lost-floor-leaves",
+                "redeem(sink bag.pair.left) +% redeem(sink bag.pair.right)",
+            ),
+            (
+                "lost-floor-join",
+                "if bag.tag == 1 { unpack(sink bag.pair) } else { unpack(sink bag.pair) }",
+            ),
+            (
+                "floor-two-orders",
+                "if bag.tag == 1 { redeem(sink bag.pair.left) +% redeem(sink bag.pair.right) } else { redeem(sink bag.pair.right) +% redeem(sink bag.pair.left) }",
+            ),
+        ] {
+            let source = floored.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source).unwrap_err();
+            assert!(error.contains("E0302"), "{stem}: {error}");
+        }
+        let opened = floored.replace(
+            "BODY",
+            "let Bag { pair, tag } = bag; unpack(sink pair) +% tag",
+        );
+        let component = build_std("consume-floor", &[], &opened);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn caught_failures_agree_on_the_remaining_linear_fields() {
+    const PROGRAM: &str = r#"
+linear struct Ticket { n: u64 }
+struct Pair { left: Ticket, right: Ticket }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn attempt(ok: bool) -> Result[u64, i64] { if ok { Ok(1) } else { Err(2) } }
+pub fn main() -> u64 {
+    let pair = Pair { left: Ticket { n: 20 }, right: Ticket { n: 21 } };
+    let left = redeem(sink pair.left);
+    let answer = handle Fail[i64] in {
+        let a = attempt(FIRST)?;
+        MIDDLE
+        let b = attempt(SECOND)?;
+        TAIL
+    } with {
+        return value => value,
+        raise(err, _) => 1,
+    };
+    FINISH
+}
+"#;
+    let source = |first: bool, second: bool, middle: &str, tail: &str, finish: &str| {
+        PROGRAM
+            .replace("FIRST", &first.to_string())
+            .replace("SECOND", &second.to_string())
+            .replace("MIDDLE", middle)
+            .replace("TAIL", tail)
+            .replace("FINISH", finish)
+    };
+    with_large_stack(move || {
+        for (stem, first, second) in [
+            ("catch-first", false, true),
+            ("catch-second", true, false),
+            ("catch-neither", true, true),
+        ] {
+            let src = source(
+                first,
+                second,
+                "",
+                "b",
+                "left +% answer +% redeem(sink pair.right)",
+            );
+            let component = build_std(stem, &[], &src);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+        for (stem, middle, tail, code) in [
+            ("catch-leak", "", "b", "E0302"),
+            (
+                "catch-disagree",
+                "let _ = redeem(sink pair.right);",
+                "b",
+                "E0309",
+            ),
+            ("catch-skips-tail", "", "redeem(sink pair.right)", "E0309"),
+            ("catch-reuse", "", "redeem(sink pair.left)", "E0303"),
+        ] {
+            let src = source(true, false, middle, tail, "left +% answer");
+            let error = build(stem, &manifest(stem, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
+fn closure_creation_transfers_linear_ownership_once() {
+    const PROGRAM: &str = r#"
+linear struct Ticket { n: u64 }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn once(sink f: linear fn() -> u64) -> u64 { f() }
+pub fn main() -> u64 {
+    let ticket = Ticket { n: 42 };
+    BODY
+}
+"#;
+    with_large_stack(|| {
+        for (stem, body, code) in [
+            (
+                "capture-reuse",
+                "once(|| redeem(sink ticket)) +% redeem(sink ticket)",
+                "E0303",
+            ),
+            ("capture-drop", "once(|| ticket.n)", "E0302"),
+            (
+                "capture-double",
+                "once(|| redeem(sink ticket) +% redeem(sink ticket))",
+                "E0303",
+            ),
+            (
+                "capture-shadow",
+                "once(|| { let ticket = Ticket { n: 42 }; redeem(sink ticket) })",
+                "E0302",
+            ),
+            (
+                "capture-branch",
+                "once(|| { if ticket.n == 42 { redeem(sink ticket) } else { 0 } })",
+                "E0309",
+            ),
+        ] {
+            let source = PROGRAM.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: accepted invalid capture"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+        for (stem, body) in [
+            ("capture-consumed", "once(|| redeem(sink ticket))"),
+            ("capture-return", "once(|| { return redeem(sink ticket); })"),
+            ("capture-nested", "once(|| once(|| redeem(sink ticket)))"),
+        ] {
+            let component = build_std(stem, &[], &PROGRAM.replace("BODY", body));
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+    });
+}
+
+#[test]
+fn nested_projections_through_an_inferred_callback() {
+    const SOURCE: &str = r#"
+copy struct Counters {
+    written: u64,
+    rejected: u64
+}
+
+copy struct Broker {
+    index: u64,
+    metrics: Counters,
+    config: Counters
+}
+
+impl Broker {
+    fn publish(inout self.{index, metrics.written}, in config: u64) {
+        self.index = config;
+        self.metrics.written = self.metrics.written +% 1;
+    }
+}
+
+fn publish_batch(inout broker.{index, metrics.written}: Broker, in config: Counters) {
+    broker.publish(config.written);
+}
+
+pub fn main() -> u64 {
+    let mut broker = Broker {
+        index: 0,
+        metrics: Counters { written: 0, rejected: 7 },
+        config: Counters { written: 41, rejected: 0 }
+    };
+    let update = |inout b: Broker| {
+        publish_batch(inout b, in b.config);
+    };
+    update(inout broker);
+    if broker.metrics.rejected == 7 && broker.config.written == 41 {
+        broker.index +% broker.metrics.written
+    } else {
+        0
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("nested-forward", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        let overlap = SOURCE.replace("in b.config", "in b.metrics");
+        let stem = "nested-overlap";
+        let error = build(stem, &manifest(stem, &[], &[]), &overlap).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+    });
+}
+
+#[test]
+fn fail_effect_calls_preserve_the_enclosing_obligations() {
+    const SOURCE: &str = r#"
+linear struct Ticket { n: u64 }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn fault(error: i64) -> u64 eff [Fail[i64]] { Fail::raise(error) }
+pub fn main() -> u64 {
+    let ticket = Ticket { n: 42 };
+    let result: u64 = handle Fail[i64] in {
+        fault(1)
+    } with {
+        return value => value,
+        raise(err, _) => 0,
+    };
+    redeem(sink ticket) +% result
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("fail-borrow", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let skipped = SOURCE
+            .replace("redeem(sink ticket) +% result", "result")
+            .replace("fault(1)", "let x = fault(1); redeem(sink ticket) +% x");
+        let local = skipped
+            .replace("let ticket = Ticket { n: 42 };", "")
+            .replace("let x =", "let ticket = Ticket { n: 42 }; let x =");
+        let raised = local.replace(
+            "let x = fault(1); redeem(sink ticket) +% x",
+            "let error: i64 = 1; Fail::raise(error)",
+        );
+        for (stem, source, code) in [
+            ("fail-skips-move", skipped, "E0309"),
+            ("fail-orphan", local, "E0402"),
+            ("raise-orphan", raised, "E0402"),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: accepted abandoned linear binding"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
+fn result_propagation_stops_at_the_matching_handler() {
+    const SOURCE: &str = r#"
+linear struct Ticket { id: u64 }
+fn check() -> Result[u64, i64] { Err(1) }
+pub fn main() -> u64 {
+    let ticket = Ticket { id: 42 };
+    let value: u64 = handle Fail[i64] in { check()? } with {
+        return n => n,
+        raise(err, _) => 0,
+    };
+    let Ticket { id } = ticket;
+    id +% value
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("caught-owner", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let moved = SOURCE
+            .replace("let Ticket { id } = ticket;\n    id +% value", "value")
+            .replace(
+                "check()?",
+                "let n = check()?; let Ticket { id } = ticket; n +% id",
+            );
+        let local = moved
+            .replace("let ticket = Ticket { id: 42 };", "")
+            .replace("let n =", "let ticket = Ticket { id: 42 }; let n =");
+        for (stem, source, code) in [
+            ("caught-local", local, "E0402"),
+            ("caught-skipped-move", moved, "E0309"),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source).unwrap_err();
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+    });
+}
+
 #[test]
 fn stage2_preserves_scoped_generator_dictionaries() {
     with_large_stack(|| {
@@ -4114,6 +6641,25 @@ pub fn main() -> u64 { 42 }
                 .expect_err("reject invalid source contract before code generation");
             assert!(error.contains(diagnostic), "{error}");
         }
+        // Checking contracts on the proof copy must leave valid clock
+        // declarations and grades available to runtime elaboration.
+        for (stem, valid) in [
+            (
+                "clock-and-ghost",
+                "fn test[k: clock](value: Later[k,u64]) -> u64 { let ghost x: u64 = 42; 42 } pub fn main() -> u64 {42}",
+            ),
+            (
+                "grade-and-ghost",
+                "pub fn main() -> u64 eff [Fuel @ <= 1] { let ghost x: u64 = 42; 42 }",
+            ),
+        ] {
+            let component = build_std(stem, &[], valid);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
         let stem = "exact-countdown-skipped-call";
         let bad = r#"
 fn count(n: u32, flag: bool) -> u64 eff [Fuel @ == 2 * n + 1] {
@@ -4130,6 +6676,7 @@ pub fn main() -> u64 { count(3, false) }
             ("clock-in-closure", "fn bad[k: clock]() { let f = |x: Later[j, u64]| x; } pub fn main() -> u64 {42}".to_owned()),
             ("force-wrong-clock", "fn err[k: clock, j: clock](v: Later[k, u64]) -> u64 { force_tick[j](v) }\npub fn main() -> u64 { 42 }".to_owned()),
             ("force-ghost", "fn test[k: clock](value: Later[k,u64]) -> u64 { let ghost x: u64 = force_tick[k](value); 42 } pub fn main() -> u64 {42}".to_owned()),
+            ("guarded-fix-ghost", "fn test[k: clock]() -> u64 { let @0 x: u64 = guarded_fix[k](42, 0, |prior: Later[k, u64]| force_tick[k](prior)); 42 } pub fn main() -> u64 {42}".to_owned()),
             ("effectful-step", format!("effect Ask {{ fn ask() -> u64; }}\n{}", TICKS.replace("force_tick[k](prior)", "Ask::ask()"))),
             ("quotient-leak", QUOTIENT.replace("key.read()", "key.repr")),
             (
@@ -7063,4 +9610,1346 @@ fn stage2_runs_effect_polymorphic_generators_over_copy_callbacks() {
             );
         });
     }
+}
+
+const FIELD_MODE_ERROR: &str = "E0105";
+
+#[test]
+fn stage2_field_floors_survive_aliases_and_combined_qualifiers() {
+    const STEM: &str = "field-floors";
+    with_large_stack(|| {
+        for declaration in [
+            "linear struct Ticket { id: u64 } copy struct Lost { item: Ticket @@ copy }",
+            "linear struct Ticket { id: u64 } copy struct Lost { item: Ticket @@ copy + portable }",
+            "linear struct Ticket { id: u64 } type H = Ticket; copy enum Event { Empty, Data { item: H @@ affine } }",
+            "copy struct Bad[T] { item: T @@ copy }",
+            "linear + lifo struct G { id: u64 } type A = B; type B = G; linear struct W { g: A }",
+            "copy + pinned struct G { id: u64 } copy enum Payload { Empty, Data(G) } copy + portable struct W { g: Payload }",
+            "copy + pinned struct G { id: u64 } copy struct W { g: G @@ portable }",
+            "copy + contended struct G { id: u64 } copy struct W { g: G @@ uncontended }",
+            "copy + pinned struct G { id: u64 } copy struct Catch { value: Option[G @ portable] }",
+            "copy struct T { n: u64 @ pinned @@ portable }",
+        ] {
+            let src = format!("{declaration}\npub fn main() -> u64 {{ 42 }}");
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(FIELD_MODE_ERROR), "{declaration}: {error}");
+        }
+        let good = r#"
+copy struct Count { n: u64 @@ copy + portable }
+struct Ticket { id: u64 }
+struct Receipt { item: Ticket @@ affine }
+copy struct Bounded[T: mod copy] { item: T @@ copy }
+copy + pinned struct G { id: u64 }
+copy struct W { g: G @@ pinned }
+pub fn main() -> u64 {
+    let a = Count { n: 40 };
+    let b = W { g: G { id: 2 } };
+    a.n +% b.g.id
+}
+"#;
+        let component = build_std(STEM, &[], good);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let shadow = r#"
+linear + lifo struct G { id: u64 }
+type A[G] = Option[G];
+linear struct W { g: A[u64] }
+pub fn main() -> u64 { 42 }
+"#;
+        let component = build_std(STEM, &[], shadow);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+const MODE_MISMATCH: &str = "E1596";
+
+#[test]
+fn stage2_modal_generic_results_preserve_all_sources() {
+    const STEM: &str = "modal-generic-result";
+    const FIRST: &str = r#"
+fn choose[T: mod copy](x: T, y: T) -> T { x }
+fn permit(n: u64 @ portable) -> u64 { n }
+fn call(x: u64 @ pinned) -> u64 { permit(choose[u64](x, 1)) }
+pub fn main() -> u64 { call(42) }
+"#;
+    const UNRELATED: &str = r#"
+fn choose[T: mod copy, U: mod copy](x: T, y: U) -> U { y }
+fn permit(n: u64 @ portable) -> u64 { n }
+fn call(x: u64 @ pinned) -> u64 { permit(choose[u64, u64](x, 42)) }
+pub fn main() -> u64 { call(1) }
+"#;
+    const COMMON: &str = r#"
+fn choose[T: mod copy](x: T, y: T) -> T { x }
+fn permit(n: u64 @ portable) -> u64 { n }
+fn broad(n: u64 @ pinned) -> u64 { 0 }
+fn call(x: u64 @ pinned) -> u64 {
+    let f = choose[copy fn(u64) -> u64](permit, broad);
+    f(42)
+}
+pub fn main() -> u64 { call(42) }
+"#;
+    with_large_stack(|| {
+        let plain = FIRST.replace("@ pinned", "@ portable");
+        let nominal = format!("copy + pinned struct T {{ n: u64 }}\n{plain}");
+        let bounded = nominal.replace("T: mod copy", "T: mod copy + portable");
+        let lifo = format!("linear + lifo struct T {{ id: u64 }}\n{plain}");
+        let inferred = COMMON.replace("[copy fn(u64) -> u64]", "");
+        let explicit_first = UNRELATED.replace("[u64, u64]", "[u64 @ pinned, u64]");
+        let alias = format!(
+            "type Callback = copy fn(u64) -> u64;\n{}",
+            COMMON.replace("[copy fn(u64) -> u64]", "[Callback]")
+        );
+        for src in [
+            FIRST.to_owned(),
+            FIRST.replace("{ x }", "{ y }").replace("(x, 1)", "(1, x)"),
+            FIRST
+                .replace("pinned", "contended")
+                .replace("portable", "uncontended"),
+            plain.replace("-> T { x }", "-> T @ pinned { x }"),
+            plain.replace("choose[u64]", "choose[u64 @ pinned]"),
+            UNRELATED.replace("[u64, u64]", "[u64, u64 @ pinned]"),
+            COMMON.replace("f(42)", "f(x)"),
+            inferred.replace("f(42)", "f(x)"),
+            COMMON.replace("fn(u64)", "fn(u64 @ pinned)"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
+        }
+        for src in [
+            UNRELATED,
+            &explicit_first,
+            &plain,
+            COMMON,
+            &inferred,
+            &alias,
+            &nominal,
+            &bounded,
+            &lifo,
+        ] {
+            let component = build_std(STEM, &[], src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn stage2_semver_export_compatibility() {
+    const STEM: &str = "semver-export-check";
+    const ABI: &str = "packages/vesper-semver/src/abi.ves";
+    const IMPORTS: &str = "use @vesper/semver::abi::{Layout, export_compatible};";
+    const MAIN: &str = r#"
+pub fn main() -> u64 {
+    if test_export_compatibility() && test_export_boundaries() { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let abi = std::fs::read_to_string(repo().join(ABI)).unwrap();
+        let (_, tests) = abi.split_once("\ntest {").expect("ABI tests");
+        let cases = tests
+            .trim_end()
+            .strip_suffix('}')
+            .expect("closed ABI tests");
+        let source = format!("{IMPORTS}\n{cases}\n{MAIN}");
+        let package = manifest(STEM, &[], &["semver"]);
+        let component = build(STEM, &package, &source).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_editor_guard_counts_effect_grade_terms() {
+    const STEM: &str = "editor-grade-terms";
+    const PROBE: &str = r#"
+use @vesper/editor-guard::{ast_trip, editor_limits, trip_message};
+
+fn fits(in source: Str, size: u64) -> bool {
+    let mut limits = editor_limits();
+    limits.printed_type_bytes = size;
+    if ast_trip(in source, in limits) != 0 {
+        return false;
+    }
+    limits.printed_type_bytes = size -% 1;
+    let trip = ast_trip(in source, in limits);
+    trip_message(trip).as_bytes().eq(in "analysis printed type budget exceeded".as_bytes())
+}
+
+pub fn main() -> u64 {
+    if CASES { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let cases = [0, 9, 10, u128::from(u64::MAX) + 1, u128::MAX]
+            .map(|value| {
+                let prefix = "fn f() eff [IoReap @<= ";
+                let start = prefix.len();
+                let end = start + value.to_string().len();
+                let literal = if value > i128::MAX as u128 { "WideInt" } else { "Int" };
+                let rendered = format!(
+                    "$effect_grade_bounded[Expr(Expr {{ kind: Literal({literal}({value})), span: {start}..{end} }})]"
+                );
+                format!(r#"fits(in "{prefix}{value}] {{}}", {})"#, rendered.len())
+            })
+            .join(" && ");
+        let package = manifest(STEM, &[], &["editor-guard"]);
+        let component = build(STEM, &package, &PROBE.replace("CASES", &cases)).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_macro_parameters_skip_out_and_escrow() {
+    const STEM: &str = "macro-pass-markers";
+    const PROBE: &str = r#"
+use @vesper/front::{macro_source_tables};
+
+const HEADER_WORDS: u64 = 8;
+const FUNCTION_WORDS: u64 = 8;
+const PARAMETER_COUNT: u64 = 4;
+const SYNTAX_ERROR: u64 = 3;
+
+pub fn main() -> u64 {
+    let rows = macro_source_tables(in "fn f(out /*d*/ dst: u64, escrow page: Slice[u8]) -> u64 { 1 }", 0, 0);
+    let names = HEADER_WORDS +% FUNCTION_WORDS;
+    let bad = macro_source_tables(in "fn f(escrow : u64) -> u64 { 1 }", 0, 0);
+    if rows.try_get(0).unwrap_or(1) == 0
+        && rows.try_get(PARAMETER_COUNT).unwrap_or(0) == 2
+        && rows.try_get(names).unwrap_or(0) == 15
+        && rows.try_get(names +% 1).unwrap_or(0) == 18
+        && rows.try_get(names +% 2).unwrap_or(0) == 32
+        && rows.try_get(names +% 3).unwrap_or(0) == 36
+        && bad.try_get(0).unwrap_or(0) == SYNTAX_ERROR
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_lexer_entry_profiles_and_preflight() {
+    const STEM: &str = "lexer-entry-profiles";
+    const PROBE: &str = r##"
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_word, token_start, token_end};
+use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_shebang, k_coalesce, k_require_some, k_question, k_bang};
+
+fn contextual_growth() -> bool {
+    let full = "u8 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 r#u8".as_bytes();
+    let more = "u8 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 r#u8 u8".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in full, inout d);
+    let u = lex(in more, inout d);
+    let fragment_words: u64 = 64;
+    let half: u64 = 16;
+    let doubled: u64 = 2;
+    let final_plain = u.kind.len() -% 2;
+    let final_raw = final_plain -% 2;
+    d.code.len() == 0 && t.sym_start.len() == half && t.slots.len() == fragment_words
+        && u.sym_start.len() == half +% 1 && u.slots.len() == fragment_words *% doubled
+        && t.slot_shift == u.slot_shift +% 1
+        && token_sym(in u, 0) == token_sym(in u, final_raw)
+        && token_sym(in u, 0) == token_sym(in u, final_plain)
+        && token_word(in u, 0) == token_word(in u, final_plain)
+        && token_word(in u, final_raw) == 0
+}
+
+fn contextual_boundaries() -> bool {
+    // The long names share the entire packed prefix. Only one is a contextual word.
+    let src = "u8xxxxxx u8xxxxxxx from_bit from_bits from_bitx from_bits from_bitx".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let from_bits_word: u8 = 45;
+    d.code.len() == 0 && token_word(in t, 0) == 0 && token_word(in t, 2) == 0
+        && token_word(in t, 4) == 0 && token_word(in t, 6) == from_bits_word
+        && token_word(in t, 8) == 0 && token_word(in t, 10) == from_bits_word
+        && token_word(in t, 12) == 0 && token_sym(in t, 6) != token_sym(in t, 8)
+        && token_sym(in t, 6) == token_sym(in t, 10) && token_sym(in t, 8) == token_sym(in t, 12)
+}
+
+fn contextual_tags() -> bool {
+    // Intern the escaped spelling first and repeat both forms across slot growth.
+    let src = "r#u8 u8 a b c d e f g h i j k l m n o p q r u8 r#u8".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let raw = lex_raw(in src, inout d);
+    let u8_word: u8 = 30;
+    let id = token_sym(in t, 0);
+    let final_raw = t.kind.len() -% 2;
+    let final_plain = final_raw -% 2;
+    d.code.len() == 0 && id != 0 && token_sym(in t, 2) == id
+        && token_sym(in t, final_plain) == id && token_sym(in t, final_raw) == id
+        && token_word(in t, 0) == 0 && token_word(in t, final_raw) == 0
+        && token_word(in t, 2) == u8_word && token_word(in t, final_plain) == u8_word
+        && raw.sym.len() == 0 && token_word(in raw, 2) == 0
+}
+
+fn shebang_lines() -> bool {
+    let mut d = diags_new();
+    let mut src = ChunkSeq::new[u8]();
+    src.push(239);
+    src.push(187);
+    src.push(191);
+    src.push(35);
+    src.push(33);
+    src.push(120);
+    src.push(13);
+    src.push(10);
+    let marked = lex(in src.as_slice(), inout d);
+    let short = "#!".as_bytes();
+    let bare = lex_raw(in short, inout d);
+    let line = "#!??\n!".as_bytes();
+    let skipped = lex(in line, inout d);
+    let late = "!#!".as_bytes();
+    let mut e = diags_new();
+    let ordinary = lex(in late, inout e);
+    d.code.len() == 0 && token_kind(in marked, 0) == k_bom()
+        && token_kind(in marked, 1) == k_shebang()
+        && token_start(in marked, 1) == 3 && token_end(in marked, 1) == 6
+        && token_kind(in bare, 0) == k_shebang() && token_end(in bare, 0) == 2
+        && token_kind(in bare, 1) == k_eof() && token_kind(in skipped, 0) == k_shebang()
+        && token_end(in skipped, 0) == 4 && token_kind(in ordinary, 1) != k_shebang()
+}
+
+fn fixed_tokens() -> bool {
+    let mut d = diags_new();
+    let mut src = ChunkSeq::new[u8]();
+    src.push(239);
+    src.push(187);
+    src.push(191);
+    src.push(63);
+    src.push(63);
+    let marked = lex(in src.as_slice(), inout d);
+    let pairs = "!?!".as_bytes();
+    let mixed = lex_raw(in pairs, inout d);
+    let lone = "?".as_bytes();
+    let short = lex(in lone, inout d);
+    d.code.len() == 0 && token_kind(in marked, 0) == k_bom()
+        && token_end(in marked, 0) == 3 && token_kind(in marked, 1) == k_coalesce()
+        && token_start(in marked, 1) == 3 && token_end(in marked, 1) == 5
+        && token_kind(in marked, 2) == k_eof()
+        && token_kind(in mixed, 0) == k_require_some() && token_end(in mixed, 0) == 2
+        && token_kind(in mixed, 1) == k_bang() && token_start(in mixed, 1) == 2
+        && token_kind(in mixed, 2) == k_eof() && token_kind(in short, 0) == k_question()
+        && token_end(in short, 0) == 1 && token_kind(in short, 1) == k_eof()
+}
+
+fn rejects(bytes: u64, rows: u64, errors: u64) -> bool {
+    let src = "a".as_bytes();
+    let mut d = diags_new();
+    let t = lex_with_limits(in src, inout d, bytes, rows, errors);
+    t.rejected && !t.limited && t.kind.len() == 0 && t.start.len() == 0
+        && t.sym.len() == 0 && d.code.len() == 1 && d.text.len() > 0
+}
+
+pub fn main() -> u64 {
+    let bytes = hard_source_bytes();
+    let rows = hard_tokens();
+    let errors = hard_diagnostics();
+    if !contextual_growth() || !contextual_tags() || !contextual_boundaries() ||
+        !shebang_lines() || !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
+        || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
+        || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
+        return 0;
+    }
+    let src = "a".as_bytes();
+    let mut d = diags_new();
+    let accepted = lex_with_limits(in src, inout d, bytes, rows, errors);
+    let plain = lex(in src, inout d);
+    let raw = lex_raw(in src, inout d);
+    if accepted.rejected || accepted.limited || token_sym(in accepted, 0) == 0
+        || token_kind(in accepted, 1) != k_eof() || d.code.len() != 0
+        || token_sym(in plain, 0) != token_sym(in accepted, 0)
+        || raw.sym.len() != 0 || token_kind(in raw, 0) != token_kind(in plain, 0) {
+        return 0;
+    }
+    let hash = "#".as_bytes();
+    let tick = "`".as_bytes();
+    let spec = lex_spec_with_limits(in hash, inout d, 1, 1, 1);
+    let sugar = lex_sugar_with_limits(in tick, inout d, 1, 1, 1);
+    let sugar_raw = lex_sugar_raw_with_limits(in tick, inout d, 1, 1, 1);
+    let mut e = diags_new();
+    let core = lex_with_limits(in tick, inout e, 1, 1, 1);
+    if d.code.len() == 0 && token_kind(in spec, 0) == k_spec_hash()
+        && token_kind(in sugar, 0) == k_backtick() && sugar.sym.len() == 2
+        && token_kind(in sugar_raw, 0) == k_backtick() && sugar_raw.sym.len() == 0
+        && token_kind(in core, 0) == k_error() && e.code.len() == 1
+    { 42 } else { 0 }
+}
+"##;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_lexer_limit_exits_preserve_columns() {
+    const STEM: &str = "lexer-limit-exits";
+    const PROBE: &str = r#"
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex_with_limits, lex_sugar_raw_with_limits, token_kind, token_start, token_end, token_sym};
+use @vesper/front::kinds::{k_eof, k_error, k_le};
+
+pub fn main() -> u64 {
+    let src = "a<=b+%c".as_bytes();
+    let mut d = diags_new();
+    let n = src.len();
+    let rows: u64 = 5;
+    let exact = lex_with_limits(in src, inout d, n, rows, 1);
+    if exact.limited || exact.rejected || exact.kind.len() != rows +% 1
+        || token_kind(in exact, rows) != k_eof() || token_sym(in exact, 2) == 0
+        || token_kind(in exact, 1) != k_le() || d.code.len() != 0 {
+        return 0;
+    }
+    let max_tok: u64 = 3;
+    let tail = max_tok -% 1;
+    let cut = lex_with_limits(in src, inout d, n, max_tok, 1);
+    let mut e = diags_new();
+    let raw = lex_sugar_raw_with_limits(in src, inout e, n, max_tok, 1);
+    let token_limit: u8 = 1;
+    if !cut.limited || !raw.limited || cut.limit_kind != token_limit
+        || raw.limit_kind != token_limit || cut.rejected || raw.rejected
+        || cut.kind.len() != max_tok +% 1 || raw.kind.len() != cut.kind.len()
+        || cut.start.len() != cut.kind.len() || raw.start.len() != raw.kind.len()
+        || cut.sym.len() != cut.kind.len() || raw.sym.len() != 0
+        || token_kind(in cut, tail) != k_error() || token_sym(in cut, tail) != 0
+        || token_end(in cut, tail) != n || token_kind(in cut, max_tok) != k_eof()
+        || token_start(in cut, tail) != token_start(in exact, tail)
+        || d.code.len() != 1 || e.code.len() != 1 {
+        return 0;
+    }
+    for i in 0..cut.kind.len() {
+        if token_kind(in raw, i) != token_kind(in cut, i)
+            || token_start(in raw, i) != token_start(in cut, i) {
+            return 0;
+        }
+    }
+    let errors = "``".as_bytes();
+    let mut f = diags_new();
+    let bad = lex_with_limits(in errors, inout f, errors.len(), rows, 1);
+    let mut g = diags_new();
+    let ok = lex_with_limits(in errors, inout g, errors.len(), rows, 2);
+    let diagnostic_limit: u8 = 2;
+    if bad.limited && !bad.rejected && bad.limit_kind == diagnostic_limit
+        && bad.kind.len() == 3 && bad.sym.len() == bad.kind.len()
+        && token_kind(in bad, 0) == k_error() && token_kind(in bad, 1) == k_error()
+        && token_kind(in bad, 2) == k_eof() && token_start(in bad, 1) == 1
+        && token_sym(in bad, 1) == 0 && token_start(in bad, 2) == errors.len()
+        && f.code.len() == 1 && !ok.limited && !ok.rejected && g.code.len() == 2
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_ranged_tokens_preserve_dispatch_rows() {
+    const STEM: &str = "ranged-tokens";
+    const PROBE: &str = r#"
+use @vesper/front::recover::{ranged_tokens};
+use @vesper/front::parse::{editor_parser, editor_reset, ranged_parser, ranged_reset, token_index, hard_depth};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, token_kind, token_start, token_end, token_sym, token_word, max_diagnostics};
+use @vesper/front::kinds::{k_eof, k_le, k_wrap_add};
+use @vesper/front::words::{w_break};
+
+pub fn main() -> u64 {
+    let src = "a +% break <= c".as_bytes();
+    let mut d = diags_new();
+    let tokens = lex(in src, inout d);
+    let first: u64 = 1;
+    let last: u64 = 7;
+    let span_end = token_end(in tokens, last -% 1);
+    let part = ranged_tokens(in tokens, first, last, span_end);
+    let plus: u64 = 1;
+    let name: u64 = 3;
+    let le: u64 = 5;
+    let sentinel = last -% first;
+    if part.kind.len() != sentinel +% 1 || token_kind(in part, sentinel) != k_eof()
+        || token_start(in part, sentinel) != span_end || token_sym(in part, sentinel) != 0
+        || token_word(in part, name) != w_break() || token_sym(in part, name) == 0
+        || token_kind(in part, plus) != k_wrap_add() || token_kind(in part, le) != k_le() {
+        return 0;
+    }
+    for i in 0..sentinel {
+        let j = i +% first;
+        if token_kind(in part, i) != token_kind(in tokens, j)
+            || token_start(in part, i) != token_start(in tokens, j)
+            || token_end(in part, i) != token_end(in tokens, j)
+            || token_word(in part, i) != token_word(in tokens, j)
+            || token_sym(in part, i) != token_sym(in tokens, j) {
+            return 0;
+        }
+    }
+    let syms = tokens.sym_start.len() +% 1;
+    let mut editor = editor_parser(in src, syms, max_diagnostics(), hard_depth(), 1);
+    editor_reset(inout editor, sink part);
+    let mut batch = ranged_parser(in src, syms, hard_depth());
+    ranged_reset(inout batch, ranged_tokens(in tokens, first, last, span_end));
+    let empty = ranged_tokens(in tokens, first, first, span_end);
+    let reversed = ranged_tokens(in tokens, last, first, span_end);
+    if editor.editor && !batch.editor
+        && token_index(in editor, 0, 0) == plus && token_index(in batch, 0, 0) == plus
+        && token_index(in editor, 0, 2) == le && token_index(in batch, 0, 2) == le
+        && token_index(in batch, 0, 3) == sentinel
+        && empty.kind.len() == 1 && token_kind(in empty, 0) == k_eof()
+        && reversed.kind.len() == 1 && token_kind(in reversed, 0) == k_eof()
+        && token_start(in reversed, 0) == span_end
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_editor_reset_reindexes_and_restores_scopes() {
+    const STEM: &str = "editor-reset";
+    const PROBE: &str = r#"
+use @vesper/front::parse::{editor_reset, ranged_parser, hard_depth};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, tokens_new};
+use @vesper/front::util::{u32_at};
+
+pub fn main() -> u64 {
+    let src = "fn break() {} test { fn continue() {} } fn loop() {} fn break() {}".as_bytes();
+    let mut d = diags_new();
+    let tokens = lex(in src, inout d);
+    let rows = tokens.kind.len();
+    let mut p = ranged_parser(in src, tokens.sym_start.len() +% 1, hard_depth());
+    p.ev.push(0);
+    p.pos = 1;
+    p.halted = true;
+    p.rows.try_set(1, 1);
+    p.rows_trail.push(1);
+    editor_reset(inout p, sink tokens);
+    let names: u64 = 2;
+    if !p.editor || p.halted || p.pos != 0 || p.ev.len() != 0
+        || p.ntok != rows || p.rank.len() != rows +% 1 || p.sig.len() == 0
+        || p.rows_trail.len() != 0 || u32_at(in p.rows, 1) != 0
+        || p.vals_trail.len() != names {
+        return 0;
+    }
+    let first = widen_u64(u32_at(in p.vals_trail, 0));
+    let second = widen_u64(u32_at(in p.vals_trail, 1));
+    if first == second || u32_at(in p.vals, first) != 1 || u32_at(in p.vals, second) != 1 {
+        return 0;
+    }
+    let empty = tokens_new(0);
+    editor_reset(inout p, sink empty);
+    if p.ntok == 0 && p.rank.len() == 1 && p.sig.len() == 0
+        && p.vals_trail.len() == 0 && u32_at(in p.vals, first) == 0
+        && u32_at(in p.vals, second) == 0
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_infix_grouping_matches_lowering() {
+    const STEM: &str = "infix-grouping";
+    const START: &str = "fn nested_operator(";
+    const END: &str = "fn call_shape(";
+    const IMPORTS: &str = r#"
+use @vesper/ast::{EX_BINARY, EX_UNARY, expr_at, none};
+use @vesper/ast::lower::{lower_source, n32};
+use @vesper/front::parse::{precedence, wrapping_place_at};
+use @vesper/front::util::{u8_at, w32};
+use @vesper/front::kinds::{k_eq, k_wrap_add_eq, k_wrap_mul_eq};
+use @vesper-std/intern::{symbol_from_id};
+"#;
+    const MAIN: &str = r#"
+fn infix_acceptance(in source: Str, valid: bool) -> bool {
+    let l = lower_source(in source);
+    l.p.d.code.is_empty() == valid && (!valid || l.desync == 0)
+}
+
+fn place_probe(in src: Str, valid: bool) -> bool {
+    let l = lower_source(in src);
+    let start: u64 = "fn f() { ".as_bytes().len();
+    for op in 0..l.p.ntok {
+        if u8_at(in l.p.t.kind, op) == k_wrap_add_eq() {
+            let end = w32(in l.p.t.start, op);
+            return wrapping_place_at(in l.p, op, start) == valid
+                && !wrapping_place_at(in l.p, op, end)
+                && !wrapping_place_at(in l.p, 0, start);
+        }
+    }
+    false
+}
+
+pub fn main() -> u64 {
+    let table_size: u64 = 128;
+    let kind_count: u64 = 256;
+    let assign: u64 = 1;
+    if precedence(k_eq()) != assign || precedence(k_wrap_mul_eq()) != assign
+        || precedence(wrapping_u8(table_size -% 1)) != 0 {
+        return 0;
+    }
+    for raw in table_size..kind_count {
+        if precedence(wrapping_u8(raw)) != 0 { return 0; }
+    }
+    if infix_acceptance(in "fn f() { x +% }", false)
+        && infix_acceptance(in "fn f() { x +%= y +% z }", true)
+        && infix_acceptance(in "fn f() { value.count *%= x /* gap */ +% y }", true)
+        && infix_acceptance(in "fn f() { f() +%= x }", false)
+        && infix_acceptance(in "fn f() { x = y = z }", true)
+        && infix_acceptance(in "fn f() { x ?? y ?? z }", true)
+        && infix_acceptance(in "fn f() { x !? y ?? z }", true)
+        && infix_acceptance(in "fn f() { x ?? }", false)
+        && infix_acceptance(in "fn f() { x as| i128 as? usize as% u8 }", true)
+        && infix_acceptance(in "fn f() { x as? f64 }", false)
+        && infix_acceptance(in "fn f() { x as| }", false)
+        && infix_acceptance(in "fn f() { x as % i32 }", false)
+        && infix_acceptance(in "fn f() { x as? /* target */ i8 + y as| u128 }", true)
+        && infix_acceptance(in "fn f() { x as% Bad +% y }", false)
+        && infix_acceptance(in "fn f() { x as% }", false)
+        && infix_acceptance(in "fn f() { x :> u64 as% u8 +% y }", true)
+        && infix_acceptance(in "fn f() { -1 +% -x +% ~y +% *z }", true)
+        && infix_acceptance(in "fn f() { !x == !y }", true)
+        && infix_acceptance(in "fn f() { x +% ~ }", false)
+        && place_probe(in "fn f() { x +%= y }", true)
+        && place_probe(in "fn f() { self.value /* gap */ .count +%= y }", true)
+        && place_probe(in "fn f() { state.linear +%= y }", true)
+        && place_probe(in "fn f() { value.self +%= y }", false)
+        && place_probe(in "fn f() { f() +%= y }", false)
+        && place_probe(in "fn f() { x[0] +%= y }", false)
+        && place_probe(in "fn f() { value. +%= y }", false)
+        && place_probe(in "fn f() { X +%= y }", false)
+        && test_binary_grouping() && test_cast_operand()
+        && test_binary_children()
+        && nested_operator(in "fn f() { x +% y * z }", in "+%", in "*", false)
+        && nested_operator(in "fn f() { x * y +% z }", in "+%", in "*", true)
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let source =
+            std::fs::read_to_string(repo().join("packages/vesper-ast/src/lower.ves")).unwrap();
+        let (_, body) = source.split_once(START).unwrap();
+        let (tests, _) = body.split_once(END).unwrap();
+        let probe = format!("{IMPORTS}{START}{tests}\n{MAIN}");
+        let package = manifest(STEM, &["intern"], &["ast", "front"]);
+        let component = build(STEM, &package, &probe).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_parser_restores_depth_across_expression_entries() {
+    const STEM: &str = "expression-depth";
+    const PROBE: &str = r#"
+use @vesper/front::parse::{hard_depth, parse_tokens, parse_surface_tokens};
+use @vesper/front::diag::{diags_new, limit_message, limit_message_observed};
+use @vesper/front::lex::{lex, max_diagnostics};
+use @vesper/front::util::{byte, u8_at, w32};
+
+const LIMIT_CODE: u8 = 3;
+const DEPTH_KIND: u64 = 3;
+
+fn bounded(in src: Slice[u8], surface: bool) -> bool {
+    let mut reached = false;
+    let diagnostic_cap = max_diagnostics();
+    let probe_depths: u64 = 32;
+    for depth in 0..probe_depths {
+        let mut d = diags_new();
+        let t = lex(in src, inout d);
+        let p = if surface {
+            parse_surface_tokens(in src, sink t, sink d, diagnostic_cap, depth, false)
+        } else {
+            parse_tokens(in src, sink t, sink d, diagnostic_cap, depth)
+        };
+        if p.depth != 0 || p.no_struct || p.pos +% 1 != p.ntok {
+            return false;
+        }
+        if p.halted {
+            if reached || p.halt_kind != DEPTH_KIND || p.d.code.len() != 1
+                || u8_at(in p.d.code, 0) != LIMIT_CODE {
+                return false;
+            }
+        } else {
+            if depth == 0 || p.d.code.len() != 0 {
+                return false;
+            }
+            reached = true;
+        }
+    }
+    reached
+}
+
+fn message_bytes(in actual: ChunkSeq[u8], in expected: Str) -> bool {
+    let bytes = expected.as_bytes();
+    if actual.len() != bytes.len() { return false; }
+    for i in 0..bytes.len() {
+        if u8_at(in actual, i) != byte(in bytes, i) { return false; }
+    }
+    true
+}
+
+fn limit_messages() -> bool {
+    let mut m = ChunkSeq::new[u8]();
+    let max: u64 = 18446744073709551615;
+    let source_bytes: u64 = 0;
+    let tokens: u64 = 1;
+    let configuration: u64 = 4;
+    limit_message_observed(inout m, source_bytes, 9, 10, 0);
+    if !message_bytes(in m, in "SourceBytes limit 9; observed 10; retained 0 bytes") { return false; }
+    m.clear();
+    limit_message_observed(inout m, tokens, max, 101, 99);
+    if !message_bytes(in m, in "Tokens limit 18446744073709551615; observed 101; retained 99 bytes") {
+        return false;
+    }
+    m.clear();
+    limit_message(inout m, DEPTH_KIND, max, 1);
+    if !message_bytes(in m, in "Depth limit 18446744073709551615; observed 0; retained 1 bytes") {
+        return false;
+    }
+    m.clear();
+    m.extend(in "prefix: ".as_bytes());
+    limit_message_observed(inout m, configuration, 10, 11, 100);
+    message_bytes(in m, in "prefix: Configuration limit 10; observed 11; retained 100 bytes")
+}
+
+fn cast_error(cap: u64) -> bool {
+    let src = "fn f() { x as% /*é*/ Bad }".as_bytes();
+    let cast_start: u64 = 22;
+    let cast_end: u64 = 25;
+    let syntax_code: u8 = 2;
+    let diag_kind: u64 = 2;
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let p = parse_tokens(in src, sink t, sink d, cap, hard_depth());
+    if p.depth != 0 || p.pos +% 1 != p.ntok || p.d.code.len() != 1
+        || w32(in p.d.start, 0) != cast_start || w32(in p.d.at, 0) != 0 {
+        return false;
+    }
+    if cap == 0 {
+        return p.halted && p.halt_kind == diag_kind && u8_at(in p.d.code, 0) == LIMIT_CODE
+            && w32(in p.d.end, 0) == cast_start
+            && message_bytes(in p.d.text, in "Diagnostics limit 0; observed 1; retained 27 bytes");
+    }
+    !p.halted && u8_at(in p.d.code, 0) == syntax_code && w32(in p.d.end, 0) == cast_end
+        && message_bytes(in p.d.text, in "expected a numeric cast target type")
+}
+
+pub fn main() -> u64 {
+    let op = "fn f() { if x <= y { a[0] +% g[T](x) } else { (y +% x) } }".as_bytes();
+    let nested = "fn f() { match value { Some(x) => outer[Box[T]](x), None => 0 } }".as_bytes();
+    let mixed = "fn f() { x[?i] = y :> u64 +% z as% u8; p.count +%= a ?? b ?? c }".as_bytes();
+    let unary = "fn f() { !x == !y; -1 +% -x +% ~y +% *z }".as_bytes();
+    if limit_messages() && cast_error(0) && cast_error(1) && cast_error(max_diagnostics())
+        && bounded(in unary, false) && bounded(in unary, true)
+        && bounded(in mixed, false) && bounded(in mixed, true)
+        && bounded(in op, false) && bounded(in op, true)
+        && bounded(in nested, false) && bounded(in nested, true)
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_recovery_events_stop_before_eof() {
+    const STEM: &str = "recovery-events";
+    const PROBE: &str = r#"
+use @vesper/front::{P};
+use @vesper/front::parse::{hard_depth, parse_tokens, parse_surface_tokens};
+use @vesper/front::diag::{diags_new, diag_push, diag_related};
+use @vesper/front::lex::{tokens_new, lex, lex_with_limits, max_diagnostics};
+use @vesper/front::tree::{Event, NodeKind};
+use @vesper/front::util::{u8_at, u32_at, narrow};
+
+fn ordered(in p: P, expected: u64) -> bool {
+    let mut next: u64 = 0;
+    for i in 0..p.ev.len() {
+        let e = u32_at(in p.ev, i);
+        if e < Event::NodeStartBase {
+            if e != narrow(next) {
+                return false;
+            }
+            next = next +% 1;
+        }
+    }
+    next == expected && p.pos == expected
+}
+
+fn flat(in p: P, expected: u64) -> bool {
+    let markers: u64 = 2;
+    p.t.limited && p.ev.len() == expected +% markers
+        && u32_at(in p.ev, 0) == Event::NodeStartBase +% NodeKind::Module
+        && u32_at(in p.ev, expected +% 1) == Event::NodeFinish
+        && ordered(in p, expected)
+}
+
+pub fn main() -> u64 {
+    let diagnostics = max_diagnostics();
+    let depth = hard_depth();
+    let src = "fn f() { 1 }".as_bytes();
+    let limit: u64 = 3;
+    let mut d = diags_new();
+    let t = lex_with_limits(in src, inout d, src.len(), limit, diagnostics);
+    let core = parse_tokens(in src, sink t, sink d, diagnostics, depth);
+    let mut ds = diags_new();
+    let ts = lex_with_limits(in src, inout ds, src.len(), limit, diagnostics);
+    let surface = parse_surface_tokens(in src, sink ts, sink ds, diagnostics, depth, true);
+    let mut df = diags_new();
+    let tf = lex(in src, inout df);
+    let full = parse_tokens(in src, sink tf, sink df, diagnostics, 0);
+    let mut db = diags_new();
+    let tb = lex(in src, inout db);
+    let cap: u64 = 2;
+    let initial: u8 = 1;
+    let limit_code: u8 = 3;
+    let depth_limit: u64 = 3;
+    let kept = "A".as_bytes();
+    let replaced = "BC".as_bytes();
+    diag_push(inout db, initial, 0, 1, in kept);
+    diag_related(inout db, 0, 1, in kept);
+    diag_push(inout db, initial, 1, 2, in replaced);
+    diag_related(inout db, 1, 2, in replaced);
+    diag_related(inout db, 2, 3, in replaced);
+    let over = parse_tokens(in src, sink tb, sink db, cap, 0);
+    let mut dn = diags_new();
+    let tn = lex(in src, inout dn);
+    let normal = parse_tokens(in src, sink tn, sink dn, cap, depth);
+    let empty = "".as_bytes();
+    let mut de = diags_new();
+    let mut te = lex(in empty, inout de);
+    te.limited = true;
+    let eof = parse_tokens(in empty, sink te, sink de, diagnostics, depth);
+    let mut missing = tokens_new(0);
+    missing.limited = true;
+    let mut dm = diags_new();
+    let absent = parse_surface_tokens(in empty, sink missing, sink dm, diagnostics, depth, false);
+    if flat(in core, limit) && flat(in surface, limit)
+        && full.halted && ordered(in full, full.ntok -% 1)
+        && full.halt_kind == depth_limit && full.d.code.len() == 1
+        && u8_at(in full.d.code, 0) == limit_code
+        && over.halted && over.halt_kind == depth_limit && ordered(in over, over.ntok -% 1)
+        && over.d.code.len() == cap && u8_at(in over.d.code, 0) == initial
+        && u8_at(in over.d.code, 1) == limit_code && u32_at(in over.d.at, 1) == narrow(kept.len())
+        && over.d.labels.len() == 1 && over.d.label_text.len() == kept.len()
+        && !normal.halted && normal.d.code.len() == 0 && ordered(in normal, normal.ntok -% 1)
+        && flat(in eof, 0) && flat(in absent, 0)
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_bracket_predictions_match_lowering() {
+    const STEM: &str = "bracket-predictions";
+    const START: &str = "fn call_shape(";
+    const END: &str = "fn test_reap_and_escrow_lower_without_losing_the_pass(";
+    const IMPORTS: &str = r#"
+use @vesper/ast::{EX_NAME, EX_CALL, expr_at, list_len};
+use @vesper/ast::lower::{lower_source, n32};
+use @vesper/ast::generators::{EX_INDEX};
+"#;
+    with_large_stack(|| {
+        let source =
+            std::fs::read_to_string(repo().join("packages/vesper-ast/src/lower.ves")).unwrap();
+        let (_, body) = source.split_once(START).unwrap();
+        let (tests, _) = body.split_once(END).unwrap();
+        let probe = format!(
+            "{IMPORTS}{START}{tests}\npub fn main() -> u64 {{ if test_bracket_predictions() {{ {PROBE_OK} }} else {{ 0 }} }}"
+        );
+        let package = manifest(STEM, &[], &["ast"]);
+        let component = build(STEM, &package, &probe).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows() {
+    const STEM: &str = "modal-rows";
+    const PROBE: &str = r#"
+use @vesper/ast::{FnNode, ItemNode, none};
+use @vesper/check-diagnostics::modal_rows::{binding_alias, end_locals, name_target, push_local, record_alias};
+use @vesper/check-diagnostics::modal_transfer::{ITEM_FUNCTION};
+use @vesper/check-diagnostics::modal_state::{Local, plain};
+
+fn binding(name: u32) -> Local {
+    Local { name, value: plain(0), ghost: false, borrowed: false, immutable_alias: none() }
+}
+
+pub fn main() -> u64 {
+    let mut locals = ChunkSeq::new[Local]();
+    let mut order = ChunkSeq::new[u32]();
+    let mut items = ChunkSeq::new[ItemNode]();
+    let mut functions = ChunkSeq::new[FnNode]();
+    let key: u32 = 13;
+    let other: u32 = 14;
+    let (empty, unknown) = name_target(in locals, in order, in items, in functions, key, none());
+    if empty != 0 || unknown != none() { return 1; }
+    let row = FnNode {
+        name: key, fip: false, generics: none(), params: none(), result: none(),
+        effects: none(), body: none(), start: 0, end: 0
+    };
+    functions.push(row);
+    functions.push(row);
+    items.push(ItemNode { kind: ITEM_FUNCTION, node: 0 });
+    items.push(ItemNode { kind: ITEM_FUNCTION, node: 1 });
+    items.push(ItemNode { kind: ITEM_FUNCTION, node: none() });
+    items.push(ItemNode { kind: 0, node: 0 });
+    order.push(none());
+    order.push(2);
+    order.push(3);
+    let (miss, bad) = name_target(in locals, in order, in items, in functions, key, none());
+    if miss != 0 || bad != none() { return 2; }
+    order.push(1);
+    order.push(0);
+    locals.push(binding(other));
+    let (end, free) = name_target(in locals, in order, in items, in functions, key, none());
+    if end != locals.len() || free != 1 { return 3; }
+    locals.push(binding(key));
+    locals.push(binding(key));
+    locals.push(binding(other));
+    let (inner, masked) = name_target(in locals, in order, in items, in functions, key, none());
+    if inner != 2 || masked != none() { return 4; }
+    locals.pop();
+    locals.pop();
+    let (outer, hidden) = name_target(in locals, in order, in items, in functions, key, none());
+    if outer != 1 || hidden != none() { return 5; }
+    if binding_alias(in locals, unknown, other) != other { return 6; }
+    record_alias(inout locals, outer, other, none());
+    let mark = locals.len();
+    record_alias(inout locals, mark, key, none());
+    if locals.len() != mark || binding_alias(in locals, key, none()) != other { return 7; }
+    push_local(inout locals, key, plain(0), true, false, none());
+    if binding_alias(in locals, key, other) != none() { return 8; }
+    record_alias(inout locals, mark, key, none());
+    record_alias(inout locals, mark, none(), none());
+    if binding_alias(in locals, key, other) != key { return 9; }
+    end_locals(inout locals, mark);
+    if binding_alias(in locals, key, none()) != other { return 10; }
+    end_locals(inout locals, outer);
+    let (restored, first) = name_target(in locals, in order, in items, in functions, key, none());
+    if restored != outer || first != free { return 11; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["ast", "check-diagnostics"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_modal_lexical_and_signature_crossings() {
+    const STEM: &str = "modal-signatures";
+    const LOCAL: &str = r#"
+fn useit(n: u64 @ pinned) -> u64 { 1 }
+fn narrow(n: u64 @ portable) -> u64 { 0 }
+fn broad(n: u64 @ pinned) -> u64 { 42 }
+fn call(x: u64 @ pinned) -> u64 {
+    let useit = narrow;
+    { let useit = broad; useit(x) }
+}
+pub fn main() -> u64 { call(1) }
+"#;
+    const BROAD: &str = r#"
+fn accept(n: u64, m: u64 @ pinned) -> u64 { 42 }
+fn get() -> copy fn(u64, u64) -> u64 { accept }
+pub fn main() -> u64 { let f = get(); f(1, 2) }
+"#;
+    with_large_stack(|| {
+        // Skip the unrelated newest binding before choosing the inner useit.
+        let middle = LOCAL.replace("broad; useit(x)", "broad; let other = narrow; useit(x)");
+        for src in [LOCAL, BROAD, &middle] {
+            let component = build_std(STEM, &[], src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        }
+        for src in [
+            middle.replace("broad; let other = narrow", "narrow; let other = broad"),
+            LOCAL.replace(
+                "{ let useit = broad; useit(x) }",
+                "{ let useit = broad; }; useit(x)",
+            ),
+            BROAD
+                .replace("m: u64 @ pinned", "m: u64")
+                .replace("fn(u64, u64)", "fn(u64, u64 @ pinned)"),
+            BROAD.replace("-> u64 { 42 }", "-> u64 @ pinned { 42 }"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_modal_package_crossings_follow_free_functions() {
+    const STEM: &str = "modal-package-calls";
+    const CALL: &str = r#"
+fn call(in x: u64 @ pinned) -> u64 { useit(in x) }
+pub fn main() -> u64 { let n = 1; call(in n) }
+"#;
+    const PORTABLE: &str = "pub fn useit(in n: u64 @ portable) -> u64 { 42 }";
+    const PINNED: &str = "pub fn useit(in n: u64 @ pinned) -> u64 { 42 }";
+    const METHOD: &str = r#"
+copy struct Pair { n: u64 }
+impl Pair { fn useit(in n: u64 @ pinned) -> u64 { 1 } }
+"#;
+    with_large_stack(|| {
+        // An impl method in the function arena must neither hide a
+        // mismatch nor impose its own contract on an unrelated call.
+        let shadow = format!("{METHOD}\n{PORTABLE}\n{CALL}");
+        for src in [
+            format!("{PORTABLE}\n{CALL}"),
+            shadow.clone(),
+            shadow
+                .replace("pinned", "contended")
+                .replace("portable", "uncontended"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
+        }
+        let unrelated = METHOD.replace("pinned", "portable");
+        let src = format!("{unrelated}\n{PINNED}\n{CALL}");
+        let component = build_std(STEM, &[], &src);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        // Resolve the same crossing after module assembly renames the callee.
+        let dir = fresh(STEM);
+        let src = format!("use self::library::{{useit}};\n{CALL}");
+        write_probe(&dir.join("wrap"), &manifest(STEM, &[], &[]), &src);
+        let library = dir.join("wrap/src/library.ves");
+        std::fs::write(&library, PORTABLE).unwrap();
+        let error = build_dir(&dir).unwrap_err();
+        assert!(error.contains(MODE_MISMATCH), "{error}");
+        std::fs::write(library, PINNED).unwrap();
+        let component = build_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_package_fields_follow_renamed_owner_bounds() {
+    const STEM: &str = "package-field-modes";
+    const LIB: &str = r#"
+use self::payload::{Payload};
+type Local = Payload;
+copy + portable struct Wrapper { x: Local }
+pub fn main() -> u64 { 42 }
+"#;
+    with_large_stack(|| {
+        let dir = fresh(STEM);
+        write_probe(&dir.join("wrap"), &manifest(STEM, &[], &[]), LIB);
+        let path = dir.join("wrap/src/payload.ves");
+        std::fs::write(&path, "pub copy + pinned struct Payload { n: u64 }").unwrap();
+        let error = build_dir(&dir).unwrap_err();
+        assert!(error.contains(FIELD_MODE_ERROR), "{error}");
+        std::fs::write(path, "pub copy + portable struct Payload { n: u64 }").unwrap();
+        let component = build_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_checks_ghost_obligations_before_erasure() {
+    const GHOST: &str = "E1597";
+    with_large_stack(|| {
+        for (stem, declaration, body, code) in [
+            ("ghost-type", "", "let ghost x: u64 = true; 42", "E0200"),
+            ("ghost-name", "", "let ghost x: u64 = missing; 42", "E0201"),
+            ("ghost-leak", "", "let ghost x: u64 = 42; x", GHOST),
+            (
+                "ghost-branch",
+                "",
+                "let @0 x = true; if x { 42 } else { 0 }",
+                GHOST,
+            ),
+            (
+                "ghost-overflow",
+                "",
+                "let @0 x: u64 = 18446744073709551615 + 1; 42",
+                GHOST,
+            ),
+            ("ghost-partial", "", "let @0 x: u64 = 3 / 0; 42", GHOST),
+            (
+                "ghost-recursion",
+                "fn f() -> u64 { f() }",
+                "let @0 x = f(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-closure",
+                "fn rec() -> u64 { rec() }",
+                "let wrapping_add = || rec(); let @0 x = wrapping_add(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-intrinsic-param",
+                "fn rec() -> u64 { rec() } fn invoke(wrapping_add: copy fn() -> u64) -> u64 { wrapping_add() }",
+                "let @0 x = invoke(rec); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-helper-param",
+                "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke(helper: copy fn() -> u64) -> u64 { helper() }",
+                "let @0 x = invoke(rec); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-helper-alias",
+                "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke() -> u64 { let helper = rec; helper() }",
+                "let @0 x = invoke(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-mutual-recursion",
+                "fn a() -> u64 { b() } fn b() -> u64 { a() }",
+                "let @0 x = a(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-mutable-alias",
+                "fn helper() -> u64 { 7 } fn invoke() -> u64 { let mut f = helper; f() }",
+                "let @0 x = invoke(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-intrinsic-alias",
+                "fn helper() -> u64 { 7 } fn rec() -> u64 { rec() } fn invoke() -> u64 { let wrapping_add = rec; wrapping_add() }",
+                "let @0 x = invoke(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-linear-loss",
+                "@0 linear struct T { n: u64 }",
+                "let @0 t = T { n: 42 }; 42",
+                "E0302",
+            ),
+        ] {
+            let source = format!("{declaration}\npub fn main() -> u64 {{ {body} }}");
+            let error = build(stem, &manifest(stem, &[], &[]), &source).unwrap_err();
+            assert!(
+                error.contains("stage=typecheck") && error.contains(code),
+                "{stem}: {error}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_ghost_evidence_leaves_identical_executable_bytes() {
+    const STEM: &str = "ghost-evidence";
+    with_large_stack(|| {
+        let erased = build_std(STEM, &[], "pub fn main() -> u64 { 42 }");
+        assert_eq!(run(&erased, &Ctx::default()).unwrap(), PROBE_OK);
+        for source in [
+            "pub fn main() -> u64 { let ghost x: u64 = 999; 42 }",
+            "pub fn main() -> u64 { let @0 x = invoke(); 42 } fn invoke() -> u64 { wrapping_add(ok(),ok()) } fn ok() -> u64 { 7 }",
+            "fn helper() -> u64 { 7 } pub fn main() -> u64 { let @0 f = helper; let @0 g = f; let @0 x = g(); 42 }",
+            "fn helper() -> u64 { 7 } fn invoke() -> u64 { let f = helper; let g = f; g() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+            "fn helper() -> u64 { 7 } fn invoke() -> u64 { let rec = helper; rec() } fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+            "pub fn main() -> u64 { let @0 x = wrapping_add(40u64, 2u64); 42 }",
+            "pub fn main() -> u64 { let @0 x: u64 = 18446744073709551615 +% 1; 42 }",
+            "fn f(x: u64) -> @0 u64 { x } pub fn main() -> u64 { let @0 x = f(0); 42 }",
+            "@0 linear struct T { n: u64 } pub fn main() -> u64 { let @0 t = T { n: 41 }; let @0 T { n } = t; 42 }",
+        ] {
+            let component = build_std(STEM, &[], source);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+            assert!(
+                component == erased,
+                "ghost evidence changed code for {source}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_ghost_projection_uses_resolved_package_declarations() {
+    const STEM: &str = "package-ghosts";
+    const LIB: &str = r#"
+use self::proof::{T, value};
+pub fn main() -> u64 {
+    let t = T { x: 41, y: 42 };
+    value(@0 1, t.y)
+}
+"#;
+    const PROOF: &str = r#"
+pub copy struct T { pub ghost x: u64, pub y: u64 }
+pub fn value(@0 x: u64, y: u64) -> u64 { y }
+"#;
+    with_large_stack(|| {
+        let dir = fresh(STEM);
+        let package = dir.join("wrap");
+        write_probe(&package, &manifest(STEM, &[], &[]), LIB);
+        std::fs::write(package.join("src/proof.ves"), PROOF).unwrap();
+        let component = build_dir(&dir).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        for (source, code) in [
+            (LIB.replace("t.y", "t.x"), "E1597"),
+            (LIB.replace("value", "missing"), "E0111"),
+            (LIB.replace("@0 1", "@0 true"), "E0200"),
+        ] {
+            std::fs::write(package.join("src/lib.ves"), &source).unwrap();
+            let error = build_dir(&dir).unwrap_err();
+            assert!(error.contains(code), "{source}: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
+fn stage2_modal_graph_transfer_uses_source_declarations() {
+    const PROBE: &str = r#"
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::modal_graph::{graph_of};
+use @vesper/check-diagnostics::modal_types::{defaults, conflict, mentions};
+use @vesper/check-diagnostics::index_binders::{generic_name};
+use @vesper/check-diagnostics::unknown_types::{fn_node};
+use @vesper/ast::{none};
+use @vesper/check-diagnostics::modes_4axis::{EXTERNAL, OWNED};
+use @vesper/check-diagnostics::gate_diagnostic::{GateDiagnostic, gate_code};
+use @vesper/front::parse::{
+    MODE_PINNED_BIT, MODE_CONTENDED_BIT, MODE_COPY_BIT, MODE_LINEAR_BIT, MODE_UNORDERED_BIT
+};
+const FIELD_ERROR: Str = "E0105";
+
+fn exposed(in src: Str, expected: bool) -> bool {
+    let a = lower_source(in src).ast;
+    let f = fn_node(in a, 0);
+    let key = generic_name(in a, f.generics, 0);
+    key != none() && f.result != none() && mentions(in a, f.result, key) == expected
+}
+
+fn rejected(in src: Str) -> bool {
+    let a = lower_source(in src).ast;
+    let mut err: Option[GateDiagnostic] = None;
+    let _ = graph_of(in a, inout err);
+    match err {
+        Some(d) => gate_code(d.reason) == FIELD_ERROR,
+        _ => false,
+    }
+}
+
+fn bits(in src: Str, i: u64, expected: u64) -> bool {
+    let a = lower_source(in src).ast;
+    let mut err: Option[GateDiagnostic] = None;
+    let g = graph_of(in a, inout err);
+    match err {
+        Some(_) => false,
+        None => g.try_get(i).unwrap_or(0) == expected && i < g.len(),
+    }
+}
+
+pub fn main() -> u64 {
+    if !bits("copy + pinned struct Leaf {}", 0, MODE_PINNED_BIT | EXTERNAL) {
+        return 1;
+    }
+    if !bits("copy + pinned struct Leaf { n: u64 }", 0, MODE_PINNED_BIT) {
+        return 2;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } copy + contended struct H { n: u64 } copy enum Both { Empty, A(G), B(H) }",
+        2,
+        MODE_PINNED_BIT | MODE_CONTENDED_BIT
+    ) {
+        return 3;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } type A = B; type B = G; copy struct W { item: A }",
+        1,
+        MODE_PINNED_BIT | EXTERNAL
+    ) {
+        return 4;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } type A[G] = Option[G]; copy struct W { item: A[u64] }",
+        1,
+        EXTERNAL
+    ) {
+        return 5;
+    }
+    if !bits("copy + pinned struct G { n: u64 } copy struct W { item: Capsule[G] }", 1, OWNED) {
+        return 6;
+    }
+    if !rejected(
+        "copy + pinned struct G { n: u64 } copy struct Catch { item: Option[G @ portable] }"
+    ) {
+        return 7;
+    }
+    if !rejected(
+        "linear + lifo struct G { n: u64 } type A = B; type B = G; linear struct W { item: A }"
+    ) {
+        return 8;
+    }
+    if !rejected(
+        "copy + contended struct G { n: u64 } type A = B; type B = G; copy + uncontended struct W { item: A }"
+    ) {
+        return 9;
+    }
+    if conflict(MODE_PINNED_BIT, defaults(MODE_PINNED_BIT))
+        || !conflict(MODE_CONTENDED_BIT, defaults(MODE_PINNED_BIT))
+    {
+        return 10;
+    }
+    if defaults(MODE_PINNED_BIT | MODE_CONTENDED_BIT) != MODE_UNORDERED_BIT {
+        return 11;
+    }
+    if !bits("type A = B; type B = A;", 0, EXTERNAL) {
+        return 12;
+    }
+    if !bits("copy struct W { item: RegionRef[u64] }", 0, EXTERNAL | MODE_PINNED_BIT) {
+        return 13;
+    }
+    if !conflict(0, MODE_COPY_BIT | MODE_LINEAR_BIT) {
+        return 14;
+    }
+    if !exposed("fn f[T](x: T) -> T { x }", true) {
+        return 15;
+    }
+    if !exposed("fn f[T](x: T) -> (u64, Option[T], T) { x }", true) {
+        return 16;
+    }
+    if !exposed("fn f[T](x: T) -> (Option[u64], Capsule[T]) { x }", false) {
+        return 17;
+    }
+    if !exposed("fn f[T](x: T) -> fn(T) -> T { x }", false) {
+        return 18;
+    }
+    if !exposed("fn f[T](x: T) -> Option[(u64, Option[T @ portable])] { x }", true) {
+        return 19;
+    }
+    if !exposed("fn f[T](x: T) -> u64 { x }", false) {
+        return 20;
+    }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "modal-graph-transfer";
+        let packages = ["ast", "check-diagnostics", "front"];
+        let component = build(stem, &manifest(stem, &[], &packages), PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
 }

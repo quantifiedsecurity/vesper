@@ -370,6 +370,15 @@ fn suffixed_int_fits(kind: vesper_core::numeric::IntegerKind, literal: &Literal)
 /// Contextual prefix accepted before a legacy usage bound.
 pub const LEGACY_USAGE_MARKER: &str = "mod";
 
+/// Lower-case primitive names in type arguments, including endian wire types.
+pub(crate) fn argument_type_name(text: &str) -> bool {
+    (vesper_core::numeric::is_scalar_name(text) && !matches!(text, "Unit" | "Never"))
+        || matches!(
+            text,
+            "u16le" | "u32le" | "u64le" | "u16be" | "u32be" | "u64be"
+        )
+}
+
 /// The keywords that are never names (manuscript "Contextual names": "The
 /// other keywords cannot be names").
 fn reserved_kind(k: K) -> bool {
@@ -1229,8 +1238,13 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    /// At the root of a qualified path: `self::`, `super::` or
-    /// `@scope/name::` (manuscript ch 11.3, "Qualified paths").
+    fn at_float_constructor(&self, at: usize) -> bool {
+        self.nth(at) == K::Lower
+            && self.nth(at + 1) == K::ColonColon
+            && self.at_word(at + 2, "from_bits")
+            && vesper_core::numeric::float::is_float_name(self.text(at))
+    }
+
     fn at_dyn_type(&self, at: usize) -> bool {
         self.at_word(at, DYN_TYPE)
             && match self.nth(at + 1) {
@@ -1240,6 +1254,8 @@ impl<'a> Parser<'a> {
             }
     }
 
+    /// At the root of a qualified path: `self::`, `super::` or
+    /// `@scope/name::` (manuscript ch 11.3, "Qualified paths").
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
@@ -3764,7 +3780,7 @@ impl<'a> Parser<'a> {
                     };
                     args.push(Type::Row(row));
                 } else if self.at(K::Lower)
-                    && !self.primitive()
+                    && !argument_type_name(self.text(0))
                     && !self.at_path_root()
                     && !self.at_dyn_type(0)
                 {
@@ -5330,8 +5346,7 @@ impl<'a> Parser<'a> {
                                 || (text == "super" && self.nth(2) == K::ColonColon)
                                 // `Box::new[dyn Trait](x)` (§7.3)
                                 || self.at_dyn_type(1)
-                                || (vesper_core::numeric::is_scalar_name(text)
-                                    && !matches!(text, "Unit" | "Never"))
+                                || (argument_type_name(text) && !self.at_float_constructor(1))
                         };
                     if generic {
                         let mut types = self.type_args();
@@ -5676,13 +5691,7 @@ impl<'a> Parser<'a> {
                 }
                 K::Lower if self.surface && self.nth(1) == K::Bang => self.surface_macro_call(),
                 _ if self.at_tagged_literal() => self.tagged_literal(),
-                K::Lower
-                    if self.nth(1) == K::ColonColon
-                        && self.text(2) == "from_bits"
-                        && vesper_core::numeric::float::is_float_name(self.text(0)) =>
-                {
-                    ExprKind::Name(self.qualified_path())
-                }
+                K::Lower if self.at_float_constructor(0) => ExprKind::Name(self.qualified_path()),
                 _ if self.at_path_root() => {
                     // `self::m::f`, `super::m::T { .. }`, `@scope/name::m::E::V`.
                     let name = self.qualified_path();

@@ -1,0 +1,215 @@
+// The element instruction bytes used by lower.ves, extracted directly
+// for proofs/ElementCorrespondence.lean. Both address operands are i64.
+// A memory32 heap needs i32.wrap_i64 after address arithmetic.
+pub const OP_I64_LOAD: u8 = 41;
+pub const OP_I64_LOAD8_U: u8 = 49;
+pub const OP_I64_STORE: u8 = 55;
+pub const OP_I64_STORE8: u8 = 60;
+pub const OP_I64_CONST: u8 = 66;
+pub const OP_I64_ADD: u8 = 124;
+pub const OP_I64_SHL: u8 = 134;
+pub const OP_I32_WRAP_I64: u8 = 167;
+
+const WORD_BYTES: u64 = 8;
+const WORD_LOG2: u8 = 3;
+const BYTE_LOG2: u8 = 0;
+const NO_OFFSET: u8 = 0;
+const SCALE_INSTRUCTIONS: u64 = 2;
+
+pub fn element_stride(byte: bool) -> u64 {
+    if byte { 1 } else { WORD_BYTES }
+}
+
+// The element table uses zero to mean no writeback. The upper word
+// records byte or slot stride, and the lower word the Wasm local that
+// holds the evaluated address, including for memory64.
+const ADDRESS_LOCAL_RADIX: u64 = 4294967296;
+
+pub copy struct ElementBinding {
+    address: u32,
+    stride: u64
+}
+
+pub fn encode_element(address: u32, stride: u64) -> u64 {
+    (widen_u64(address) +% stride *% ADDRESS_LOCAL_RADIX) +% 1
+}
+
+pub fn decode_element(entry: u64) -> ElementBinding {
+    let packed = entry -% 1;
+    ElementBinding { address: wrapping_u32(packed), stride: packed / ADDRESS_LOCAL_RADIX }
+}
+
+pub fn bound_element(in entries: ChunkSeq[u64], slot: u64) -> Option[ElementBinding] {
+    if let Some(entry) = entries.try_get(slot) {
+        if entry != 0 {
+            return Some(decode_element(entry));
+        }
+    }
+    None
+}
+
+// All immediates here are single-byte LEB128. The instruction count
+// excludes the two local.get instructions that supplied base and index.
+pub fn emit_element_address(inout bytes: ChunkSeq[u8], wide: bool, stride: u64) -> u64 {
+    let mut count: u64 = 1;
+    if stride == WORD_BYTES {
+        bytes.push(OP_I64_CONST);
+        bytes.push(WORD_LOG2);
+        bytes.push(OP_I64_SHL);
+        count = count +% SCALE_INSTRUCTIONS;
+    }
+    bytes.push(OP_I64_ADD);
+    if !wide {
+        bytes.push(OP_I32_WRAP_I64);
+        count = count +% 1;
+    }
+    count
+}
+
+// A single memory instruction, naturally aligned with no displacement.
+pub fn emit_element_memory(inout bytes: ChunkSeq[u8], stride: u64, write: bool) {
+    if stride == 1 {
+        bytes.push(if write { OP_I64_STORE8 } else { OP_I64_LOAD8_U });
+        bytes.push(BYTE_LOG2);
+    } else {
+        bytes.push(if write { OP_I64_STORE } else { OP_I64_LOAD });
+        bytes.push(WORD_LOG2);
+    }
+    bytes.push(NO_OFFSET);
+}
+
+pub const OP_I64_AND: u8 = 131;
+pub const VIEW_ADDR_MASK: u64 = 4294967295;
+pub const WIDE_VIEW_ADDR_MASK: u64 = 17179869183;
+const HIGH_GROUP: u64 = 268435456;
+const LEB_ONES: u8 = 255;
+const CONST_BINARY_COUNT: u64 = 2;
+
+// Both masks have four full low groups and one positive high group.
+pub fn emit_view_mask(inout bytes: ChunkSeq[u8], wide: bool) -> u64 {
+    let mask = if wide {
+        WIDE_VIEW_ADDR_MASK
+    } else {
+        VIEW_ADDR_MASK
+    };
+    bytes.push(OP_I64_CONST);
+    bytes.push(LEB_ONES);
+    bytes.push(LEB_ONES);
+    bytes.push(LEB_ONES);
+    bytes.push(LEB_ONES);
+    bytes.push(wrapping_u8(mask / HIGH_GROUP));
+    bytes.push(OP_I64_AND);
+    CONST_BINARY_COUNT
+}
+
+pub const OP_UNREACHABLE: u8 = 0;
+pub const OP_IF: u8 = 4;
+pub const OP_END: u8 = 11;
+pub const OP_I64_LT_U: u8 = 84;
+pub const OP_I64_GT_U: u8 = 86;
+pub const OP_I64_GE_U: u8 = 90;
+pub const OP_I32_OR: u8 = 114;
+pub const OP_I64_OR: u8 = 132;
+pub const OP_I64_SHR_U: u8 = 136;
+pub const BT_EMPTY: u8 = 64;
+pub const VT_I64: u8 = 126;
+pub const VIEW_LEN_SHIFT: i64 = 32;
+pub const WIDE_VIEW_LEN_SHIFT: i64 = 34;
+
+const COMPARE_IF_COUNT: u64 = 2;
+const INTERVAL_TAIL_COUNT: u64 = 5;
+const PACK_COUNT: u64 = 3;
+const DESCRIPTOR_TEST_COUNT: u64 = 3;
+const LEB_ZERO: u8 = 128;
+const LEB_NEGATIVE_HIGH: u8 = 64;
+pub const EXTENDED_VIEW_LEN: u64 = 1073741823;
+const VIEW_BASE_OFFSET: u8 = 0;
+const VIEW_LEN_OFFSET: u8 = 8;
+
+// A fallible access enters the branch on error, an optional one on success.
+pub fn emit_index_guard(inout bytes: ChunkSeq[u8], optional: bool) -> u64 {
+    bytes.push(if optional { OP_I64_LT_U } else { OP_I64_GE_U });
+    bytes.push(OP_IF);
+    bytes.push(BT_EMPTY);
+    COMPARE_IF_COUNT
+}
+
+// The two pairs of operands are loaded separately. Trap if either
+// unsigned comparison is true.
+pub fn emit_interval_guard(inout bytes: ChunkSeq[u8], last: bool) -> u64 {
+    bytes.push(OP_I64_GT_U);
+    if last {
+        bytes.push(OP_I32_OR);
+        bytes.push(OP_IF);
+        bytes.push(BT_EMPTY);
+        bytes.push(OP_UNREACHABLE);
+        bytes.push(OP_END);
+        INTERVAL_TAIL_COUNT
+    } else {
+        1
+    }
+}
+
+pub fn emit_view_length(inout bytes: ChunkSeq[u8], wide: bool, pack: bool) -> u64 {
+    let shift = if wide {
+        WIDE_VIEW_LEN_SHIFT
+    } else {
+        VIEW_LEN_SHIFT
+    };
+    bytes.push(OP_I64_CONST);
+    bytes.push(wrapping_u8(wrapping_u64(shift)));
+    if pack {
+        bytes.push(OP_I64_SHL);
+        bytes.push(OP_I64_OR);
+        PACK_COUNT
+    } else {
+        bytes.push(OP_I64_SHR_U);
+        CONST_BINARY_COUNT
+    }
+}
+
+// The first length that cannot be stored inline uses a heap descriptor.
+pub fn emit_descriptor_test(inout bytes: ChunkSeq[u8]) -> u64 {
+    bytes.push(OP_I64_CONST);
+    bytes.push(LEB_ONES);
+    bytes.push(LEB_ONES);
+    bytes.push(LEB_ONES);
+    bytes.push(LEB_ONES);
+    bytes.push(wrapping_u8(EXTENDED_VIEW_LEN / HIGH_GROUP));
+    bytes.push(OP_I64_GE_U);
+    bytes.push(OP_IF);
+    bytes.push(BT_EMPTY);
+    DESCRIPTOR_TEST_COUNT
+}
+
+// An extended view has all thirty high bits set. Its tag is -2^34,
+// four zero groups followed by the sign bit in signed LEB128.
+pub fn emit_descriptor_tag(inout bytes: ChunkSeq[u8], pack: bool) -> u64 {
+    bytes.push(OP_I64_CONST);
+    bytes.push(LEB_ZERO);
+    bytes.push(LEB_ZERO);
+    bytes.push(LEB_ZERO);
+    bytes.push(LEB_ZERO);
+    bytes.push(LEB_NEGATIVE_HIGH);
+    if pack {
+        bytes.push(OP_I64_OR);
+        CONST_BINARY_COUNT
+    } else {
+        bytes.push(OP_I64_GE_U);
+        bytes.push(OP_IF);
+        bytes.push(VT_I64);
+        DESCRIPTOR_TEST_COUNT
+    }
+}
+
+pub fn emit_descriptor_word(inout bytes: ChunkSeq[u8], length: bool, write: bool) {
+    bytes.push(if write { OP_I64_STORE } else { OP_I64_LOAD });
+    bytes.push(WORD_LOG2);
+    bytes.push(
+        if length {
+            VIEW_LEN_OFFSET
+        } else {
+            VIEW_BASE_OFFSET
+        }
+    );
+}

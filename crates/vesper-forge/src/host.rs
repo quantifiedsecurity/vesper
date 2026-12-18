@@ -496,6 +496,18 @@ impl HygieneHost {
         Ok(())
     }
 
+    /// Retire a typed quotation after a failed check. Parsing and resolution
+    /// can fail after syntax construction closed the splice arena, so this
+    /// also retires finished expansions and is idempotent on failed ones.
+    pub fn reject_expr(&mut self, id: ExpansionId) -> Result<(), ForgeError> {
+        let state = self.state(id)?;
+        if state.typed_alive.is_none() {
+            return Err(ForgeError::ExpansionNotFinished(id));
+        }
+        self.close(id, false);
+        Ok(())
+    }
+
     pub(crate) fn typed_bind_expansion(
         &mut self,
         id: ExpansionId,

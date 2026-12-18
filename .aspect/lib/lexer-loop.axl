@@ -1,0 +1,703 @@
+"""Check the lexical loop's projection onto token columns in both emitted CFGs."""
+
+load("./process.axl", "capture")
+
+_IR_LOOP = "lex_tokens"
+_PUNCTUATION = "punctuation"
+_OPTION_TOKENS = ["k_coalesce", "k_require_some"]
+_OPTION_WIDTH = 2
+_FIXED_TOKENS = ["k_bom"] + _OPTION_TOKENS
+_SHEBANG = "k_shebang"
+_INCREMENT = "inc"
+_LINE_TOKENS = _FIXED_TOKENS + [_SHEBANG]
+_SATURATING_CAST = "k_cast_saturating"
+_CAST_TOKENS = [_SATURATING_CAST, "k_cast_wrap", "k_cast_check"]
+_LOWER_TOKENS = _LINE_TOKENS + _CAST_TOKENS
+_LOWER = "lower"
+_IDENTIFIER_TOKENS = _LOWER_TOKENS + [_LOWER]
+_BYTE_TABLE = "const$BYTE_INFO"
+_BYTE_PARAMETER = "byteTable"
+_NARROW_TO_BYTE = "wrapping_u8"
+_CAST_WIDTH = 3
+_LINE_CONSTANTS = ["carriage_return", "newline"]
+_SCAN_PARAMS = " (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :="
+_PUSH = "push_scanned"
+_DIAG_PUSH = "diag_push"
+_DIAG_PUSH_LIMIT = "diag_push_limit"
+_DIAG_CODE = "d.code"
+_LIMIT_KIND = ".limit_kind"
+_INTERN = "intern"
+_MUTATORS = [_INTERN, "intern_new", "slot_insert", "slots_grow"]
+_SYMBOL_FIELDS = ["slots", "slot_shift", "sym_start", "sym_end", "sym_hash"]
+_MUTABLE = "Inout"
+
+_OP_CONSTANT = "Constant"
+_OP_TUPLE = "Tuple"
+_OP_BINARY = "Binary"
+_OP_UNARY = "Unary"
+_OP_INDEX = "Index"
+_OP_DATA = "Data"
+_OP_UNIT = "Unit"
+_OP_LOOP = "Loop"
+_OP_CALL = "Call"
+_OP_EXIT = "Exit"
+_OP_BIND = "Bind"
+_OP_READ = "Read"
+_OP_WRITE = "Write"
+_OP_SEQ = "Seq"
+
+_TERM_JUMP = "Jump"
+_TERM_BRANCH = "Branch"
+_TERM_RETURN = "Return"
+
+_SEQ_PUSH = "Push"
+_SEQ_TRY_SET = "TrySet"
+_SEQ_CLEAR = "Clear"
+_SEQ_RESIZE = "Resize"
+_SEQ_EXTEND = "Extend"
+_SEQ_LEN = "Len"
+_SEQ_NEW = "New"
+_SEQ_WITH_CAPACITY = "WithCapacity"
+_SEQ_AS_SLICE = "AsSlice"
+_SEQ_SLICE_LEN = "SliceLen"
+
+_LITERAL_INT = "Int"
+_LITERAL_BOOL = "Bool"
+_LITERAL_STRING = "String"
+
+_EFFECT_BIND = "bind"
+_EFFECT_SET = "set"
+
+_BUILTIN_STR = "Str"
+_BUILTIN_AS_BYTES = "AsBytes"
+
+_NULLARY_OPS = [_OP_UNIT, _OP_LOOP]
+_PURE_OPS = [_OP_CONSTANT, _OP_TUPLE, _OP_BINARY, _OP_UNARY, _OP_INDEX, _OP_DATA]
+_SEQ_WRITES = [_SEQ_PUSH, _SEQ_TRY_SET, _SEQ_CLEAR, _SEQ_RESIZE, _SEQ_EXTEND]
+_ENTRY = 0
+_END = -1
+_WORD_BYTES = "8"
+_INIT = "start"
+_SCAN = "scan"
+_LINE = "line"
+_SYMBOL = "symbol"
+
+_PREFIX_WORD = "prefix_word"
+_READER = "word_at"
+_LOWER_KIND = "k_lower"
+_RAW_HELPERS = [_PREFIX_WORD, _READER, _LOWER_KIND, "byte_of", "add", "shl"]
+_BIN_SYMBOLS = {"==": "==", ">=": ">=", ">": ">", "wrapping_sub": "-", ">>": ">>>", "&": "&&&", "|": "|||"}
+_NARROW_TO_TAG = "wrapping_u32"
+_TAG_OFFSET = 32
+_WRITE = "write"
+_FINISH = "eof"
+
+def _check(ok, message):
+    if not ok:
+        fail("Unexpected lexer IR: " + message)
+
+def _operation(item):
+    op = item["op"]
+    if type(op) == "string":
+        _check(op in _NULLARY_OPS, op)
+        return op, None
+    _check(len(op) == 1, str(op))
+    return op.items()[0]
+
+def _place(p):
+    return ".".join([p["root"]] + p["path"])
+
+def _targets(block):
+    term = block["terminator"]
+    if _TERM_JUMP in term:
+        return [term[_TERM_JUMP]["block"]]
+    if _TERM_BRANCH in term:
+        return [term[_TERM_BRANCH]["yes"], term[_TERM_BRANCH]["no"]]
+    _check(_TERM_RETURN in term, str(term))
+    return []
+
+def _call_sites(blocks, name):
+    pcs = [pc for pc, block in enumerate(blocks) for item in block["instructions"] if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == name]
+    return pcs
+
+def _calls(blocks, name):
+    pcs = _call_sites(blocks, name)
+    _check(len(pcs) == 1, name)
+    return pcs[0]
+
+def _effects(functions, block):
+    # Include every mutable argument, even for a callee whose result is dead.
+    writes = []
+    reads = {}
+    for item in block["instructions"]:
+        op, a = _operation(item)
+        if op in _PURE_OPS + _NULLARY_OPS + [_OP_EXIT]:
+            continue
+        if op == _OP_BIND:
+            pattern = a["pattern"]
+            for part in pattern["kind"].get(_OP_TUPLE, [pattern]):
+                writes.append((_EFFECT_BIND, part["kind"][_OP_BIND]))
+        elif op == _OP_READ:
+            _check(not a["projections"], str(a))
+            reads[item["dest"]] = (_place(a), a["pass"])
+        elif op == _OP_WRITE:
+            writes.append((_EFFECT_SET, a["place"]))
+        elif op in [_OP_CALL, _OP_SEQ]:
+            args = a["args"]
+            if op == _OP_CALL:
+                name = a["callee"]
+                params = functions[name]["params"]
+                _check(not functions[name]["external_captures"] and not functions[name]["effects"]["instances"], name)
+                _check(not a["types"] and a["capability"] == None, name)
+                _check([p["pass"] for p in params] == [p["pass"] for p in args], name)
+            else:
+                name = a["op"]
+                _check(name in _SEQ_WRITES + [_SEQ_LEN, _SEQ_NEW, _SEQ_WITH_CAPACITY, _SEQ_AS_SLICE, _SEQ_SLICE_LEN, {_BUILTIN_STR: _BUILTIN_AS_BYTES}], str(name))
+                _check((name in _SEQ_WRITES) == any([p["pass"] == _MUTABLE for p in args]), str(name))
+            for index, arg in enumerate(args):
+                if arg["pass"] == _MUTABLE:
+                    place = _place(arg["place"])
+                    _check(index == 0 and reads.get(arg["value"]) == (place, _MUTABLE), name)
+                    writes.append((name, place))
+        else:
+            fail("Unknown effect " + op)
+    return writes
+
+def _intern_frame(functions):
+    touched = {}
+    for name in _MUTATORS:
+        fn = functions[name]
+        _check([(p["name"], p["pass"]) for p in fn["params"] if p["pass"] == _MUTABLE] == [("t", _MUTABLE)], name)
+        for block in fn["blocks"]:
+            for op, place in _effects(functions, block):
+                if place == "t":
+                    _check(op in _MUTATORS, op)
+                elif place.startswith("t."):
+                    field = place[2:]
+                    _check(op in _SEQ_WRITES + [_EFFECT_SET] and field in _SYMBOL_FIELDS, place)
+                    touched[field] = True
+                else:
+                    _check(place.startswith("$slot"), place)
+    return sorted(touched.keys())
+
+def _predecessors(blocks, end, cut):
+    reaches = {end: True}
+    for _ in blocks:
+        n = len(reaches)
+        for pc, block in enumerate(blocks):
+            if pc != cut and any([target in reaches for target in _targets(block)]):
+                reaches[pc] = True
+        if len(reaches) == n:
+            return reaches
+    fail("Unstable CFG reachability")
+
+def _regions(functions):
+    fn = functions[_IR_LOOP]
+    blocks = fn["blocks"]
+    head = [pc for pc, block in enumerate(blocks) if any([i["op"] == _OP_LOOP for i in block["instructions"]])][0]
+    finish = _calls(blocks, "k_eof")
+    join = _calls(blocks, "profile_kind")
+    commit = _calls(blocks, _PUSH)
+    punct = _calls(blocks, _PUNCTUATION)
+    line_finish = _calls(blocks, _SHEBANG)
+    line_region = _predecessors(blocks, line_finish, head)
+    line_head = [pc for pc in line_region if any([i["op"] == _OP_LOOP for i in blocks[pc]["instructions"]])]
+    cursor = [a["root"] for op, a in [_operation(i) for i in blocks[line_finish]["instructions"]] if op == _OP_READ]
+    _check(len(line_head) == 1 and len(cursor) == 1, "shebang loop")
+    _check(not blocks[line_head[0]]["params"] and len(blocks[line_finish]["params"]) == 1, "shebang arguments")
+    write = [pc for pc, block in enumerate(blocks) if any([_operation(i)[0] == _OP_WRITE and _operation(i)[1]["place"].endswith("_at") for i in block["instructions"]])]
+    _check(len(write) == 1, "cursor advance")
+    roots = {}
+    for key in ["t", "n", "at", "w", "shebang_start", "kind"] + _LINE_CONSTANTS:
+        found = [v for v in fn["locals"] if v.partition("_")[2] == key]
+        _check(len(found) == 1, key)
+        roots[key] = found[0]
+    scanned, end = blocks[join]["instructions"][0]["op"][_OP_BIND]["pattern"]["kind"][_OP_TUPLE]
+    roots["scanned"] = scanned["kind"][_OP_BIND]
+    roots["end"] = end["kind"][_OP_BIND]
+    return struct(
+        blocks = blocks, effects = [_effects(functions, b) for b in blocks],
+        head = head, finish = finish, join = join, commit = commit, write = write[0],
+        scan_block = _calls(blocks, "scan_route"),
+        line_head = line_head[0], line_finish = line_finish, line_cursor = cursor[0],
+        punct = _predecessors(blocks, punct, join), slots = roots,
+    )
+
+def _subgraph(cfg, entry, sink, named):
+    # Unknown token recognizers may return an arbitrary token/end pair,
+    # including a nonadvancing cursor. None can modify the loop state.
+    # Named-token work may also change symbol storage and append one tag.
+    paths = [(entry, False)]
+    seen = {}
+    outcomes = {}
+    for _ in range(1 + 4 * len(cfg.blocks)):
+        if not paths:
+            _check(len(outcomes) == 1, "region join")
+            return outcomes.keys()[0]
+        point = paths.pop()
+        pc, pushed = point
+        if pc == sink:
+            outcomes[pushed] = True
+            continue
+        if point in seen:
+            continue
+        seen[point] = True
+        for op, place in cfg.effects[pc]:
+            if place == cfg.slots["t"] and named and op == _INTERN:
+                continue
+            if place == cfg.slots["t"] + ".sym" and named and op == _SEQ_PUSH:
+                _check(not pushed, "duplicate symbol")
+                pushed = True
+            else:
+                _check(op in [_EFFECT_BIND, _EFFECT_SET] and place.startswith("$slot") and place not in cfg.slots.values(), place)
+        targets = _targets(cfg.blocks[pc])
+        _check(targets, "return inside scanner")
+        paths.extend([(dest, pushed) for dest in targets])
+    fail("Unknown scanner subgraph")
+
+def _call(cfg, slots, name, args):
+    t = cfg.slots["t"]
+    if name == _BYTE_TABLE:
+        _check(not args, name)
+        return _BYTE_PARAMETER
+    if name in [_LOWER, "tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", "byte_of", _PREFIX_WORD, "shl", _INCREMENT]:
+        return "(" + name + " " + " ".join(args) + ")"
+    if name in ["k_eof", "k_error", _LOWER_KIND] + _LOWER_TOKENS:
+        _check(not args, name)
+        return name
+    if name == "shebang_offset":
+        _check(args == ["b"], name)
+        return "header"
+    if name == _INTERN:
+        _check(slots.get(_SYMBOL) and not slots.get("interned") and args[0] == slots[t], name)
+        slots["interned"] = True
+        call = "(intern " + " ".join(args) + ")"
+        slots[t] = call + ".2"
+        return call + ".1"
+    if name == _READER:
+        if slots.get(_SYMBOL):
+            return "(reader " + " ".join(args) + ")"
+        _check(args == ["b", slots[cfg.slots["at"]], _WORD_BYTES], name)
+        return "loaded"
+    if name in ["push_token", _PUSH]:
+        _check(args[0] == slots[t], name)
+        call = "(" + name + " " + " ".join(args) + ")"
+        slots[t] = call + ".2"
+        return call + ".1"
+    if name == _DIAG_PUSH:
+        slots["count"] = "(" + slots["count"] + " + 1)"
+        return "()"
+    if name == _DIAG_PUSH_LIMIT:
+        slots["limitedOnly"] = True
+    _check(name in [_DIAG_PUSH_LIMIT, "limit_message"], name)
+    return "()"
+
+def _sequence(cfg, slots, op, args):
+    if op == _SEQ_SLICE_LEN:
+        _check(args == ["b"], op)
+        return "b.size.toUInt64"
+    if op == _SEQ_LEN:
+        _check(len(args) == 1 and args[0] in ["diag", "t.kind"], op)
+        return "diagnostics" if args[0] == "diag" else "t.kind.size.toUInt64"
+    if op == _SEQ_PUSH:
+        key = cfg.slots["t"]
+        if slots.get(_SYMBOL):
+            _check(slots.get("interned") and not slots.get("stored") and args[0] == slots[key] + ".sym", op)
+            slots["stored"] = args[1]
+            return "()"
+        _check(args == [slots[key] + ".sym", "0"], op)
+        slots[key] = "(tagNone " + slots[key] + " true)"
+    elif op == _SEQ_TRY_SET:
+        slots["limitedOnly"] = True
+        key = cfg.slots["t"]
+        prior = slots[key]
+        target, index, value = args
+        _check(target in [prior + ".kind", prior + ".sym"], target)
+        field = target[len(prior) + 1:]
+        slots[key] = "({ " + prior + " with " + field + " := " + target + ".setIfInBounds " + index + ".toNat " + value + " })"
+    else:
+        _check(op in [_SEQ_NEW, _SEQ_AS_SLICE, {_BUILTIN_STR: _BUILTIN_AS_BYTES}], str(op))
+    return "()"
+
+def _instruction(cfg, slots, values, item):
+    op, a = _operation(item)
+    if op == _OP_READ:
+        if _place(a) == _DIAG_CODE:
+            return "diag"
+        return slots[a["root"]] + "".join(["." + field for field in a["path"]])
+    if op == _OP_CONSTANT:
+        if _LITERAL_INT in a:
+            return str(a[_LITERAL_INT])
+        if _LITERAL_BOOL in a:
+            return "true" if a[_LITERAL_BOOL] else "false"
+        _check(_LITERAL_STRING in a, "constant")
+        return "()"
+    if op == _OP_TUPLE:
+        first, end = a
+        return "(" + values[first] + ", " + values[end] + ")"
+    if op == _OP_BINARY:
+        sym, left, right = a
+        _check(sym in _BIN_SYMBOLS, sym)
+        rhs = values[right]
+        if slots.get(_SYMBOL) and sym in ["&", "|", ">>"]:
+            rhs = "(" + rhs + " : UInt64)"
+        return "(" + values[left] + " " + _BIN_SYMBOLS[sym] + " " + rhs + ")"
+    if op == _OP_INDEX:
+        table, index = a
+        _check(values[table] == _BYTE_PARAMETER, op)
+        return "(" + _BYTE_PARAMETER + " " + values[index] + ")"
+    if op == _OP_UNARY:
+        operation, operand = a
+        if operation == _NARROW_TO_BYTE:
+            return "(" + values[operand] + ").toUInt8"
+        _check(operation == _NARROW_TO_TAG, operation)
+        return "(narrow " + values[operand] + ")"
+    if op == _OP_BIND:
+        kind = a["pattern"]["kind"]
+        if _OP_TUPLE in kind:
+            first, second = kind[_OP_TUPLE]
+            slots[first["kind"][_OP_BIND]] = values[a["value"]] + ".1"
+            slots[second["kind"][_OP_BIND]] = values[a["value"]] + ".2"
+        else:
+            slots[kind[_OP_BIND]] = values[a["value"]]
+            return values[a["value"]]
+    elif op in [_OP_CALL, _OP_SEQ]:
+        args = [values[arg["value"]] for arg in a["args"]]
+        if op == _OP_CALL:
+            return _call(cfg, slots, a["callee"], args)
+        return _sequence(cfg, slots, a["op"], args)
+    elif op == _OP_WRITE:
+        _check(a["op"] == "=", "writeback")
+        place = a["place"]
+        if place == cfg.slots["t"] + ".limited":
+            _check(values[a["value"]] == "true", "limit flag")
+            slots["limited"] = True
+        elif place in [cfg.slots["at"], cfg.line_cursor]:
+            slots[place] = values[a["value"]]
+        else:
+            _check(place == cfg.slots["t"] + _LIMIT_KIND, place)
+        if place not in [cfg.slots["at"], cfg.line_cursor]:
+            key = cfg.slots["t"]
+            slots[key] = "({ " + slots[key] + " with " + place[len(key) + 1:] + " := " + values[a["value"]] + " })"
+    else:
+        _check(op in [_OP_LOOP, _OP_UNIT], op)
+    return "()"
+
+def _short_circuit(cfg, slots, test, branch):
+    # Fuse pure Boolean branches that immediately rejoin. Keep the condition
+    # and both incoming values so changes to any operand change the equation.
+    yes, no = [cfg.blocks[branch[key]] for key in ["yes", "no"]]
+    jumps = [block["terminator"].get(_TERM_JUMP) for block in [yes, no]]
+    if not all(jumps) or jumps[0]["block"] != jumps[1]["block"]:
+        return None
+    operands = []
+    for block, jump in zip([yes, no], jumps):
+        if block["params"] or len(jump["args"]) != 1:
+            return None
+        values = {}
+        for item in block["instructions"]:
+            op, payload = _operation(item)
+            if op == _OP_CALL:
+                helpers = _RAW_HELPERS if slots.get(_SYMBOL) else [_BYTE_TABLE]
+                if payload["callee"] not in helpers:
+                    return None
+            elif op not in [_OP_READ, _OP_CONSTANT, _OP_BINARY, _OP_INDEX, _OP_UNARY]:
+                return None
+            values[item["dest"]] = _instruction(cfg, slots, values, item)
+        operands.append(values[jump["args"][0]])
+    return (jumps[0]["block"], slots, ["(if " + test + " then " + operands[0] + " else " + operands[1] + ")"])
+
+def _plain_lower(cfg):
+    # The raw-string loop has a separate fallback to lower. Leave
+    # that complete subgraph with the other raw forms.
+    plain = []
+    for pc in _call_sites(cfg.blocks, _LOWER):
+        path = _predecessors(cfg.blocks, pc, cfg.join)
+        if cfg.scan_block in path and not any([
+            item["op"] == _OP_LOOP
+            for block in path if block != cfg.head
+            for item in cfg.blocks[block]["instructions"]
+        ]):
+            plain.append(pc)
+    _check(len(plain) == 1, _LOWER)
+    return plain[0]
+
+def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
+    direct = dict(cfg.punct)
+    for name in tokens:
+        pc = _plain_lower(cfg) if name == _LOWER else _calls(cfg.blocks, name)
+        direct.update(_predecessors(cfg.blocks, pc, cfg.join))
+    t, at = cfg.slots["t"], cfg.slots["at"]
+    slots = {
+        "b": "b", "classify": "classify", "profile": "profile",
+        "count": "diagnostics", "d": "()", "max_tok": "maxTok", "max_diag": "maxDiag",
+    }
+    allowed = {
+        _INIT: ["t", "at", "n", "shebang_start"] + _LINE_CONSTANTS,
+        _LINE: [],
+        _SYMBOL: [],
+        _SCAN: ["w"],
+        _WRITE: ["scanned", "end", "kind"],
+        _FINISH: [],
+    }
+    entry = {_INIT: _ENTRY, _SYMBOL: cfg.commit, _LINE: cfg.line_head, _SCAN: cfg.head, _WRITE: cfg.join, _FINISH: cfg.finish}[phase]
+    if phase == _SYMBOL:
+        entry = cfg.blocks[cfg.commit]["terminator"][_TERM_BRANCH]["yes"]
+    if phase != _INIT:
+        slots.update({t: "t", at: "pos", cfg.slots["n"]: "b.size.toUInt64", cfg.slots["shebang_start"]: "header"})
+    if phase == _WRITE:
+        slots[cfg.slots["w"]] = "word"
+    if phase == _SYMBOL:
+        slots.update({_SYMBOL: True, cfg.slots["w"]: "word", cfg.slots["kind"]: "kind", cfg.slots["end"]: "stop"})
+    if phase == _LINE:
+        slots = {"b": "b", cfg.slots["n"]: "b.size.toUInt64", cfg.line_cursor: "cursor"}
+        slots.update(constants)
+    work = [(entry, slots, ["pair"] if phase == _WRITE else (["()"] if phase == _FINISH else []))]
+    pieces = []
+    reaches = _predecessors(cfg.blocks, cfg.join, cfg.head)
+    # A reconvergent scanner branch can emit the same block on multiple
+    # paths. Budget a traversal per selected recognizer and the fallback.
+    for _ in range(len(cfg.blocks) * (1 + len(tokens))):
+        if not work:
+            return "".join(pieces)
+        pc, slots, incoming = work.pop()
+        if pc == _END:
+            pieces.append(incoming)
+            continue
+        if phase == _SYMBOL and pc == cfg.write:
+            _check(incoming == ["()"] and slots.get("stored"), "missing stored tag")
+            pieces.append("(" + slots["stored"] + ", " + slots[t] + ")")
+            continue
+        if phase == _LINE and pc in [cfg.line_head, cfg.line_finish]:
+            if pc == cfg.line_finish:
+                _check(incoming == ["()"], "shebang break")
+                pieces.append("Sum.inl " + slots[cfg.line_cursor])
+                continue
+            if slots.get("running"):
+                _check(not incoming, "shebang jump")
+                pieces.append("Sum.inr " + slots[cfg.line_cursor])
+                continue
+            slots["running"] = True
+        if phase == _SCAN and pc == cfg.line_head and _SHEBANG in tokens:
+            _check(not incoming, "shebang entry")
+            slots[cfg.line_cursor] = "(line " + slots[cfg.line_cursor] + ")"
+            pc, incoming = cfg.line_finish, ["()"]
+        if pc == cfg.head and phase in [_INIT, _WRITE]:
+            _check(not slots.get("limitedOnly") and not slots.get("limited"), "limit continued")
+            if phase == _INIT:
+                _check(slots[cfg.slots["n"]] == "b.size.toUInt64" and slots[cfg.slots["shebang_start"]] == "header", "source length or header")
+                for key in _LINE_CONSTANTS:
+                    slot = cfg.slots[key]
+                    _check(slot in slots and constants.get(slot, slots[slot]) == slots[slot], key)
+                    constants[slot] = slots[slot]
+            state = "(" + slots[t] + ", " + slots[at] + ")"
+            if capture_exit:
+                pieces.append("Sum.inr (" + state + ", " + slots["count"] + ")")
+            else:
+                pieces.append(("some " if phase == _WRITE else "") + state)
+            continue
+        if pc == cfg.finish and phase != _FINISH:
+            _check(phase == _SCAN or slots.get("limited"), "unmarked early return")
+            pieces.append("Sum.inl " + slots[t] if capture_exit else "none")
+            continue
+        if phase == _SCAN and pc == cfg.join:
+            _check(len(incoming) == 1, "scanner tuple")
+            pieces.append("some (" + slots[cfg.slots["w"]] + ", " + incoming[0] + ")")
+            continue
+        if phase == _SCAN and pc in reaches and pc not in direct and not slots.get("recognized"):
+            _subgraph(cfg, pc, cfg.join, False)
+            pieces.append("some (" + slots[cfg.slots["w"]] + ", other)")
+            continue
+        block = cfg.blocks[pc]
+        _check(len(block["params"]) == len(incoming), "arity")
+        protected = cfg.slots.values()
+        for op, place in cfg.effects[pc]:
+            if op == _EFFECT_BIND and place in protected:
+                _check(place in [cfg.slots[s] for s in allowed[phase]], place)
+            if op == _EFFECT_SET:
+                _check(phase == _WRITE or (phase == _LINE and place == cfg.line_cursor), place)
+            if op in [_DIAG_PUSH, _DIAG_PUSH_LIMIT]:
+                _check(place == "d" and phase == _WRITE, place)
+            if op in ["push_token", _PUSH]:
+                _check(place == t and phase in [_WRITE, _FINISH], place)
+        values = dict(zip(block["params"], incoming))
+        for item in block["instructions"]:
+            op, payload = _operation(item)
+            if op == _OP_CALL and (payload["callee"] == _PUNCTUATION or payload["callee"] in tokens):
+                slots["recognized"] = True
+            values[item["dest"]] = _instruction(cfg, slots, values, item)
+        term = block["terminator"]
+        if _TERM_JUMP in term:
+            jump = term[_TERM_JUMP]
+            work.append((jump["block"], slots, [values[i] for i in jump["args"]]))
+        elif _TERM_BRANCH in term:
+            branch = term[_TERM_BRANCH]
+            if phase == _SCAN and branch["yes"] == branch["no"]:
+                # The negative control redirects both edges to the same block.
+                work.append((branch["no"], slots, []))
+                continue
+            if tokens in [_LOWER_TOKENS, _IDENTIFIER_TOKENS] or phase == _SYMBOL:
+                merged = _short_circuit(cfg, slots, values[branch["condition"]], branch)
+                if merged:
+                    work.append(merged)
+                    continue
+            pieces.append("(if " + values[branch["condition"]] + " then ")
+            work.append((_END, {}, ")"))
+            for key in ["no", "yes"]:
+                if key == "yes":
+                    work.append((_END, {}, " else "))
+                dest = branch[key]
+                successor = dict(slots)
+                args = []
+                if pc == cfg.commit:
+                    if _subgraph(cfg, dest, cfg.write, True):
+                        successor[t] = "(storeSymbol " + slots[t] + " tag)"
+                    dest = cfg.write
+                    args = ["()"]
+                work.append((dest, successor, args))
+        else:
+            _check(phase == _FINISH and _TERM_RETURN in term and not slots.get("limitedOnly") and not slots.get("limited"), "result")
+            pieces.append(values[term[_TERM_RETURN]])
+    fail("Cyclic or changed projected loop body")
+
+def lexer_ir(functions):
+    # Only the diagnostic count survives to a subsequent iteration. The
+    # normal error call appends one code and the limit paths cannot resume.
+    body = functions[_DIAG_PUSH]["blocks"]
+    _check(len(body) == 1 and not _targets(body[0]), _DIAG_PUSH)
+    changes = _effects(functions, body[0])
+    _check([(op, place) for op, place in changes if place in ["d", _DIAG_CODE]] == [(_SEQ_PUSH, _DIAG_CODE)], _DIAG_CODE)
+    frame = _intern_frame(functions)
+    constants = {}
+    cfg = _regions(functions)
+    return "\n\n".join([
+        "def storeSymbol (t : Tokens) (tag : UInt32 × Tokens) : Tokens :=\n  { t with sym := t.sym.push tag.1, " + ", ".join([s + " := tag.2." + s for s in frame]) + " }",
+        "def initIR (b : Array UInt8) (classify : Bool) : Tokens × UInt64 :=\n  " + _compile(cfg, _INIT, constants = constants),
+        "def sourceIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN),
+        "def fixedIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _FIXED_TOKENS),
+        "def lineIR (b : Array UInt8) (cursor : UInt64) : Sum UInt64 UInt64 :=\n  " + _compile(cfg, _LINE, constants = constants),
+        "def shebangIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LINE_TOKENS),
+        "def castIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LOWER_TOKENS),
+        "def identifierIR (" + _BYTE_PARAMETER + " : UInt8 → UInt64) (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _IDENTIFIER_TOKENS),
+        "def symbolIR (reader : Array UInt8 → UInt64 → UInt64 → UInt64) (intern : Tokens → Array UInt8 → UInt64 → UInt64 → UInt8 → UInt64 → UInt64 × Tokens) (t : Tokens) (b : Array UInt8) (pos stop word : UInt64) (kind : UInt8) : UInt32 × Tokens :=\n  " + _compile(cfg, _SYMBOL),
+        "def attemptIR (tagNone : Tokens → Bool → Tokens) (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Sum Tokens ((Tokens × UInt64) × UInt64) :=\n  " + _compile(cfg, _WRITE, capture_exit = True),
+        "def writeIR (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Option (Tokens × UInt64) :=\n  " + _compile(cfg, _WRITE),
+        "def endIR (tagNone : Tokens → Bool → Tokens) (b : Array UInt8) (t : Tokens) (classify : Bool) : Tokens :=\n  " + _compile(cfg, _FINISH),
+    ])
+
+def _control(functions, expected, row, key, changed, reject):
+    before = row[key]
+    row[key] = changed
+    err, actual = catch(lexer_ir, functions)
+    row[key] = before
+    if reject:
+        _check(err != None, "accepted a broken frame or width")
+    else:
+        _check(err == None and actual != expected, "failed to reflect control-flow change " + str(err))
+
+def _controls(functions, program):
+    cfg = _regions(functions)
+    calls = [
+        item["op"][_OP_CALL]
+        for item in cfg.blocks[_plain_lower(cfg)]["instructions"]
+        if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == _LOWER
+    ]
+    _check(len(calls) == 1, _LOWER)
+    source, position, word = calls[0]["args"]
+    _control(functions, program, calls[0], "args", [source, word, position], False)
+    scan_block = [i["op"][_OP_CONSTANT] for i in cfg.blocks[cfg.scan_block]["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: int(_WORD_BYTES)})]
+    # The backedge advances the end position, while the two exits retain it.
+    increments = [
+        item["op"][_OP_CALL]
+        for block in cfg.blocks
+        if any([_operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == cfg.line_cursor for i in block["instructions"]])
+        for item in block["instructions"]
+        if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == _INCREMENT
+    ]
+    _check(len(increments) == 1, "shebang cursor")
+    _control(functions, program, increments[0], "callee", "unknown_increment", True)
+    for name, expected in [(label, _OPTION_WIDTH) for label in _OPTION_TOKENS] + [(_SATURATING_CAST, _CAST_WIDTH)]:
+        block = cfg.blocks[_calls(cfg.blocks, name)]
+        width = [i["op"][_OP_CONSTANT] for i in block["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: expected})]
+        _check(len(width) == 1, name)
+        _control(functions, program, width[0], _LITERAL_INT, expected - 1, False)
+    _check(len(scan_block) == 1, "read width")
+    _control(functions, program, scan_block[0], _LITERAL_INT, int(_WORD_BYTES) - 1, True)
+    tag = [i["op"][_OP_WRITE] for block in functions["slots_grow"]["blocks"] for i in block["instructions"] if _operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == "t.slot_shift"]
+    _check(len(tag) == 1, "growth write")
+    _control(functions, program, tag[0], "place", "t.kind", True)
+    cursor = [i["op"][_OP_WRITE] for i in cfg.blocks[cfg.write]["instructions"] if _operation(i)[0] == _OP_WRITE]
+    _control(functions, program, cursor[0], "place", cfg.slots["t"] + ".limited", True)
+    writes = [
+        i["op"][_OP_SEQ]
+        for i in functions[_DIAG_PUSH]["blocks"][_ENTRY]["instructions"]
+        if _operation(i)[0] == _OP_SEQ and _place(i["op"][_OP_SEQ]["args"][0]["place"]) == _DIAG_CODE
+    ]
+    _check(len(writes) == 1, "diagnostic count")
+    _control(functions, program, writes[0], "op", _SEQ_CLEAR, True)
+    for block in cfg.blocks:
+        kinds = [a["value"] for op, a in [_operation(i) for i in block["instructions"]] if op == _OP_WRITE and a["place"].endswith(_LIMIT_KIND)]
+        for item in block["instructions"]:
+            if item["dest"] in kinds:
+                _control(functions, program, item["op"][_OP_CONSTANT], _LITERAL_INT, 0, False)
+    branch = cfg.blocks[cfg.commit]["terminator"][_TERM_BRANCH]
+    _control(functions, program, branch, "yes", branch["no"], True)
+    offset = [
+        i["op"][_OP_CONSTANT]
+        for block in cfg.blocks
+        for i in block["instructions"]
+        if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: _TAG_OFFSET})
+    ]
+    _check(len(offset) == 1, "contextual word shift")
+    _control(functions, program, offset[0], _LITERAL_INT, _TAG_OFFSET - 1, False)
+    for pc in [cfg.head, cfg.join, cfg.line_head]:
+        branch = cfg.blocks[pc]["terminator"][_TERM_BRANCH]
+        _control(functions, program, branch, "yes", branch["no"], False)
+
+LOOP_REPORTS = ["LexerLoop.ir", "LexerLoop-control.ir"]
+LEXER_BASE = "packages/vesper-front/src/"
+LOOP_INPUTS = [LEXER_BASE + "diag.ves", LEXER_BASE + "words.ves", ".aspect/lib/lexer-loop.axl"]
+
+def _piece(text, start, stop = ""):
+    _, found, rest = text.partition(start)
+    _check(found and start not in rest, start)
+    if not stop:
+        return start + rest
+    content, found, _ = rest.partition(stop)
+    _check(found, stop)
+    return start + content
+
+def _lexer_source(ctx, root, artifacts):
+    # Emit the whole scanner, including the real bodies of all helpers.
+    # Flatten module imports only; no stand-in functions are added.
+    names = ["lib", "util", "kinds", "words", "diag", "lex"]
+    lib, util, kinds, words, diag, lex = [
+        ctx.std.fs.read_to_string(root + "/" + LEXER_BASE + name + ".ves") for name in names
+    ]
+    pieces = [
+        _piece(lib, "pub struct Tokens", "// The CST:"),
+        _piece(util, "// Integer and table helpers.", "// Saturating u64 arithmetic"),
+        kinds,
+        _piece(words, "fn is("),
+        _piece(diag, "pub fn diags_new(", "pub fn oversize_diag("),
+        _piece(lex, "fn is_digit("),
+    ]
+    source = "LexerLoop.ves"
+    ctx.std.fs.write(artifacts + "/" + source, "\n".join(pieces))
+    return source
+
+def lexer_loop(ctx, root, artifacts, tool, prefix):
+    source = _lexer_source(ctx, root, artifacts)
+    args = prefix + ["emit", "--emit", "ir", source]
+    projected = []
+    for report, options in zip(LOOP_REPORTS, [[], ["--no-opt"]]):
+        ir = capture(ctx, tool, args + options, artifacts)
+        ctx.std.fs.write(artifacts + "/" + report, ir)
+        functions = json.decode(ir)["functions"]
+        program = lexer_ir(functions)
+        _controls(functions, program)
+        projected.append(program)
+    _check(projected[0] == projected[1], "optimization changes projected control flow")
+    return "\n".join([
+        "namespace Lookup.Vesper.InternerProof", projected[0], "end Lookup.Vesper.InternerProof", "",
+    ])
